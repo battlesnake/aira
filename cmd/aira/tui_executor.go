@@ -27,7 +27,6 @@ const (
 	msgRefreshDue
 	msgDetailResult
 	msgExecuteResume
-	msgExecuteDetachedResult
 	msgBoardSearchResult    // AIRA-252: a grep content-search reply for the board
 	msgBoardGetResult       // AIRA-252: a `show` probe reply resolving an id-shaped query
 	msgBoardDetailDue       // AIRA-254: the info-pane detail-fetch debounce has elapsed
@@ -45,7 +44,6 @@ type tuiMessage struct {
 	PaletteOutcome paletteOutcome
 	View           tuiView
 	Detail         detailResult
-	DetachedResult executeDetachedResult
 	BoardSearch    boardSearchFetch
 	BoardGet       boardGetFetch
 	Translate      translateResult
@@ -87,7 +85,6 @@ type tuiJob struct {
 	View       tuiView
 	Generation int
 	Palette    *core.Request
-	Detached   *executeLaunch
 	DetailID   string
 	Search     string // AIRA-252: a board content-search query
 	Get        string // AIRA-252: an id-shaped query to resolve via `show`
@@ -165,11 +162,6 @@ func (e *tuiExecutor) submit(command tuiCmd) bool {
 	return true
 }
 
-func (e *tuiExecutor) submitDetached(launch executeLaunch) bool {
-	launch = cloneExecuteLaunch(launch)
-	return e.submit(tuiCmd{Kind: cmdExecuteDetached, Execute: &launch})
-}
-
 func (e *tuiExecutor) wait() { e.wg.Wait() }
 
 func (e *tuiExecutor) drainQueue() []tuiCmd {
@@ -199,12 +191,6 @@ func (e *tuiExecutor) commandLoop() {
 			case cmdPalette:
 				select {
 				case e.jobs <- tuiJob{Palette: command.Palette}:
-				case <-e.ctx.Done():
-					return
-				}
-			case cmdExecuteDetached:
-				select {
-				case e.jobs <- tuiJob{Detached: command.Execute}:
 				case <-e.ctx.Done():
 					return
 				}
@@ -306,11 +292,6 @@ func (e *tuiExecutor) worker() {
 		case <-e.ctx.Done():
 			return
 		case job := <-e.jobs:
-			if job.Detached != nil {
-				result := dispatchDetachedExecute(e.ctx, e.executeDispatcher, e.scope, *job.Detached)
-				e.deliver(tuiMessage{Kind: msgExecuteDetachedResult, DetachedResult: result})
-				continue
-			}
 			if job.Palette != nil {
 				result := executePaletteRequest(e.ctx, e.dispatcher, e.scope, *job.Palette)
 				e.deliver(tuiMessage{Kind: msgPaletteResult, PaletteResult: result.Text, PaletteDetails: result.Details, PaletteOutcome: result.Outcome})

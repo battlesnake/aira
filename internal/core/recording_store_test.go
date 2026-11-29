@@ -7,6 +7,7 @@ import (
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
+	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -181,20 +182,14 @@ func (s *recordingStore) SpendByPhase(context.Context, string) ([]store.ComputeP
 func (s *recordingStore) SpendBySession(context.Context, string) ([]store.ComputeSessionSummary, error) {
 	return nil, s.fail("SpendBySession")
 }
-func (s *recordingStore) AddCommandEvent(context.Context, domain.CommandEventInput) (store.CommandEventAddResult, error) {
-	return store.CommandEventAddResult{}, s.fail("AddCommandEvent")
-}
-func (s *recordingStore) ListCommandEvents(string) ([]domain.CommandEvent, error) {
-	return nil, s.fail("ListCommandEvents")
-}
-func (s *recordingStore) CommandDistribution(string, string) (store.CommandDistributionResult, error) {
-	return store.CommandDistributionResult{}, s.fail("CommandDistribution")
-}
 func (s *recordingStore) AddQuotaSnapshot(context.Context, domain.QuotaSnapshotInput) (store.QuotaSnapshotAddResult, error) {
 	return store.QuotaSnapshotAddResult{}, s.fail("AddQuotaSnapshot")
 }
 func (s *recordingStore) ListQuotaSnapshots(string) ([]domain.QuotaSnapshot, error) {
 	return nil, s.fail("ListQuotaSnapshots")
+}
+func (s *recordingStore) QueryConfineRunsStats(context.Context, runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
+	return runner.ConfineStatsResult{}, s.fail("QueryConfineRunsStats")
 }
 
 var _ Store = (*recordingStore)(nil)

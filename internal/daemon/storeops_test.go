@@ -93,24 +93,6 @@ func TestStoreOpAppendRoundTripPersistsValueFaithfully(t *testing.T) {
 		t.Fatalf("compute git context was lost or not daemon-cross-checked: %+v", computeResult.Event.GitContext)
 	}
 
-	commandInput := domain.CommandEventInput{
-		Key: "go test", KeySource: domain.CommandKeyProgramSubcommand, Program: "go",
-		ArgvDigest: strings.Repeat("a", 64), Status: domain.CommandExited, ExitCode: &zero, WallMS: &large,
-	}
-	commandResponse := exchangeStoreOpOverPipe(t, server, StoreOpFrame{
-		Proto: ProtocolVersion, Scope: scope, Op: "add-command-event", Payload: payloadForTest(t, commandInput),
-	})
-	if !commandResponse.OK {
-		t.Fatalf("command response = %+v", commandResponse)
-	}
-	var commandResult store.CommandEventAddResult
-	if err := json.Unmarshal(commandResponse.Data, &commandResult); err != nil {
-		t.Fatal(err)
-	}
-	if commandResult.Event.WallMS == nil || *commandResult.Event.WallMS != large {
-		t.Fatalf("command int64 lost: %+v", commandResult.Event)
-	}
-
 	view, _, err := server.storeForScope(scope)
 	if err != nil {
 		t.Fatal(err)
@@ -123,10 +105,6 @@ func TestStoreOpAppendRoundTripPersistsValueFaithfully(t *testing.T) {
 	if err != nil || len(computeRows) != 1 || computeRows[0].Buckets.FreshInput == nil || *computeRows[0].Buckets.FreshInput != large ||
 		!reflect.DeepEqual(computeRows[0].GitContext, computeResult.Event.GitContext) {
 		t.Fatalf("persisted compute=%+v err=%v", computeRows, err)
-	}
-	commandRows, err := view.ListCommandEvents("")
-	if err != nil || len(commandRows) != 1 || commandRows[0].WallMS == nil || *commandRows[0].WallMS != large {
-		t.Fatalf("persisted commands=%+v err=%v", commandRows, err)
 	}
 }
 
@@ -276,7 +254,7 @@ func TestDaemonOwnedHeavyDeadlineFiresAndReleasesOperation(t *testing.T) {
 	appendDone := make(chan ResponseFrame, 1)
 	go func() {
 		appendDone <- exchangeStoreOpOverPipe(t, server, StoreOpFrame{
-			Proto: ProtocolVersion, Scope: scope, Op: "add-command-event", Payload: json.RawMessage(`{}`),
+			Proto: ProtocolVersion, Scope: scope, Op: "add-compute-event", Payload: json.RawMessage(`{}`),
 		})
 	}()
 	response := <-checkDone
@@ -323,7 +301,7 @@ func netListenUnix(path string) (net.Listener, error) {
 }
 
 func TestDecodeStoreOpPayloadRejectsTrailingJSON(t *testing.T) {
-	var input domain.CommandEventInput
+	var input domain.ComputeEventInput
 	err := decodeStoreOpPayload(json.RawMessage(`{} {}`), &input)
 	if err == nil || !strings.HasPrefix(err.Error(), CodeProtocol+":") {
 		t.Fatalf("trailing payload error = %v", err)

@@ -187,9 +187,16 @@ func TestShouldRecordConfinePeakTracksTheClassifier(t *testing.T) {
 		supervisor os.Signal
 		deadline   deadlineKind
 		exit       int
+		integrity  ScopeIntegrity
 		want       bool
 	}{
-		{name: "clean exit 0 records", term: exited, usage: readable(0), exit: 0, want: true},
+		{name: "clean exit 0 records", term: exited, usage: readable(0), exit: 0, integrity: ScopeContained, want: true},
+		{name: "clean multi-process unverified records", term: exited, usage: readable(0), exit: 0, integrity: ScopeUnverified, want: true},
+		{name: "clean descendant-killed records", term: exited, usage: readable(0), exit: 0, integrity: ScopeDescendantKilled, want: true},
+		{name: "escaped descendant never records even on exit 0", term: exited, usage: readable(0), exit: 0, integrity: ScopeDescendantEscaped, want: false},
+		{name: "escaped descendant never records even on OOM", term: signalled(syscall.SIGKILL), usage: readable(1), exit: 137, integrity: ScopeDescendantEscaped, want: false},
+		{name: "migrated leader never records", term: exited, usage: readable(0), exit: 0, integrity: ScopeMigrated, want: false},
+		{name: "handoff unverified never records", term: exited, usage: readable(0), exit: 0, integrity: ScopeHandoffUnverified, want: false},
 		{name: "non-zero workload exit is excluded", term: exited, usage: readable(0), exit: 3, want: false},
 		{name: "child crash signal is excluded", term: signalled(syscall.SIGSEGV), usage: readable(0), exit: 139, want: false},
 		{name: "child SIGTERM is excluded", term: signalled(syscall.SIGTERM), usage: readable(0), exit: 143, want: false},
@@ -215,12 +222,12 @@ func TestShouldRecordConfinePeakTracksTheClassifier(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			oom := test.usage.OOMKill != nil && *test.usage.OOMKill > 0
-			got := shouldRecordConfinePeak(oom, test.term, test.supervisor, test.exit)
+			got := shouldRecordConfinePeak(oom, test.term, test.supervisor, test.exit, test.integrity)
 			if got != test.want {
 				t.Fatalf("shouldRecordConfinePeak = %v, want %v", got, test.want)
 			}
 			normal := classifyConfineTermination(test.term, test.usage, test.supervisor, test.deadline) == ConfineTerminatedNormal
-			oracle := oom || (normal && test.exit == 0)
+			oracle := !test.integrity.EscapedOrUnplaced() && (oom || (normal && test.exit == 0))
 			if oracle != test.want {
 				t.Fatalf("classifier oracle = %v, want %v -- predicate has drifted from the classifier", oracle, test.want)
 			}

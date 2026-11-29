@@ -663,6 +663,7 @@ def run_worker_loop(scope_path, items_by_nodeid, pipe_in, pipe_out):
         break
     started_at = time.monotonic()
     completed_count = 0
+    ran_annotated = False
     # AIRA-344: when this worker last became free for a test (see _DISPATCH_WAIT_TOKEN).
     free_since = time.monotonic()
     for line in pipe_in:
@@ -693,8 +694,18 @@ def run_worker_loop(scope_path, items_by_nodeid, pipe_in, pipe_out):
             # exact. A single-item unit (n == 1) keeps only today's post-item check.
             recycling = n >= 2 and _should_recycle(scope_path, started_at, completed_count + 1)
             nextitem = None if (recycling or i == n - 1) else chunk_items[i + 1]
+            get_marker = getattr(chunk_items[i], "get_closest_marker", None)
+            if callable(get_marker) and get_marker("aira_mem") is not None:
+                ran_annotated = True
             outcome, events = run_one(chunk_items[i], nextitem=nextitem)
             completed_count += 1
+            if not ran_annotated and callable(get_marker):
+                anon_bytes = _private_memory_bytes()
+                if anon_bytes is not None and anon_bytes > 0:
+                    for ev in reversed(events):
+                        if isinstance(ev, dict) and ev.get("kind") == "logfinish":
+                            ev["unannotated_anon_peak"] = anon_bytes
+                            break
             # AIRA-230 v7-4: retain this test's memory.current for the measurement
             # report (opt-in, fail-silent). Before _should_recycle so a worker that
             # recycles on THIS test still records the sample that motivated it.

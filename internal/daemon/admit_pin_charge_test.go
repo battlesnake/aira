@@ -208,18 +208,19 @@ func TestValidateAdmitArgsDiscountable(t *testing.T) {
 	// The count guard grew by exactly one, to 16: a request carrying all 16 known
 	// fields (the three exclusive-only ones empty) is accepted; a 17th field is
 	// refused by the count.
-	all := scoped(map[string]any{"discountable": true, "cpu": int64(1), "vram": int64(0), "signature": "s",
+	all := scoped(map[string]any{"discountable": true, "cpu": int64(1), "cpu_pinned": true, "timeout_ms": int64(1000), "vram": int64(0), "signature": "s",
+		"repo": "none", "cwd": "/tmp",
 		"exclusive_holder": "CONFINE-h-1-a", "priority": "high", "max_wait_ms": int64(10),
 		"exclusive": false, "reason": "", "parent_scope_id": ""})
-	if len(all) != 16 {
-		t.Fatalf("fixture has %d fields, want 16", len(all))
+	if len(all) != 20 {
+		t.Fatalf("fixture has %d fields, want 20", len(all))
 	}
 	if request, err := validateAdmitArgs(all, admitWaitCeilingMs); err != nil || !request.discountable {
-		t.Fatalf("16 known fields: discountable=%v err=%v, want accepted", request.discountable, err)
+		t.Fatalf("20 known fields: discountable=%v err=%v, want accepted", request.discountable, err)
 	}
 	all["extra"] = true
 	if _, err := validateAdmitArgs(all, admitWaitCeilingMs); err == nil || !strings.Contains(err.Error(), "admit requires slice") {
-		t.Fatalf("17 fields: err=%v, want the count guard", err)
+		t.Fatalf("21 fields: err=%v, want the count guard", err)
 	}
 }
 

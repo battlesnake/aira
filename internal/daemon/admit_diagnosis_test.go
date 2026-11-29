@@ -268,17 +268,18 @@ func TestAdmitDiagnosisSnapshot(t *testing.T) {
 		if !lane {
 			server.smallLaneCap, server.smallLaneJobMax = 0, 0
 		}
-		lease := laneLease(1, 1000*mib)
-		lease.cpu = 64
+		smallLease1 := laneLease(1, 1000*mib)
+		cpuLease := laneLease(5, 2000*mib)
+		cpuLease.cpu = 63 // 1 + 63 = 64 slots booked while smallLease1 stays cpu<=2
 		cpuWaiter := laneJob(2, 2000*mib, now)
-		// room 45056 − H(3) − 1000 = 41864: too small for 44000, and no slot.
+		// room 45056 − H(4) − 3000 = 39752: too small for 44000, and no slot.
 		bothWaiter := laneJob(3, 44000*mib, now)
 		// Lane on: the 1000 small lease plus this 512 exceed a 1024 lane cap.
 		smallWaiter := laneJob(4, 512*mib, now)
 		if lane {
 			server.smallLaneCap = 1024 * mib
 		}
-		queue := queueOf(server, lease, cpuWaiter, bothWaiter, smallWaiter)
+		queue := queueOf(server, smallLease1, cpuLease, cpuWaiter, bothWaiter, smallWaiter)
 		server.admitQueue = queue
 		server.evaluateAdmitQueue(queue)
 

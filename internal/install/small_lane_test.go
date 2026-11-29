@@ -51,8 +51,8 @@ func TestInstallSmallLaneFlags(t *testing.T) {
 	}
 
 	resolved, err := resolveDaemonModes(installOpts{}, "")
-	if err != nil || resolved.smallLane != "8G" || resolved.smallLaneJobMax != "1G" {
-		t.Fatalf("first install: lane %q job max %q, want 8G 1G: %v", resolved.smallLane, resolved.smallLaneJobMax, err)
+	if err != nil || resolved.smallLane != "4G" || resolved.smallLaneJobMax != "1G" {
+		t.Fatalf("first install: lane %q job max %q, want 4G 1G: %v", resolved.smallLane, resolved.smallLaneJobMax, err)
 	}
 	installed := "# aira-managed: aira-daemon.service\n[Service]\n" +
 		"Environment=AIRA_DAEMON_SMALL_LANE=4G\n" +
@@ -67,15 +67,15 @@ func TestInstallSmallLaneFlags(t *testing.T) {
 	}
 	garbled := "Environment=AIRA_DAEMON_SMALL_LANE=lots\nEnvironment=AIRA_DAEMON_SMALL_LANE_JOB_MAX=0\n"
 	resolved, err = resolveDaemonModes(installOpts{}, garbled)
-	if err != nil || resolved.smallLane != "8G" || resolved.smallLaneJobMax != "1G" {
+	if err != nil || resolved.smallLane != "4G" || resolved.smallLaneJobMax != "1G" {
 		t.Fatalf("an invalid installed value was propagated: %q %q %v", resolved.smallLane, resolved.smallLaneJobMax, err)
 	}
 	// A pair invalid only together, from the installed unit: a flagless
 	// re-install falls back to the defaults rather than failing.
 	mismatched := "Environment=AIRA_DAEMON_SMALL_LANE=1G\nEnvironment=AIRA_DAEMON_SMALL_LANE_JOB_MAX=2G\n"
 	resolved, err = resolveDaemonModes(installOpts{}, mismatched)
-	if err != nil || resolved.smallLane != "8G" || resolved.smallLaneJobMax != "1G" {
-		t.Fatalf("an installed pair with y > x: %q %q %v, want the defaults 8G 1G", resolved.smallLane, resolved.smallLaneJobMax, err)
+	if err != nil || resolved.smallLane != "4G" || resolved.smallLaneJobMax != "1G" {
+		t.Fatalf("an installed pair with y > x: %q %q %v, want the defaults 4G 1G", resolved.smallLane, resolved.smallLaneJobMax, err)
 	}
 	if _, err := resolveDaemonModes(installOpts{smallLane: "512M"}, ""); err == nil {
 		t.Fatal("a lane smaller than the default job maximum was accepted")

@@ -271,43 +271,6 @@ func TestConfineSwapCapFailureDoesNotLaunch(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-110 — the `aira run` launch sites pair the swap bound with the
-// memory.max write, and a failed swap bound is terminal there too.
-//
-// RED against master, which never called a swap writer from this path at all:
-// the seam would not fire, the launch would succeed, and both assertions fail.
-func TestRunScopeMemoryCapPairsSwapCapAndFailsClosed(t *testing.T) {
-	scope := &confineFakeScope{}
-	r, err := New(Config{CommonDir: t.TempDir(), Backend: confineFakeBackend{scope: scope}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	started := false
-	r.startFn = func(*exec.Cmd) error {
-		started = true
-		return nil
-	}
-	r.writeScopeMemoryCapFn = func(Scope, int64, int64, bool) error { return nil }
-	called := false
-	r.writeScopeSwapCapFn = func(Scope) (string, error) {
-		called = true
-		return "", errors.New("swap control unavailable")
-	}
-	record, err := r.Launch(context.Background(), Request{
-		Argv: []string{"/bin/true"}, NoAdmit: true, ScopeMemoryMax: 32 << 20,
-	})
-	if !called {
-		t.Fatal("a capped run scope was created without any memory.swap.max write; its cap bounds " +
-			"memory but not memory+swap")
-	}
-	if err == nil || !strings.Contains(err.Error(), "E_RUN_CAP_UNAVAILABLE") {
-		t.Fatalf("record=%+v err=%v", record, err)
-	}
-	if started {
-		t.Fatal("target started after the swap bound failed")
-	}
-}
-
 // verifies: AIRA-110 — writeScopeSwapCap fails CLOSED on any error that is not a
 // proved-absent control. Only ENOENT is a disposition; everything else is an
 // error, because a scope whose controls are unreliable must never be handed out

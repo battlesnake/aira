@@ -7,15 +7,19 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // cgroupUsage keeps OOM evidence private to the terminal classifier. Both
 // counters are nullable because an unreadable or unsupported memory.events file
 // is unevaluated, not evidence of zero OOM kills.
 type cgroupUsage struct {
-	PeakRSS *int64
-	CPUUser *int64
-	CPUSys  *int64
+	PeakRSS       *int64
+	CPUUser       *int64
+	CPUSys        *int64
+	CPUUserUsec   *int64
+	CPUSystemUsec *int64
 	// OOMKill is memory.events' HIERARCHICAL oom_kill: this cgroup AND its
 	// descendants. Good for "did anything under this scope get OOM-killed",
 	// which is what the reserve advisory and the peak-RSS report ask.
@@ -184,6 +188,7 @@ func readCgroupUsage(scopePath string) cgroupUsage {
 	}
 	if data, err := os.ReadFile(filepath.Join(scopePath, "cpu.stat")); err == nil {
 		usage.CPUUser, usage.CPUSys = parseCPUStat(data)
+		usage.CPUUserUsec, usage.CPUSystemUsec = usage.CPUUser, usage.CPUSys
 	}
 	if data, err := os.ReadFile(filepath.Join(scopePath, "memory.events")); err == nil {
 		usage.OOMKill = parseMemoryEvents(data)
@@ -228,6 +233,47 @@ func parseMemoryEvents(data []byte) *int64 {
 	return parseCgroupKeyValues(data)["oom_kill"]
 }
 
+// parseMemoryAnonBytes parses cgroup v2 memory.stat and returns the non-reclaimable
+// anonymous footprint: anon + shmem (+ slab_unreclaimable when published).
+// Returns nil when memory.stat could not be parsed or lacks the anon key.
+func parseMemoryAnonBytes(data []byte) *int64 {
+	values := parseCgroupKeyValues(data)
+	anon, ok := values["anon"]
+	if !ok || anon == nil {
+		return nil
+	}
+	total := *anon
+	if shmem := values["shmem"]; shmem != nil && *shmem > 0 {
+		total += *shmem
+	}
+	if slab := values["slab_unreclaimable"]; slab != nil && *slab > 0 {
+		total += *slab
+	}
+	return &total
+}
+
+func readMemoryAnonBytes(scopePath string) *int64 {
+	if scopePath == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(scopePath, "memory.stat"))
+	if err != nil {
+		return nil
+	}
+	return parseMemoryAnonBytes(data)
+}
+
+func readMemoryAnonBytesFD(fd int, buf []byte) *int64 {
+	if fd < 0 {
+		return nil
+	}
+	n, err := unix.Pread(fd, buf, 0)
+	if err != nil || n <= 0 {
+		return nil
+	}
+	return parseMemoryAnonBytes(buf[:n])
+}
+
 func parseCgroupKeyValues(data []byte) map[string]*int64 {
 	values := make(map[string]*int64)
 	for _, line := range strings.Split(string(data), "\n") {
@@ -248,11 +294,4 @@ func parseNonNegativeInt(value string) *int64 {
 		return nil
 	}
 	return &parsed
-}
-
-func classifyOOMKilled(status Status, usage cgroupUsage, explicitKill bool) Status {
-	if usage.OOMKill != nil && *usage.OOMKill > 0 && !(status == StatusKilled && explicitKill) {
-		return StatusOOMKilled
-	}
-	return status
 }

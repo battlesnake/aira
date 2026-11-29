@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,112 +36,6 @@ import (
 
 func runInProcess(argv []string, stdout, stderr io.Writer) int {
 	return runInProcessWithInput(argv, stdout, stderr, strings.NewReader(""))
-}
-
-func TestTimeCLIExitPassthroughHumanSuppressionAndStructuredRead(t *testing.T) {
-	root := t.TempDir()
-	gitInit(t, root)
-	t.Chdir(root)
-	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
-	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
-	var stdout, stderr bytes.Buffer
-	if exit := runInProcess([]string{"init", "--project", "demo", "--prefix", "AIRA"}, &stdout, &stderr); exit != 0 {
-		t.Fatalf("init exit=%d out=%q err=%q", exit, stdout.String(), stderr.String())
-	}
-	stdout.Reset()
-	stderr.Reset()
-	exit := runInProcess([]string{"time", "--json", "--", "sh", "-c", "exit 7"}, &stdout, &stderr)
-	if exit != 7 || stderr.Len() != 0 || !strings.Contains(stdout.String(), `"status":"exited"`) || !strings.Contains(stdout.String(), `"exit_code":7`) {
-		t.Fatalf("time exit=%d out=%q err=%q", exit, stdout.String(), stderr.String())
-	}
-	stdout.Reset()
-	stderr.Reset()
-	if exit := runInProcess([]string{"time", "--", "true"}, &stdout, &stderr); exit != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
-		t.Fatalf("human time exit=%d out=%q err=%q", exit, stdout.String(), stderr.String())
-	}
-	stdout.Reset()
-	stderr.Reset()
-	if exit := runInProcess([]string{"commands", "ls", "--json"}, &stdout, &stderr); exit != 0 || !strings.Contains(stdout.String(), `"total":2`) || !strings.Contains(stdout.String(), `"CMD-2"`) {
-		t.Fatalf("commands exit=%d out=%q err=%q", exit, stdout.String(), stderr.String())
-	}
-}
-
-// This discriminator needs a real AF_UNIX listener.
-func TestCommandsRoutedDaemonParityAndPairedDrillRealSocket(t *testing.T) {
-	root := t.TempDir()
-	gitInit(t, root)
-	if err := os.MkdirAll(filepath.Join(root, ".aira"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	config := `{"schema":1,"project":{"slug":"demo","prefixes":["AIRA"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`
-	if err := os.WriteFile(filepath.Join(root, ".aira", "config"), []byte(config+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(root)
-	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
-	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
-	paths, err := daemon.PathsFromEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, _, err := app.Open(context.Background(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zero, wall := int64(0), int64(12)
-	_, err = s.AddCommandEvent(context.Background(), domain.CommandEventInput{Key: "go test", KeySource: domain.CommandKeyProgramSubcommand, Program: "go", Status: domain.CommandExited, ExitCode: &zero, WallMS: &wall})
-	if err == nil {
-		// AIRA-366. A second, non-matching row, so the query must filter: with
-		// one row a daemon that drops the query returns the same answer.
-		_, err = s.AddCommandEvent(context.Background(), domain.CommandEventInput{Key: "make ci", KeySource: domain.CommandKeyProgramSubcommand, Program: "make", Status: domain.CommandExited, ExitCode: &zero, WallMS: &wall})
-	}
-	if closeErr := s.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope, err := scopeForCWD(context.Background(), root, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startCommandDaemon(t, daemon.NewServer(paths))
-	request := core.Request{Verb: "commands", Args: map[string]any{"subverb": "ls", "query": "key-source:program-subcommand key:go test"}}
-	// AIRA-366. Count the `commands` frames that cross the real socket, so a
-	// client that answers `commands` itself (with rows equal to the daemon's)
-	// fails here rather than passing on result parity alone.
-	var forwarded atomic.Int32
-	exchange := func(ctx context.Context, socket string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
-		if frame.Request.Verb == "commands" {
-			forwarded.Add(1)
-		}
-		return daemon.Exchange(ctx, socket, frame)
-	}
-	routed := (&daemonDispatcher{paths: paths, jsonOutput: true, startWait: time.Second, exchange: exchange}).Dispatch(context.Background(), scope, request)
-	if got := forwarded.Load(); got != 1 {
-		t.Fatalf("commands frames forwarded to the daemon = %d, want 1", got)
-	}
-	inProcess := (&inProcessDispatcher{jsonOutput: true}).Dispatch(context.Background(), scope, request)
-	if !routed.OK || !inProcess.OK {
-		t.Fatalf("routed=%#v in-process=%#v", routed, inProcess)
-	}
-	normalise := func(value any) any {
-		data, _ := json.Marshal(value)
-		var decoded any
-		_ = json.Unmarshal(data, &decoded)
-		return decoded
-	}
-	if !reflect.DeepEqual(normalise(routed.Data), normalise(inProcess.Data)) {
-		t.Fatalf("routed rows=%#v in-process rows=%#v", routed.Data, inProcess.Data)
-	}
-	// The parity above is vacuous if the query filters nothing on either path.
-	matched, _ := normalise(inProcess.Data).(map[string]any)
-	if rows, _ := matched["rows"].([]any); len(rows) != 1 || matched["total"] != float64(1) {
-		t.Fatalf("query matched %#v of 2 seeded rows, want total 1 and one row", matched)
-	}
-	if canonical, route := core.Classify("commands", "ls"); canonical != "commands" || route != core.RouteDaemon {
-		t.Fatalf("route=%q/%v", canonical, route)
-	}
 }
 
 type dispatcherFunc func(context.Context, daemon.WorktreeScope, core.Request) core.Response
@@ -253,7 +146,7 @@ func TestConcurrentAutoStartClientsAllObserveWinner(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			dispatcher := &daemonDispatcher{paths: base.paths, startWait: time.Second, lockWait: time.Second, exchange: exchange, spawn: spawn}
+			dispatcher := &daemonDispatcher{paths: base.paths, startWait: testdeadline.Wait(time.Second), lockWait: testdeadline.Wait(time.Second), exchange: exchange, spawn: spawn}
 			response, err := dispatcher.exchangeOrStart(context.Background(), daemon.RequestFrame{Proto: daemon.ProtocolVersion})
 			if err != nil || !response.OK {
 				errorsCh <- fmt.Errorf("response=%+v err=%v", response, err)
@@ -555,7 +448,7 @@ func TestComputeGitContextStoreOpReplacesAnOlderProtocolDaemon(t *testing.T) {
 	}
 }
 
-func TestRunGitContextStampingUsesLaunchWorktreeAndSkipsStoreFreeRuns(t *testing.T) {
+func TestGitContextStampingUsesWorktreeAndSkipsReadVerbs(t *testing.T) {
 	root := t.TempDir()
 	if err := exec.Command("git", "init", "-q", root).Run(); err != nil {
 		t.Fatal(err)
@@ -576,10 +469,10 @@ func TestRunGitContextStampingUsesLaunchWorktreeAndSkipsStoreFreeRuns(t *testing
 		t.Fatal(err)
 	}
 	scope := daemon.WorktreeScope{Root: root, CommonDir: filepath.Join(root, ".git"), GitDir: filepath.Join(root, ".git"), WorktreeID: "main"}
-	inGit := core.Request{Verb: "run", Args: map[string]any{"tool": "codex"}}
+	inGit := core.Request{Verb: "rant", Args: map[string]any{"subverb": "capture", "text": "slow"}}
 	stampGitContext(scope, &inGit)
 	if inGit.GitContext == nil || inGit.GitContext.HeadHash.Status != gitcontext.StatusValue || inGit.GitContext.HeadHash.Value != strings.TrimSpace(string(wantHead)) {
-		t.Fatalf("in-git launch context=%#v want HEAD=%q", inGit.GitContext, strings.TrimSpace(string(wantHead)))
+		t.Fatalf("in-git context=%#v want HEAD=%q", inGit.GitContext, strings.TrimSpace(string(wantHead)))
 	}
 
 	outsideRoot := t.TempDir()
@@ -587,16 +480,16 @@ func TestRunGitContextStampingUsesLaunchWorktreeAndSkipsStoreFreeRuns(t *testing
 	if err := os.MkdirAll(filepath.Join(outsideGit, "HEAD"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	outside := core.Request{Verb: "run", Args: map[string]any{"tool": "codex"}}
+	outside := core.Request{Verb: "rant", Args: map[string]any{"subverb": "capture", "text": "slow"}}
 	stampGitContext(daemon.WorktreeScope{Root: outsideRoot, CommonDir: outsideGit, GitDir: outsideGit, WorktreeID: "outside"}, &outside)
 	if outside.GitContext == nil || outside.GitContext.HeadHash.Status != gitcontext.StatusUnevaluated || outside.GitContext.HeadHash.Value != "" {
-		t.Fatalf("outside-git launch context=%#v", outside.GitContext)
+		t.Fatalf("outside-git context=%#v", outside.GitContext)
 	}
 
-	storeFree := core.Request{Verb: "run", Args: map[string]any{}}
-	stampGitContext(daemon.WorktreeScope{}, &storeFree)
-	if storeFree.GitContext != nil {
-		t.Fatalf("store-free run invoked resolver: %#v", storeFree.GitContext)
+	readOnly := core.Request{Verb: "rant", Args: map[string]any{"subverb": "ls"}}
+	stampGitContext(daemon.WorktreeScope{}, &readOnly)
+	if readOnly.GitContext != nil {
+		t.Fatalf("rant ls invoked resolver: %#v", readOnly.GitContext)
 	}
 }
 
@@ -633,11 +526,6 @@ func TestStoreFreeCarvedDispatchUsesEnsureScopeWithoutOpeningClientStore(t *test
 		return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
 	}
 	requests := []core.Request{
-		{Verb: "run", Args: map[string]any{"argv": []string{"/bin/true"}, "no_admit": true}},
-		{Verb: "run-kill", Args: map[string]any{"run_id": "RUN-missing"}},
-		{Verb: "run-log", Args: map[string]any{"run_id": "RUN-missing"}},
-		{Verb: "show", Args: map[string]any{"selector": "RUN-missing"}},
-		{Verb: "get", Args: map[string]any{"selector": "RUN-missing"}},
 		{Verb: "git", Args: map[string]any{"subverb": "invalid"}},
 	}
 	for _, request := range requests {
@@ -657,15 +545,8 @@ func TestStoreFreeCarvedDispatchUsesEnsureScopeWithoutOpeningClientStore(t *test
 	}
 }
 
-func TestStoreTouchingCarvedDispatchUsesReadOnlyClientAndRelaysCommandWrite(t *testing.T) {
+func TestStoreTouchingCarvedDispatchUsesReadOnlyClientAndRelaysWrite(t *testing.T) {
 	dispatcher, scope, stateHome := storeFreeDispatcherFixture(t)
-	var wiringObserved bool
-	dispatcher.afterRelayWiring = func(storeRunner, supervisorLeaseReader bool) {
-		wiringObserved = true
-		if !storeRunner || !supervisorLeaseReader {
-			t.Fatalf("relay wiring store_runner=%v supervisor_lease_reader=%v", storeRunner, supervisorLeaseReader)
-		}
-	}
 	db, err := store.OpenDB(dispatcher.paths.DBPath, dispatcher.paths.RegistryPath)
 	if err != nil {
 		t.Fatal(err)
@@ -687,8 +568,8 @@ func TestStoreTouchingCarvedDispatchUsesReadOnlyClientAndRelaysCommandWrite(t *t
 				t.Fatal(scopeErr)
 			}
 			return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
-		case "add-command-event":
-			data, marshalErr := json.Marshal(validCommandEventAddResult("CMD-relayed"))
+		case "check":
+			data, marshalErr := json.Marshal(validCheckReport())
 			if marshalErr != nil {
 				t.Fatal(marshalErr)
 			}
@@ -698,21 +579,12 @@ func TestStoreTouchingCarvedDispatchUsesReadOnlyClientAndRelaysCommandWrite(t *t
 			return daemon.ResponseFrame{}, nil
 		}
 	}
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "time", Args: map[string]any{
-		"argv": []string{"/bin/true"}, "no_prefix": true,
-	}})
-	if !response.OK || len(ops) != 2 || ops[0] != "ensure-scope" || ops[1] != "add-command-event" {
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "check", Args: map[string]any{}})
+	if !response.OK || len(ops) != 2 || ops[0] != "ensure-scope" || ops[1] != "check" {
 		t.Fatalf("response=%+v ops=%v", response, ops)
 	}
 	if view == nil {
 		t.Fatal("daemon scope was not established")
-	}
-	if !wiringObserved {
-		t.Fatal("store-touching branch did not complete relay runner wiring")
-	}
-	rows, err := view.ListCommandEvents("")
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("foreground client wrote command rows=%+v err=%v", rows, err)
 	}
 	registry, err := os.ReadFile(filepath.Join(stateHome, "aira", "registry.jsonl"))
 	if err != nil {
@@ -728,15 +600,11 @@ func TestEnsureScopeFailurePreventsStoreFreeVerbExecution(t *testing.T) {
 	dispatcher.storeOpExchange = func(context.Context, string, daemon.StoreOpFrame) (daemon.ResponseFrame, error) {
 		return daemon.ResponseFrame{Code: "E_PREFIX_OWNERSHIP_CONFLICT", Error: "E_PREFIX_OWNERSHIP_CONFLICT: SHARED owned by another project", Exit: 1}, nil
 	}
-	marker := filepath.Join(scope.Root, "must-not-run")
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "run", Args: map[string]any{
-		"argv": []string{"/bin/sh", "-c", "touch must-not-run"}, "no_admit": true,
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "git", Args: map[string]any{
+		"subverb": "ls-remote", "remote": "origin",
 	}})
 	if response.Code != "E_PREFIX_OWNERSHIP_CONFLICT" || response.Exit != 1 {
 		t.Fatalf("ownership response = %+v", response)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("verb ran after failed ensure-scope: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(stateHome, "aira", "state.db")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed ensure-scope opened client store: %v", err)
@@ -768,15 +636,11 @@ func TestStoreFreeDispatchFailsClosedWhenConfigChangesDuringHandshake(t *testing
 		}
 		return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
 	}
-	marker := filepath.Join(originalScope.Root, "must-not-run")
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "run", Args: map[string]any{
-		"argv": []string{"/usr/bin/touch", marker}, "no_admit": true,
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "git", Args: map[string]any{
+		"subverb": "ls-remote", "remote": "origin",
 	}})
 	if response.Code != daemon.CodeProjectInvalid || !strings.HasPrefix(response.Error, daemon.CodeProjectInvalid+":") {
 		t.Fatalf("snapshot mismatch response = %+v", response)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("store-free command executed after project snapshot diverged: %v", err)
 	}
 }
 
@@ -792,7 +656,7 @@ func TestEnsureScopeFrameReplacesOlderProtocolDaemon(t *testing.T) {
 		}
 		return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
 	}
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "show", Args: map[string]any{"selector": "RUN-missing"}})
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "git", Args: map[string]any{"subverb": "invalid"}})
 	if response.Code == daemon.CodeProtocol || exchanges.Load() != 2 {
 		t.Fatalf("response=%+v exchanges=%d", response, exchanges.Load())
 	}
@@ -883,18 +747,14 @@ func TestStoreTouchingEnsureScopeReplacesProtoThreeBeforeRelayOp(t *testing.T) {
 			}
 			return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
 		default:
-			if frame.Op != "add-command-event" {
+			if frame.Op != "reconcile" {
 				t.Fatalf("relay op after replacement=%q", frame.Op)
 			}
-			data, marshalErr := json.Marshal(validCommandEventAddResult("CMD-relayed"))
-			if marshalErr != nil {
-				t.Fatal(marshalErr)
-			}
-			return daemon.ResponseFrame{OK: true, Code: "OK", Data: data}, nil
+			return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
 		}
 	}
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "time", Args: map[string]any{"argv": []string{"/bin/true"}, "no_prefix": true}})
-	if !response.OK || exchanges.Load() != 3 || strings.Join(ops, ",") != "ensure-scope,ensure-scope,add-command-event" {
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "reconcile", Args: map[string]any{}})
+	if !response.OK || exchanges.Load() != 3 || strings.Join(ops, ",") != "ensure-scope,ensure-scope,reconcile" {
 		t.Fatalf("response=%+v exchanges=%d ops=%v", response, exchanges.Load(), ops)
 	}
 	select {
@@ -906,18 +766,14 @@ func TestStoreTouchingEnsureScopeReplacesProtoThreeBeforeRelayOp(t *testing.T) {
 
 func TestStoreTouchingEnsureScopeConflictPreventsExecution(t *testing.T) {
 	dispatcher, scope, _ := storeFreeDispatcherFixture(t)
-	dispatcher.storeOpExchange = func(context.Context, string, daemon.StoreOpFrame) (daemon.ResponseFrame, error) {
+	var ops []string
+	dispatcher.storeOpExchange = func(_ context.Context, _ string, frame daemon.StoreOpFrame) (daemon.ResponseFrame, error) {
+		ops = append(ops, frame.Op)
 		return daemon.ResponseFrame{Code: "E_PREFIX_OWNERSHIP_CONFLICT", Error: "E_PREFIX_OWNERSHIP_CONFLICT: owned by another project", Exit: 1}, nil
 	}
-	marker := filepath.Join(scope.Root, "must-not-run")
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "time", Args: map[string]any{
-		"argv": []string{"/usr/bin/touch", marker}, "no_prefix": true,
-	}})
-	if response.Code != "E_PREFIX_OWNERSHIP_CONFLICT" || response.Exit != 1 {
-		t.Fatalf("response=%+v", response)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("time ran after ensure-scope conflict: %v", err)
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "reconcile", Args: map[string]any{}})
+	if response.Code != "E_PREFIX_OWNERSHIP_CONFLICT" || response.Exit != 1 || strings.Join(ops, ",") != "ensure-scope" {
+		t.Fatalf("response=%+v ops=%v", response, ops)
 	}
 }
 
@@ -966,7 +822,7 @@ func startCommandDaemon(t *testing.T, server *daemon.Server) {
 	case <-ready:
 	case err := <-done:
 		t.Fatalf("daemon exited before ready: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-testdeadline.After(5 * time.Second):
 		t.Fatal("daemon did not become ready")
 	}
 	t.Cleanup(func() {
@@ -976,7 +832,7 @@ func startCommandDaemon(t *testing.T, server *daemon.Server) {
 			if err != nil {
 				t.Errorf("daemon shutdown: %v", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-testdeadline.After(5 * time.Second):
 			t.Error("daemon did not stop")
 		}
 	})
@@ -1374,52 +1230,14 @@ func TestStoreFreeRealCLIRegistersOnlyThroughDaemon(t *testing.T) {
 		return response
 	}
 
-	if response := invoke(1, "show", "RUN-missing"); response.Code != "E_RUN_NOT_FOUND" {
-		t.Fatalf("missing run response = %+v", response)
+	if response := invoke(1, "git", "ls-remote", "no-such-remote"); response.Code != "E_GIT_REMOTE_UNRESOLVED" {
+		t.Fatalf("git ls-remote response = %+v", response)
 	}
-	runResponse := invoke(2, "run", "--no-admit", "--merge", "--", "/bin/true")
-	if runResponse.Code == "E_RUN_SCOPE_UNAVAILABLE" {
-		t.Skipf("real CLI runner requires delegated writable cgroup-v2: %s", runResponse.Error)
-	}
-	if !runResponse.OK {
-		t.Fatalf("run response = %+v", runResponse)
-	}
-	data, ok := runResponse.Data.(map[string]any)
-	if !ok {
-		t.Fatalf("run data type = %T", runResponse.Data)
-	}
-	runID, _ := data["id"].(string)
-	if runID == "" {
-		t.Fatalf("run data = %#v", data)
-	}
-	if response := invoke(3, "show", runID); !response.OK {
-		t.Fatalf("show response = %+v", response)
-	}
-	if response := invoke(4, "run-log", runID, "--full"); !response.OK {
-		t.Fatalf("run-log response = %+v", response)
-	}
-	_ = invoke(5, "run-kill", runID)
 }
 
 func TestD7bRealCLIStoreTouchingVerbsRelayThroughDaemon(t *testing.T) {
 	root := t.TempDir()
 	gitInit(t, root)
-	if err := os.WriteFile(filepath.Join(root, "tracked.txt"), []byte("launch\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, argv := range [][]string{
-		{"git", "-C", root, "add", "tracked.txt"},
-		{"git", "-C", root, "-c", "user.name=Terra", "-c", "user.email=terra@example.test", "commit", "-qm", "launch"},
-	} {
-		if output, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
-			t.Fatalf("%v: %v: %s", argv, err, output)
-		}
-	}
-	headBytes, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	head := strings.TrimSpace(string(headBytes))
 	if err := os.MkdirAll(filepath.Join(root, ".aira"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1441,84 +1259,25 @@ func TestD7bRealCLIStoreTouchingVerbsRelayThroughDaemon(t *testing.T) {
 		exit := runWithInput(append([]string{argv[0], "--json"}, argv[1:]...), &stdout, &stderr, strings.NewReader(""))
 		return exit, stdout.String(), stderr.String()
 	}
-	if exit, stdout, stderr := invoke("time", "--no-prefix", "--", "/bin/true"); exit != 0 {
-		t.Fatalf("time exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
-	}
-	// `run` creates its cgroup scope under this process's own cgroup. Where the
-	// test user cannot create a child there (GitHub's hosted runner puts the job
-	// in a root-owned system.slice service), the run legs can only be refused, so
-	// they assert that refusal and the rows they would have written go unchecked;
-	// every other leg still runs. The probe is a bare mkdir that runs no AIRA
-	// code, so a broken run path cannot select the refused mode.
-	scopeErr := cgrouptest.CurrentCgroupChildError()
-	if scopeErr != nil {
-		if os.Getenv("AIRA_REAL_CGROUP") == "1" {
-			t.Fatalf("AIRA_REAL_CGROUP=1 but no child cgroup can be created here: %v", scopeErr)
-		}
-		t.Logf("run legs check only the refusal: no child cgroup can be created here: %v", scopeErr)
-	}
-	runLeg := func(name string, argv ...string) {
-		t.Helper()
-		exit, stdout, stderr := invoke(argv...)
-		if scopeErr == nil {
-			if exit != 0 {
-				t.Fatalf("%s exit=%d stdout=%q stderr=%q", name, exit, stdout, stderr)
-			}
-			return
-		}
-		if exit == 0 || !strings.Contains(stdout, `"code":"E_RUN_SCOPE_UNAVAILABLE"`) {
-			t.Fatalf("%s with no creatable cgroup: exit=%d stdout=%q stderr=%q, want E_RUN_SCOPE_UNAVAILABLE", name, exit, stdout, stderr)
-		}
-	}
-	reportScript := `printf '%s\n' '{"Action":"run","Package":"pkg","Test":"TestOne"}' '{"Action":"pass","Package":"pkg","Test":"TestOne","Elapsed":0.1}' '{"Action":"pass","Package":"pkg","Elapsed":0.1}'`
-	runLeg("run --report", "run", "--no-admit", "--report", "go-json", "--suite", "unit", "--shard", "1/1", "--", "/bin/sh", "-c", reportScript)
-	runLeg("run --tool", "run", "--no-admit", "--tool", "codex", "--", "/bin/true")
-	if exit, stdout, stderr := invoke("spend", "ls"); exit != 0 || (scopeErr == nil && (!strings.Contains(stdout, head) || !strings.Contains(stdout, `"git_context"`))) {
-		t.Fatalf("spend ls exit=%d stdout=%q stderr=%q want head=%q", exit, stdout, stderr, head)
-	}
 	if exit, stdout, stderr := invoke("reconcile"); exit != 0 {
 		t.Fatalf("reconcile exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
-	if exit, stdout, _ := invoke("gate", "run", "missing"); exit == 0 || !strings.Contains(stdout, "E_NOT_FOUND") {
-		t.Fatalf("gate run missing exit=%d stdout=%q", exit, stdout)
+	if exit, stdout, stderr := invoke("check"); exit == 4 {
+		t.Fatalf("check exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
-	db, err := sql.Open("sqlite", paths.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	wantRows := map[string]int{"command_events": 1}
-	if scopeErr == nil {
-		wantRows["test_reports"], wantRows["compute_events"] = 1, 1
-	}
-	for table, wantAtLeast := range wantRows {
-		var count int
-		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		if count < wantAtLeast {
-			t.Fatalf("%s rows=%d want at least %d", table, count, wantAtLeast)
-		}
-	}
-	if scopeErr == nil {
-		var storedHead, storedStatus string
-		if err := db.QueryRow(`SELECT head_hash,head_hash_status FROM compute_events ORDER BY at_seq DESC LIMIT 1`).Scan(&storedHead, &storedStatus); err != nil {
-			t.Fatal(err)
-		}
-		if storedHead != head || storedStatus != "value" {
-			t.Fatalf("persisted compute head=(%q,%q) want=(%q,value)", storedHead, storedStatus, head)
-		}
+	if exit, stdout, stderr := invoke("spend", "ls"); exit != 0 {
+		t.Fatalf("spend ls exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
 	registry, err := os.ReadFile(paths.RegistryPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Five store-touching carved verbs each do one ensure-scope handshake (time,
-	// run --report, run --tool, reconcile, gate run); `spend ls` is routed (no
-	// handshake). More than five would mean a writable client open added a
-	// registration — the D7b invariant this guards.
-	if lines := strings.Count(strings.TrimSpace(string(registry)), "\n") + 1; lines != 5 {
-		t.Fatalf("registry lines=%d want exactly five daemon handshakes; a writable client open would add registrations", lines)
+	// Two store-touching carved verbs each do one ensure-scope handshake
+	// (reconcile, check); `spend ls` is routed (no handshake). More than two
+	// would mean a writable client open added a registration — the D7b invariant
+	// this guards.
+	if lines := strings.Count(strings.TrimSpace(string(registry)), "\n") + 1; lines != 2 {
+		t.Fatalf("registry lines=%d want exactly two daemon handshakes; a writable client open would add registrations", lines)
 	}
 }
 

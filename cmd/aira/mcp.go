@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +14,6 @@ import (
 	"aira/internal/buildid"
 	"aira/internal/codes"
 	"aira/internal/core"
-	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -29,7 +27,7 @@ const mcpServerInstructions = "AIRA coordinates AI coding agents on this machine
 	"1. Confine heavy commands. Run every memory-heavy shell command (builds, test suites, data loads, dev servers, long jobs) under `aira confine -- <cmd>` so a runaway dies in its own memory slice instead of OOM-killing the machine. This works in any directory and needs no project. `aira confine` (and `aira drain`) are shell CLI verbs only: this MCP server has no tool that launches a confined job, only `aira_confine_list`, `_kill`, `_front`, `_resize`, `_log`, `_input` and `_budget`. A confined job has no graceful shutdown: stop one by killing your own `aira confine` process (it kills its own scope); never stop the shared `aira.slice`. " + core.ConfinePrioritySummary + ". " + core.ConfineSmallLaneSummary + "\n\n" +
 	"2. Build only tickets `aira ready` reports as `ready:true`. `aira ready` is the single source of truth for what may be started now: it withholds that verdict from held tickets, non-workable statuses, tickets with an unresolved blocked-by prerequisite, and tickets carrying a failing or unevaluated finding. Never start a ticket `aira ready` does not report `ready:true`, even if you can see it in `aira list` (`aira list` rows carry no readiness; only `aira ready` rows do, so read its `ready` field) — being visible is not an invitation to build it.\n\n" +
 	"To capture a backlog item WITHOUT any agent building it, hold it: `aira create <title> --hold` (or `aira set <id> hold=true`). A held ticket is recorded but stays out of `aira ready` until the hold is cleared. When the owner says \"backlog this\" or \"not now\", create it held and stop — do not plan or build it. Never clear a hold on your own initiative: clear it with `aira set <id> hold=false` only when the owner says that specific ticket should start. Track a ticket's target release with milestone: `aira set <id> milestone=<release>` (or `aira create ... --milestone <release>`) — a label only, it never gates building; `hold` does. Review a release with `aira list milestone:<release>` and the backlog with `aira list hold:true`.\n\n" +
-	"Coordination verbs (tickets, ready, gates, runs, telemetry, review, worktree register/audit — all implemented) work only in a project initialized with `aira init`, and return `E_NOT_PROJECT` or `E_CONFIG_MISSING` elsewhere; `aira confine` is machine-wide and always available. In MCP, `aira set` is reached through `aira_transition` (operation `set`). AIRA is local to this one machine: it is not a cloud or remote executor (there is no `aira cloud`), not a secrets broker, and it makes no judgements — a fact it cannot establish is reported `unevaluated`, which is neither a pass nor zero."
+	"Coordination verbs (tickets, ready, telemetry, review, worktree register/audit — all implemented) work only in a project initialized with `aira init`, and return `E_NOT_PROJECT` or `E_CONFIG_MISSING` elsewhere; `aira confine` is machine-wide and always available. In MCP, `aira set` is reached through `aira_transition` (operation `set`). AIRA is local to this one machine: it is not a cloud or remote executor (there is no `aira cloud`), not a secrets broker, and it makes no judgements — a fact it cannot establish is reported `unevaluated`, which is neither a pass nor zero."
 
 type mcpProvider func(context.Context, core.Request) (*core.Core, func(), error)
 
@@ -224,10 +222,6 @@ func makeToolBinding(name string, descriptors []core.DispatchDescriptor) mcpTool
 			property.Type = "string"
 		}
 		properties[arg.Name] = property
-		if descriptors[0].Name == "run-input" && arg.Name == "data" {
-			property.MaxLength = base64.StdEncoding.EncodedLen(runner.MaxRunInputFrameBytes)
-			properties[arg.Name] = property
-		}
 	}
 	// The scope override is a FACE argument, not a dispatch-table one: it names
 	// the directory this call's project/worktree is discovered from, which the
@@ -279,7 +273,7 @@ func makeMCPOperation(descriptor core.DispatchDescriptor, operation string) mcpO
 	operationArgs := map[string]bool{}
 	operationRequired := map[string]bool{}
 	// A declared operation restricts the arguments even when it declares none
-	// (gate ls, gate check, lease ls, insights ls): without this an operation
+	// (lease ls, insights ls): without this an operation
 	// with no Args fell back to the verb's whole ArgSpec list and accepted every
 	// argument, the same accept-and-discard as an undeclared option on the CLI.
 	operationDeclared := false
@@ -504,9 +498,6 @@ func decodeMCPRequest(binding mcpToolBinding, values map[string]json.RawMessage)
 			}
 			continue
 		}
-		if string(raw) == "null" && !arg.Required && (bindingOperation.descriptor.Name == "run" || bindingOperation.descriptor.Name == "run-log") {
-			continue
-		}
 		if string(raw) == "null" && !arg.Required && bindingOperation.descriptor.Name == "rant" && arg.Kind == core.ArgKindStringList {
 			args[arg.Name] = []string(nil)
 			continue
@@ -528,85 +519,6 @@ func decodeMCPRequest(binding mcpToolBinding, values map[string]json.RawMessage)
 		// canonical add request, even when it is empty.
 		if _, present := args["requirement"]; !present {
 			args["requirement"] = ""
-		}
-	}
-	// Optional runner fields have explicit zero values in the canonical core
-	// request, matching the CLI adapter and making face parity structural.
-	switch bindingOperation.descriptor.Name {
-	case "run":
-		// nil preserves the configured project prefix; an argv array supplied
-		// by the caller remains an explicit per-run override.
-		if _, ok := args["prefix"]; !ok {
-			args["prefix"] = []string(nil)
-		}
-		if _, ok := args["env"]; !ok {
-			args["env"] = []string{}
-		}
-		if _, ok := args["cwd"]; !ok {
-			args["cwd"] = ""
-		}
-		if _, ok := args["merge"]; !ok {
-			args["merge"] = false
-		}
-		if _, ok := args["realtime"]; !ok {
-			args["realtime"] = false
-		}
-		if _, ok := args["pty"]; !ok {
-			args["pty"] = false
-		}
-		if _, ok := args["detach"]; !ok {
-			args["detach"] = false
-		}
-		if _, ok := args["stdin_connect"]; !ok {
-			args["stdin_connect"] = false
-		}
-		if _, ok := args["follow"]; !ok {
-			args["follow"] = false
-		}
-		if _, ok := args["stdin"]; !ok {
-			args["stdin"] = ""
-		}
-		if _, ok := args["no_stdin"]; !ok {
-			args["no_stdin"] = false
-		}
-		if _, ok := args["store_stdin"]; !ok {
-			args["store_stdin"] = false
-		}
-		if _, ok := args["no_admit"]; !ok {
-			args["no_admit"] = false
-		}
-		if _, ok := args["timeout"]; !ok {
-			args["timeout"] = ""
-		}
-		if _, ok := args["cpu_timeout"]; !ok {
-			args["cpu_timeout"] = ""
-		}
-		for _, name := range []string{"ticket", "phase", "label", "tool", "report", "report_stream", "suite", "shard", "retry", "usage", "provider"} {
-			if _, ok := args[name]; !ok {
-				args[name] = ""
-			}
-		}
-		if _, ok := args["config_env"]; !ok {
-			args["config_env"] = []string{}
-		}
-		if _, ok := args["strict_wiring"]; !ok {
-			args["strict_wiring"] = false
-		}
-	case "run-log":
-		if _, ok := args["stream"]; !ok {
-			args["stream"] = ""
-		}
-		if _, ok := args["follow"]; !ok {
-			args["follow"] = false
-		}
-		if _, ok := args["from"]; !ok {
-			args["from"] = ""
-		}
-		if _, ok := args["tail"]; !ok {
-			args["tail"] = ""
-		}
-		if _, ok := args["full"]; !ok {
-			args["full"] = false
 		}
 	}
 	return core.Request{Verb: bindingOperation.descriptor.Name, Args: args}, scopeDir, nil

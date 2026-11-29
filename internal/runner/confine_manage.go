@@ -457,6 +457,25 @@ func applyConfineScopeCharge(scopes []ConfineRecord, values map[string]int64, fa
 	}
 }
 
+func appendUnique(values []string, additions ...string) []string {
+	for _, addition := range additions {
+		if addition == "" {
+			continue
+		}
+		found := false
+		for _, existing := range values {
+			if existing == addition {
+				found = true
+				break
+			}
+		}
+		if !found {
+			values = append(values, addition)
+		}
+	}
+	return values
+}
+
 // ConfineVRAMFacet is the UnevaluatedFields name for an unestablished per-scope
 // VRAM reservation (AIRA-269), spelled once so producer and consumers cannot drift.
 const ConfineVRAMFacet = "vram"
@@ -753,12 +772,13 @@ type ConfineSliceReserve struct {
 	// resize, a daemon restart re-booking pins); the lane is then shut until it
 	// falls. LaneWait and HeldByHead are the AIRA-24 probe's own waiter's
 	// last-pass diagnoses (see ConfineRecord). Diagnosis only.
-	LaneCapacityBytes int64  `json:"lane_capacity_bytes,omitempty"`
-	LaneJobMaxBytes   int64  `json:"lane_job_max_bytes,omitempty"`
-	LaneUsedBytes     int64  `json:"lane_used_bytes,omitempty"`
-	LaneJobs          int    `json:"lane_jobs,omitempty"`
-	LaneWait          string `json:"lane_wait,omitempty"`
-	HeldByHead        bool   `json:"held_by_head,omitempty"`
+	LaneCapacityBytes          int64  `json:"lane_capacity_bytes,omitempty"`
+	LaneEffectiveCapacityBytes int64  `json:"lane_effective_capacity_bytes,omitempty"`
+	LaneJobMaxBytes            int64  `json:"lane_job_max_bytes,omitempty"`
+	LaneUsedBytes              int64  `json:"lane_used_bytes,omitempty"`
+	LaneJobs                   int    `json:"lane_jobs,omitempty"`
+	LaneWait                   string `json:"lane_wait,omitempty"`
+	HeldByHead                 bool   `json:"held_by_head,omitempty"`
 	// AIRA-370. BlockedBy is the AIRA-24 probe's own waiter's diagnosis (see
 	// ConfineRecord.BlockedBy), lane on or off; absent for every caller that
 	// named no queued scope id.

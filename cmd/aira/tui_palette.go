@@ -96,9 +96,6 @@ func buildPalette(descriptors []core.DispatchDescriptor) []paletteEntry {
 			}
 			entry := paletteEntry{Verb: descriptor.Name, Summary: descriptor.Summary, Safety: descriptor.Safety, Destructive: descriptor.Destructive}
 			for _, arg := range descriptor.Args {
-				if descriptor.Name == "run-log" && arg.Name == "follow" {
-					continue
-				}
 				entry.Args = append(entry.Args, paletteArg{Spec: arg, Required: arg.Required})
 			}
 			entries = append(entries, entry)
@@ -201,9 +198,6 @@ func parsePaletteRequest(entry paletteEntry, values map[string]string) (core.Req
 		default:
 			args[arg.Spec.Name] = raw
 		}
-	}
-	if entry.Verb == "run-log" {
-		args["follow"] = false
 	}
 	request := core.Request{Verb: entry.Verb, Args: args}
 	if _, route := core.ClassifyRequest(request); route != core.RouteDaemon {

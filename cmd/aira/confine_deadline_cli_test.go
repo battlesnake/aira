@@ -136,6 +136,8 @@ func TestAIRA138ConfineFaceParity(t *testing.T) {
 			// AIRA-340. An enumerated option (--priority) takes one of its own
 			// declared values.
 			argv = append(argv, arg.Enum[0])
+		case arg.Name == "cpus":
+			argv = append(argv, "4")
 		case arg.Kind != core.ArgKindBool:
 			argv = append(argv, "1m")
 		}

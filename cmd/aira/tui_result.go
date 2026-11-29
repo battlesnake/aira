@@ -63,9 +63,8 @@ func replyError(response core.Response) string {
 }
 
 // replyText is head, then one line per field the reply carries that an
-// operator reads, then one line per entry of its result and finding lists (a
-// gate check's Results, a check's findings: where a verdict's reason is), then
-// its warnings.
+// operator reads, then one line per entry of its finding lists (where a check
+// verdict's reason is), then its warnings.
 func replyText(head string, data json.RawMessage, warnings []string) string {
 	lines := []string{head}
 	var fields map[string]json.RawMessage
@@ -104,12 +103,12 @@ func replyText(head string, data json.RawMessage, warnings []string) string {
 // are counted, and Details (`d`) has them all.
 const replyEntryLimit = 5
 
-// replyEntries is one `• ` line per entry of the reply's result and finding
-// lists, those that are not a pass first (they carry a verdict's reason), at
-// most replyEntryLimit of them, then how many more there are.
+// replyEntries is one `• ` line per entry of the reply's finding lists, those
+// that are not a pass first (they carry a verdict's reason), at most
+// replyEntryLimit of them, then how many more there are.
 func replyEntries(fields map[string]json.RawMessage) []string {
 	var reasons, passes []string
-	for _, list := range []string{"results", "findings", "unevaluated_findings", "warnings"} {
+	for _, list := range []string{"findings", "unevaluated_findings", "warnings"} {
 		var entries []map[string]json.RawMessage
 		if json.Unmarshal(replyField(fields, list), &entries) != nil {
 			continue
@@ -135,8 +134,8 @@ func replyEntries(fields map[string]json.RawMessage) []string {
 	return append(all[:replyEntryLimit:replyEntryLimit], fmt.Sprintf("• … and %d more (d shows them)", len(all)-replyEntryLimit))
 }
 
-// replyEntry is one result or finding: what it is about, then its verdict,
-// code, message and refusing bindings, each only when the entry carries it.
+// replyEntry is one finding: what it is about, then its verdict, code, and
+// message, each only when the entry carries it.
 func replyEntry(entry map[string]json.RawMessage) string {
 	var parts []string
 	for _, key := range []string{"verdict", "code", "message"} {
@@ -144,15 +143,9 @@ func replyEntry(entry map[string]json.RawMessage) string {
 			parts = append(parts, value)
 		}
 	}
-	var mismatch []string
-	if json.Unmarshal(replyField(entry, "mismatch"), &mismatch) == nil && len(mismatch) > 0 {
-		parts = append(parts, "(does not match: "+strings.Join(mismatch, ", ")+")")
-	}
 	line := strings.Join(parts, " ")
-	for _, key := range []string{"gateid", "subject"} {
-		if about := replyString(entry, key); about != "" && line != "" {
-			return about + ": " + line
-		}
+	if about := replyString(entry, "subject"); about != "" && line != "" {
+		return about + ": " + line
 	}
 	return line
 }

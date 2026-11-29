@@ -727,12 +727,7 @@ func (s *Server) reap(ctx context.Context, view *store.Store) (int, error) {
 	if s.reapScope != nil {
 		return s.reapScope(ctx, view)
 	}
-	tickets, err := view.ReapExpiredLeases(ctx)
-	if err != nil {
-		return tickets, err
-	}
-	supervisors, err := view.ReapExpiredSupervisorLeases(ctx)
-	return tickets + supervisors, err
+	return view.ReapExpiredLeases(ctx)
 }
 
 func (s *Server) runReaper(ctx context.Context, interval time.Duration) {
@@ -748,6 +743,7 @@ func (s *Server) runReaper(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 		}
+		s.pruneConfineTables(ctx)
 		byProject := s.readyProjectViewsForUse()
 		for projectID, view := range byProject {
 			if ctx.Err() != nil {
@@ -948,11 +944,25 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		wrote = s.reply(conn, responseFrame(s.confineReport(request.Request.Args)))
 		return
 	}
+	if verb == "confine-run" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		wrote = s.reply(conn, responseFrame(s.confineRun(request.Request.Args)))
+		return
+	}
 	if verb == "confine-budget" {
 		if s.OnRequest != nil {
 			s.OnRequest(request.Scope, request.Request)
 		}
 		wrote = s.reply(conn, responseFrame(s.confineBudget(request.Request.Args)))
+		return
+	}
+	if verb == "confine-stats" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		wrote = s.reply(conn, responseFrame(s.confineStats(request.Request.Args)))
 		return
 	}
 	if verb == "confine-list" || verb == "confine-kill" || verb == "confine-front" || verb == "confine-resize" || verb == "confine-session-tier" {
@@ -1018,13 +1028,6 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 			return
 		}
 		defer release()
-	}
-	if isSupervisorLeaseVerb(verb) {
-		if s.OnRequest != nil {
-			s.OnRequest(request.Scope, request.Request)
-		}
-		wrote = s.reply(conn, responseFrame(s.supervisorLeaseRequest(ctx, conn, request.Scope, verb, request.Request.Args)))
-		return
 	}
 	if _, route := core.ClassifyRequest(request.Request); route == core.RouteClient {
 		wrote = s.reply(conn, errorFrame(CodeProtocol, CodeProtocol+": client-only operation cannot run in daemon"))

@@ -878,6 +878,7 @@ var topBlockedWords = map[string]string{
 	runner.ConfineBlockedRAM:           "ram",
 	runner.ConfineBlockedCeilingCut:    "ceiling cut",
 	runner.ConfineBlockedCPU:           "cpu slots",
+	runner.ConfineBlockedFastFloor:     "fast floor",
 	runner.ConfineBlockedVRAM:          "vram",
 }
 
@@ -943,16 +944,20 @@ func topLaneLine(reserve *runner.ConfineSliceReserve) string {
 	if reserve.LaneJobMaxBytes > 0 {
 		each = ", max " + runner.FormatConfineMegabytes(reserve.LaneJobMaxBytes) + " each"
 	}
-	capacity := runner.FormatConfineMegabytes(reserve.LaneCapacityBytes)
 	if !reserve.GrantedEstablished {
-		return "small-job lane use unevaluated, " + capacity + each
+		return "small-job lane use unevaluated, " + runner.FormatConfineMegabytes(reserve.LaneCapacityBytes) + each
 	}
+	shownCap := reserve.LaneCapacityBytes
+	if reserve.LaneUsedBytes > reserve.LaneCapacityBytes && reserve.LaneEffectiveCapacityBytes >= reserve.LaneUsedBytes {
+		shownCap = reserve.LaneEffectiveCapacityBytes
+	}
+	effectiveCap := max(reserve.LaneCapacityBytes, reserve.LaneEffectiveCapacityBytes)
 	state := ""
-	if reserve.LaneUsedBytes > reserve.LaneCapacityBytes {
+	if reserve.LaneUsedBytes > effectiveCap {
 		state = "OVER, shut: "
 	}
 	return fmt.Sprintf("small-job lane %s%s/%s, %d %s%s", state,
-		runner.FormatConfineMegabytes(reserve.LaneUsedBytes), capacity,
+		runner.FormatConfineMegabytes(reserve.LaneUsedBytes), runner.FormatConfineMegabytes(shownCap),
 		reserve.LaneJobs, confinePlural(reserve.LaneJobs, "job", "jobs"), each)
 }
 

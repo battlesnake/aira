@@ -63,9 +63,9 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	//
 	// A bound AIRA cannot honour must be refused, not degraded into a no-op the
 	// operator would read as enforcement.
-	if request.Timeout > 0 || request.CPUTimeout > 0 {
-		return result, errors.New("E_CONFINE_ARGUMENT_INVALID: --timeout and --cpu-timeout are unavailable in ci-shim mode: " +
-			"there is no cgroup to measure cpu.stat against and no cgroup.kill to enforce a bound with")
+	if request.CPUTimeout > 0 {
+		return result, errors.New("E_CONFINE_ARGUMENT_INVALID: --cpu-timeout is unavailable in ci-shim mode: " +
+			"there is no cgroup to measure cpu.stat against")
 	}
 	// Cap/CapBytes stay UNEVALUATED and ZERO. CapBytes is deliberately NOT the
 	// shim budget: the budget is the LEDGER's number, not this job's enforced
@@ -131,6 +131,21 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	}
 	admitWaitDone := make(chan struct{})
 	admitWaitStopped := make(chan struct{})
+	repoID, repoOK := deps.repoIdentity()
+	if !repoOK {
+		repoID = ""
+	}
+	worktreeID := ""
+	if repoID != "" && repoID != RepoIdentityNone && request.Ticket == "" && (request.AdmitSocketPath != "" || deps.worktreeIDExplicit) {
+		if _, wtID, wtOK := deps.worktreeIdentity(request.Cwd); wtOK {
+			worktreeID = wtID
+		}
+	}
+	parentScopeID := inheritedConfineScopeIDFromEnv(request.Env)
+	argvPreview := FormatArgvPreview(request.Argv)
+	enqueuedAtMS := deps.wallNow().UnixMilli()
+	var lastWaitReasonMu sync.Mutex
+	lastWaitReason := ""
 	go func() {
 		defer close(admitWaitStopped)
 		start := time.Now()
@@ -144,29 +159,36 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 				// The shim line prints `reserve` verbatim too, so the same
 				// AIRA-186 "already on the line" test applies here.
 				queueNote, queued := confineQueueNote(ctx, deps, request, ShimConfineSlice, reserve, admitWaitDone)
+				if trimmedNote := strings.TrimSpace(queueNote); trimmedNote != "" {
+					lastWaitReasonMu.Lock()
+					lastWaitReason = trimmedNote
+					lastWaitReasonMu.Unlock()
+				}
 				waited := int64(time.Since(start).Seconds())
 				select {
 				case <-admitWaitDone:
 					return
 				default:
 				}
+				if request.Quiet {
+					continue
+				}
 				fmt.Fprint(admitDiag, formatConfineWaitLine("waiting for advisory memory admission", sliceName, request, reserve, true, waited, "", queueNote, queued))
 			}
 		}
 	}()
-	// ShimConfineSlice is passed where the real path passes a cgroup PATH. The
-	// daemon's shim slice resolver answers with the same sentinel for any
-	// requested slice, and every downstream cgroup read is re-sourced there. If
-	// the daemon is DOWN the client falls through to Runner.admit's flock
-	// fallback, whose resolveSlicePath cannot resolve the sentinel and returns
-	// state=unevaluated -- so a shim job with no daemon runs with
-	// `admission=unevaluated` on its trailer, exactly as the real path does when
-	// its own slice becomes unreadable. That is the honest reading, not a
-	// fabricated grant, and it is stated here because it is the one shim
-	// behaviour a reader is most likely to mistake for a gap.
-	admission, admitErr := deps.admit(ctx, ShimConfineSlice, request, reserve)
+	admitEntered := deps.monoNow()
+	admission, admitErr := deps.admit(ctx, ShimConfineSlice, withRequestRepo(request, repoID), reserve)
+	admitReturned := deps.monoNow()
+	startedAtMS := deps.wallNow().UnixMilli()
 	close(admitWaitDone)
 	<-admitWaitStopped
+	lastWaitReasonMu.Lock()
+	waitReason := lastWaitReason
+	lastWaitReasonMu.Unlock()
+	if waitReason == "" && admission.reason != "" {
+		waitReason = admission.reason
+	}
 	resolvedReserve := reserve
 	if admission.reserve > 0 {
 		resolvedReserve = admission.reserve
@@ -175,7 +197,53 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	result.Status.ReserveBasis = admission.basis
 	result.Status.AdmissionState = admission.state
 	result.Status.AdmissionWaitedMS = admission.waitedMS
+	cpuReserved := DefaultConfineCPUCores
+	if request.CPUSet {
+		cpuReserved = request.CPUs
+	}
+	if (admission.state == "immediate" || admission.state == "waited") && admission.release != nil {
+		cpuReserved = admission.cpu
+	} else if admission.cpu > 0 {
+		cpuReserved = admission.cpu
+	}
+	reportShimNeverRan := func(outcomeErr error) {
+		admitOutcome := admission.state
+		if admitOutcome == "" {
+			admitOutcome = "rejected"
+		}
+		waited := (deps.monoNow() - admitEntered).Milliseconds()
+		if waited < 0 {
+			waited = 0
+		}
+		reportConfineRunBestEffort(deps, request, ConfineRunReport{
+			ScopeID:       scopeID,
+			ParentScopeID: parentScopeID,
+			Owner:         result.Status.Owner,
+			Repo:          normalizeRunRepo(repoID),
+			WorktreeID:    worktreeID,
+			TicketID:      request.Ticket,
+			Phase:         request.Phase,
+			Label:         request.Label,
+			CommandKey:    result.Status.CommandKey,
+			ArgvPreview:   argvPreview,
+			EnqueuedAtMS:  enqueuedAtMS,
+			StartedAtMS:   0,
+			EndedAtMS:     deps.wallNow().UnixMilli(),
+			WaitMS:        waited,
+			WallMS:        0,
+			AdmitOutcome:  admitOutcome,
+			WaitReason:    waitReason,
+			Containment:   "none",
+			ExitCode:      neverRanExitCode(outcomeErr),
+			TerminatedBy:  "never-ran",
+			BookedBytes:   result.Status.ReserveBytes,
+			CapBytes:      0,
+			CPUReserved:   cpuReserved,
+			ReserveBasis:  result.Status.ReserveBasis,
+		})
+	}
 	if admitErr != nil {
+		reportShimNeverRan(admitErr)
 		return result, admitErr
 	}
 	var releaseAdmissionOnce sync.Once
@@ -199,6 +267,7 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// path never had the flock-timeout hole the real path did — but it keys on
 	// the same "not admitted" predicate for symmetry.)
 	if refusal := requireAdmissionRefusal(request, sliceName, admission.state, admission.reason); refusal != nil {
+		reportShimNeverRan(refusal)
 		return result, refusal
 	}
 
@@ -288,6 +357,11 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// rather than its refusal branch -- the refusal is for a scope id present
 	// WITHOUT a slice, which this path can never produce.
 	cmd.Env = pylib.AppendConfineChildEnvironment(confineEnvironment(request.Env), "", "")
+	if !request.NoCPUEnv && (!request.DelegateRAM || request.CPUSet) {
+		cmd.Env = AppendConfineCPUEnvironment(cmd.Env, max(int64(1), cpuReserved))
+	} else {
+		cmd.Env = StripConfineCPUEnvironment(cmd.Env)
+	}
 	// Requirement 7, AS AIRA-123 SETTLED IT. AitestBackendCanFunction is still
 	// the ONE gate, and it is now TRUE in shim mode: worker-admit makes a real
 	// ledger-only admission decision here (advisory, no cgroup, no kill
@@ -325,7 +399,8 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 		// parentCapFinite=false: ci-shim has no cgroup and no scope memory.max, so
 		// there is no parent cap for a fallback pool to over-run; keep the NumCPU
 		// bound.
-		cmd.Env = pylib.AppendAitestChildEnvironment(cmd.Env, request.RuntimeDir, diagnostics, aitestCommand, ShimConfineSlice, AitestAdmissionLedgerOnly, false)
+		cmd.Env = pylib.AppendAitestChildEnvironment(cmd.Env, request.RuntimeDir, diagnostics, aitestCommand, ShimConfineSlice, AitestAdmissionLedgerOnly, false, repoID)
+		cmd.Env = pylib.AppendAitestLearnedOverhead(cmd.Env, admission.learnedWorkerOverheadBytes)
 		// Said on the launch that is affected, not only in a daemon log. The
 		// whole risk AIRA-121 named -- a suite running under an apparent
 		// governance mechanism, "invisible until something OOMs" -- is closed by
@@ -375,6 +450,14 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 			return nil
 		}
 		return command.signal(sig)
+	}
+	deliverGroup := func(sig syscall.Signal) (bool, error) {
+		commandMu.RLock()
+		defer commandMu.RUnlock()
+		if command == nil {
+			return false, nil
+		}
+		return command.signalGroup(sig)
 	}
 	var interrupted atomic.Bool
 	var supervisorSignalMu sync.Mutex
@@ -480,67 +563,128 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// AIRA-281. Wall time starts at the successful release write, as on the real
 	// path; in ci-shim mode the job's streams are files, so Wait returns at the reap.
 	releasedAt := time.Now()
-	exitCode, termination := waitConfineCommand(cmd)
-	// The pgid cut-off closes the instant the leader is reaped, before anything
-	// else can run: past here signal() delivers nothing.
-	command.markReaped()
-	// AIRA-247. Close the witness cut-off HERE, immediately after the reap and
-	// BEFORE the bounded drains below — matching the real path's "snapshot on the
-	// very next statement after the wait" discipline (confine_linux.go). The drains
-	// can each cost a grace period, and the daemon's fail-fast sweep SIGUSR1s every
-	// granted sibling at cohort-failure time; a signal landing in that multi-second
-	// window would otherwise be RECORDED as this job's witness and falsely stamp an
-	// already-finished sibling as failfast-cancelled — a false terminated-by, the
-	// one honesty invariant this must not break. Past the reap the child is dead, so
-	// a forwarded signal reaches nothing and the witness is meaningless; recording
-	// it is the only remaining effect, which this closes. (markReaped above already
-	// closed signal() delivery; this closes the witness the classifier reads.)
+	var (
+		exitCode     int
+		termination  confineTermination
+		timeoutState ConfineDeadlineState
+	)
+	if request.Timeout > 0 {
+		result.Status.TimeoutBudget = request.Timeout
+		waitDone := make(chan struct{})
+		timerDone := make(chan struct{})
+		go func() {
+			defer close(timerDone)
+			timer := time.NewTimer(request.Timeout)
+			defer timer.Stop()
+			select {
+			case <-waitDone:
+				return
+			case <-timer.C:
+			}
+			if interrupted.Load() {
+				return
+			}
+			sent, sigErr := deliverGroup(syscall.SIGTERM)
+			if !sent && sigErr == nil {
+				timeoutState = ConfineDeadlineFiredNotExecuted
+				return
+			}
+			if !sent && sigErr != nil {
+				timeoutState = ConfineDeadlineFiredUnevaluated
+				_, _ = fmt.Fprintf(diagnostics, "\nconfine: --timeout %s fired, but signalling the job's process group failed: %v\n",
+					request.Timeout, sigErr)
+				return
+			}
+			timeoutState = ConfineDeadlineFiredKillUnconfirmed
+			_, _ = fmt.Fprintf(diagnostics, "\nconfine: --timeout %s fired; signalling the job's process group (ci-shim: SIGTERM then %s grace before SIGKILL; a setsid'd descendant is out of reach)\n",
+				request.Timeout, shimTeardownGrace)
+			escalation := time.NewTimer(shimTeardownGrace)
+			defer escalation.Stop()
+			select {
+			case <-waitDone:
+			case <-escalation.C:
+				_, _ = deliverGroup(syscall.SIGKILL)
+			}
+		}()
+		exitCode, termination = waitConfineCommand(cmd)
+		command.markReaped()
+		close(waitDone)
+		<-timerDone
+	} else {
+		exitCode, termination = waitConfineCommand(cmd)
+		command.markReaped()
+	}
 	supervisorSignalMu.Lock()
 	terminatedBySignal := supervisorSignal
 	runEnded = true
 	supervisorSignalMu.Unlock()
-	// Drain what the job wrote, BOUNDED. On the real path cmd.Wait() joins
-	// os/exec's own copiers, so the trailer written below strictly follows every
-	// byte of the job's output; without this the two could interleave. The bound
-	// is what keeps that ordering guarantee from becoming the hang it replaced:
-	// a setsid'd descendant still holding the pipe costs one grace period, not
-	// forever.
 	drainStdout(shimTeardownGrace)
 	drainStderr(shimTeardownGrace)
 	result.Exit = exitCode
-	// AIRA-121 gate condition C10. NO peak-RSS is reported in shim mode, and
-	// therefore nothing is fed back to the AIRA-67 per-signature estimator.
-	//
-	// The plan proposed wait4's ru_maxrss with "a distinct provenance marker".
-	// There is no such marker: the confine-report wire frame carries only
-	// signature/oom/peak_rss and the runs projection has no provenance column, so
-	// that would have been an unscoped wire + schema change. And an UNMARKED
-	// ru_maxrss sample must never enter the cgroup-derived history -- ru_maxrss is
-	// the maximum RSS of the direct child and its reaped descendants, not a
-	// simultaneous total like memory.peak, so a job whose peak comes from many
-	// concurrent children is under-measured in the PERMISSIVE direction.
-	//
-	// (AIRA-281 reports ru_maxrss under its own, explicitly named key
-	// `rusage_maxrss_largest_process_bytes` on the --summary-file line, never as
-	// peak-rss and never to the estimator.)
-	//
-	// The cost is small in the deployment shape this ticket targets: a fresh
-	// Batch container starts with an empty history, so the estimator would not
-	// have learned anything usable within one container's life either way. Recorded
-	// as an accepted residual; peak-rss reads `unevaluated` on the trailer.
-	result.Status.TerminatedBy = classifyConfineTermination(termination, cgroupUsage{}, terminatedBySignal, deadlineKindUnset)
-	// AIRA-281. The wait4 rusage (and wall time) go in their OWN separately named
-	// fields, never PeakRSS/CPUUser/CPUSys: ru_maxrss is the largest single
-	// process, not a simultaneous total, so it must not stand in for peak-rss
-	// above (C10) or reach the estimator.
+	if request.Timeout > 0 {
+		if timeoutState != "" {
+			result.Status.Timeout = timeoutState
+		} else {
+			result.Status.Timeout = ConfineDeadlineNotReached
+		}
+	}
+	if result.Status.Timeout == ConfineDeadlineFiredKillUnconfirmed &&
+		terminatedBySignal == nil && (termination.Signaled || exitCode != 0) {
+		result.Status.TerminatedBy = ConfineTerminatedDeadlinePrefix + ConfineDeadlineBoundWall
+	} else {
+		result.Status.TerminatedBy = classifyConfineTermination(termination, cgroupUsage{}, terminatedBySignal, deadlineKindUnset)
+	}
+	timedOut := strings.HasPrefix(result.Status.TerminatedBy, ConfineTerminatedDeadlinePrefix) ||
+		ConfineDeadlineDidFire(result.Status.Timeout)
 	applyConfineRusage(&result.Status, releasedAt, termination)
-	// AIRA-206: see the real path -- prepend \n so the trailer begins its own line
-	// even after a partial (newline-free) last block from the job.
-	_, _ = fmt.Fprintf(diagnostics, "\n%s\n", FormatConfineStatus(result.Status))
-	// AIRA-247. A FAILED --fail-fast task trips its slice: the daemon refuses new
-	// admissions and tears down the siblings. Sent strictly after runEnded (set
-	// above), so a late SIGUSR1 from the daemon's own sweep reaching this supervisor
-	// cannot restamp this job's verdict. Only the ci-shim path sends it.
+	if scopeID != "" {
+		waitedVal := admission.waitedMS
+		if admission.release != nil {
+			waitedVal = (admitReturned - admitEntered).Milliseconds()
+		}
+		wallMS := (deps.monoNow() - admitReturned).Milliseconds()
+		if wallMS < 0 {
+			wallMS = 0
+		}
+		admitOutcome := result.Status.AdmissionState
+		if admitOutcome == "" {
+			admitOutcome = string(result.Status.Admission)
+		}
+		reportConfineRunBestEffort(deps, request, ConfineRunReport{
+			ScopeID:           scopeID,
+			ParentScopeID:     parentScopeID,
+			Owner:             result.Status.Owner,
+			Repo:              normalizeRunRepo(repoID),
+			WorktreeID:        worktreeID,
+			TicketID:          request.Ticket,
+			Phase:             request.Phase,
+			Label:             request.Label,
+			CommandKey:        result.Status.CommandKey,
+			ArgvPreview:       argvPreview,
+			EnqueuedAtMS:      enqueuedAtMS,
+			StartedAtMS:       startedAtMS,
+			EndedAtMS:         deps.wallNow().UnixMilli(),
+			WaitMS:            waitedVal,
+			WallMS:            wallMS,
+			AdmitOutcome:      admitOutcome,
+			WaitReason:        waitReason,
+			Containment:       "advisory",
+			ExitCode:          exitCode,
+			OOMKilled:         false,
+			TimedOut:          timedOut,
+			TerminatedBy:      result.Status.TerminatedBy,
+			BookedBytes:       result.Status.ReserveBytes,
+			CapBytes:          0,
+			CPUReserved:       cpuReserved,
+			ReserveBasis:      result.Status.ReserveBasis,
+			CPUUserUS:         result.Status.RusageUserUS,
+			CPUSysUS:          result.Status.RusageSysUS,
+			RusageMaxRSSBytes: result.Status.RusageMaxRSS,
+		})
+	}
+	if !(request.Quiet && ConfineQuietSuppressesTrailer(result.Status, exitCode, false)) {
+		_, _ = fmt.Fprintf(diagnostics, "\n%s\n", FormatConfineStatus(result.Status))
+	}
 	maybeSendFailfastTrip(deps, request, result.Status.TerminatedBy, exitCode, sliceName, scopeID, diagnostics)
 	return result, nil
 }

@@ -71,6 +71,51 @@ func RepoIdentity(cwd string) (string, bool) {
 	return hex.EncodeToString(sum[:])[:16], true
 }
 
+// RepoAndWorktreeIdentity resolves both the 16-hex repository identity (from
+// --git-common-dir) and the 64-hex worktree identity (from --git-dir, matching
+// app.gitIdentity) in a single git subprocess.
+func RepoAndWorktreeIdentity(cwd string) (repoID string, worktreeID string, ok bool) {
+	common, gitDir, notRepository, valid := gitCommonAndWorktreeDirsOf(cwd)
+	if notRepository {
+		return RepoIdentityNone, "", true
+	}
+	if !valid {
+		return "", "", false
+	}
+	commonSum := sha256.Sum256([]byte(common))
+	gitDirSum := sha256.Sum256([]byte(gitDir))
+	return hex.EncodeToString(commonSum[:])[:16], hex.EncodeToString(gitDirSum[:]), true
+}
+
+func gitCommonAndWorktreeDirsOf(cwd string) (common, gitDir string, notRepository, ok bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), repoIdentityTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+	command.Env = append(gitcontext.ScrubbedEnvironment(), "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	command.Stdout, command.Stderr = &stdout, &stderr
+	command.WaitDelay = time.Second
+	if err := command.Start(); err != nil {
+		return "", "", false, false
+	}
+	limit := unix.Rlimit{Cur: repoIdentityAddressSpace, Max: repoIdentityAddressSpace}
+	_ = unix.Prlimit(command.Process.Pid, unix.RLIMIT_AS, &limit, nil)
+	if err := command.Wait(); err != nil {
+		return "", "", strings.HasPrefix(stderr.String(), repoIdentityNotARepository), false
+	}
+	text := strings.TrimSuffix(stdout.String(), "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) != 2 {
+		return "", "", false, false
+	}
+	for _, line := range lines {
+		if strings.ContainsAny(line, "\r\n") || !filepath.IsAbs(line) {
+			return "", "", false, false
+		}
+	}
+	return lines[0], lines[1], false, true
+}
+
 // gitCommonDirOf runs `git -C cwd rev-parse --path-format=absolute
 // --git-common-dir`. notRepository is true only for git's own discovery
 // failure; ok is true only for one absolute path on one line. The absolute

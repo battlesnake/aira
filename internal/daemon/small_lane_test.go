@@ -96,7 +96,7 @@ func laneRoom(server *Server, queue *sliceQueue, maximum int64) int64 {
 }
 
 func laneS(server *Server, queue *sliceQueue) int64 {
-	return smallLeasesLocked(queue, server.smallLaneJobMax).booked
+	return smallLeasesLocked(queue, server.smallLaneJobMax, server.admitNowTime()).booked
 }
 
 func requireLaneGranted(t *testing.T, waiter *admitWaiter, granted bool) {
@@ -589,6 +589,9 @@ func TestSmallLaneT5GuardCPU(t *testing.T) {
 // 16384 − 4096 = 12288) and held behind the head; the 0-VRAM one granted. Pass 2
 // (main leases end, the granted small uses 2048, fresh free 19456): the head is
 // granted (min(21504, 18432) − 2048 = 16384); the second refused on fit.
+// verifies: AIRA-385 §4.1 / AIRA-350 T6 — GPU jobs (vram > 0) are excluded from
+// the fast lane, while zero-VRAM small jobs pass in the lane; once main GPU
+// leases finish, the GPU head fits and is granted.
 func TestSmallLaneT6GuardVRAM(t *testing.T) {
 	now := time.Unix(350700, 0)
 	current := int64(0)
@@ -607,9 +610,11 @@ func TestSmallLaneT6GuardVRAM(t *testing.T) {
 	server.evaluateAdmitQueue(queue)
 
 	requireLaneGranted(t, head, false)
-	requireLaneGranted(t, first, true)
+	requireLaneGranted(t, first, false)
+	requireLaneWait(t, first, "")
+	requireHeldByHead(t, first, true)
 	requireLaneGranted(t, second, false)
-	requireLaneWait(t, second, laneWaitKept)
+	requireLaneWait(t, second, "")
 	requireHeldByHead(t, second, true)
 	requireLaneGranted(t, third, true)
 
@@ -618,6 +623,7 @@ func TestSmallLaneT6GuardVRAM(t *testing.T) {
 	server.evaluateAdmitQueue(queue)
 
 	requireLaneGranted(t, head, true)
+	requireLaneGranted(t, first, true)
 	requireLaneGranted(t, second, false)
 }
 
@@ -843,9 +849,14 @@ func TestSmallLaneT11FreezeAndBackstop(t *testing.T) {
 		now := time.Unix(351210, 0)
 		current := int64(0)
 		server := laneServer(t, laneE, &current, &now)
-		queue, head, smalls := build(t, server, now)
+		// Leave room above AIRA-385's 5632M standing floor (45056/8) so non-fast
+		// backfill fits while the 12288M head is still refused.
+		queue := queueOf(server, laneLease(1, 30000*mib), laneLease(2, 3816*mib))
+		head := laneJob(3, 12288*mib, now)
+		smalls := []*admitWaiter{laneJob(4, 512*mib, now), laneJob(5, 256*mib, now)}
 		backfill := laneJob(6, 1536*mib, now)
-		addWaiters(queue, backfill)
+		addWaiters(queue, head, smalls[0], smalls[1], backfill)
+		head.bypassed = admitBypassBudget(head)         // 6144M
 		queue.freezeArmedAt = now.Add(-2 * time.Minute) // hold over: one backfilling pass
 
 		server.evaluateAdmitQueue(queue)
@@ -854,8 +865,8 @@ func TestSmallLaneT11FreezeAndBackstop(t *testing.T) {
 			requireLaneGranted(t, small, true)
 		}
 		requireLaneGranted(t, backfill, true)
-		if head.bypassed != (4096+1536)*mib {
-			t.Fatalf("head.bypassed=%dM, want 5632M (only the main backfill grant)", head.bypassed/mib)
+		if head.bypassed != (6144+1536)*mib {
+			t.Fatalf("head.bypassed=%dM, want 7680M (only the main backfill grant)", head.bypassed/mib)
 		}
 	})
 	t.Run("hold", func(t *testing.T) {
@@ -989,7 +1000,7 @@ func liveT13(t *testing.T, server *Server, set []t13Lease) *sliceQueue {
 	defer queue.mu.Unlock()
 	for index, lease := range set {
 		request := t13Request(index, lease)
-		waiter := newEstablishedWaiter(int64(index+1), lease.pin*mib, 1, "pinned:client", request, time.Unix(0, 0))
+		waiter := newEstablishedWaiter(int64(index+1), lease.pin*mib, 1, "pinned:client", request, server.admitNowTime())
 		waiter.discountable = lease.discountable
 		waiter.charge = bookingField(lease.booking*mib, lease.pin*mib)
 		waiter.laneKind = true
@@ -1138,8 +1149,8 @@ func TestSmallLaneT15Parents(t *testing.T) {
 	parent := enqueue(1, runner.AitestParentSignaturePrefix+"pytest")
 	unsigned := enqueue(2, "")
 	plain := enqueue(3, "make test")
-	if server.laneEligibleLocked(parent) || server.laneEligibleLocked(unsigned) || !server.laneEligibleLocked(plain) {
-		t.Fatalf("eligibility: parent %v unsigned %v plain %v, want false false true",
+	if !server.laneEligibleLocked(parent) || server.laneEligibleLocked(unsigned) || !server.laneEligibleLocked(plain) {
+		t.Fatalf("eligibility: parent %v unsigned %v plain %v, want true false true",
 			server.laneEligibleLocked(parent), server.laneEligibleLocked(unsigned), server.laneEligibleLocked(plain))
 	}
 
@@ -1168,6 +1179,7 @@ func TestSmallLaneT16ScopeLess(t *testing.T) {
 	now := time.Unix(351800, 0)
 	current := int64(0)
 	server := laneServer(t, laneE, &current, &now)
+	server.smallLaneCap = 2048 * mib // 2048M floor leaves 952M of t7Fixture's 3000M room so scopeless fits main and hits head
 	queue, _ := t7Fixture(t, server)
 	head := laneJob(3, 4096*mib, now)
 	scopeless := laneJob(4, 512*mib, now)
@@ -1287,7 +1299,7 @@ func TestSmallLaneT19DerivedProperty(t *testing.T) {
 		laneGrants++
 		// Every check reads `after`, a walk of the queue taken here, after the
 		// grant: never the occupancy the code under test hands the observer.
-		after := smallLeasesLocked(queue, server.smallLaneJobMax)
+		after := smallLeasesLocked(queue, server.smallLaneJobMax, server.admitNowTime())
 		if after.booked > server.smallLaneCap {
 			t.Fatalf("lane grant %d left S=%d above x", granted.seq, after.booked)
 		}
@@ -1304,7 +1316,8 @@ func TestSmallLaneT19DerivedProperty(t *testing.T) {
 	independentS := func() int64 {
 		total := int64(0)
 		for _, waiter := range queue.waiters {
-			if waiter.state == admitGranted && waiter.accounted && waiter.parentScopeID == "" {
+			if waiter.state == admitGranted && waiter.accounted && waiter.parentScopeID == "" &&
+				(waiter.grantedAt.IsZero() || elapsedMilliseconds(waiter.grantedAt, now) <= smallLaneLeaseMaxAgeMS) {
 				booking := waiter.reserve
 				if waiter.charge > 0 && waiter.charge < waiter.reserve {
 					booking = waiter.charge
@@ -1520,10 +1533,8 @@ func TestSmallLaneT23OneRoom(t *testing.T) {
 		for _, current := range []int64{0, 30000, 41743, 41744, 41780, 43000} {
 			for _, reclaimable := range []int64{0, 37} {
 				for _, cpuFull := range []bool{false, true} {
-					for _, vram := range []int64{0, 2048, 9000} {
-						for _, discount := range []bool{true, false} {
-							rows = append(rows, row{current, reclaimable, cpuFull, vram, discount})
-						}
+					for _, discount := range []bool{true, false} {
+						rows = append(rows, row{current, reclaimable, cpuFull, 0, discount})
 					}
 				}
 			}
@@ -1968,7 +1979,8 @@ func TestSmallLaneConfigFromEnv(t *testing.T) {
 		max          int64
 		invalid      bool
 	}{
-		{"", "", 0, 0, false},
+		{"", "", 4 << 30, 1 << 30, false},
+		{"", "512M", 4 << 30, 512 << 20, false},
 		{"off", "", 0, 0, false},
 		{"off", "garbage", 0, 0, false},
 		{"8G", "", 8 << 30, 1 << 30, false},

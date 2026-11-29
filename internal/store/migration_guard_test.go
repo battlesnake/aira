@@ -439,6 +439,17 @@ func TestGuardedMigrationFailsClosedWhenTheProbeCannotBeAnswered(t *testing.T) {
 		}
 	})
 
+	t.Run("drop retired tables", func(t *testing.T) {
+		conn := newUnanswerableConn()
+		err := dropRetiredTablesLocked(ctx, conn)
+		if err == nil {
+			t.Fatal("dropRetiredTablesLocked must fail closed when tableExists cannot be answered")
+		}
+		if len(conn.execs) != 0 {
+			t.Fatalf("dropRetiredTablesLocked executed %v after an unanswered probe; it must write nothing", conn.execs)
+		}
+	})
+
 	// The same fence over AIRA-73's drop migration, whose "absent" branch is a
 	// silent `return nil` — the direction in which a collapsed probe error
 	// commits an empty transaction and lets Open succeed unmigrated.
@@ -561,6 +572,7 @@ func TestMigrationsFailClosedOnAnUnreadableSchema(t *testing.T) {
 	ctx := context.Background()
 	s := &Store{db: db.db}
 	for name, migrate := range map[string]func(context.Context) error{
+		"dropRetiredTables":             s.dropRetiredTables,
 		"ensureAreaHintsGeneration":     s.ensureAreaHintsGeneration,
 		"ensureOutboxKind":              s.ensureOutboxKind,
 		"ensureRantOriginProjectID":     s.ensureRantOriginProjectID,

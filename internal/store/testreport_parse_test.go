@@ -83,3 +83,39 @@ func TestParseJUnitClassnameIsPartOfTestIdentity(t *testing.T) {
 		t.Fatalf("classname identity results = %#v", parsed.Results)
 	}
 }
+
+func TestDecodeGoTestJSONEventsStrictRejections(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "invalid UTF-8",
+			data: []byte{0xff, 0xfe, '\n'},
+		},
+		{
+			name: "blank line",
+			data: []byte("{\"Action\":\"start\",\"Package\":\"example/pkg\"}\n\n{\"Action\":\"pass\",\"Package\":\"example/pkg\"}\n"),
+		},
+		{
+			name: "unknown JSON field",
+			data: []byte("{\"Action\":\"start\",\"Package\":\"example/pkg\",\"Unexpected\":true}\n"),
+		},
+		{
+			name: "multiple JSON objects on one line",
+			data: []byte("{\"Action\":\"start\",\"Package\":\"example/pkg\"}{\"Action\":\"pass\",\"Package\":\"example/pkg\"}\n"),
+		},
+		{
+			name: "start event with non-empty Test",
+			data: []byte("{\"Action\":\"start\",\"Package\":\"example/pkg\",\"Test\":\"TestFoo\"}\n"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			events, err := DecodeGoTestJSONEvents(tc.data)
+			if err == nil {
+				t.Fatalf("DecodeGoTestJSONEvents(%s) succeeded with %+v, want error", tc.name, events)
+			}
+		})
+	}
+}

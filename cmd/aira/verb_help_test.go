@@ -67,9 +67,6 @@ func helpVerbs(t *testing.T, argv []string) []string {
 func TestVerbHelpIsAnsweredForEveryVerbBeforeDispatch(t *testing.T) {
 	cases := map[string][]string{
 		"rant":         {"rant"},
-		"run-log":      {"run-log"},
-		"run":          {"run"},
-		"time":         {"time"},
 		"git":          {"git"},
 		"install":      {"install"},
 		"drain":        {"drain"},
@@ -78,7 +75,7 @@ func TestVerbHelpIsAnsweredForEveryVerbBeforeDispatch(t *testing.T) {
 		"ls":           {"list"},
 		"new":          {"create"},
 		"get":          {"show"},
-		"confine":      {"confine", "confine-budget", "confine-dump", "confine-front", "confine-kill", "confine-list", "confine-resize", "confine-session-tier", "confine-status"},
+		"confine":      {"confine", "confine-budget", "confine-dump", "confine-front", "confine-kill", "confine-list", "confine-resize", "confine-session-tier", "confine-stats", "confine-status"},
 		"worktree":     {"worktree-audit", "worktree-register"},
 		"confine-list": {"confine-list"},
 	}
@@ -105,10 +102,7 @@ func TestPreParseHelpReadsOnlyTheTokenAfterTheVerb(t *testing.T) {
 	for _, argv := range [][]string{
 		{"confine", "--", "printf", "%s", "--help"},
 		{"confine", "--", "-h"},
-		{"run", "--", "tool", "--help"},
-		{"time", "--", "tool", "-h"},
 		{"create", "T", "--body", "-h"},
-		{"gate", "add", "--argv", "-h"},
 		{"list"},
 		{},
 	} {
@@ -149,10 +143,6 @@ func TestGenericParserHelpSentinelNeverReadsValues(t *testing.T) {
 	_, options, err := parseArgs("create", []string{"T", "--body", "-h"})
 	if err != nil || options["body"] != "-h" {
 		t.Fatalf("create --body -h: options=%v err=%v", options, err)
-	}
-	_, options, err = parseArgs("gate", []string{"add", "--argv", "df", "--argv", "-h"})
-	if err != nil || !strings.HasSuffix(options["argv"], "-h") || !strings.Contains(options["argv"], "df") {
-		t.Fatalf("gate --argv -h: options=%v err=%v", options, err)
 	}
 	// Through Run: no dispatch, the verb's own entry is shown, but the exit is 2
 	// (the request carried other arguments, so it is a refusal, not a clean help).
@@ -204,8 +194,6 @@ func helpShownButRefused(t *testing.T, argv []string) []string {
 // still shown, nothing is dispatched, the exit is 2. A bare `<verb> -h` stays 0.
 func TestHelpAmongOtherArgumentsIsARefusalNotASuccess(t *testing.T) {
 	for _, argv := range [][]string{
-		{"gate", "add", "G", "--argv", "df", "-h"},
-		{"gate", "add", "G", "--argv", "df", "--help"},
 		{"mv", "AIRA-1", "-h"},
 		{"claim", "AIRA-1", "-h"},
 		{"link", "A", "B", "-h"},
@@ -217,16 +205,11 @@ func TestHelpAmongOtherArgumentsIsARefusalNotASuccess(t *testing.T) {
 	}
 	// Bare requests, and the worktree subverb spelling, are clean help (exit 0).
 	for _, argv := range [][]string{
-		{"gate", "-h"}, {"mv", "--help"}, {"worktree", "register", "--help"}, {"worktree", "audit", "-h"},
+		{"mv", "--help"}, {"worktree", "register", "--help"}, {"worktree", "audit", "-h"},
 	} {
 		if got := helpVerbs(t, argv); len(got) == 0 {
 			t.Fatalf("%q: no help", argv)
 		}
-	}
-	// The value-position carve-out is untouched: -h is data after its option.
-	_, options, err := parseArgs("gate", []string{"add", "G", "--argv", "df", "--argv", "-h"})
-	if err != nil || !strings.Contains(options["argv"], "-h") {
-		t.Fatalf("gate --argv -h: options=%v err=%v", options, err)
 	}
 }
 
@@ -239,7 +222,6 @@ func TestHelpTokenFollowedByOtherArgumentsIsNotCleanHelp(t *testing.T) {
 	for _, argv := range [][]string{
 		{"confine", "--help", "--", "true"},
 		{"confine", "-h", "--", "true"},
-		{"gate", "-h", "add", "G", "--argv", "df"},
 		{"mv", "-h", "AIRA-1", "done"},
 		{"create", "--help", "Fix", "it"},
 		{"--json", "list", "--help", "x"},
@@ -316,15 +298,6 @@ func TestGenericRefusalDidYouMean(t *testing.T) {
 	if err == nil || err.Error() != "E_SELECTOR_INVALID: option --by requires a value" {
 		t.Fatalf("list --by: %v", err)
 	}
-	// A multi-match suggestion is exact, in sorted vocabulary order, and only
-	// names options the verb accepts.
-	const wantGate = "E_SELECTOR_INVALID: option --mutation is not valid for gate (did you mean one of --mutation-content, --mutation-expected-result, --mutation-file, --mutation-kind, --mutation-occurrence, --mutation-pkgdir, --mutation-seed, --mutation-test, --mutation-testname?)"
-	for run := 0; run < 30; run++ {
-		_, _, err = parseArgs("gate", []string{"--mutation", "x"})
-		if err == nil || err.Error() != wantGate {
-			t.Fatalf("run %d: gate --mutation: %v", run, err)
-		}
-	}
 	_, _, err = parseArgs("spend", []string{"--cost", "1"})
 	if err == nil || !strings.Contains(err.Error(), "(did you mean --cost-usd?)") {
 		t.Fatalf("spend --cost: %v", err)
@@ -333,10 +306,6 @@ func TestGenericRefusalDidYouMean(t *testing.T) {
 		if !spendAllowed[name] {
 			t.Fatalf("suggested --%s which spend refuses: %v", name, err)
 		}
-	}
-	// run-* verbs keep their own code.
-	if _, _, err := parseArgs("run-log", []string{"--bogus", "x"}); err == nil || !strings.HasPrefix(err.Error(), "E_RUN_ARGUMENT_INVALID:") {
-		t.Fatalf("run-log: %v", err)
 	}
 }
 
@@ -363,7 +332,7 @@ func suggestedNames(message string) []string {
 // stderr)` (the help-and-succeed shape) -> exit 0 -> RED.
 func TestHelpAmongOtherArgumentsOnATerminalIsARefusal(t *testing.T) {
 	for _, argv := range [][]string{
-		{"gate", "add", "G", "--argv", "df", "-h"},
+		{"claim", "AIRA-1", "-h"},
 		{"mv", "AIRA-1", "--help"},
 	} {
 		var stdout terminalBuffer
@@ -381,35 +350,8 @@ func TestHelpAmongOtherArgumentsOnATerminalIsARefusal(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-211 / spec 3.3. run-* verbs keep E_RUN_ARGUMENT_INVALID for the
-// help-among-arguments refusal, on a pipe (envelope + stderr) and on a terminal.
-// Mutation: hard-code E_SELECTOR_INVALID in the refusal -> RED.
-func TestHelpAmongOtherArgumentsKeepsRunCodeForRunVerbs(t *testing.T) {
-	argv := []string{"run-log", "RUN-1", "--help"}
+func TestHelpAmongOtherArgumentsOmitsOptionValueHint(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	exit := RunWithDispatcher(argv, &stdout, &stderr, failDispatcher{t})
-	if exit != 2 || !strings.Contains(stdout.String(), `"code":"E_RUN_ARGUMENT_INVALID"`) ||
-		!strings.Contains(stderr.String(), "E_RUN_ARGUMENT_INVALID") || strings.Contains(stdout.String()+stderr.String(), "E_SELECTOR_INVALID") {
-		t.Fatalf("%q piped: exit=%d stdout=%q stderr=%q", argv, exit, stdout.String(), stderr.String())
-	}
-	var terminal terminalBuffer
-	stderr.Reset()
-	exit = RunWithDispatcher(argv, &terminal, &stderr, failDispatcher{t})
-	if exit != 2 || !strings.Contains(stderr.String(), "E_RUN_ARGUMENT_INVALID") || strings.Contains(stderr.String(), "E_SELECTOR_INVALID") {
-		t.Fatalf("%q terminal: exit=%d stderr=%q", argv, exit, stderr.String())
-	}
-}
-
-// verifies: AIRA-211. The "put the flag directly after its option" hint is only
-// true where a flag is accepted as an option value (gate --argv / --env-allow);
-// everywhere else it is omitted rather than offered falsely.
-// Mutation: print the hint for every verb -> RED.
-func TestHelpAmongOtherArgumentsHintOnlyWhereItHolds(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	if exit := RunWithDispatcher([]string{"gate", "add", "G", "--argv", "df", "--help"}, &stdout, &stderr, failDispatcher{t}); exit != 2 ||
-		!strings.Contains(stderr.String(), "--argv --help") {
-		t.Fatalf("gate: exit=%d stderr=%q, want the --argv hint", exit, stderr.String())
-	}
 	for _, argv := range [][]string{{"mv", "AIRA-1", "-h"}, {"list", "--by", "status", "--help"}, {"claim", "AIRA-1", "-h"}} {
 		stdout.Reset()
 		stderr.Reset()

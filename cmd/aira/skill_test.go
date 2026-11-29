@@ -203,7 +203,7 @@ func TestSkillFaceInstallGuideAndRefusalRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	var parsed core.SkillManifest
-	if err := json.Unmarshal(manifest, &parsed); err != nil || len(parsed.Actions) != 79 || parsed.Version == "" {
+	if err := json.Unmarshal(manifest, &parsed); err != nil || len(parsed.Actions) != 62 || parsed.Version == "" {
 		t.Fatalf("manifest err=%v value=%#v", err, parsed)
 	}
 	if exit := Run([]string{"skill", "install", installDir}, &out, &stderr); exit != 0 {
@@ -269,11 +269,6 @@ func TestSkillExamplesReachCoreFromRun(t *testing.T) {
 	codeOf := func(argv []string) (string, int) {
 		var stdout, stderr bytes.Buffer
 		fullArgv := append(append([]string{}, argv...), "--json")
-		if len(argv) > 0 && argv[0] == "time" {
-			// time preserves every post-delimiter token as child argv, so its AIRA
-			// face selector must precede the standalone launch delimiter.
-			fullArgv = append([]string{"time", "--json"}, argv[1:]...)
-		}
 		var exit int
 		if len(argv) >= 2 && argv[0] == "test-report" && argv[1] == "add" {
 			format := ""

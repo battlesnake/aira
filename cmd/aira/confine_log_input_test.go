@@ -397,39 +397,3 @@ func TestConfineLogAndInputDescriptorsAreIncludedMCPTools(t *testing.T) {
 		}
 	}
 }
-
-// TestRunLogAcceptsGrep pins that AIRA-196 closed the gap in the EXISTING verb
-// too, not only the new one. One filter language across the pair is what stops
-// an operator learning two.
-//
-// verifies: AIRA-196
-func TestRunLogAcceptsGrep(t *testing.T) {
-	_, options, err := parseArgs("run-log", []string{"RUN-1", "--grep", "^FAIL", "--tail", "512"})
-	if err != nil {
-		t.Fatalf("run-log --grep: %v", err)
-	}
-	if options["grep"] != "^FAIL" {
-		t.Fatalf("options=%v", options)
-	}
-	request, err := buildRequest("run-log", []string{"RUN-1"}, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if request.Args["grep"] != "^FAIL" {
-		t.Fatalf("args=%v", request.Args)
-	}
-	var declared bool
-	for _, descriptor := range core.New(nil).DispatchDescriptors() {
-		if descriptor.Name != "run-log" {
-			continue
-		}
-		for _, arg := range descriptor.Args {
-			if arg.Name == "grep" {
-				declared = true
-			}
-		}
-	}
-	if !declared {
-		t.Fatal("run-log's descriptor does not declare --grep, so MCP callers cannot reach it")
-	}
-}

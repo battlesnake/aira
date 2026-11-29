@@ -74,34 +74,41 @@ func TestRecordConfinePeakStoresTheTelemetryAsGiven(t *testing.T) {
 	}
 }
 
-// TestConfinePeakHistoryTelemetryChangesNothingElse is T7: retention stays per
-// (kind, signature) whatever the repo, and the estimator's readers return the
-// same answers whether or not the new columns are populated.
+// TestConfinePeakHistoryTelemetryChangesNothingElse verifies repo-partitioned
+// retention (AIRA-321 / AIRA-384: 20 rows per (kind, COALESCE(repo, ”), signature))
+// and that RAM sizing fields agree whether or not telemetry columns are populated,
+// while P80WallMS reflects positive wall_ms samples.
 //
-// verifies: AIRA-323
+// verifies: AIRA-323, AIRA-321, AIRA-384
 func TestConfinePeakHistoryTelemetryChangesNothingElse(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
-	t.Run("21 rows of one signature from two repos leave 20", func(t *testing.T) {
+	t.Run("retention keeps 20 rows per (kind, repo, signature)", func(t *testing.T) {
 		db := openConfineHistoryTestDB(t)
-		for i := 0; i < 21; i++ {
-			repo := "aaaaaaaaaaaaaaaa"
-			if i%2 == 1 {
-				repo = "bbbbbbbbbbbbbbbb"
-			}
-			peak := int64(100 + i)
-			if err := db.RecordConfinePeak(ctx, ResourcePeakObservation{
-				Kind: ResourcePeakKindConfine, Signature: "make\x00test", Peak: &peak, At: base.Add(time.Duration(i) * time.Second),
-				WallMS: int64p(10), WaitMS: int64p(1), StartedAtMS: int64p(1_763_078_400_000), Repo: repo,
-			}); err != nil {
-				t.Fatal(err)
+		for i := 0; i < 25; i++ {
+			for _, repo := range []string{"aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"} {
+				peak := int64(100 + i)
+				if err := db.RecordConfinePeak(ctx, ResourcePeakObservation{
+					Kind: ResourcePeakKindConfine, Signature: "make\x00test", Peak: &peak, At: base.Add(time.Duration(i) * time.Second),
+					WallMS: int64p(10), WaitMS: int64p(1), StartedAtMS: int64p(1_763_078_400_000), Repo: repo,
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
-		if rows := readTelemetryRows(t, db.db, "make\x00test"); len(rows) != 20 {
-			t.Fatalf("retained=%d, want 20 per (kind, signature) regardless of repo", len(rows))
+		rows := readTelemetryRows(t, db.db, "make\x00test")
+		if len(rows) != 40 {
+			t.Fatalf("retained=%d, want 40 (20 per repo)", len(rows))
+		}
+		countByRepo := map[string]int{}
+		for _, r := range rows {
+			countByRepo[r.repo.String]++
+		}
+		if countByRepo["aaaaaaaaaaaaaaaa"] != 20 || countByRepo["bbbbbbbbbbbbbbbb"] != 20 {
+			t.Fatalf("per-repo counts=%v, want 20 each", countByRepo)
 		}
 	})
-	t.Run("the estimator readers ignore the new columns", func(t *testing.T) {
+	t.Run("the estimator RAM fields match with or without telemetry", func(t *testing.T) {
 		populated := openConfineHistoryTestDB(t)
 		bare := openConfineHistoryTestDB(t)
 		for s := 0; s < 4; s++ {
@@ -127,9 +134,18 @@ func TestConfinePeakHistoryTelemetryChangesNothingElse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := populated.ResourcePeakHistory(ctx, ResourcePeakKindConfine, signature)
-			if err != nil || got != want {
-				t.Fatalf("%s: history with telemetry %+v (err %v) != without %+v", signature, got, err, want)
+			got, err := populated.ResourcePeakHistoryForRepo(ctx, ResourcePeakKindConfine, "none", signature)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotWithoutWall := got
+			gotWithoutWall.P80WallMS = 0
+			gotWithoutWall.WallSampleCount = 0
+			if gotWithoutWall != want {
+				t.Fatalf("%s: history RAM fields with telemetry %+v != without %+v", signature, got, want)
+			}
+			if got.P80WallMS <= 0 {
+				t.Fatalf("%s: expected positive P80WallMS from wall_ms samples, got %+v", signature, got)
 			}
 		}
 	})

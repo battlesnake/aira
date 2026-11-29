@@ -82,6 +82,9 @@ func (d *daemonDispatcher) dispatchConfineHistory(ctx context.Context, request c
 		}
 		pageRequest.Args["paged"] = true
 		pageRequest.Args["after_kind"] = cursor.Kind
+		if cursor.Repo != "" {
+			pageRequest.Args["after_repo"] = cursor.Repo
+		}
 		pageRequest.Args["after_signature"] = cursor.Signature
 		response := d.dispatchConfineManagementOnce(ctx, pageRequest)
 		if !response.OK {

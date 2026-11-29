@@ -35,10 +35,13 @@ var pinChargeReserveAllowList = map[string]struct {
 	"enqueueAdmitInternal existing.charge":      {1, "the SET re-derives the grant-time booking (pinChargeFor)"},
 	"resizeRunningConfineLocked target.charge":  {1, "--resize writes the booking"},
 	"resizeRunningConfineLocked target.reserve": {1, "--resize keeps the booking below the pin (bookingField)"},
-	// Pin sites: the grant echo, head feasibility, the physical-fit rule.
-	"admitConnection waiter.reserve":           {1, "the grant echoes the pin; the client writes it as memory.max"},
-	"admitCouldFitBesideLocked waiter.reserve": {1, "head eligibility and the AIRA-350 guard G: the full pin must fit beside the small leases' pins"},
-	"admitFitLocked waiter.reserve":            {1, "the physical-fit rule"},
+	// Pin sites: the grant echo, head feasibility, the physical-fit rule, and
+	// AIRA-385's derived pinnedTotal + elastic fast-lane pin bound.
+	"rederiveLedgerLocked waiter.reserve":       {1, "AIRA-385: sum granted pins (pinnedTotal) so elastic fast-lane slack deducts pin discounts already spent"},
+	"admitConnection waiter.reserve":            {1, "the grant echoes the pin; the client writes it as memory.max"},
+	"admitCouldFitBesideLocked waiter.reserve":  {1, "head eligibility and the AIRA-350 guard G: the full pin must fit beside the small leases' pins"},
+	"admitFitWithCeilingsLocked waiter.reserve": {1, "the physical-fit rule"},
+	"admitFitWithSlackLocked waiter.reserve":    {1, "AIRA-385: elastic fast-lane grant checks full pin against unclaimedPhysical - safetyFloor"},
 	// AIRA-350: the small leases' pins (S_pin) for guard G, and the lane grant's
 	// journal line (the pin beside the booking).
 	"plus waiter.reserve":                    {1, "S_pin, G's RAM occupancy: a scoped small lease uses at most its pin"},

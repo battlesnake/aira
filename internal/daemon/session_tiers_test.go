@@ -42,12 +42,23 @@ func namesOf(waiters []*admitWaiter) string {
 	return strings.Join(names, ",")
 }
 
-// preTierOrder is an ORACLE copy of the pre-381 admitOrderLocked: pushed
-// (latest first), then high, then the rest, both in enqueue order.
+// preTierOrder is an ORACLE copy of unmarked admitOrderLocked (AIRA-381 + AIRA-385):
+// pushed (latest first), then job-high with attested per-session fair-share, then
+// normal with attested per-session fair-share.
 func preTierOrder(queue *sliceQueue) []*admitWaiter {
 	var pushed, high, rest []*admitWaiter
+	activeJobs := map[string]int{}
 	for _, waiter := range queue.waiters {
-		if waiter == nil || waiter.state != admitQueued {
+		if waiter == nil {
+			continue
+		}
+		if waiter.state == admitGranted && waiter.accounted && !waiter.isSubReservation() {
+			if owner := fairShareOwner(waiter); owner != "" {
+				activeJobs[owner]++
+			}
+			continue
+		}
+		if waiter.state != admitQueued {
 			continue
 		}
 		switch {
@@ -64,6 +75,8 @@ func preTierOrder(queue *sliceQueue) []*admitWaiter {
 			pushed[j], pushed[j-1] = pushed[j-1], pushed[j]
 		}
 	}
+	sortBucketFairShare(high, activeJobs)
+	sortBucketFairShare(rest, activeJobs)
 	return append(append(pushed, high...), rest...)
 }
 
@@ -434,12 +447,22 @@ func TestSessionTiersT29OrderOnlyAgainstProduction(t *testing.T) {
 				waiter.pushSeq = queueA.seq
 			}
 		}
-		// B: held first, then A's evaluation order with high cleared and pushes kept.
+		// B: held first, then A's evaluation order with high cleared, owner tail
+		// stripped (so B's unmarked fair-share does not re-sort across A's tiers),
+		// and pushes kept. Re-synced before each pass so dynamic activeJobs changes
+		// in A's order are mirrored in B's evaluation order.
+		stripOwnerSuffix := func(scopeID string) string {
+			if at := strings.IndexByte(scopeID, '@'); at >= 0 {
+				return scopeID[:at]
+			}
+			return scopeID
+		}
 		bWaiters := []*admitWaiter{cloneTierWaiter(held)}
 		pairs := map[*admitWaiter]*admitWaiter{held: bWaiters[0]}
-		for _, waiter := range admitOrderLocked(queueA, marks) {
+		for _, waiter := range population[1:] {
 			clone := cloneTierWaiter(waiter)
 			clone.high = false
+			clone.scopeID = stripOwnerSuffix(clone.scopeID)
 			bWaiters = append(bWaiters, clone)
 			pairs[waiter] = clone
 		}
@@ -448,6 +471,25 @@ func TestSessionTiersT29OrderOnlyAgainstProduction(t *testing.T) {
 		registerAdmitQueue(serverA, queueA)
 		registerAdmitQueue(serverB, queueB)
 		for pass := 0; pass < 6; pass++ {
+			orderedQueued := admitOrderLocked(queueA, marks)
+			rebuiltB := make([]*admitWaiter, 0, len(queueB.waiters))
+			for _, a := range queueA.waiters {
+				if b := pairs[a]; b != nil && b.state != admitQueued {
+					rebuiltB = append(rebuiltB, b)
+				}
+			}
+			nextSeq := int64(1)
+			for _, b := range rebuiltB {
+				b.seq = nextSeq
+				nextSeq++
+			}
+			for _, a := range orderedQueued {
+				b := pairs[a]
+				b.seq = nextSeq
+				nextSeq++
+				rebuiltB = append(rebuiltB, b)
+			}
+			queueB.waiters = rebuiltB
 			serverA.evaluateAdmitQueue(queueA)
 			serverB.evaluateAdmitQueue(queueB)
 			for a, b := range pairs {
@@ -456,9 +498,18 @@ func TestSessionTiersT29OrderOnlyAgainstProduction(t *testing.T) {
 						trial, pass, a.name, a.state, a.bypassed, b.state, b.bypassed)
 				}
 			}
-			if !queueA.freezeArmedAt.Equal(queueB.freezeArmedAt) || queueA.freezeHolderSeq != queueB.freezeHolderSeq {
-				t.Fatalf("trial %d pass %d: anchor A %v/%d, B %v/%d", trial, pass,
-					queueA.freezeArmedAt, queueA.freezeHolderSeq, queueB.freezeArmedAt, queueB.freezeHolderSeq)
+			wantHolderSeqB := int64(0)
+			if queueA.freezeHolderSeq != 0 {
+				for _, a := range queueA.waiters {
+					if a != nil && a.seq == queueA.freezeHolderSeq {
+						wantHolderSeqB = pairs[a].seq
+						break
+					}
+				}
+			}
+			if !queueA.freezeArmedAt.Equal(queueB.freezeArmedAt) || queueB.freezeHolderSeq != wantHolderSeqB {
+				t.Fatalf("trial %d pass %d: anchor A %v/%d (mapped %d), B %v/%d", trial, pass,
+					queueA.freezeArmedAt, queueA.freezeHolderSeq, wantHolderSeqB, queueB.freezeArmedAt, queueB.freezeHolderSeq)
 			}
 			if pa, pb := serverA.admitSliceSnapshot("/slice").phase, serverB.admitSliceSnapshot("/slice").phase; pa != pb {
 				t.Fatalf("trial %d pass %d: phase A %s, B %s", trial, pass, pa, pb)

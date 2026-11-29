@@ -25,16 +25,10 @@ var projectOwnershipTables = []string{
 	"relations",
 	"findings",
 	"leases",
-	"supervisor_leases",
 	"area_hints",
-	"gates",
-	"gate_results",
-	"gate_proofs",
-	"gate_attestations",
 	"test_report_counter",
 	"rant_counter",
 	"compute_event_counter",
-	"command_event_counter",
 	"quota_snapshot_counter",
 }
 

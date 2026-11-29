@@ -17,7 +17,32 @@ import (
 
 	"aira/internal/core"
 	"aira/internal/runner"
+	"aira/internal/store"
+
+	"golang.org/x/sys/unix"
 )
+
+func unixPeerCredential(conn net.Conn) (uid, pid int, err error) {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0, 0, errors.New("peer is not a Unix socket")
+	}
+	raw, err := unixConn.SyscallConn()
+	if err != nil {
+		return 0, 0, err
+	}
+	var cred *unix.Ucred
+	var controlErr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, controlErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return 0, 0, err
+	}
+	if controlErr != nil || cred == nil {
+		return 0, 0, controlErr
+	}
+	return int(cred.Uid), int(cred.Pid), nil
+}
 
 const (
 	// admitWaitCeilingMs is runner.AdmitWaitCeiling expressed in milliseconds —
@@ -62,7 +87,7 @@ const (
 	// a generous deadline costs nothing there; it must NEVER be used for
 	// admitHistoryTimeout's hot-path
 	// callers.
-	dumpHistoryTimeout                        = 30 * time.Second
+	dumpHistoryTimeout                        = 90 * time.Second
 	oomSteerIntervalCeiling                   = time.Second
 	admitSliceHeadroomBaseDefault       int64 = 2 << 30
 	admitSliceHeadroomSupervisorDefault int64 = 64 << 20
@@ -316,7 +341,8 @@ type admitWaiter struct {
 	// enqueue literal and never written again. A re-established lease (ARDR, whose
 	// record carries no signature) gets false; it is granted and never re-queued,
 	// so no lane decision ever reads it there.
-	laneKind bool
+	laneKind  bool
+	fastClass admitFastClass
 
 	// AIRA-350. DIAGNOSIS ONLY, on the AIRA-149 terms above: no admission or grant
 	// decision reads either, both are written only by an evaluator pass under
@@ -422,15 +448,18 @@ func (w *admitWaiter) discounted() bool {
 // on the one-slice (aira.slice) assertion (D1). jobs counts either resource's
 // granted && accounted waiters (they are the same set).
 func rederiveLedgerLocked(queue *sliceQueue) (outstanding int64, cpu int64, vram int64, jobs int) {
+	var pinnedTotal int64
 	for _, waiter := range queue.waiters {
 		if waiter == nil || waiter.state != admitGranted || !waiter.accounted {
 			continue
 		}
 		outstanding += waiter.ledgerCharge()
+		pinnedTotal = addClamp(pinnedTotal, waiter.reserve)
 		cpu = addClamp(cpu, waiter.cpu)
 		vram = addClamp(vram, waiter.vram) // AIRA-268: third ledger resource
 		jobs++
 	}
+	queue.pinnedTotal = pinnedTotal
 	return outstanding, cpu, vram, jobs
 }
 
@@ -482,12 +511,36 @@ func (w *admitWaiter) isSubReservation() bool {
 // normal; enqueue order inside each bucket. tiers is the table the caller
 // loaded (nil or empty: every unpushed waiter is MEDIUM, which is exactly the
 // pre-381 `pushed, high, rest`). Untiered waiters are MEDIUM (waiterTier).
+// fairShareOwner extracts the attested session owner from w.scopeID exclusively
+// via runner.ParseConfineScopeID (never unattested w.owner, preserving AIRA-381
+// I6). Sub-reservations, scope-less waiters, and ownerless scope IDs return "".
+func fairShareOwner(w *admitWaiter) string {
+	if w == nil || w.isSubReservation() || w.scopeID == "" {
+		return ""
+	}
+	_, _, _, owner, ok := runner.ParseConfineScopeID(w.scopeID)
+	if !ok {
+		return ""
+	}
+	return owner
+}
+
 func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier) []*admitWaiter {
 	var pushed []*admitWaiter
 	// buckets[2*rank + 0] is the tier's job-high waiters, [2*rank + 1] its normal.
 	var buckets [6][]*admitWaiter
+	activeJobs := map[string]int{}
 	for _, waiter := range queue.waiters {
-		if waiter == nil || waiter.state != admitQueued {
+		if waiter == nil {
+			continue
+		}
+		if waiter.state == admitGranted && waiter.accounted && !waiter.isSubReservation() {
+			if owner := fairShareOwner(waiter); owner != "" {
+				activeJobs[owner]++
+			}
+			continue
+		}
+		if waiter.state != admitQueued {
 			continue
 		}
 		if waiter.pushSeq > 0 {
@@ -502,9 +555,62 @@ func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier) []*admitW
 	}
 	sortPushedLatestFirst(pushed)
 	for _, bucket := range buckets {
+		sortBucketFairShare(bucket, activeJobs)
 		pushed = append(pushed, bucket...)
 	}
 	return pushed
+}
+
+type fairShareKey struct {
+	waiter        *admitWaiter
+	round         int
+	firstOwnerSeq int64
+}
+
+func sortBucketFairShare(bucket []*admitWaiter, activeJobs map[string]int) {
+	if len(bucket) <= 1 {
+		return
+	}
+	keys := make([]fairShareKey, len(bucket))
+	firstSeqByOwner := map[string]int64{}
+	queuedByOwner := map[string]int{}
+	for i, waiter := range bucket {
+		owner := fairShareOwner(waiter)
+		if owner == "" {
+			keys[i] = fairShareKey{waiter: waiter, round: 0, firstOwnerSeq: waiter.seq}
+			continue
+		}
+		firstSeq, seen := firstSeqByOwner[owner]
+		if !seen {
+			firstSeq = waiter.seq
+			firstSeqByOwner[owner] = firstSeq
+		}
+		k := queuedByOwner[owner]
+		queuedByOwner[owner] = k + 1
+		keys[i] = fairShareKey{
+			waiter:        waiter,
+			round:         activeJobs[owner] + k,
+			firstOwnerSeq: firstSeq,
+		}
+	}
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && fairShareKeyLess(keys[j], keys[j-1]); j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	for i, key := range keys {
+		bucket[i] = key.waiter
+	}
+}
+
+func fairShareKeyLess(a, b fairShareKey) bool {
+	if a.round != b.round {
+		return a.round < b.round
+	}
+	if a.firstOwnerSeq != b.firstOwnerSeq {
+		return a.firstOwnerSeq < b.firstOwnerSeq
+	}
+	return a.waiter.seq < b.waiter.seq
 }
 
 // sortPushedLatestFirst orders pushed waiters by descending pushSeq. pushSeq
@@ -791,6 +897,7 @@ type sliceQueue struct {
 	// (sum across slices) — revisit then. Per-slice keeps it parallel to RAM and
 	// makes cross-slice ledger-clobber unrepresentable.
 	outstanding    int64
+	pinnedTotal    int64
 	cpuOutstanding int64
 	// AIRA-268. vramOutstanding is the Σ declared GPU-VRAM over granted leases, the
 	// third ledger resource. Like cpuOutstanding it is a re-derived cache (only
@@ -933,6 +1040,9 @@ type AdmitResponse struct {
 	// pin, which the client writes as the scope memory.max: the cap is unchanged.
 	// An older client ignores the field (json.Unmarshal drops unknown keys).
 	Charge int64 `json:"charge,omitempty"`
+	// AIRA-384. LearnedWorkerOverheadBytes is clamp(1.25 * max_clean_anon_peak, 256 MiB, 2 GiB)
+	// from pytest-worker history for (repo, cwd) on --delegate-ram parent grants.
+	LearnedWorkerOverheadBytes int64 `json:"learned_worker_overhead_bytes,omitempty"`
 }
 
 type admitRequest struct {
@@ -943,7 +1053,10 @@ type admitRequest struct {
 	// none — the confine client sends DefaultConfineCPUCores). A value that exceeds
 	// R×NumCPU is impossible on this box and is refused fail-fast in admitConnection
 	// before any enqueue (design §7 "RequestInvalid").
-	cpu int64
+	cpu       int64
+	hasCPU    bool
+	cpuPinned bool
+	timeoutMS int64
 	// AIRA-268. vram is the declared GPU-VRAM reservation, the third ledger
 	// resource. OPTIONAL on the wire (absent → 0, not a GPU job, ungated). Only
 	// STRUCTURAL validation at parse (non-negative); the "exceeds the configured
@@ -960,6 +1073,8 @@ type admitRequest struct {
 	// it (a §6 collision flagged for the owner — the ceilings are now vestigial).
 	nonBlocking bool
 	signature   string
+	repo        string
+	cwd         string
 	pinned      bool
 	scopeID     string
 	name        string
@@ -1003,7 +1118,11 @@ type admitRequest struct {
 	// absent→queued — a genuine fresh admission — which is what keeps establish-granted
 	// scoped to the re-declare entrypoint alone. Set only by enqueueReDeclare; no wire
 	// field.
-	reDeclare bool
+	reDeclare      bool
+	statsLoaded    bool
+	statsAttempted bool
+	statsErr       error
+	stats          runner.PeakRSSStats
 }
 
 type admitRejection struct {
@@ -1258,14 +1377,15 @@ type admitSnapshot struct {
 	// marks each granted scope that is a small lease; queuedLaneWait and
 	// queuedHeldByHead are the matched queued waiter's last-pass diagnoses (the
 	// AIRA-24 probe), taken at the same match as queuedReserveBytes.
-	laneOn           bool
-	laneCapacity     int64
-	laneJobMax       int64
-	laneUsed         int64
-	laneJobs         int
-	scopeSmall       map[string]bool
-	queuedLaneWait   string
-	queuedHeldByHead bool
+	laneOn                bool
+	laneCapacity          int64
+	laneEffectiveCapacity int64
+	laneJobMax            int64
+	laneUsed              int64
+	laneJobs              int
+	scopeSmall            map[string]bool
+	queuedLaneWait        string
+	queuedHeldByHead      bool
 	// AIRA-370. The matched queued waiter's last-pass wait diagnosis (lane on or
 	// off), taken at the same match; and the CPU slot ledger's booked total
 	// (queue.cpuOutstanding) from the same locked walk as outstanding.
@@ -1381,6 +1501,14 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 	if s.admitFreezeMaxHold <= 0 {
 		phase = "disabled"
 	}
+	var memCurrent, memMaximum, memReclaimable, memEffectiveMax int64
+	var memOK bool
+	if s.smallLaneOn() {
+		memCurrent, memMaximum, memReclaimable, memOK, _ = s.memoryReader()(path)
+		if memOK {
+			memEffectiveMax = s.admitEffectiveMaximum(path, memMaximum)
+		}
+	}
 	s.admitRegistryMu.Lock()
 	queue := s.admitQueueForLocked(path)
 	if queue == nil {
@@ -1412,20 +1540,23 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		scopeVRAM:       make(map[string]int64, len(queue.waiters)),
 		scopeSmall:      map[string]bool{},
 	}
-	// AIRA-350, diagnosis only: the lane's occupancy from the same walk the
-	// evaluator derives it with, never a stored counter.
-	if s.smallLaneOn() {
-		occ := smallLeasesLocked(queue, s.smallLaneJobMax)
-		snapshot.laneOn, snapshot.laneCapacity, snapshot.laneJobMax = true, s.smallLaneCap, s.smallLaneJobMax
-		snapshot.laneUsed, snapshot.laneJobs = occ.booked, occ.jobs
-	}
-	queuedBytes := int64(0)
 	// ONE reading of the clock for the whole walk (AIRA-108): ages taken per-row
 	// would drift across a long waiter list, so two rows could report an ordering
 	// the queue never had.
 	now := s.admitNowTime()
 	// S11. The freeze state at this same instant — part of the GrantedEstablished bit.
 	snapshot.restartFrozen = s.restartFrozenAt(now)
+	// AIRA-350, diagnosis only: the lane's occupancy from the same walk the
+	// evaluator derives it with, never a stored counter.
+	if s.smallLaneOn() {
+		occ := smallLeasesLocked(queue, s.smallLaneJobMax, now)
+		snapshot.laneOn, snapshot.laneCapacity, snapshot.laneJobMax = true, s.smallLaneCap, s.smallLaneJobMax
+		snapshot.laneUsed, snapshot.laneJobs = occ.booked, occ.jobs
+		if !snapshot.restartFrozen && memOK {
+			snapshot.laneEffectiveCapacity = s.liveFastLaneEffectiveCapLocked(queue, memCurrent, memEffectiveMax, memReclaimable, occ, tiers)
+		}
+	}
+	queuedBytes := int64(0)
 	// AIRA-309. The QUEUED half is walked in EVALUATION order (admitOrderLocked),
 	// so the position, the queued-ahead total and the AIRA-308 rows describe the
 	// queue the evaluator actually runs — a pushed job is position 1.
@@ -1530,7 +1661,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// not a GPU job"), so every scope row gets an established VRAMBytes rather
 		// than an unevaluated one. Same match, same guard as scopeReserves.
 		snapshot.scopeVRAM[waiter.scopeID] = waiter.vram
-		if snapshot.laneOn && smallLease(waiter, s.smallLaneJobMax) {
+		if snapshot.laneOn && smallLease(waiter, s.smallLaneJobMax, now) {
 			snapshot.scopeSmall[waiter.scopeID] = true
 		}
 	}
@@ -1592,65 +1723,84 @@ func (s *Server) admitCeiling(path string, maximum int64) int64 {
 	return subtractFloor(maximum, s.admitSliceHeadroom(s.admitOutstandingJobs(path)+1))
 }
 
+func (s *Server) readAdmitPeakStats(request admitRequest) (runner.PeakRSSStats, bool, error) {
+	if request.signature == "" {
+		return runner.PeakRSSStats{}, false, nil
+	}
+	read := s.admitPeakHistory
+	if read == nil && s.db != nil {
+		read = func(readCtx context.Context, signature string) (runner.PeakRSSStats, error) {
+			return s.db.ConfinePeakHistoryForRepo(readCtx, request.repo, signature)
+		}
+	}
+	if read == nil {
+		return runner.PeakRSSStats{}, false, nil
+	}
+	readCtx, cancel := context.WithTimeout(context.Background(), admitHistoryTimeout)
+	defer cancel()
+	readStart := time.Now()
+	stats, err := read(readCtx, request.signature)
+	if err != nil {
+		logAdmitHistoryReadFailure(request.signature, time.Since(readStart), readCtx.Err(), err)
+		return runner.PeakRSSStats{}, true, err
+	}
+	return stats, true, nil
+}
+
+func (s *Server) populateAdmitPeakStats(request *admitRequest) {
+	if request == nil || request.statsLoaded {
+		return
+	}
+	request.statsLoaded = true
+	if request.signature == "" {
+		return
+	}
+	needRAM := !request.pinned
+	needCPU := !request.cpuPinned
+	needFast := s.smallLaneOn() && (request.timeoutMS == 0 || request.timeoutMS > fastDurationBoundMS)
+	if !needRAM && !needCPU && !needFast {
+		return
+	}
+	request.stats, request.statsAttempted, request.statsErr = s.readAdmitPeakStats(*request)
+}
+
+func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
+	if request.cpuPinned {
+		return request.cpu
+	}
+	if !request.hasCPU && request.signature == "" {
+		return 0
+	}
+	if request.hasCPU && request.cpu != runner.DefaultConfineCPUCores && stats.CPUSampleCount < 3 {
+		return request.cpu
+	}
+	if stats.CPUSampleCount >= 3 && stats.P80WallMS >= 5000 && stats.P80AvgCores < 0.10 {
+		return 0
+	}
+	if stats.CPUSampleCount >= 3 {
+		cores := int64(s.cpuCoreCounter()())
+		if cores < 1 {
+			cores = 1
+		}
+		rounded := int64(math.Round(stats.P80AvgCores))
+		if rounded < 1 {
+			return 1
+		}
+		if rounded > cores {
+			return cores
+		}
+		return rounded
+	}
+	return 1
+}
+
 func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64, string) {
 	if request.pinned {
 		return request.reserve, "pinned:client"
 	}
-	// AIRA-314. A command's own largest CLEAN recorded peak floors its unpinned
-	// reserve, at every sample count. The pre-AIRA-314 resolution runs unchanged
-	// inside the closure below, which hands back the per-signature stats its own
-	// read returned (own, left zero unless the read succeeded); the floor is ONE
-	// max() over the closure's result, so no return can escape it. It is applied
-	// AFTER the whole resolution, never inside the AIRA-153 fit or AIRA-151 clamp,
-	// so their guards (including the clamp's MaxOOMPeak < fit) see today's inputs.
-	//
-	// The floor is a MEASUREMENT, so it is never fitted to the slice: over the
-	// ceiling it is returned as is and admitConnection refuses it
-	// E_ADMIT_TOO_LARGE, exactly as an over-ceiling ordinary estimate is.
-	//
-	// The label names the term that acted (AIRA-149): the floor's own basis only
-	// when the floor STRICTLY raised the value (a tie keeps today's basis), with
-	// ,ceiling-fitted and ,ceiling-clamped dropped (the value is neither the fitted
-	// prior nor the clamp), and ,oom-on-record under exactly the OOM branch's own
-	// entry condition, so nothing outside that branch names an OOM record.
 	var own runner.PeakRSSStats
 	reserve, basis := func() (int64, string) {
-		// AIRA-153. ONE quantity governs every auto-sized value this function can
-		// place against `ceiling`: the largest reserve the slice can actually GRANT
-		// one job. `ceiling` is only the largest ADMISSIBLE one — the grant gate is
-		// strictly tighter (AIRA-150) — so anything AIRA sizes for ITSELF is bounded
-		// by `fit`, never by `ceiling`.
-		//
-		// Two sites, below: the client's unpinned prior (SITE 1) and AIRA-151's
-		// OOM-escalation clamp (SITE 3). SITE 2 was the machine-wide p90 prior,
-		// deleted by AIRA-341: a command with no usable history of its own now
-		// gets SITE 1's prior, the client's default. `fit` is 0 when the slice is
-		// too small for any viable reserve, and every site then leaves the value
-		// alone so the existing terminal E_ADMIT_TOO_LARGE answers, naming both
-		// numbers.
 		fit := runner.SliceFittedReserve(ceiling)
-
-		// SITE 1 — the client's unpinned prior. runner.ResolveConfineReserve hands
-		// the daemon a compiled-in constant with no relationship to this command or
-		// to this slice, and that function is pure and portable precisely so the
-		// reserve decision has ONE home (AIRA-62); the daemon is the only party that
-		// knows the ceiling, so the bounding happens here.
-		//
-		// GATED on `>= ceiling`: only a prior that is REFUSED today (`>`), or that
-		// lands exactly on the ungrantable ceiling (`==`, AIRA-150 route 3), is
-		// touched. Where the default already fits and is already granted, this
-		// function returns byte-for-byte what it returns today — lowering a working
-		// job's kernel-enforced memory.max by 13% would be silent under-provisioning.
-		//
-		// Applied BEFORE anything reads `request.reserve`, which is load-bearing in
-		// two directions: all six sites that return the hint verbatim inherit it, and
-		// the OOM escalation's `escalated > reserve` comparison sees the fitted value
-		// as its FLOOR, so the escalation can still raise the reserve to whatever
-		// this command's own OOM evidence justifies. Fitting AFTER the resolution
-		// instead would let a blind prior beat an escalation the job's own kill
-		// earned, sizing the job BELOW what its own evidence says it needs.
-		//
-		// `request` is a value copy (see the signature), so this cannot escape.
 		fitted := ""
 		if fit > 0 && request.reserve >= ceiling {
 			request.reserve, fitted = fit, ",ceiling-fitted"
@@ -1658,48 +1808,30 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 		historyUnavailable := false
 		insufficientSamples := false
 		if request.signature != "" {
-			read := s.admitPeakHistory
-			if read == nil && s.db != nil {
-				read = s.db.ConfinePeakHistory
+			var (
+				stats     runner.PeakRSSStats
+				attempted bool
+				err       error
+			)
+			if request.statsLoaded {
+				stats, attempted, err = request.stats, request.statsAttempted, request.statsErr
+			} else {
+				stats, attempted, err = s.readAdmitPeakStats(request)
 			}
-			if read != nil {
-				readCtx, cancel := context.WithTimeout(context.Background(), admitHistoryTimeout)
-				defer cancel()
-				readStart := time.Now()
-				stats, err := read(readCtx, request.signature)
+			if attempted {
 				if err != nil {
-					// The read itself could not be established (timeout / DB error).
-					// Distinguish this from genuine absence of history so the basis is
-					// honest; the reserve value still falls back safely below.
 					historyUnavailable = true
-					logAdmitHistoryReadFailure(request.signature, time.Since(readStart), readCtx.Err(), err)
 				} else {
 					own = stats
 					reserve := request.reserve
 					ordinary := stats
 					ordinary.OOMCount = 0
-					// AIRA-149 (D4). The estimator's OWN basis is kept in BOTH arms. This
-					// local used to start at a hardcoded "fallback:insufficient-samples"
-					// that survived whenever ok == false, which is a false label the moment
-					// the real reason was something else (fallback:malformed, reachable
-					// through the injected history seam). The VALUE path is unchanged:
-					// reserve still moves only when the estimate is usable.
 					estimated, estimateUsable, basis := runner.EstimateMemoryReserve(ordinary, 0)
-					// AIRA-153. The fit token travels by PROVENANCE, never by comparing
-					// numbers: `suffix` carries it only while `reserve` still holds the
-					// fitted PRIOR, and is cleared the moment this command's own measured
-					// evidence takes over. An ORDINARY ESTIMATE is never fitted — over the
-					// ceiling it is refused terminally, naming both numbers, because a
-					// measurement may not be silently reduced to fit an established fact
-					// the way a guess may. (AIRA-149's rule: a label must name the term
-					// that acted, and two terms can coincide on a value.)
 					suffix := fitted
 					if estimateUsable {
 						reserve, suffix = estimated, ""
 					}
 					if stats.TotalCount > 0 {
-						// Some observations exist but did not yield a usable estimate
-						// (fewer than three usable samples): not genuine "no history".
 						insufficientSamples = true
 					}
 					if stats.OOMCount > 0 && stats.MaxOOMPeak > 0 {
@@ -1709,98 +1841,10 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 						} else {
 							escalated += escalated / 2
 						}
-						// AIRA-149 (D1). reserve-basis names the provenance of the number
-						// actually RETURNED, not the branch that was entered.
-						//
-						// "estimate:oom-escalated" used to be returned unconditionally from
-						// here, which is true of exactly ONE of this branch's five outcomes.
-						// In the commonest state right after a first OOM -- one sample, so no
-						// usable ordinary estimate, and a 1.5x escalation far below the
-						// unpinned 1 GiB client default -- the value returned is the client's
-						// own default (or the ceiling it was clamped to), and nothing derived
-						// from the OOM peak appears in it.
-						//
-						// ",oom-on-record" is NOT decoration. "estimate:oom-escalated" carried
-						// two meanings welded together: ATTRIBUTION ("an OOM record for THIS
-						// signature was found and consulted") and PROVENANCE ("the number is
-						// 1.5x the OOM peak"). Only the provenance half was ever false, and the
-						// attribution half is load-bearing: AIRA-128's real-cgroup fixture uses
-						// it as the proof that a real kernel OOM travelled memory.events ->
-						// confine teardown -> RecordConfinePeak -> ConfinePeakHistory -> here.
-						// Reporting a bare fallback basis would have deleted a verified
-						// property while fixing a false one.
-						//
-						// The tie-break is stated rather than accidental: the escalation is
-						// deemed to have determined the value only when it STRICTLY raised it,
-						// which is the existing condition, unchanged. On an exact tie both
-						// terms produce the same number and the source basis is reported.
-						//
-						// The grammar is the existing one: family:name[:params] with
-						// COMMA-separated params, as estimate:max=%d,n=%d,f=115 already uses.
-						// No space, which the trailer's key=value field forbids.
 						oomBasis := basis + ",oom-on-record"
 						if escalated > reserve {
 							reserve = escalated
 							oomBasis = "estimate:oom-escalated"
-							// AIRA-151. The clamp lives INSIDE this branch, which is
-							// the whole change.
-							//
-							// An OOM observed at the present ceiling is genuinely too
-							// large. Earlier censored caps are allowed to climb to the
-							// ceiling so a runnable job is never permanently wedged.
-							//
-							// That justification is about a value DERIVED FROM THE OOM
-							// PEAK. It does not apply to the blind unpinned client
-							// default, nor to an ordinary peak-history estimate: for
-							// those the no-OOM path already refuses an over-ceiling
-							// value terminally with E_ADMIT_TOO_LARGE (the reserve >
-							// ceiling boundary in admitConnection), naming both
-							// numbers, and an OOM record must not make the same number
-							// behave differently. A clamped reserve is exactly the
-							// ENTRY ceiling, and such a reserve is grantable only while
-							// the slice's charge stays inside a band of one per-job
-							// headroom term per job the request entered behind --
-							// byte-exact zero when it entered an empty slice
-							// (AIRA-150) -- so what the clamp bought those rows was
-							// usually a wait that ends in a refusal anyway, not a run.
-							//
-							// Nesting rather than an escalationDetermined flag is
-							// deliberate: it makes "clamped without the escalation
-							// having set the value" unrepresentable rather than merely
-							// untrue, and keeps ONE condition governing both the basis
-							// and the value, so the label and the number can never
-							// disagree about which term acted. The comparison stays
-							// STRICT: on an exact tie the escalation raised nothing.
-							//
-							// SITE 3 — AIRA-153 retargets both halves of this clamp
-							// from `ceiling` to `fit`, and changes nothing else about
-							// it. The rule, the nesting, the strict tie-break and the
-							// STATIC ceiling (AIRA-103) are AIRA-151's, untouched; the
-							// condition to ENTER is still `reserve > ceiling`, so an
-							// escalation that lands in (fit, ceiling] is left exactly
-							// as it is — it is this command's own evidence and it is
-							// admissible.
-							//
-							// The TARGET moves because AIRA-151 kept this clamp so
-							// "earlier censored caps are allowed to climb ... so a
-							// runnable job is never permanently wedged", and a value
-							// equal to the entry ceiling is not one such a job can be
-							// GRANTED. Every clamped value is now simultaneously
-							// strictly above the OOM peak that produced it (the guard)
-							// and strictly below the ceiling by ~13% (the quantity), so
-							// the rung is a real one.
-							//
-							// The GUARD moves because a job OOM-killed AT a fitted cap
-							// records MaxOOMPeak ~= fit, and FIT(c)/c = 0.8696 lies
-							// inside the clamp band (2/3, 1) BY CONSTRUCTION. Left at
-							// `ceiling` it would clamp that job onto the ceiling every
-							// time, where it is ungrantable, so it waits out the default
-							// 30-minute window, is refused E_ADMIT_SATURATED ("owed a
-							// RETRY, nothing about the request is wrong"), never runs,
-							// and therefore records no new peak — a permanent wedge, not
-							// a rung. Its meaning is unchanged in words: an OOM already
-							// observed at or above what this slice can give is genuinely
-							// too large, so do not pretend otherwise.
 							if fit > 0 && stats.MaxOOMPeak < fit && reserve > ceiling {
 								reserve = fit
 								oomBasis += ",ceiling-clamped"
@@ -1828,6 +1872,33 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 		}
 		return request.reserve, "fallback:no-history" + fitted
 	}()
+	if own.EffectiveCleanReserve > 0 && (own.CleanAnonSampleCount > 0 || own.CleanCapClamped || own.EffectiveCleanUsedAnon) {
+		floor := own.EffectiveCleanReserve
+		if floor <= reserve {
+			return reserve, basis
+		}
+		var floorBasis string
+		if own.EffectiveCleanUsedAnon {
+			peak := own.EffectiveCleanPeak
+			if peak <= 0 {
+				peak = own.MaxCleanAnonPeak
+			}
+			floorBasis = fmt.Sprintf("estimate:own-anon-max=%d,n=%d,f=120", peak, own.SampleCount)
+		} else {
+			peak := own.EffectiveCleanPeak
+			if peak <= 0 {
+				peak = own.MaxCleanPeak
+			}
+			floorBasis = fmt.Sprintf("estimate:own-max=%d,n=%d,f=115", peak, own.SampleCount)
+		}
+		if own.CleanCapClamped {
+			floorBasis += ",cap-clamped"
+		}
+		if own.OOMCount > 0 && own.MaxOOMPeak > 0 {
+			floorBasis += ",oom-on-record"
+		}
+		return floor, floorBasis
+	}
 	if own.MaxCleanPeak <= 0 {
 		return reserve, basis
 	}
@@ -1840,6 +1911,96 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 		floorBasis += ",oom-on-record"
 	}
 	return floor, floorBasis
+}
+
+func (s *Server) resolveLearnedWorkerOverhead(repo, cwd string) int64 {
+	if s == nil || s.db == nil || strings.TrimSpace(cwd) == "" {
+		return 0
+	}
+	canonCWD := filepath.Clean(cwd)
+	if resolved, err := filepath.EvalSymlinks(canonCWD); err == nil {
+		canonCWD = filepath.Clean(resolved)
+	}
+
+	queryDir := func(dir string) (runner.PeakRSSStats, bool) {
+		readCtx, cancel := context.WithTimeout(context.Background(), admitHistoryTimeout)
+		defer cancel()
+		candidate, err := s.db.ResourcePeakHistoryForRepo(readCtx, store.ResourcePeakKindPytestWorker, repo, dir)
+		if err != nil {
+			return runner.PeakRSSStats{}, false
+		}
+		if (candidate.CleanAnonSampleCount == 0 || candidate.MaxCleanAnonPeak <= 0) && repo != "" {
+			if legacy, legacyErr := s.db.ResourcePeakHistoryForRepo(readCtx, store.ResourcePeakKindPytestWorker, "", dir); legacyErr == nil && legacy.CleanAnonSampleCount > 0 && legacy.MaxCleanAnonPeak > 0 {
+				candidate = legacy
+			}
+		}
+		if candidate.CleanAnonSampleCount > 0 && candidate.MaxCleanAnonPeak > 0 {
+			return candidate, true
+		}
+		return runner.PeakRSSStats{}, false
+	}
+
+	var (
+		startDev  uint64
+		hasDev    bool
+		startRepo = repo
+		stats     runner.PeakRSSStats
+	)
+	for dir := canonCWD; ; {
+		if candidate, ok := queryDir(dir); ok {
+			stats = candidate
+			break
+		}
+		if startRepo == runner.RepoIdentityNone {
+			break
+		}
+		// Any directory containing `.git` (dir or gitfile) is a repo, linked-worktree,
+		// or submodule root; stepping above it would cross a RepoIdentity boundary.
+		if _, gitErr := os.Lstat(filepath.Join(dir, ".git")); gitErr == nil {
+			break
+		}
+		if dir == canonCWD {
+			var st unix.Stat_t
+			if statErr := unix.Stat(canonCWD, &st); statErr != nil || (st.Mode&unix.S_IFMT) != unix.S_IFDIR {
+				break
+			}
+			startDev, hasDev = st.Dev, true
+			if startRepo == "" {
+				resolvedRepo, ok := runner.RepoIdentity(canonCWD)
+				if !ok || resolvedRepo == runner.RepoIdentityNone {
+					break
+				}
+				startRepo = resolvedRepo
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		// Respect filesystem mount boundaries just like git discovery does.
+		if hasDev {
+			var pst unix.Stat_t
+			if pErr := unix.Stat(parent, &pst); pErr != nil || (pst.Mode&unix.S_IFMT) != unix.S_IFDIR || pst.Dev != startDev {
+				break
+			}
+		}
+		dir = parent
+	}
+	if stats.CleanAnonSampleCount == 0 || stats.MaxCleanAnonPeak <= 0 {
+		return 0
+	}
+	const (
+		minOverhead int64 = 256 << 20
+		maxOverhead int64 = 2 << 30
+	)
+	overhead := stats.MaxCleanAnonPeak + stats.MaxCleanAnonPeak/4
+	if overhead < minOverhead {
+		overhead = minOverhead
+	}
+	if overhead > maxOverhead {
+		overhead = maxOverhead
+	}
+	return overhead
 }
 
 // acquireAdmitSlot takes one of the admitGlobalMax concurrency slots, or
@@ -1883,23 +2044,10 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		s.writeAdmitError(conn, admitErrorCode(err), err.Error())
 		return
 	}
-	// S5 fail-fast (design §7 "RequestInvalid"): a request for more cores than this
-	// box can EVER provide (cpu > R×NumCPU) is permanently impossible — retrying
-	// never helps — so refuse it up front, before any enqueue, rather than queue a
-	// waiter that can never fit and would sit until its max_wait. Placed here rather
-	// than in validateAdmitArgs because the ceiling is machine-specific (R×NumCPU via
-	// the cpuCoreCounter seam), which the pure validator does not have — the same
-	// split reserve uses (RANGE in the validator, CEILING here).
-	//
-	// Reported as a CLIENT-TERMINAL E_ADMIT_TOO_LARGE with a structured rejection
-	// payload, NOT CodeProtocol. CodeProtocol routes the runner's fail() straight to
-	// the flock fallback (admission_linux.go), launching the job OUTSIDE the ledger —
-	// the AIRA-222 fail-open class this whole rebuild closes. E_ADMIT_TOO_LARGE is in
-	// the runner's terminal pre-payload set; the {Required, Ceiling, Basis} payload
-	// is what validRunnerAdmitRejection requires so the client refuses instead of
-	// degrading. (The figures are cores, rendered by the generic too-large message —
-	// cosmetically byte-flavoured, but this is a hand-crafted-request-only guard:
-	// real clients send DefaultConfineCPUCores.)
+	// AIRA-385 / AIRA-386: single PeakRSSStats lookup shared by resolveAdmitCPU,
+	// resolveAdmitReserve, and fast-lane classification.
+	s.populateAdmitPeakStats(&request)
+	request.cpu = s.resolveAdmitCPU(request, request.stats)
 	if request.cpu > s.cpuCeiling() {
 		s.writeAdmitRejection(conn, CodeAdmitTooLarge, admitRejection{
 			Required: request.cpu, Ceiling: s.cpuCeiling(), Basis: "reject:cpu-too-large",
@@ -2137,6 +2285,10 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 	// admitGrantCharge), so every other grant's frame carries no charge.
 	grant.Charge = admitGrantCharge(waiter)
 	queue.mu.Unlock()
+
+	if strings.HasPrefix(request.signature, runner.AitestParentSignaturePrefix) && request.cwd != "" {
+		grant.LearnedWorkerOverheadBytes = s.resolveLearnedWorkerOverhead(request.repo, request.cwd)
+	}
 
 	if s.admitBeforeWrite != nil {
 		s.admitBeforeWrite(waiter)
@@ -2517,6 +2669,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	// booking at grant. Off and observe give charge 0 (the booking is reserve).
 	charge := bookingField(s.pinChargeFor(request.discountable, reserve), reserve)
 	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, laneKind: laneKindOf(request.signature)}
+	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, request.stats)
 	// Anchor the fresh lease to its connection through the same helper a re-declare
 	// uses, so the anchor identity is set uniformly. The connection's EOF release
 	// compares its own conn against this anchor.
@@ -2704,40 +2857,14 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	// genuinely AHEAD of any waiter reached later in it. Diagnosis only.
 	queuedAhead := 0
 	for _, waiter := range admitOrderLocked(queue, tiers) {
-		// S11 restart-freeze gate (design §4). Placed BEFORE the exclusivity gate and the
-		// fit/grant so a NEW admission during the freeze simply WAITS — it never grants
-		// (never fail-opens), never arms the AIRA-59 fairness anchor (that arm lives in the
-		// budget-refusal branch below, which this skips), and records NO contention and
-		// NO grantable. The no-contention part is load-bearing honesty: a non-blocking
-		// (max_wait_ms==0) admit that times out during the freeze must then read
-		// Contention "unevaluated" (the unset AIRA-149 latch) — the slice is not saturated,
-		// it is frozen — rather than a fabricated "saturated" solitude or a grant-shaped
-		// "unevaluated" (which the runner launches UNCAPPED). A blocking waiter re-evaluates
-		// at freeze-end, woken by the restart timer's signal or the next poll tick.
 		if restartFrozen {
 			waiter.waited = true
 			waiter.blocked = admitBlockedRestartFreeze // AIRA-370 diagnosis
 			continue
 		}
-		// AIRA-101, the exclusivity gate. Placed before the RAM fit check because
-		// exclusivity is an ADDITIONAL orthogonal gate: a waiter it lets through
-		// still has to pass every existing check on its own merits.
-		//
-		// Blocked waiters `continue` from here, BEFORE the head/budget logic below,
-		// so a drain never becomes a head and never arms or advances the AIRA-59
-		// fairness anchor: that duty cycle exists to stop backfill starvation of a
-		// head, and during a drain there is no backfill to stop.
 		if gate.blocks(queue, waiter) {
 			waiter.waited = true
 			waiter.blocked = admitBlockedExclusive // AIRA-370 diagnosis
-			// AIRA-149. A waiter that is not the drain head is blocked because
-			// another waiter is exclusively holding or draining the slice --
-			// something else is in the way BY CONSTRUCTION, so it latches observed
-			// directly. The drain head itself is blocked by !sliceProvablyEmpty
-			// (Σleases > 0), so it takes the shared ledger reading: `observed` while
-			// a lease is held, `none-observed` once the slice is empty. At render
-			// time the AIRA-101 Exclusive arm wins the wording, but the stored
-			// contention value must still be the truthful one.
 			if gate.draining != nil && waiter == gate.draining {
 				waiter.joinContentionLocked(soloReadingLocked(queue, queuedAhead))
 			} else {
@@ -2746,12 +2873,29 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 			queuedAhead++
 			continue
 		}
-		// The fit (RAM ledger and physical floor, CPU, VRAM) is admitFitLocked, the
-		// ONE fit every grant faces, the small-job lane's included (AIRA-350).
-		fit := s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable)
+		walkMax := effectiveMaximum
+		walkCPUCeiling := s.cpuCeiling()
+		if s.smallLaneOn() && !waiter.isSubReservation() && !s.laneEligibleLocked(waiter) {
+			fastOcc := smallLeasesLocked(queue, s.smallLaneJobMax, now)
+			nonFastEmpty := subtractJobCount(queue.outstandingJobs, fastOcc.jobs) == 0
+			if !(nonFastEmpty && head == nil) {
+				fastRAMFloor := min(s.smallLaneCap, effectiveMaximum/8)
+				fastCPUFloor := min(fastFloorMaxCPU, walkCPUCeiling/4)
+				walkMax = subtractFloor(effectiveMaximum, subtractFloor(fastRAMFloor, fastOcc.booked))
+				walkCPUCeiling = subtractFloor(walkCPUCeiling, subtractFloor(fastCPUFloor, fastOcc.cpu))
+			}
+		}
+		fit := s.admitFitWithCeilingsLocked(queue, waiter, current, walkMax, reclaimable, walkCPUCeiling)
 		available, physicalFree, ramFits := fit.available, fit.physicalFree, fit.ramFits
 		fits := fit.all()
-		waiter.blocked = fit.refused(ceilingCut) // AIRA-370 diagnosis; zero when it fits
+		blocked := fit.refused(ceilingCut)
+		if !fits && (walkMax < effectiveMaximum || walkCPUCeiling < s.cpuCeiling()) {
+			fullFit := s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable)
+			if (!fit.ramFits && fullFit.ramFits) || (!fit.cpuFits && fullFit.cpuFits) {
+				blocked |= admitBlockedFastFloor
+			}
+		}
+		waiter.blocked = blocked // AIRA-370 diagnosis; zero when it fits
 		// AIRA-307/309. The head's protection, applied to every LATER job-level
 		// waiter. A sub-reservation is exempt from every form of it and judged on
 		// fit alone, on exclusiveGate.blocks' drain argument: it is an admitted
@@ -2904,18 +3048,12 @@ func (f admitFit) all() bool { return f.ramFits && f.cpuFits && f.vramFits }
 // function and a lane grant faces exactly the RAM ledger, physical, CPU and VRAM
 // fit of a main grant (spec T23: no lane-only copy). queue.mu must be held.
 func (s *Server) admitFitLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable int64) admitFit {
+	return s.admitFitWithCeilingsLocked(queue, waiter, current, effectiveMaximum, reclaimable, s.cpuCeiling())
+}
+
+func (s *Server) admitFitWithCeilingsLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, cpuCeiling int64) admitFit {
 	jobs := addJobCountClamp(queue.outstandingJobs, 1)
 	headroom := s.admitSliceHeadroom(jobs)
-	// S4 (D4): the LEDGER check (ceiling − Σleases, signed) applies in BOTH
-	// modes; the physical current/reclaimable floor is DEV-only. CI drops it
-	// (ledger-only) because nothing runs outside the container; DEV keeps it,
-	// so a slice already over its declared reserve is gated on the real bytes,
-	// alongside the MemAvailable-aware effectiveMaximum above.
-	//
-	// S12: a single accounting — the connection-held ledger (queue.outstanding).
-	// The AIRA-74 scan-adoption addend is gone; a post-restart survivor is
-	// counted ONCE via S11's reload + re-declare, never a second time via a
-	// parallel scan-reconstructed reserve.
 	outstanding := queue.outstanding
 	var available int64
 	if s.shimMode() {
@@ -2923,22 +3061,6 @@ func (s *Server) admitFitLocked(queue *sliceQueue, waiter *admitWaiter, current,
 	} else {
 		available = checkedAvailable(current, effectiveMaximum, reclaimable, outstanding, headroom)
 	}
-	// S5 CONJUNCTIVE FIT (design §7): admit only if EVERY resource fits — RAM
-	// AND CPU. Both are PER-SLICE ledgers: `available` is RAM (ceiling − Σreserve),
-	// and CPU is this queue's own cpuOutstanding against the R×NumCPU ceiling. CPU
-	// is treated per slice on the one-slice (aira.slice) assertion (D1); cores are
-	// machine-wide, so if concurrent slices are ever introduced this must become a
-	// sum across slices.
-	// AIRA-324. The ledger is checked in BOOKING bytes (ledgerCharge: a
-	// discounted waiter's charge, else its reserve). A discounted waiter is
-	// also granted only if its FULL pin fits the slice's real free memory —
-	// ceiling − headroom − effectiveCurrent, the physical half of
-	// checkedAvailable with no ledger term — so as real use climbs a large
-	// pin stops being admitted before the discount can overcommit it. Never
-	// in ci-shim mode (no physical reading, and pinChargeFor never discounts
-	// there). For an undiscounted waiter the rule is implied by the ledger
-	// check above (available <= ceiling − effectiveCurrent), so it is not
-	// re-evaluated, and off/observe decide exactly as before.
 	physicalFree := int64(0)
 	if !s.shimMode() {
 		physicalFree = checkedAvailable(current, effectiveMaximum, reclaimable, 0, headroom)
@@ -2947,12 +3069,24 @@ func (s *Server) admitFitLocked(queue *sliceQueue, waiter *admitWaiter, current,
 	if waiter.discounted() && !s.shimMode() && waiter.reserve > physicalFree {
 		ramFits = false
 	}
+	cpuFits := waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOutstanding)
+	vramFits := waiter.vram == 0 || s.vramWaiterFitsLocked(waiter.vram, queue.vramOutstanding)
+	return admitFit{available: available, physicalFree: physicalFree, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
+}
+
+func (s *Server) admitFitWithSlackLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, slackBorrow, unclaimedPhysical, safetyFloor, passGrantedPins int64) admitFit {
+	if slackBorrow <= 0 || s.shimMode() {
+		return s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable)
+	}
+	jobs := addJobCountClamp(queue.outstandingJobs, 1)
+	headroom := s.admitSliceHeadroom(jobs)
+	physicalFree := checkedAvailable(current, effectiveMaximum, reclaimable, 0, headroom)
+	available := checkedAvailable(current, effectiveMaximum, reclaimable, queue.outstanding, headroom)
+	effectiveCurrent := subtractFloor(current, max(int64(0), reclaimable))
+	ramFits := effectiveMaximum > headroom &&
+		addClamp(max(effectiveCurrent, queue.outstanding), waiter.ledgerCharge()) <= addClamp(subtractFloor(effectiveMaximum, headroom), slackBorrow) &&
+		addClamp(passGrantedPins, waiter.reserve) <= subtractFloor(unclaimedPhysical, safetyFloor)
 	cpuFits := waiter.cpu <= cpuAvailable(s.cpuCeiling(), queue.cpuOutstanding)
-	// AIRA-268. The third conjunctive resource. A vram==0 job fits vacuously
-	// (ungated). A vram>0 job fits only against a FRESH ceiling snapshot (read
-	// off-lock by the sampler — never a fork here under queue.mu); an
-	// unevaluated/stale snapshot returns false, so the waiter HOLDS in the queue
-	// (transient contention, unbounded-fair), never a fabricated fit.
 	vramFits := waiter.vram == 0 || s.vramWaiterFitsLocked(waiter.vram, queue.vramOutstanding)
 	return admitFit{available: available, physicalFree: physicalFree, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
 }
@@ -3417,24 +3551,20 @@ func saturatedDiagnosisLocked(waiter *admitWaiter, reserve, ceiling int64) admit
 // BLOCK). The only fact at this call site is the wire flag, and `pinned=true`
 // arrives on live paths where the operator passed no flag at all:
 //
-//   - EVERY `aira run` admission. internal/runner/admission_linux.go sends
-//     `pinned: !req.DaemonEstimateMemory || req.MemoryReservePinned`, and the sole
-//     setter of DaemonEstimateMemory is confine's own launch path, so `aira run`
-//     is ALWAYS `pinned:client` -- carrying a `run.memory_reserve` from
-//     .aira/config, or core's own peak-RSS estimate, neither of which is a flag
-//     (and `aira run` has no --memory-reserve flag to pass).
 //   - `aira confine -- docker run --memory=X` on an UNPINNED job.
 //     runner.ContainerPlan.ResolveReserve charges the container's own limit and
 //     re-marks the request pinned, so an operator who passed nothing can be
 //     refused here.
 //   - `aira confine-reserve`, which pins the pytest governor's default-sized
 //     per-test reservation.
+//   - Any non-estimating client request (`!req.DaemonEstimateMemory`), which
+//     internal/runner/admission_linux.go sends with `pinned=true`.
 //
 // So the arm asserts only what the wire establishes -- the reserve was pinned
 // CLIENT-SIDE, so AIRA neither sized it nor fitted it to this slice -- and names
 // the possible origins AS possibilities. Naming a confine flag as the cause
 // would be exactly the fabrication the default arm's empty return exists to
-// avoid. What survives unchanged is the ACTION (a reserve of at most
+// avoid. What survives unchanged is the ACTION (a --memory-reserve of at most
 // cap_minus_headroom, or a larger slice) and the property that this arm never
 // tells the operator to pin, which is the instruction the whole ticket exists to
 // stop giving to a request that is already pinned.
@@ -3447,7 +3577,7 @@ func tooLargeRefusalAdvice(basis string) string {
 	}
 	switch {
 	case term == "pinned:client":
-		return "this reserve was PINNED on the client side, so AIRA neither sized it nor fitted it to this slice, and it is larger than this slice can grant; which pin is not established here -- it may be a --memory-reserve, --memory-max or --delegate-ram passed to confine, a `docker run --memory` limit AIRA charged for an otherwise unpinned job, or an `aira run` reserve (run.memory_reserve, or AIRA's own estimate, both of which aira run sends pinned); give it a reserve of at most cap_minus_headroom -- lower the one you passed, or set one -- or run where the slice is larger"
+		return "this reserve was PINNED on the client side, so AIRA neither sized it nor fitted it to this slice, and it is larger than this slice can grant; which pin is not established here -- it may be a --memory-reserve, --memory-max or --delegate-ram passed to confine, a `docker run --memory` limit AIRA charged for an otherwise unpinned job, or an `aira confine-reserve` worker reservation; give it a --memory-reserve of at most cap_minus_headroom -- lower the one you passed, or set one -- or run where the slice is larger"
 	case term == "estimate:oom-escalated":
 		return "this command was OOM-killed here, and the reserve its own recorded peak justifies is larger than this slice can grant; it does not fit on this slice -- run where the slice is larger rather than retrying it unchanged"
 	case strings.HasPrefix(term, "estimate:"):
@@ -3543,11 +3673,11 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 	// pattern: the client sends it only when true, and an older daemon's
 	// allow-list refusal of it is re-asked once without it (the job is then
 	// booked at its full pin, today's behaviour).
-	if len(args) < 3 || len(args) > 16 {
-		return admitRequest{}, fmt.Errorf("%s: admit requires slice, reserve, optional max_wait_ms/cpu/vram/signature/pinned/exclusive/exclusive_holder/parent_scope_id/reason/priority/discountable, and an optional complete scope_id/name/owner tuple", CodeProtocol)
+	if len(args) < 3 || len(args) > 20 {
+		return admitRequest{}, fmt.Errorf("%s: admit requires slice, reserve, optional max_wait_ms/cpu/cpu_pinned/timeout_ms/vram/signature/repo/cwd/pinned/exclusive/exclusive_holder/parent_scope_id/reason/priority/discountable, and an optional complete scope_id/name/owner tuple", CodeProtocol)
 	}
 	for name := range args {
-		if name != "slice" && name != "reserve" && name != "cpu" && name != "vram" && name != "max_wait_ms" && name != "signature" && name != "pinned" && name != "scope_id" && name != "name" && name != "owner" && name != "exclusive" && name != "exclusive_holder" && name != "parent_scope_id" && name != "reason" && name != "priority" && name != "discountable" {
+		if name != "slice" && name != "reserve" && name != "cpu" && name != "cpu_pinned" && name != "timeout_ms" && name != "vram" && name != "max_wait_ms" && name != "signature" && name != "repo" && name != "cwd" && name != "pinned" && name != "scope_id" && name != "name" && name != "owner" && name != "exclusive" && name != "exclusive_holder" && name != "parent_scope_id" && name != "reason" && name != "priority" && name != "discountable" {
 			return admitRequest{}, fmt.Errorf("%s: unexpected admit field %q", CodeProtocol, name)
 		}
 	}
@@ -3560,16 +3690,28 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 	if !ok || reserve < 0 || reserve > admitMaxReserve {
 		return admitRequest{}, fmt.Errorf("%s: admit reserve must be in [0,%d]", CodeProtocol, admitMaxReserve)
 	}
-	// S5. cpu is optional (absent → 0 cores, charged nothing). Only STRUCTURAL
-	// validation here — a non-integer or negative value is malformed. The
-	// machine-specific "impossible on this box" refusal (cpu > R×NumCPU) is
-	// fail-fast in admitConnection, which has the core count; done there, exactly as
-	// reserve's RANGE is checked here but its CEILING is checked in admitConnection.
 	cpu := int64(0)
+	hasCPU := false
 	if raw, exists := args["cpu"]; exists {
+		hasCPU = true
 		cpu, ok = exactAdmitInt64(raw)
 		if !ok || cpu < 0 {
 			return admitRequest{}, fmt.Errorf("%s: admit cpu must be a non-negative integer", CodeProtocol)
+		}
+	}
+	cpuPinned := false
+	if raw, exists := args["cpu_pinned"]; exists {
+		var valid bool
+		cpuPinned, valid = raw.(bool)
+		if !valid {
+			return admitRequest{}, fmt.Errorf("%s: admit cpu_pinned must be boolean", CodeProtocol)
+		}
+	}
+	timeoutMS := int64(0)
+	if raw, exists := args["timeout_ms"]; exists {
+		timeoutMS, ok = exactAdmitInt64(raw)
+		if !ok || timeoutMS < 0 {
+			return admitRequest{}, fmt.Errorf("%s: admit timeout_ms must be a non-negative integer", CodeProtocol)
 		}
 	}
 	// AIRA-268. vram is OPTIONAL (absent → 0, ungated). STRUCTURAL validation only:
@@ -3618,6 +3760,22 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		if !valid {
 			return admitRequest{}, fmt.Errorf("%s: admit signature must be a string", CodeProtocol)
 		}
+	}
+	repo := ""
+	if raw, exists := args["repo"]; exists {
+		text, valid := raw.(string)
+		if !valid || (text != "" && !validConfineReportRepo(text)) {
+			return admitRequest{}, fmt.Errorf("%s: admit repo must be \"none\" or 16 lowercase hex digits", CodeProtocol)
+		}
+		repo = text
+	}
+	cwd := ""
+	if raw, exists := args["cwd"]; exists {
+		text, valid := raw.(string)
+		if !valid || strings.ContainsRune(text, 0) || len(text) > 4096 {
+			return admitRequest{}, fmt.Errorf("%s: admit cwd must be a valid path string", CodeProtocol)
+		}
+		cwd = text
 	}
 	pinned := false
 	if raw, exists := args["pinned"]; exists {
@@ -3830,7 +3988,7 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		if embeddedOwner != "" && embeddedOwner != expectedOwner {
 			return admitRequest{}, fmt.Errorf("%s: admit owner does not match scope_id", CodeProtocol)
 		}
-		return admitRequest{slice: slice, reserve: reserve, cpu: cpu, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, pinned: pinned, scopeID: scopeText, name: nameText, owner: ownerText, exclusive: exclusive, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
+		return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, repo: repo, cwd: cwd, pinned: pinned, scopeID: scopeText, name: nameText, owner: ownerText, exclusive: exclusive, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
 	}
 	// An exclusive request MUST carry the scope tuple. Exclusivity is attributed
 	// to, reported by, and reaped through the holder's scope id: a scope-less
@@ -3843,7 +4001,7 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 	// exclusive requires the tuple refused just above), and it is transcribed
 	// anyway so that relaxing either rule later cannot silently drop the field
 	// instead of failing a test.
-	return admitRequest{slice: slice, reserve: reserve, cpu: cpu, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, pinned: pinned, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
+	return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, repo: repo, cwd: cwd, pinned: pinned, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
 }
 
 func exactAdmitInt64(value any) (int64, bool) {

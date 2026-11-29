@@ -71,7 +71,7 @@ func TestLeaseKeeperReDeclaresOnEOFWithVerbatimFrame(t *testing.T) {
 	}
 	initialClient, initialServer := net.Pipe()
 	req := Request{ConfineScopeID: "aira.slice/aira-CONFINE-x.scope@session", ParentScopeID: "aira.slice/p.scope"}
-	grant := runnerAdmitGrant{State: "immediate", Reserve: 5 << 30, Basis: "pinned:client"}
+	grant := runnerAdmitGrant{State: "immediate", Reserve: 5 << 30, Cpu: DefaultConfineCPUCores, Basis: "pinned:client"}
 	k := newLeaseKeeper(initialClient, req, grant, dial, "/sock")
 	defer k.Close()
 
@@ -135,7 +135,7 @@ func TestLeaseKeeperDelegateRAMReDeclaresOneCore(t *testing.T) {
 	}
 	initialClient, initialServer := net.Pipe()
 	req := Request{ConfineScopeID: "aira.slice/suite.scope", DelegateRAM: true}
-	grant := runnerAdmitGrant{State: "immediate", Reserve: 8 << 30, Basis: "pinned:client"}
+	grant := runnerAdmitGrant{State: "immediate", Reserve: 8 << 30, Cpu: DefaultConfineCPUCores, Basis: "pinned:client"}
 	k := newLeaseKeeper(initialClient, req, grant, dial, "/sock")
 	defer k.Close()
 	_ = initialServer.Close()
@@ -146,6 +146,43 @@ func TestLeaseKeeperDelegateRAMReDeclaresOneCore(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("keeper did not re-declare")
+	}
+}
+
+func TestLeaseKeeperPreservesZeroAndMultiCoreGrantOnReDeclare(t *testing.T) {
+	for _, grantedCPU := range []int64{0, 8} {
+		got := make(chan redeclare.Record, 1)
+		dial := func(context.Context, string) (net.Conn, error) {
+			c, s := net.Pipe()
+			go func() {
+				defer s.Close()
+				rec, err := redeclare.DecodeFrame(s)
+				if err != nil {
+					return
+				}
+				got <- rec
+				_, _ = s.Write([]byte{redeclare.AckByte})
+				var one [1]byte
+				_, _ = s.Read(one[:])
+			}()
+			return c, nil
+		}
+		initialClient, initialServer := net.Pipe()
+		req := Request{ConfineScopeID: "aira.slice/cpu-job.scope@session"}
+		grant := runnerAdmitGrant{State: "immediate", Reserve: 1 << 30, Cpu: grantedCPU, Basis: "pinned:client"}
+		k := newLeaseKeeper(initialClient, req, grant, dial, "/sock")
+		_ = initialServer.Close()
+		select {
+		case rec := <-got:
+			if rec.CPUCores != uint32(grantedCPU) {
+				k.Close()
+				t.Fatalf("grant.Cpu=%d re-declared CPUCores=%d, want %d", grantedCPU, rec.CPUCores, grantedCPU)
+			}
+		case <-time.After(5 * time.Second):
+			k.Close()
+			t.Fatalf("grant.Cpu=%d keeper did not re-declare", grantedCPU)
+		}
+		k.Close()
 	}
 }
 

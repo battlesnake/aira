@@ -23,6 +23,7 @@ var confineReportFields = map[string]bool{
 	"signature": true, "peak_rss": true, "oom": true,
 	"kind": true, "budget": true, "budget_basis": true,
 	"wall_ms": true, "wait_ms": true, "started_at_ms": true, "repo": true,
+	"anon_peak": true, "cpu_us": true,
 }
 
 // AIRA-323 bounds. The handler is the ONE layer that validates the four
@@ -84,6 +85,22 @@ func (s *Server) confineReport(args map[string]any) core.Response {
 			return core.Response{Code: CodeProtocol, Error: CodeProtocol + ": confine-report peak_rss must be positive"}
 		}
 		peak = &value
+	}
+	var anonPeak *int64
+	if raw, exists := args["anon_peak"]; exists {
+		value, valid := exactAdmitInt64(raw)
+		if !valid || value <= 0 {
+			return core.Response{Code: CodeProtocol, Error: CodeProtocol + ": confine-report anon_peak must be positive"}
+		}
+		anonPeak = &value
+	}
+	var cpuUS *int64
+	if raw, exists := args["cpu_us"]; exists {
+		value, valid := exactAdmitInt64(raw)
+		if !valid || value < 0 {
+			return core.Response{Code: CodeProtocol, Error: CodeProtocol + ": confine-report cpu_us must be non-negative"}
+		}
+		cpuUS = &value
 	}
 	var budget *int64
 	if raw, exists := args["budget"]; exists {
@@ -147,6 +164,7 @@ func (s *Server) confineReport(args map[string]any) core.Response {
 		Kind: kind, Signature: signature, Peak: peak, OOM: oom,
 		Budget: budget, BudgetBasis: basis, At: time.Now(),
 		WallMS: wallMS, WaitMS: waitMS, StartedAtMS: startedAtMS, Repo: repo,
+		AnonPeak: anonPeak, CPUUS: cpuUS,
 	}); err != nil {
 		return core.Response{Code: CodeInternal, Error: CodeInternal + ": record confine peak: " + err.Error()}
 	}

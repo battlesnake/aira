@@ -2,23 +2,15 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"aira/internal/core"
-	"aira/internal/gate"
-	"aira/internal/runner"
 )
-
-type requestCaptureRunner struct {
-	request runner.Request
-}
 
 // verifies (AIRA-237 Task 4): --allocated-max is repeatable on `import` and
 // reaches the request as a bare-entry string slice for the core handler to
@@ -76,7 +68,7 @@ func TestCreateHoldAndMilestoneCLIParsing(t *testing.T) {
 }
 
 func TestRantCLIRepeatedTagsRefsAndReviewFaces(t *testing.T) {
-	positional, options, err := parseArgs("rant", []string{"raw friction", "--tag", "Slow_Tests", "--tag", "infra", "--severity", "annoyance", "--ref", "ticket:AIRA-1", "--ref", "gate:unit", "--idem", "retry-1"})
+	positional, options, err := parseArgs("rant", []string{"raw friction", "--tag", "Slow_Tests", "--tag", "infra", "--severity", "annoyance", "--ref", "ticket:AIRA-1", "--ref", "ticket:AIRA-2", "--idem", "retry-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +77,7 @@ func TestRantCLIRepeatedTagsRefsAndReviewFaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantTags := []string{"Slow_Tests", "infra"}
-	wantRefs := []string{"ticket:AIRA-1", "gate:unit"}
+	wantRefs := []string{"ticket:AIRA-1", "ticket:AIRA-2"}
 	if request.Args["subverb"] != "capture" || request.Args["text"] != "raw friction" || !reflect.DeepEqual(request.Args["tags"], wantTags) || !reflect.DeepEqual(request.Args["refs"], wantRefs) || request.Args["idempotency_key"] != "retry-1" {
 		t.Fatalf("capture request = %#v", request)
 	}
@@ -94,19 +86,6 @@ func TestRantCLIRepeatedTagsRefsAndReviewFaces(t *testing.T) {
 		t.Fatalf("review request=%#v err=%v", review, err)
 	}
 }
-
-func (r *requestCaptureRunner) Launch(_ context.Context, request runner.Request) (*runner.RunRecord, error) {
-	r.request = request
-	return &runner.RunRecord{ID: "RUN-1", Status: runner.StatusExited}, nil
-}
-func (*requestCaptureRunner) Kill(context.Context, string, bool) (*runner.RunRecord, error) {
-	return nil, nil
-}
-func (*requestCaptureRunner) Get(string) (*runner.RunRecord, error) { return nil, nil }
-func (*requestCaptureRunner) ReadOutput(context.Context, runner.OutputRequest) (*runner.OutputChunk, error) {
-	return nil, nil
-}
-func (*requestCaptureRunner) Reconcile(context.Context) ([]runner.RunRecord, error) { return nil, nil }
 
 func TestCheckInvalidInvocationUsesExitTwoWithoutOpeningStore(t *testing.T) {
 	var stdout, stderr bytes.Buffer
@@ -136,74 +115,24 @@ func TestHumanRenderingIncludesWarnings(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-286 -- a verdict-coded reply (gate run) prints its envelope
-// warnings too, so the env_allow PATH warning reaches a human reader.
+// verifies: AIRA-286 -- a verdict-coded reply prints its envelope warnings too.
 func TestHumanRenderingOfAVerdictIncludesWarnings(t *testing.T) {
 	var stdout bytes.Buffer
-	if err := renderHuman(core.Response{OK: true, Code: "PASS", Data: map[string]any{"GateID": "g"}, Warnings: []string{gate.PathEnvAllowWarning}}, &stdout); err != nil {
+	if err := renderHuman(core.Response{OK: true, Code: "PASS", Data: map[string]any{"verdict": "pass"}, Warnings: []string{"W_STALE_INDEX"}}, &stdout); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), "verdict: pass") || !strings.Contains(stdout.String(), "warning: "+gate.PathEnvAllowWarning) {
+	if !strings.Contains(stdout.String(), "verdict") || !strings.Contains(stdout.String(), "warning: W_STALE_INDEX") {
 		t.Fatalf("human verdict output = %q", stdout.String())
 	}
 }
 
-func TestTimeCLIParsingBuildsCarvedRequestAndPreservesTargetTokens(t *testing.T) {
-	argv, options, err := parseArgs("time", []string{"--prefix", "whale-run", "--env", "A=B", "--timeout", "1s", "--ticket", "AIRA-1", "--phase", "implement", "--label", "tests", "--", "go", "test", "--json"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("time", argv, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(request.Args["argv"], []string{"go", "test", "--json"}) || !reflect.DeepEqual(request.Args["prefix"], []string{"whale-run"}) || request.Args["timeout"] != "1s" || request.Args["label"] != "tests" {
-		t.Fatalf("time request=%#v", request)
-	}
-	stripped, jsonOutput := removeJSON([]string{"time", "--json", "--", "go", "test", "--json"})
-	if !jsonOutput || !reflect.DeepEqual(stripped, []string{"time", "--", "go", "test", "--json"}) {
+func TestRemoveJSONPreservesConfineChildTokens(t *testing.T) {
+	stripped, jsonOutput := removeJSON([]string{"confine", "--json", "--", "go", "test", "--json"})
+	if !jsonOutput || !reflect.DeepEqual(stripped, []string{"confine", "--", "go", "test", "--json"}) {
 		t.Fatalf("removeJSON=%#v json=%v", stripped, jsonOutput)
 	}
-	// Byte-transparency: a target `--json` (after `--`) must NOT flip AIRA's face
-	// for `time` — it belongs to the child (gh/npm/jest/jq all use --json). Only a
-	// leading `--json` (before `--`) selects the JSON face.
-	if s, j := removeJSON([]string{"time", "--", "gh", "pr", "list", "--json"}); j || !reflect.DeepEqual(s, []string{"time", "--", "gh", "pr", "list", "--json"}) {
-		t.Fatalf("time target --json flipped the outer face: stripped=%#v json=%v", s, j)
-	}
-	if _, j := removeJSON([]string{"time", "--json", "--", "gh", "pr", "list"}); !j {
-		t.Fatal("time leading --json should select the JSON face")
-	}
-	// `run` keeps its established post-delimiter --json behaviour — the fix must
-	// not regress it: it selects the JSON face AND leaves the target's --json in
-	// the child argv (it is the child's flag too).
-	if s, j := removeJSON([]string{"run", "--", "foo", "--json"}); !j || !reflect.DeepEqual(s, []string{"run", "--", "foo", "--json"}) {
-		t.Fatalf("run target --json: json=%v stripped=%#v", j, s)
-	}
-	if _, _, err := parseArgs("time", []string{"go", "test"}); err == nil {
-		t.Fatal("time accepted missing delimiter")
-	}
-}
-
-func TestRenderTimeSuppressesDataButKeepsWarningsExitAndAfterWrite(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	called := false
-	response := core.Response{OK: true, Code: "OK", Data: map[string]any{"status": "exited"}, Warnings: []string{"telemetry failed"}, Exit: 7, AfterWrite: func(delivered bool) error { called = delivered; return nil }}
-	if exit := renderTime(response, &stdout, &stderr); exit != 7 {
-		t.Fatalf("exit=%d", exit)
-	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "telemetry failed") || !called {
-		t.Fatalf("stdout=%q stderr=%q called=%v", stdout.String(), stderr.String(), called)
-	}
-}
-
-func TestRenderTimeReportsDiagnosticDeliveryFailureToAfterWrite(t *testing.T) {
-	delivered := true
-	response := core.Response{OK: true, Code: "OK", Warnings: []string{"telemetry failed"}, AfterWrite: func(ok bool) error {
-		delivered = ok
-		return nil
-	}}
-	if exit := renderTime(response, &bytes.Buffer{}, failingWriter{}); exit != 4 || delivered {
-		t.Fatalf("exit=%d delivered=%v", exit, delivered)
+	if s, j := removeJSON([]string{"confine", "--", "gh", "pr", "list", "--json"}); j || !reflect.DeepEqual(s, []string{"confine", "--", "gh", "pr", "list", "--json"}) {
+		t.Fatalf("confine target --json flipped the outer face: stripped=%#v json=%v", s, j)
 	}
 }
 
@@ -265,39 +194,6 @@ func TestTUIRejectsJSONFaceOption(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if exit := Run([]string{"tui", "--json"}, &stdout, &stderr); exit == 0 || !strings.Contains(stdout.String()+stderr.String(), "--json is not valid for tui") {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
-	}
-}
-
-func TestRunKillStealFlagBuildsBooleanRequest(t *testing.T) {
-	positional, options, err := parseArgs("run-kill", []string{"--steal", "RUN-1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run-kill", positional, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if request.Args["run_id"] != "RUN-1" || request.Args["steal"] != true {
-		t.Fatalf("run-kill request=%#v", request)
-	}
-}
-
-func TestRunInputCLIAndStdinConnectParsing(t *testing.T) {
-	positional, options, err := parseArgs("run-input", []string{"--close", "--steal", "RUN-1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run-input", positional, options)
-	if err != nil || request.Args["run_id"] != "RUN-1" || request.Args["close"] != true || request.Args["steal"] != true {
-		t.Fatalf("request=%#v err=%v", request, err)
-	}
-	argv, runOptions, err := parseArgs("run", []string{"--detach", "--stdin-connect", "--", "cat"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runRequest, err := buildRequest("run", argv, runOptions)
-	if err != nil || runRequest.Args["stdin_connect"] != true || runRequest.Args["detach"] != true {
-		t.Fatalf("run request=%#v err=%v", runRequest, err)
 	}
 }
 
@@ -427,75 +323,6 @@ func TestShowRequestAcceptsFieldsConsumedByCore(t *testing.T) {
 	}
 }
 
-func TestRunDelimiterKeepsChildOptionTokensVerbatim(t *testing.T) {
-	target, options, err := parseArgs("run", []string{"--merge", "--", "tool", "--child-option", "--json"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run", target, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := core.Request{Verb: "run", Args: map[string]any{
-		"argv": []string{"tool", "--child-option", "--json"}, "prefix": []string(nil), "cwd": "",
-		"env": []string{}, "merge": true, "realtime": false, "pty": false, "detach": false, "stdin_connect": false, "follow": false, "stdin": "", "no_stdin": false, "store_stdin": false, "no_admit": false, "timeout": "", "cpu_timeout": "",
-		"ticket": "", "phase": "", "label": "", "tool": "", "report": "", "report_stream": "", "suite": "", "config_env": []string{},
-		"shard": "", "retry": "", "usage": "", "provider": "", "strict_wiring": false,
-	}}
-	if !reflect.DeepEqual(request, want) {
-		t.Fatalf("request=%#v, want=%#v", request, want)
-	}
-	if _, _, err := parseArgs("run", []string{"tool", "--child-option"}); err == nil || !strings.HasPrefix(err.Error(), "E_RUN_ARGUMENT_INVALID:") {
-		t.Fatalf("missing delimiter error=%v", err)
-	}
-}
-
-// covers: task-57 run CLI accepts and transports both scope-memory options.
-func TestRunMemoryFlagsBuildRequest(t *testing.T) {
-	target, options, err := parseArgs("run", []string{"--memory-max", "32M", "--memory-high", "1025K", "--", "true"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run", target, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if request.Args["memory_max"] != "32M" || request.Args["memory_high"] != "1025K" {
-		t.Fatalf("request=%#v", request)
-	}
-}
-
-// verifies: task-57 run rejects lone high, undersized max, and high above max.
-func TestRunMemoryFlagValidation(t *testing.T) {
-	for _, argv := range [][]string{
-		{"--memory-high", "1M", "--", "true"},
-		{"--memory-high", "0", "--", "true"},
-		{"--memory-max", "0", "--", "true"},
-		{"--memory-max", "1023K", "--", "true"},
-		{"--memory-max", "2M", "--memory-high", "3M", "--", "true"},
-		{"--memory-max", "1.", "--", "true"},
-	} {
-		if _, _, err := parseArgs("run", argv); err == nil || !strings.HasPrefix(err.Error(), "E_RUN_ARGUMENT_INVALID:") {
-			t.Fatalf("parseArgs(%q) err=%v", argv, err)
-		}
-	}
-}
-
-func TestBuildRunRequestEmptyTelemetryKeysRemainStoreFree(t *testing.T) {
-	request, err := buildRequest("run", []string{"true"}, map[string]string{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"report", "tool", "usage", "provider"} {
-		if value, present := request.Args[name]; !present || value != "" {
-			t.Fatalf("%s = %#v present=%v, want present empty value", name, value, present)
-		}
-	}
-	if !core.StoreFreeCarved(request.Verb, request.Args) {
-		t.Fatalf("buildRequest plain run classified store-touching: %+v", request)
-	}
-}
-
 func TestGitCLIRequestGrammarIsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		argv []string
@@ -522,154 +349,6 @@ func TestGitCLIRequestGrammarIsClosed(t *testing.T) {
 		if err == nil {
 			t.Fatalf("argv=%v was accepted", argv)
 		}
-	}
-}
-
-func TestRunRealtimeFlagReachesRunnerHandler(t *testing.T) {
-	positional, options, err := parseArgs("run", []string{"--realtime", "--", "tool"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run", positional, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture := &requestCaptureRunner{}
-	response := core.NewWithRunnerFace(nil, capture, nil, core.FaceOutput{}).Do(context.Background(), request)
-	if !response.OK || !capture.request.Realtime {
-		t.Fatalf("response=%+v runner request=%+v", response, capture.request)
-	}
-}
-
-func TestRunPTYFlagReachesRunnerHandlerAndForcesMerge(t *testing.T) {
-	positional, options, err := parseArgs("run", []string{"--pty", "--", "tool"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run", positional, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture := &requestCaptureRunner{}
-	response := core.NewWithRunnerFace(nil, capture, nil, core.FaceOutput{}).Do(context.Background(), request)
-	if !response.OK || !capture.request.PTY || !capture.request.Merge {
-		t.Fatalf("response=%+v runner request=%+v", response, capture.request)
-	}
-}
-
-func TestRunNoAdmitFlagReachesRunnerHandler(t *testing.T) {
-	positional, options, err := parseArgs("run", []string{"--no-admit", "--", "tool"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run", positional, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capture := &requestCaptureRunner{}
-	response := core.NewWithRunnerFace(nil, capture, nil, core.FaceOutput{}).Do(context.Background(), request)
-	if !response.OK || !capture.request.NoAdmit {
-		t.Fatalf("response=%+v runner request=%+v", response, capture.request)
-	}
-}
-
-func TestRunTelemetryOptionsReachCanonicalCoreRequest(t *testing.T) {
-	argv := []string{"--ticket", "AIRA-1", "--phase", "implement", "--label", "unit", "--tool", "codex", "--report", "go-json", "--suite", "unit", "--config-env", "B=two", "--config-env", "A=one", "--shard", "1/2", "--retry", "3", "--usage", "usage.json", "--provider", "codex", "--strict-wiring", "--", "tool", "--child"}
-	positional, options, err := parseArgs("run", argv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("run", positional, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for key, want := range map[string]any{"ticket": "AIRA-1", "phase": "implement", "label": "unit", "tool": "codex", "report": "go-json", "suite": "unit", "shard": "1/2", "retry": "3", "usage": "usage.json", "provider": "codex", "strict_wiring": true} {
-		if !reflect.DeepEqual(request.Args[key], want) {
-			t.Fatalf("%s=%#v want %#v request=%#v", key, request.Args[key], want, request.Args)
-		}
-	}
-	if got := request.Args["config_env"]; !reflect.DeepEqual(got, []string{"B=two", "A=one"}) {
-		t.Fatalf("config_env=%#v", got)
-	}
-	if got := request.Args["argv"]; !reflect.DeepEqual(got, []string{"tool", "--child"}) {
-		t.Fatalf("child argv=%#v", got)
-	}
-}
-
-func TestGateCommandFieldsReachCoreRequest(t *testing.T) {
-	positional, options, err := parseArgs("gate", []string{"add", "unit-tests", "--checker", "command", "--predicate", "tests-green", "--argv", "/bin/go", "--argv", "test", "--argv", "--literal,comma", "--cwd", "root", "--env-allow", "PATH", "--timeout-ms", "1000", "--output-cap-bytes", "4096", "--parser", "go-test-json-v1", "--mutation-kind", "go-inject-failing-test", "--mutation-pkgdir", ".", "--mutation-testname", "TestInjected"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := buildRequest("gate", positional, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if request.Args["checker"] != "command" || request.Args["predicate"] != "tests-green" || request.Args["cwd"] != "root" || request.Args["parser"] != "go-test-json-v1" {
-		t.Fatalf("request=%#v", request)
-	}
-	argv, ok := request.Args["argv"].([]string)
-	if !ok || len(argv) != 3 || argv[2] != "--literal,comma" {
-		t.Fatalf("argv=%#v", request.Args["argv"])
-	}
-	if got := request.Args["env_allow"].([]string); len(got) != 1 || got[0] != "PATH" {
-		t.Fatalf("env_allow=%#v", request.Args["env_allow"])
-	}
-}
-
-func TestCLIRunRealCgroupOrClearSkip(t *testing.T) {
-	dir := t.TempDir()
-	if err := exec.Command("git", "init", dir).Run(); err != nil {
-		t.Fatal(err)
-	}
-	oldWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chdir(oldWD)
-	oldState := os.Getenv("XDG_STATE_HOME")
-	if err := os.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state")); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Setenv("XDG_STATE_HOME", oldState)
-	var initOut, initErr bytes.Buffer
-	if exit := runInProcess([]string{"init", "--project", "demo", "--prefix", "AIRA"}, &initOut, &initErr); exit != 0 {
-		t.Fatalf("init exit=%d stdout=%q stderr=%q", exit, initOut.String(), initErr.String())
-	}
-	var stdout, stderr bytes.Buffer
-	exit := runInProcess([]string{"run", "--json", "--merge", "--", "/bin/sh", "-c", "printf cli-run"}, &stdout, &stderr)
-	var response core.Response
-	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
-		t.Fatalf("run response=%q stderr=%q err=%v", stdout.String(), stderr.String(), err)
-	}
-	if response.Code == "E_RUN_SCOPE_UNAVAILABLE" {
-		if os.Getenv("AIRA_REAL_CGROUP") == "1" {
-			t.Fatalf("real CLI runner required but unavailable: %s", response.Error)
-		}
-		t.Skipf("real CLI runner requires delegated writable cgroup-v2: %s", response.Error)
-	}
-	if exit != 0 || response.Code != "OK" {
-		t.Fatalf("run exit=%d response=%+v stderr=%q", exit, response, stderr.String())
-	}
-	stdout.Reset()
-	stderr.Reset()
-	if exit := runInProcess([]string{"run", "--", "/bin/sh", "-c", "printf cli-run"}, &stdout, &stderr); exit != 0 {
-		t.Fatalf("text run exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
-	}
-	// stdout here is a bytes.Buffer, not a real terminal, and --json was not
-	// passed, so the TTY-aware rendering default (AIRA-57) renders the
-	// trailing summary as compact JSON immediately after the live-streamed
-	// child bytes — no human-mode separator, no indented dump.
-	const prefix = "cli-run"
-	if !strings.HasPrefix(stdout.String(), prefix) || stderr.Len() != 0 {
-		t.Fatalf("text run did not tee before summary: stdout=%q stderr=%q", stdout.String(), stderr.String())
-	}
-	var summary core.Response
-	if err := json.Unmarshal(stdout.Bytes()[len(prefix):], &summary); err != nil || !summary.OK || summary.Code != "OK" {
-		t.Fatalf("text run summary not valid trailing JSON: stdout=%q err=%v", stdout.String(), err)
 	}
 }
 
@@ -737,7 +416,7 @@ func TestReviewConfiguredPolicyRealCLIIntegration(t *testing.T) {
 		return data
 	}
 
-	storeData := assertTier("internal/store/gate.go", 3)
+	storeData := assertTier("internal/store/store.go", 3)
 	if got := storeData["routing"]; !reflect.DeepEqual(got, []any{"codex", "fable-final", "additional-lineage"}) {
 		t.Fatalf("routing=%#v", got)
 	}

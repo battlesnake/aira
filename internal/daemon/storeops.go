@@ -240,12 +240,6 @@ func runStoreOp(ctx context.Context, view *store.Store, frame StoreOpFrame) (any
 			return nil, err
 		}
 		return view.AddComputeEvent(ctx, input)
-	case "add-command-event":
-		var input domain.CommandEventInput
-		if err := decodeStoreOpPayload(frame.Payload, &input); err != nil {
-			return nil, err
-		}
-		return view.AddCommandEvent(ctx, input)
 	case "register-worktree-binding":
 		var input domain.WorktreeBindingInput
 		if err := decodeStoreOpPayload(frame.Payload, &input); err != nil {

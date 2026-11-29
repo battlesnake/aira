@@ -284,7 +284,7 @@ const (
 	// reaches the operator intact rather than being rewritten, truncated, or
 	// swapped for the runner's own sentence the way E_ADMIT_SATURATED's is.
 	tooLargePinnedBasis   = "pinned:client"
-	tooLargePinnedMessage = "E_ADMIT_TOO_LARGE: required=4294967296 cap_minus_headroom=1031798784 basis=pinned:client -- this reserve was PINNED on the client side, so AIRA neither sized it nor fitted it to this slice, and it is larger than this slice can grant; which pin is not established here -- it may be a --memory-reserve, --memory-max or --delegate-ram passed to confine, a `docker run --memory` limit AIRA charged for an otherwise unpinned job, or an `aira run` reserve (run.memory_reserve, or AIRA's own estimate, both of which aira run sends pinned); give it a reserve of at most cap_minus_headroom -- lower the one you passed, or set one -- or run where the slice is larger"
+	tooLargePinnedMessage = "E_ADMIT_TOO_LARGE: required=4294967296 cap_minus_headroom=1031798784 basis=pinned:client -- this reserve was PINNED on the client side, so AIRA neither sized it nor fitted it to this slice, and it is larger than this slice can grant; which pin is not established here -- it may be a --memory-reserve, --memory-max or --delegate-ram passed to confine, a `docker run --memory` limit AIRA charged for an otherwise unpinned job, or an `aira confine-reserve` worker reservation; give it a --memory-reserve of at most cap_minus_headroom -- lower the one you passed, or set one -- or run where the slice is larger"
 
 	tooLargeEstimateRequired = int64(2469606195)
 	tooLargeEstimateBasis    = "estimate:max=2147483648,n=5,f=115"
@@ -396,28 +396,18 @@ func TestTooLargeRefusalMessageNamesBothNumbersAndTheBasis(t *testing.T) {
 	})
 }
 
-// TestTooLargePinnedAdviceDoesNotBlameConfineFlagsOnAnAiraRunRefusal is the
+// TestTooLargePinnedAdviceDoesNotBlameConfineFlagsOnANonFlagPin is the
 // regression for the arm's honesty (build review, Fable BLOCK).
 //
 // `pinned:client` is a WIRE FLAG, not an operator action. admitThroughDaemon
-// sends `pinned: !req.DaemonEstimateMemory || req.MemoryReservePinned`, and the
-// SOLE setter of DaemonEstimateMemory is confine's own launch path -- so every
-// `aira run` admission is `pinned:client` even though `aira run` has no
-// --memory-reserve, --memory-max or --delegate-ram flag to pass at all. Its
-// reserve comes from `run.memory_reserve` in .aira/config or from core's own
-// peak-RSS estimate. (The same is true of a `docker run --memory` limit charged
-// onto an otherwise unpinned confine job, and of `aira confine-reserve`.)
-//
-// Every other pinned-arm test here and in internal/daemon uses the CONFINE
-// shape -- Request{DaemonEstimateMemory: true}, or args["pinned"] set directly
-// -- so the flag's non-flag origins were never exercised, which is exactly how
-// the advice came to state a confine flag as the cause. This test drives the
-// `aira run` shape instead.
+// sends `pinned: !req.DaemonEstimateMemory || req.MemoryReservePinned`, so
+// `aira confine-reserve`, a `docker run --memory` limit charged onto an
+// otherwise unpinned confine job, and any non-estimating client request arrive
+// as `pinned:client` even when the operator passed no --memory-reserve flag.
 //
 // verifies: AIRA-165
-func TestTooLargePinnedAdviceDoesNotBlameConfineFlagsOnAnAiraRunRefusal(t *testing.T) {
-	// The `aira run` shape: no DaemonEstimateMemory (confine sets it and nothing
-	// else does), and no MemoryReservePinned either -- nobody passed a flag.
+func TestTooLargePinnedAdviceDoesNotBlameConfineFlagsOnANonFlagPin(t *testing.T) {
+	// No DaemonEstimateMemory and no MemoryReservePinned -- nobody passed a flag.
 	request := Request{ResourceSignature: "sig"}
 
 	result, handled, err, pinnedOnWire := tooLargeAdmissionForRequest(
@@ -428,7 +418,7 @@ func TestTooLargePinnedAdviceDoesNotBlameConfineFlagsOnAnAiraRunRefusal(t *testi
 	// The premise, established rather than assumed: this flagless request really
 	// does arrive at the daemon as pinned, which is why it lands on this arm.
 	if !pinnedOnWire {
-		t.Fatalf("the `aira run` shape sent pinned=%v; if that is now false this test no longer drives the population it exists for", pinnedOnWire)
+		t.Fatalf("the flagless non-estimating shape sent pinned=%v; if that is now false this test no longer drives the population it exists for", pinnedOnWire)
 	}
 	if !handled {
 		t.Fatalf("the exchange was not handled (result=%+v, err=%v)", result, err)
@@ -438,30 +428,31 @@ func TestTooLargePinnedAdviceDoesNotBlameConfineFlagsOnAnAiraRunRefusal(t *testi
 	}
 	message := err.Error()
 
-	// An operator here passed NO flag, so any sentence asserting they did is a
-	// fabricated cause -- the same fabrication the unrecognised-basis arm returns
-	// "" to avoid.
+	// An operator here passed NO flag, so any sentence asserting they did (or
+	// naming the retired `aira run` / `run.memory_reserve` surface) is wrong.
 	for _, forbidden := range []string{
 		"you pinned this reserve yourself",
 		"you pinned",
 		"the reserve you pinned",
 		"do not re-pin the same number",
+		"aira run",
+		"run.memory_reserve",
 	} {
 		if strings.Contains(message, forbidden) {
-			t.Fatalf("message %q tells an `aira run` caller %q; aira run has no --memory-reserve/--memory-max/--delegate-ram flag, and its reserve comes from run.memory_reserve or AIRA's own estimate", message, forbidden)
+			t.Fatalf("message %q carries forbidden wording %q", message, forbidden)
 		}
 	}
 
-	// What it must say instead: the wire fact, the origins as POSSIBILITIES
-	// (including this one), and the action.
+	// What it must say instead: the wire fact, the origins as POSSIBILITIES,
+	// and the --memory-reserve action.
 	for _, want := range []string{
 		"was PINNED on the client side",
 		"which pin is not established here",
-		"run.memory_reserve",
-		"at most cap_minus_headroom",
+		"aira confine-reserve",
+		"a --memory-reserve of at most cap_minus_headroom",
 	} {
 		if !strings.Contains(message, want) {
-			t.Fatalf("message %q omits %q, so an `aira run` caller cannot find the reserve AIRA will not name", message, want)
+			t.Fatalf("message %q omits %q", message, want)
 		}
 	}
 	if strings.Contains(message, "pin a ") || strings.Contains(message, "pin --memory-reserve") {

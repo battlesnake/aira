@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,9 +12,7 @@ import (
 	"time"
 
 	"aira/internal/domain"
-	"aira/internal/gate"
 	"aira/internal/gitremote"
-	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -35,23 +32,21 @@ func TestClassifyExecutionAndGitOpsCarveOuts(t *testing.T) {
 		wantVerb  string
 		wantRoute Route
 	}{
-		{"run", "", "run", RouteClient},
-		{"run-kill", "", "run-kill", RouteClient},
-		{"run-log", "", "run-log", RouteClient},
-		{"run-input", "", "run-input", RouteClient},
-		{"show", "RUN-1", "show", RouteClient},
-		{"get", "RUN-2", "show", RouteClient},
-		{"get", "run-2", "show", RouteDaemon},
-		{"show", " RUN-3", "show", RouteDaemon},
-		{"show", "RUN-4 ", "show", RouteClient},
+		{"confine", "", "confine", RouteClient},
+		{"confine-list", "", "confine-list", RouteClient},
+		{"confine-kill", "", "confine-kill", RouteClient},
+		{"confine-log", "", "confine-log", RouteClient},
+		{"confine-input", "", "confine-input", RouteClient},
+		{"drain", "", "drain", RouteClient},
+		{"install", "", "install", RouteClient},
+		{"eject", "", "eject", RouteClient},
+		{"worktree-register", "", "worktree-register", RouteClient},
+		{"worktree-audit", "", "worktree-audit", RouteClient},
 		{"show", "AIRA-1", "show", RouteDaemon},
+		{"get", "AIRA-2", "show", RouteDaemon},
 		{"reconcile", "", "reconcile", RouteClient},
 		{"check", "", "check", RouteClient},
 		{"git", "", "git", RouteClient},
-		{"gate", "run", "gate", RouteClient},
-		{"gate", "canary-run", "gate", RouteClient},
-		{"gate", "show", "gate", RouteDaemon},
-		{"gate", "attest", "gate", RouteDaemon},
 		{"create", "", "create", RouteDaemon},
 		{"watch", "", "watch", RouteDaemon},
 	}
@@ -63,47 +58,38 @@ func TestClassifyExecutionAndGitOpsCarveOuts(t *testing.T) {
 	}
 }
 
-func TestClassifyRequestUsesOperationGranularity(t *testing.T) {
-	_, route := ClassifyRequest(Request{Verb: "gate", Args: map[string]any{"subverb": "canary-run"}})
-	if route != RouteClient {
-		t.Fatalf("gate canary-run route = %v, want client", route)
+func TestClassifyRequestUsesCanonicalVerb(t *testing.T) {
+	canonical, route := ClassifyRequest(Request{Verb: "get", Args: map[string]any{"selector": "AIRA-9"}})
+	if canonical != "show" || route != RouteDaemon {
+		t.Fatalf("get AIRA-* = (%q, %v), want (show, daemon)", canonical, route)
 	}
-	_, route = ClassifyRequest(Request{Verb: "get", Args: map[string]any{"selector": "RUN-9"}})
-	if route != RouteClient {
-		t.Fatalf("get RUN-* route = %v, want client", route)
+	canonical, route = ClassifyRequest(Request{Verb: "git", Args: map[string]any{"subverb": "fetch"}})
+	if canonical != "git" || route != RouteClient {
+		t.Fatalf("git fetch = (%q, %v), want (git, client)", canonical, route)
 	}
 }
 
 func TestStoreFreeCarvedPredicateIsComplete(t *testing.T) {
 	storeFree := []Request{
-		{Verb: "run", Args: map[string]any{}},
-		{Verb: "run", Args: map[string]any{"report": "", "tool": "", "usage": "", "provider": ""}},
-		{Verb: "run", Args: map[string]any{"detach": true}},
-		{Verb: "run", Args: map[string]any{"cwd": ".", "env": []string{"A=B"}, "timeout": "1s", "no_admit": true}},
-		{Verb: "run-kill", Args: map[string]any{"run_id": "RUN-1"}},
-		{Verb: "run-log", Args: map[string]any{"run_id": "RUN-1"}},
-		{Verb: "run-input", Args: map[string]any{"run_id": "RUN-1"}},
-		{Verb: "show", Args: map[string]any{"selector": "RUN-1"}},
-		{Verb: "get", Args: map[string]any{"selector": "RUN-2"}},
 		{Verb: "git", Args: map[string]any{"subverb": "fetch"}},
+		{Verb: "confine", Args: map[string]any{"argv": []string{"true"}}},
+		{Verb: "confine-list", Args: map[string]any{}},
+		{Verb: "confine-kill", Args: map[string]any{"selector": "job"}},
+		{Verb: "confine-log", Args: map[string]any{"selector": "job"}},
+		{Verb: "confine-input", Args: map[string]any{"selector": "job"}},
+		{Verb: "drain", Args: map[string]any{"subverb": "wait"}},
+		{Verb: "eject", Args: map[string]any{"prefix": "AIRA"}},
 	}
 	for _, request := range storeFree {
 		if !StoreFreeCarved(request.Verb, request.Args) {
 			t.Errorf("request %+v classified store-touching", request)
 		}
 	}
-	for _, field := range []string{"report", "tool", "usage", "provider"} {
-		request := Request{Verb: "run", Args: map[string]any{field: " value "}}
-		if StoreFreeCarved(request.Verb, request.Args) {
-			t.Errorf("telemetry-valued run %+v classified store-free", request)
-		}
-	}
 	storeTouching := []Request{
-		{Verb: "gate", Args: map[string]any{"subverb": "run"}},
-		{Verb: "gate", Args: map[string]any{"subverb": "canary-run"}},
 		{Verb: "reconcile"},
 		{Verb: "check"},
 		{Verb: "show", Args: map[string]any{"selector": "AIRA-1"}},
+		{Verb: "create", Args: map[string]any{"title": "t"}},
 	}
 	for _, request := range storeTouching {
 		if StoreFreeCarved(request.Verb, request.Args) {
@@ -112,72 +98,11 @@ func TestStoreFreeCarvedPredicateIsComplete(t *testing.T) {
 	}
 }
 
-func TestRunRequiresGitContextExactlyWhenNotStoreFree(t *testing.T) {
-	tests := []struct {
-		name string
-		args map[string]any
-	}{
-		{name: "plain", args: map[string]any{}},
-		{name: "empty cli telemetry keys", args: map[string]any{"report": "", "tool": "", "usage": "", "provider": ""}},
-		{name: "detach only", args: map[string]any{"detach": true}},
-		{name: "tool", args: map[string]any{"tool": "codex"}},
-		{name: "report", args: map[string]any{"report": "go-json"}},
-		{name: "usage", args: map[string]any{"usage": "usage.json"}},
-		{name: "provider", args: map[string]any{"provider": "openai"}},
-		{name: "non-string telemetry value", args: map[string]any{"tool": true}},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			request := Request{Verb: "run", Args: test.args}
-			want := !StoreFreeCarved(request.Verb, request.Args)
-			if got := RequiresGitContext(request); got != want {
-				t.Fatalf("RequiresGitContext=%v StoreFreeCarved=%v", got, !want)
-			}
-		})
-	}
-}
-
-type successfulStoreFreeRunner struct{}
-
-func (successfulStoreFreeRunner) Launch(context.Context, runner.Request) (*runner.RunRecord, error) {
-	exit := 0
-	return &runner.RunRecord{ID: "RUN-1", Status: runner.StatusExited, ExitCode: &exit}, nil
-}
-func (successfulStoreFreeRunner) LaunchDetached(context.Context, runner.Request, string) (*runner.DetachLaunch, error) {
-	return runner.NewDetachLaunch(runner.RunRecord{ID: "RUN-2", Status: runner.StatusRunning}, nil), nil
-}
-func (successfulStoreFreeRunner) DetachOutputDir() string { return "" }
-func (successfulStoreFreeRunner) Kill(context.Context, string, bool) (*runner.RunRecord, error) {
-	exit := 0
-	return &runner.RunRecord{ID: "RUN-1", Status: runner.StatusExited, ExitCode: &exit}, nil
-}
-func (successfulStoreFreeRunner) Get(id string) (*runner.RunRecord, error) {
-	exit := 0
-	return &runner.RunRecord{ID: id, Status: runner.StatusExited, ExitCode: &exit}, nil
-}
-func (successfulStoreFreeRunner) ReadOutput(context.Context, runner.OutputRequest) (*runner.OutputChunk, error) {
-	return &runner.OutputChunk{RunID: "RUN-1", Complete: true}, nil
-}
-func (successfulStoreFreeRunner) Reconcile(context.Context) ([]runner.RunRecord, error) {
-	return nil, nil
-}
-func (successfulStoreFreeRunner) Input(_ context.Context, request runner.RunInputRequest) (*runner.RunInputResult, error) {
-	return &runner.RunInputResult{RunID: request.RunID, Closed: request.Close}, nil
-}
-
 func TestStoreFreeCarvedHandlersNeverInvokeStore(t *testing.T) {
-	execution := successfulStoreFreeRunner{}
 	gitops := &fakeGitOps{result: &gitremote.Result{Op: "fetch", ExitCode: 0}}
 	recorder := &recordingStore{}
-	dispatcher := NewWithRunner(recorder, execution).WithGitOps(gitops)
+	dispatcher := New(recorder).WithGitOps(gitops)
 	requests := []Request{
-		{Verb: "run", Args: map[string]any{"argv": []string{"true"}}},
-		{Verb: "run", Args: map[string]any{"argv": []string{"true"}, "detach": true}},
-		{Verb: "run-kill", Args: map[string]any{"run_id": "RUN-1"}},
-		{Verb: "run-log", Args: map[string]any{"run_id": "RUN-1"}},
-		{Verb: "run-input", Args: map[string]any{"run_id": "RUN-1", "data": "", "close": true}},
-		{Verb: "show", Args: map[string]any{"selector": "RUN-1"}},
-		{Verb: "get", Args: map[string]any{"selector": "RUN-1"}},
 		{Verb: "git", Args: map[string]any{"subverb": "fetch"}},
 	}
 	for _, request := range requests {
@@ -187,7 +112,7 @@ func TestStoreFreeCarvedHandlersNeverInvokeStore(t *testing.T) {
 		response := dispatcher.Do(context.Background(), request)
 		if response.AfterWrite != nil {
 			if err := response.AfterWrite(true); err != nil {
-				t.Fatalf("complete detached response: %v", err)
+				t.Fatalf("complete response: %v", err)
 			}
 		}
 	}
@@ -197,63 +122,6 @@ func TestStoreFreeCarvedHandlersNeverInvokeStore(t *testing.T) {
 	}
 }
 
-func TestShowRunSelectorClassificationMatchesHandlerExactly(t *testing.T) {
-	s := coreTestStore(t)
-	execution := &routingRecorder{}
-	dispatcher := NewWithRunner(s, execution)
-	tests := []struct {
-		selector string
-		route    Route
-		touched  bool
-	}{
-		{"RUN-1", RouteClient, true},
-		{"run-1", RouteDaemon, false},
-		{" RUN-1", RouteDaemon, false},
-		{"RUN-1 ", RouteClient, true},
-	}
-	for _, test := range tests {
-		execution.reset()
-		request := Request{Verb: "get", Args: map[string]any{"selector": test.selector}}
-		_, route := ClassifyRequest(request)
-		_ = dispatcher.Do(context.Background(), request)
-		touched := len(execution.calls) > 0
-		if route != test.route || touched != test.touched {
-			t.Errorf("selector %q route=%v touched=%v, want route=%v touched=%v", test.selector, route, touched, test.route, test.touched)
-		}
-	}
-}
-
-type routingRecorder struct {
-	calls []string
-}
-
-func (r *routingRecorder) reset()             { r.calls = nil }
-func (r *routingRecorder) record(name string) { r.calls = append(r.calls, name) }
-func (r *routingRecorder) Launch(context.Context, runner.Request) (*runner.RunRecord, error) {
-	r.record("launch")
-	return nil, errors.New("E_RUN_LAUNCH_FAILED: recording sentinel")
-}
-func (r *routingRecorder) Kill(context.Context, string, bool) (*runner.RunRecord, error) {
-	r.record("kill")
-	return nil, errors.New("E_RUN_NOT_FOUND: recording sentinel")
-}
-func (r *routingRecorder) Get(string) (*runner.RunRecord, error) {
-	r.record("get")
-	return nil, errors.New("E_RUN_NOT_FOUND: recording sentinel")
-}
-func (r *routingRecorder) ReadOutput(context.Context, runner.OutputRequest) (*runner.OutputChunk, error) {
-	r.record("read-output")
-	return nil, errors.New("E_RUN_NOT_FOUND: recording sentinel")
-}
-func (r *routingRecorder) Reconcile(context.Context) ([]runner.RunRecord, error) {
-	r.record("reconcile")
-	return []runner.RunRecord{{ID: "RUN-1", Status: runner.StatusExited}}, nil
-}
-func (r *routingRecorder) Input(context.Context, runner.RunInputRequest) (*runner.RunInputResult, error) {
-	r.record("input")
-	return nil, errors.New("E_RUN_INPUT_UNREACHABLE: recording sentinel")
-}
-
 type routingGitRecorder struct{ calls int }
 
 func (r *routingGitRecorder) Run(context.Context, gitremote.Request) (*gitremote.Result, error) {
@@ -261,9 +129,8 @@ func (r *routingGitRecorder) Run(context.Context, gitremote.Request) (*gitremote
 	return nil, errors.New("E_GIT_FAILED: recording sentinel")
 }
 
-// verifies: routed operations cannot reach Core.runner, Core.gitops, or the
-// Store execution dependency; every dependency touch implies a client carve-out
-// and routed operations cannot produce AfterWrite.
+// verifies: routed operations cannot reach Core.gitops; every dependency touch
+// implies a client carve-out and routed operations cannot produce AfterWrite.
 func TestRoutingCompletenessWithRecordingSentinels(t *testing.T) {
 	s, root := routingTestStore(t)
 	seed := New(s)
@@ -289,35 +156,27 @@ func TestRoutingCompletenessWithRecordingSentinels(t *testing.T) {
 		t.Fatalf("seed finding data = %#v", findingData)
 	}
 	seedRoutingTestReport(t, s)
-	writeRoutingGateFixtures(t, root)
 
-	execution := &routingRecorder{}
 	gitops := &routingGitRecorder{}
-	s.SetRunner(execution)
-	dispatcher := NewWithInitializerAndRunner(s, execution, func(context.Context, map[string]any) (any, error) {
+	dispatcher := NewWithInitializer(s, func(context.Context, map[string]any) (any, error) {
 		return map[string]any{"initialised": true}, nil
 	}).WithGitOps(gitops)
 
 	fixtures := routingFixtures(dispatcher.DispatchDescriptors(), findingID)
-	fixtures = append(fixtures,
-		Request{Verb: "show", Args: map[string]any{"selector": "RUN-1"}},
-		Request{Verb: "get", Args: map[string]any{"selector": "RUN-2"}},
-	)
 	for _, request := range fixtures {
 		request = prepareRoutingFixture(t, seed, s, root, request)
-		execution.reset()
 		gitops.calls = 0
 		response := dispatcher.Do(context.Background(), request)
 		_, route := ClassifyRequest(request)
-		touched := len(execution.calls) > 0 || gitops.calls > 0
+		touched := gitops.calls > 0
 		if route == RouteDaemon && touched {
-			t.Fatalf("routed request %+v touched execution=%v gitops=%d", request, execution.calls, gitops.calls)
+			t.Fatalf("routed request %+v touched gitops=%d", request, gitops.calls)
 		}
 		if touched && route != RouteClient {
 			t.Fatalf("dependency-touching request %+v classified %v", request, route)
 		}
 		if routingFixtureMustTouch(request) && !touched {
-			t.Fatalf("execution-bearing request %+v did not reach a recording sentinel", request)
+			t.Fatalf("gitops-bearing request %+v did not reach a recording sentinel", request)
 		}
 		if route == RouteDaemon && response.AfterWrite != nil {
 			t.Fatalf("routed request %+v returned AfterWrite", request)
@@ -327,11 +186,6 @@ func TestRoutingCompletenessWithRecordingSentinels(t *testing.T) {
 				t.Fatalf("routed request %+v did not complete its handler: %+v", request, response)
 			}
 			assertRoutingEffect(t, s, request, findingID)
-		}
-	}
-	for _, operation := range []string{"run", "canary-run"} {
-		if _, route := Classify("gate", operation); route != RouteClient {
-			t.Fatalf("gate %s must be carved wholesale", operation)
 		}
 	}
 }
@@ -370,81 +224,21 @@ func seedRoutingTestReport(t *testing.T, s *store.Store) {
 	}
 }
 
-func writeRoutingGateFixtures(t *testing.T, root string) {
-	t.Helper()
-	directory := filepath.Join(root, ".aira", "gates")
-	if err := os.MkdirAll(filepath.Join(directory, "canaries"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	write := func(definition gate.GateDefinition, canary gate.CanaryDeclaration) {
-		t.Helper()
-		data, err := gate.RenderGate(definition)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(directory, definition.ID+".json"), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		data, err = json.Marshal(canary)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(directory, "canaries", canary.ID+".json"), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(gate.GateDefinition{
-		SchemaVersion: 2, ID: "command-fixture", Name: "command fixture", Kind: gate.KindCheckable, Enabled: true,
-		AppliesTo: gate.AppliesTo{All: true}, Lane: gate.Lane{Name: "command", Checker: string(gate.CheckerCommand), EvaluatorVersion: "1"},
-		ProofPolicy: gate.ProofPolicy{Mode: gate.ProofRequired, MaxAgeSecs: 3600, RequireCurrentCanary: true}, CanaryIDs: []string{"command-fixture-canary"},
-		Command: &gate.Command{Argv: []string{"/bin/true"}, Cwd: "root", TimeoutMS: 1000, OutputCapBytes: 1024, Predicate: gate.CommandPredicateExitZero},
-	}, gate.CanaryDeclaration{
-		SchemaVersion: 1, ID: "command-fixture-canary", GateID: "command-fixture", Mode: gate.CanaryFixture,
-		Seed: gate.Seed{Files: map[string]string{"fixture.txt": "sentinel"}}, ExpectedGateResult: gate.VerdictFail,
-		LaneBinding: "command", Isolation: gate.IsolationTempGit, Cadence: gate.CadenceOnDemand,
-	})
-	write(gate.GateDefinition{
-		SchemaVersion: 1, ID: "manual-fixture", Name: "manual fixture", Kind: gate.KindManual, Enabled: true,
-		AppliesTo: gate.AppliesTo{All: true}, Lane: gate.Lane{Name: "human", Checker: string(gate.CheckerManual), EvaluatorVersion: "1"},
-		ProofPolicy: gate.ProofPolicy{Mode: gate.ProofRequired, MaxAgeSecs: 3600, RequireCurrentCanary: true}, CanaryIDs: []string{"manual-fixture-canary"},
-		Manual: &gate.Manual{Role: "reviewer"},
-	}, gate.CanaryDeclaration{
-		SchemaVersion: 1, ID: "manual-fixture-canary", GateID: "manual-fixture", Mode: gate.CanaryAttestationChallenge,
-		ExpectedGateResult: gate.VerdictFail, LaneBinding: "human", Isolation: gate.IsolationTempGit, Cadence: gate.CadenceEveryEvaluation,
-	})
-}
-
 func prepareRoutingFixture(t *testing.T, seed *Core, s *store.Store, root string, request Request) Request {
 	t.Helper()
 	canonical := CanonicalVerb(request.Verb)
-	operation, _ := request.Args["subverb"].(string)
 	switch {
 	case canonical == "touch":
 		mustRoutingOK(t, seed.Do(context.Background(), Request{Verb: "claim", Args: map[string]any{"selector": "AIRA-1", "actor": "touch-seed"}}), "seed touch lease")
-	case canonical == "gate" && operation == "attest":
-		mustRoutingOK(t, seed.Do(context.Background(), Request{Verb: "gate", Args: map[string]any{"subverb": "review", "gate_id": "manual-fixture"}}), "seed manual challenge")
-	case canonical == "gate" && operation == "prove":
-		mustRoutingOK(t, seed.Do(context.Background(), Request{Verb: "gate", Args: map[string]any{"subverb": "run", "gate_id": "manual-fixture"}}), "seed manual result")
 	case canonical == "intent-retire":
-		// intent-retire needs a genuinely conflicted pending intent, and it must
-		// be on a ticket no other fixture touches: retiring leaves the third
-		// party's bytes at that path, so pointing this at AIRA-1 would break
-		// every later set/mv fixture that has to parse it.
 		request.Args["selector"] = seedConflictedRoutingIntent(t, seed, s, root)
 	}
 	return request
 }
 
-// seedConflictedRoutingIntent builds a real conflicted pending intent through
-// the exported API only: a third party owns the path the next create is about to
-// write, so create records its intent (and the allocation) and then refuses
-// E_WRITE_CONFLICT at materialise, leaving the intent pending with the path
-// owned by someone else -- the production shape AIRA-73 exists for. A write
-// that merely read a stale file can no longer reach this state (the refusal now
-// comes before a row exists), so the conflict is manufactured where the
-// precondition is the empty file. It returns the path to retire.
 func seedConflictedRoutingIntent(t *testing.T, seed *Core, s *store.Store, root string) string {
 	t.Helper()
+	_ = s
 	first := seed.Do(context.Background(), Request{Verb: "create", Args: map[string]any{
 		"title": "routing retire fixture", "kind": "feature", "severity": "P2", "body": "", "labels": []string{},
 	}})
@@ -510,8 +304,6 @@ func assertRoutingEffect(t *testing.T, s *store.Store, request Request, findingI
 			t.Fatalf("unlink effect relations=%+v err=%v", relations, err)
 		}
 	case "intent-retire":
-		// The retire must have actually cleared the path: a second retire of
-		// the same selector can now only report that nothing is pending.
 		selector, _ := request.Args["selector"].(string)
 		if _, err := s.RetireIntent(context.Background(), selector); err == nil || store.ErrorCode(err) != "E_NOT_FOUND" {
 			t.Fatalf("intent-retire effect: second retire err=%v, want E_NOT_FOUND", err)
@@ -573,16 +365,7 @@ func assertRoutingEffect(t *testing.T, s *store.Store, request Request, findingI
 }
 
 func routingFixtureMustTouch(request Request) bool {
-	canonical := CanonicalVerb(request.Verb)
-	if canonical == "show" {
-		selector, _ := request.Args["selector"].(string)
-		return strings.HasPrefix(selector, "RUN-")
-	}
-	if canonical == "run" || strings.HasPrefix(canonical, "run-") || canonical == "reconcile" || canonical == "check" || canonical == "git" {
-		return true
-	}
-	operation, _ := request.Args["subverb"].(string)
-	return canonical == "gate" && operation == "run"
+	return CanonicalVerb(request.Verb) == "git"
 }
 
 func routingFixtures(descriptors []DispatchDescriptor, findingID string) []Request {
@@ -592,25 +375,8 @@ func routingFixtures(descriptors []DispatchDescriptor, findingID string) []Reque
 		base["selector"] = "AIRA-1"
 		base["query"] = ""
 		base["token"] = ""
-		base["gate_id"] = "command-fixture"
-		base["checker"] = "command"
-		base["predicate"] = "exit-zero"
-		base["argv"] = []string{"/bin/true"}
-		base["cwd"] = "root"
-		base["timeout_ms"] = "1000"
-		base["output_cap_bytes"] = "1024"
-		base["run_id"] = "RUN-1"
 		switch descriptor.Name {
 		case "rant":
-			// WRITTEN EXCLUSION (AIRA-179). This fixture asserts that every
-			// routed handler COMPLETES in-core, and a rant carrying a target
-			// selector deliberately cannot: only the daemon can resolve and
-			// build another project's store, so the core refuses by name rather
-			// than filing locally under a selector that asked for somewhere
-			// else. The fixture therefore files an ordinary LOCAL rant. The
-			// refusal has its own test
-			// (TestRantCoreRefusesATargetSelectorItCannotResolve) and the
-			// resolved path its own end-to-end daemon tests.
 			base["project"] = ""
 			base["prefix"] = ""
 			base["selector"] = "RANT-1"
@@ -621,8 +387,6 @@ func routingFixtures(descriptors []DispatchDescriptor, findingID string) []Reque
 			base["idempotency_key"] = ""
 			base["by"] = ""
 			base["since"] = "0"
-			// status is an ls filter enum on this verb (AIRA-327); the
-			// shared fixture's "planned" is another verb's vocabulary.
 			base["status"] = "all"
 		case "find":
 			base["selector"] = findingID
@@ -653,8 +417,6 @@ func routingFixtures(descriptors []DispatchDescriptor, findingID string) []Reque
 			base["bucket"] = []string{"fresh_input=1", "output=1"}
 			base["total"] = "2"
 			base["by"] = "phase"
-		case "commands":
-			base["by"] = "status"
 		case "test-report":
 			base["raw"] = []byte(routingGoJSON)
 			base["selector"] = "TR-1"
@@ -662,16 +424,20 @@ func routingFixtures(descriptors []DispatchDescriptor, findingID string) []Reque
 			base["branch"] = "main"
 			base["config"] = "default"
 			base["env_digest"] = "env"
-		case "gate":
-			// gate's verdict is the closed pass|fail set (the shared probe
-			// input carries find's "confirmed", which dispatch now refuses).
-			base["verdict"] = "pass"
-		case "run-log":
-			base["from"] = "0"
-			base["tail"] = "0"
+		case "confine":
+			base["priority"] = "normal"
+		case "confine-log":
 			base["stream"] = "out"
-		case "run-input":
-			base["close"] = true
+		case "confine-budget":
+			base["direction"] = "actionable"
+		case "confine-session-tier":
+			base["tier"] = "high"
+		case "drain":
+			base["subverb"] = "wait"
+		case "install":
+			base["watchdog"] = "observe"
+			base["slice_ceiling"] = "enforce"
+			base["pin_charge"] = "observe"
 		}
 		if len(descriptor.Operations) == 0 {
 			request := Request{Verb: descriptor.Name, Args: base}
@@ -699,23 +465,6 @@ func routingFixtures(descriptors []DispatchDescriptor, findingID string) []Reque
 				if operation.Name == "import" {
 					request.Content = []byte("| ID | Requirement | Status | Implemented-by | Verified-by |\n|---|---|---|---|---|\n| AR-99 | Imported routing requirement. | planned | — | — |\n")
 					request.HasContent = true
-				}
-			case "gate":
-				switch operation.Name {
-				case "add":
-					// add is a real creation verb and refuses to overwrite an
-					// existing definition, so it needs an id the seed does not
-					// define. Only add is retargeted: run and the rest still
-					// need the seeded command-fixture gate, which has a canary
-					// and so actually reaches the execution sentinel.
-					args["gate_id"] = "routing-created-gate"
-				case "attest":
-					args["gate_id"] = "manual-fixture"
-					args["verdict"] = "fail"
-				case "prove", "review":
-					args["gate_id"] = "manual-fixture"
-				case "canary-run", "canary-show":
-					args["canary_id"] = "manual-fixture-canary"
 				}
 			}
 			fixtures = append(fixtures, request)

@@ -151,6 +151,10 @@ func TestConfineDetachLaunchOutputNeverImpliesTheJobSucceeded(t *testing.T) {
 	}
 }
 
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
 // A launcher that cannot deliver the handle must NOT report success: the
 // supervisor abandons an unacknowledged launch, so an exit 0 here would be a
 // fabricated success for a job that never ran.

@@ -65,6 +65,7 @@ type ResourceBudgetRequest struct {
 // Nothing in this package or its faces applies either.
 type ResourceBudgetVerdict struct {
 	Kind               ResourcePeakKind
+	Repo               string
 	Signature          string
 	Direction          string
 	Unevaluated        bool
@@ -95,7 +96,7 @@ type ResourceBudgetVerdict struct {
 // covers: AIRA-180 §5s.3
 func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *ResourceBudgetRequest) ResourceBudgetVerdict {
 	verdict := ResourceBudgetVerdict{
-		Kind: subject.Kind, Signature: subject.Signature,
+		Kind: subject.Kind, Repo: subject.Repo, Signature: subject.Signature,
 		TotalSamples: len(subject.Samples), Buckets: map[string]int{},
 		Direction: ResourceBudgetUnevaluated, Unevaluated: true,
 		Drilldown: GaugeDrilldown{Verb: "confine --budget", Query: ""},
@@ -154,6 +155,8 @@ func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *Resource
 	// Letting one into the lowering direction could recommend shrinking a budget
 	// on the strength of evidence that the job was killed.
 	var cleanStats, allStats runner.PeakRSSStats
+	cleanMaxUsedAnon := false
+	allMaxUsedAnon := false
 	for _, sample := range subject.Samples {
 		if sample.Budget == nil || *sample.Budget <= 0 {
 			// Exactly one bucket per row, always: the counts are meant to be summed
@@ -177,6 +180,7 @@ func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *Resource
 				allStats.SampleCount++
 				if *sample.Peak > allStats.PeakMax {
 					allStats.PeakMax = *sample.Peak
+					allMaxUsedAnon = false
 				}
 				if *sample.Peak > allStats.MaxOOMPeak {
 					allStats.MaxOOMPeak = *sample.Peak
@@ -190,7 +194,15 @@ func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *Resource
 			}
 			continue
 		}
-		if sample.Peak == nil || *sample.Peak <= 0 {
+		observed := int64(0)
+		usedAnon := false
+		if sample.AnonPeak != nil && *sample.AnonPeak > 0 {
+			observed = *sample.AnonPeak
+			usedAnon = true
+		} else if sample.Peak != nil && *sample.Peak > 0 {
+			observed = *sample.Peak
+		}
+		if observed <= 0 {
 			verdict.Buckets[bucketMissingPeak]++
 			continue
 		}
@@ -198,16 +210,18 @@ func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *Resource
 		cleanStats.TotalCount++
 		cleanStats.SampleCount++
 		allStats.SampleCount++
-		if *sample.Peak > cleanStats.PeakMax {
-			cleanStats.PeakMax = *sample.Peak
+		if observed > cleanStats.PeakMax {
+			cleanStats.PeakMax = observed
+			cleanMaxUsedAnon = usedAnon
 		}
-		if *sample.Peak > allStats.PeakMax {
-			allStats.PeakMax = *sample.Peak
+		if observed > allStats.PeakMax {
+			allStats.PeakMax = observed
+			allMaxUsedAnon = usedAnon
 		}
-		if *sample.Peak > observedMax {
-			observedMax = *sample.Peak
+		if observed > observedMax {
+			observedMax = observed
 		}
-		verdict.Buckets[marginBucket(*sample.Budget, *sample.Peak)]++
+		verdict.Buckets[marginBucket(*sample.Budget, observed)]++
 	}
 	verdict.UsableSamples = usable
 	if observedMax > 0 {
@@ -220,7 +234,7 @@ func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *Resource
 	// withholding the one thing it is certain about.
 	if oomAtOrAbove > 0 {
 		verdict.Unevaluated, verdict.Direction = false, ResourceBudgetUnderProvisioned
-		verdict.finishRaise(allStats, currentBudget)
+		verdict.finishRaise(allStats, allMaxUsedAnon, currentBudget)
 		return verdict
 	}
 	if usable < resourceBudgetMinSamples {
@@ -238,36 +252,46 @@ func ClassifyResourceBudget(subject ResourceBudgetSubjectRows, request *Resource
 	switch marginBucket(currentBudget, observedMax) {
 	case "shortfall(<1.0)":
 		verdict.Direction = ResourceBudgetUnderProvisioned
-		verdict.finishRaise(allStats, currentBudget)
+		verdict.finishRaise(allStats, allMaxUsedAnon, currentBudget)
 	case "1.0–1.25":
 		verdict.Direction = ResourceBudgetWellFitted
 	case "1.25–2.0":
 		verdict.Direction = ResourceBudgetAcceptable
 	default:
 		verdict.Direction = ResourceBudgetOverProvisioned
-		verdict.finishLower(cleanStats, currentBudget)
+		verdict.finishLower(cleanStats, cleanMaxUsedAnon, currentBudget)
 	}
 	return verdict
 }
 
-// finishRaise and finishLower both grow an observed peak by
-// runner.GrowByEstimatorMargin — the same 1.15 margin EstimateMemoryReserve
-// applies — so a recommendation and AIRA's own automatic estimate can never be
-// talking about different numbers (the plan's 5r.0(b) correction to §3.2). The
-// basis carries its own `recommend:` family so nothing downstream can mistake a
-// counterfactual for an admission basis.
+// finishRaise and finishLower grow an observed peak by GrowByAnonMargin (1.20x,
+// 64 MiB floor) when the winning clean sample came from AnonPeak, or
+// GrowByEstimatorMargin (1.15x) otherwise, so a recommendation and AIRA's own
+// automatic estimate never talk about different numbers. The basis carries its
+// own `recommend:` family so nothing downstream can mistake a counterfactual
+// for an admission basis.
 //
 // The two directions read DIFFERENT populations, and that is the point. Raising
 // counts OOM rows, whose truncated peaks are still lower bounds on demand.
 // Lowering counts only clean rows: a peak truncated by the kill that produced it
 // is not a measurement, and letting one in could recommend shrinking a budget on
 // the strength of evidence that the job died.
-func (v *ResourceBudgetVerdict) finishRaise(stats runner.PeakRSSStats, current int64) {
+func (v *ResourceBudgetVerdict) finishRaise(stats runner.PeakRSSStats, usedAnon bool, current int64) {
+	if usedAnon {
+		basis := fmt.Sprintf("recommend:raise:max=%d,n=%d,oom=%d,f=120", stats.PeakMax, stats.SampleCount, stats.OOMCount)
+		v.finish(current, runner.GrowByAnonMargin(stats.PeakMax), basis, func(figure int64) bool { return figure > current })
+		return
+	}
 	basis := fmt.Sprintf("recommend:raise:max=%d,n=%d,oom=%d,f=115", stats.PeakMax, stats.SampleCount, stats.OOMCount)
 	v.finish(current, runner.GrowByEstimatorMargin(stats.PeakMax), basis, func(figure int64) bool { return figure > current })
 }
 
-func (v *ResourceBudgetVerdict) finishLower(stats runner.PeakRSSStats, current int64) {
+func (v *ResourceBudgetVerdict) finishLower(stats runner.PeakRSSStats, usedAnon bool, current int64) {
+	if usedAnon {
+		basis := fmt.Sprintf("recommend:lower:max=%d,n=%d,f=120", stats.PeakMax, stats.SampleCount)
+		v.finish(current, runner.GrowByAnonMargin(stats.PeakMax), basis, func(figure int64) bool { return figure < current })
+		return
+	}
 	basis := fmt.Sprintf("recommend:lower:max=%d,n=%d,f=115", stats.PeakMax, stats.SampleCount)
 	v.finish(current, runner.GrowByEstimatorMargin(stats.PeakMax), basis, func(figure int64) bool { return figure < current })
 }
@@ -296,7 +320,7 @@ func (v *ResourceBudgetVerdict) sentence(current int64, recommended *int64, basi
 		observed = "observed max " + runner.FormatConfineBytes(*v.ObservedMax)
 	}
 	head := fmt.Sprintf("%s: granted %s (%s), %s across %d usable sample(s) of %d — %s",
-		renderResourceBudgetSubject(v.Kind, v.Signature), runner.FormatConfineBytes(current),
+		RenderResourceBudgetSubjectWithRepo(v.Kind, v.Repo, v.Signature), runner.FormatConfineBytes(current),
 		v.CurrentBudgetBasis, observed, v.UsableSamples, v.TotalSamples, v.Direction)
 	// The OOM bypass fires on evidence the bucket counts carry but the head line
 	// otherwise would not: say it, so a reader is never left inferring why a
@@ -336,6 +360,16 @@ func RenderResourceBudgetSubject(kind ResourcePeakKind, signature string) string
 	return string(kind) + " / " + readable
 }
 
+// RenderResourceBudgetSubjectWithRepo renders a (kind, repo, signature) subject,
+// keeping the exact RenderResourceBudgetSubject output when repo == "".
+func RenderResourceBudgetSubjectWithRepo(kind ResourcePeakKind, repo, signature string) string {
+	if repo == "" {
+		return RenderResourceBudgetSubject(kind, signature)
+	}
+	readable := strings.NewReplacer("\x00", " ", "\x1f", " ").Replace(signature)
+	return string(kind) + " [" + repo + "] / " + readable
+}
+
 func renderResourceBudgetSubject(kind ResourcePeakKind, signature string) string {
 	return RenderResourceBudgetSubject(kind, signature)
 }
@@ -344,18 +378,28 @@ func renderResourceBudgetSubject(kind ResourcePeakKind, signature string) string
 // project-less face states it verbatim rather than paraphrasing it.
 func ResourceBudgetUniverseScope() string { return resourceBudgetScope }
 
-// computeResourceBudget is the project-scoped face. It reads the machine-wide
-// history through the owner handle and writes nothing.
+// computeResourceBudget is the project-scoped face. It reads the history through
+// s.db directly (working on daemon scopes where s.owner == nil) and writes nothing.
 func computeResourceBudget(s *Store) (GaugeResult, error) {
 	universe := gaugeUniverse(0, resourceBudgetScope, nil)
 	drilldown := GaugeDrilldown{Verb: "confine --budget", Query: ""}
-	if s == nil || s.owner == nil {
+	if s == nil || s.db == nil {
 		result := unevaluatedGauge(resourceBudgetName, resourceBudgetTitle, GaugeKindDistribution,
 			"machine-wide usage history is unavailable to this scope", universe, drilldown)
 		result.Direction = "down"
 		return result, nil
 	}
-	subjects, err := s.owner.ResourceBudgetSubjects(context.Background())
+	ctx := context.Background()
+	repoID, hasRepo := s.resolveConfineRepoID()
+	var (
+		subjects []ResourceBudgetSubjectRows
+		err      error
+	)
+	if hasRepo && repoID != "" {
+		subjects, err = s.ResourceBudgetSubjectsForRepo(ctx, repoID)
+	} else {
+		subjects, err = s.ResourceBudgetSubjects(ctx)
+	}
 	if err != nil {
 		result := unevaluatedGauge(resourceBudgetName, resourceBudgetTitle, GaugeKindDistribution,
 			"usage history unreadable: "+ErrorCode(err), universe, drilldown)
@@ -379,7 +423,11 @@ func computeResourceBudget(s *Store) (GaugeResult, error) {
 		if verdict.RecommendedBudget != nil {
 			recommended++
 		}
-		result.Breakdown[renderResourceBudgetSubject(subject.Kind, subject.Signature)] = resourceBudgetCell(verdict)
+		key := RenderResourceBudgetSubjectWithRepo(subject.Kind, subject.Repo, subject.Signature)
+		if hasRepo && repoID != "" {
+			key = renderResourceBudgetSubject(subject.Kind, subject.Signature)
+		}
+		result.Breakdown[key] = resourceBudgetCell(verdict)
 	}
 	for direction, count := range directions {
 		result.Distributions["direction"][direction] = GaugeCell{Count: count, Value: count}
@@ -443,8 +491,8 @@ func SortResourceBudgetVerdicts(verdicts []ResourceBudgetVerdict) {
 	sort.SliceStable(verdicts, func(i, j int) bool {
 		a, b := verdicts[i], verdicts[j]
 		return resourceBudgetBefore(
-			a.Direction, resourceBudgetGap(a.CurrentBudget, a.RecommendedBudget), renderResourceBudgetSubject(a.Kind, a.Signature),
-			b.Direction, resourceBudgetGap(b.CurrentBudget, b.RecommendedBudget), renderResourceBudgetSubject(b.Kind, b.Signature))
+			a.Direction, resourceBudgetGap(a.CurrentBudget, a.RecommendedBudget), RenderResourceBudgetSubjectWithRepo(a.Kind, a.Repo, a.Signature),
+			b.Direction, resourceBudgetGap(b.CurrentBudget, b.RecommendedBudget), RenderResourceBudgetSubjectWithRepo(b.Kind, b.Repo, b.Signature))
 	})
 }
 

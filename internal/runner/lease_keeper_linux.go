@@ -96,7 +96,10 @@ func newLeaseKeeper(conn net.Conn, req Request, grant runnerAdmitGrant, dial fun
 		// ARDR key, hold only. Either way, no reconnect goroutine.
 		return newLeaseKeeperFrame(conn, nil, req.ConfineScopeID, dial, socketPath)
 	}
-	cpuCores := uint32(DefaultConfineCPUCores)
+	cpuCores := uint32(0)
+	if grant.Cpu > 0 {
+		cpuCores = uint32(grant.Cpu)
+	}
 	frame, err := redeclare.EncodeFrame(redeclare.Record{
 		ScopeID:       req.ConfineScopeID, // VERBATIM: the daemon keys the lease on this string
 		RAMBytes:      uint64(grant.Reserve),

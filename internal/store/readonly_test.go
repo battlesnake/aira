@@ -4,11 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"aira/internal/domain"
-	"aira/internal/gate"
 )
 
 func TestOpenReadOnlyDoesNotRegisterReadsWALAndRejectsWritesLoudly(t *testing.T) {
@@ -36,22 +34,6 @@ func TestOpenReadOnlyDoesNotRegisterReadsWALAndRejectsWritesLoudly(t *testing.T)
 		Root: root, CommonDir: common, GitDir: gitDir, ProjectID: projectID, WorktreeID: worktreeID,
 		ProjectSlug: "demo", Prefixes: []string{"DEMO"}, ConfigDigest: "fixture",
 	}
-	definition := gate.GateDefinition{
-		SchemaVersion: 1, ID: "traceability", Name: "Traceability", Kind: gate.KindCheckable,
-		AppliesTo: gate.AppliesTo{All: true}, Lane: gate.Lane{Name: "local", Checker: "check-dimension", EvaluatorVersion: "1"},
-		ProofPolicy: gate.ProofPolicy{Mode: gate.ProofRequired, MaxAgeSecs: 604800, RequireCurrentCanary: true},
-		CanaryIDs:   []string{"fixture"}, Checkable: &gate.Checkable{Dimension: "traceability"}, Enabled: true,
-	}
-	definitionData, err := gate.RenderGate(definition)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, ".aira", "gates"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, ".aira", "gates", "traceability.json"), definitionData, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	ro, err := OpenReadOnly(dbPath, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -64,10 +46,6 @@ func TestOpenReadOnlyDoesNotRegisterReadsWALAndRejectsWritesLoudly(t *testing.T)
 	if projects != 0 {
 		t.Fatalf("read-only open registered %d projects", projects)
 	}
-	gates, err := ro.ListGates()
-	if err != nil || len(gates) != 1 || gates[0].ID != definition.ID {
-		t.Fatalf("read-only gate definitions=%+v err=%v", gates, err)
-	}
 	if reportContext := ro.TestReportContext(context.Background()); reportContext.WorktreeID != worktreeID {
 		t.Fatalf("read-only report context=%+v", reportContext)
 	}
@@ -78,30 +56,30 @@ func TestOpenReadOnlyDoesNotRegisterReadsWALAndRejectsWritesLoudly(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	zero, wall := int64(0), int64(9)
-	if _, err := writer.AddCommandEvent(context.Background(), domain.CommandEventInput{
-		Key: "go test", KeySource: domain.CommandKeyProgramSubcommand, Program: "go",
-		ArgvDigest: strings.Repeat("a", 64), Status: domain.CommandExited, ExitCode: &zero, WallMS: &wall,
+	one := int64(1)
+	if _, err := writer.AddComputeEvent(context.Background(), domain.ComputeEventInput{
+		Model: "gpt", Provider: "openai", Source: "manual",
+		Raw: domain.RawUsage{Buckets: &domain.ComputeBuckets{Output: &one}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := ro.ListCommandEvents("")
-	if err != nil || len(rows) != 1 || rows[0].WallMS == nil || *rows[0].WallMS != wall {
+	rows, err := ro.ListComputeEvents("")
+	if err != nil || len(rows) != 1 || rows[0].Buckets.Output == nil || *rows[0].Buckets.Output != 1 {
 		t.Fatalf("WAL read rows=%+v err=%v", rows, err)
 	}
 	if err := ro.Register(context.Background()); err == nil {
 		t.Fatal("read-only Register succeeded")
 	}
-	if _, err := ro.AddCommandEvent(context.Background(), domain.CommandEventInput{
-		Key: "go vet", KeySource: domain.CommandKeyProgramSubcommand, Program: "go",
-		ArgvDigest: strings.Repeat("b", 64), Status: domain.CommandExited, ExitCode: &zero, WallMS: &wall,
+	if _, err := ro.AddComputeEvent(context.Background(), domain.ComputeEventInput{
+		Model: "gpt", Provider: "openai", Source: "manual",
+		Raw: domain.RawUsage{Buckets: &domain.ComputeBuckets{Output: &one}},
 	}); err == nil {
-		t.Fatal("read-only AddCommandEvent succeeded")
+		t.Fatal("read-only AddComputeEvent succeeded")
 	}
 	if _, err := ro.Check(context.Background()); err == nil {
 		t.Fatal("read-only Check succeeded even though check refreshes projections")
 	}
-	if rows, err := writer.ListCommandEvents(""); err != nil || len(rows) != 1 {
+	if rows, err := writer.ListComputeEvents(""); err != nil || len(rows) != 1 {
 		t.Fatalf("read-only write changed rows=%+v err=%v", rows, err)
 	}
 }

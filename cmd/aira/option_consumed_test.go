@@ -51,12 +51,9 @@ var optionBaseArgvs = map[string][][]string{
 	"quota":             {{"quota", "add"}, {"quota", "ls"}},
 	"insights":          {{"insights"}},
 	"lease":             {{"lease", "ls"}},
-	"commands":          {{"commands", "ls"}, {"commands", "count", "--by", "key"}},
-	"run-kill":          {{"run-kill", "RUN-1"}},
-	"run-input":         {{"run-input", "RUN-1"}},
-	"run-log":           {{"run-log", "RUN-1"}},
 	"confine-list":      {{"confine-list"}},
 	"confine-budget":    {{"confine-budget"}},
+	"confine-stats":     {{"confine-stats"}},
 	// confine-dump is not a CLI verb (buildRequest: E_UNKNOWN_VERB); --dump is a
 	// confine management flag parsed by parseConfineArgs.
 	"confine-kill":         {{"confine-kill", "x"}},
@@ -68,10 +65,6 @@ var optionBaseArgvs = map[string][][]string{
 	"confine-log":    {{"confine-log", "x"}},
 	"confine-input":  {{"confine-input", "x"}},
 	"watch":          {{"watch"}},
-	"gate": {
-		{"gate", "add", "G"}, {"gate", "set", "G"}, {"gate", "show", "G"}, {"gate", "run", "G"}, {"gate", "attest", "G", "--verdict", "pass", "--actor", "a"},
-		{"gate", "prove", "G"}, {"gate", "review", "G"}, {"gate", "ls"}, {"gate", "check"}, {"gate", "canary-run", "C"}, {"gate", "canary-show", "C"},
-	},
 }
 
 // optionProbeValue is the value given to an option; a bare flag is probed with
@@ -188,12 +181,12 @@ func optionIsBareFlag(verb, name string) bool {
 	switch {
 	case name == "tickets" && verb == "import",
 		(name == "purge" || name == "force") && verb == "eject",
-		name == "close" && (verb == "run-input" || verb == "confine-input"),
+		name == "close" && verb == "confine-input",
 		name == "from-start" && verb == "watch",
 		name == "list" && verb == "ready",
-		(name == "follow" || name == "full") && (verb == "run-log" || verb == "confine-log"),
+		(name == "follow" || name == "full") && verb == "confine-log",
 		(name == "reasoning-subset" || name == "resolve-ticket") && verb == "spend",
-		name == "all" && verb == "test-report",
+		name == "all" && (verb == "test-report" || verb == "confine-stats"),
 		(name == "newest" || name == "full") && verb == "rant",
 		name == "hold" && (verb == "create" || verb == "new"):
 		return true
@@ -205,7 +198,7 @@ func optionIsBareFlag(verb, name string) bool {
 // the verb, plus the subverb for the multi-operation verbs.
 func subverbDepth(base []string) int {
 	switch base[0] {
-	case "rant", "find", "req", "test-report", "spend", "quota", "gate", "lease", "commands":
+	case "rant", "find", "req", "test-report", "spend", "quota", "lease":
 		if len(base) > 1 {
 			return 2
 		}

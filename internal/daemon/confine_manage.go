@@ -301,12 +301,13 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 				ResolvedReserveBytes: snapshot.queuedReserveBytes,
 				// AIRA-350. The lane's figures and the probe's own diagnoses, from
 				// the same snapshot; all zero (omitted) while the lane is off.
-				LaneCapacityBytes: snapshot.laneCapacity,
-				LaneJobMaxBytes:   snapshot.laneJobMax,
-				LaneUsedBytes:     snapshot.laneUsed,
-				LaneJobs:          snapshot.laneJobs,
-				LaneWait:          snapshot.queuedLaneWait,
-				HeldByHead:        snapshot.queuedHeldByHead,
+				LaneCapacityBytes:          snapshot.laneCapacity,
+				LaneEffectiveCapacityBytes: snapshot.laneEffectiveCapacity,
+				LaneJobMaxBytes:            snapshot.laneJobMax,
+				LaneUsedBytes:              snapshot.laneUsed,
+				LaneJobs:                   snapshot.laneJobs,
+				LaneWait:                   snapshot.queuedLaneWait,
+				HeldByHead:                 snapshot.queuedHeldByHead,
 				// AIRA-370. The probe's own waiter's wait diagnosis, and the CPU
 				// SLOT ledger it may name, from the same snapshot. The ceiling is
 				// the evaluator's own cpuCeiling(), so the figures the wait line

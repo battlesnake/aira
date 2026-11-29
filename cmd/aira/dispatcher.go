@@ -47,7 +47,6 @@ type daemonDispatcher struct {
 	systemctlRun        daemon.SystemctlRun
 	readFile            func(string) ([]byte, error)
 	getenv              func(string) string
-	afterRelayWiring    func(storeRunner, supervisorLeaseReader bool)
 	resolveConfineSlice func(string) (string, string, error)
 	listConfines        func(context.Context, string, []runner.ConfineRegistryEntry) (runner.ConfineListResult, error)
 	killConfine         func(context.Context, string, string, string, bool, []runner.ConfineRegistryEntry) (runner.ConfineKillResult, error)
@@ -159,7 +158,7 @@ func (d *daemonDispatcher) Dispatch(ctx context.Context, scope daemon.WorktreeSc
 	// invocation in every directory. Both shipped spellings (`confine --budget`
 	// and `confine-budget`) converge here, so the verb was wholly unreachable and
 	// the daemon's own handler at internal/daemon/server.go:785 was dead code.
-	if canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-budget" || canonical == "confine-dump" || canonical == "confine-session-tier" {
+	if canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-budget" || canonical == "confine-stats" || canonical == "confine-dump" || canonical == "confine-session-tier" {
 		if canonical == "confine-budget" || canonical == "confine-dump" {
 			return d.dispatchConfineHistory(ctx, request)
 		}
@@ -217,16 +216,38 @@ func (d *daemonDispatcher) dispatchConfineManagementOnce(ctx context.Context, re
 	if err := runner.ValidateConfineOwner(owner); err != nil {
 		return confineClientError(fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: owner: %w", err))
 	}
+	if request.Verb == "confine-stats" {
+		if _, err := runner.ParseConfineStatsFilter(
+			stringRequestArg(request.Args, "repo"),
+			boolRequestArg(request.Args, "all"),
+			stringRequestArg(request.Args, "session"),
+			stringRequestArg(request.Args, "command"),
+			stringRequestArg(request.Args, "ticket"),
+			stringRequestArg(request.Args, "since"),
+			stringRequestArg(request.Args, "by"),
+			stringRequestArg(request.Args, "limit"),
+			owner,
+			time.Now().UTC(),
+		); err != nil {
+			return confineClientError(err)
+		}
+	}
 	frame := daemon.RequestFrame{Proto: daemon.ProtocolVersion, Scope: daemon.WorktreeScope{}, Request: request}
 	response, err := d.doExchange(ctx, frame)
 	if err == nil {
-		if request.Verb == "confine-front" || request.Verb == "confine-resize" || request.Verb == "confine-session-tier" {
+		if request.Verb == "confine-front" || request.Verb == "confine-resize" || request.Verb == "confine-session-tier" || request.Verb == "confine-stats" {
 			return withOldDaemonManagementHint(request.Verb, response.CoreResponse())
 		}
 		return response.CoreResponse()
 	}
 	if daemon.IsRequestOutcomeUnknown(err) || !daemon.IsRequestNotSent(err) && store.ErrorCode(err) != daemon.CodeUnavailable {
 		return transportErrorResponse(err)
+	}
+	if request.Verb == "confine-stats" {
+		return core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, Data: runner.ConfineStatsResult{
+			Verdict: "unevaluated",
+			Reason:  "the daemon is unreachable, and it is the only holder of the confine_runs ledger",
+		}}
 	}
 	// AIRA-201. confine-budget has no daemon-down fallback and must not acquire
 	// one by omission: the fallbacks below enumerate the cgroup directory, which
@@ -609,11 +630,6 @@ func (d *daemonDispatcher) dispatchClient(ctx context.Context, scope daemon.Work
 			return d.exchangeOrStartStoreOp(ctx, frame)
 		})
 	})
-	relay.SetRunner(project.Runner)
-	project.Runner.SetSupervisorLeaseReader(readOnly.SupervisorLeaseLive)
-	if d.afterRelayWiring != nil {
-		d.afterRelayWiring(readOnly.RunnerConfigured(), project.Runner.SupervisorLeaseReaderConfigured())
-	}
 	return d.dispatchCarved(ctx, request, relay, project)
 }
 
@@ -685,17 +701,11 @@ func canonicalProjectPath(path string) (string, error) {
 }
 
 func (d *daemonDispatcher) dispatchCarved(ctx context.Context, request core.Request, s core.Store, project app.Project) core.Response {
-	project.Runner.SetAdmitSocketPath(d.paths.SocketPath)
-	project.Runner.SetInputRuntimeDir(d.paths.RuntimeDir)
-	face := core.FaceOutput{Stdout: d.stdout, Stderr: d.diagnostics, Live: (request.Verb == "run" || request.Verb == "git" || request.Verb == "time") && !d.jsonOutput}
-	dispatcher := core.NewWithRunnerFace(s, project.Runner, d.stdin, face)
-	if d.outputCap > 0 {
-		dispatcher = dispatcher.WithOutputCap(d.outputCap)
-	}
+	face := core.FaceOutput{Stdout: d.stdout, Stderr: d.diagnostics, Live: request.Verb == "git" && !d.jsonOutput}
+	dispatcher := core.NewWithFace(s, d.stdin, face)
 	// AIRA-176 adds the integration ref alongside the other project-config values
 	// injected here; core never reads .aira/config itself.
-	return dispatcher.WithGitOps(project.GitOps).WithCommandPrefix(project.Config.Run.Prefix).
-		WithMemoryEstimate(project.Config.Run.MemoryEstimate).
+	return dispatcher.WithGitOps(project.GitOps).
 		WithIntegrationRef(project.Config.Git.IntegrationRef).Do(ctx, request)
 }
 
@@ -1110,7 +1120,6 @@ type inProcessDispatcher struct {
 	stdout      io.Writer
 	diagnostics io.Writer
 	jsonOutput  bool
-	outputCap   int64
 }
 
 func (d *inProcessDispatcher) Dispatch(ctx context.Context, scope daemon.WorktreeScope, request core.Request) core.Response {
@@ -1133,19 +1142,12 @@ func (d *inProcessDispatcher) Dispatch(ctx context.Context, scope daemon.Worktre
 		return core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
 	}
 	defer s.Close()
-	if paths, pathErr := daemon.PathsFromEnv(); pathErr == nil {
-		project.Runner.SetInputRuntimeDir(paths.RuntimeDir)
-	}
 	canonical := core.CanonicalVerb(request.Verb)
-	face := core.FaceOutput{Stdout: d.stdout, Stderr: d.diagnostics, Live: (canonical == "run" || canonical == "git" || canonical == "time") && !d.jsonOutput}
-	dispatcher := core.NewWithRunnerFace(s, project.Runner, d.stdin, face)
-	if d.outputCap > 0 {
-		dispatcher = dispatcher.WithOutputCap(d.outputCap)
-	}
+	face := core.FaceOutput{Stdout: d.stdout, Stderr: d.diagnostics, Live: canonical == "git" && !d.jsonOutput}
+	dispatcher := core.NewWithFace(s, d.stdin, face)
 	// AIRA-176 adds the integration ref alongside the other project-config values
 	// injected here; core never reads .aira/config itself.
-	return dispatcher.WithGitOps(project.GitOps).WithCommandPrefix(project.Config.Run.Prefix).
-		WithMemoryEstimate(project.Config.Run.MemoryEstimate).
+	return dispatcher.WithGitOps(project.GitOps).
 		WithIntegrationRef(project.Config.Git.IntegrationRef).Do(ctx, request)
 }
 

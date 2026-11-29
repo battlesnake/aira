@@ -22,7 +22,6 @@ import (
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
-	"aira/internal/runner"
 
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
@@ -80,8 +79,6 @@ type Options struct {
 	MaxAgeDays        int
 	MaxComputeEvents  int
 	MaxComputeAgeDays int
-	MaxCommandEvents  int
-	MaxCommandAgeDays int
 	MaxQuotaSnapshots int
 	Clock             Clock
 }
@@ -107,8 +104,6 @@ type ScopeOptions struct {
 	MaxAgeDays        int
 	MaxComputeEvents  int
 	MaxComputeAgeDays int
-	MaxCommandEvents  int
-	MaxCommandAgeDays int
 	MaxQuotaSnapshots int
 	ConfigDigest      string
 	Bootstrap         bool
@@ -132,14 +127,6 @@ func (db *DB) Close() error {
 	return db.db.Close()
 }
 
-// Execution is the deliberately narrow process-execution dependency used by
-// command gate lanes. *runner.Runner satisfies it in production; tests may
-// inject a recording implementation.
-type Execution interface {
-	Launch(context.Context, runner.Request) (*runner.RunRecord, error)
-	ReadOutput(context.Context, runner.OutputRequest) (*runner.OutputChunk, error)
-}
-
 type Store struct {
 	db                *sql.DB
 	owner             *DB
@@ -161,12 +148,9 @@ type Store struct {
 	maxAgeDays        int
 	maxComputeEvents  int
 	maxComputeAgeDays int
-	maxCommandEvents  int
-	maxCommandAgeDays int
 	maxQuotaSnapshots int
 	clock             Clock
 	bootstrap         bool
-	runner            Execution
 	// rantOrigin is set only on the derived view WithRantOrigin returns, for a
 	// rant an explicit target selector redirected into this project from
 	// another one. Nil on every ordinary view, which is what makes a local
@@ -187,14 +171,6 @@ type Store struct {
 	// beforeReapCAS is a test-only seam between advisory expiry detection and
 	// the guarded reaping transaction; production leaves it nil.
 	beforeReapCAS func(string)
-	// Supervisor-lease equivalents of the D1 lease seams. Production leaves
-	// both nil; tests use them to prove clock-after-lock and the reap CAS race.
-	afterSupervisorLeaseBegin func()
-	beforeSupervisorReapCAS   func(string)
-	// afterSupervisorReapBegin fires inside each reaping transaction, after the
-	// writer lock is held and before the clock is re-sampled; tests use it to
-	// prove the reap CAS samples the clock under the lock. Production leaves nil.
-	afterSupervisorReapBegin func()
 	// afterJournalFlushEvent is a test-only cancellation seam between
 	// successfully journaled events; production leaves it nil.
 	afterJournalFlushEvent func(EventKey)
@@ -342,7 +318,6 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		LeaseStateDir: opts.LeaseStateDir, LeaseTTLNS: opts.LeaseTTLNS,
 		MaxReports: opts.MaxReports, MaxAgeDays: opts.MaxAgeDays,
 		MaxComputeEvents: opts.MaxComputeEvents, MaxComputeAgeDays: opts.MaxComputeAgeDays,
-		MaxCommandEvents: opts.MaxCommandEvents, MaxCommandAgeDays: opts.MaxCommandAgeDays,
 		MaxQuotaSnapshots: opts.MaxQuotaSnapshots, Clock: opts.Clock,
 	}
 	// An empty GitDir selects the unchecked path used by isolated in-process
@@ -414,7 +389,6 @@ func OpenReadOnly(dbPath string, opts ScopeOptions) (*Store, error) {
 		leaseStateDir: opts.LeaseStateDir, leaseTTLNS: opts.LeaseTTLNS,
 		maxReports: opts.MaxReports, maxAgeDays: opts.MaxAgeDays,
 		maxComputeEvents: opts.MaxComputeEvents, maxComputeAgeDays: opts.MaxComputeAgeDays,
-		maxCommandEvents: opts.MaxCommandEvents, maxCommandAgeDays: opts.MaxCommandAgeDays,
 		maxQuotaSnapshots: opts.MaxQuotaSnapshots, clock: opts.Clock, bootstrap: opts.Bootstrap,
 	}
 	if s.maxReports == 0 {
@@ -423,13 +397,10 @@ func OpenReadOnly(dbPath string, opts ScopeOptions) (*Store, error) {
 	if s.maxComputeEvents == 0 {
 		s.maxComputeEvents = 20000
 	}
-	if s.maxCommandEvents == 0 {
-		s.maxCommandEvents = 50000
-	}
 	if s.maxQuotaSnapshots == 0 {
 		s.maxQuotaSnapshots = 5000
 	}
-	if s.maxReports < 1 || s.maxAgeDays < 0 || s.maxComputeEvents < 1 || s.maxComputeAgeDays < 0 || s.maxCommandEvents < 1 || s.maxCommandAgeDays < 0 || s.maxQuotaSnapshots < 1 {
+	if s.maxReports < 1 || s.maxAgeDays < 0 || s.maxComputeEvents < 1 || s.maxComputeAgeDays < 0 || s.maxQuotaSnapshots < 1 {
 		_ = conn.Close()
 		return nil, errors.New("E_CONFIG_INVALID: telemetry retention is invalid")
 	}
@@ -620,7 +591,6 @@ func newScopeContext(ctx context.Context, db *DB, opts ScopeOptions, checkIdenti
 		leaseStateDir: opts.LeaseStateDir, leaseTTLNS: opts.LeaseTTLNS,
 		maxReports: opts.MaxReports, maxAgeDays: opts.MaxAgeDays,
 		maxComputeEvents: opts.MaxComputeEvents, maxComputeAgeDays: opts.MaxComputeAgeDays,
-		maxCommandEvents: opts.MaxCommandEvents, maxCommandAgeDays: opts.MaxCommandAgeDays,
 		maxQuotaSnapshots: opts.MaxQuotaSnapshots, clock: opts.Clock, bootstrap: opts.Bootstrap,
 	}
 	if s.maxReports == 0 {
@@ -629,13 +599,10 @@ func newScopeContext(ctx context.Context, db *DB, opts ScopeOptions, checkIdenti
 	if s.maxComputeEvents == 0 {
 		s.maxComputeEvents = 20000
 	}
-	if s.maxCommandEvents == 0 {
-		s.maxCommandEvents = 50000
-	}
 	if s.maxQuotaSnapshots == 0 {
 		s.maxQuotaSnapshots = 5000
 	}
-	if s.maxReports < 1 || s.maxAgeDays < 0 || s.maxComputeEvents < 1 || s.maxComputeAgeDays < 0 || s.maxCommandEvents < 1 || s.maxCommandAgeDays < 0 || s.maxQuotaSnapshots < 1 {
+	if s.maxReports < 1 || s.maxAgeDays < 0 || s.maxComputeEvents < 1 || s.maxComputeAgeDays < 0 || s.maxQuotaSnapshots < 1 {
 		return nil, errors.New("E_CONFIG_INVALID: telemetry retention is invalid")
 	}
 	if s.leaseStateDir == "" {
@@ -741,14 +708,6 @@ func (s *Store) Close() error {
 	return s.owner.Close()
 }
 
-// SetRunner attaches the only process-execution seam used by command gates.
-// The store never falls back to os/exec for gate commands.
-func (s *Store) SetRunner(execution Execution) { s.runner = execution }
-
-// RunnerConfigured reports whether command-gate execution has been wired. It
-// keeps alternate composition paths testable against OpenWithDiagnostics.
-func (s *Store) RunnerConfigured() bool { return s != nil && s.runner != nil }
-
 // ProjectID returns the path-derived project identity owned by this scope.
 func (s *Store) ProjectID() string { return s.projectID }
 
@@ -852,22 +811,6 @@ func (s *Store) initDB(ctx context.Context) error {
                     worktree_id IS NOT NULL AND length(trim(worktree_id)) > 0)),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 	        )`,
-		`CREATE TABLE IF NOT EXISTS supervisor_leases (
-			project_id TEXT NOT NULL,
-			run_id TEXT NOT NULL,
-			state TEXT NOT NULL CHECK (state IN ('held','lapsed')),
-			generation INTEGER NOT NULL CHECK (generation >= 1),
-			holder_token_hash TEXT NOT NULL,
-			holder_pid INTEGER NOT NULL,
-			holder_start_tick INTEGER NOT NULL,
-			holder_boot_id TEXT NOT NULL,
-			last_heartbeat_mono_ns INTEGER NOT NULL,
-			ttl_ns INTEGER NOT NULL CHECK (ttl_ns > 0),
-			actor TEXT NOT NULL,
-			worktree_id TEXT NOT NULL,
-			PRIMARY KEY (project_id, run_id),
-			FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
 		// AIRA-323 adds wall_ms/wait_ms/started_at_ms/repo: plain nullable
 		// columns with NO CHECK -- their rules have one owner, the confine-report
 		// handler -- and NULL (never 0) on every row that predates them.
@@ -879,11 +822,60 @@ func (s *Store) initDB(ctx context.Context) error {
 		    signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL,
 		    kind TEXT NOT NULL DEFAULT 'confine', budget INTEGER, budget_basis TEXT,
 		    wall_ms INTEGER, wait_ms INTEGER, started_at_ms INTEGER, repo TEXT,
+		    anon_peak INTEGER, cpu_us INTEGER,
 		    CHECK(length(signature)>0), CHECK(peak_rss IS NULL OR peak_rss>0), CHECK(oom IN (0,1)),
 		    CHECK(length(kind)>0), CHECK(budget IS NULL OR budget>0)
 		)`,
 		`CREATE INDEX IF NOT EXISTS confine_peak_history_signature
 		    ON confine_peak_history(signature)`,
+		`CREATE INDEX IF NOT EXISTS confine_peak_history_at
+		    ON confine_peak_history(at)`,
+		// AIRA-383. Machine-wide write-behind execution ledger for every `aira confine`
+		// launch (enforced, ci-shim advisory, and post-scopeID ran=no rejections).
+		// Keyed by repo (16-hex RepoIdentity or 'none') rather than project_id so
+		// launches outside registered projects are recorded uniformly.
+		`CREATE TABLE IF NOT EXISTS confine_runs (
+		    scope_id TEXT PRIMARY KEY,
+		    parent_scope_id TEXT NOT NULL DEFAULT '',
+		    owner TEXT NOT NULL DEFAULT '',
+		    repo TEXT NOT NULL DEFAULT 'none',
+		    worktree_id TEXT NOT NULL DEFAULT '',
+		    ticket_id TEXT NOT NULL DEFAULT '',
+		    phase TEXT NOT NULL DEFAULT '',
+		    label TEXT NOT NULL DEFAULT '',
+		    command_key TEXT NOT NULL DEFAULT '',
+		    argv_preview TEXT NOT NULL DEFAULT '',
+		    enqueued_at_ms INTEGER NOT NULL,
+		    started_at_ms INTEGER NOT NULL DEFAULT 0,
+		    ended_at_ms INTEGER NOT NULL,
+		    wait_ms INTEGER NOT NULL DEFAULT 0,
+		    wall_ms INTEGER NOT NULL DEFAULT 0,
+		    admit_outcome TEXT NOT NULL,
+		    wait_reason TEXT NOT NULL DEFAULT '',
+		    containment TEXT NOT NULL,
+		    scope_integrity TEXT NOT NULL DEFAULT '',
+		    exit_code INTEGER NOT NULL,
+		    oom_killed INTEGER NOT NULL DEFAULT 0,
+		    timed_out INTEGER NOT NULL DEFAULT 0,
+		    terminated_by TEXT NOT NULL DEFAULT '',
+		    booked_bytes INTEGER NOT NULL DEFAULT 0,
+		    cap_bytes INTEGER NOT NULL DEFAULT 0,
+		    cpu_reserved INTEGER NOT NULL DEFAULT 0,
+		    reserve_basis TEXT NOT NULL DEFAULT '',
+		    anon_peak_bytes INTEGER,
+		    cgroup_peak_bytes INTEGER,
+		    cpu_user_us INTEGER,
+		    cpu_sys_us INTEGER,
+		    rusage_maxrss_bytes INTEGER
+		)`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_ended_at
+		    ON confine_runs(ended_at_ms DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_confine_runs_ended
+		    ON confine_runs(ended_at_ms DESC, scope_id DESC)`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_repo_cmd_ended
+		    ON confine_runs(repo, command_key, ended_at_ms DESC)`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_owner_ended
+		    ON confine_runs(owner, ended_at_ms DESC)`,
 		// AIRA-381. The owner's session priority marks: owner -> high|low (no row
 		// is medium). Machine-wide like confine_peak_history, so no project_id;
 		// the daemon loads it once at start and rewrites it whole on each set
@@ -915,28 +907,6 @@ func (s *Store) initDB(ctx context.Context) error {
             CHECK (owner_attested = 0 OR length(trim(owner)) > 0),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 	        )`,
-		`CREATE TABLE IF NOT EXISTS gates (
-		    project_id TEXT NOT NULL, gate_id TEXT NOT NULL, definition_digest TEXT NOT NULL,
-		    definition_json TEXT NOT NULL, PRIMARY KEY(project_id, gate_id),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS gate_results (
-		    project_id TEXT NOT NULL, gate_id TEXT NOT NULL, subject TEXT NOT NULL,
-		    seq INTEGER NOT NULL, verdict TEXT NOT NULL, code TEXT NOT NULL,
-		    trusted INTEGER NOT NULL, suspect INTEGER NOT NULL, record_json TEXT NOT NULL,
-		    PRIMARY KEY(project_id, gate_id, subject),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS gate_proofs (
-		    project_id TEXT NOT NULL, seq INTEGER NOT NULL, gate_id TEXT NOT NULL,
-		    record_json TEXT NOT NULL, PRIMARY KEY(project_id, seq),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS gate_attestations (
-		    project_id TEXT NOT NULL, seq INTEGER NOT NULL, gate_id TEXT NOT NULL,
-		    record_json TEXT NOT NULL, PRIMARY KEY(project_id, seq),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
 		`CREATE TABLE IF NOT EXISTS test_report_counter (
 		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL,
 		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
@@ -1040,37 +1010,6 @@ func (s *Store) initDB(ctx context.Context) error {
 		    CHECK((worktree_id_status IN ('value','mismatch') AND length(worktree_id)>0) OR (worktree_id_status IN ('none','unevaluated') AND worktree_id='')),
 		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 		)`,
-		`CREATE TABLE IF NOT EXISTS command_event_counter (
-		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL,
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS command_events (
-		    project_id TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, at_seq INTEGER NOT NULL,
-		    key TEXT NOT NULL, key_source TEXT NOT NULL, program TEXT NOT NULL DEFAULT '',
-		    argv_preview TEXT NOT NULL DEFAULT '', argv_digest TEXT NOT NULL DEFAULT '',
-		    prefix_preview TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, exit_code INTEGER,
-		    signal TEXT NOT NULL DEFAULT '', wall_ms INTEGER, ticket_id TEXT NOT NULL DEFAULT '',
-		    phase TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '',
-		    cwd TEXT NOT NULL DEFAULT '',
-		    head_hash TEXT NOT NULL DEFAULT '', head_hash_status TEXT NOT NULL DEFAULT 'unevaluated',
-		    head_ref TEXT NOT NULL DEFAULT '', head_ref_status TEXT NOT NULL DEFAULT 'unevaluated',
-		    worktree_id TEXT NOT NULL DEFAULT '', worktree_id_status TEXT NOT NULL DEFAULT 'unevaluated',
-		    PRIMARY KEY(project_id,id),
-		    CHECK(status IN ('exited','signalled','timeout','launch-failed','unknown')),
-		    CHECK(key_source IN ('label','program-subcommand','program')),
-		    CHECK((status='exited' AND exit_code IS NOT NULL AND signal='' AND wall_ms IS NOT NULL)
-		       OR (status='signalled' AND exit_code IS NULL AND signal<>'' AND wall_ms IS NOT NULL)
-		       OR (status='timeout' AND exit_code IS NULL AND signal<>'' AND wall_ms IS NOT NULL)
-		       OR (status='launch-failed' AND exit_code IS NULL AND signal='' AND wall_ms IS NULL)
-		       OR (status='unknown' AND exit_code IS NULL AND signal='')),
-		    CHECK(head_hash_status IN ('value','none','unevaluated','mismatch')),
-		    CHECK(head_ref_status IN ('value','none','unevaluated','mismatch')),
-		    CHECK(worktree_id_status IN ('value','none','unevaluated','mismatch')),
-		    CHECK((head_hash_status IN ('value','mismatch') AND length(head_hash)>0) OR (head_hash_status IN ('none','unevaluated') AND head_hash='')),
-		    CHECK((head_ref_status IN ('value','mismatch') AND length(head_ref)>0) OR (head_ref_status IN ('none','unevaluated') AND head_ref='')),
-		    CHECK((worktree_id_status IN ('value','mismatch') AND length(worktree_id)>0) OR (worktree_id_status IN ('none','unevaluated') AND worktree_id='')),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
 		`CREATE TABLE IF NOT EXISTS quota_snapshot_counter (
 		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL,
 		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
@@ -1100,6 +1039,9 @@ func (s *Store) initDB(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, `DROP TABLE IF EXISTS `+table); err != nil {
 			return translateDBError(err)
 		}
+	}
+	if err := s.dropRetiredTables(ctx); err != nil {
+		return err
 	}
 	// The rant_reviews_no_update trigger gained a redaction exception. Upgrading
 	// a stale pre-exception definition (which CREATE ... IF NOT EXISTS cannot
@@ -1197,6 +1139,79 @@ func (s *Store) initDB(ctx context.Context) error {
 		return err
 	}
 	return s.ensureProjectOwnershipFKs(ctx)
+}
+
+var retiredTablesDropOrder = []string{
+	"gate_attestations",
+	"gate_proofs",
+	"gate_results",
+	"gates",
+	"command_events",
+	"command_event_counter",
+	"supervisor_leases",
+}
+
+func (s *Store) dropRetiredTables(ctx context.Context) error {
+	anyPresent, err := anyRetiredTableExists(ctx, s.db)
+	if err != nil {
+		return translateDBError(err)
+	}
+	if !anyPresent {
+		return nil
+	}
+	return s.withImmediate(ctx, func(conn *sql.Conn) error {
+		return dropRetiredTablesLocked(ctx, conn)
+	})
+}
+
+func anyRetiredTableExists(ctx context.Context, db schemaQuerier) (bool, error) {
+	for _, table := range retiredTablesDropOrder {
+		present, err := tableExists(ctx, db, table)
+		if err != nil {
+			return false, err
+		}
+		if present {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func dropRetiredTablesLocked(ctx context.Context, conn schemaConn) error {
+	anyPresent, err := anyRetiredTableExists(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if !anyPresent {
+		return nil
+	}
+	for _, table := range retiredTablesDropOrder {
+		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nextCounterNumbers(ctx context.Context, conn *sql.Conn, project, table, corrupt string) (int64, int64, error) {
+	var number, sequence int64
+	err := conn.QueryRowContext(ctx, `SELECT next_number,next_seq FROM `+table+` WHERE project_id=?`, project).Scan(&number, &sequence)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO `+table+`(project_id,next_number,next_seq) VALUES(?,?,?)`, project, 2, 2); err != nil {
+			return 0, 0, err
+		}
+		return 1, 1, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if number < 1 || sequence < 1 {
+		return 0, 0, errors.New(corrupt)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE `+table+` SET next_number=?,next_seq=? WHERE project_id=?`, number+1, sequence+1, project); err != nil {
+		return 0, 0, err
+	}
+	return number, sequence, nil
 }
 
 // rantReviewNoUpdateTriggerDDL is the current append-only trigger with the one
@@ -1333,6 +1348,8 @@ func (s *Store) ensureConfinePeakHistorySubject(ctx context.Context) error {
 		{"wait_ms", `ALTER TABLE confine_peak_history ADD COLUMN wait_ms INTEGER`},
 		{"started_at_ms", `ALTER TABLE confine_peak_history ADD COLUMN started_at_ms INTEGER`},
 		{"repo", `ALTER TABLE confine_peak_history ADD COLUMN repo TEXT`},
+		{"anon_peak", `ALTER TABLE confine_peak_history ADD COLUMN anon_peak INTEGER`},
+		{"cpu_us", `ALTER TABLE confine_peak_history ADD COLUMN cpu_us INTEGER`},
 	} {
 		if err := s.ensureColumnAdded(ctx, "confine_peak_history", column.name, column.ddl); err != nil {
 			return err
@@ -1340,6 +1357,14 @@ func (s *Store) ensureConfinePeakHistorySubject(ctx context.Context) error {
 	}
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS confine_peak_history_kind_signature
 		    ON confine_peak_history(kind, signature)`); err != nil {
+		return translateDBError(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS confine_peak_history_subject_repo
+		    ON confine_peak_history(kind, COALESCE(repo, ''), signature, at DESC)`); err != nil {
+		return translateDBError(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS confine_peak_history_at
+		    ON confine_peak_history(at)`); err != nil {
 		return translateDBError(err)
 	}
 	return nil
@@ -3254,9 +3279,6 @@ func (s *Store) Rebuild(ctx context.Context) error {
 		if err := s.appendReceiptIfMissing(receipt); err != nil {
 			return err
 		}
-	}
-	if err := s.rebuildGateProjection(ctx); err != nil {
-		return err
 	}
 	return nil
 }

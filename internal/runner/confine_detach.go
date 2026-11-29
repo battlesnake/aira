@@ -9,6 +9,13 @@ import (
 	"time"
 )
 
+func nowString(now func() time.Time) string {
+	if now == nil {
+		return time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return now().UTC().Format(time.RFC3339Nano)
+}
+
 const (
 	// CodeConfineDetachFailed is returned when a detached launch could not be
 	// established. It NEVER covers "the job failed": a detached job's own outcome

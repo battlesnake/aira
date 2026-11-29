@@ -5292,3 +5292,204 @@ def test_a_worker_lost_while_alive_is_killed_before_the_reap_wait(tmp_path, monk
     assert pid not in sup.workers
     assert elapsed < 10, "the lost worker was not killed: %.1f s in the reap wait" % elapsed
     assert sup.queue == ["test_x.py::test_lost"], "requeued once for its retry"
+
+
+def test_learned_worker_overhead_precedes_collect_and_yields_to_explicit_override(monkeypatch):
+    monkeypatch.delenv("AIRA_AITEST_WORKER_OVERHEAD_BYTES", raising=False)
+    monkeypatch.setenv("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", "768M")
+    sup = Supervisor()
+    assert sup._worker_overhead_bytes == 768 << 20
+    assert sup._worker_overhead_origin == "learned"
+
+    monkeypatch.setenv("AIRA_AITEST_WORKER_OVERHEAD_BYTES", "1G")
+    sup_explicit = Supervisor()
+    assert sup_explicit._worker_overhead_bytes == 1 << 30
+    assert sup_explicit._worker_overhead_origin == "set"
+
+
+def test_handle_worker_exit_doubles_reservation_need_on_scope_oom_before_rmdir(tmp_path, monkeypatch):
+    scope_dir = tmp_path / "worker-oom.scope"
+    scope_dir.mkdir()
+    events_file = scope_dir / "memory.events"
+    events_file.write_text("oom 1\noom_kill 1\noom_group_kill 1\n")
+
+    sup = Supervisor()
+    monkeypatch.setattr(sup, "_replace_worker", lambda: None)
+    real_forget = sup._forget_worker_scope
+    forgotten = []
+
+    def forget_and_destroy_events(path):
+        forgotten.append(path)
+        if events_file.exists():
+            events_file.unlink()
+        real_forget(path)
+
+    monkeypatch.setattr(sup, "_forget_worker_scope", forget_and_destroy_events)
+    nodeid = "test_heavy.py::test_unannotated_spike"
+    sup.reservation_need = {nodeid: 512 << 20}
+    sup.attempts[nodeid] = 1
+
+    dispatch_read, state = _retirable_state(tmp_path)
+    state["grant"] = {"scope": str(scope_dir), "memory_max": str(512 << 20)}
+    state["reservation"] = 512 << 20
+    state["in_flight"] = nodeid
+    sup.workers[99999] = state
+
+    old_dict = sup.reservation_need
+    try:
+        sup._handle_worker_exit(99999, state)
+    finally:
+        os.close(dispatch_read)
+
+    assert forgotten == [str(scope_dir)]
+    assert not scope_dir.exists(), "_retire_worker must have removed the scope directory"
+    assert sup.reservation_need is not old_dict, "new dict object required for _ReadyQueue cache invalidation"
+    assert sup.reservation_need[nodeid] == 1024 << 20
+    assert sup.queue == [nodeid]
+
+
+def test_pool_usage_reports_unannotated_anon_peak_keyed_by_rootdir(tmp_path, monkeypatch):
+    class Invocation:
+        args = ("-k", "subset")
+
+    class Config:
+        rootpath = str(tmp_path)
+        invocation_params = Invocation()
+
+    recorded = []
+    monkeypatch.setattr(supervisor_module.subprocess, "run", lambda argv, **kw: recorded.append(argv))
+    monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", "/usr/bin/aira")
+    monkeypatch.setenv("AIRA_AITEST_REPO", "0123456789abcdef")
+
+    sup = Supervisor(config=Config())
+    sup._pool_scoped_workers = 1
+    sup._pool_peak_max = 600 << 20
+    sup._pool_budget = 1024 << 20
+    sup._pool_unannotated_anon_peak = 320 << 20
+    sup._report_pool_usage()
+
+    assert len(recorded) == 2, recorded
+    for argv in recorded:
+        assert "--repo" in argv
+        assert argv[argv.index("--repo") + 1] == "0123456789abcdef"
+
+    rootdir_reports = [
+        argv for argv in recorded
+        if "--signature" in argv and argv[argv.index("--signature") + 1] == str(tmp_path)
+    ]
+    assert len(rootdir_reports) == 1, recorded
+    secondary = rootdir_reports[0]
+    assert "--anon-peak" in secondary
+    assert argv_val(secondary, "--anon-peak") == str(320 << 20)
+    assert "--peak-rss" not in secondary, "secondary rootdir report must not pass @aira_mem/OOM-contaminated _pool_peak_max"
+    assert argv_val(secondary, "--budget") == str(1024 << 20)
+    assert argv_val(secondary, "--budget-basis").startswith("cap:aitest:")
+
+    # When _pool_unannotated_anon_peak is None, secondary rootdir report is skipped completely.
+    recorded.clear()
+    sup2 = Supervisor(config=Config())
+    sup2._pool_scoped_workers = 1
+    sup2._pool_peak_max = 600 << 20
+    sup2._pool_unannotated_anon_peak = None
+    sup2._report_pool_usage()
+    assert len(recorded) == 1, recorded
+    assert argv_val(recorded[0], "--signature") != str(tmp_path)
+
+
+def argv_val(argv, flag):
+    idx = argv.index(flag)
+    return argv[idx + 1]
+
+
+def test_worker_loop_ran_annotated_stops_sampling_unannotated_anon_peak(monkeypatch, pytester):
+    import aitest.worker as worker_module
+
+    items = pytester.getitems("""
+        import pytest
+
+        def test_before():
+            assert True
+
+        @pytest.mark.aira_mem("256M")
+        def test_annotated():
+            assert True
+
+        def test_after():
+            assert True
+    """)
+    monkeypatch.setattr(worker_module, "_private_memory_bytes", lambda: 42 * (1 << 20))
+    monkeypatch.setattr(worker_module, "_init_forked_child", lambda cfg: None)
+
+    d_read, d_write = os.pipe()
+    r_read, r_write = os.pipe()
+    try:
+        with os.fdopen(d_write, "w", encoding="utf-8", buffering=1) as dispatch_out:
+            for item in items:
+                dispatch_out.write(item.nodeid + "\n")
+        with os.fdopen(d_read, "r", encoding="utf-8") as dispatch_in, os.fdopen(r_write, "w", encoding="utf-8", buffering=1) as result_out:
+            worker_module.run_worker_loop(None, {item.nodeid: item for item in items}, dispatch_in, result_out)
+        with os.fdopen(r_read, "r", encoding="utf-8") as result_in:
+            batches = [
+                json.loads(line[len(_EVENT_LINE_PREFIX):])
+                for line in result_in
+                if line.startswith(_EVENT_LINE_PREFIX)
+            ]
+    except Exception:
+        for fd in (d_read, d_write, r_read, r_write):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+    by_node = {b["nodeid"]: b for b in batches if "nodeid" in b}
+    assert by_node[items[0].nodeid].get("unannotated_anon_peak") == 42 * (1 << 20)
+    assert "unannotated_anon_peak" not in by_node[items[1].nodeid]
+    assert "unannotated_anon_peak" not in by_node[items[2].nodeid], (
+        "post-@aira_mem dirty arenas must not be sampled as unannotated worker overhead"
+    )
+
+
+def test_second_oom_lands_in_unevaluated_without_third_retry(tmp_path, monkeypatch):
+    sup = Supervisor()
+    monkeypatch.setattr(sup, "_replace_worker", lambda: None)
+    nodeid = "test_heavy.py::test_double_oom"
+    sup.reservation_need = {nodeid: 512 << 20}
+
+    # 1st OOM (attempt 1): requeued once, reservation_need doubled to 1 GiB.
+    scope1 = tmp_path / "worker-oom-1.scope"
+    scope1.mkdir()
+    (scope1 / "memory.events").write_text("oom 1\noom_kill 1\noom_group_kill 1\n")
+    sup.queue = [nodeid]
+    assert sup.next_nodeid() == nodeid
+    assert sup.attempts[nodeid] == 1
+    d1, st1 = _retirable_state(tmp_path / "s1")
+    st1["grant"] = {"scope": str(scope1), "memory_max": str(512 << 20)}
+    st1["reservation"] = 512 << 20
+    st1["in_flight"] = nodeid
+    sup.workers[90001] = st1
+    try:
+        sup._handle_worker_exit(90001, st1)
+    finally:
+        os.close(d1)
+    assert sup.queue == [nodeid]
+    assert sup.reservation_need[nodeid] == 1024 << 20
+    assert nodeid not in sup.results
+
+    # 2nd OOM (attempt 2): requeue_once returns False -> lands in "unevaluated" with NO 3rd retry!
+    scope2 = tmp_path / "worker-oom-2.scope"
+    scope2.mkdir()
+    (scope2 / "memory.events").write_text("oom 1\noom_kill 1\noom_group_kill 1\n")
+    assert sup.next_nodeid() == nodeid
+    assert sup.attempts[nodeid] == 2
+    d2, st2 = _retirable_state(tmp_path / "s2")
+    st2["grant"] = {"scope": str(scope2), "memory_max": str(1024 << 20)}
+    st2["reservation"] = 1024 << 20
+    st2["in_flight"] = nodeid
+    sup.workers[90002] = st2
+    try:
+        sup._handle_worker_exit(90002, st2)
+    finally:
+        os.close(d2)
+    assert sup.queue == [], "must not enqueue a 3rd attempt after 2nd OOM"
+    assert sup.results.get(nodeid) == "unevaluated"

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -8,8 +9,10 @@ import (
 const MaxMemoryEstimateReserve int64 = 1 << 50
 
 const (
-	memoryEstimateMinSamples = 3
-	memoryEstimateSafetyPct  = int64(15)
+	memoryEstimateMinSamples    = 3
+	memoryEstimateSafetyPct     = int64(15)
+	memoryEstimateAnonSafetyPct = int64(20)
+	minAnonEstimateReserve      = int64(64 << 20)
 )
 
 // SliceFittedReserve is the largest reserve a slice whose admission ceiling is
@@ -79,16 +82,11 @@ const AitestParentSignaturePrefix = "aitest-parent\x00"
 // ResourceSignature is the exact effective launch argv joined without lossy
 // shell rendering. It is kept beside the estimator so launch faces share one
 // signature implementation.
-func ResourceSignature(commandPrefix, requestPrefix, argv []string) (string, error) {
-	selected, err := EffectivePrefix(commandPrefix, requestPrefix)
-	if err != nil {
-		return "", err
+func ResourceSignature(_, _, argv []string) (string, error) {
+	if len(argv) == 0 || argv[0] == "" {
+		return "", errors.New("empty argv")
 	}
-	effective, err := EffectiveArgv(selected, argv)
-	if err != nil {
-		return "", err
-	}
-	return strings.Join(effective, "\x00"), nil
+	return strings.Join(argv, "\x00"), nil
 }
 
 // GrowByEstimatorMargin applies the ONE growth margin this codebase sizes
@@ -121,6 +119,27 @@ func GrowByEstimatorMargin(peak int64) int64 {
 	return grown
 }
 
+// GrowByAnonMargin applies the 1.20x anonymous-memory margin (with a 64 MiB
+// floor) used when live memory.stat anon+shmem+slab_unreclaimable was sampled
+// (AIRA-384 §3.2). Returns 0 for non-positive anon and clamps to
+// MaxMemoryEstimateReserve.
+func GrowByAnonMargin(anon int64) int64 {
+	if anon <= 0 {
+		return 0
+	}
+	if anon > MaxMemoryEstimateReserve {
+		return MaxMemoryEstimateReserve
+	}
+	grown := anon + anon*memoryEstimateAnonSafetyPct/100
+	if grown > MaxMemoryEstimateReserve || grown < anon {
+		return MaxMemoryEstimateReserve
+	}
+	if grown < minAnonEstimateReserve {
+		return minAnonEstimateReserve
+	}
+	return grown
+}
+
 // EstimateMemoryReserve is the #50 conservative peak-RSS estimator. override
 // is false when callers must retain their fixed fallback headroom.
 func EstimateMemoryReserve(stats PeakRSSStats, headroom int64) (reserve int64, override bool, basis string) {
@@ -133,6 +152,68 @@ func EstimateMemoryReserve(stats PeakRSSStats, headroom int64) (reserve int64, o
 		default:
 			return 0, false, fmt.Sprintf("fallback:insufficient-samples:n=%d", stats.SampleCount)
 		}
+	}
+	if stats.EffectiveCleanReserve > 0 && (stats.CleanAnonSampleCount > 0 || stats.CleanCapClamped || stats.EffectiveCleanUsedAnon) {
+		reserve = stats.EffectiveCleanReserve
+		cleanPeak := stats.EffectiveCleanPeak
+		if cleanPeak <= 0 {
+			if stats.EffectiveCleanUsedAnon {
+				cleanPeak = stats.MaxCleanAnonPeak
+			} else {
+				cleanPeak = stats.MaxCleanPeak
+				if cleanPeak <= 0 {
+					cleanPeak = stats.PeakMax
+				}
+			}
+		}
+		capped := false
+		if stats.EffectiveCleanUsedAnon {
+			if cleanPeak > MaxMemoryEstimateReserve || (reserve >= MaxMemoryEstimateReserve && cleanPeak+cleanPeak*memoryEstimateAnonSafetyPct/100 > MaxMemoryEstimateReserve) {
+				reserve, capped = MaxMemoryEstimateReserve, true
+			}
+		} else {
+			if cleanPeak > MaxMemoryEstimateReserve || (reserve >= MaxMemoryEstimateReserve && cleanPeak+cleanPeak*memoryEstimateSafetyPct/100 > MaxMemoryEstimateReserve) {
+				reserve, capped = MaxMemoryEstimateReserve, true
+			}
+		}
+		if stats.OOMCount > 0 {
+			cleanReserve := reserve
+			oomReserve := GrowByEstimatorMargin(stats.MaxOOMPeak)
+			if oomReserve > reserve {
+				reserve = oomReserve
+			}
+			if headroom > reserve {
+				reserve = headroom
+			}
+			if stats.EffectiveCleanUsedAnon && cleanReserve >= oomReserve {
+				basis = fmt.Sprintf("estimate:oom:anon-max=%d,n=%d,oom=%d,f=120", cleanPeak, stats.SampleCount, stats.OOMCount)
+			} else {
+				peakForBasis := stats.PeakMax
+				if !stats.EffectiveCleanUsedAnon && cleanReserve >= oomReserve && cleanPeak > 0 {
+					peakForBasis = cleanPeak
+				}
+				basis = fmt.Sprintf("estimate:oom:max=%d,n=%d,oom=%d,f=115", peakForBasis, stats.SampleCount, stats.OOMCount)
+			}
+		} else if capped {
+			basis = "estimate:capped"
+		} else if stats.EffectiveCleanUsedAnon {
+			basis = fmt.Sprintf("estimate:anon:max=%d,n=%d,f=120", cleanPeak, stats.SampleCount)
+			if stats.CleanCapClamped {
+				basis += ",cap-clamped"
+			}
+		} else {
+			basis = fmt.Sprintf("estimate:max=%d,n=%d,f=115", cleanPeak, stats.SampleCount)
+			if stats.CleanCapClamped {
+				basis += ",cap-clamped"
+			}
+		}
+		if reserve > MaxMemoryEstimateReserve {
+			reserve = MaxMemoryEstimateReserve
+		}
+		if reserve <= 0 {
+			return 0, false, "fallback:malformed"
+		}
+		return reserve, true, basis
 	}
 	peak := stats.PeakMax
 	if peak <= 0 {

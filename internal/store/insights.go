@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -119,7 +120,7 @@ func init() {
 		case "quota-burn":
 			insightRegistry[i].Compute = computeQuotaBurn
 		case "command-latency":
-			insightRegistry[i].Compute = computeCommandLatencyByKeyPair
+			insightRegistry[i].Compute = computeCommandLatency
 		case "traceability-status":
 			insightRegistry[i].Compute = computeTraceabilityStatus
 		case resourceBudgetName:
@@ -381,52 +382,6 @@ func computeReviewLoopEconomics(s *Store) (GaugeResult, error) {
 	return result, nil
 }
 
-func computeCommandLatencyByKeyPair(s *Store) (GaugeResult, error) {
-	rows, err := s.CommandLatencyByKeyPair(context.Background())
-	if err != nil {
-		return GaugeResult{}, err
-	}
-	result := GaugeResult{Name: "command-latency", Title: "Recorded command latency by key", Kind: GaugeKindDuration,
-		Breakdown: map[string]GaugeCell{}, Universe: gaugeUniverse(len(rows), "recorded aira time runs only", map[string]any{"command_at_seq": int64(0)}),
-		Drilldown: GaugeDrilldown{Verb: "commands ls", Query: ""}}
-	watermark := int64(0)
-	for _, row := range rows {
-		if row.AtSeq > watermark {
-			watermark = row.AtSeq
-		}
-		drill := GaugeDrilldown{Verb: "commands ls", Query: "key-source:" + string(row.KeySource) + " key:" + row.Key}
-		cell := GaugeCell{Count: row.Count, Fields: map[string]GaugeCell{}, Drilldown: &drill}
-		cell.Fields["key_source"] = GaugeCell{Value: string(row.KeySource)}
-		cell.Fields["key"] = GaugeCell{Value: row.Key}
-		cell.Fields["count"] = GaugeCell{Value: row.Count}
-		if row.P50MS == nil {
-			cell.Fields["p50_ms"] = gaugeCellUnevaluated(fmt.Sprintf("n=%d, need ≥5", row.Exited))
-		} else {
-			cell.Fields["p50_ms"] = GaugeCell{Value: *row.P50MS}
-		}
-		if row.P95MS == nil {
-			cell.Fields["p95_ms"] = gaugeCellUnevaluated(fmt.Sprintf("n=%d, need ≥20", row.Exited))
-		} else {
-			cell.Fields["p95_ms"] = GaugeCell{Value: *row.P95MS}
-		}
-		if row.Exited == 0 {
-			cell.Fields["failure_rate"] = gaugeCellUnevaluated("no exited commands")
-		} else {
-			cell.Fields["failure_rate"] = GaugeCell{Value: float64(row.ExitedNonzero) / float64(row.Exited), Counts: map[string]int{"exited_nonzero": row.ExitedNonzero, "exited_total": row.Exited}}
-		}
-		cell.Fields["signalled"] = GaugeCell{Value: row.Signalled}
-		cell.Fields["timeout"] = GaugeCell{Value: row.Timeout}
-		cell.Fields["launch_failed"] = GaugeCell{Value: row.LaunchFailed}
-		cell.Fields["unknown"] = GaugeCell{Value: row.Unknown}
-		result.Breakdown[string(row.KeySource)+" / "+row.Key] = cell
-	}
-	result.Universe = gaugeUniverse(len(rows), "recorded aira time runs only", map[string]any{"command_at_seq": watermark})
-	if len(rows) == 0 {
-		result.Unevaluated, result.UnevaluatedReason = true, "no recorded command events"
-	}
-	return result, nil
-}
-
 func computeQuotaBurn(s *Store) (GaugeResult, error) {
 	rows, err := s.ListQuotaSnapshots("")
 	if err != nil {
@@ -570,4 +525,152 @@ func firstReason(existing, fallback string) string {
 		return existing
 	}
 	return fallback
+}
+
+func isLowerHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) resolveConfineRepoID() (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	if isLowerHex64(s.projectID) {
+		return s.projectID[:16], true
+	}
+	if s.commonDir != "" {
+		if canonical, err := CanonicalPath(s.commonDir); err == nil {
+			return hashPath(canonical)[:16], true
+		}
+		return hashPath(filepath.Clean(s.commonDir))[:16], true
+	}
+	return "", false
+}
+
+// computeCommandLatency reads machine-wide confine_runs directly through s.db
+// (safe on daemon scopes where s.owner == nil) scoped to this repository's
+// 16-hex RepoIdentity (AIRA-383 §2.3 / P1-2).
+func computeCommandLatency(s *Store) (GaugeResult, error) {
+	const name = "command-latency"
+	const title = "Recorded command latency by key"
+	const scopeDesc = "repo confine runs (enforced and advisory)"
+	drilldown := GaugeDrilldown{Verb: "confine --stats", Query: "--by command"}
+	universe := gaugeUniverse(0, scopeDesc, map[string]any{"ended_at_ms": int64(0)})
+	if s == nil || s.db == nil {
+		return unevaluatedGauge(name, title, GaugeKindDuration, "state database is unavailable", universe, drilldown), nil
+	}
+	repoID, ok := s.resolveConfineRepoID()
+	if !ok {
+		return unevaluatedGauge(name, title, GaugeKindDuration, "repository identity is unavailable to this scope", universe, drilldown), nil
+	}
+
+	rows, err := s.db.QueryContext(context.Background(), `SELECT
+		command_key, wall_ms, exit_code, oom_killed, timed_out, terminated_by, ended_at_ms
+	FROM confine_runs
+	WHERE repo = ? AND containment IN ('enforced', 'advisory') AND started_at_ms > 0
+	ORDER BY command_key ASC, wall_ms ASC`, repoID)
+	if err != nil {
+		return unevaluatedGauge(name, title, GaugeKindDuration, "confine_runs unreadable: "+ErrorCode(translateDBError(err)), universe, drilldown), nil
+	}
+	defer rows.Close()
+
+	type cmdLatAcc struct {
+		walls     []int64
+		failed    int
+		oom       int
+		timedOut  int
+		signalled int
+	}
+	byKey := map[string]*cmdLatAcc{}
+	var order []string
+	var watermark int64
+	totalRuns := 0
+	for rows.Next() {
+		var key, terminatedBy string
+		var wallMS, endedAtMS int64
+		var exitCode, oomInt, timedOutInt int
+		if err := rows.Scan(&key, &wallMS, &exitCode, &oomInt, &timedOutInt, &terminatedBy, &endedAtMS); err != nil {
+			return GaugeResult{}, translateDBError(err)
+		}
+		if key == "" {
+			key = "(unknown)"
+		}
+		acc := byKey[key]
+		if acc == nil {
+			acc = &cmdLatAcc{}
+			byKey[key] = acc
+			order = append(order, key)
+		}
+		acc.walls = append(acc.walls, wallMS)
+		if exitCode != 0 || oomInt == 1 || timedOutInt == 1 {
+			acc.failed++
+		}
+		if oomInt == 1 {
+			acc.oom++
+		}
+		if timedOutInt == 1 {
+			acc.timedOut++
+		}
+		if strings.HasPrefix(terminatedBy, "signal:") {
+			acc.signalled++
+		}
+		if endedAtMS > watermark {
+			watermark = endedAtMS
+		}
+		totalRuns++
+	}
+	if err := rows.Err(); err != nil {
+		return GaugeResult{}, translateDBError(err)
+	}
+
+	result := GaugeResult{
+		Name:      name,
+		Title:     title,
+		Kind:      GaugeKindDuration,
+		Breakdown: map[string]GaugeCell{},
+		Universe:  gaugeUniverse(len(order), scopeDesc, map[string]any{"ended_at_ms": watermark}),
+		Drilldown: drilldown,
+	}
+	if len(order) == 0 {
+		result.Unevaluated = true
+		result.UnevaluatedReason = "no recorded confine runs"
+		return result, nil
+	}
+	result.Value = totalRuns
+	for _, key := range order {
+		acc := byKey[key]
+		n := len(acc.walls)
+		drill := GaugeDrilldown{Verb: "confine --stats", Query: "--command " + key}
+		cell := GaugeCell{Count: n, Fields: map[string]GaugeCell{}, Drilldown: &drill}
+		cell.Fields["key"] = GaugeCell{Value: key}
+		cell.Fields["count"] = GaugeCell{Value: n}
+		if n < 5 {
+			cell.Fields["p50_ms"] = gaugeCellUnevaluated(fmt.Sprintf("n=%d, need ≥5", n))
+		} else {
+			cell.Fields["p50_ms"] = GaugeCell{Value: acc.walls[nearestRankIdx(n, 50)]}
+		}
+		if n < 20 {
+			cell.Fields["p95_ms"] = gaugeCellUnevaluated(fmt.Sprintf("n=%d, need ≥20", n))
+		} else {
+			cell.Fields["p95_ms"] = GaugeCell{Value: acc.walls[nearestRankIdx(n, 95)]}
+		}
+		cell.Fields["max_ms"] = GaugeCell{Value: acc.walls[n-1]}
+		cell.Fields["failure_rate"] = GaugeCell{
+			Value:  float64(acc.failed) / float64(n),
+			Counts: map[string]int{"failed": acc.failed, "total": n},
+		}
+		cell.Fields["oom"] = GaugeCell{Value: acc.oom}
+		cell.Fields["timeout"] = GaugeCell{Value: acc.timedOut}
+		cell.Fields["signalled"] = GaugeCell{Value: acc.signalled}
+		result.Breakdown[key] = cell
+	}
+	return result, nil
 }

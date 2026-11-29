@@ -108,8 +108,8 @@ func TestAIRA136DeadlineSourceEmitsAtMostOneFire(t *testing.T) {
 		t.Fatal("no source was started for a run with both bounds")
 	}
 	first := receiveFire(t, src)
-	if first.Code != "E_RUN_TIMEOUT" && first.Code != "E_RUN_CPU_TIMEOUT" {
-		t.Fatalf("fire carried no deadline code: %+v", first)
+	if first.Kind != deadlineKindWall && first.Kind != deadlineKindCPU {
+		t.Fatalf("fire carried no deadline kind: %+v", first)
 	}
 	refuseFire(t, src, 100*time.Millisecond, "the source emitted a SECOND fire after %+v", first)
 	src.halt()
@@ -123,7 +123,7 @@ func TestAIRA136DeadlineSourceCPUFireCarriesCPUActorAndCode(t *testing.T) {
 		Interval: deadlineTestInterval, ReadCPU: reader.read,
 	})
 	fire := receiveFire(t, src)
-	if fire.Actor != "run-cpu-timeout" || fire.Code != "E_RUN_CPU_TIMEOUT" {
+	if fire.Kind != deadlineKindCPU {
 		t.Fatalf("CPU fire mis-attributed: %+v", fire)
 	}
 	if fire.Budget != time.Second || fire.Observed < fire.Budget {
@@ -133,12 +133,12 @@ func TestAIRA136DeadlineSourceCPUFireCarriesCPUActorAndCode(t *testing.T) {
 }
 
 // TestAIRA136DeadlineSourceWallFireCarriesWallActorAndCode is the mirror, so a
-// swapped actor/code pair cannot pass both tests.
+// swapped kind pair cannot pass both tests.
 func TestAIRA136DeadlineSourceWallFireCarriesWallActorAndCode(t *testing.T) {
 	t.Parallel()
 	src := startDeadlineSource(deadlineConfig{Wall: time.Nanosecond})
 	fire := receiveFire(t, src)
-	if fire.Actor != "run-timeout" || fire.Code != "E_RUN_TIMEOUT" {
+	if fire.Kind != deadlineKindWall {
 		t.Fatalf("wall fire mis-attributed: %+v", fire)
 	}
 	if fire.Budget != time.Nanosecond || fire.Observed != 0 {

@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -35,10 +34,10 @@ type admissionResult struct {
 	// AIRA-324. charge is the daemon's ledger booking for a discounted grant
 	// (strictly between 0 and reserve), and zero for every other result: the
 	// daemon sends it only when it booked below the pin.
-	charge int64
+	charge                     int64
+	cpu                        int64
+	learnedWorkerOverheadBytes int64
 }
-
-var errDetachKillIntent = errors.New("detached run has a pending kill intent")
 
 // errAdmitReconnect is an INTERNAL sentinel: admitExchangeOnce returns it when the
 // admission exchange failed for a TRANSPORT reason (dial refused/ENOENT, or the
@@ -79,6 +78,17 @@ var errAdmitDiscountUnknown = errors.New("aira: the admission daemon predates th
 // so the allow-list loop is the only refusal path an old daemon can take
 // (measured: docs/dev/aira-324-old-daemon-probe.py).
 const oldDaemonDiscountRefusal = `unexpected admit field "discountable"`
+
+var errAdmitRepoContextUnknown = errors.New("aira: the admission daemon predates repo/cwd fields")
+var errAdmitCPUPinnedUnknown = errors.New("aira: the admission daemon predates cpu_pinned field")
+var errAdmitTimeoutUnknown = errors.New("aira: the admission daemon predates timeout_ms field")
+
+const (
+	oldDaemonRepoRefusal      = `unexpected admit field "repo"`
+	oldDaemonCwdRefusal       = `unexpected admit field "cwd"`
+	oldDaemonCPUPinnedRefusal = `unexpected admit field "cpu_pinned"`
+	oldDaemonTimeoutRefusal   = `unexpected admit field "timeout_ms"`
+)
 
 func (result admissionResult) releaseAdmission() {
 	if result.release != nil {
@@ -162,7 +172,8 @@ type runnerAdmitGrant struct {
 	// otherwise). Reserve stays the pin: the scope memory.max and the re-declared
 	// RAM (newLeaseKeeper) are the pin, never this. Checked by
 	// validRunnerAdmitCharge.
-	Charge int64 `json:"charge,omitempty"`
+	Charge                     int64 `json:"charge,omitempty"`
+	LearnedWorkerOverheadBytes int64 `json:"learned_worker_overhead_bytes,omitempty"`
 }
 
 type runnerAdmitRejection struct {
@@ -301,11 +312,12 @@ func (r *Runner) admitThroughDaemon(ctx context.Context, req Request, effectiveR
 	}
 	reconnectStart := r.clock.Now()
 	lastNote := time.Time{}
+	omitCPUPinned := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return admissionResult{}, false, err
 		}
-		result, granted, err := r.admitExchangeOnce(ctx, req, effectiveReserve, dial)
+		result, granted, err := r.admitExchangeOnce(ctx, req, omitCPUPinned, effectiveReserve, dial)
 		if errors.Is(err, errAdmitPriorityUnknown) {
 			// The refused request left no state on the daemon (the allowlist runs
 			// before any enqueue), so re-asking is a fresh, normal request. HighPriority
@@ -322,6 +334,19 @@ func (r *Runner) admitThroughDaemon(ctx context.Context, req Request, effectiveR
 			// is a fresh request; Discountable is cleared on this local copy, so the
 			// re-ask and every later reconnect omit the field: one degrade, no loop.
 			req.Discountable = false
+			continue
+		}
+		if errors.Is(err, errAdmitRepoContextUnknown) {
+			req.Repo = ""
+			req.Cwd = ""
+			continue
+		}
+		if errors.Is(err, errAdmitCPUPinnedUnknown) {
+			omitCPUPinned = true
+			continue
+		}
+		if errors.Is(err, errAdmitTimeoutUnknown) {
+			req.Timeout = 0
 			continue
 		}
 		if !errors.Is(err, errAdmitReconnect) {
@@ -350,7 +375,7 @@ func (r *Runner) admitThroughDaemon(ctx context.Context, req Request, effectiveR
 // reconnect). An EXCLUSIVE request never reconnects: any incomplete exchange refuses
 // (exclusivity cannot be silently re-tried into a contended launch —
 // admit_exclusive_unwedge stays green).
-func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveReserve int64, dial func(context.Context, string) (net.Conn, error)) (admissionResult, bool, error) {
+func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, omitCPUPinned bool, effectiveReserve int64, dial func(context.Context, string) (net.Conn, error)) (admissionResult, bool, error) {
 	admissionStarted := time.Now()
 	// Dial with a bounded 500 ms timeout (design §4). There is NO transport deadline
 	// on the exchange itself: §4/§6 specify no client deadline, so a long legitimate
@@ -369,61 +394,16 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		}
 		return admissionResult{}, false, errAdmitReconnect
 	}
-	monitorStop := make(chan struct{})
-	monitorDone := make(chan struct{})
-	monitorErr := make(chan error, 1)
-	var monitorStopOnce sync.Once
-	stopMonitor := func() { monitorStopOnce.Do(func() { close(monitorStop) }) }
-	if req.Detach {
-		if err := r.checkDetachAdmission(req); err != nil {
-			_ = conn.Close()
-			return admissionResult{}, false, err
-		}
-		interval := r.pollInterval
-		if interval <= 0 {
-			interval = 2 * time.Second
-		}
-		go func() {
-			defer close(monitorDone)
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-monitorStop:
-					return
-				case <-ticker.C:
-					if err := r.checkDetachAdmission(req); err != nil {
-						monitorErr <- err
-						_ = conn.Close()
-						return
-					}
-				}
-			}
-		}()
-		defer stopMonitor()
-	} else {
-		close(monitorDone)
-	}
 	// fail closes the socket and classifies the failure (S13). A NON-exclusive
 	// TRANSPORT failure (write/read of the frame failed — the daemon EOF'd or was
 	// mid-restart) becomes errAdmitReconnect, and admitThroughDaemon reconnects; an
 	// EXCLUSIVE one refuses (exclusivity is never silently re-tried into a contended
-	// launch); a detach kill-intent or ctx cancellation is terminal. The flock
-	// fallback is never reached from here — the client fails CLOSED by waiting.
+	// launch); ctx cancellation is terminal. The flock fallback is never reached
+	// from here — the client fails CLOSED by waiting.
 	fail := func() (admissionResult, bool, error) {
 		_ = conn.Close()
-		select {
-		case err := <-monitorErr:
-			return admissionResult{}, false, err
-		default:
-		}
 		if err := ctx.Err(); err != nil {
 			return admissionResult{}, false, err
-		}
-		if req.Detach {
-			if err := r.checkDetachAdmission(req); err != nil {
-				return admissionResult{}, false, err
-			}
 		}
 		if req.Exclusive {
 			return admissionResult{state: "exclusive_unavailable", basis: "reject:exclusive-unavailable"}, false,
@@ -453,6 +433,9 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 	// DaemonProtocolVersion and daemon.ProtocolVersion have since moved together to 12
 	// (S2a's worker-admit/confine wire change), in lockstep as this constant's doc requires.
 	cpuCores := DefaultConfineCPUCores
+	if req.CPUSet {
+		cpuCores = req.CPUs
+	}
 	// S13: NO max_wait_ms. The admission wait no longer self-expires (design §4/§6):
 	// the client blocks until granted and reconnects across a daemon restart, bounding
 	// the wait by ctx cancellation, never by a daemon-side timeout. An absent
@@ -463,6 +446,12 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		"cpu":       cpuCores,
 		"signature": req.ResourceSignature,
 		"pinned":    !req.DaemonEstimateMemory || req.MemoryReservePinned,
+	}
+	if req.CPUSet && !omitCPUPinned {
+		frame.Request.Args["cpu_pinned"] = true
+	}
+	if req.Timeout > 0 {
+		frame.Request.Args["timeout_ms"] = req.Timeout.Milliseconds()
 	}
 	if req.ConfineScopeID != "" {
 		frame.Request.Args["scope_id"] = req.ConfineScopeID
@@ -514,6 +503,12 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 	if req.Discountable {
 		frame.Request.Args["discountable"] = true
 	}
+	if req.Repo != "" {
+		frame.Request.Args["repo"] = req.Repo
+	}
+	if req.Cwd != "" {
+		frame.Request.Args["cwd"] = req.Cwd
+	}
 	if err := writeRunnerAdmitFrame(conn, frame); err != nil {
 		return fail()
 	}
@@ -554,6 +549,21 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		if req.Discountable && response.Code == "E_DAEMON_PROTOCOL" && strings.Contains(response.Error, oldDaemonDiscountRefusal) {
 			_ = conn.Close()
 			return admissionResult{}, false, errAdmitDiscountUnknown
+		}
+		if req.CPUSet && !omitCPUPinned && response.Code == "E_DAEMON_PROTOCOL" &&
+			(strings.Contains(response.Error, oldDaemonCPUPinnedRefusal) || strings.Contains(response.Error, "admit accepts at most") || strings.Contains(response.Error, "admit requires slice")) {
+			_ = conn.Close()
+			return admissionResult{}, false, errAdmitCPUPinnedUnknown
+		}
+		if req.Timeout > 0 && response.Code == "E_DAEMON_PROTOCOL" &&
+			(strings.Contains(response.Error, oldDaemonTimeoutRefusal) || strings.Contains(response.Error, "admit accepts at most") || strings.Contains(response.Error, "admit requires slice")) {
+			_ = conn.Close()
+			return admissionResult{}, false, errAdmitTimeoutUnknown
+		}
+		if (req.Repo != "" || req.Cwd != "") && response.Code == "E_DAEMON_PROTOCOL" &&
+			(strings.Contains(response.Error, oldDaemonRepoRefusal) || strings.Contains(response.Error, oldDaemonCwdRefusal) || strings.Contains(response.Error, "admit accepts at most") || strings.Contains(response.Error, "admit requires slice")) {
+			_ = conn.Close()
+			return admissionResult{}, false, errAdmitRepoContextUnknown
 		}
 		if req.Exclusive {
 			switch response.Code {
@@ -756,16 +766,6 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		_ = conn.Close()
 		return admissionResult{}, false, ctx.Err()
 	}
-	// detach-monitor arbitration: stop + JOIN the monitor, then honour a kill-intent
-	// that raced the grant (closer wins -> abort).
-	stopMonitor()
-	<-monitorDone
-	select {
-	case err := <-monitorErr:
-		_ = conn.Close()
-		return admissionResult{}, false, err
-	default:
-	}
 	// S13. The granted connection is the LEASE. Wrap it in a lease keeper: for a
 	// scope-bearing non-exclusive grant the keeper re-declares the lease across a
 	// daemon restart (design §4); a scope-less confine-reserve lease is held only;
@@ -774,7 +774,17 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 	// daemon reads as the lease-releasing EOF. No transport deadline was ever set on
 	// this conn, so a held lease that outlives its admission wait is never torn down.
 	keeper := newLeaseKeeper(conn, req, grant, dial, r.admitSocketPath)
-	return admissionResult{state: grant.State, reason: grant.Reason, waitedMS: grant.WaitedMS, release: keeper, reserve: grant.Reserve, basis: grant.Basis, charge: grant.Charge}, true, nil
+	return admissionResult{
+		state:                      grant.State,
+		reason:                     grant.Reason,
+		waitedMS:                   grant.WaitedMS,
+		release:                    keeper,
+		reserve:                    grant.Reserve,
+		basis:                      grant.Basis,
+		charge:                     grant.Charge,
+		cpu:                        grant.Cpu,
+		learnedWorkerOverheadBytes: grant.LearnedWorkerOverheadBytes,
+	}, true, nil
 }
 
 // validRunnerAdmitCharge (AIRA-324) accepts a grant's `charge` only where it can
@@ -807,20 +817,6 @@ func (r *Runner) warnDaemonWait(waited time.Duration) {
 }
 
 const mathMaxInt64 = int64(^uint64(0) >> 1)
-
-func (r *Runner) checkDetachAdmission(req Request) error {
-	if !req.Detach {
-		return nil
-	}
-	current, err := r.ledger.current(req.detachRunID)
-	if err != nil {
-		return launchErr("U_RUN_RECONCILE_REQUIRED", err)
-	}
-	if current.Detached && current.KillIntent.Present {
-		return errDetachKillIntent
-	}
-	return nil
-}
 
 func validRunnerAdmitGrant(grant runnerAdmitGrant) bool {
 	if grant.WaitedMS < 0 || grant.Reserve <= 0 || strings.TrimSpace(grant.Basis) == "" {
@@ -937,12 +933,12 @@ func ReportPeakSample(ctx context.Context, socketPath string, report ConfinePeak
 // It never escapes ReportPeakSample.
 var errReportCompletionFactsRefused = errors.New("aira: the daemon refused this report's completion facts")
 
-// confinePeakReportCompletionFields are the four optional AIRA-323 frame fields.
-var confinePeakReportCompletionFields = []string{"wall_ms", "wait_ms", "started_at_ms", "repo"}
+// confinePeakReportCompletionFields are the optional AIRA-323/AIRA-384 frame fields.
+var confinePeakReportCompletionFields = []string{"wall_ms", "wait_ms", "started_at_ms", "repo", "anon_peak", "cpu_us"}
 
 // confinePeakReportArgs builds the confine-report Request.Args. With
 // withCompletion false it is the pre-323 frame, the re-send's shape: identical
-// to the first frame except that it lacks the four completion facts.
+// to the first frame except that it lacks the completion facts.
 func confinePeakReportArgs(report ConfinePeakReport, withCompletion bool) map[string]any {
 	args := map[string]any{"signature": report.Signature, "oom": report.OOM}
 	if report.Kind != "" {
@@ -976,7 +972,63 @@ func confinePeakReportArgs(report ConfinePeakReport, withCompletion bool) map[st
 	if report.Repo != "" {
 		args["repo"] = report.Repo
 	}
+	if report.AnonPeak != nil && *report.AnonPeak > 0 {
+		args["anon_peak"] = *report.AnonPeak
+	}
+	if report.CPUUS != nil && *report.CPUUS >= 0 {
+		args["cpu_us"] = *report.CPUUS
+	}
 	return args
+}
+
+func reportConfineRun(ctx context.Context, request ConfineRequest, report ConfineRunReport) error {
+	if strings.TrimSpace(request.AdmitSocketPath) == "" || strings.TrimSpace(report.ScopeID) == "" {
+		return nil
+	}
+	return ReportConfineRun(ctx, request.AdmitSocketPath, report)
+}
+
+// ReportConfineRun sends one write-behind confine_runs ledger row over the
+// project-less daemon socket (AIRA-383). No-op when socketPath or ScopeID is empty.
+func ReportConfineRun(ctx context.Context, socketPath string, report ConfineRunReport) error {
+	socketPath = strings.TrimSpace(socketPath)
+	if socketPath == "" || strings.TrimSpace(report.ScopeID) == "" {
+		return nil
+	}
+	payload, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	var args map[string]any
+	if err := json.Unmarshal(payload, &args); err != nil {
+		return err
+	}
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	frame := runnerAdmitRequestFrame{Proto: DaemonProtocolVersion, Scope: map[string]any{}}
+	frame.Request.Verb = "confine-run"
+	frame.Request.Args = args
+	if err := writeRunnerAdmitFrame(conn, frame); err != nil {
+		return err
+	}
+	var response runnerAdmitResponseFrame
+	if err := readRunnerAdmitFrame(conn, &response); err != nil {
+		return err
+	}
+	if !response.OK {
+		if response.Error != "" {
+			return errors.New(response.Error)
+		}
+		return errors.New("daemon rejected confine-run")
+	}
+	return nil
 }
 
 // reportPeakExchangeOnce is one dial, one confine-report frame, one reply.

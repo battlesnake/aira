@@ -38,6 +38,8 @@ type ConfinePeakReport struct {
 	WaitMS      *int64
 	StartedAtMS *int64
 	Repo        string
+	AnonPeak    *int64
+	CPUUS       *int64
 }
 
 // Budget-basis families. The two quantities a caller could mean by "the budget"
@@ -167,11 +169,12 @@ type ConfineBudgetResult struct {
 	Paged bool `json:"paged,omitempty"`
 }
 
-// ConfineHistoryCursor names the last (kind, signature) subject a paged
+// ConfineHistoryCursor names the last (kind, repo, signature) subject a paged
 // confine-dump or confine-budget reply held; the next page starts strictly after
-// it. Subjects are ordered bytewise by kind then signature.
+// it. Subjects are ordered bytewise by kind, then repo, then signature.
 type ConfineHistoryCursor struct {
 	Kind      string `json:"kind"`
+	Repo      string `json:"repo,omitempty"`
 	Signature string `json:"signature"`
 }
 
@@ -179,6 +182,9 @@ type ConfineHistoryCursor struct {
 func (c ConfineHistoryCursor) After(other ConfineHistoryCursor) bool {
 	if c.Kind != other.Kind {
 		return c.Kind > other.Kind
+	}
+	if c.Repo != other.Repo {
+		return c.Repo > other.Repo
 	}
 	return c.Signature > other.Signature
 }

@@ -40,12 +40,8 @@ func asHelpRequest(err error) (*helpRequestError, bool) {
 	return nil, false
 }
 
-// helpRefusalCode is the stable code of a refused help token: run-* verbs keep
-// their own family code (spec 3.3), every other verb E_SELECTOR_INVALID.
-func helpRefusalCode(verb string) string {
-	if strings.HasPrefix(verb, "run-") {
-		return "E_RUN_ARGUMENT_INVALID"
-	}
+// helpRefusalCode is the stable code of a refused help token.
+func helpRefusalCode(_ string) string {
 	return "E_SELECTOR_INVALID"
 }
 
@@ -59,15 +55,9 @@ func (e *helpRequestError) refusal(verb string) error {
 }
 
 // otherArgumentsRefusal is the stderr line printed when the help token arrived
-// with other arguments: the help is shown, nothing ran, and the exit is 2. The
-// "pass it as an option value" hint is offered only where it is true: gate's
-// --argv / --env-allow take a following `--`-prefixed token as their value.
+// with other arguments: the help is shown, nothing ran, and the exit is 2.
 func (e *helpRequestError) otherArgumentsRefusal(verb string) string {
-	text := fmt.Sprintf("%s: %s was given with other arguments, so %s was refused and nothing ran (`aira help %s` shows its usage", helpRefusalCode(verb), e.flag, verb, verb)
-	if verb == "gate" {
-		text += fmt.Sprintf("; to pass %s as an option VALUE put it directly after its option, e.g. --argv %s", e.flag, e.flag)
-	}
-	return text + ")"
+	return fmt.Sprintf("%s: %s was given with other arguments, so %s was refused and nothing ran (`aira help %s` shows its usage)", helpRefusalCode(verb), e.flag, verb, verb)
 }
 
 // verbsWithoutHelpEntry are the dispatched verbs that have no help-table entry
@@ -160,7 +150,7 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // confineManagementFlags are the `confine` options that make a request a
 // management request (list/kill/front/resize/status/budget/dump) rather than a launch.
-var confineManagementFlags = map[string]bool{"--list": true, "--kill": true, "--front": true, "--resize": true, "--status": true, "--budget": true, "--dump": true}
+var confineManagementFlags = map[string]bool{"--list": true, "--kill": true, "--front": true, "--resize": true, "--status": true, "--budget": true, "--stats": true, "--dump": true}
 
 // isConfineLaunch reports whether argv (verb first) is a request to LAUNCH a
 // confine job: the verb is exactly `confine` (the hyphenated confine-* verbs are

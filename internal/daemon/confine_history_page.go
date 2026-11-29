@@ -36,12 +36,14 @@ const confineHistoryPageBytes = 4 << 20
 
 // historyPage is a parsed paging request.
 type historyPage struct {
-	paged                     bool
-	afterKind, afterSignature string
+	paged                                bool
+	afterKind, afterRepo, afterSignature string
 }
 
 // first reports whether this is the first page (empty cursor).
-func (p historyPage) first() bool { return p.afterKind == "" && p.afterSignature == "" }
+func (p historyPage) first() bool {
+	return p.afterKind == "" && p.afterRepo == "" && p.afterSignature == ""
+}
 
 // parseHistoryPage reads the paging arguments. A cursor without `paged`, exactly
 // one half of a cursor, or a kind outside the closed vocabulary is an argument
@@ -49,15 +51,23 @@ func (p historyPage) first() bool { return p.afterKind == "" && p.afterSignature
 // beginning.
 func parseHistoryPage(args map[string]any) (historyPage, error) {
 	paged, _ := args["paged"].(bool)
-	page := historyPage{paged: paged, afterKind: stringArg(args, "after_kind"), afterSignature: stringArg(args, "after_signature")}
+	page := historyPage{
+		paged:          paged,
+		afterKind:      stringArg(args, "after_kind"),
+		afterRepo:      stringArg(args, "after_repo"),
+		afterSignature: stringArg(args, "after_signature"),
+	}
 	if !paged {
-		if page.afterKind != "" || page.afterSignature != "" {
-			return page, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: after_kind/after_signature require paged")
+		if page.afterKind != "" || page.afterRepo != "" || page.afterSignature != "" {
+			return page, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: after_kind/after_repo/after_signature require paged")
 		}
 		return page, nil
 	}
 	if (page.afterKind == "") != (page.afterSignature == "") {
 		return page, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: after_kind and after_signature must be given together")
+	}
+	if page.afterKind == "" && page.afterRepo != "" {
+		return page, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: after_repo requires after_kind and after_signature")
 	}
 	if page.afterKind != "" {
 		known := false
@@ -93,9 +103,9 @@ func (s *Server) readHistoryPage(page historyPage, charged int, measure func(sto
 	defer cancel()
 	used, taken := charged, 0
 	var last runner.ConfineHistoryCursor
-	more, err := s.db.StreamResourceBudgetSubjects(ctx, page.afterKind, page.afterSignature, func(subject store.ResourceBudgetSubjectRows) bool {
+	more, err := s.db.StreamResourceBudgetSubjects(ctx, page.afterKind, page.afterRepo, page.afterSignature, func(subject store.ResourceBudgetSubjectRows) bool {
 		size, commit := measure(subject)
-		candidate := runner.ConfineHistoryCursor{Kind: string(subject.Kind), Signature: subject.Signature}
+		candidate := runner.ConfineHistoryCursor{Kind: string(subject.Kind), Repo: subject.Repo, Signature: subject.Signature}
 		// The cursor of the last subject taken rides on the page too, and it carries
 		// that subject's whole signature, so it is charged for the candidate: used
 		// holds the rows, and the cursor of whichever subject ends up last is

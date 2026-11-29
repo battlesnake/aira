@@ -1236,7 +1236,9 @@ class Supervisor:
         # built in collect(). Empty until collect() runs; a nodeid absent from
         # reservation_need falls back to the bare overhead (only test doubles that
         # set self.queue directly, without collect(), reach that fallback).
+        self._worker_overhead_origin = "default"
         self._worker_overhead_bytes = self._resolve_worker_overhead_bytes()
+        self._unannotated_anon_peak_max = None
         self._annotated = set()
         self.reservation_need = {}
         # AIRA-261: nodeid -> per-test CPU-core reservation (ABSOLUTE, default 1), built in
@@ -1314,23 +1316,29 @@ class Supervisor:
     def _resolve_worker_overhead_bytes(self):
         """The warm-import OVERHEAD every worker reserves on top of a test's
         declared incremental aira_mem. AIRA_AITEST_WORKER_OVERHEAD_BYTES overrides
-        the _DEFAULT_WORKER_OVERHEAD_BYTES default through the shared size grammar.
-
-        _env_bytes deliberately lets a parsed 0 through ("no band" is legitimate
-        for the branch-exit gate that uses it), so a non-positive result is floored
-        HERE with its own warning: sizing a worker to 0 bytes would make every
-        unannotated claim ask for --estimated-bytes 0, which the daemon refuses as
-        a terminal argument-invalid and which would drain the whole queue."""
-        overhead = _env_bytes("AIRA_AITEST_WORKER_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
-        if overhead <= 0:
-            sys.stderr.write(
-                "aira aitest: AIRA_AITEST_WORKER_OVERHEAD_BYTES=%r is not a positive "
-                "size; using the %d-byte default\n"
-                % (os.environ.get("AIRA_AITEST_WORKER_OVERHEAD_BYTES", ""),
-                   _DEFAULT_WORKER_OVERHEAD_BYTES)
-            )
-            return _DEFAULT_WORKER_OVERHEAD_BYTES
-        return overhead
+        AIRA_AITEST_LEARNED_OVERHEAD_BYTES, which in turn overrides the
+        _DEFAULT_WORKER_OVERHEAD_BYTES default through the shared size grammar."""
+        raw_explicit = os.environ.get("AIRA_AITEST_WORKER_OVERHEAD_BYTES", "")
+        if raw_explicit.strip() != "":
+            overhead = _env_bytes("AIRA_AITEST_WORKER_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
+            if overhead <= 0:
+                sys.stderr.write(
+                    "aira aitest: AIRA_AITEST_WORKER_OVERHEAD_BYTES=%r is not a positive "
+                    "size; using the %d-byte default\n"
+                    % (raw_explicit, _DEFAULT_WORKER_OVERHEAD_BYTES)
+                )
+                self._worker_overhead_origin = "default"
+                return _DEFAULT_WORKER_OVERHEAD_BYTES
+            self._worker_overhead_origin = "set"
+            return overhead
+        raw_learned = os.environ.get("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", "")
+        if raw_learned.strip() != "":
+            learned = _env_bytes("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
+            if learned > 0:
+                self._worker_overhead_origin = "learned"
+                return learned
+        self._worker_overhead_origin = "default"
+        return _DEFAULT_WORKER_OVERHEAD_BYTES
 
     def _need_for(self, nodeid):
         """Bytes to reserve for a worker that will run `nodeid`: the warm-import
@@ -2793,6 +2801,17 @@ class Supervisor:
                 "aira aitest: could not write worker trace under %s: %s\n" % (measure_dir, exc)
             )
 
+    def _pool_rootdir_key(self):
+        config = self.config
+        if config is None:
+            return ""
+        root = getattr(config, "rootpath", None)
+        if root is None:
+            root = getattr(config, "rootdir", None)
+        if root is None:
+            return ""
+        return str(root).replace(_POOL_KEY_SEPARATOR, " ")
+
     def _pool_subject_key(self):
         """This pool's durable subject key: the pytest rootdir followed by the
         invocation arguments, joined by _POOL_KEY_SEPARATOR.
@@ -2823,6 +2842,14 @@ class Supervisor:
             part.replace(_POOL_KEY_SEPARATOR, " ") for part in parts
         )
 
+    @property
+    def _pool_unannotated_anon_peak(self):
+        return self._unannotated_anon_peak_max
+
+    @_pool_unannotated_anon_peak.setter
+    def _pool_unannotated_anon_peak(self, value):
+        self._unannotated_anon_peak_max = value
+
     def _report_pool_usage(self):
         """Emit this run's ONE pool sample through the `aira confine-report`
         CLI face (S17: this used to be a separately-named CLI relay; the CLI
@@ -2839,38 +2866,61 @@ class Supervisor:
         run must never fail because AIRA could not record how much memory it
         used. Nothing is fabricated to fill a gap -- an absent term is simply
         not sent, and the store records it as unevaluated."""
-        if self._pool_scoped_workers == 0:
-            # No worker in this run had a cgroup scope at all (ledger-only
-            # ci-shim, or a fully daemon-less fallback pool). There is no
-            # kernel-enforced budget and no peak to compare against one, so
-            # there is nothing honest to record.
+        anon_peak = self._pool_unannotated_anon_peak
+        has_anon = anon_peak is not None and anon_peak > 0
+        if self._pool_scoped_workers == 0 and not has_anon:
+            # No worker in this run had a cgroup scope at all and no unannotated
+            # worker private-memory peak was observed.
             return
         signature = self._pool_subject_key()
-        if not signature:
-            return
+        rootdir_key = self._pool_rootdir_key()
         command = os.environ.get("AIRA_AITEST_WORKER_ADMIT_CMD", "")
         if not command:
             return
-        argv = [command, "confine-report", "--signature", signature]
-        if self._pool_peak_max is not None:
-            argv += ["--peak-rss", str(self._pool_peak_max)]
+        repo = os.environ.get("AIRA_AITEST_REPO", "").strip()
+        budget_args = []
         if self._pool_budget is not None:
-            # The basis names where the per-worker OVERHEAD came from (the
-            # per-test increment rides on top via @aira_mem); the value is the
-            # LARGEST cap actually written across the heterogeneous pool. `cap:`
-            # because a worker's memory.max is a real kernel-enforced bound.
-            origin = "set" if os.environ.get("AIRA_AITEST_WORKER_OVERHEAD_BYTES") else "default"
-            argv += ["--budget", str(self._pool_budget), "--budget-basis", "cap:aitest:overhead-env:" + origin]
-        if self._pool_peak_oom:
-            argv.append("--oom")
-        try:
-            subprocess.run(
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=_POOL_REPORT_TIMEOUT_SECONDS,
-                close_fds=True,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+            origin = getattr(self, "_worker_overhead_origin", None)
+            if not origin:
+                origin = "set" if os.environ.get("AIRA_AITEST_WORKER_OVERHEAD_BYTES") else "default"
+            budget_args = ["--budget", str(self._pool_budget), "--budget-basis", "cap:aitest:overhead-env:" + origin]
+        if self._pool_scoped_workers > 0 and signature:
+            argv = [command, "confine-report", "--kind", "pytest-worker", "--signature", signature]
+            if repo:
+                argv += ["--repo", repo]
+            if self._pool_peak_max is not None:
+                argv += ["--peak-rss", str(self._pool_peak_max)]
+            if has_anon and signature == rootdir_key:
+                argv += ["--anon-peak", str(anon_peak)]
+            argv += budget_args
+            if self._pool_peak_oom:
+                argv.append("--oom")
+            try:
+                subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=_POOL_REPORT_TIMEOUT_SECONDS,
+                    close_fds=True,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if has_anon and rootdir_key and (self._pool_scoped_workers == 0 or signature != rootdir_key):
+            anon_argv = [
+                command, "confine-report",
+                "--kind", "pytest-worker",
+                "--signature", rootdir_key,
+            ]
+            if repo:
+                anon_argv += ["--repo", repo]
+            anon_argv += ["--anon-peak", str(anon_peak)]
+            anon_argv += budget_args
+            try:
+                subprocess.run(
+                    anon_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=_POOL_REPORT_TIMEOUT_SECONDS,
+                    close_fds=True,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def _emit_measurement_report(self):
         """AIRA-230 v7-4: write this run's structured measurement report when
@@ -3410,6 +3460,13 @@ class Supervisor:
                     "treating worker as crashed\n" % (pid, nodeid)
                 )
                 return self._handle_worker_exit(pid, state)
+            if nodeid not in self._annotated:
+                for raw_ev in state.get("pending_events", ()):
+                    if isinstance(raw_ev, dict) and raw_ev.get("kind") == "logfinish":
+                        anon_val = raw_ev.get("unannotated_anon_peak")
+                        if isinstance(anon_val, int) and not isinstance(anon_val, bool) and anon_val > 0:
+                            if self._unannotated_anon_peak_max is None or anon_val > self._unannotated_anon_peak_max:
+                                self._unannotated_anon_peak_max = anon_val
             for event in materialized:
                 self._replay_event(event)
             state["pending_events"] = []
@@ -3708,6 +3765,10 @@ class Supervisor:
         # BEFORE _retire_worker, which removes the scope directory
         # (_forget_worker_scope's os.rmdir): once it is gone the evidence for
         # WHY this worker died is gone with it.
+        grant = state.get("grant")
+        scope = grant.get("scope") if grant else None
+        was_oom = bool(scope and _scope_oom_group_killed(scope))
+        failed_cap = state.get("reservation") or _cap_bytes(grant.get("memory_max") if grant else None) or 0
         death = self._describe_worker_death(pid, state)
         # AIRA-372: kill before retiring, as _abort_pool does. A worker lost while
         # still alive (an invalid report batch, a mid-chunk loss) would otherwise run
@@ -3728,6 +3789,10 @@ class Supervisor:
         for member in reversed(rest):
             self.queue.insert(0, member)
         self._unstarted_requeued += len(rest)
+        if nodeid is not None and was_oom and failed_cap > 0:
+            raised_need = max(2 * failed_cap, self._worker_overhead_bytes)
+            if raised_need > self._need_for(nodeid):
+                self.reservation_need = {**self.reservation_need, nodeid: raised_need}
         if nodeid is not None and not self.requeue_once(nodeid):
             self.results[nodeid] = "unevaluated"
             self._unevaluated_reasons.setdefault(nodeid, death)

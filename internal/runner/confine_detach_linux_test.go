@@ -46,6 +46,65 @@ const (
 	detachSuperviseRealMode  = ""
 )
 
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "__confine-test-setup" {
+		os.Exit(runConfineTestSetup(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "__confine-setup" {
+		os.Exit(RunConfineSetup(os.Args[2:], os.Stderr))
+	}
+	// AIRA-22: the same test binary plays launcher and detached supervisor, so
+	// the detach tests exercise the real production launch path across a real
+	// process boundary. A fake supervisor mode stands in where a test must not
+	// touch cgroups; it still speaks the real wire protocol and uses the real
+	// record store.
+	if len(os.Args) > 1 && os.Args[1] == "__confine-supervise" {
+		if mode := os.Getenv(fakeSupervisorEnv); mode != "" {
+			os.Exit(runFakeConfineSupervisor(mode, os.Args[2:]))
+		}
+		os.Exit(runRealConfineSupervisor(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "__confine-detach-launch" {
+		os.Exit(runConfineDetachLauncher())
+	}
+	os.Exit(m.Run())
+}
+
+func runConfineTestSetup(argv []string) int {
+	handshakeFD, releaseFD, oomAdj, _, _, target, err := parseConfineSetupArgs(argv)
+	if err != nil {
+		return 127
+	}
+	handshake := os.NewFile(uintptr(handshakeFD), "confine-test-handshake")
+	release := os.NewFile(uintptr(releaseFD), "confine-test-release")
+	if handshake == nil || release == nil {
+		return 127
+	}
+	defer handshake.Close()
+	defer release.Close()
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(oomAdj)+"\n"), 0o644)
+	if err := writeConfineHandshake(handshake, confineHandshake{
+		Schema: confineHandshakeSchema, OOMScoreAdj: true, Nice: true, IONice: true,
+	}); err != nil {
+		return 127
+	}
+	if err := handshake.Close(); err != nil {
+		return 127
+	}
+	var releaseByte [1]byte
+	if _, err := io.ReadFull(release, releaseByte[:]); err != nil {
+		return 127
+	}
+	path, err := exec.LookPath(target[0])
+	if err != nil {
+		return 127
+	}
+	if err := unix.Exec(path, target, os.Environ()); err != nil {
+		return 127
+	}
+	return 127
+}
+
 // runRealConfineSupervisor is the production entry point, invoked exactly as
 // cmd/aira invokes it, so the real-cgroup end-to-end test exercises the shipped
 // code rather than a test double.
@@ -1006,14 +1065,8 @@ func TestConfineRequestHasNoDetachFieldToTranscribe(t *testing.T) {
 	requestType := reflect.TypeOf(ConfineRequest{})
 	for i := 0; i < requestType.NumField(); i++ {
 		if requestType.Field(i).Name == "Detach" {
-			t.Fatal("ConfineRequest grew a Detach field; transcribing it into Request.Detach arms " +
-				"checkDetachAdmission against confine's nil ledger. Carry detachedness on the entry point instead.")
+			t.Fatal("ConfineRequest grew a Detach field; carry detachedness on the entry point instead.")
 		}
-	}
-	// And the transcription itself, read from production: admitConfine's Request
-	// literal must leave Detach false.
-	if (Request{}).Detach {
-		t.Fatal("a zero Request already arms detach admission")
 	}
 }
 

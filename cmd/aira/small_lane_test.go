@@ -42,7 +42,7 @@ func TestConfineSmallLaneGuidanceIsOnEveryFace(t *testing.T) {
 			}
 		}
 	}
-	short := []string{"1G", "8G", "ahead of larger", "ordinary", "larger job at the front"}
+	short := []string{"1G", "4G", "ahead of larger", "ordinary", "larger job at the front"}
 	long := append([]string{"small-job lane", "restart", "CI", "--front", "worker", "--delegate-ram"}, short...)
 	for _, face := range []struct {
 		name, text string
@@ -111,5 +111,12 @@ func TestConfineListSmallLaneLine(t *testing.T) {
 	small.Small = false
 	if out := render(&off, []runner.ConfineRecord{small}); strings.Contains(out, "small-job lane") || strings.Contains(out, " small") {
 		t.Fatalf("lane off must print no lane line and no small mark:\n%s", out)
+	}
+	elastic := *on
+	elastic.LaneCapacityBytes = 4 << 30
+	elastic.LaneUsedBytes = 6 << 30
+	elastic.LaneEffectiveCapacityBytes = 10 << 30
+	if out := render(&elastic, nil); !strings.Contains(out, "small-job lane: 6.0G of 10G booked by 5 jobs (jobs booking at most 1G go first)\n") {
+		t.Fatalf("elastic expansion must display effective capacity when used > base cap:\n%s", out)
 	}
 }

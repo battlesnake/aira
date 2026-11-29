@@ -176,8 +176,9 @@ func TestAppendAitestChildEnvironmentInjectsAndStripsStaleKeys(t *testing.T) {
 		"AIRA_AITEST_ADMISSION=stale-grade",
 		"AIRA_AITEST_MAX_WORKERS_FALLBACK=999",
 		"AIRA_AITEST_OUTER_SCOPE=/stale/scope",
+		"AIRA_AITEST_REPO=stale-repo",
 	}
-	got := childEnvValues(t, AppendAitestChildEnvironment(inherited, runtimeDir, nil, "/opt/aira", "/sys/fs/cgroup/aira.slice/.aira-CONFINE-x", "cgroup-sub-scope", false))
+	got := childEnvValues(t, AppendAitestChildEnvironment(inherited, runtimeDir, nil, "/opt/aira", "/sys/fs/cgroup/aira.slice/.aira-CONFINE-x", "cgroup-sub-scope", false, "0123456789abcdef"))
 	if got["AIRA_AITEST_LIB"] == "" || got["AIRA_AITEST_LIB"] == "/stale" {
 		t.Fatalf("AIRA_AITEST_LIB=%q", got["AIRA_AITEST_LIB"])
 	}
@@ -200,6 +201,9 @@ func TestAppendAitestChildEnvironmentInjectsAndStripsStaleKeys(t *testing.T) {
 	if got["AIRA_AITEST_OUTER_SCOPE"] != "/sys/fs/cgroup/aira.slice/.aira-CONFINE-x" {
 		t.Fatalf("AIRA_AITEST_OUTER_SCOPE=%q", got["AIRA_AITEST_OUTER_SCOPE"])
 	}
+	if got["AIRA_AITEST_REPO"] != "0123456789abcdef" {
+		t.Fatalf("AIRA_AITEST_REPO=%q, want 0123456789abcdef", got["AIRA_AITEST_REPO"])
+	}
 }
 
 // TestAppendAitestChildEnvironmentCapsFallbackUnderAFiniteParentCap: the
@@ -211,11 +215,11 @@ func TestAppendAitestChildEnvironmentCapsFallbackUnderAFiniteParentCap(t *testin
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
 	base := []string{"PATH=/bin"}
-	finite := childEnvValues(t, AppendAitestChildEnvironment(base, runtimeDir, nil, "/opt/aira", "/scope", "cgroup-sub-scope", true))
+	finite := childEnvValues(t, AppendAitestChildEnvironment(base, runtimeDir, nil, "/opt/aira", "/scope", "cgroup-sub-scope", true, ""))
 	if finite["AIRA_AITEST_MAX_WORKERS_FALLBACK"] != "1" {
 		t.Fatalf("finite parent cap: AIRA_AITEST_MAX_WORKERS_FALLBACK=%q, want \"1\"", finite["AIRA_AITEST_MAX_WORKERS_FALLBACK"])
 	}
-	uncapped := childEnvValues(t, AppendAitestChildEnvironment(base, runtimeDir, nil, "/opt/aira", "/scope", "cgroup-sub-scope", false))
+	uncapped := childEnvValues(t, AppendAitestChildEnvironment(base, runtimeDir, nil, "/opt/aira", "/scope", "cgroup-sub-scope", false, ""))
 	if uncapped["AIRA_AITEST_MAX_WORKERS_FALLBACK"] != strconv.Itoa(runtime.NumCPU()) {
 		t.Fatalf("no parent cap: AIRA_AITEST_MAX_WORKERS_FALLBACK=%q, want NumCPU %d", uncapped["AIRA_AITEST_MAX_WORKERS_FALLBACK"], runtime.NumCPU())
 	}
@@ -230,10 +234,13 @@ func TestAppendAitestChildEnvironmentCapsFallbackUnderAFiniteParentCap(t *testin
 func TestAppendAitestChildEnvironmentOmitsAnUnknownOuterScope(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	got := childEnvValues(t, AppendAitestChildEnvironment(
-		[]string{"PATH=/bin", "AIRA_AITEST_OUTER_SCOPE=/stale/scope"},
-		filepath.Join(t.TempDir(), "runtime"), nil, "/opt/aira", "   ", "cgroup-sub-scope", false))
+		[]string{"PATH=/bin", "AIRA_AITEST_OUTER_SCOPE=/stale/scope", "AIRA_AITEST_REPO=stale-repo"},
+		filepath.Join(t.TempDir(), "runtime"), nil, "/opt/aira", "   ", "cgroup-sub-scope", false, "   "))
 	if _, present := got["AIRA_AITEST_OUTER_SCOPE"]; present {
 		t.Fatalf("blank outer scope was published: %v", got)
+	}
+	if _, present := got["AIRA_AITEST_REPO"]; present {
+		t.Fatalf("blank repo was published: %v", got)
 	}
 	if got["AIRA_AITEST_WORKER_ADMIT_CMD"] != "/opt/aira" {
 		t.Fatalf("the rest of the coordinates were dropped too: %v", got)
@@ -243,13 +250,13 @@ func TestAppendAitestChildEnvironmentOmitsAnUnknownOuterScope(t *testing.T) {
 func TestAppendAitestChildEnvironmentEmptyArgsAreSideEffectFree(t *testing.T) {
 	dataHome := filepath.Join(t.TempDir(), "must-not-exist")
 	t.Setenv("XDG_DATA_HOME", dataHome)
-	input := []string{"PATH=/bin", "AIRA_AITEST_WORKER_ADMIT_CMD=/stale/aira"}
+	input := []string{"PATH=/bin", "AIRA_AITEST_WORKER_ADMIT_CMD=/stale/aira", "AIRA_AITEST_REPO=stale-repo"}
 
-	byEmptyRuntimeDir := AppendAitestChildEnvironment(input, "", nil, "/opt/aira", "/scope", "cgroup-sub-scope", false)
+	byEmptyRuntimeDir := AppendAitestChildEnvironment(input, "", nil, "/opt/aira", "/scope", "cgroup-sub-scope", false, "0123456789abcdef")
 	if strings.Join(byEmptyRuntimeDir, "\x00") != "PATH=/bin" {
 		t.Fatalf("empty runtimeDir retained aitest environment: %v", byEmptyRuntimeDir)
 	}
-	byEmptyCommand := AppendAitestChildEnvironment(input, filepath.Join(t.TempDir(), "runtime"), nil, "", "/scope", "cgroup-sub-scope", false)
+	byEmptyCommand := AppendAitestChildEnvironment(input, filepath.Join(t.TempDir(), "runtime"), nil, "", "/scope", "cgroup-sub-scope", false, "0123456789abcdef")
 	if strings.Join(byEmptyCommand, "\x00") != "PATH=/bin" {
 		t.Fatalf("empty workerAdmitCommand retained aitest environment: %v", byEmptyCommand)
 	}
@@ -267,10 +274,10 @@ func TestAppendAitestChildEnvironmentSkipsEverythingOnExtractionFailure(t *testi
 		extractAitestForChild = previousExtract
 		aitestEnvFailureOnce = previousOnce
 	})
-	input := []string{"PATH=/bin", "AIRA_AITEST_LIB=/stale", "AIRA_AITEST_WORKER_ADMIT_CMD=/stale/aira"}
+	input := []string{"PATH=/bin", "AIRA_AITEST_LIB=/stale", "AIRA_AITEST_WORKER_ADMIT_CMD=/stale/aira", "AIRA_AITEST_REPO=stale-repo"}
 	var diagnostics bytes.Buffer
-	first := AppendAitestChildEnvironment(input, t.TempDir(), &diagnostics, "/opt/aira", "/scope", "cgroup-sub-scope", false)
-	second := AppendAitestChildEnvironment(input, t.TempDir(), &diagnostics, "/opt/aira", "/scope", "cgroup-sub-scope", false)
+	first := AppendAitestChildEnvironment(input, t.TempDir(), &diagnostics, "/opt/aira", "/scope", "cgroup-sub-scope", false, "0123456789abcdef")
+	second := AppendAitestChildEnvironment(input, t.TempDir(), &diagnostics, "/opt/aira", "/scope", "cgroup-sub-scope", false, "0123456789abcdef")
 	for _, got := range [][]string{first, second} {
 		values := childEnvValues(t, got)
 		if len(values) != 1 || values["PATH"] != "/bin" {

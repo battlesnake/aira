@@ -17,9 +17,10 @@ func TestSkillMetadataNormalisesEveryIncludedAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// AIRA-309 added confine-front (77 -> 78); AIRA-312 confine-resize (-> 79).
-	if len(artifacts.Actions) != 79 {
-		t.Fatalf("actions=%d, want 79", len(artifacts.Actions))
+	// AIRA-309 added confine-front (77 -> 78); AIRA-312 confine-resize (-> 79);
+	// AIRA-382 retired gate (11), run/run-* (4), time (1), commands (2) (-> 61).
+	if len(artifacts.Actions) != 62 {
+		t.Fatalf("actions=%d, want 62", len(artifacts.Actions))
 	}
 	for _, action := range artifacts.Actions {
 		if action.Summary == "" || !action.Safety.Valid() || !strings.HasPrefix(action.Command, "aira ") {
@@ -192,8 +193,7 @@ func TestSkillSafetyGolden(t *testing.T) {
 		"intent-retire": SafetyReconcile,
 		"insights/ls":   SafetyRead, "insights/show": SafetyRead,
 		"test-report/add": SafetyMutate, "test-report/ls": SafetyRead, "test-report/show": SafetyRead, "test-report/flaky": SafetyRead,
-		"run": SafetyExecute, "run-input": SafetyExecute, "run-kill": SafetyExecute, "run-log": SafetyRead,
-		"confine-list": SafetyRead, "confine-kill": SafetyExecute, "confine-budget": SafetyRead,
+		"confine-list": SafetyRead, "confine-kill": SafetyExecute, "confine-budget": SafetyRead, "confine-stats": SafetyRead,
 		// AIRA-309. Not destructive: a push kills nothing and charges nothing.
 		"confine-front": SafetyExecute,
 		// AIRA-312. Not destructive either: the job keeps running under its cap.
@@ -205,7 +205,6 @@ func TestSkillSafetyGolden(t *testing.T) {
 		// reading a captured file and writing to a job's stdin socket both have
 		// honest request/response forms.
 		"confine-log": SafetyRead, "confine-input": SafetyExecute,
-		"time": SafetyExecute, "commands/ls": SafetyRead, "commands/count": SafetyRead,
 		"git/clone": SafetyExecute, "git/fetch": SafetyExecute, "git/push": SafetyExecute, "git/ls-remote": SafetyExecute,
 		"find/add": SafetyMutate, "find/ls": SafetyRead, "find/show": SafetyRead, "find/set": SafetyMutate,
 		"req/add": SafetyMutate, "req/ls": SafetyRead, "req/show": SafetyRead, "req/set": SafetyMutate, "req/import": SafetyMutate,
@@ -213,10 +212,6 @@ func TestSkillSafetyGolden(t *testing.T) {
 		"spend/add": SafetyMutate, "spend/ls": SafetyRead,
 		"quota/add": SafetyMutate, "quota/ls": SafetyRead,
 		"rant/capture": SafetyMutate, "rant/ls": SafetyRead, "rant/get": SafetyRead, "rant/review": SafetyMutate, "rant/redact": SafetyMutate,
-		"gate/add": SafetyMutate, "gate/ls": SafetyRead, "gate/show": SafetyRead,
-		"gate/set": SafetyMutate, "gate/run": SafetyReconcile, "gate/check": SafetyRead,
-		"gate/attest": SafetyMutate, "gate/prove": SafetyMutate, "gate/review": SafetyMutate,
-		"gate/canary-run": SafetyReconcile, "gate/canary-show": SafetyRead,
 		"lease/ls": SafetyRead,
 	}
 	artifacts, err := GenerateSkillArtifacts(New(nil).DispatchDescriptors())
@@ -226,7 +221,7 @@ func TestSkillSafetyGolden(t *testing.T) {
 	got := map[string]SafetyClass{}
 	for _, action := range artifacts.Actions {
 		key := action.Verb
-		if action.Verb == "find" || action.Verb == "req" || action.Verb == "link" || action.Verb == "gate" || action.Verb == "test-report" || action.Verb == "spend" || action.Verb == "quota" || action.Verb == "insights" || action.Verb == "git" || action.Verb == "rant" || action.Verb == "commands" || action.Verb == "lease" {
+		if action.Verb == "find" || action.Verb == "req" || action.Verb == "link" || action.Verb == "test-report" || action.Verb == "spend" || action.Verb == "quota" || action.Verb == "insights" || action.Verb == "git" || action.Verb == "rant" || action.Verb == "lease" {
 			key += "/" + action.Operation
 		}
 		got[key] = action.Safety
@@ -234,22 +229,6 @@ func TestSkillSafetyGolden(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("safety=%v, want=%v", got, want)
 	}
-}
-
-func TestGateReviewIsMutation(t *testing.T) {
-	descriptor, ok := descriptorByName(New(nil).DispatchDescriptors(), "gate")
-	if !ok {
-		t.Fatal("gate descriptor missing")
-	}
-	for _, operation := range descriptor.Operations {
-		if operation.Name == "review" {
-			if operation.Safety != SafetyMutate {
-				t.Fatalf("gate review safety=%s, want %s", operation.Safety, SafetyMutate)
-			}
-			return
-		}
-	}
-	t.Fatal("gate review operation missing")
 }
 
 func TestSkillActionSetIsCanonicalAndDealiased(t *testing.T) {
@@ -308,27 +287,6 @@ func TestSkillManifestAndVersionAreDeterministic(t *testing.T) {
 	if third.Manifest.Version == first.Manifest.Version {
 		t.Fatal("metadata change did not change version")
 	}
-}
-
-func TestM19RunArgumentsReachGeneratedSkillAction(t *testing.T) {
-	artifacts, err := GenerateSkillArtifacts(New(nil).DispatchDescriptors())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]bool{"ticket": true, "phase": true, "label": true, "tool": true, "report": true, "suite": true, "config_env": true, "shard": true, "retry": true, "usage": true, "provider": true, "strict_wiring": true}
-	for _, action := range artifacts.Actions {
-		if action.Verb != "run" {
-			continue
-		}
-		for _, arg := range action.Args {
-			delete(want, arg.Name)
-		}
-		if len(want) != 0 {
-			t.Fatalf("generated run action is missing M19 args: %v", want)
-		}
-		return
-	}
-	t.Fatal("generated skill has no run action")
 }
 
 func TestResponseContractMatchesUnevaluatedDo(t *testing.T) {
@@ -1296,25 +1254,6 @@ func TestSkillTeachesV034Rules(t *testing.T) {
 			"snap",
 			"`aira confine -- terraform version`",
 			"AIRA-225",
-		}},
-		{"289 what a gate command sees", []string{
-			"no commits, branches, remotes or history",
-			"`git merge-base`",
-			"`git ls-files`",
-			"`env_allow`",
-			"sorted and unique",
-		}},
-		{"289 confining a gate and its timeout", []string{
-			"`aira confine -- aira gate run <id>`",
-			"outside `timeout_ms`",
-			"`run.cgroup_parent`",
-			"`XDG_RUNTIME_DIR`",
-			"`E_DAEMON_UNAVAILABLE`",
-			"the nested `aira confine` itself (refused at launch",
-			"nor `PATH` is needed to see it",
-			"`DBUS_SESSION_BUS_ADDRESS` is not needed",
-			"`U_GATE_COMMAND_TIMEOUT`",
-			"`aira run-log <RUN-id> --stream err`",
 		}},
 	} {
 		for _, document := range []struct{ name, body string }{

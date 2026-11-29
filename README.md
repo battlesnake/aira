@@ -59,24 +59,15 @@ aira req ls                                 # requirements
 
 ### Run checks that can't quietly lie
 
-A gate is a deterministic check with three verdicts, never two: `pass`, `fail`, or `unevaluated`. A gate that couldn't run reads `unevaluated` — it never reports a fake green. `aira check` sweeps the whole workspace the same honest way, catching duplicate IDs, a stale index, or a relation pointing at a ticket that no longer exists.
+Every AIRA check has three verdicts, never two: `pass`, `fail`, or `unevaluated`. A check that couldn't establish its result reads `unevaluated` — it never reports a fake green. `aira check` sweeps the whole workspace that way, catching duplicate IDs, a stale index, or a relation pointing at a ticket that no longer exists.
 
 ```sh
 aira check                                  # integrity and health sweep
 ```
 
-### Run commands and keep the receipts
-
-AIRA can launch subprocesses for you — foreground or detached — capture their output, and kill them cleanly by scope. `aira run` records the whole run; `aira time` wraps any command and notes how long it took and how it exited.
-
-```sh
-aira run -- pytest -q                       # run, capture, record
-aira time -- go build ./...                 # record timing and exit status
-```
-
 ### Measure the work, and keep it on your machine
 
-Every run leaves numbers behind, and AIRA keeps them: test outcomes and which tests are flaky, a run's peak memory and CPU and whether it was OOM-killed, per-command latency, and — where an agent reports them — token spend and provider quota by phase and model. `aira insights` turns all of that into live gauges: work in progress, flaky rate, review-loop cost, quota burn, command latency, and more.
+AIRA records what your work produced: test outcomes and which tests are flaky, confined runs' peak memory and CPU and whether they were OOM-killed, and — where an agent reports them — token spend and provider quota by phase and model. `aira insights` turns all of that into live gauges: work in progress, flaky rate, review-loop cost, quota burn, and more.
 
 ```sh
 aira test-report flaky                      # which tests flip
@@ -153,4 +144,4 @@ go build -o aira ./cmd/aira
 
 ## Status
 
-Working, in daily use, and young. It targets one Linux box shared by one user; multi-machine and multi-user are out of scope. Lifecycle gates and the traceability graph are advisory for now — they warn, they don't block. Expect sharp edges.
+Working, in daily use, and young. It targets one Linux box shared by one user; multi-machine and multi-user are out of scope. The traceability graph is advisory for now — it warns, it doesn't block. Expect sharp edges.

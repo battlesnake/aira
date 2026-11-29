@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -44,7 +45,7 @@ func TestRantTagAndReferenceBoundsAreEnforced(t *testing.T) {
 	}
 	refs := make([]RantRef, MaxRantRefs+1)
 	for i := range refs {
-		refs[i] = RantRef{Kind: RantRefRun, ID: "RUN-1"}
+		refs[i] = RantRef{Kind: RantRefTicket, ID: fmt.Sprintf("AIRA-%d", i+1)}
 	}
 	if _, err := (RantInput{Body: "body", Refs: refs}).Normalised(); err == nil {
 		t.Fatal("too many references were accepted")

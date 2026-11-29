@@ -166,6 +166,7 @@ func (b *lockedBuffer) String() string {
 // first (room for one); `confine-list` lists `field high`. Mutation: Serve does
 // not load the marks (the restarted table is empty).
 func TestSessionTiersT12MarksSurviveARestart(t *testing.T) {
+	t.Setenv("AIRA_DAEMON_SMALL_LANE", "off")
 	paths := testPaths(t)
 	slice := t.TempDir()
 	stop := serveTiers(t, NewServer(paths), slice)

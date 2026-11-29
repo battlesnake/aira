@@ -64,11 +64,6 @@ func TestCLIRefusesOptionsTheOperationDoesNotDeclare(t *testing.T) {
 		{[]string{"find", "ls", "--disposition", "nope"}, "find", "ls", "disposition", "disposition"},
 		{[]string{"find", "add", "AIRA-1", "--disposition", "waived"}, "find", "add", "disposition", "disposition"},
 		{[]string{"find", "set", "F-1", "--severity", "P1"}, "find", "set", "severity", "severity"},
-		{[]string{"gate", "ls", "--verdict", "bogus"}, "gate", "ls", "verdict", "verdict"},
-		// A VALID value is refused too: accepted-and-discarded reads as applied.
-		{[]string{"gate", "ls", "--checker", "command"}, "gate", "ls", "checker", "checker"},
-		{[]string{"gate", "ls", "--checker", "bogus"}, "gate", "ls", "checker", "checker"},
-		{[]string{"gate", "show", "G", "--verdict", "pass"}, "gate", "show", "verdict", "verdict"},
 		{[]string{"req", "ls", "--status", "built"}, "req", "ls", "status", "status"},
 		{[]string{"req", "show", "AR-1", "--fields", "id"}, "req", "show", "fields", "fields"},
 		{[]string{"spend", "ls", "--provider", "openai"}, "spend", "ls", "provider", "provider"},
@@ -86,8 +81,6 @@ func TestCLIRefusesOptionsTheOperationDoesNotDeclare(t *testing.T) {
 		{[]string{"find", "ls", "--actor", "a", "--by", "source", "--fields", "id"}, "find", "ls", "actor", "actor"},
 		{[]string{"find", "ls", "--by", "source", "--category", "bug", "--fields", "id"}, "find", "ls", "category", "category"},
 		{[]string{"find", "ls", "--by", "source", "--fields", "id", "--verdict", "pass"}, "find", "ls", "verdict", "verdict"},
-		// Verbs where the verb's allowed set is shared by sibling subverbs.
-		{[]string{"gate", "show", "G", "--canary_id", "C"}, "gate", "show", "canary_id", "canary_id"},
 	}
 	for _, tc := range cases {
 		t.Run(strings.Join(tc.argv, " "), func(t *testing.T) {
@@ -139,20 +132,6 @@ func TestCLIStillAcceptsEveryDeclaredOption(t *testing.T) {
 		{"test-report", "show", "TR-1"},
 		{"test-report", "flaky", "--explain", "TestX"},
 		{"test-report", "flaky", "--all"},
-		{"gate", "add", "G", "--checker", "command", "--predicate", "p", "--argv", "a", "--cwd", "root", "--env-allow", "PATH", "--timeout-ms", "5", "--output-cap-bytes", "5", "--parser", "go-test-json-v1"},
-		{"gate", "set", "G", "--timeout-ms", "9"},
-		{"gate", "show", "G"},
-		{"gate", "run", "G"},
-		{"gate", "ls"},
-		{"gate", "check"},
-		{"gate", "attest", "G", "--verdict", "pass", "--actor", "human"},
-		{"gate", "prove", "G"},
-		{"gate", "review", "G"},
-		{"gate", "canary-run", "C"},
-		{"gate", "canary-show", "C"},
-		{"gate", "add", "G", "--checker", "check-dimension", "--dimension", "traceability"},
-		{"commands", "ls", "--by", "key"},
-		{"commands", "count", "--by", "key"},
 	}
 	for _, argv := range valid {
 		t.Run(strings.Join(argv, " "), func(t *testing.T) {
@@ -164,82 +143,31 @@ func TestCLIStillAcceptsEveryDeclaredOption(t *testing.T) {
 }
 
 // MCP's own table had the matching hole: an operation that declares NO arguments
-// (gate ls, gate check) fell back to the verb's whole argument list, so
-// aira_gate {operation: ls, verdict: pass} was accepted and discarded. A declared
-// operation now restricts the arguments even when it declares none.
+// (insights ls) fell back to the verb's whole argument list, so
+// aira_insights {operation: ls, name: flaky-rate} was accepted and discarded. A
+// declared operation now restricts the arguments even when it declares none.
 func TestMCPOperationWithNoArgsDeclaresNone(t *testing.T) {
 	server := newMCPServer(func(context.Context, core.Request) (*core.Core, func(), error) { return nil, func() {}, nil })
-	binding, ok := server.byName["aira_gate"]
+	binding, ok := server.byName["aira_insights"]
 	if !ok {
-		t.Fatal("no aira_gate binding")
+		t.Fatal("no aira_insights binding")
 	}
-	for _, operation := range []string{"ls", "check"} {
-		for _, argument := range []string{"verdict", "checker", "actor"} {
-			values := map[string]json.RawMessage{
-				"operation": json.RawMessage(`"` + operation + `"`),
-				argument:    json.RawMessage(`"pass"`),
-			}
-			_, _, err := decodeMCPRequest(binding, values)
-			if err == nil || !strings.Contains(err.Error(), `unknown argument "`+argument+`"`) {
-				t.Fatalf("gate %s %s: err=%v, want unknown argument", operation, argument, err)
-			}
-		}
-		// Twin: the bare operation still decodes.
-		if _, _, err := decodeMCPRequest(binding, map[string]json.RawMessage{"operation": json.RawMessage(`"` + operation + `"`)}); err != nil {
-			t.Fatalf("gate %s: %v", operation, err)
-		}
+	_, _, err := decodeMCPRequest(binding, map[string]json.RawMessage{
+		"operation": json.RawMessage(`"ls"`),
+		"name":      json.RawMessage(`"flaky-rate"`),
+	})
+	if err == nil || !strings.Contains(err.Error(), `unknown argument "name"`) {
+		t.Fatalf("insights ls name: err=%v, want unknown argument", err)
+	}
+	// Twin: the bare operation still decodes.
+	if _, _, err := decodeMCPRequest(binding, map[string]json.RawMessage{"operation": json.RawMessage(`"ls"`)}); err != nil {
+		t.Fatalf("insights ls: %v", err)
 	}
 	// Twin: an operation that declares an argument keeps accepting it.
 	if _, _, err := decodeMCPRequest(binding, map[string]json.RawMessage{
-		"operation": json.RawMessage(`"attest"`), "gate_id": json.RawMessage(`"G"`),
-		"verdict": json.RawMessage(`"pass"`), "actor": json.RawMessage(`"human"`),
+		"operation": json.RawMessage(`"show"`), "name": json.RawMessage(`"flaky-rate"`),
 	}); err != nil {
-		t.Fatalf("gate attest: %v", err)
-	}
-}
-
-// verifies: AIRA-210 -- gate's `--canary_id` is the add/set override and is
-// FORWARDED (the store binds it into canary_ids); `--gate_id` is not an option
-// at all (the gate id is positional), so it is refused rather than accepted and
-// dropped. Counterexample on 6fa7b3c9: `gate add G ... --canary_id my-canary`
-// exited 0 with the default canary id G-canary.
-func TestGateCanaryIDOptionForwardedAndGateIDRefused(t *testing.T) {
-	base := []string{"gate", "add", "G", "--checker", "command", "--predicate", "exit-zero", "--argv", "true", "--env-allow", "PATH", "--timeout-ms", "1000", "--output-cap-bytes", "4096"}
-	for _, subverb := range []string{"add", "set"} {
-		argv := append([]string{"gate", subverb}, base[2:]...)
-		without, err := buildFromArgv(argv...)
-		if err != nil {
-			t.Fatalf("gate %s without --canary_id: %v", subverb, err)
-		}
-		if _, present := without.Args["canary_id"]; present {
-			t.Fatalf("gate %s without --canary_id carries canary_id %v", subverb, without.Args["canary_id"])
-		}
-		with, err := buildFromArgv(append(append([]string(nil), argv...), "--canary_id", "my-own-canary")...)
-		if err != nil {
-			t.Fatalf("gate %s --canary_id: %v", subverb, err)
-		}
-		if got := with.Args["canary_id"]; got != "my-own-canary" {
-			t.Fatalf("gate %s --canary_id: request canary_id = %v, want my-own-canary (accepted and discarded)", subverb, got)
-		}
-	}
-	for _, argv := range [][]string{
-		append(append([]string(nil), base...), "--gate_id", "other"),
-		{"gate", "show", "G", "--gate_id", "other"},
-		{"gate", "run", "G", "--gate_id", "other"},
-		{"gate", "canary-run", "C", "--gate_id", "other"},
-	} {
-		_, err := buildFromArgv(argv...)
-		if err == nil || !strings.HasPrefix(err.Error(), "E_SELECTOR_INVALID: option --gate_id is not valid for gate") {
-			t.Fatalf("%v: err=%v, want E_SELECTOR_INVALID naming --gate_id", argv, err)
-		}
-	}
-	// canary-run / canary-show take the id positionally; a second spelling is
-	// refused rather than one of two competing ids silently winning.
-	for _, subverb := range []string{"canary-run", "canary-show"} {
-		_, err := buildFromArgv("gate", subverb, "C", "--canary_id", "D")
-		if err == nil || !strings.HasPrefix(err.Error(), "E_SELECTOR_INVALID: option --canary_id is not valid for gate "+subverb) {
-			t.Fatalf("gate %s C --canary_id D: err=%v, want E_SELECTOR_INVALID", subverb, err)
-		}
+		t.Fatalf("insights show: %v", err)
 	}
 }
 
@@ -257,31 +185,5 @@ func TestUndeclaredOptionWinsOverBuilderValueCheck(t *testing.T) {
 	_, err = buildFromArgv("test-report", "add", "r.json")
 	if err == nil || !strings.Contains(err.Error(), "requires --format") {
 		t.Fatalf("err=%v, want the --format builder check", err)
-	}
-}
-
-// verifies: AIRA-210 -- canary-run / canary-show used to declare the nine
-// mutation_* options and the store discarded them (the canary's own declaration
-// is what runs): `gate canary-run C --mutation-file other` exited 0 as if it had
-// retargeted the canary. Refused by name now; and `gate add --dimension` (which
-// MCP declares) is reachable from the CLI.
-func TestCanaryRunShowRefuseDiscardedMutationOptions(t *testing.T) {
-	for _, subverb := range []string{"canary-run", "canary-show"} {
-		for _, option := range []string{"mutation-kind", "mutation-file", "mutation-test", "mutation-occurrence", "mutation-pkgdir", "mutation-testname", "mutation-content", "mutation-seed", "mutation-expected-result"} {
-			_, err := buildFromArgv("gate", subverb, "C", "--"+option, "1")
-			if err == nil || !strings.HasPrefix(err.Error(), "E_SELECTOR_INVALID: option --"+option+" is not valid for gate "+subverb) {
-				t.Fatalf("gate %s --%s: err=%v, want E_SELECTOR_INVALID", subverb, option, err)
-			}
-		}
-	}
-}
-
-func TestGateAddForwardsDimension(t *testing.T) {
-	req, err := buildFromArgv("gate", "add", "G", "--checker", "check-dimension", "--dimension", "traceability")
-	if err != nil {
-		t.Fatalf("gate add --dimension: %v", err)
-	}
-	if got := req.Args["dimension"]; got != "traceability" {
-		t.Fatalf("dimension = %v, want traceability", got)
 	}
 }

@@ -36,10 +36,6 @@ func newWriteRelayStore(readOnly *store.Store, scope daemon.WorktreeScope, relay
 	return &writeRelayStore{Store: readOnly, scope: scope, relay: relay}
 }
 
-func (s *writeRelayStore) SetRunner(execution store.Execution) {
-	s.Store.SetRunner(execution)
-}
-
 func (s *writeRelayStore) AddTestReport(ctx context.Context, input domain.TestReportInput) (store.TestReportAddResult, error) {
 	frame, err := daemon.NewAddTestReportStoreOp(s.scope, input)
 	if err != nil {
@@ -71,21 +67,6 @@ func (s *writeRelayStore) AddComputeEvent(ctx context.Context, input domain.Comp
 	}
 	if err := validateRelayedComputeEventResult(result); err != nil {
 		return store.ComputeEventAddResult{}, malformedStoreOpResult(frame.Op, err)
-	}
-	return result, nil
-}
-
-func (s *writeRelayStore) AddCommandEvent(ctx context.Context, input domain.CommandEventInput) (store.CommandEventAddResult, error) {
-	frame, err := daemon.NewJSONStoreOp(s.scope, "add-command-event", input)
-	if err != nil {
-		return store.CommandEventAddResult{}, err
-	}
-	var result store.CommandEventAddResult
-	if err := s.exchange(ctx, frame, &result, false); err != nil {
-		return store.CommandEventAddResult{}, err
-	}
-	if err := validateRelayedCommandEventResult(result); err != nil {
-		return store.CommandEventAddResult{}, malformedStoreOpResult(frame.Op, err)
 	}
 	return result, nil
 }
@@ -191,26 +172,6 @@ func validateRelayedComputeEventResult(result store.ComputeEventAddResult) error
 	}
 	if err := result.Event.Validate(); err != nil {
 		return fmt.Errorf("invalid compute event: %w", err)
-	}
-	if err := validateRelayedCount("evicted_count", result.EvictedCount); err != nil {
-		return err
-	}
-	return validateRelayedRemaining(result.Remaining)
-}
-
-func validateRelayedCommandEventResult(result store.CommandEventAddResult) error {
-	event := result.Event
-	if strings.TrimSpace(result.ID) == "" || result.ID != event.ID || strings.TrimSpace(event.At) == "" || event.AtSeq < 1 {
-		return errors.New("command event result identity is missing or inconsistent")
-	}
-	input := domain.CommandEventInput{
-		At: event.At, Key: event.Key, KeySource: event.KeySource, Program: event.Program,
-		ArgvPreview: event.ArgvPreview, ArgvDigest: event.ArgvDigest, PrefixPreview: event.PrefixPreview,
-		Status: event.Status, ExitCode: event.ExitCode, Signal: event.Signal, WallMS: event.WallMS,
-		TicketID: event.TicketID, Phase: event.Phase, Actor: event.Actor, Session: event.Session, Cwd: event.Cwd,
-	}
-	if err := input.Validate(); err != nil {
-		return fmt.Errorf("invalid command event: %w", err)
 	}
 	if err := validateRelayedCount("evicted_count", result.EvictedCount); err != nil {
 		return err

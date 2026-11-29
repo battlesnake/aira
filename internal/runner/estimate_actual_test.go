@@ -20,35 +20,33 @@ import (
 // estimate-mode rows from the real runner projection.
 func TestEstimateAdmissionSamplesReadsRealProjection(t *testing.T) {
 	common := t.TempDir()
-	r, err := New(Config{CommonDir: common, Backend: &memoryBackend{scope: &memoryScope{}}})
+	path := estimateFixturePath(t, common)
+	createEstimateFixtureDB(t, path, `
+CREATE TABLE runs (
+	id TEXT PRIMARY KEY,
+	status TEXT NOT NULL,
+	resource_signature TEXT,
+	admission_reserve INTEGER,
+	admission_reserve_basis TEXT,
+	peak_rss INTEGER
+);
+INSERT INTO runs (id, status, resource_signature, admission_reserve, admission_reserve_basis, peak_rss) VALUES
+	('RUN-1', 'exited',     'nil-peak', 100,  'estimate:max=100,n=1,f=115',         NULL),
+	('RUN-2', 'exited',     'peak',     100,  'estimate:max=100,n=2,f=115',         50),
+	('RUN-3', 'oom-killed', 'oom',      200,  'estimate:oom:max=200,n=2,oom=1,f=115', 250),
+	('RUN-4', 'exited',     'capped',   200,  'estimate:capped',                    50),
+	('RUN-5', 'killed',     'killed',   100,  'estimate:max=100,n=3,f=115',         50),
+	('RUN-6', 'exited',     NULL,       100,  'estimate:max=100,n=4,f=115',         50),
+	('RUN-7', 'exited',     'fallback', NULL, 'fallback:history',                   50),
+	('RUN-8', 'exited',     'disabled', NULL, 'disabled:config',                    50),
+	('RUN-9', 'exited',     'no-basis', NULL, NULL,                                 50);
+`)
+
+	infoBefore, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reserve100, reserve200 := int64(100), int64(200)
-	peak50, peak250 := int64(50), int64(250)
-	records := []RunRecord{
-		{Status: StatusExited, ResourceSignature: "nil-peak", AdmissionReserve: &reserve100, AdmissionReserveBasis: "estimate:max=100,n=1,f=115"},
-		{Status: StatusExited, ResourceSignature: "peak", AdmissionReserve: &reserve100, AdmissionReserveBasis: "estimate:max=100,n=2,f=115", PeakRSS: &peak50},
-		{Status: StatusOOMKilled, ResourceSignature: "oom", AdmissionReserve: &reserve200, AdmissionReserveBasis: "estimate:oom:max=200,n=2,oom=1,f=115", PeakRSS: &peak250},
-		{Status: StatusExited, ResourceSignature: "capped", AdmissionReserve: &reserve200, AdmissionReserveBasis: "estimate:capped", PeakRSS: &peak50},
-		{Status: StatusKilled, ResourceSignature: "killed", AdmissionReserve: &reserve100, AdmissionReserveBasis: "estimate:max=100,n=3,f=115", PeakRSS: &peak50},
-		{Status: StatusExited, AdmissionReserve: &reserve100, AdmissionReserveBasis: "estimate:max=100,n=4,f=115", PeakRSS: &peak50},
-		{Status: StatusExited, ResourceSignature: "fallback", AdmissionReserveBasis: "fallback:history", PeakRSS: &peak50},
-		{Status: StatusExited, ResourceSignature: "disabled", AdmissionReserveBasis: "disabled:config", PeakRSS: &peak50},
-		{Status: StatusExited, ResourceSignature: "no-basis", PeakRSS: &peak50},
-	}
-	for i, record := range records {
-		record.SchemaVersion = ledgerSchema
-		record.ID = runIDForTest(4, i)
-		if _, err := r.ledger.append(ledgerEvent{Kind: "terminal", Run: record}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := r.ledger.project(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	before := fileSize(t, r.ledger.projection)
+	before := infoBefore.Size()
 	samples, present, err := EstimateAdmissionSamples(context.Background(), common)
 	if err != nil || !present {
 		t.Fatalf("samples=%#v present=%v err=%v", samples, present, err)
@@ -85,7 +83,11 @@ func TestEstimateAdmissionSamplesReadsRealProjection(t *testing.T) {
 			t.Fatalf("non-estimate row %q leaked through: %#v", excluded, samples)
 		}
 	}
-	if after := fileSize(t, r.ledger.projection); after != before {
+	infoAfter, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := infoAfter.Size(); after != before {
 		t.Fatalf("read grew runs.db: before=%d after=%d", before, after)
 	}
 }

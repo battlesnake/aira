@@ -30,20 +30,13 @@ func CanonicalVerb(verb string) string {
 	}
 }
 
-// Classify returns the canonical verb and its execution location. selector is
-// the show selector, or the gate subverb for gate operations.
+// Classify returns the canonical verb and its execution location.
 func Classify(verb, selector string) (string, Route) {
+	_ = selector
 	canonical := CanonicalVerb(verb)
-	operation := strings.ToLower(strings.TrimSpace(selector))
 	switch {
 	case canonical == "watch":
 		return canonical, RouteDaemon
-	case canonical == "show" && strings.HasPrefix(selector, "RUN-"):
-		return canonical, RouteClient
-	case canonical == "run" || strings.HasPrefix(canonical, "run-"):
-		return canonical, RouteClient
-	case canonical == "time":
-		return canonical, RouteClient
 	// AIRA-196 adds confine-log/confine-input to the client-routed confine family.
 	// Both reach the machine-wide detached-record store directly (the read half
 	// reaches no daemon at all, deliberately: AIRA-22 survivability), so neither
@@ -74,24 +67,14 @@ func Classify(verb, selector string) (string, Route) {
 	// sweep and stall every other session working that project.
 	case strings.HasPrefix(canonical, "worktree-"):
 		return canonical, RouteClient
-	case canonical == "gate" && (operation == "run" || operation == "canary-run"):
-		return canonical, RouteClient
 	default:
 		return canonical, RouteDaemon
 	}
 }
 
-// ClassifyRequest extracts the only operation-granular arguments used by the
-// routing decision.
+// ClassifyRequest classifies a transport-neutral dispatch request.
 func ClassifyRequest(req Request) (string, Route) {
-	selector := ""
-	canonical := CanonicalVerb(req.Verb)
-	if canonical == "show" {
-		selector, _ = req.Args["selector"].(string)
-	} else if canonical == "gate" {
-		selector, _ = req.Args["subverb"].(string)
-	}
-	return Classify(canonical, selector)
+	return Classify(req.Verb, "")
 }
 
 // RequiresGitContext reports whether this exact request creates an artefact
@@ -103,9 +86,6 @@ func RequiresGitContext(req Request) bool {
 	if !ok || !descriptor.GitContext {
 		return false
 	}
-	if canonical == "run" {
-		return !StoreFreeCarved(canonical, req.Args)
-	}
 	if canonical == "rant" {
 		operation, _ := req.Args["subverb"].(string)
 		operation = strings.ToLower(strings.TrimSpace(operation))
@@ -115,29 +95,14 @@ func RequiresGitContext(req Request) bool {
 }
 
 // StoreFreeCarved reports whether a canonical client-routed request can run
-// without touching the state store. Telemetry values, rather than key
-// presence, split run because CLI request construction includes empty keys.
+// without touching the state store.
 func StoreFreeCarved(verb string, args map[string]any) bool {
+	_ = args
 	canonical := CanonicalVerb(verb)
 	switch canonical {
-	case "run":
-		for _, name := range []string{"report", "tool", "usage", "provider"} {
-			value, present := args[name]
-			if !present || value == nil {
-				continue
-			}
-			text, ok := value.(string)
-			if !ok || strings.TrimSpace(text) != "" {
-				return false
-			}
-		}
-		return true
-	case "run-kill", "run-log", "run-input", "git", "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-session-tier",
+	case "git", "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-session-tier",
 		"confine-budget", "confine-dump", "confine-status", "confine-log", "confine-input", "drain", "eject":
 		return true
-	case "show":
-		selector, _ := args["selector"].(string)
-		return strings.HasPrefix(selector, "RUN-")
 	default:
 		return false
 	}

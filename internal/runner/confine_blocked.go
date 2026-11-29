@@ -31,6 +31,7 @@ const (
 	ConfineBlockedRAM           = "ram"
 	ConfineBlockedCeilingCut    = "ceiling-cut"
 	ConfineBlockedCPU           = "cpu"
+	ConfineBlockedFastFloor     = "fast-floor"
 	ConfineBlockedVRAM          = "vram"
 )
 

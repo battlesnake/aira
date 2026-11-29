@@ -394,11 +394,11 @@ func dialogInterior(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationSc
 // verifies: AIRA-342 item 2 — a verdict reply keeps its verdict and its code,
 // never "malformed"; a reply missing a field never has it made up.
 func TestPaletteResultKeepsVerdictsAndInventsNothing(t *testing.T) {
-	report, _ := json.Marshal(map[string]any{"Verdict": "unevaluated", "Code": "U_GATE_SET_EMPTY", "Results": []any{}})
+	report, _ := json.Marshal(map[string]any{"Verdict": "unevaluated", "Code": "U_CHECK_UNEVALUATED"})
 	verdict := classifyPaletteDispatch(paletteDispatchAttempt{Response: core.Response{OK: true, Code: "UNEVALUATED", RawData: report}})
 	head, _, _ := strings.Cut(verdict.Text, "\n")
 	if verdict.Outcome != paletteApplied || head != "VERDICT UNEVALUATED: the daemon could not establish a result, so it is not a pass." ||
-		!strings.Contains(verdict.Text, "Code: U_GATE_SET_EMPTY") {
+		!strings.Contains(verdict.Text, "Code: U_CHECK_UNEVALUATED") {
 		t.Fatalf("verdict reply = %#v", verdict)
 	}
 	if strings.Contains(verdict.Text, "malformed") || strings.Contains(verdict.Text, "APPLIED") {
@@ -409,36 +409,25 @@ func TestPaletteResultKeepsVerdictsAndInventsNothing(t *testing.T) {
 	// never says "not a fail".
 	mixed := store.CheckReport{Verdict: "fail", Unevaluated: true,
 		Findings:            []store.CheckFinding{{Code: "E_RELATION_CYCLE", Subject: "AIRA-1", Kind: "error"}},
-		UnevaluatedFindings: []store.CheckFinding{{Code: "U_GATE_RUN_MISSING", Subject: "AIRA-2", Kind: "unevaluated"}}}
+		UnevaluatedFindings: []store.CheckFinding{{Code: "U_TRACE_UNSCANNED", Subject: "AIRA-2", Kind: "unevaluated"}}}
 	mixedResult := classifyPaletteDispatch(paletteDispatchAttempt{Response: core.Response{OK: true, Code: "UNEVALUATED", Data: mixed}})
 	if mixedHead, _, _ := strings.Cut(mixedResult.Text, "\n"); mixedHead != "VERDICT UNEVALUATED: the result is a fail, and the daemon could not establish the rest." ||
 		strings.Contains(mixedResult.Text, "not a fail") || !strings.Contains(mixedResult.Text, "• AIRA-1: E_RELATION_CYCLE") {
 		t.Fatalf("a fail-plus-unevaluated report loses its fail:\n%s", mixedResult.Text)
 	}
 
-	// A verdict's reason sits in the report's nested results or findings: each
-	// is said, with only what it carries (no mismatch clause when none is set).
-	gateReport := store.GateCheckReport{Verdict: "unevaluated", Unevaluated: 2, Results: []store.GateCheckResult{
-		{GateID: "gate-a", Verdict: "unevaluated", Code: "U_GATE_PROOF_STALE", Mismatch: []string{"subject", "env"}},
-		{GateID: "gate-b", Verdict: "unevaluated", Code: "U_GATE_RUN_MISSING"},
-	}}
-	stale := classifyPaletteDispatch(paletteDispatchAttempt{Response: core.Response{OK: true, Code: "UNEVALUATED", Data: gateReport}})
-	for _, want := range []string{"• gate-a: unevaluated U_GATE_PROOF_STALE (does not match: subject, env)", "• gate-b: unevaluated U_GATE_RUN_MISSING\n"} {
-		if !strings.Contains(stale.Text+"\n", want) {
-			t.Fatalf("gate report text lacks %q:\n%s", want, stale.Text)
-		}
-	}
 	// Bounded: the verdict's reason comes before passes, at most five lines,
 	// then a count of the rest.
-	many := store.GateCheckReport{Verdict: "unevaluated", Unevaluated: 1, Passed: 6}
+	var entries []map[string]any
 	for index := range 6 {
-		many.Results = append(many.Results, store.GateCheckResult{GateID: "ok-" + strconv.Itoa(index), Verdict: "pass"})
+		entries = append(entries, map[string]any{"subject": "ok-" + strconv.Itoa(index), "verdict": "pass"})
 	}
-	many.Results = append(many.Results, store.GateCheckResult{GateID: "gate-z", Verdict: "unevaluated", Code: "U_GATE_PROOF_STALE", Mismatch: []string{"subject"}})
-	bounded := classifyPaletteDispatch(paletteDispatchAttempt{Response: core.Response{OK: true, Code: "UNEVALUATED", Data: many}})
+	entries = append(entries, map[string]any{"subject": "AIRA-9", "verdict": "unevaluated", "code": "U_TRACE_UNSCANNED"})
+	manyRaw, _ := json.Marshal(map[string]any{"verdict": "unevaluated", "unevaluated_findings": entries})
+	bounded := classifyPaletteDispatch(paletteDispatchAttempt{Response: core.Response{OK: true, Code: "UNEVALUATED", RawData: manyRaw}})
 	if lines := strings.Split(bounded.Text, "\n"); !strings.HasPrefix(bounded.Text, "VERDICT UNEVALUATED") || len(lines) != 7 ||
-		lines[1] != "• gate-z: unevaluated U_GATE_PROOF_STALE (does not match: subject)" || lines[6] != "• … and 2 more (d shows them)" {
-		t.Fatalf("a long gate report is not the reason first, five lines, then the count:\n%s", bounded.Text)
+		lines[1] != "• AIRA-9: unevaluated U_TRACE_UNSCANNED" || lines[6] != "• … and 2 more (d shows them)" {
+		t.Fatalf("a long check report is not the reason first, five lines, then the count:\n%s", bounded.Text)
 	}
 	check := store.CheckReport{Verdict: "fail", Findings: []store.CheckFinding{{Code: "E_RELATION_CYCLE", Subject: "AIRA-1", Message: "cycle through AIRA-2", Kind: "error"}},
 		Warnings: []store.CheckFinding{{Code: "E_COMPUTE_CONSERVATION", Subject: "AIRA-3", Kind: "warning"}}}

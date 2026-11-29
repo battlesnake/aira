@@ -6,13 +6,11 @@
       "AIRA"
     ],
     "test_reports": {},
-    "compute": {},
-    "commands": {}
+    "compute": {}
   },
   "lease": {
     "ttl_seconds": 900,
     "heartbeat_seconds": 30
   },
-  "run": {},
   "git": {}
 }

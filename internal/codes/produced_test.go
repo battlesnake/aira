@@ -62,10 +62,8 @@ var producedNotCatalogued = map[string]string{
 	"E_TUI_UNKNOWN":               tuiLocalVocabulary,
 	"E_TUI_DECODE":                tuiLocalVocabulary,
 	"E_TUI_EXECUTE_ARGV":          tuiLocalVocabulary,
-	"E_TUI_EXECUTE_PROTOCOL":      tuiLocalVocabulary,
 	"E_TUI_EXECUTE_ROUTE":         tuiLocalVocabulary,
 	"E_TUI_EXECUTE_SUSPEND":       tuiLocalVocabulary,
-	"E_TUI_EXECUTE_UNAVAILABLE":   tuiLocalVocabulary,
 	"E_TUI_INLINE_DESCRIPTOR":     tuiLocalVocabulary,
 	"E_TUI_INLINE_ENUM":           tuiLocalVocabulary,
 	"E_TUI_INLINE_FORM":           tuiLocalVocabulary,
@@ -87,8 +85,6 @@ var cataloguedNotProduced = map[string]string{
 	"E_RELATION_UNOBSERVABLE": "Consumed but not produced: five non-test sites in store match on it (check.go:330, check.go:584, relation_ready.go:350, :552, :727) and W_RELATION_UNOBSERVABLE is derived from it, but no site emits it. Its producer is gone while the guards remain.",
 	"E_TOKEN_WORKTREE":        "Registered with the lease-token family when domain failure codes were documented. No lease path emits it; a token bound to the wrong worktree fails as E_LEASE_TOKEN.",
 	"U_INSIGHT_UNEVALUATED":   "Registered ahead of its producer by the M15 insights design, which specifies it for a gauge value that cannot be established. The insight gauges do not raise it yet.",
-	"W_GATE_DISABLED":         "Designed by the M10 gates spec for gate.GateDefinition.Enabled. The field is still validated and digested but never read, so the warning is never raised; the simplification programme's candidate 43 proposes cutting the field and this code together.",
-	"W_GATE_PROOF_EXPIRING":   "Designed by the M10 gates spec alongside W_GATE_DISABLED as the soft proof-age warning. Gate evaluation reports proof age only through U_GATE_PROOF_STALE.",
 }
 
 // TestEveryProducedCodeIsCatalogued checks the produced -> catalogued
@@ -242,20 +238,10 @@ func TestRebucketedCodesFollowTheKindConvention(t *testing.T) {
 	want := map[string]int{
 		"E_ADMIT_SATURATED":           4,
 		"E_ADMIT_TOO_LARGE":           2,
-		"E_COMMAND_INVALID":           2,
 		"E_FINDING_INDEX_DIVERGENCE":  1,
 		"E_RELATION_INDEX_DIVERGENCE": 1,
-		"E_GATE_EXISTS":               1,
 		"E_RANT_REDACTED":             2,
 		"E_RANT_REDACTION_INCOMPLETE": 4,
-		"E_RUN_RECONCILE_REQUIRED":    4,
-		"E_RUN_TELEMETRY_CONFLICT":    1,
-		"E_RUN_USAGE_READ":            2,
-		// Not one of AIRA-87's eleven: AIRA-107 minted it when deciding
-		// E_COMMAND_INVALID's bucket, because that code had a second emitter
-		// (store.nextCommandNumbers) for which 2 would have been a misdiagnosis.
-		// Pinned here so the split cannot quietly collapse back.
-		"E_COMMAND_COUNTER_CORRUPT": 4,
 	}
 	for code, exit := range want {
 		catalogued, ok := ExitCodes[code]
@@ -277,16 +263,10 @@ func TestRebucketedCodesFollowTheKindConvention(t *testing.T) {
 	family := map[string]int{
 		"E_ADMIT_WAIT_TOO_LONG":     2, // E_ADMIT_TOO_LARGE is the same bad-request kind.
 		"E_DAEMON_BUSY":             4, // E_ADMIT_SATURATED is the same capacity-exhaustion kind.
-		"E_RELATION_EXISTS":         1, // E_GATE_EXISTS is the same already-exists state refusal.
-		"E_WRITE_CONFLICT":          1, // ...and E_RUN_TELEMETRY_CONFLICT is the same state conflict.
-		"E_RECONCILE_REQUIRED":      4, // E_RUN_RECONCILE_REQUIRED is its runner analogue.
-		"U_RUN_RECONCILE_REQUIRED":  3, // ...and the unevaluated twin stays at 3.
 		"E_RELATION_TARGET_MISSING": 1, // The index-divergence pair is this check-finding kind.
 		"E_DUPLICATE_ID":            1, // ...as is this one.
-		"E_RUN_ARGUMENT_INVALID":    2, // E_RUN_USAGE_READ shares its --usage wiring switch.
 		"E_RANT_INVALID":            2, // E_RANT_REDACTED is the same bad-request kind.
 		"E_RECEIPT_IO":              4, // E_RANT_REDACTION_INCOMPLETE is the same store-I/O kind.
-		"E_DB_CORRUPT":              4, // E_COMMAND_COUNTER_CORRUPT is the same store-integrity kind.
 	}
 	for code, exit := range family {
 		if got := ExitForCode(code); got != exit {
@@ -402,10 +382,8 @@ func TestStateConflictCodesExitOne(t *testing.T) {
 	// shape, and if one of them moves, the AIRA-125 reasoning stops holding.
 	family := map[string]int{
 		"E_RELATION_EXISTS":           1, // E_ALREADY_INITIALIZED is the same already-exists refusal.
-		"E_GATE_EXISTS":               1, // ...as is this one, which AIRA-107 argued the same way.
 		"E_PREFIX_OWNERSHIP_CONFLICT": 1, // ...and this one, raised by the same PreflightAdoption call.
 		"E_WRITE_CONFLICT":            1, // E_RANT_IDEMPOTENCY_CONFLICT is the same stored-state conflict.
-		"E_RUN_TELEMETRY_CONFLICT":    1, // ...as is this one, which named the rant code as the precedent it declined.
 		"E_COMPUTE_TURN_CONFLICT":     1, // AIRA-284: a retained turn-id row refuses a retry carrying different counters.
 	}
 	for code, exit := range family {
@@ -482,12 +460,9 @@ func TestNoWarningCodeIsRaisedAsAnError(t *testing.T) {
 	})
 }
 
-// The two shapes that put a code into Response.Code without ever building an
+// The shape that puts a code into Response.Code without ever building an
 // error. Named so a failure says which one the author reached for.
-const (
-	shapeHandlerDataCode  = "handlerData{Code: ...}"
-	shapeErrorCodesAppend = "an append onto RunRecord.ErrorCodes"
-)
+const shapeHandlerDataCode = "handlerData{Code: ...}"
 
 // directCodeSite is one place a whole code literal is handed to a field that
 // core.Do turns into Response.Code directly.
@@ -498,15 +473,7 @@ type directCodeSite struct {
 }
 
 // scanDirectResponseCodeLiterals finds every whole code literal written into
-// one of the two direct-to-Response.Code fields in a single file.
-//
-// It matches by AST shape and by name, deliberately, because that is all a
-// static scan in package codes can do: codes must not import core or runner,
-// and a type-checked scan would drag the whole module into this package's test
-// binary for no extra safety. The names are pinned by
-// TestNoWarningCodeIsAssignedAsADirectResponseCode's non-vacuity guard, which
-// fails if either shape stops matching anything at all — so a rename that
-// blinded this scan surfaces as a failing test rather than as silence.
+// the direct-to-Response.Code field in a single file.
 func scanDirectResponseCodeLiterals(fset *token.FileSet, file *ast.File) []directCodeSite {
 	var sites []directCodeSite
 	record := func(shape string, expr ast.Expr) {
@@ -521,26 +488,17 @@ func scanDirectResponseCodeLiterals(fset *token.FileSet, file *ast.File) []direc
 		sites = append(sites, directCodeSite{shape: shape, code: value, line: fset.Position(lit.Pos()).Line})
 	}
 	ast.Inspect(file, func(node ast.Node) bool {
-		switch typed := node.(type) {
-		case *ast.CompositeLit:
-			if !namesHandlerData(typed.Type) {
-				return true
+		typed, ok := node.(*ast.CompositeLit)
+		if !ok || !namesHandlerData(typed.Type) {
+			return true
+		}
+		for _, element := range typed.Elts {
+			kv, ok := element.(*ast.KeyValueExpr)
+			if !ok {
+				continue
 			}
-			for _, element := range typed.Elts {
-				kv, ok := element.(*ast.KeyValueExpr)
-				if !ok {
-					continue
-				}
-				if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Code" {
-					record(shapeHandlerDataCode, kv.Value)
-				}
-			}
-		case *ast.CallExpr:
-			if len(typed.Args) < 2 || !namesAppend(typed.Fun) || !namesErrorCodes(typed.Args[0]) {
-				return true
-			}
-			for _, arg := range typed.Args[1:] {
-				record(shapeErrorCodesAppend, arg)
+			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Code" {
+				record(shapeHandlerDataCode, kv.Value)
 			}
 		}
 		return true
@@ -558,32 +516,6 @@ func namesHandlerData(expr ast.Expr) bool {
 		return typed.Sel.Name == "handlerData"
 	case *ast.StarExpr:
 		return namesHandlerData(typed.X)
-	}
-	return false
-}
-
-// namesAppend matches the two ways the tree grows an ErrorCodes slice: the
-// builtin and runner's appendUnique helper.
-func namesAppend(expr ast.Expr) bool {
-	name := ""
-	switch typed := expr.(type) {
-	case *ast.Ident:
-		name = typed.Name
-	case *ast.SelectorExpr:
-		name = typed.Sel.Name
-	}
-	return name == "append" || name == "appendUnique"
-}
-
-// namesErrorCodes matches the slice being appended to, so appendUnique onto
-// TicketRecord.Warnings — a legitimate home for a bare W_ literal — is left
-// alone.
-func namesErrorCodes(expr ast.Expr) bool {
-	switch typed := expr.(type) {
-	case *ast.Ident:
-		return typed.Name == "ErrorCodes"
-	case *ast.SelectorExpr:
-		return typed.Sel.Name == "ErrorCodes"
 	}
 	return false
 }
@@ -669,14 +601,12 @@ func TestNoWarningCodeIsAssignedAsADirectResponseCode(t *testing.T) {
 			t.Errorf("%s:%d: %q is a warning code assigned as %s; core.Do turns that field straight into Response{OK: false, Code: %s} with Exit: codes.ExitForCode(%s), and every W_ code is catalogued to exit 0 — a failure reported as success. Neither store.ErrorCode nor TestNoWarningCodeIsRaisedAsAnError can see this path, which is why this check exists (AIRA-109)", rel, site.line, site.code, site.shape, site.code, site.code)
 		}
 	})
-	// Unevaluated is never a pass. Both shapes carry E_/U_ literals in the tree
-	// today, so a zero here means the matcher has gone stale — handlerData or
-	// appendUnique renamed, the walk broken — and the check has quietly become
-	// vacuous rather than satisfied.
-	for _, shape := range []string{shapeHandlerDataCode, shapeErrorCodesAppend} {
-		if seen[shape] == 0 {
-			t.Errorf("the scan matched no %s site anywhere in the tree; the shape matcher is stale, not the tree clean — re-point it at whatever the field or helper is called now", shape)
-		}
+	// Unevaluated is never a pass. handlerData{Code: ...} carries E_/U_ literals in
+	// the tree today, so a zero here means the matcher has gone stale — handlerData
+	// renamed, the walk broken — and the check has quietly become vacuous rather
+	// than satisfied.
+	if seen[shapeHandlerDataCode] == 0 {
+		t.Errorf("the scan matched no %s site anywhere in the tree; the shape matcher is stale, not the tree clean — re-point it at whatever the field is called now", shapeHandlerDataCode)
 	}
 }
 
@@ -694,40 +624,22 @@ func parsePlantedSource(t *testing.T, source string) (*token.FileSet, *ast.File)
 	return fset, file
 }
 
-// TestDirectResponseCodeScanCatchesBothBypassShapes plants a W_ literal in each
-// of the two shapes and proves the scan reports both. Without this the guard
+// TestDirectResponseCodeScanCatchesBypassShape plants a W_ literal in
+// handlerData{Code: ...} and proves the scan reports it. Without this the guard
 // above would pass on a clean tree whether or not it worked.
-func TestDirectResponseCodeScanCatchesBothBypassShapes(t *testing.T) {
+func TestDirectResponseCodeScanCatchesBypassShape(t *testing.T) {
 	fset, file := parsePlantedSource(t, `package planted
 
 func handler() (handlerData, error) {
 	return handlerData{Code: "W_PLANTED_HANDLER", Data: nil}, nil
-}
-
-func viaAppendUnique(record *RunRecord) {
-	record.ErrorCodes = appendUnique(record.ErrorCodes, "W_PLANTED_APPEND_UNIQUE")
-}
-
-func viaBuiltinAppend(record *RunRecord) {
-	record.ErrorCodes = append(record.ErrorCodes, "W_PLANTED_BUILTIN_APPEND")
 }
 `)
 	got := map[string]string{}
 	for _, site := range warningBypasses(scanDirectResponseCodeLiterals(fset, file)) {
 		got[site.code] = site.shape
 	}
-	want := map[string]string{
-		"W_PLANTED_HANDLER":        shapeHandlerDataCode,
-		"W_PLANTED_APPEND_UNIQUE":  shapeErrorCodesAppend,
-		"W_PLANTED_BUILTIN_APPEND": shapeErrorCodesAppend,
-	}
-	for code, shape := range want {
-		if got[code] != shape {
-			t.Errorf("planted %s went unflagged (or was flagged as %q, want %q); the bypass scan does not actually catch this shape", code, got[code], shape)
-		}
-	}
-	if len(got) != len(want) {
-		t.Errorf("scan reported %d warning bypasses, want %d: %v", len(got), len(want), got)
+	if len(got) != 1 || got["W_PLANTED_HANDLER"] != shapeHandlerDataCode {
+		t.Errorf("scan reported %v, want W_PLANTED_HANDLER -> %q", got, shapeHandlerDataCode)
 	}
 }
 
@@ -769,14 +681,13 @@ func findings(report *CheckReport, record *TicketRecord, row *ReadyRow, finding 
 func TestDirectResponseCodeScanSeesNonWarningCodesToo(t *testing.T) {
 	fset, file := parsePlantedSource(t, `package planted
 
-func handler(record *RunRecord) (handlerData, error) {
-	record.ErrorCodes = appendUnique(record.ErrorCodes, "U_RUN_EXIT_UNKNOWN")
-	return handlerData{Code: "E_RUN_FOREIGN_OWNER"}, nil
+func handler() (handlerData, error) {
+	return handlerData{Code: "U_TESTREPORT_INCOMPARABLE"}, nil
 }
 `)
 	sites := scanDirectResponseCodeLiterals(fset, file)
-	if len(sites) != 2 {
-		t.Fatalf("scan found %d sites, want 2: %+v", len(sites), sites)
+	if len(sites) != 1 {
+		t.Fatalf("scan found %d sites, want 1: %+v", len(sites), sites)
 	}
 	if bad := warningBypasses(sites); len(bad) != 0 {
 		t.Errorf("E_/U_ codes were reported as warning bypasses: %+v", bad)

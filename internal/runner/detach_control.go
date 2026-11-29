@@ -84,14 +84,11 @@ func consumeControlValue(path string, into any) error {
 	return nil
 }
 
-func writeDetachControl(outputDir string, req Request) (string, error) {
-	return writeControlValue(outputDir, "detach-*.ctrl", req)
-}
-
-func ConsumeDetachControl(path string) (Request, error) {
-	var req Request
-	if err := consumeControlValue(path, &req); err != nil {
-		return Request{}, err
+func syncDir(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
 	}
-	return req, nil
+	defer f.Close()
+	return f.Sync()
 }

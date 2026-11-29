@@ -171,30 +171,31 @@ func TestTooLargeRefusalAdviceIsCaseSplitByPopulation(t *testing.T) {
 
 	t.Run("the pinned arm asserts only the wire fact, never a cause", func(t *testing.T) {
 		// The daemon's ONLY fact here is the wire flag, and `pinned=true` reaches
-		// it with no operator flag on three live paths -- every `aira run`
-		// admission (which has no --memory-reserve flag at all), a `docker run
-		// --memory` limit charged onto an otherwise unpinned confine job, and
-		// `aira confine-reserve`'s default-sized per-test reservation. Asserting a
-		// confine flag as the CAUSE is the same fabrication the default arm's
-		// empty return exists to avoid (build review, Fable BLOCK).
+		// it with no operator flag on live paths -- a `docker run --memory` limit
+		// charged onto an otherwise unpinned confine job, `aira confine-reserve`'s
+		// default-sized per-test reservation, and any non-estimating client request.
+		// Asserting a confine flag as the CAUSE is the same fabrication the default
+		// arm's empty return exists to avoid (build review, Fable BLOCK).
 		advice := tooLargeRefusalAdvice("pinned:client")
 		for _, forbidden := range []string{
 			"you pinned this reserve yourself",
 			"you pinned",
 			"the reserve you pinned",
+			"aira run",
+			"run.memory_reserve",
 		} {
 			if strings.Contains(advice, forbidden) {
-				t.Fatalf("pinned advice %q asserts %q as the cause; the daemon establishes only that the reserve arrived pinned, not who pinned it or with what", advice, forbidden)
+				t.Fatalf("pinned advice %q carries forbidden wording %q", advice, forbidden)
 			}
 		}
 		// The origins must appear as POSSIBILITIES, hedged, and must include the
-		// two non-flag ones the wire flag actually carries.
+		// non-flag ones the wire flag actually carries alongside --memory-reserve.
 		for _, want := range []string{
 			"which pin is not established here",
 			"it may be a --memory-reserve",
 			"docker run --memory",
-			"aira run",
-			"run.memory_reserve",
+			"aira confine-reserve",
+			"a --memory-reserve of at most cap_minus_headroom",
 		} {
 			if !strings.Contains(advice, want) {
 				t.Fatalf("pinned advice %q omits %q; the operator is left unable to find the pin AIRA cannot name", advice, want)

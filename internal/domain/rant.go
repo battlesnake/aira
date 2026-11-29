@@ -40,10 +40,8 @@ const (
 type RantRefKind string
 
 const (
-	RantRefRun     RantRefKind = "run"
 	RantRefTicket  RantRefKind = "ticket"
 	RantRefFinding RantRefKind = "finding"
-	RantRefGate    RantRefKind = "gate"
 )
 
 type RantOutcome string
@@ -248,7 +246,6 @@ func (rant Rant) Summary() RantSummary {
 
 var rantTagBreaks = regexp.MustCompile(`[^a-z0-9]+`)
 var rantIDPattern = regexp.MustCompile(`^RANT-[1-9][0-9]*$`)
-var gateRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var findingRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
 
 // NormaliseRantTag canonicalises a tag exactly as capture does (lowercase,
@@ -321,10 +318,6 @@ func (input RantInput) Normalised() (RantInput, error) {
 
 func (ref RantRef) Validate() error {
 	switch ref.Kind {
-	case RantRefRun:
-		if !regexp.MustCompile(`^RUN-[1-9][0-9]*$`).MatchString(ref.ID) {
-			return errors.New(CodeRantRefInvalid + ": run reference is invalid")
-		}
 	case RantRefTicket:
 		if ValidateID(ref.ID) != nil {
 			return errors.New(CodeRantRefInvalid + ": ticket reference is invalid")
@@ -332,10 +325,6 @@ func (ref RantRef) Validate() error {
 	case RantRefFinding:
 		if !findingRefPattern.MatchString(ref.ID) {
 			return errors.New(CodeRantRefInvalid + ": finding reference is invalid")
-		}
-	case RantRefGate:
-		if !gateRefPattern.MatchString(ref.ID) {
-			return errors.New(CodeRantRefInvalid + ": gate reference is invalid")
 		}
 	default:
 		return errors.New(CodeRantRefInvalid + ": reference kind is invalid")

@@ -259,7 +259,9 @@ type ConfineStatus struct {
 	Name string `json:"name,omitempty"`
 	// Owner is the normalised owner (AIRA-281), set beside Name once identity is
 	// validated; it exists for the --summary-file line and is not on the trailer.
-	Owner string `json:"owner,omitempty"`
+	Owner            string           `json:"owner,omitempty"`
+	CommandKey       string           `json:"command_key,omitempty"`
+	CommandKeySource CommandKeySource `json:"command_key_source,omitempty"`
 	// Containment is AIRA-121's kind-of-containment facet. Always rendered on
 	// the trailer (see FormatConfineStatus); empty reads as unevaluated, never
 	// as enforced.
@@ -331,9 +333,13 @@ type ConfineStatus struct {
 	// discipline as every other optional facet on this struct. Named to
 	// mirror RunRecord's existing CPUUser/CPUSys rather than inventing a
 	// single combined usage field.
-	PeakRSS *int64 `json:"peak_rss,omitempty"`
-	CPUUser *int64 `json:"cpu_user,omitempty"`
-	CPUSys  *int64 `json:"cpu_sys,omitempty"`
+	PeakRSS       *int64 `json:"peak_rss,omitempty"`
+	AnonPeakBytes *int64 `json:"anon_peak_bytes,omitempty"`
+	CPUUser       *int64 `json:"cpu_user,omitempty"`
+	CPUSys        *int64 `json:"cpu_sys,omitempty"`
+	CPUUserUsec   *int64 `json:"-"`
+	CPUSystemUsec *int64 `json:"-"`
+	OOMKilled     bool   `json:"oom_killed,omitempty"`
 	// AIRA-281. WallUS is the job's wall time in microseconds, from the release
 	// write (the instant the setup shim may exec the target) to the return of
 	// cmd.Wait(). It therefore excludes the admission wait and the setup handshake.
@@ -651,6 +657,9 @@ type ConfineRequest struct {
 	ExclusiveReason string
 	ScopeMemoryMax  int64
 	ScopeMemoryHigh int64
+	CPUs            int64
+	CPUSet          bool
+	NoCPUEnv        bool
 	// AIRA-268. VRAMBytes is the GPU-memory the job declares it needs (0 = not a
 	// GPU job, ungated). The daemon gates admission on it as a third conjunctive
 	// resource dimension; no GPU limit is ever written (there is no VRAM cgroup) —
@@ -680,6 +689,11 @@ type ConfineRequest struct {
 	Stdout            io.Writer `json:"-"`
 	Stderr            io.Writer `json:"-"`
 	SelfPath          string
+	Cwd               string
+	Label             string
+	Ticket            string
+	Phase             string
+	Quiet             bool
 	ResourceSignature string
 	// DetachStateDir is the durable record-store root a detached launch writes
 	// under (AIRA-22). The runner never derives it: internal/runner must not
@@ -718,7 +732,8 @@ type ConfineRequest struct {
 	// confineWithDeps additionally binds it to the request with
 	// bindConfineScopeID, because the scope-id grammar alone happily accepts an
 	// id naming a foreign pid, owner, or delegate class.
-	presetScopeID string
+	presetScopeID      string
+	repoIdentityCached string
 
 	// discountable (AIRA-324) is decided by the real-cgroup launch path only
 	// (confineReserveDiscountable) and transcribed by admitConfine onto the admit

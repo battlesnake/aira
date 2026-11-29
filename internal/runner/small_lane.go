@@ -16,8 +16,9 @@ const (
 	SmallLaneOff = "off"
 	// SmallLaneInstallDefault and SmallLaneJobMaxInstallDefault are what `aira
 	// install` renders when neither the flag nor an installed value says
-	// otherwise. The daemon's raw default (no variable set) is off.
-	SmallLaneInstallDefault       = "8G"
+	// otherwise, and what smallLaneConfigFromEnv() uses when AIRA_DAEMON_SMALL_LANE
+	// is unset (AIRA-385).
+	SmallLaneInstallDefault       = "4G"
 	SmallLaneJobMaxInstallDefault = "1G"
 	// SmallLaneJobMaxDefaultBytes is the job maximum when the lane is on and
 	// AIRA_DAEMON_SMALL_LANE_JOB_MAX is unset.

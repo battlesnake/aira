@@ -401,6 +401,15 @@ func TestS5NoCPUMaxReferenceInSource(t *testing.T) {
 				return readErr
 			}
 			if strings.Contains(string(data), `"cpu.max"`) {
+				// AIRA-386: internal/daemon/shim.go reads ancestor container cgroup
+				// cpu.max quotas read-only to size ci-shim physical cores; it never
+				// writes cpu.max. Every other production file remains forbidden from
+				// referencing "cpu.max".
+				if filepath.Clean(path) == filepath.Clean("../daemon/shim.go") &&
+					!strings.Contains(string(data), "WriteFile") &&
+					!strings.Contains(string(data), "OpenFile") {
+					return nil
+				}
 				offenders = append(offenders, path)
 			}
 			return nil

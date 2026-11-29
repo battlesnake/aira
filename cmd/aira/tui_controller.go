@@ -195,7 +195,6 @@ type tuiState struct {
 	ExecuteConfirm        *executeLaunch
 	ExecuteRunning        bool
 	ExecuteError          string
-	DetachedReport        string
 	ShuttingDown          bool
 	ReconnectAttempt      int
 	// ConfineOwner is the caller identity a confine WRITE from this face (today
@@ -262,7 +261,6 @@ const (
 	cmdReconnect
 	cmdQuit
 	cmdPalette             // executor-only; never emitted by a controller transition
-	cmdExecuteDetached     // executor-only; never emitted by a controller transition
 	cmdBoardSearch         // AIRA-252: dispatch a `grep` content search for the board
 	cmdBoardGet            // AIRA-252: dispatch a `show` probe to resolve an id-shaped query
 	cmdBoardDetailDebounce // AIRA-254: arm the info-pane detail-fetch debounce
@@ -278,7 +276,6 @@ type tuiCmd struct {
 	Backoff     time.Duration
 	DetailID    string
 	Palette     *core.Request
-	Execute     *executeLaunch
 	Search      string // AIRA-252: the raw board search query for cmdBoardSearch
 	TranslateID string // AIRA-257: the ticket id to translate for cmdBoardTranslate
 }

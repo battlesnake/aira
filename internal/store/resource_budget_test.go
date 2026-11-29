@@ -1,9 +1,12 @@
 package store
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
+
+	"aira/internal/runner"
 )
 
 func resourceBudgetTestTime() time.Time {
@@ -358,5 +361,81 @@ func TestResourceBudgetGaugeWritesNothing(t *testing.T) {
 	}
 	if !strings.Contains(result.Universe.Scope, "machine-wide") || !strings.Contains(result.Universe.Scope, "cross-project") {
 		t.Fatalf("the gauge must disclose its machine-wide, cross-project universe: %q", result.Universe.Scope)
+	}
+}
+
+// verifies: AIRA-384 — computeResourceBudget works on daemon scopes (s.owner == nil,
+// s.db != nil) scoped to the 16-hex repo ID, and ClassifyResourceBudget uses
+// GrowByAnonMargin (1.20x, 64 MiB floor, f=120) when the winning clean sample came
+// from AnonPeak.
+func TestResourceBudgetDaemonScopeRepoPartitionAndAnonMargin(t *testing.T) {
+	db := openConfineHistoryTestDB(t)
+	ctx := context.Background()
+	base := resourceBudgetTestTime()
+	repoA := "0123456789abcdef"
+	repoB := "fedcba9876543210"
+
+	// Seed repoA with 3 over-provisioned anon samples (200 MiB anon, 1 GiB peak_rss, 2 GiB cap).
+	// Seed repoB with 3 under-provisioned samples for a different command ("cargo\x00test").
+	for i := 0; i < 3; i++ {
+		peakA, anonA, capA := int64(1<<30), int64(200<<20), int64(2<<30)
+		if err := db.RecordConfinePeak(ctx, ResourcePeakObservation{
+			Kind: ResourcePeakKindConfine, Repo: repoA, Signature: "pytest",
+			Peak: &peakA, AnonPeak: &anonA, Budget: &capA, BudgetBasis: "cap:operator:--memory-reserve",
+			At: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		peakB, anonB, capB := int64(3<<30), int64(3<<30), int64(1<<30)
+		if err := db.RecordConfinePeak(ctx, ResourcePeakObservation{
+			Kind: ResourcePeakKindConfine, Repo: repoB, Signature: "cargo\x00test",
+			Peak: &peakB, AnonPeak: &anonB, Budget: &capB, BudgetBasis: "cap:operator:--memory-reserve",
+			At: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Daemon scope has owner == nil and 64-hex projectID starting with repoA.
+	daemonScope := &Store{
+		db:        db.db,
+		owner:     nil,
+		projectID: repoA + strings.Repeat("0", 48),
+		clock:     systemClock{},
+	}
+	res, err := ComputeGauge(daemonScope, resourceBudgetName)
+	if err != nil {
+		t.Fatalf("ComputeGauge on daemon scope: %v", err)
+	}
+	if res.Unevaluated || res.Universe.Count != 1 {
+		t.Fatalf("daemon scope gauge = %+v, want evaluated with 1 repoA subject", res)
+	}
+	if _, leaked := res.Breakdown["confine / cargo test"]; leaked {
+		t.Fatalf("repoB subject leaked into repoA daemon scope breakdown: %+v", res.Breakdown)
+	}
+	pytestCell, ok := res.Breakdown["confine / pytest"]
+	if !ok || pytestCell.Direction != ResourceBudgetOverProvisioned {
+		t.Fatalf("missing or wrong repoA breakdown cell: %+v", res.Breakdown)
+	}
+	wantAnonLower := runner.GrowByAnonMargin(200 << 20)
+	if got := pytestCell.Fields["recommended"].Value; got != wantAnonLower {
+		t.Fatalf("anon over-provisioned recommended = %v, want %d (1.20x anon)", got, wantAnonLower)
+	}
+	if recText, _ := pytestCell.Fields["recommendation"].Value.(string); !strings.Contains(recText, "f=120") {
+		t.Fatalf("expected f=120 in anon recommendation text, got %q", recText)
+	}
+
+	// Also verify tiny anon sample (10 MiB anon vs 5 MiB cap) raises to 64 MiB floor with f=120.
+	tinyAnon, tinyPeak, tinyCap := int64(10<<20), int64(12<<20), int64(5<<20)
+	verdictTiny := ClassifyResourceBudget(ResourceBudgetSubjectRows{
+		Kind: ResourcePeakKindConfine, Repo: repoA, Signature: "tiny",
+		Samples: []ResourceBudgetSample{
+			{Peak: &tinyPeak, AnonPeak: &tinyAnon, Budget: &tinyCap, BudgetBasis: "cap:operator:--memory-reserve"},
+			{Peak: &tinyPeak, AnonPeak: &tinyAnon, Budget: &tinyCap, BudgetBasis: "cap:operator:--memory-reserve"},
+			{Peak: &tinyPeak, AnonPeak: &tinyAnon, Budget: &tinyCap, BudgetBasis: "cap:operator:--memory-reserve"},
+		},
+	}, nil)
+	if verdictTiny.Direction != ResourceBudgetUnderProvisioned || verdictTiny.RecommendedBudget == nil || *verdictTiny.RecommendedBudget != 64<<20 || !strings.Contains(verdictTiny.Recommendation, "f=120") {
+		t.Fatalf("tiny anon under-provisioned verdict = %+v, want 64 MiB floor with f=120", verdictTiny)
 	}
 }

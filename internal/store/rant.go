@@ -11,7 +11,6 @@ import (
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
-	"aira/internal/runner"
 )
 
 const rantLoopLimit = 5
@@ -653,14 +652,6 @@ func (s *Store) validateRantRefConn(ctx context.Context, conn *sql.Conn, ref dom
 		err = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tickets WHERE project_id=? AND id=?)`, s.projectID, ref.ID).Scan(&exists)
 	case domain.RantRefFinding:
 		err = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM findings WHERE project_id=? AND finding_key=?)`, s.projectID, ref.ID).Scan(&exists)
-	case domain.RantRefGate:
-		err = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM gates WHERE project_id=? AND gate_id=?)`, s.projectID, ref.ID).Scan(&exists)
-	case domain.RantRefRun:
-		var found bool
-		found, err = runner.HasRun(s.commonDir, ref.ID)
-		if found {
-			exists = 1
-		}
 	}
 	if err != nil {
 		return err

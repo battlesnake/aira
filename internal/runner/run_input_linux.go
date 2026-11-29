@@ -18,31 +18,6 @@ const (
 	runInputBusyRetryBackoff = 10 * time.Millisecond
 )
 
-func (r *Runner) Input(ctx context.Context, request RunInputRequest) (*RunInputResult, error) {
-	record, err := r.Get(request.RunID)
-	if err != nil {
-		return nil, err
-	}
-	path, err := classifyRunInputRecord(*record)
-	if err != nil {
-		return nil, err
-	}
-	// The connect+HELLO handshake is retried ONLY on E_RUN_INPUT_BUSY: a BUSY
-	// refusal happens before any DATA is sent (zero bytes committed), so retrying
-	// is safe (no duplication, unlike a mid-stream stream), and the single-writer
-	// slot is released asynchronously by the previous handler — so a fast
-	// sequential reconnect can transiently race it. A genuinely busy run keeps
-	// returning BUSY and is reported honestly after the bounded budget.
-	conn, err := dialRunInput(ctx, path, r.owner, request.Steal, r.inputDialFn)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-
-	accepted, closed, streamErr := streamRunInput(conn, request.Reader, request.Close)
-	return &RunInputResult{RunID: request.RunID, Accepted: accepted, Closed: closed}, streamErr
-}
-
 // streamRunInput writes a caller's bytes onto an already-handshaken connection
 // and, if asked, closes the child's stdin. It is deliberately free of any run or
 // confine identity: `run-input` and `confine-input` speak the SAME framed

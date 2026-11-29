@@ -18,24 +18,22 @@ import (
 	"aira/internal/testdeadline"
 )
 
-func runInputConnectRecord(t *testing.T, r *Runner) {
-	t.Helper()
-	appendRunEvent(t, r, "running", RunRecord{
-		SchemaVersion: ledgerSchema, ID: "RUN-1", Status: StatusRunning, Detached: true,
-		StdinConnect: true, InputSocket: "/run-input-seam.sock", Owner: r.owner,
-	})
+func dialAndStreamRunInputForTest(ctx context.Context, owner string, steal bool, dialFn func(context.Context, string) (net.Conn, error), reader io.Reader, closeStdin bool) (int64, bool, error) {
+	conn, err := dialRunInput(ctx, "/run-input-seam.sock", owner, steal, dialFn)
+	if err != nil {
+		return 0, false, err
+	}
+	defer conn.Close()
+	return streamRunInput(conn, reader, closeStdin)
 }
 
 // TestRunInputClientRetriesTransientBusyOnceWithoutResending proves a transient
 // BUSY (a racing slot release) is retried and succeeds WITHOUT resending data:
 // the first HELLO is answered BUSY, the second is served fully (Sol build r1 P2).
 func TestRunInputClientRetriesTransientBusyOnceWithoutResending(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
 	var attempts atomic.Int32
 	var attempt1SawData atomic.Bool
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		attempt := attempts.Add(1)
 		go func() {
@@ -45,9 +43,6 @@ func TestRunInputClientRetriesTransientBusyOnceWithoutResending(t *testing.T) {
 			}
 			if attempt == 1 {
 				_ = writeRunInputError(server, "E_RUN_INPUT_BUSY", 0, "busy")
-				// A correct client sends NO DATA on a BUSY-refused attempt — it
-				// closes and retries. Record any frame that arrives here to catch a
-				// client that wrongly streamed before the HELLO ACK (Sol build confirm).
 				_ = server.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 				if op, _, err := readRunInputFrame(server); err == nil && op == runInputOpData {
 					attempt1SawData.Store(true)
@@ -73,9 +68,9 @@ func TestRunInputClientRetriesTransientBusyOnceWithoutResending(t *testing.T) {
 		}()
 		return client, nil
 	}
-	res, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("hello")), Close: true})
-	if err != nil || res.Accepted != 5 || !res.Closed || attempts.Load() != 2 {
-		t.Fatalf("res=%+v err=%v attempts=%d", res, err, attempts.Load())
+	accepted, closed, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("hello")), true)
+	if err != nil || accepted != 5 || !closed || attempts.Load() != 2 {
+		t.Fatalf("accepted=%d closed=%v err=%v attempts=%d", accepted, closed, err, attempts.Load())
 	}
 	if attempt1SawData.Load() {
 		t.Fatal("client sent DATA on the BUSY-refused first attempt (would duplicate on retry)")
@@ -85,18 +80,10 @@ func TestRunInputClientRetriesTransientBusyOnceWithoutResending(t *testing.T) {
 // TestRunInputClientGenuineBusyTerminatesAtBudget proves a persistently busy run
 // is reported honestly after the bounded retry budget, not looped forever.
 func TestRunInputClientGenuineBusyTerminatesAtBudget(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	// FREEZE the injectable clock: the budget must use REAL monotonic time, so a
-	// frozen r.now must NOT loop the retry forever. An impl that derived the budget
-	// from r.now would hang here (test timeout) — the discriminator (Sol build confirm).
-	frozen := time.Now()
-	r.now = func() time.Time { return frozen }
-	runInputConnectRecord(t, r)
 	start := time.Now()
 	var lastDialNanos atomic.Int64
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
-		lastDialNanos.Store(int64(time.Since(start))) // monotonic elapsed, not wall-clock UnixNano
+	dialFn := func(context.Context, string) (net.Conn, error) {
+		lastDialNanos.Store(int64(time.Since(start)))
 		client, server := net.Pipe()
 		go func() {
 			defer server.Close()
@@ -107,7 +94,7 @@ func TestRunInputClientGenuineBusyTerminatesAtBudget(t *testing.T) {
 		}()
 		return client, nil
 	}
-	_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
+	_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 	var inputErr *RunInputError
 	if !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_BUSY" {
 		t.Fatalf("genuine busy err=%v", err)
@@ -115,45 +102,27 @@ func TestRunInputClientGenuineBusyTerminatesAtBudget(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < runInputBusyRetryBudget || testdeadline.Exceeded(elapsed, 3*time.Second) {
 		t.Fatalf("busy budget elapsed=%v (want ~%v, bounded)", elapsed, runInputBusyRetryBudget)
 	}
-	// No dial may begin at or after the budget deadline (a 50ms tolerance covers
-	// the top-of-loop gate's own scheduling).
 	if lastDial := time.Duration(lastDialNanos.Load()); lastDial >= runInputBusyRetryBudget+50*time.Millisecond {
 		t.Fatalf("a dial began %v after start, past the %v budget", lastDial, runInputBusyRetryBudget)
 	}
 }
 
-// TestRunInputClientSilentServerHandshakeDeadlineFires proves the per-attempt
-// handshake deadline bounds a silent peer (accepts + reads HELLO, never replies):
-// the client returns in bounded time rather than hanging forever (Sol build confirm).
-//
-// AIRA-174 changed the code this reports, not the property it pins. A peer that
-// never answers the HELLO has taken no DATA frame, so the committed count is known
-// to be 0 and E_RUN_INPUT_OUTCOME_UNKNOWN — the delivery ambiguity of bytes that
-// may or may not have landed — was a fabricated unknown here too. It is now
-// E_RUN_INPUT_UNREACHABLE (exit 4, "dead/gone", suggest reconcile) like every other
-// HELLO-time failure that produced no frame. The deadline-fires assertions below
-// are unchanged, so this still fails if the timeout stops firing.
 func TestRunInputClientSilentServerHandshakeDeadlineFires(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go func() {
 			defer server.Close()
-			_, _, _ = readRunInputFrame(server) // read HELLO, then stay silent (no reply)
-			_, _, _ = readRunInputFrame(server) // blocks silently; unblocks + exits when the client closes
+			_, _, _ = readRunInputFrame(server)
+			_, _, _ = readRunInputFrame(server)
 		}()
 		return client, nil
 	}
 	start := time.Now()
-	_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
+	_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 	var inputErr *RunInputError
 	if !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_UNREACHABLE" || inputErr.Committed != 0 {
 		t.Fatalf("silent server err=%v (want a bounded E_RUN_INPUT_UNREACHABLE committed=0)", err)
 	}
-	// The deadline must actually FIRE: elapsed is at least the handshake timeout
-	// (an immediate unrelated error would fail this lower bound) and bounded above.
 	elapsed := time.Since(start)
 	if elapsed < runInputHandshakeTimeout-200*time.Millisecond || testdeadline.Exceeded(elapsed, runInputHandshakeTimeout+2*time.Second) {
 		t.Fatalf("handshake deadline elapsed=%v (want ~%v)", elapsed, runInputHandshakeTimeout)
@@ -163,11 +132,8 @@ func TestRunInputClientSilentServerHandshakeDeadlineFires(t *testing.T) {
 // TestRunInputClientNonBusyHelloErrorNotRetried proves ONLY BUSY is retried: a
 // FOREIGN_OWNER HELLO refusal returns immediately after a single attempt.
 func TestRunInputClientNonBusyHelloErrorNotRetried(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
 	var attempts atomic.Int32
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		attempts.Add(1)
 		go func() {
@@ -179,7 +145,7 @@ func TestRunInputClientNonBusyHelloErrorNotRetried(t *testing.T) {
 		}()
 		return client, nil
 	}
-	_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
+	_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 	var inputErr *RunInputError
 	if !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_FOREIGN_OWNER" || attempts.Load() != 1 {
 		t.Fatalf("non-BUSY HELLO error err=%v attempts=%d (want single attempt)", err, attempts.Load())
@@ -187,11 +153,9 @@ func TestRunInputClientNonBusyHelloErrorNotRetried(t *testing.T) {
 }
 
 func TestRunInputClientDroppedBeforeFinalACKIsOutcomeUnknownWithoutRetry(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	appendRunEvent(t, r, "running", RunRecord{SchemaVersion: ledgerSchema, ID: "RUN-1", Owner: r.owner, Status: StatusRunning, StdinConnect: true, InputSocket: "/injected"})
 	client, server := net.Pipe()
 	dials := 0
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		dials++
 		return &closeAllWriteConn{Conn: client}, nil
 	}
@@ -205,63 +169,34 @@ func TestRunInputClientDroppedBeforeFinalACKIsOutcomeUnknownWithoutRetry(t *test
 		_ = writeRunInputFrame(server, runInputOpAck, encodeRunInputAck(int64(len(payload))))
 		_, _, _ = readRunInputFrame(server)
 	}()
-	result, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("once"))})
+	accepted, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("once")), false)
 	var inputErr *RunInputError
-	if result == nil || result.Accepted != 4 || !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_OUTCOME_UNKNOWN" || inputErr.Committed != 4 || dials != 1 {
-		t.Fatalf("result=%+v err=%v dials=%d", result, err, dials)
+	if accepted != 4 || !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_OUTCOME_UNKNOWN" || inputErr.Committed != 4 || dials != 1 {
+		t.Fatalf("accepted=%d err=%v dials=%d", accepted, err, dials)
 	}
 	if got := <-received; !bytes.Equal(got, []byte("once")) {
 		t.Fatalf("received=%q", got)
 	}
 }
 
-func TestRunInputClientClassifiesDiscoveryBeforeDial(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	appendRunEvent(t, r, "starting", RunRecord{SchemaVersion: ledgerSchema, ID: "RUN-1", Status: StatusStarting, StdinConnect: true})
-	appendRunEvent(t, r, "starting", RunRecord{SchemaVersion: ledgerSchema, ID: "RUN-2", Status: StatusStarting, StdinConnect: true})
-	appendRunEvent(t, r, "terminal", RunRecord{SchemaVersion: ledgerSchema, ID: "RUN-2", Status: StatusExited, StdinConnect: true, InputSocket: "/must-not-dial"})
-	appendRunEvent(t, r, "starting", RunRecord{SchemaVersion: ledgerSchema, ID: "RUN-3", Status: StatusRunning})
-	dials := 0
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
-		dials++
-		return nil, errors.New("dial must not run")
-	}
-	for id, code := range map[string]string{
-		"RUN-1": "E_RUN_INPUT_NOT_READY",
-		"RUN-2": "E_RUN_INPUT_CLOSED",
-		"RUN-3": "E_RUN_INPUT_UNAVAILABLE",
-	} {
-		_, err := r.Input(context.Background(), RunInputRequest{RunID: id, Close: true})
-		var inputErr *RunInputError
-		if !errors.As(err, &inputErr) || inputErr.Code != code {
-			t.Fatalf("%s error=%v want=%s", id, err, code)
-		}
-	}
-	if dials != 0 {
-		t.Fatalf("discovery classifications dialled %d times", dials)
-	}
-}
-
 func TestRunInputClientReportsDeterminatePartialCommittedCount(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	appendRunEvent(t, r, "running", RunRecord{SchemaVersion: ledgerSchema, ID: "RUN-1", Owner: r.owner, Status: StatusRunning, StdinConnect: true, InputSocket: "/injected"})
 	inputR, inputW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer inputR.Close()
 	defer inputW.Close()
-	plane := &runInputPlane{inputW: inputW, owner: r.owner, peerUID: func(net.Conn) (int, error) { return os.Geteuid(), nil }}
+	plane := &runInputPlane{inputW: inputW, owner: "owner", peerUID: func(net.Conn) (int, error) { return os.Geteuid(), nil }}
 	plane.state.Store(1)
 	client, server := net.Pipe()
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }
+	dialFn := func(context.Context, string) (net.Conn, error) { return client, nil }
 	go plane.handle(server)
 	go func() {
 		_, _ = io.CopyN(io.Discard, inputR, 4096)
 		_ = inputR.Close()
 	}()
 	payload := make([]byte, MaxRunInputFrameBytes)
-	_, err = r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader(payload)})
+	_, _, err = dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader(payload), false)
 	var inputErr *RunInputError
 	if !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_PARTIAL" || inputErr.Committed <= 0 || inputErr.Committed >= int64(len(payload)) {
 		t.Fatalf("partial error=%v", err)

@@ -1,16 +1,18 @@
 package store
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"aira/internal/domain"
-	"aira/internal/gate"
 )
 
 type parsedTestReport struct {
@@ -18,8 +20,63 @@ type parsedTestReport struct {
 	Complete bool
 }
 
+// GoTestEvent is the strict line-level event shape used by the test-report
+// ingester for go test -json streams.
+type GoTestEvent struct {
+	Time    string  `json:"Time,omitempty"`
+	Action  string  `json:"Action"`
+	Package string  `json:"Package"`
+	Test    string  `json:"Test,omitempty"`
+	Elapsed float64 `json:"Elapsed,omitempty"`
+	Output  string  `json:"Output,omitempty"`
+}
+
+// DecodeGoTestJSONEvents decodes the strict JSONL envelope and event
+// vocabulary. It intentionally does not decide whether an otherwise valid
+// stream is complete; callers apply their own terminal-state policy.
+func DecodeGoTestJSONEvents(data []byte) ([]GoTestEvent, error) {
+	if !utf8.Valid(data) {
+		return nil, errors.New("parser malformed: output is not UTF-8")
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	var events []GoTestEvent
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			return nil, errors.New("parser malformed: blank event line")
+		}
+		var event GoTestEvent
+		decoder := json.NewDecoder(bytes.NewReader(line))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&event); err != nil || event.Action == "" || event.Package == "" {
+			return nil, errors.New("parser malformed: malformed event")
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			return nil, errors.New("parser malformed: multiple JSON values")
+		}
+		if event.Test != "" && (event.Action == "start" || event.Action == "package-terminal") {
+			return nil, errors.New("parser malformed: package event has test")
+		}
+		switch event.Action {
+		case "start", "run", "pause", "cont", "output", "bench", "pass", "fail", "skip":
+		default:
+			return nil, fmt.Errorf("parser malformed: unknown action %q", event.Action)
+		}
+		events = append(events, event)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, errors.New("parser malformed: partial or oversized final line")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("parser malformed: empty stream")
+	}
+	return events, nil
+}
+
 func parseGoTestJSON(data []byte) (parsedTestReport, error) {
-	events, err := gate.DecodeGoTestJSONEvents(data)
+	events, err := DecodeGoTestJSONEvents(data)
 	if err != nil {
 		return parsedTestReport{}, errors.New("E_TESTREPORT_INVALID: " + err.Error())
 	}

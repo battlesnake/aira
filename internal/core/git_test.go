@@ -62,7 +62,7 @@ func TestGitDispatchMapsStructuredSentinelData(t *testing.T) {
 func TestGitFaceWiresLiveSinksAndJSONStyleSuppressesThem(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	fake := &fakeGitOps{result: &gitremote.Result{Op: "fetch", Auth: "ssh", ExitCode: 0}}
-	dispatcher := NewWithRunnerFace(nil, nil, nil, FaceOutput{Stdout: &stdout, Stderr: &stderr, Live: true}).WithGitOps(fake)
+	dispatcher := NewWithFace(nil, nil, FaceOutput{Stdout: &stdout, Stderr: &stderr, Live: true}).WithGitOps(fake)
 	if response := dispatcher.Do(context.Background(), Request{Verb: "git", Args: map[string]any{"subverb": "fetch"}}); !response.OK {
 		t.Fatal(response)
 	}
@@ -71,7 +71,7 @@ func TestGitFaceWiresLiveSinksAndJSONStyleSuppressesThem(t *testing.T) {
 	}
 
 	fake.request = gitremote.Request{}
-	dispatcher = NewWithRunnerFace(nil, nil, nil, FaceOutput{Stdout: &stdout, Stderr: &stderr}).WithGitOps(fake)
+	dispatcher = NewWithFace(nil, nil, FaceOutput{Stdout: &stdout, Stderr: &stderr}).WithGitOps(fake)
 	if response := dispatcher.Do(context.Background(), Request{Verb: "git", Args: map[string]any{"subverb": "fetch"}}); !response.OK {
 		t.Fatal(response)
 	}

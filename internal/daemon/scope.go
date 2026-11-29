@@ -35,7 +35,6 @@ func ScopeFromProject(project app.Project, paths Paths) (WorktreeScope, error) {
 		ReviewConfigured: reviewPolicy.Configured,
 		MaxReports:       project.Config.Project.TestReports.MaxReports, MaxAgeDays: project.Config.Project.TestReports.MaxAgeDays,
 		MaxComputeEvents: project.Config.Project.Compute.MaxEvents, MaxComputeAgeDays: project.Config.Project.Compute.MaxAgeDays,
-		MaxCommandEvents: project.Config.Project.Commands.MaxEvents, MaxCommandAgeDays: project.Config.Project.Commands.MaxAgeDays,
 		MaxQuotaSnapshots: project.Config.Project.Compute.MaxQuotaSnapshots,
 		LeaseTTLNS:        leaseTTL, ConfigDigest: hex.EncodeToString(digest[:]), StateID: paths.StateID,
 	}, nil

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"aira/internal/domain"
-	"aira/internal/gate"
 )
 
 // verifies: AIRA-86
@@ -111,21 +110,21 @@ func TestCheckReportStartsWithNoDimensionClaimed(t *testing.T) {
 // checker already recorded, in either order.
 func TestEstablishDimensionNeverOverwritesRecordedEvidence(t *testing.T) {
 	for _, recorded := range []string{"fail", "warning", "unevaluated", "pass"} {
-		report := CheckReport{Dimensions: map[string]string{"gates": recorded}}
-		establishDimension(&report, "gates")
-		if report.Dimensions["gates"] != recorded {
-			t.Fatalf("establish overwrote a recorded %q with %q", recorded, report.Dimensions["gates"])
+		report := CheckReport{Dimensions: map[string]string{"traceability": recorded}}
+		establishDimension(&report, "traceability")
+		if report.Dimensions["traceability"] != recorded {
+			t.Fatalf("establish overwrote a recorded %q with %q", recorded, report.Dimensions["traceability"])
 		}
 	}
 
 	report := CheckReport{Dimensions: map[string]string{}}
-	establishDimension(&report, "gates")
-	if report.Dimensions["gates"] != "pass" {
-		t.Fatalf("an unrecorded dimension a checker established = %q, want pass", report.Dimensions["gates"])
+	establishDimension(&report, "traceability")
+	if report.Dimensions["traceability"] != "pass" {
+		t.Fatalf("an unrecorded dimension a checker established = %q, want pass", report.Dimensions["traceability"])
 	}
-	addFinding(&report, CheckFinding{Code: "E_GATE_FAILED", Subject: "g", Kind: "fail"}, "gates")
-	if report.Dimensions["gates"] != "fail" {
-		t.Fatalf("a later fail must win over an earlier establishment, got %q", report.Dimensions["gates"])
+	addFinding(&report, CheckFinding{Code: "E_TRACE_DANGLING", Subject: "g", Kind: "fail"}, "traceability")
+	if report.Dimensions["traceability"] != "fail" {
+		t.Fatalf("a later fail must win over an earlier establishment, got %q", report.Dimensions["traceability"])
 	}
 }
 
@@ -254,23 +253,18 @@ func TestTraceabilityIsNotEstablishedWhileARequirementIsUnreadable(t *testing.T)
 // durability gate, which treats "" as nothing to report.
 func TestFinaliseDimensionsWritesTheDimensionEvenWhenItsFindingIsADuplicate(t *testing.T) {
 	report := CheckReport{Verdict: "pass", Dimensions: map[string]string{}}
-	report.UnevaluatedFindings = []CheckFinding{{Code: "U_CHECK_UNEVALUATED", Subject: "gates", Message: "already recorded", Kind: "unevaluated"}}
+	report.UnevaluatedFindings = []CheckFinding{{Code: "U_CHECK_UNEVALUATED", Subject: "traceability", Message: "already recorded", Kind: "unevaluated"}}
 
 	finaliseDimensions(&report)
 
-	if report.Dimensions["gates"] != "unevaluated" {
-		t.Fatalf("gates dimension = %q, want unevaluated even though its finding deduped", report.Dimensions["gates"])
+	if report.Dimensions["traceability"] != "unevaluated" {
+		t.Fatalf("traceability dimension = %q, want unevaluated even though its finding deduped", report.Dimensions["traceability"])
 	}
 	if !report.Unevaluated {
 		t.Fatal("the report must still be marked unevaluated")
 	}
 }
 
-// newFullyEstablishedStore builds the one project shape in which every
-// dimension has something to establish it: a git worktree with a requirement
-// registry, a built requirement that is both covered and verified, and a
-// proven gate. Without the gate the gates dimension is honestly unevaluated;
-// without the requirement prefix and annotations traceability is.
 func newFullyEstablishedStore(t *testing.T) *Store {
 	t.Helper()
 	base := t.TempDir()
@@ -286,15 +280,7 @@ func newFullyEstablishedStore(t *testing.T) *Store {
 	addTraceRequirement(t, s, domain.RequirementBuilt)
 	writeTraceSource(t, root, "implementation.go", "package example\n// covers: AR-1\nfunc implementation() {}\n")
 	writeTraceSource(t, root, "implementation_test.go", "package example\n// verifies: AR-1\nfunc TestImplementation(t *testing.T) {}\n")
-	definition, _ := testTraceGate(t, root)
 	gitRun(t, root, "add", ".")
-	result, err := s.RunGate(context.Background(), definition.ID)
-	if err != nil {
-		t.Fatalf("run gate: %v", err)
-	}
-	if result.Verdict != gate.VerdictPass || !result.Trusted {
-		t.Fatalf("fixture gate did not pass: %#v", result)
-	}
 	return s
 }
 

@@ -31,16 +31,15 @@ func TestPaletteRegistryWideAdmissionBoundary(t *testing.T) {
 	}
 
 	for _, key := range []string{
-		"run", "run-input", "run-log", "run-kill", "time",
 		"reconcile", "check", "git clone", "git fetch", "git push", "git ls-remote",
-		"gate run", "gate canary-run", "init", "import", "req import", "test-report add",
+		"init", "import", "req import", "test-report add",
 	} {
 		if _, ok := got[key]; ok {
 			t.Fatalf("excluded operation %q is runnable", key)
 		}
 	}
 	for _, key := range []string{
-		"create", "claim", "release", "rant review", "rant redact", "gate attest", "gate review",
+		"create", "claim", "release", "rant review", "rant redact",
 		"find set", "link link", "spend add",
 		"find ls", "rant get", "spend ls", "link list", "lease ls",
 	} {
@@ -48,11 +47,8 @@ func TestPaletteRegistryWideAdmissionBoundary(t *testing.T) {
 			t.Fatalf("admitted operation %q is missing", key)
 		}
 	}
-	// gate review is a SafetyMutate op (v1 reclassification): an explicit POSITIVE
-	// mutation admission, complementing the SafetyExecute `run` exclusion above
-	// (Sol build-review P2).
-	if entry := got["gate review"]; entry.Safety != core.SafetyMutate {
-		t.Fatalf("gate review admitted with safety %q, want mutate", entry.Safety)
+	if entry := got["rant review"]; entry.Safety != core.SafetyMutate {
+		t.Fatalf("rant review admitted with safety %q, want mutate", entry.Safety)
 	}
 
 	for _, descriptor := range descriptors {
@@ -116,12 +112,6 @@ func TestPaletteParserValidatesAndPinsRequests(t *testing.T) {
 	if !reflect.DeepEqual(request, want) {
 		t.Fatalf("link request=%#v, want %#v", request, want)
 	}
-
-	show := paletteEntryNamed(t, entries, "show", "")
-	if _, err := parsePaletteRequest(show, map[string]string{"selector": "RUN-7"}); err == nil {
-		t.Fatal("client-routed show RUN-* request was admitted")
-	}
-
 }
 
 func routesToDaemon(verb, operation string) bool {

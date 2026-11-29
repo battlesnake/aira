@@ -653,28 +653,139 @@ func TestAIRA138TrailerUnchangedWithoutABound(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-138 — ci-shim mode REFUSES both bounds, fail-closed. There is
-// no cpu.stat to measure a CPU budget against and no cgroup.kill to enforce a
-// wall bound with, so a bound accepted there would be a silent no-op the
-// operator would read as enforcement.
+// verifies: AIRA-138 & AIRA-386 — ci-shim mode REFUSES --cpu-timeout fail-closed
+// (there is no cpu.stat to measure a CPU budget against), while --timeout alone
+// is honoured via -pgid process-group signalling (AIRA-386 §5.3).
 func TestAIRA138ShimModeRefusesBothBounds(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		request ConfineRequest
+		name      string
+		request   ConfineRequest
+		wantError bool
 	}{
-		{"wall", ConfineRequest{Timeout: time.Minute}},
-		{"cpu", ConfineRequest{CPUTimeout: time.Minute}},
-		{"both", ConfineRequest{Timeout: time.Minute, CPUTimeout: time.Minute}},
+		{"wall", ConfineRequest{Timeout: time.Minute}, false},
+		{"cpu", ConfineRequest{CPUTimeout: time.Minute}, true},
+		{"both", ConfineRequest{Timeout: time.Minute, CPUTimeout: time.Minute}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := test.request
 			request.Argv = []string{"/bin/true"}
 			request.SelfPath = os.Args[0]
 			request.Stderr = io.Discard
-			_, err := confineWithDeps(context.Background(), request, shimUnitDeps())
-			if err == nil || !strings.Contains(err.Error(), "E_CONFINE_ARGUMENT_INVALID") {
-				t.Fatalf("ci-shim accepted a bound it cannot honour: err=%v", err)
+			res, err := confineWithDeps(context.Background(), request, shimUnitDeps())
+			if test.wantError {
+				if err == nil || !strings.Contains(err.Error(), "E_CONFINE_ARGUMENT_INVALID") {
+					t.Fatalf("ci-shim accepted a CPU bound it cannot honour: err=%v", err)
+				}
+				return
+			}
+			if err != nil || res.Status.Timeout != ConfineDeadlineNotReached {
+				t.Fatalf("ci-shim wall --timeout failed: res=%+v err=%v", res, err)
 			}
 		})
 	}
+}
+
+// livenessScope models cgroup.procs against REAL kernel state instead of a
+// static list: a task is a member exactly while its /proc entry still exists
+// with the recorded start tick, so a zombie is still listed (as a real cgroup
+// lists it) and a reaped task is not.
+type livenessScope struct {
+	mu                     sync.Mutex
+	leader                 PIDIdentity
+	emptyAfterFirstMembers bool
+	firstMembersDone       bool
+	forcedEmpty            bool
+	killed                 bool
+	terminated             bool
+}
+
+func (s *livenessScope) Reference() string { return "/aira126-scope" }
+func (s *livenessScope) FD() int           { return -1 }
+
+func (s *livenessScope) adopt(identity PIDIdentity) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leader = identity
+}
+
+func (s *livenessScope) signalled() (bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminated, s.killed
+}
+
+func (s *livenessScope) membersLocked() []int {
+	if s.forcedEmpty || s.leader.PID <= 0 || s.leader.StartTick == 0 {
+		return nil
+	}
+	data, err := readProcStatFn(s.leader.PID)
+	if err != nil {
+		return nil
+	}
+	tick, ok := processStartTickFromStat(data)
+	if !ok || tick != s.leader.StartTick {
+		return nil
+	}
+	return []int{s.leader.PID}
+}
+
+func (s *livenessScope) Members() ([]int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	members := s.membersLocked()
+	if !s.firstMembersDone {
+		s.firstMembersDone = true
+		if s.emptyAfterFirstMembers {
+			s.forcedEmpty = true
+		}
+	}
+	return members, nil
+}
+
+func (s *livenessScope) Empty() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.membersLocked()) == 0, nil
+}
+
+func (s *livenessScope) Terminate([]int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.terminated, s.forcedEmpty = true, true
+	return nil
+}
+
+func (s *livenessScope) Kill() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.killed, s.forcedEmpty = true, true
+	return nil
+}
+
+func (s *livenessScope) Remove() error { return nil }
+
+// gatedStdin holds Cmd.Wait open past the deadline WITHOUT touching the child.
+type gatedStdin struct{ hold time.Duration }
+
+func (g gatedStdin) Read([]byte) (int, error) {
+	time.Sleep(g.hold)
+	return 0, io.EOF
+}
+
+// aira126Scale stretches wall-clock margins under -race or heavy host load.
+func aira126Scale(d time.Duration) time.Duration {
+	scaled := time.Duration(float64(d) * testdeadline.Scale())
+	if scaled < d {
+		return d
+	}
+	return scaled
+}
+
+// swapCPUReader installs fn as the process-wide cgroup CPU reader for the
+// duration of the test.
+func swapCPUReader(t *testing.T, fn func(string) (time.Duration, bool)) {
+	t.Helper()
+	previous := readCgroupCPUFn
+	readCgroupCPUFn = fn
+	t.Cleanup(func() { readCgroupCPUFn = previous })
 }

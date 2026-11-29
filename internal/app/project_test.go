@@ -6,13 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
-
-	"aira/internal/runner"
-	"aira/internal/store"
 )
 
 func TestInitCreatesRegisteredProjectAndRefusesOverwrite(t *testing.T) {
@@ -26,6 +22,13 @@ func TestInitCreatesRegisteredProjectAndRefusesOverwrite(t *testing.T) {
 	}
 	if !result.Created || result.Project != "demo" {
 		t.Fatalf("init result = %#v", result)
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".aira", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"commands"`) || strings.Contains(string(data), `"run"`) {
+		t.Fatalf("PrepareInit emitted retired config blocks: %s", data)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".aira", "tickets")); err != nil {
 		t.Fatal(err)
@@ -43,159 +46,14 @@ func TestInitCreatesRegisteredProjectAndRefusesOverwrite(t *testing.T) {
 	}
 }
 
-func TestOpenWiresNonemptyWorktreeOwnerIntoRunner(t *testing.T) {
-	root := t.TempDir()
-	gitInit(t, root)
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	if _, err := Init(context.Background(), root, map[string]any{"project": "demo", "prefixes": "DEMO"}); err != nil {
+func TestLegacyRunAndCommandsBlocksAreAcceptedUnderDisallowUnknownFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	legacy := `{"schema":1,"project":{"slug":"demo","prefixes":["DEMO"],"commands":{"max_events":100}},"lease":{"ttl_seconds":900,"heartbeat_seconds":30},"run":{"slice":"aira.slice","memory_headroom":"4G"}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	opened, project, err := Open(context.Background(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer opened.Close()
-	if project.Runner == nil || project.WorktreeID == "" {
-		t.Fatalf("open project=%+v", project)
-	}
-	owner := reflect.ValueOf(project.Runner).Elem().FieldByName("owner").String()
-	if owner == "" || owner != project.WorktreeID {
-		t.Fatalf("runner owner=%q worktree=%q", owner, project.WorktreeID)
-	}
-	if got := project.Runner.ReportMaxBytes(); got != 32<<20 {
-		t.Fatalf("default run report cap=%d want=%d", got, 32<<20)
-	}
-}
-
-func TestRunAdmissionConfigParsesBytesAndDuration(t *testing.T) {
-	reserve, maxWait, estimate, err := parsedRunAdmission(RunConfig{Slice: "whale.slice", MemoryHeadroom: "4G", AdmissionMaxWait: "30m", MemoryEstimate: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reserve != 4*1024*1024*1024 || maxWait != 30*time.Minute || !estimate {
-		t.Fatalf("reserve=%d maxWait=%s estimate=%v", reserve, maxWait, estimate)
-	}
-	reserve, _, estimate, err = parsedRunAdmission(RunConfig{Slice: "whale.slice", MemoryHeadroom: "1073741824"})
-	if err != nil || reserve != 1024*1024*1024 {
-		t.Fatalf("plain bytes reserve=%d err=%v", reserve, err)
-	}
-	if estimate {
-		t.Fatal("memory estimate defaulted on")
-	}
-	reserve, _, _, err = parsedRunAdmission(RunConfig{Slice: "whale.slice", MemoryHeadroom: "512M"})
-	if err != nil || reserve != 512*1024*1024 {
-		t.Fatalf("megabytes reserve=%d err=%v", reserve, err)
-	}
-}
-
-// TestRunMemoryHeadroomAcceptsTheSameGrammarAsTheFlag pins candidate 79 /
-// AIRA-90: run.memory_headroom and --memory-max are the same concept, so they
-// must accept the same spellings. Before the two parsers were unified, every
-// spelling below except "4G" was refused by the config while the flag took it,
-// and a test asserted that "4GB" was malformed.
-func TestRunMemoryHeadroomAcceptsTheSameGrammarAsTheFlag(t *testing.T) {
-	for _, test := range []struct {
-		value string
-		want  int64
-	}{
-		{value: "4G", want: 4 << 30},
-		{value: "4GB", want: 4 << 30},
-		{value: "4GiB", want: 4 << 30},
-		{value: "1.5G", want: 3 << 29},
-		{value: "512MiB", want: 512 << 20},
-		{value: "1024B", want: 1024},
-	} {
-		reserve, _, _, err := parsedRunAdmission(RunConfig{Slice: "whale.slice", MemoryHeadroom: test.value})
-		if err != nil || reserve != test.want {
-			t.Errorf("run.memory_headroom %q = %d, err=%v; want %d", test.value, reserve, err, test.want)
-		}
-		flag, flagErr := runner.ParseMemorySize(test.value)
-		if flagErr != nil || flag != reserve {
-			t.Errorf("--memory-max %q = %d (err=%v) disagrees with run.memory_headroom = %d", test.value, flag, flagErr, reserve)
-		}
-	}
-}
-
-func TestRunMemoryEstimateRequiresAdmissionAndCapsHeadroom(t *testing.T) {
-	for name, run := range map[string]RunConfig{
-		"without admission":           {MemoryEstimate: true},
-		"headroom above estimate cap": {Slice: "whale.slice", MemoryHeadroom: "1125899906842625", MemoryEstimate: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, _, _, err := parsedRunAdmission(run); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") {
-				t.Fatalf("parsedRunAdmission(%+v) error=%v", run, err)
-			}
-		})
-	}
-	if reserve, _, estimate, err := parsedRunAdmission(RunConfig{Slice: "whale.slice", MemoryHeadroom: "1125899906842624", MemoryEstimate: true}); err != nil || reserve != 1<<50 || !estimate {
-		t.Fatalf("cap boundary reserve=%d estimate=%v err=%v", reserve, estimate, err)
-	}
-}
-
-func TestM20DetachReadyTimeoutConfig(t *testing.T) {
-	timeout, err := parsedDetachReadyTimeout(RunConfig{DetachReadyTimeout: "45s"})
-	if err != nil || timeout != 45*time.Second {
-		t.Fatalf("timeout=%s err=%v", timeout, err)
-	}
-	for _, value := range []string{"0s", "-1s", "later"} {
-		if _, err := parsedDetachReadyTimeout(RunConfig{DetachReadyTimeout: value}); err == nil {
-			t.Fatalf("invalid timeout %q accepted", value)
-		}
-	}
-}
-
-func TestSupervisorLeaseConfig(t *testing.T) {
-	for _, test := range []struct {
-		value string
-		want  time.Duration
-		ok    bool
-	}{
-		{value: "", want: 120 * time.Second, ok: true},
-		{value: "60s", want: 60 * time.Second, ok: true},
-		{value: "59.999s"},
-		{value: "0s"},
-		{value: "-1s"},
-		{value: "later"},
-	} {
-		got, err := parsedSupervisorLeaseTTL(RunConfig{SupervisorLeaseTTL: test.value})
-		if (err == nil) != test.ok || test.ok && got != test.want {
-			t.Fatalf("ttl %q = %s, err=%v; want %s ok=%v", test.value, got, err, test.want, test.ok)
-		}
-	}
-}
-
-func TestRunAdmissionConfigRejectsMalformedAndHalfConfig(t *testing.T) {
-	for name, run := range map[string]RunConfig{
-		"slice only":          {Slice: "whale.slice"},
-		"headroom only":       {MemoryHeadroom: "4G"},
-		"zero":                {Slice: "whale.slice", MemoryHeadroom: "0"},
-		"negative":            {Slice: "whale.slice", MemoryHeadroom: "-1"},
-		"malformed":           {Slice: "whale.slice", MemoryHeadroom: "4Gigs"},
-		"overflow":            {Slice: "whale.slice", MemoryHeadroom: "9223372036854775807G"},
-		"zero duration":       {Slice: "whale.slice", MemoryHeadroom: "4G", AdmissionMaxWait: "0s"},
-		"negative duration":   {Slice: "whale.slice", MemoryHeadroom: "4G", AdmissionMaxWait: "-1s"},
-		"bad duration":        {Slice: "whale.slice", MemoryHeadroom: "4G", AdmissionMaxWait: "soon"},
-		"negative report cap": {ReportMaxBytes: -1},
-		"bad detach timeout":  {DetachReadyTimeout: "later"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			base := Config{Schema: 1, Project: ProjectConfig{Slug: "demo", Prefixes: []string{"DEMO"}}, Lease: LeaseConfig{TTLSeconds: 900, HeartbeatSeconds: 30}, Run: run}
-			if err := validateConfig(base); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") {
-				t.Fatalf("validateConfig()=%v", err)
-			}
-		})
-	}
-}
-
-func TestReportMaxBytesCannotExceedStoreOpBodyMax(t *testing.T) {
-	base := Config{Schema: 1, Project: ProjectConfig{Slug: "demo", Prefixes: []string{"DEMO"}}, Lease: LeaseConfig{TTLSeconds: 900, HeartbeatSeconds: 30}}
-	base.Run.ReportMaxBytes = store.StoreOpBodyMax
-	if err := validateConfig(base); err != nil {
-		t.Fatalf("boundary rejected: %v", err)
-	}
-	base.Run.ReportMaxBytes++
-	if err := validateConfig(base); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") {
-		t.Fatalf("over-boundary error = %v", err)
+	if _, err := readConfig(path); err != nil {
+		t.Fatalf("legacy config with commands/run blocks was rejected: %v", err)
 	}
 }
 
@@ -275,9 +133,6 @@ func TestValidateConfigRejectsInvalidLeaseTiming(t *testing.T) {
 	}
 }
 
-// AIRA-237 Task 1: id_prefix round-trips through readConfig (DisallowUnknownFields
-// requires the field to exist) and is validated as plain [A-Z]{2,} that is NOT
-// itself a project prefix.
 func TestIDPrefixConfigRoundTripAndValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config")
 	good := `{"schema":1,"project":{"slug":"fee","id_prefix":"FEE","prefixes":["BL","NF"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`
@@ -388,7 +243,7 @@ func TestOpenWithoutStoreBuildsExecutionDependenciesWithoutStateDB(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if project.Runner == nil || project.GitOps == nil {
+	if project.GitOps == nil {
 		t.Fatalf("store-free project dependencies = %+v", project)
 	}
 	for _, name := range []string{"state.db", "state.db-wal", "state.db-shm", "registry.jsonl"} {
@@ -399,9 +254,6 @@ func TestOpenWithoutStoreBuildsExecutionDependenciesWithoutStateDB(t *testing.T)
 	}
 }
 
-// verifies: AIRA-188 -- a bare init on a new project used to claim the
-// machine-exclusive prefix AIRA silently. It is now refused, before any file is
-// written, with a message naming both flags.
 func TestInitWithoutPrefixesIsRefusedAndWritesNothing(t *testing.T) {
 	root := t.TempDir()
 	gitInit(t, root)
@@ -435,7 +287,6 @@ func TestInitWithoutPrefixesIsRefusedAndWritesNothing(t *testing.T) {
 	}
 }
 
-// gitInit makes dir a git repository, failing the test if git init fails.
 func gitInit(t *testing.T, dir string) {
 	t.Helper()
 	if err := exec.Command("git", "-C", dir, "init", "-q").Run(); err != nil {

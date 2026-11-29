@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"aira/internal/core"
-	"aira/internal/domain"
 	"aira/internal/store"
 )
 
@@ -39,7 +38,7 @@ func TestMCPToolListIsGeneratedAndStable(t *testing.T) {
 	for _, tool := range result.Tools {
 		got = append(got, tool.Name)
 	}
-	want := []string{"aira_check", "aira_claim", "aira_commands", "aira_confine_budget", "aira_confine_front", "aira_confine_input", "aira_confine_kill", "aira_confine_list", "aira_confine_log", "aira_confine_resize", "aira_count", "aira_create", "aira_eject", "aira_finding", "aira_gate", "aira_get", "aira_git", "aira_grep", "aira_heartbeat", "aira_id", "aira_import", "aira_init", "aira_insights", "aira_intent_retire", "aira_lease", "aira_link", "aira_list", "aira_quota", "aira_rant", "aira_ready", "aira_reconcile", "aira_release", "aira_requirement", "aira_review", "aira_run", "aira_run_input", "aira_run_kill", "aira_run_output", "aira_spend", "aira_test_report", "aira_time", "aira_touch", "aira_transition", "aira_worktree_audit", "aira_worktree_register"}
+	want := []string{"aira_check", "aira_claim", "aira_confine_budget", "aira_confine_front", "aira_confine_input", "aira_confine_kill", "aira_confine_list", "aira_confine_log", "aira_confine_resize", "aira_confine_stats", "aira_count", "aira_create", "aira_eject", "aira_finding", "aira_get", "aira_git", "aira_grep", "aira_heartbeat", "aira_id", "aira_import", "aira_init", "aira_insights", "aira_intent_retire", "aira_lease", "aira_link", "aira_list", "aira_quota", "aira_rant", "aira_ready", "aira_reconcile", "aira_release", "aira_requirement", "aira_review", "aira_spend", "aira_test_report", "aira_touch", "aira_transition", "aira_worktree_audit", "aira_worktree_register"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("tools=%v, want=%v", got, want)
 	}
@@ -142,22 +141,6 @@ func TestRantMCPCapturesByDefaultAndListsRants(t *testing.T) {
 	}
 }
 
-func TestMCPRunKillDeclaresStealBoolean(t *testing.T) {
-	server := newMCPServer(nil)
-	binding, ok := server.byName["aira_run_kill"]
-	if !ok {
-		t.Fatal("missing aira_run_kill tool")
-	}
-	schema, ok := binding.tool.InputSchema.(mcpInputSchema)
-	if !ok {
-		t.Fatalf("run-kill schema type=%T", binding.tool.InputSchema)
-	}
-	property, ok := schema.Properties["steal"]
-	if !ok || property.Type != "boolean" {
-		t.Fatalf("run-kill steal property=%+v present=%v", property, ok)
-	}
-}
-
 func TestMCPSpendDeclaresTurnIDAndResolveTicket(t *testing.T) {
 	server := newMCPServer(nil)
 	binding, ok := server.byName["aira_spend"]
@@ -215,72 +198,6 @@ func TestMCPEjectIsDestructiveAndDeclaresItsSelectors(t *testing.T) {
 	}
 	if schema.Properties["project"].Type != "string" || schema.Properties["prefix"].Type != "string" || schema.Properties["purge"].Type != "boolean" || schema.Properties["force"].Type != "boolean" {
 		t.Fatalf("eject schema=%+v", schema)
-	}
-}
-
-func TestMCPRunInputDeclaresBoundedOneShotShape(t *testing.T) {
-	server := newMCPServer(nil)
-	binding, ok := server.byName["aira_run_input"]
-	if !ok {
-		t.Fatal("missing aira_run_input tool")
-	}
-	schema, ok := binding.tool.InputSchema.(mcpInputSchema)
-	if !ok || schema.Properties["data"].Type != "string" || schema.Properties["data"].MaxLength == 0 || schema.Properties["close"].Type != "boolean" || schema.Properties["steal"].Type != "boolean" {
-		t.Fatalf("schema=%+v", binding.tool.InputSchema)
-	}
-}
-
-func TestMCPRunDeclaresPTYBoolean(t *testing.T) {
-	server := newMCPServer(nil)
-	binding, ok := server.byName["aira_run"]
-	if !ok {
-		t.Fatal("missing aira_run tool")
-	}
-	schema, ok := binding.tool.InputSchema.(mcpInputSchema)
-	if !ok {
-		t.Fatalf("run schema type=%T", binding.tool.InputSchema)
-	}
-	property, ok := schema.Properties["pty"]
-	if !ok || property.Type != "boolean" {
-		t.Fatalf("run pty property=%+v present=%v", property, ok)
-	}
-}
-
-type mcpCommandStore struct {
-	core.Store
-	input domain.CommandEventInput
-}
-
-func (s *mcpCommandStore) AddCommandEvent(_ context.Context, input domain.CommandEventInput) (store.CommandEventAddResult, error) {
-	s.input = input
-	event := domain.CommandEvent{ID: "CMD-1", AtSeq: 1, Key: input.Key, KeySource: input.KeySource, Program: input.Program, ArgvPreview: input.ArgvPreview, ArgvDigest: input.ArgvDigest, PrefixPreview: input.PrefixPreview, Status: input.Status, ExitCode: input.ExitCode, Signal: input.Signal, WallMS: input.WallMS, Cwd: input.Cwd}
-	return store.CommandEventAddResult{Event: event, ID: event.ID, Remaining: 1}, nil
-}
-func (s *mcpCommandStore) ListCommandEvents(string) ([]domain.CommandEvent, error) { return nil, nil }
-func (s *mcpCommandStore) CommandDistribution(string, string) (store.CommandDistributionResult, error) {
-	return store.CommandDistributionResult{}, nil
-}
-
-func TestMCPTimeReturnsStructuredOutcomeAndCannotConsumeNextFrame(t *testing.T) {
-	input := strings.NewReader(strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_time","arguments":{"argv":["sh","-c","read stolen; exit 0"]}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
-	}, "\n") + "\n")
-	s := &mcpCommandStore{}
-	server := newMCPServer(nil)
-	server.dispatch = func(ctx context.Context, request core.Request, _ string) core.Response {
-		return core.NewWithRunnerFace(s, nil, input, core.FaceOutput{}).Do(ctx, request)
-	}
-	var output bytes.Buffer
-	if err := server.Serve(context.Background(), input, &output, &bytes.Buffer{}); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], `"status":"exited"`) || !strings.Contains(lines[1], `"id":2`) {
-		t.Fatalf("MCP output=%q", output.String())
-	}
-	if s.input.Status != domain.CommandExited || s.input.ExitCode == nil || *s.input.ExitCode != 0 {
-		t.Fatalf("recorded=%#v", s.input)
 	}
 }
 
@@ -581,62 +498,6 @@ func TestMCPGroupedOperationsBuildTheSameCanonicalRequestsAsCLI(t *testing.T) {
 				t.Fatalf("MCP request=%#v, CLI request=%#v", got, tc.cli)
 			}
 		})
-	}
-}
-
-func TestMCPRunnerLaunchMatchesCLIRequestAndPreservesTargetOptions(t *testing.T) {
-	cli := mustCLIRequest(t, "run", []string{"tool", "--child-option", "--json"}, map[string]string{"merge": "true", "realtime": "true"})
-	var got core.Request
-	server := newMCPServer(func(_ context.Context, request core.Request) (*core.Core, func(), error) {
-		got = request
-		return nil, nil, errors.New("E_INTERNAL: parity probe")
-	})
-	message := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_run","arguments":{"argv":["tool","--child-option","--json"],"merge":true,"realtime":true}}}` + "\n"
-	var out bytes.Buffer
-	if err := server.Serve(context.Background(), strings.NewReader(message), &out, &bytes.Buffer{}); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, cli) {
-		t.Fatalf("MCP request=%#v, CLI request=%#v", got, cli)
-	}
-}
-
-func TestMCPRunnerPTYMatchesCLIRequest(t *testing.T) {
-	cli := mustCLIRequest(t, "run", []string{"tool"}, map[string]string{"pty": "true"})
-	var got core.Request
-	server := newMCPServer(func(_ context.Context, request core.Request) (*core.Core, func(), error) {
-		got = request
-		return nil, nil, errors.New("E_INTERNAL: parity probe")
-	})
-	message := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_run","arguments":{"argv":["tool"],"pty":true}}}` + "\n"
-	var out bytes.Buffer
-	if err := server.Serve(context.Background(), strings.NewReader(message), &out, &bytes.Buffer{}); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, cli) {
-		t.Fatalf("MCP request=%#v, CLI request=%#v", got, cli)
-	}
-}
-
-func TestMCPRunnerTelemetryArgumentsMatchCLIRequest(t *testing.T) {
-	options := map[string]string{
-		"ticket": "AIRA-1", "phase": "implement", "label": "unit", "tool": "codex",
-		"report": "go-json", "suite": "unit", "config-env": appendDelimited("B=two", "A=one"),
-		"shard": "1/2", "retry": "3", "usage": "usage.json", "provider": "codex", "strict-wiring": "true",
-	}
-	cli := mustCLIRequest(t, "run", []string{"tool", "--child"}, options)
-	var got core.Request
-	server := newMCPServer(func(_ context.Context, request core.Request) (*core.Core, func(), error) {
-		got = request
-		return nil, nil, errors.New("E_INTERNAL: parity probe")
-	})
-	message := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_run","arguments":{"argv":["tool","--child"],"ticket":"AIRA-1","phase":"implement","label":"unit","tool":"codex","report":"go-json","suite":"unit","config_env":["B=two","A=one"],"shard":"1/2","retry":"3","usage":"usage.json","provider":"codex","strict_wiring":true}}}` + "\n"
-	var out bytes.Buffer
-	if err := server.Serve(context.Background(), strings.NewReader(message), &out, &bytes.Buffer{}); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, cli) {
-		t.Fatalf("MCP request=%#v, CLI request=%#v", got, cli)
 	}
 }
 

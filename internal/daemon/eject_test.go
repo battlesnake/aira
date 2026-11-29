@@ -180,25 +180,6 @@ func TestRefusedEjectLeavesProjectAndNoTombstone(t *testing.T) {
 	}
 }
 
-func TestLiveSupervisorLeaseRefusesUnlessForced(t *testing.T) {
-	server, scope, _ := lifecycleFixture(t)
-	db := lifecycleSQL(t, server.Paths.DBPath)
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO supervisor_leases(project_id,run_id,state,generation,holder_token_hash,holder_pid,holder_start_tick,holder_boot_id,last_heartbeat_mono_ns,ttl_ns,actor,worktree_id)
-		VALUES (?, 'RUN-7', 'held', 1, ?, 1234, 1, ?, 0, 9223372036854775807, 'aira-supervisor', ?)`, scope.ProjectID, strings.Repeat("a", 43), strings.TrimSpace(string(boot)), scope.WorktreeID); err != nil {
-		t.Fatal(err)
-	}
-	if got := server.eject(context.Background(), map[string]any{"project": scope.ProjectID}); got.Code != "E_EJECT_LIVE_STATE" || !strings.Contains(got.Error, "RUN-7") {
-		t.Fatalf("supervisor refusal=%+v", got)
-	}
-	if got := server.eject(context.Background(), map[string]any{"project": scope.ProjectID, "force": true}); !got.OK {
-		t.Fatalf("forced supervisor eject=%+v", got)
-	}
-}
-
 func TestReviewedRantCascadesDuringEjectAndLeavesNoProjectRows(t *testing.T) {
 	server, scope, _ := lifecycleFixture(t)
 	db := lifecycleSQL(t, server.Paths.DBPath)

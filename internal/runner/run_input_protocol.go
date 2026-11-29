@@ -104,17 +104,18 @@ func decodeRunInputWireError(payload []byte) error {
 	return &RunInputError{Code: wire.Code, Committed: wire.Committed, Err: errors.New(wire.Message)}
 }
 
-func classifyRunInputRecord(record RunRecord) (string, error) {
-	if !record.StdinConnect {
-		return "", &RunInputError{Code: "E_RUN_INPUT_UNAVAILABLE", Err: errors.New("run did not opt into --stdin-connect")}
+func writeAll(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
 	}
-	if record.Status.Terminal() {
-		return "", &RunInputError{Code: "E_RUN_INPUT_CLOSED", Err: errors.New("run is terminal")}
-	}
-	if record.InputSocket == "" || record.Status != StatusRunning {
-		return "", &RunInputError{Code: "E_RUN_INPUT_NOT_READY", Err: errors.New("run input socket is not ready")}
-	}
-	return record.InputSocket, nil
+	return nil
 }
 
 func unexpectedRunInputOpcode(op byte) error {

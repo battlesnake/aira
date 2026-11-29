@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 
 	"aira/internal/runner"
+
+	"golang.org/x/sys/unix"
 )
 
 // AIRA-121. ci-shim mode inside the daemon.
@@ -127,7 +130,229 @@ func (s *Server) cpuCoreCounter() func() int {
 	if s.readCPUCores != nil {
 		return s.readCPUCores
 	}
+	if s.shimMode() {
+		return s.readShimCPUCores
+	}
 	return runtime.NumCPU
+}
+
+// readShimCPUCores derives the container's physical CPU core ceiling in ci-shim
+// mode (AIRA-386 §5.3): min over ancestor cgroup v2 cpu.max finite quotas
+// (with cgroup v1 cpu.cfs_quota_us/cpu.cfs_period_us fallback), sched_getaffinity
+// CPU count, and runtime.NumCPU(), clamped >= 1. Read-only; no cpu.max is ever
+// written.
+func (s *Server) readShimCPUCores() int {
+	return probeShimCPUCores(
+		"/sys/fs/cgroup",
+		[]string{"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"},
+		s.shimBudget.CgroupPath,
+		"/proc/self/cgroup",
+		readProcessAffinityCores,
+		runtime.NumCPU(),
+	)
+}
+
+func readProcessAffinityCores() (int, bool) {
+	var mask unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &mask); err != nil {
+		return 0, false
+	}
+	count := mask.Count()
+	if count <= 0 {
+		return 0, false
+	}
+	return count, true
+}
+
+func sanitizeCgroupRelPath(rel string) string {
+	if strings.TrimSpace(rel) == "" {
+		return ""
+	}
+	return strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+}
+
+func probeShimCPUCores(cgroupRoot string, cgroupV1Roots []string, containerCgroupPath, procSelfCgroupPath string, affinity func() (int, bool), hostCores int) int {
+	cores := hostCores
+	if cores < 1 {
+		cores = 1
+	}
+	if affinity != nil {
+		if aff, ok := affinity(); ok && aff > 0 && aff < cores {
+			cores = aff
+		}
+	}
+	v2Rel, v1Rel := parseProcCgroupCPURelPaths(procSelfCgroupPath)
+	cleanContainerPath := strings.TrimSpace(containerCgroupPath)
+
+	var v2Candidates []string
+	if cleanContainerPath != "" {
+		v2Candidates = append(v2Candidates, cleanContainerPath)
+	}
+	if strings.TrimSpace(v2Rel) != "" && strings.TrimSpace(cgroupRoot) != "" {
+		cleanV2Rel := sanitizeCgroupRelPath(v2Rel)
+		v2Candidates = append(v2Candidates, filepath.Join(cgroupRoot, cleanV2Rel))
+	}
+	v2Found := false
+	for _, candidate := range v2Candidates {
+		if v2Cores, ok := minAncestorCgroupV2CPUCores(candidate, cgroupRoot); ok {
+			v2Found = true
+			if v2Cores < cores {
+				cores = v2Cores
+			}
+		}
+	}
+	if !v2Found {
+		var v1Candidates []string
+		if cleanContainerPath != "" {
+			v1Candidates = append(v1Candidates, cleanContainerPath)
+		}
+		if strings.TrimSpace(v1Rel) != "" {
+			cleanV1Rel := sanitizeCgroupRelPath(v1Rel)
+			for _, v1Root := range cgroupV1Roots {
+				if strings.TrimSpace(v1Root) == "" {
+					continue
+				}
+				v1Candidates = append(v1Candidates, filepath.Join(v1Root, cleanV1Rel))
+			}
+		}
+		for _, candidate := range v1Candidates {
+			if v1Cores, ok := minAncestorCgroupV1CPUCores(candidate, cgroupRoot, cgroupV1Roots); ok && v1Cores < cores {
+				cores = v1Cores
+			}
+		}
+	}
+	if cores < 1 {
+		return 1
+	}
+	return cores
+}
+
+func parseProcCgroupCPURelPaths(procSelfCgroupPath string) (v2Rel, v1Rel string) {
+	if strings.TrimSpace(procSelfCgroupPath) == "" {
+		return "", ""
+	}
+	data, err := os.ReadFile(procSelfCgroupPath)
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if parts[0] == "0" && parts[1] == "" {
+			v2Rel = parts[2]
+			continue
+		}
+		for _, ctrl := range strings.Split(parts[1], ",") {
+			if ctrl == "cpu" {
+				v1Rel = parts[2]
+				break
+			}
+		}
+	}
+	return v2Rel, v1Rel
+}
+
+func minAncestorCgroupV2CPUCores(startDir, stopRoot string) (int, bool) {
+	if strings.TrimSpace(startDir) == "" {
+		return 0, false
+	}
+	cleanStop := ""
+	if strings.TrimSpace(stopRoot) != "" {
+		cleanStop = filepath.Clean(stopRoot)
+	}
+	dir := filepath.Clean(startDir)
+	found := false
+	minCores := 0
+	for depth := 0; depth < 64; depth++ {
+		if data, err := os.ReadFile(filepath.Join(dir, "cpu.max")); err == nil {
+			if c, ok := parseCgroupV2CPUMaxCores(string(data)); ok {
+				if !found || c < minCores {
+					minCores = c
+					found = true
+				}
+			}
+		}
+		if cleanStop != "" && dir == cleanStop {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		if cleanStop != "" && strings.HasPrefix(startDir, cleanStop+"/") && !strings.HasPrefix(parent, cleanStop) {
+			break
+		}
+		dir = parent
+	}
+	return minCores, found
+}
+
+func parseCgroupV2CPUMaxCores(raw string) (int, bool) {
+	fields := strings.Fields(raw)
+	if len(fields) < 2 || fields[0] == "max" {
+		return 0, false
+	}
+	quota, errQ := strconv.ParseInt(fields[0], 10, 64)
+	period, errP := strconv.ParseInt(fields[1], 10, 64)
+	if errQ != nil || errP != nil || quota <= 0 || period <= 0 {
+		return 0, false
+	}
+	ceil := (quota + period - 1) / period
+	if ceil < 1 {
+		ceil = 1
+	}
+	return int(ceil), true
+}
+
+func minAncestorCgroupV1CPUCores(startDir, stopRoot string, v1Roots []string) (int, bool) {
+	if strings.TrimSpace(startDir) == "" {
+		return 0, false
+	}
+	stopSet := map[string]bool{}
+	if strings.TrimSpace(stopRoot) != "" {
+		stopSet[filepath.Clean(stopRoot)] = true
+	}
+	for _, r := range v1Roots {
+		if strings.TrimSpace(r) != "" {
+			stopSet[filepath.Clean(r)] = true
+		}
+	}
+	dir := filepath.Clean(startDir)
+	found := false
+	minCores := 0
+	for depth := 0; depth < 64; depth++ {
+		quotaBytes, errQ := os.ReadFile(filepath.Join(dir, "cpu.cfs_quota_us"))
+		periodBytes, errP := os.ReadFile(filepath.Join(dir, "cpu.cfs_period_us"))
+		if errQ == nil && errP == nil {
+			quota, qErr := strconv.ParseInt(strings.TrimSpace(string(quotaBytes)), 10, 64)
+			period, pErr := strconv.ParseInt(strings.TrimSpace(string(periodBytes)), 10, 64)
+			if qErr == nil && pErr == nil && quota > 0 && period > 0 {
+				ceil := int((quota + period - 1) / period)
+				if ceil < 1 {
+					ceil = 1
+				}
+				if !found || ceil < minCores {
+					minCores = ceil
+					found = true
+				}
+			}
+		}
+		if stopSet[dir] {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return minCores, found
 }
 
 // resolveShimSlicePath answers with the sentinel for ANY requested slice name.

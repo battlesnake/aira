@@ -111,7 +111,7 @@ ManagedOOMPreference=avoid
 Delegate=yes
 `,
 		"/etc/sysctl.d/60-inotify-aira.conf": `# aira-managed: 60-inotify-aira.conf
-# Raise the per-user inotify instance limit. Every aira confine/aira run
+# Raise the per-user inotify instance limit. Every aira confine
 # supervisor opens one inotify instance for scope-membership watching
 # (scopeMembershipEvents in internal/runner), and this is a per-user, not
 # per-process, kernel limit shared by everything else the user runs too

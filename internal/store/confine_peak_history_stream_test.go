@@ -19,9 +19,9 @@ func streamFixture(t *testing.T) *DB {
 	db := openConfineHistoryTestDB(t)
 	ctx := context.Background()
 	base := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
-	record := func(kind ResourcePeakKind, signature string, n int, withPeak, withBudget bool) {
+	record := func(kind ResourcePeakKind, repo, signature string, n int, withPeak, withBudget bool) {
 		for i := 0; i < n; i++ {
-			observation := ResourcePeakObservation{Kind: kind, Signature: signature, At: base.Add(time.Duration(i) * time.Minute)}
+			observation := ResourcePeakObservation{Kind: kind, Repo: repo, Signature: signature, At: base.Add(time.Duration(i) * time.Minute)}
 			if withPeak {
 				peak := int64(100 + i)
 				observation.Peak = &peak
@@ -35,26 +35,31 @@ func streamFixture(t *testing.T) *DB {
 			}
 		}
 	}
-	// Signatures chosen to disagree between naive orderings: upper vs lower case,
-	// an embedded NUL (every real confine signature joins argv with NUL), the unit
-	// separator, a multi-byte rune, and a prefix of another signature.
-	record(ResourcePeakKindConfine, "a", 3, true, true)
-	record(ResourcePeakKindConfine, "B", 2, true, false)
-	record(ResourcePeakKindConfine, "a\x00b", 2, false, true)
-	record(ResourcePeakKindConfine, "a\x00", 1, false, false)
-	record(ResourcePeakKindConfine, "é", 2, true, true)
-	record(ResourcePeakKindConfine, "z", 1, true, true)
-	record(ResourcePeakKindPytestWorker, "root\x1fargs", 2, true, true)
-	record(ResourcePeakKindPytestWorker, "root", 1, true, false)
+	// Signatures and repos chosen to disagree between naive orderings: upper vs
+	// lower case, an embedded NUL, the unit separator, a multi-byte rune, a
+	// prefix of another signature, and identical (kind, signature) pairs across
+	// distinct repos (AIRA-384).
+	record(ResourcePeakKindConfine, "", "a", 3, true, true)
+	record(ResourcePeakKindConfine, "0123456789abcdef", "a", 2, true, true)
+	record(ResourcePeakKindConfine, "", "B", 2, true, false)
+	record(ResourcePeakKindConfine, "", "a\x00b", 2, false, true)
+	record(ResourcePeakKindConfine, "", "a\x00", 1, false, false)
+	record(ResourcePeakKindConfine, "", "é", 2, true, true)
+	record(ResourcePeakKindConfine, "", "z", 1, true, true)
+	record(ResourcePeakKindPytestWorker, "", "root\x1fargs", 2, true, true)
+	record(ResourcePeakKindPytestWorker, "", "root", 1, true, false)
+	record(ResourcePeakKindPytestWorker, "fedcba9876543210", "root", 1, true, true)
 	return db
 }
 
-func key(s ResourceBudgetSubjectRows) [2]string { return [2]string{string(s.Kind), s.Signature} }
+func key(s ResourceBudgetSubjectRows) [3]string {
+	return [3]string{string(s.Kind), s.Repo, s.Signature}
+}
 
-func drain(t *testing.T, db *DB, afterKind, afterSignature string) ([]ResourceBudgetSubjectRows, bool) {
+func drain(t *testing.T, db *DB, afterKind, afterRepo, afterSignature string) ([]ResourceBudgetSubjectRows, bool) {
 	t.Helper()
 	var got []ResourceBudgetSubjectRows
-	more, err := db.StreamResourceBudgetSubjects(context.Background(), afterKind, afterSignature, func(s ResourceBudgetSubjectRows) bool {
+	more, err := db.StreamResourceBudgetSubjects(context.Background(), afterKind, afterRepo, afterSignature, func(s ResourceBudgetSubjectRows) bool {
 		got = append(got, s)
 		return true
 	})
@@ -64,12 +69,12 @@ func drain(t *testing.T, db *DB, afterKind, afterSignature string) ([]ResourceBu
 	return got, more
 }
 
-// verifies: AIRA-280 — streaming everything equals the unpaged reader, row for
-// row and in the same order, and that order is Go's bytewise (kind, signature)
-// order (the order the client's "did the cursor advance" check uses).
+// verifies: AIRA-280 / AIRA-384 — streaming everything equals the unpaged reader,
+// row for row and in the same order, and that order is Go's bytewise
+// (kind, repo, signature) order.
 func TestStreamEqualsUnpagedAndGoOrder(t *testing.T) {
 	db := streamFixture(t)
-	streamed, more := drain(t, db, "", "")
+	streamed, more := drain(t, db, "", "", "")
 	if more {
 		t.Fatal("more=true after taking every subject")
 	}
@@ -80,7 +85,7 @@ func TestStreamEqualsUnpagedAndGoOrder(t *testing.T) {
 	if !reflect.DeepEqual(streamed, unpaged) {
 		t.Fatalf("stream != unpaged\nstream:  %+v\nunpaged: %+v", streamed, unpaged)
 	}
-	keys := make([][2]string, 0, len(streamed))
+	keys := make([][3]string, 0, len(streamed))
 	for _, subject := range streamed {
 		keys = append(keys, key(subject))
 	}
@@ -88,16 +93,22 @@ func TestStreamEqualsUnpagedAndGoOrder(t *testing.T) {
 		if keys[i][0] != keys[j][0] {
 			return keys[i][0] < keys[j][0]
 		}
-		return keys[i][1] < keys[j][1]
+		if keys[i][1] != keys[j][1] {
+			return keys[i][1] < keys[j][1]
+		}
+		return keys[i][2] < keys[j][2]
 	}) {
 		t.Fatalf("SQL order disagrees with Go bytewise order: %q", keys)
 	}
-	if len(streamed) != 8 {
-		t.Fatalf("subjects=%d, want 8", len(streamed))
+	if len(streamed) != 10 {
+		t.Fatalf("subjects=%d, want 10", len(streamed))
 	}
 	for _, subject := range streamed {
-		if subject.Signature == "a" && len(subject.Samples) != 3 {
-			t.Fatalf("subject a was split or truncated: %d samples", len(subject.Samples))
+		if subject.Signature == "a" && subject.Repo == "" && len(subject.Samples) != 3 {
+			t.Fatalf("legacy subject a was split or merged: %d samples", len(subject.Samples))
+		}
+		if subject.Signature == "a" && subject.Repo == "0123456789abcdef" && len(subject.Samples) != 2 {
+			t.Fatalf("repo-scoped subject a was split or merged: %d samples", len(subject.Samples))
 		}
 	}
 }
@@ -107,12 +118,12 @@ func TestStreamEqualsUnpagedAndGoOrder(t *testing.T) {
 // `more`: true until the last subject, false on the page that holds it.
 func TestStreamCursorWalkVisitsEachSubjectOnce(t *testing.T) {
 	db := streamFixture(t)
-	all, _ := drain(t, db, "", "")
-	var visited [][2]string
-	kind, signature := "", ""
+	all, _ := drain(t, db, "", "", "")
+	var visited [][3]string
+	kind, repo, signature := "", "", ""
 	for pages := 0; pages < 100; pages++ {
 		var taken *ResourceBudgetSubjectRows
-		more, err := db.StreamResourceBudgetSubjects(context.Background(), kind, signature, func(s ResourceBudgetSubjectRows) bool {
+		more, err := db.StreamResourceBudgetSubjects(context.Background(), kind, repo, signature, func(s ResourceBudgetSubjectRows) bool {
 			if taken != nil {
 				return false
 			}
@@ -127,7 +138,7 @@ func TestStreamCursorWalkVisitsEachSubjectOnce(t *testing.T) {
 			t.Fatal("a page with no subject before the end")
 		}
 		visited = append(visited, key(*taken))
-		kind, signature = string(taken.Kind), taken.Signature
+		kind, repo, signature = string(taken.Kind), taken.Repo, taken.Signature
 		wantMore := len(visited) < len(all)
 		if more != wantMore {
 			t.Fatalf("page %d: more=%v, want %v (the last subject must report more=false even though a take refused nothing)", len(visited), more, wantMore)
@@ -150,9 +161,9 @@ func TestStreamCursorWalkVisitsEachSubjectOnce(t *testing.T) {
 // returned again.
 func TestStreamCursorIsExclusive(t *testing.T) {
 	db := streamFixture(t)
-	all, _ := drain(t, db, "", "")
+	all, _ := drain(t, db, "", "", "")
 	for i, subject := range all {
-		rest, more := drain(t, db, string(subject.Kind), subject.Signature)
+		rest, more := drain(t, db, string(subject.Kind), subject.Repo, subject.Signature)
 		if more {
 			t.Fatalf("more=true after taking all")
 		}
@@ -175,7 +186,7 @@ func TestStreamStopsOfferingAfterRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	offered := 0
-	more, err := db.StreamResourceBudgetSubjects(context.Background(), "", "", func(ResourceBudgetSubjectRows) bool {
+	more, err := db.StreamResourceBudgetSubjects(context.Background(), "", "", "", func(ResourceBudgetSubjectRows) bool {
 		offered++
 		return offered < 2
 	})
@@ -188,9 +199,9 @@ func TestStreamStopsOfferingAfterRefusal(t *testing.T) {
 	// Refusing the very last subject still reports more=true (it exists and was
 	// not taken); accepting it reports false.
 	total := 0
-	_, _ = db.StreamResourceBudgetSubjects(context.Background(), "", "", func(ResourceBudgetSubjectRows) bool { total++; return true })
+	_, _ = db.StreamResourceBudgetSubjects(context.Background(), "", "", "", func(ResourceBudgetSubjectRows) bool { total++; return true })
 	count := 0
-	more, err = db.StreamResourceBudgetSubjects(context.Background(), "", "", func(ResourceBudgetSubjectRows) bool {
+	more, err = db.StreamResourceBudgetSubjects(context.Background(), "", "", "", func(ResourceBudgetSubjectRows) bool {
 		count++
 		return count < total
 	})
@@ -202,7 +213,7 @@ func TestStreamStopsOfferingAfterRefusal(t *testing.T) {
 // verifies: AIRA-280 — an empty history is a clean, empty, final page.
 func TestStreamOnEmptyHistory(t *testing.T) {
 	db := openConfineHistoryTestDB(t)
-	got, more := drain(t, db, "", "")
+	got, more := drain(t, db, "", "", "")
 	if len(got) != 0 || more {
 		t.Fatalf("got=%v more=%v", got, more)
 	}
@@ -216,7 +227,7 @@ func TestStreamKeepsUnknownMeasurementsNil(t *testing.T) {
 	if _, err := db.db.Exec(`INSERT INTO confine_peak_history(kind,signature,peak_rss,oom,at,budget,budget_basis) VALUES('confine','nulls',NULL,0,'2026-09-01T00:00:00Z',NULL,NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := drain(t, db, "confine", "a\x00b")
+	got, _ := drain(t, db, "confine", "", "a\x00b")
 	var found bool
 	for _, subject := range got {
 		if subject.Signature != "nulls" {

@@ -80,9 +80,6 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	if len(argv) > 0 && argv[0] == "__confine-setup" {
 		return runner.RunConfineSetup(argv[1:], stderr)
 	}
-	if len(argv) > 0 && argv[0] == "__supervise" {
-		return runSupervisor(argv[1:], stderr)
-	}
 	if len(argv) > 0 && argv[0] == runner.ConfineSupervisorVerb {
 		return runConfineSupervisor(argv[1:])
 	}
@@ -109,11 +106,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	// rendering decision at all deliberately keep using the explicit
 	// jsonOutput flag below, unaffected by this default: the confine LAUNCH form,
 	// confine-reserve, drain and the other forms that reject --json outright,
-	// watch, run/git/time's live byte streaming during dispatch, and the
-	// deliberate non-JSON suppression contracts of time's and run-log's trailing
-	// summaries (see below). The confine MANAGEMENT forms (--list, --budget,
-	// --status, --kill, --dump) follow renderJSON like every other verb
-	// (AIRA-214); confine-log and confine-input stay byte-transparent.
+	// watch, and git's live byte streaming during dispatch. The confine MANAGEMENT
+	// forms (--list, --budget, --status, --kill, --dump) follow renderJSON like
+	// every other verb (AIRA-214); confine-log and confine-input stay byte-transparent.
 	renderJSON := jsonOutput || !stdoutIsTerminal(stdout)
 	if scopeDirErr != nil {
 		code := store.ErrorCode(scopeDirErr)
@@ -301,7 +296,7 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		status := options["status"] == "true"
 		// AIRA (admission-counter rebuild) S18.
 		dumpPath := options["dump"]
-		management := options["list"] == "true" || options["kill"] != "" || options["front"] != "" || options["resize"] != "" || status || options["budget"] == "true" || dumpPath != ""
+		management := options["list"] == "true" || options["kill"] != "" || options["front"] != "" || options["resize"] != "" || status || options["budget"] == "true" || options["stats"] == "true" || dumpPath != ""
 		if jsonOutput && !management {
 			response := core.Response{Code: "E_CONFINE_ARGUMENT_INVALID", Error: "E_CONFINE_ARGUMENT_INVALID: option --json is not valid for confine", Exit: codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")}
 			return renderConfineRefusal(args, response, true, stdout, stderr)
@@ -379,7 +374,7 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	if verb == "confine-status" {
 		return runConfineStatusCommand(context.Background(), options, renderJSON, stdout, stderr)
 	}
-	if verb == "confine-list" || verb == "confine-kill" || verb == "confine-front" || verb == "confine-resize" || verb == "confine-budget" || verb == "confine-session-tier" {
+	if verb == "confine-list" || verb == "confine-kill" || verb == "confine-front" || verb == "confine-resize" || verb == "confine-budget" || verb == "confine-stats" || verb == "confine-session-tier" {
 		request, requestErr := buildRequest(verb, positional, options)
 		if requestErr != nil {
 			code := store.ErrorCode(requestErr)
@@ -393,6 +388,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 			return renderConfineManagement(core.Response{Code: "E_CONFINE_ARGUMENT_INVALID", Error: "E_CONFINE_ARGUMENT_INVALID: --owner: " + ownerErr.Error(), Exit: codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")}, renderJSON, stdout, stderr)
 		}
 		request.Args["owner"] = owner
+		if verb == "confine-stats" {
+			applyDefaultConfineStatsRepo(request.Args, options)
+		}
 		return dispatchConfineManagementRequest(context.Background(), request, renderJSON, stdout, stderr, injected)
 	}
 	// AIRA (admission-counter rebuild) S18. The hyphenated spelling of
@@ -603,12 +601,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	faceStdout := &lineTrackingWriter{w: stdout}
 	dispatcher := injected
 	if dispatcher == nil {
-		// The dispatcher's own jsonOutput field controls run/git/time's live
-		// output streaming (captured-for-JSON vs streamed-raw), which must stay
-		// tied to the EXPLICIT --json flag rather than the TTY-aware default:
-		// a piped `aira run -- cmd` must keep streaming raw child bytes exactly
-		// as before, never silently switch to buffering them into a JSON blob
-		// merely because stdout isn't a terminal.
+		// The dispatcher's own jsonOutput field controls git's live output
+		// streaming (captured-for-JSON vs streamed-raw), which must stay tied
+		// to the EXPLICIT --json flag rather than the TTY-aware default.
 		dispatcher, err = newDaemonDispatcher(stdin, faceStdout, stderr, jsonOutput)
 		if err != nil {
 			return render(transportErrorResponse(err), renderJSON, stdout, stderr)
@@ -622,161 +617,17 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		return runWatchLoop(watchCtx, dispatcher, scope, request, jsonOutput, stdout, stderr)
 	}
 	response := dispatcher.Dispatch(context.Background(), scope, request)
-	// time, like run-log, stays keyed on the explicit flag: its own summary
-	// says output is not captured, and renderTime deliberately suppresses the
-	// trailing response body in non-JSON mode (the timed command's own output
-	// already streamed live) — that suppression is a deliberate contract, not
-	// an instance of the generic JSON-dump bug, so it must not start emitting
-	// a JSON envelope merely because stdout isn't a terminal.
-	if verb == "time" && !jsonOutput {
-		return renderTime(response, stdout, stderr)
-	}
-	// run-log stays keyed on the explicit flag: its non-JSON mode already
-	// writes raw replayed bytes to stdout (with JSON metadata on stderr),
-	// which is exactly the byte-transparent behaviour a piped/subprocess
-	// consumer wants — switching it to a JSON-enveloped (base64) body by
-	// default when piped would be a regression, not a fix.
-	if verb == "run-log" && !jsonOutput {
-		return renderRunLog(response, stdout, stderr)
-	}
-	if (verb == "run" || verb == "git") && !renderJSON && response.OK && faceStdout.needsSeparator() {
+	if verb == "git" && !renderJSON && response.OK && faceStdout.needsSeparator() {
 		_, _ = io.WriteString(stdout, "\n")
 	}
 	return render(response, renderJSON, stdout, stderr)
-}
-
-func runSupervisor(argv []string, diagnostics io.Writer) int {
-	readyForFailure := supervisorReadyFD(argv)
-	values := map[string]string{}
-	for i := 0; i < len(argv); i += 2 {
-		if i+1 >= len(argv) || !strings.HasPrefix(argv[i], "--") {
-			writeSupervisorFailure(readyForFailure, "E_RUN_ARGUMENT_INVALID", "malformed supervisor arguments")
-			return codes.ExitForCode("E_RUN_ARGUMENT_INVALID")
-		}
-		name := strings.TrimPrefix(argv[i], "--")
-		if name != "control" && name != "ready-fd" && name != "ack-fd" && name != "wiring" {
-			writeSupervisorFailure(readyForFailure, "E_RUN_ARGUMENT_INVALID", "malformed supervisor arguments")
-			return codes.ExitForCode("E_RUN_ARGUMENT_INVALID")
-		}
-		if _, exists := values[name]; exists {
-			writeSupervisorFailure(readyForFailure, "E_RUN_ARGUMENT_INVALID", "duplicate supervisor argument")
-			return codes.ExitForCode("E_RUN_ARGUMENT_INVALID")
-		}
-		values[name] = argv[i+1]
-	}
-	readyFD, readyErr := strconv.Atoi(values["ready-fd"])
-	ackFD, ackErr := strconv.Atoi(values["ack-fd"])
-	if values["control"] == "" || readyErr != nil || ackErr != nil || readyFD < 0 || ackFD < 0 {
-		// readyForFailure, NOT readyFD: strconv.Atoi returns 0 for an unparseable
-		// or missing --ready-fd, and writing the failure to "fd 0" wrapped the
-		// caller's stdin, wrote JSON to it and closed it (AIRA-294).
-		// supervisorReadyFD is -1 unless --ready-fd parsed as a non-negative fd.
-		writeSupervisorFailure(readyForFailure, "E_RUN_ARGUMENT_INVALID", "malformed supervisor arguments")
-		return codes.ExitForCode("E_RUN_ARGUMENT_INVALID")
-	}
-	request, err := runner.ConsumeDetachControl(values["control"])
-	if err != nil {
-		writeSupervisorFailure(readyFD, "E_RUN_ARGUMENT_INVALID", err.Error())
-		return codes.ExitForCode("E_RUN_ARGUMENT_INVALID")
-	}
-	var wiringParams core.WiringParams
-	var reportContext store.TestReportContext
-	wiringRequested := values["wiring"] != ""
-	if wiringRequested {
-		wiringParams, reportContext, err = core.ConsumeDetachedWiringSidecar(values["wiring"])
-		if err != nil {
-			writeSupervisorFailure(readyFD, "E_RUN_ARGUMENT_INVALID", err.Error())
-			return codes.ExitForCode("E_RUN_ARGUMENT_INVALID")
-		}
-		request.TelemetryPending = core.TelemetryPending
-	}
-	// AIRA-85: the supervisor opens NO read-write state.db handle. It builds the
-	// project's local execution dependencies without a store, then takes a
-	// read-only view whose writes relay to the DB-owning daemon, so the daemon
-	// stays the single writer. app.OpenWithDiagnostics is deliberately not used
-	// here — it opens state.db read-write (and would migrate and register from a
-	// background process the daemon knows nothing about).
-	project, err := app.OpenWithoutStore(context.Background(), ".", diagnostics)
-	if err != nil {
-		writeSupervisorFailure(readyFD, "E_RUN_DETACH_FAILED", err.Error())
-		return codes.ExitForCode("E_RUN_DETACH_FAILED")
-	}
-	paths, pathErr := daemon.PathsFromEnv()
-	if pathErr == nil {
-		project.Runner.SetAdmitSocketPath(paths.SocketPath)
-		project.Runner.SetInputRuntimeDir(paths.RuntimeDir)
-	} else if diagnostics != nil {
-		// Not fatal — the run itself is still supervised, exactly as before this
-		// change. But it is no longer silent: with no daemon endpoint there is no
-		// relay, so any telemetry this run settles will be reported incomplete
-		// rather than recorded, and the reason belongs on stderr.
-		_, _ = fmt.Fprintf(diagnostics, "detached supervisor: daemon paths unavailable, telemetry cannot be relayed: %v\n", pathErr)
-	}
-	telemetryStore, err := supervisorTelemetryStore(project, paths)
-	if err != nil {
-		writeSupervisorFailure(readyFD, "E_RUN_DETACH_FAILED", err.Error())
-		return codes.ExitForCode("E_RUN_DETACH_FAILED")
-	}
-	defer telemetryStore.Close()
-	telemetryStore.SetRunner(project.Runner)
-	project.Runner.SetSupervisorLeaseReader(telemetryStore.SupervisorLeaseLive)
-	record, superviseErr := project.Runner.SuperviseRequest(context.Background(), request, readyFD, ackFD)
-	var telemetryErr error
-	if wiringRequested && detachedWiringTerminal(record) {
-		wiring, _, settleErr := core.NewWithRunner(telemetryStore, project.Runner).WireAndSettleDetached(context.Background(), *record, wiringParams, reportContext)
-		telemetryErr = settleErr
-		if diagnostics != nil && !wiring.WiringComplete {
-			for _, warning := range wiring.Warnings {
-				_, _ = fmt.Fprintf(diagnostics, "detached telemetry %s: %s: %s\n", warning.Action, warning.Code, warning.Message)
-			}
-		}
-		if telemetryErr != nil && diagnostics != nil {
-			_, _ = fmt.Fprintf(diagnostics, "detached telemetry settlement: %v\n", telemetryErr)
-		}
-	}
-	if superviseErr != nil {
-		return codes.ExitForCode(store.ErrorCode(superviseErr))
-	}
-	if telemetryErr != nil {
-		return codes.ExitForCode(store.ErrorCode(telemetryErr))
-	}
-	return 0
-}
-
-func detachedWiringTerminal(record *runner.RunRecord) bool {
-	return record != nil && record.Status.Terminal()
-}
-
-func supervisorReadyFD(argv []string) int {
-	for i := 0; i+1 < len(argv); i++ {
-		if argv[i] != "--ready-fd" {
-			continue
-		}
-		fd, err := strconv.Atoi(argv[i+1])
-		if err == nil && fd >= 0 {
-			return fd
-		}
-	}
-	return -1
-}
-
-func writeSupervisorFailure(fd int, code, message string) {
-	if fd < 0 {
-		return
-	}
-	f := os.NewFile(uintptr(fd), "detach-ready")
-	if f == nil {
-		return
-	}
-	_ = json.NewEncoder(f).Encode(map[string]string{"code": code, "error": message})
-	_ = f.Close()
 }
 
 func removeJSON(argv []string) ([]string, bool) {
 	result := make([]string, 0, len(argv))
 	jsonOutput := false
 	end := len(argv)
-	carvedArgv := len(argv) > 0 && (strings.EqualFold(argv[0], "run") || strings.EqualFold(argv[0], "time") || strings.EqualFold(argv[0], "confine"))
+	carvedArgv := len(argv) > 0 && strings.EqualFold(argv[0], "confine")
 	if carvedArgv {
 		for i := 1; i < len(argv); i++ {
 			if argv[i] == "--" {
@@ -787,15 +638,6 @@ func removeJSON(argv []string) ([]string, bool) {
 	}
 	for i, arg := range argv {
 		if i >= end {
-			// A post-`--` token belongs to the TARGET. `run` historically also
-			// treats a target `--json` as its own face selector (it captures
-			// output anyway), but `time` MUST stay byte-transparent: a common
-			// child flag (`gh … --json`, `npm … --json`, `jest --json`) must
-			// reach the child and never flip AIRA into JSON mode + /dev/null the
-			// child's output. So only `run` honours a post-delimiter `--json`.
-			if strings.EqualFold(argv[0], "run") && arg == "--json" {
-				jsonOutput = true
-			}
 			result = append(result, arg)
 			continue
 		}
@@ -867,13 +709,10 @@ var parseArgsAllowedOptions = map[string]map[string]bool{
 	// AIRA-127. `top` takes no options today; the entry exists so an unknown
 	// one is refused by name rather than silently accepted and discarded.
 	"top":            nil,
-	"commands":       {"by": true},
 	"git":            {},
-	"run-kill":       {"steal": true},
-	"run-input":      {"close": true, "steal": true},
-	"run-log":        {"stream": true, "from": true, "tail": true, "follow": true, "full": true, "grep": true},
 	"confine-list":   {"slice": true, "owner": true},
 	"confine-budget": {"slice": true, "owner": true, "limit": true, "direction": true, "grep": true},
+	"confine-stats":  {"repo": true, "all": true, "session": true, "command": true, "ticket": true, "since": true, "by": true, "limit": true, "owner": true},
 	// AIRA (admission-counter rebuild) S18.
 	"confine-dump": {"dump": true, "slice": true, "owner": true},
 	"confine-kill": {"steal": true, "slice": true, "owner": true},
@@ -891,7 +730,6 @@ var parseArgsAllowedOptions = map[string]map[string]bool{
 	"confine-log":   {"stream": true, "from": true, "tail": true, "follow": true, "full": true, "grep": true, "owner": true},
 	"confine-input": {"close": true, "steal": true, "owner": true},
 	"watch":         {"from": true, "from-start": true, "verb": true},
-	"gate":          {"canary_id": true, "verdict": true, "actor": true, "checker": true, "predicate": true, "dimension": true, "argv": true, "cwd": true, "env-allow": true, "timeout-ms": true, "output-cap-bytes": true, "parser": true, "mutation-kind": true, "mutation-file": true, "mutation-test": true, "mutation-occurrence": true, "mutation-pkgdir": true, "mutation-testname": true, "mutation-content": true, "mutation-seed": true, "mutation-expected-result": true},
 }
 
 func parseArgs(verb string, argv []string) ([]string, map[string]string, error) {
@@ -919,12 +757,6 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 	if verb == "confine-report" {
 		return parseConfineReportArgs(argv)
 	}
-	if verb == "run" {
-		return parseRunArgs(argv)
-	}
-	if verb == "time" {
-		return parseTimeArgs(argv)
-	}
 	if verb == "git" {
 		return parseGitArgs(argv)
 	}
@@ -945,19 +777,15 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 		if name == "help" {
 			return nil, nil, &helpRequestError{flag: "--help"}
 		}
-		if name == "rebuild" || name == "steal" || name == "strict" || (name == "tickets" && verb == "import") || ((name == "purge" || name == "force") && verb == "eject") || (name == "close" && (verb == "run-input" || verb == "confine-input")) || (name == "from-start" && verb == "watch") || (name == "list" && verb == "ready") || ((name == "follow" || name == "full") && (verb == "run-log" || verb == "confine-log")) || ((name == "reasoning-subset" || name == "resolve-ticket") && verb == "spend") || (name == "all" && verb == "test-report") || ((name == "newest" || name == "full") && verb == "rant") || (name == "hold" && (verb == "create" || verb == "new")) {
+		if name == "rebuild" || name == "steal" || name == "strict" || (name == "tickets" && verb == "import") || ((name == "purge" || name == "force") && verb == "eject") || (name == "close" && verb == "confine-input") || (name == "from-start" && verb == "watch") || (name == "list" && verb == "ready") || ((name == "follow" || name == "full") && verb == "confine-log") || ((name == "reasoning-subset" || name == "resolve-ticket") && verb == "spend") || (name == "all" && (verb == "test-report" || verb == "confine-stats")) || ((name == "newest" || name == "full") && verb == "rant") || (name == "hold" && (verb == "create" || verb == "new")) {
 			options[name] = "true"
 			continue
 		}
-		gateListValue := verb == "gate" && (name == "argv" || name == "env-allow")
-		if i+1 >= len(argv) || (strings.HasPrefix(argv[i+1], "--") && !gateListValue) {
-			if strings.HasPrefix(verb, "run-") {
-				return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s requires a value", name)
-			}
+		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
 			return nil, nil, fmt.Errorf("E_SELECTOR_INVALID: option --%s requires a value", name)
 		}
 		i++
-		if name == "label" {
+		if name == "label" && verb != "confine" {
 			if options["labels"] != "" {
 				options["labels"] += ","
 			}
@@ -972,7 +800,7 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 				options["fields"] += ","
 			}
 			options["fields"] += argv[i]
-		} else if name == "argv" || name == "env-allow" || (name == "config-env" && verb == "test-report") || (name == "bucket" && verb == "spend") || (verb == "rant" && (name == "tag" || name == "ref")) || (verb == "import" && name == "allocated-max") {
+		} else if (name == "config-env" && verb == "test-report") || (name == "bucket" && verb == "spend") || (verb == "rant" && (name == "tag" || name == "ref")) || (verb == "import" && name == "allocated-max") {
 			options[name] = appendDelimited(options[name], argv[i])
 		} else {
 			options[name] = argv[i]
@@ -982,9 +810,6 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 	// Sorted, so which bad option is named does not depend on map order.
 	for _, name := range sortedKeys(options) {
 		if !allowed[verb][name] {
-			if strings.HasPrefix(verb, "run-") {
-				return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s is not valid for %s", name, verb)
-			}
 			// The suggestion is drawn from the verb's own allowed set, so it can
 			// never name an option this parser would refuse (AIRA-211).
 			return nil, nil, fmt.Errorf("E_SELECTOR_INVALID: option --%s is not valid for %s%s", name, verb, optionDidYouMean(name, sortedKeys(allowed[verb])))
@@ -1191,6 +1016,18 @@ func parseConfineArgs(argv []string) ([]string, map[string]string, error) {
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s: %w", name, err)
 		}
 	}
+	if raw, present := options["cpus"]; present {
+		if _, err := parseConfineCPUs(raw); err != nil {
+			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --cpus: %w", err)
+		}
+	}
+	for _, attr := range []string{"label", "ticket", "phase"} {
+		if raw, present := options[attr]; present {
+			if err := runner.ValidateConfineAttributionValue(attr, raw); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 	return target, options, nil
 }
 
@@ -1205,6 +1042,17 @@ func parseConfineJobBound(raw string) (time.Duration, error) {
 	}
 	if value <= 0 {
 		return 0, errors.New("must be positive")
+	}
+	return value, nil
+}
+
+func parseConfineCPUs(raw string) (int64, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.HasPrefix(raw, "+") {
+		return 0, errors.New("must be a non-negative integer")
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value < 0 {
+		return 0, errors.New("must be a non-negative integer")
 	}
 	return value, nil
 }
@@ -1368,7 +1216,7 @@ func parseWorkerAdmitArgs(argv []string) ([]string, map[string]string, error) {
 // an MCP tool for a machine-to-machine report would be surface with no reader.
 func parseConfineReportArgs(argv []string) ([]string, map[string]string, error) {
 	options := map[string]string{}
-	valued := map[string]bool{"signature": true, "peak-rss": true, "budget": true, "budget-basis": true}
+	valued := map[string]bool{"kind": true, "repo": true, "signature": true, "peak-rss": true, "anon-peak": true, "budget": true, "budget-basis": true}
 	for i := 0; i < len(argv); i++ {
 		name := strings.TrimPrefix(argv[i], "--")
 		if name == "oom" {
@@ -1399,24 +1247,28 @@ func parseConfineReportArgs(argv []string) ([]string, map[string]string, error) 
 
 // runConfineReportCommand relays one aitest pool sample to the daemon over the
 // retained confine-report verb.
-//
-// The kind is fixed to pytest-worker rather than exposed as a --kind flag: this
-// CLI face has exactly one caller (the aitest supervisor, which cannot call
-// runner.ReportPeakSample directly the way an in-process `aira confine` job
-// does at its own teardown), so a generic --kind option would be surface with
-// no second reader.
-//
-// It is best-effort by design and says so on stderr rather than failing loudly:
-// the caller is a pytest run that has already finished its real work, and a
-// suite must never be reported differently because AIRA could not record how
-// much memory it used. Nothing is fabricated to fill a gap — an unparseable or
-// absent term is simply not sent, and the store records it as unevaluated.
 func runConfineReportCommand(ctx context.Context, options map[string]string, stderr io.Writer) int {
+	kind := string(store.ResourcePeakKindPytestWorker)
+	if rawKind := strings.TrimSpace(options["kind"]); rawKind != "" {
+		known := false
+		for _, candidate := range store.ResourcePeakKinds() {
+			if string(candidate) == rawKind {
+				kind = rawKind
+				known = true
+				break
+			}
+		}
+		if !known {
+			_, _ = fmt.Fprintf(stderr, "E_CONFINE_ARGUMENT_INVALID: --kind %q is not a known subject kind\n", rawKind)
+			return codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")
+		}
+	}
 	report := runner.ConfinePeakReport{
-		Kind:        string(store.ResourcePeakKindPytestWorker),
+		Kind:        kind,
 		Signature:   options["signature"],
 		OOM:         options["oom"] == "true",
 		BudgetBasis: options["budget-basis"],
+		Repo:        strings.TrimSpace(options["repo"]),
 	}
 	if raw := options["peak-rss"]; raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)
@@ -1425,6 +1277,14 @@ func runConfineReportCommand(ctx context.Context, options map[string]string, std
 			return codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")
 		}
 		report.Peak = &value
+	}
+	if raw := options["anon-peak"]; raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || value <= 0 {
+			_, _ = fmt.Fprintf(stderr, "E_CONFINE_ARGUMENT_INVALID: --anon-peak must be a positive byte count, got %q\n", raw)
+			return codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")
+		}
+		report.AnonPeak = &value
 	}
 	if raw := options["budget"]; raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)
@@ -1481,7 +1341,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s does not take a value", name)
 			}
 			options[name] = "true"
-		case "list", "steal", "budget":
+		case "list", "steal", "budget", "stats", "all":
 			if hasInline {
 				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s does not take a value", name)
 			}
@@ -1507,7 +1367,9 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 		// AIRA-312 adds --resize and its required --memory-reserve (the new
 		// reserve), which is otherwise a launch option.
 		// AIRA-336 adds --budget's selection: --limit, --direction and --grep.
-		case "kill", "front", "resize", "memory-reserve", "slice", "owner", "dump", "limit", "direction", "grep":
+		// AIRA-383 adds --stats's filters: --repo, --session, --command, --ticket, --since, --by.
+		case "kill", "front", "resize", "memory-reserve", "slice", "owner", "dump", "limit", "direction", "grep",
+			"repo", "session", "command", "ticket", "since", "by":
 			value := inline
 			if !hasInline {
 				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
@@ -1521,15 +1383,8 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 			}
 			options[name] = value
 		default:
-			// AIRA-243. An option that is genuinely a confine LAUNCH flag
-			// (--memory-reserve, --cpu-timeout, --exclusive, ...) typed here, with
-			// no `--` delimiter, used to get the SAME generic "not valid for confine
-			// management" refusal as a plain typo — which is technically true but
-			// misdirects an operator who has a real flag and simply forgot the
-			// delimiter (the reported case: no `--cpu-timeout` error implied to a
-			// peer that the flag did not exist at all). Named explicitly instead.
 			if confineLaunchOptionValueless(name) || confineLaunchOptionTakesValue(name) {
-				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --%s ... -- <cmd>; it is not valid for confine management (--list/--budget/--dump/--kill/--front/--resize/--status) on its own (run 'aira confine --help' for the full option list)", name, name)
+				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --%s ... -- <cmd>; it is not valid for confine management (--list/--budget/--stats/--dump/--kill/--front/--resize/--status) on its own (run 'aira confine --help' for the full option list)", name, name)
 			}
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s is not valid for confine management", name)
 		}
@@ -1546,36 +1401,45 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 	resize := options["resize"] != ""
 	status := options["status"] == "true"
 	budget := options["budget"] == "true"
+	stats := options["stats"] == "true"
 	dump := options["dump"] != ""
 	selected := 0
-	for _, chosen := range []bool{list, kill, front, resize, status, budget, dump} {
+	for _, chosen := range []bool{list, kill, front, resize, status, budget, stats, dump} {
 		if chosen {
 			selected++
 		}
 	}
-	// AIRA-312. --memory-reserve is a management option only beside --resize;
-	// anywhere else it is the launch option typed without its -- <cmd>
-	// delimiter, and that refusal (AIRA-243 (c)) must name the delimiter even
-	// when no management flag was selected at all, so it precedes the
-	// zero-selection check below.
 	if _, present := options["memory-reserve"]; present && !resize {
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --memory-reserve is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --memory-reserve 4G -- <cmd>; in confine management it is valid only with --resize <selector>")
 	}
+	if _, present := options["ticket"]; present && !stats && selected == 0 {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --ticket is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --ticket AIRA-1 -- <cmd>; in confine management it is valid only with --stats")
+	}
 	if selected == 0 {
-		// AIRA-243. Previously documented ONLY the management form, leaving an
-		// operator who typed a bare `aira confine` (or a launch attempt that
-		// mis-parsed to zero recognised management flags) with no hint that a
-		// launch form exists at all.
-		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine requires either a management flag (--list, --budget, --dump <file>, --kill <selector>, --front <selector>, --resize <selector> --memory-reserve SZ, or --status [<selector>]) or a launch target after the -- delimiter (e.g. aira confine --memory-reserve 4G -- make test); run 'aira confine --help' for the full option list")
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine requires either a management flag (--list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector> --memory-reserve SZ, or --status [<selector>]) or a launch target after the -- delimiter (e.g. aira confine --memory-reserve 4G -- make test); run 'aira confine --help' for the full option list")
 	}
 	if selected != 1 {
-		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine management requires exactly one of --list, --budget, --dump <file>, --kill <selector>, --front <selector>, --resize <selector>, or --status [<selector>]")
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine management requires exactly one of --list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector>, or --status [<selector>]")
 	}
-	// AIRA-336. The selection belongs to --budget alone; accepted anywhere else
-	// it would be silently discarded.
-	for _, name := range []string{"limit", "direction", "grep"} {
+	if _, present := options["limit"]; present && !budget && !stats {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --limit is valid only with --budget or --stats")
+	}
+	for _, name := range []string{"direction", "grep"} {
 		if _, present := options[name]; present && !budget {
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is valid only with --budget", name)
+		}
+	}
+	for _, name := range []string{"repo", "all", "session", "command", "ticket", "since", "by"} {
+		if _, present := options[name]; present && !stats {
+			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is valid only with --stats", name)
+		}
+	}
+	if stats {
+		if options["slice"] != "" {
+			return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --slice is not valid with --stats: confine_runs is machine-wide; filter with --repo, --all, or --session")
+		}
+		if _, err := runner.ParseConfineStatsFilter(options["repo"], options["all"] == "true", options["session"], options["command"], options["ticket"], options["since"], options["by"], options["limit"], "", time.Now().UTC()); err != nil {
+			return nil, nil, err
 		}
 	}
 	if !kill && !front && !resize && options["steal"] == "true" {
@@ -1614,7 +1478,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 // confine-reserve/confine-log/confine-input/confine-report are real, separate
 // features with their own callers (aitest, a detached job's own handle), not
 // part of the two modes AIRA-243 is about.
-var confineHelpVerbs = []string{"confine", "confine-list", "confine-budget", "confine-dump", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-status"}
+var confineHelpVerbs = []string{"confine", "confine-list", "confine-budget", "confine-stats", "confine-dump", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-status"}
 
 // runConfineHelpCommand answers `aira confine --help` when the request reaches
 // the parser (e.g. `confine --list --help`); the common spelling is answered by
@@ -1699,6 +1563,15 @@ func runConfineCommand(ctx context.Context, target []string, options map[string]
 			return refuseConfineLaunch(stderr, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --vram: %v", err))
 		}
 	}
+	var cpusVal int64
+	cpusSet := false
+	if raw, present := options["cpus"]; present {
+		cpusVal, err = parseConfineCPUs(raw)
+		if err != nil {
+			return refuseConfineLaunch(stderr, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --cpus: %v", err))
+		}
+		cpusSet = true
+	}
 	// AIRA-281. The summary path is made absolute HERE, once, so a detached
 	// supervisor (whose cwd is not this one) and the foreground path name the same
 	// file. The runner refuses a relative path regardless, so the rule does not
@@ -1714,9 +1587,15 @@ func runConfineCommand(ctx context.Context, target []string, options map[string]
 		}
 		summaryFile = absolute
 	}
+	cwd, _ := os.Getwd()
 	request := runner.ConfineRequest{
 		Slice: options["slice"], Name: options["name"], Argv: append([]string(nil), target...),
 		Owner:       owner,
+		Cwd:         cwd,
+		Label:       options["label"],
+		Ticket:      options["ticket"],
+		Phase:       options["phase"],
+		Quiet:       options["quiet"] == "true",
 		SummaryFile: summaryFile, SummaryTreeHash: options["summary-tree-hash"],
 		MemoryReserve: reserve, MemoryReservePinned: reservePinned, MemoryReserveFromEnv: reserveFromEnv,
 		DelegateRAM:      options["delegate-ram"] == "true",
@@ -1727,6 +1606,9 @@ func runConfineCommand(ctx context.Context, target []string, options map[string]
 		// false and the detached job's stdin is /dev/null, exactly as before.
 		StdinConnect:   options["stdin-connect"] == "true",
 		ScopeMemoryMax: maximum, ScopeMemoryHigh: high,
+		CPUs:         cpusVal,
+		CPUSet:       cpusSet,
+		NoCPUEnv:     options["no-cpu-env"] == "true",
 		VRAMBytes:    vramBytes,
 		HighPriority: highPriority, // AIRA-340, AIRA-348
 		Timeout:      jobTimeout, CPUTimeout: jobCPUTimeout,
@@ -2358,6 +2240,12 @@ func runConfineManagementCommand(ctx context.Context, options map[string]string,
 	if err != nil {
 		return renderConfineManagement(core.Response{Code: "E_CONFINE_ARGUMENT_INVALID", Error: "E_CONFINE_ARGUMENT_INVALID: --owner: " + err.Error(), Exit: codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")}, jsonOutput, stdout, stderr)
 	}
+	if options["stats"] == "true" {
+		statsArgs := map[string]any{"owner": owner}
+		buildConfineStatsArgs(statsArgs, options)
+		applyDefaultConfineStatsRepo(statsArgs, options)
+		return dispatchConfineManagementRequest(ctx, core.Request{Verb: "confine-stats", Args: statsArgs}, jsonOutput, stdout, stderr, injected)
+	}
 	verb := "confine-list"
 	args := map[string]any{"slice": options["slice"], "owner": owner}
 	if options["budget"] == "true" {
@@ -2389,7 +2277,7 @@ func dispatchConfineManagementRequest(ctx context.Context, request core.Request,
 	}
 	// AIRA-381. confine-session-tier is machine-wide and its daemon handler
 	// refuses a slice key, so none is inserted for it.
-	if request.Verb != "confine-session-tier" {
+	if request.Verb != "confine-session-tier" && request.Verb != "confine-stats" {
 		slice, _ := request.Args["slice"].(string)
 		request.Args["slice"] = runner.ResolveConfineSlice(slice)
 	}
@@ -2408,6 +2296,9 @@ func dispatchConfineManagementRequest(ctx context.Context, request core.Request,
 	if request.Verb == "confine-budget" && !jsonOutput && response.OK {
 		grep, _ := request.Args["grep"].(string)
 		return renderConfineBudgetResponse(response, grep, stdout, stderr)
+	}
+	if request.Verb == "confine-stats" && !jsonOutput && response.OK {
+		return renderConfineStatsResponse(response, stdout, stderr)
 	}
 	return renderConfineManagement(response, jsonOutput, stdout, stderr)
 }
@@ -2486,55 +2377,6 @@ func parseGitArgs(argv []string) ([]string, map[string]string, error) {
 	return positionals, map[string]string{}, nil
 }
 
-func parseRunArgs(argv []string) ([]string, map[string]string, error) {
-	options := map[string]string{}
-	delimiter := -1
-	for i, arg := range argv {
-		if arg == "--" {
-			delimiter = i
-			break
-		}
-	}
-	if delimiter < 0 {
-		return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run requires the standalone -- launch delimiter")
-	}
-	for i := 0; i < delimiter; i++ {
-		arg := argv[i]
-		if !strings.HasPrefix(arg, "--") || arg == "--" {
-			return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run options must precede the launch delimiter")
-		}
-		name := strings.TrimPrefix(arg, "--")
-		if name == "merge" || name == "realtime" || name == "pty" || name == "detach" || name == "stdin-connect" || name == "follow" || name == "no-stdin" || name == "store-stdin" || name == "no-admit" || name == "strict-wiring" {
-			options[name] = "true"
-			continue
-		}
-		if i+1 >= delimiter || strings.HasPrefix(argv[i+1], "--") {
-			return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s requires a value", name)
-		}
-		i++
-		value := argv[i]
-		switch name {
-		case "prefix", "env", "config-env":
-			options[name] = appendDelimited(options[name], value)
-		case "cwd", "stdin", "timeout", "cpu-timeout", "ticket", "phase", "label", "tool", "report", "report-stream", "suite", "shard", "retry", "usage", "provider", "memory-max", "memory-high":
-			if options[name] != "" {
-				return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s may occur once", name)
-			}
-			options[name] = value
-		default:
-			return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s is not valid for run", name)
-		}
-	}
-	target := append([]string(nil), argv[delimiter+1:]...)
-	if len(target) == 0 {
-		return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run target argv is empty")
-	}
-	if _, _, err := parseScopeMemoryOptions(options, "E_RUN_ARGUMENT_INVALID"); err != nil {
-		return nil, nil, err
-	}
-	return target, options, nil
-}
-
 func parseScopeMemoryOptions(options map[string]string, code string) (int64, int64, error) {
 	parse := func(name string) (int64, error) {
 		raw, present := options[name]
@@ -2569,55 +2411,6 @@ func parseScopeMemoryOptions(options map[string]string, code string) (int64, int
 	return maximum, high, nil
 }
 
-func parseTimeArgs(argv []string) ([]string, map[string]string, error) {
-	options := map[string]string{}
-	delimiter := -1
-	for i, arg := range argv {
-		if arg == "--" {
-			delimiter = i
-			break
-		}
-	}
-	if delimiter < 0 {
-		return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: time requires the standalone -- launch delimiter")
-	}
-	for i := 0; i < delimiter; i++ {
-		arg := argv[i]
-		if !strings.HasPrefix(arg, "--") || arg == "--" {
-			return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: time options must precede the launch delimiter")
-		}
-		name := strings.TrimPrefix(arg, "--")
-		if name == "no-prefix" {
-			options[name] = "true"
-			continue
-		}
-		if i+1 >= delimiter || strings.HasPrefix(argv[i+1], "--") {
-			return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s requires a value", name)
-		}
-		i++
-		value := argv[i]
-		switch name {
-		case "prefix", "env":
-			options[name] = appendDelimited(options[name], value)
-		case "cwd", "timeout", "ticket", "phase", "label":
-			if options[name] != "" {
-				return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s may occur once", name)
-			}
-			options[name] = value
-		default:
-			return nil, nil, fmt.Errorf("E_RUN_ARGUMENT_INVALID: option --%s is not valid for time", name)
-		}
-	}
-	if options["no-prefix"] == "true" && options["prefix"] != "" {
-		return nil, nil, errors.New("E_RUN_ARGUMENT_INVALID: --prefix and --no-prefix are mutually exclusive")
-	}
-	target := append([]string(nil), argv[delimiter+1:]...)
-	if len(target) == 0 {
-		return nil, nil, errors.New("E_RUN_ARGUMENT_INVALID: time target argv is empty")
-	}
-	return target, options, nil
-}
-
 const optionListSeparator = "\x00"
 
 func appendDelimited(existing, value string) string {
@@ -2632,14 +2425,6 @@ func splitOptionList(value string) []string {
 		return nil
 	}
 	return strings.Split(value, optionListSeparator)
-}
-
-func canonicalOptionList(value string) []string {
-	values := splitOptionList(value)
-	if values == nil {
-		return []string{}
-	}
-	return values
 }
 
 func buildRequest(verb string, positional []string, options map[string]string) (core.Request, error) {
@@ -2686,47 +2471,6 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 		}
 		args["project"], args["prefix"] = project, options["prefix"]
 		args["purge"], args["force"] = options["purge"] == "true", options["force"] == "true"
-	case "run":
-		if len(positional) == 0 {
-			return core.Request{}, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run target argv is empty")
-		}
-		args["argv"] = append([]string(nil), positional...)
-		// nil means “use the configured project prefix”; a non-nil token list
-		// is an explicit per-run override.
-		args["prefix"] = splitOptionList(options["prefix"])
-		args["cwd"] = options["cwd"]
-		args["env"] = canonicalOptionList(options["env"])
-		args["merge"] = options["merge"] == "true"
-		args["realtime"] = options["realtime"] == "true"
-		args["pty"] = options["pty"] == "true"
-		args["detach"] = options["detach"] == "true"
-		args["stdin_connect"] = options["stdin-connect"] == "true"
-		args["follow"] = options["follow"] == "true"
-		args["stdin"] = options["stdin"]
-		args["no_stdin"] = options["no-stdin"] == "true"
-		args["store_stdin"] = options["store-stdin"] == "true"
-		args["no_admit"] = options["no-admit"] == "true"
-		if value, ok := options["memory-max"]; ok {
-			args["memory_max"] = value
-		}
-		if value, ok := options["memory-high"]; ok {
-			args["memory_high"] = value
-		}
-		args["timeout"] = options["timeout"]
-		args["cpu_timeout"] = options["cpu-timeout"]
-		args["ticket"] = options["ticket"]
-		args["phase"] = options["phase"]
-		args["label"] = options["label"]
-		args["tool"] = options["tool"]
-		args["report"] = options["report"]
-		args["report_stream"] = options["report-stream"]
-		args["suite"] = options["suite"]
-		args["config_env"] = canonicalOptionList(options["config-env"])
-		args["shard"] = options["shard"]
-		args["retry"] = options["retry"]
-		args["usage"] = options["usage"]
-		args["provider"] = options["provider"]
-		args["strict_wiring"] = options["strict-wiring"] == "true"
 	case "confine":
 		if len(positional) == 0 {
 			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine target argv is empty")
@@ -2774,6 +2518,11 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 		}
 		args["slice"], args["owner"] = options["slice"], options["owner"]
 		args["limit"], args["direction"], args["grep"] = options["limit"], options["direction"], options["grep"]
+	case "confine-stats":
+		if len(positional) != 0 {
+			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-stats accepts no selector")
+		}
+		buildConfineStatsArgs(args, options)
 	case "confine-session-tier":
 		// AIRA-381. Two positionals, validated by the daemon's own validator so a
 		// bad value is refused before anything is sent.
@@ -2804,25 +2553,6 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 			}
 			args["memory_reserve"] = raw
 		}
-	case "time":
-		if len(positional) == 0 {
-			return core.Request{}, errors.New("E_RUN_ARGUMENT_INVALID: time target argv is empty")
-		}
-		args["argv"] = append([]string(nil), positional...)
-		if options["prefix"] != "" {
-			args["prefix"] = splitOptionList(options["prefix"])
-		}
-		args["no_prefix"] = options["no-prefix"] == "true"
-		args["cwd"], args["env"], args["timeout"] = options["cwd"], canonicalOptionList(options["env"]), options["timeout"]
-		args["ticket"], args["phase"], args["label"] = options["ticket"], options["phase"], options["label"]
-	case "commands":
-		if len(positional) == 0 || (positional[0] != "ls" && positional[0] != "count") {
-			return core.Request{}, errors.New("commands requires ls|count")
-		}
-		if positional[0] == "count" && options["by"] == "" {
-			return core.Request{}, errors.New("commands count requires --by <field>")
-		}
-		args["subverb"], args["query"], args["by"] = positional[0], strings.Join(positional[1:], " "), options["by"]
 	case "git":
 		if len(positional) == 0 {
 			return core.Request{}, fmt.Errorf("E_GIT_ARG_INVALID: git requires clone|fetch|push|ls-remote")
@@ -2865,30 +2595,6 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 				return core.Request{}, fmt.Errorf("E_GIT_ARG_INVALID: git arguments may not begin with '-'")
 			}
 		}
-	case "run-kill":
-		if len(positional) != 1 {
-			return core.Request{}, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run-kill requires <run-id>")
-		}
-		args["run_id"] = positional[0]
-		args["steal"] = options["steal"] == "true"
-	case "run-input":
-		if len(positional) != 1 {
-			return core.Request{}, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run-input requires <run-id>")
-		}
-		args["run_id"] = positional[0]
-		args["close"] = options["close"] == "true"
-		args["steal"] = options["steal"] == "true"
-	case "run-log":
-		if len(positional) != 1 {
-			return core.Request{}, fmt.Errorf("E_RUN_ARGUMENT_INVALID: run-log requires <run-id>")
-		}
-		args["run_id"] = positional[0]
-		args["stream"] = options["stream"]
-		args["follow"] = options["follow"] == "true"
-		args["from"] = options["from"]
-		args["tail"] = options["tail"]
-		args["full"] = options["full"] == "true"
-		args["grep"] = options["grep"]
 	case "watch":
 		if len(positional) > 1 {
 			return core.Request{}, fmt.Errorf("watch accepts at most one selector")
@@ -3356,61 +3062,6 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 		if len(positional) != 0 {
 			return core.Request{}, fmt.Errorf("check accepts no positional arguments")
 		}
-	case "gate":
-		if len(positional) == 0 {
-			return core.Request{}, fmt.Errorf("gate requires an operation")
-		}
-		args["subverb"] = strings.ToLower(positional[0])
-		switch args["subverb"] {
-		case "ls", "check":
-			if len(positional) != 1 {
-				return core.Request{}, fmt.Errorf("gate %s accepts no positional arguments", args["subverb"])
-			}
-		case "add", "show", "set", "run", "attest", "prove", "review":
-			if len(positional) != 2 {
-				return core.Request{}, fmt.Errorf("gate %s requires <gate-id>", args["subverb"])
-			}
-			args["gate_id"] = positional[1]
-			if args["subverb"] == "add" || args["subverb"] == "set" {
-				// An explicit canary id override, bound into canary_ids by the
-				// materializing store (core.go gate add/set).
-				if value := options["canary_id"]; value != "" {
-					args["canary_id"] = value
-				}
-			}
-			if args["subverb"] == "attest" {
-				if options["verdict"] == "" || options["actor"] == "" {
-					return core.Request{}, fmt.Errorf("gate attest requires --verdict and --actor")
-				}
-				args["verdict"], args["actor"] = options["verdict"], options["actor"]
-			}
-		case "canary-run", "canary-show":
-			if len(positional) != 2 {
-				return core.Request{}, fmt.Errorf("gate %s requires <canary-id>", args["subverb"])
-			}
-			args["canary_id"] = positional[1]
-			if options["canary_id"] != "" {
-				// The id is positional here; a second spelling would be one of two
-				// competing values, one of them silently dropped.
-				return core.Request{}, fmt.Errorf("E_SELECTOR_INVALID: option --canary_id is not valid for gate %s (give the canary id positionally)", args["subverb"])
-			}
-		default:
-			return core.Request{}, fmt.Errorf("unknown gate operation %q", args["subverb"])
-		}
-		for option, argument := range map[string]string{"checker": "checker", "predicate": "predicate", "dimension": "dimension", "cwd": "cwd", "timeout-ms": "timeout_ms", "output-cap-bytes": "output_cap_bytes", "parser": "parser", "mutation-kind": "mutation_kind", "mutation-file": "mutation_file", "mutation-test": "mutation_test", "mutation-occurrence": "mutation_occurrence", "mutation-pkgdir": "mutation_pkgdir", "mutation-testname": "mutation_testname", "mutation-content": "mutation_content", "mutation-seed": "mutation_seed", "mutation-expected-result": "mutation_expected_result"} {
-			if value := options[option]; value != "" {
-				args[argument] = value
-			}
-		}
-		if options["actor"] != "" {
-			args["actor"] = options["actor"]
-		}
-		if value := options["argv"]; value != "" {
-			args["argv"] = splitOptionList(value)
-		}
-		if value := options["env-allow"]; value != "" {
-			args["env_allow"] = splitOptionList(value)
-		}
 	default:
 		return core.Request{}, fmt.Errorf("E_UNKNOWN_VERB: unknown verb %q", verb)
 	}
@@ -3597,7 +3248,7 @@ func renderHelp(response core.Response, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", entry["verb"], entry["usage"], entry["summary"])
 	}
 	if err := table.Flush(); err != nil {
-		return codes.ExitForCode("E_RUN_DETACH_FAILED")
+		return codes.ExitForCode("E_INTERNAL")
 	}
 	// Face-level globals belong to this adapter, not to the core dispatch table
 	// the listing above is generated from, so they are named here (AIRA-82).
@@ -3649,12 +3300,12 @@ func render(response core.Response, jsonOutput bool, stdout, stderr io.Writer) i
 	}
 	if response.AfterWrite != nil {
 		if err := response.AfterWrite(response.OK && writeErr == nil); err != nil {
-			_, _ = fmt.Fprintf(stderr, "E_RUN_DETACH_FAILED: %v\n", err)
-			return codes.ExitForCode("E_RUN_DETACH_FAILED")
+			_, _ = fmt.Fprintf(stderr, "E_INTERNAL: %v\n", err)
+			return codes.ExitForCode("E_INTERNAL")
 		}
 	}
 	if writeErr != nil {
-		return codes.ExitForCode("E_RUN_DETACH_FAILED")
+		return codes.ExitForCode("E_INTERNAL")
 	}
 	if response.Exit != 0 {
 		return response.Exit
@@ -3732,7 +3383,7 @@ func renderConfineListResponse(response core.Response, stdout, stderr io.Writer)
 			reserve, confineString(record.Cap))
 	}
 	if err := table.Flush(); err != nil {
-		return codes.ExitForCode("E_RUN_DETACH_FAILED")
+		return codes.ExitForCode("E_INTERNAL")
 	}
 	// AIRA-183. The legend for the two states AIRA-102's "no" used to conflate,
 	// printed ONLY when a row actually shows one of them and naming only the
@@ -4230,12 +3881,20 @@ func renderSmallLaneLine(reserve *runner.ConfineSliceReserve) string {
 	if !reserve.GrantedEstablished {
 		return fmt.Sprintf("small-job lane: unevaluated of %s booked%s", runner.FormatConfineBytes(reserve.LaneCapacityBytes), tail)
 	}
+	shownCap := reserve.LaneCapacityBytes
+	if reserve.LaneUsedBytes > reserve.LaneCapacityBytes && reserve.LaneEffectiveCapacityBytes >= reserve.LaneUsedBytes {
+		shownCap = reserve.LaneEffectiveCapacityBytes
+	}
+	state := ""
+	if reserve.LaneUsedBytes > max(reserve.LaneCapacityBytes, reserve.LaneEffectiveCapacityBytes) {
+		state = "OVER, shut: "
+	}
 	jobs := "jobs"
 	if reserve.LaneJobs == 1 {
 		jobs = "job"
 	}
-	return fmt.Sprintf("small-job lane: %.1fG of %s booked by %d %s%s",
-		float64(reserve.LaneUsedBytes)/float64(int64(1)<<30), runner.FormatConfineBytes(reserve.LaneCapacityBytes),
+	return fmt.Sprintf("small-job lane: %s%.1fG of %s booked by %d %s%s",
+		state, float64(reserve.LaneUsedBytes)/float64(int64(1)<<30), runner.FormatConfineBytes(shownCap),
 		reserve.LaneJobs, jobs, tail)
 }
 
@@ -4380,63 +4039,4 @@ func renderHuman(response core.Response, out io.Writer) error {
 		}
 	}
 	return nil
-}
-
-func renderRunLog(response core.Response, stdout, stderr io.Writer) int {
-	if chunk, ok := response.Data.(*runner.OutputChunk); ok && chunk != nil {
-		_, _ = stdout.Write(chunk.Bytes)
-		metadata := map[string]any{
-			"run_id": chunk.RunID, "stream": chunk.Stream, "offset": chunk.Offset,
-			"next_offset": chunk.NextOffset, "total_bytes": chunk.TotalBytes,
-			"complete": chunk.Complete, "truncated": chunk.Truncated,
-			"output_state": chunk.OutputState, "run_status": chunk.RunStatus,
-			"error_codes": chunk.ErrorCodes,
-		}
-		data, _ := json.Marshal(metadata)
-		_, _ = fmt.Fprintln(stderr, string(data))
-	} else if response.Error != "" {
-		_, _ = fmt.Fprintln(stderr, response.Error)
-	}
-	if response.Exit != 0 {
-		return response.Exit
-	}
-	if !response.OK {
-		return codes.ExitForCode(response.Code)
-	}
-	return 0
-}
-
-func renderTime(response core.Response, stdout, stderr io.Writer) int {
-	var writeErr error
-	for _, warning := range response.Warnings {
-		if _, err := fmt.Fprintf(stderr, "warning: %s\n", warning); err != nil && writeErr == nil {
-			writeErr = err
-		}
-	}
-	if !response.OK && response.Error != "" {
-		if _, err := fmt.Fprintln(stderr, response.Error); err != nil && writeErr == nil {
-			writeErr = err
-		}
-	}
-	if writeErr == nil && response.OK {
-		if flusher, ok := stdout.(interface{ Flush() error }); ok {
-			writeErr = flusher.Flush()
-		}
-	}
-	if response.AfterWrite != nil {
-		if err := response.AfterWrite(response.OK && writeErr == nil); err != nil {
-			_, _ = fmt.Fprintf(stderr, "E_RUN_DETACH_FAILED: %v\n", err)
-			return codes.ExitForCode("E_RUN_DETACH_FAILED")
-		}
-	}
-	if writeErr != nil {
-		return codes.ExitForCode("E_RUN_DETACH_FAILED")
-	}
-	if response.Exit != 0 {
-		return response.Exit
-	}
-	if response.OK {
-		return 0
-	}
-	return codes.ExitForCode(response.Code)
 }

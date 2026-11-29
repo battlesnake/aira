@@ -136,6 +136,22 @@ func TestTopLaneLineReadsOverCapacityAsShut(t *testing.T) {
 	if got := topLaneLine(at); strings.Contains(got, "OVER") || !strings.Contains(got, "8192M/8192M") {
 		t.Fatalf("at-capacity lane line=%q, want the figures and no OVER", got)
 	}
+
+	// AIRA-385: when elastic expansion raises LaneEffectiveCapacityBytes above
+	// LaneCapacityBytes, usage within LaneEffectiveCapacityBytes displays the
+	// effective capacity and does NOT claim "OVER, shut: ".
+	elastic := topLaneFrame(9*gib, 9)
+	elastic.LaneCapacityBytes = 4 * gib
+	elastic.LaneEffectiveCapacityBytes = 12 * gib
+	if got, want := topLaneLine(elastic), "small-job lane 9216M/12288M, 9 jobs, max 1024M each"; got != want {
+		t.Fatalf("elastic lane line=%q, want %q", got, want)
+	}
+	overElastic := topLaneFrame(13*gib, 13)
+	overElastic.LaneCapacityBytes = 4 * gib
+	overElastic.LaneEffectiveCapacityBytes = 12 * gib
+	if got := topLaneLine(overElastic); !strings.Contains(got, "OVER, shut: 13312M/4096M") {
+		t.Fatalf("over-elastic lane line=%q, want OVER, shut against base capacity", got)
+	}
 }
 
 // The lane's used figure and job count are meaningful only with an established

@@ -136,9 +136,13 @@ func naiveConfineDeadlineDraft(scope Scope, cmd *exec.Cmd, fire <-chan deadlineF
 		}, waitCh
 	case fired := <-fire:
 		killErr := scope.Kill()
+		kindName := "wall-timeout"
+		if fired.Kind == deadlineKindCPU {
+			kindName = "cpu-timeout"
+		}
 		return naiveConfineDeadlineOutcome{
 			Exit:         128 + int(syscall.SIGKILL),
-			TerminatedBy: "deadline:" + fired.Code,
+			TerminatedBy: "deadline:" + kindName,
 			KillWritten:  killErr == nil,
 		}, waitCh
 	}
@@ -276,7 +280,7 @@ func TestAIRA138NaiveConfineDeadlineFabricatesAKill(t *testing.T) {
 	}
 
 	fire <- deadlineFire{
-		Actor: "run-cpu-timeout", Code: "E_RUN_CPU_TIMEOUT",
+		Kind:   deadlineKindCPU,
 		Budget: 100 * time.Millisecond, Observed: 150 * time.Millisecond,
 	}
 	var result draftResult
@@ -293,7 +297,7 @@ func TestAIRA138NaiveConfineDeadlineFabricatesAKill(t *testing.T) {
 	if outcome.Exit != 137 {
 		t.Fatalf("the naive draft did not take its deadline branch (exit=%d); the reproduction is vacuous", outcome.Exit)
 	}
-	if outcome.TerminatedBy != "deadline:E_RUN_CPU_TIMEOUT" {
+	if outcome.TerminatedBy != "deadline:cpu-timeout" {
 		t.Fatalf("the naive draft did not attribute the death to the deadline: terminated-by=%q", outcome.TerminatedBy)
 	}
 	if !outcome.KillWritten {
@@ -351,15 +355,11 @@ func TestAIRA138DeadlineSourcePrimitivesAreReusableFromConfine(t *testing.T) {
 	defer source.halt()
 	select {
 	case fired := <-source.C:
-		if fired.Code != "E_RUN_CPU_TIMEOUT" || fired.Budget != 50*time.Millisecond {
+		if fired.Kind != deadlineKindCPU || fired.Budget != 50*time.Millisecond {
 			t.Fatalf("unexpected fire: %+v", fired)
 		}
-		// The discriminator problem AIRA-138 §4.2 must solve, pinned here: a
-		// confine call site can only tell the two bounds apart by string-matching
-		// a RUN-flavoured error code. `Observed` is not a discriminator either —
-		// its own doc says it is zero for the wall bound, and reading a
-		// zero-valued field as evidence is the fake-evidence pattern this
-		// package refuses everywhere else.
+		// `Kind` is the typed discriminator (`Observed` is zero for the wall
+		// bound and never read as a discriminator).
 		if fired.Observed <= 0 {
 			t.Fatalf("the CPU bound reported no observed consumption: %+v", fired)
 		}

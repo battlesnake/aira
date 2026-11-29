@@ -152,7 +152,7 @@ func TestMCPScopeDirIsDeclaredOnProjectScopedToolsOnly(t *testing.T) {
 	// AIRA-196 adds the two detached-confine job I/O tools: both address a
 	// machine-wide record store and resolve no project.
 	projectLess := map[string]bool{"aira_eject": true, "aira_confine_list": true, "aira_confine_kill": true, "aira_confine_front": true, "aira_confine_resize": true,
-		"aira_confine_budget": true, "aira_confine_log": true, "aira_confine_input": true}
+		"aira_confine_budget": true, "aira_confine_stats": true, "aira_confine_log": true, "aira_confine_input": true}
 	for _, tool := range server.tools {
 		schema, ok := tool.InputSchema.(mcpInputSchema)
 		if !ok {
@@ -471,23 +471,18 @@ func TestHumanHelpNamesTheScopeDirGlobal(t *testing.T) {
 // verifies: AIRA-82 — the scope override is stripped BEFORE --json is, so
 // removeJSON still sees the verb at argv[0] and keeps its post-delimiter
 // carve-out. Stripping in the other order leaves argv[0] == "--scope-dir",
-// removeJSON stops recognising `run`, and a target's own --json is silently
+// removeJSON stops recognising `confine`, and a target's own --json is silently
 // eaten (the AIRA-57 byte-transparency hazard).
 func TestScopeDirIsStrippedBeforeJSONSoTargetFlagsSurvive(t *testing.T) {
 	_, callerWorktree := scopeDirFaceEnv(t)
-	var got core.Request
-	dispatcher := dispatcherFunc(func(_ context.Context, _ daemon.WorktreeScope, request core.Request) core.Response {
-		got = request
-		return core.Response{OK: true, Code: "OK"}
-	})
-	var stdout, stderr bytes.Buffer
-	argv := []string{"--scope-dir", callerWorktree, "run", "--", "prog", "--json"}
-	if exit := RunWithDispatcher(argv, &stdout, &stderr, dispatcher); exit != 0 {
-		t.Fatalf("run exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
+	argv := []string{"--scope-dir", callerWorktree, "confine", "--", "prog", "--json"}
+	args, scopeOpt, err := removeScopeDir(argv)
+	if err != nil || scopeOpt != callerWorktree {
+		t.Fatalf("removeScopeDir err=%v scope=%q", err, scopeOpt)
 	}
-	target, _ := got.Args["argv"].([]string)
-	if !reflect.DeepEqual(target, []string{"prog", "--json"}) {
-		t.Fatalf("target argv=%#v, want the child's own --json preserved", got.Args["argv"])
+	args, jsonOutput := removeJSON(args)
+	if jsonOutput || !reflect.DeepEqual(args, []string{"confine", "--", "prog", "--json"}) {
+		t.Fatalf("args=%#v jsonOutput=%v, want the child's own --json preserved", args, jsonOutput)
 	}
 }
 
@@ -505,15 +500,15 @@ func TestRemoveScopeDirStripsTheGlobalAndNeverTheTarget(t *testing.T) {
 		{name: "leading", argv: []string{"--scope-dir", "/w", "ls"}, rest: []string{"ls"}, value: "/w"},
 		{name: "inline", argv: []string{"--scope-dir=/w", "ls"}, rest: []string{"ls"}, value: "/w"},
 		{name: "trailing", argv: []string{"ls", "--scope-dir", "/w"}, rest: []string{"ls"}, value: "/w"},
-		{name: "target argv untouched", argv: []string{"run", "--scope-dir", "/w", "--", "prog", "--scope-dir", "/other"},
-			rest: []string{"run", "--", "prog", "--scope-dir", "/other"}, value: "/w"},
+		{name: "target argv untouched", argv: []string{"confine", "--scope-dir", "/w", "--", "prog", "--scope-dir", "/other"},
+			rest: []string{"confine", "--", "prog", "--scope-dir", "/other"}, value: "/w"},
 		{name: "git refspec delimiter untouched", argv: []string{"git", "push", "origin", "--", "HEAD:main"},
 			rest: []string{"git", "push", "origin", "--", "HEAD:main"}},
 		{name: "missing value", argv: []string{"ls", "--scope-dir"}, fail: true},
 		// Build-review finding: without this, --scope-dir swallows the next
 		// option instead of reporting a missing value.
 		{name: "value is another option", argv: []string{"--scope-dir", "--json", "ls"}, fail: true},
-		{name: "value is the delimiter", argv: []string{"run", "--scope-dir", "--", "prog"}, fail: true},
+		{name: "value is the delimiter", argv: []string{"confine", "--scope-dir", "--", "prog"}, fail: true},
 		{name: "repeated", argv: []string{"--scope-dir", "/a", "--scope-dir", "/b", "ls"}, fail: true},
 		{name: "empty inline", argv: []string{"--scope-dir=", "ls"}, fail: true},
 	}

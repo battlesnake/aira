@@ -782,8 +782,9 @@ func TestConfineDescriptorIsClientExecuteWithoutMCP(t *testing.T) {
 		// --vram (declared GPU VRAM; the daemon gates admission on real free VRAM).
 		// AIRA-281 adds --summary-file/--summary-tree-hash and (a pre-existing gap)
 		// --fail-fast, which the parser accepted but the help never named. AIRA-340
-		// adds --priority high|normal (admission queue order only).
-		if descriptor.Safety != core.SafetyExecute || descriptor.MCPTool != "" || descriptor.Include || descriptor.Usage != "confine [--slice S] [--name N] [--owner ID] [--memory-reserve S] [--memory-max S] [--memory-high S] [--vram S] [--priority high|normal] [--timeout D] [--cpu-timeout D] [--summary-file PATH] [--summary-tree-hash H] [--delegate-ram] [--exclusive] [--require-admission] [--fail-fast] [--detach] [--stdin-connect] -- <argv...>" {
+		// adds --priority high|normal (admission queue order only). AIRA-386 adds
+		// --cpus N and --no-cpu-env.
+		if descriptor.Safety != core.SafetyExecute || descriptor.MCPTool != "" || descriptor.Include || descriptor.Usage != "confine [--slice S] [--name N] [--owner ID] [--memory-reserve S] [--memory-max S] [--memory-high S] [--cpus N] [--vram S] [--priority high|normal] [--timeout D] [--cpu-timeout D] [--summary-file PATH] [--summary-tree-hash H] [--delegate-ram] [--exclusive] [--require-admission] [--fail-fast] [--no-cpu-env] [--detach] [--stdin-connect] -- <argv...>" {
 			t.Fatalf("descriptor=%+v", descriptor)
 		}
 	}

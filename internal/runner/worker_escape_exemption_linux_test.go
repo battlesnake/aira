@@ -78,8 +78,8 @@ func TestClassifyLaunchScopeIntegrityWorkerMigrationIsUnverifiedNotEscaped(t *te
 
 	monitorCase := base
 	monitorCase.Monitor.Escape = workerObs
-	if got, _, code := classifyLaunchScopeIntegrity(monitorCase); got != ScopeUnverified || code != "" {
-		t.Fatalf("monitor-path worker migration = %q code=%q, want %q with no escape code", got, code, ScopeUnverified)
+	if got, _ := classifyLaunchScopeIntegrity(monitorCase); got != ScopeUnverified {
+		t.Fatalf("monitor-path worker migration = %q, want %q", got, ScopeUnverified)
 	}
 
 	// Teardown-path (the killed-run case): relays die, the lease releases, and a
@@ -88,8 +88,8 @@ func TestClassifyLaunchScopeIntegrityWorkerMigrationIsUnverifiedNotEscaped(t *te
 	// false-flag an escape.
 	teardownCase := base
 	teardownCase.Teardown.Escape = workerObs
-	if got, _, code := classifyLaunchScopeIntegrity(teardownCase); got != ScopeUnverified || code != "" {
-		t.Fatalf("teardown-path worker migration = %q code=%q, want %q with no escape code", got, code, ScopeUnverified)
+	if got, _ := classifyLaunchScopeIntegrity(teardownCase); got != ScopeUnverified {
+		t.Fatalf("teardown-path worker migration = %q, want %q", got, ScopeUnverified)
 	}
 }
 

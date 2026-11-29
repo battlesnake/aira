@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"encoding/json"
 	"math"
 	"os"
 	"strings"
@@ -119,27 +118,6 @@ func TestFloorMemoryPage(t *testing.T) {
 	} {
 		if got := floorMemoryPage(input); got != want {
 			t.Fatalf("floorMemoryPage(%d)=%d want %d", input, got, want)
-		}
-	}
-}
-
-// verifies: task-57 unset record fields remain absent, while verified values are explicit.
-func TestRunRecordScopeMemoryJSONOmitEmpty(t *testing.T) {
-	plain, err := json.Marshal(RunRecord{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(plain), "scope_memory_max") || strings.Contains(string(plain), "scope_memory_high") {
-		t.Fatalf("unset scope memory fields leaked into JSON: %s", plain)
-	}
-	maximum, high := int64(32<<20), int64(16<<20)
-	capped, err := json.Marshal(RunRecord{ScopeMemoryMax: &maximum, ScopeMemoryHigh: &high})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{`"scope_memory_max":33554432`, `"scope_memory_high":16777216`} {
-		if !strings.Contains(string(capped), want) {
-			t.Fatalf("capped record JSON %s lacks %s", capped, want)
 		}
 	}
 }

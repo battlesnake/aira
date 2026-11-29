@@ -5,13 +5,11 @@ package runner
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -224,7 +222,7 @@ func TestAdmissionT1DisabledAndNoDaemonUnevaluated(t *testing.T) {
 }
 
 func TestRunnerNewDefaultsAndValidatesAdmissionTiming(t *testing.T) {
-	r, err := New(Config{CommonDir: t.TempDir(), Backend: &memoryBackend{scope: &memoryScope{}}})
+	r, err := New(Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,26 +230,14 @@ func TestRunnerNewDefaultsAndValidatesAdmissionTiming(t *testing.T) {
 		t.Fatalf("maxWait=%s poll=%s", r.admissionMaxWait, r.pollInterval)
 	}
 	for _, cfg := range []Config{
-		{CommonDir: t.TempDir(), AdmissionMaxWait: -time.Second},
-		{CommonDir: t.TempDir(), PollInterval: -time.Second},
+		{AdmissionMaxWait: -time.Second},
+		{PollInterval: -time.Second},
 	} {
 		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID") {
 			t.Fatalf("New(%+v) err=%v", cfg, err)
 		}
 	}
 }
-
-type countingBackend struct {
-	scope   *memoryScope
-	creates atomic.Int64
-}
-
-func (b *countingBackend) Probe(context.Context) error { return nil }
-func (b *countingBackend) Create(context.Context, string) (Scope, error) {
-	b.creates.Add(1)
-	return b.scope, nil
-}
-func (b *countingBackend) Open(context.Context, string) (Scope, error) { return b.scope, nil }
 
 func TestAdmissionT6NoAdmitBypassesPressure(t *testing.T) {
 	r, _ := gateOnlyRunner(t, newInstantClock(), func(string) (int64, int64, bool, string) { panic("must not read") })
@@ -404,120 +390,6 @@ func TestDaemonAdmitFrameUsesOverrideReserve(t *testing.T) {
 	}
 }
 
-func TestAdmissionProvenanceStampedOnForegroundRecords(t *testing.T) {
-	path := currentSliceForTest(t)
-	newRunner := func(t *testing.T, configured bool) *Runner {
-		t.Helper()
-		cfg := Config{CommonDir: t.TempDir(), Backend: &memoryBackend{scope: &memoryScope{}}, Clock: newInstantClock()}
-		if configured {
-			cfg.MemorySlice, cfg.MemoryReserve = path, 40
-			cfg.sliceMemoryFn = func(string) (int64, int64, bool, string) { return 0, 100, true, "" }
-		}
-		r, err := New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r
-	}
-	for _, test := range []struct {
-		name       string
-		configured bool
-		request    Request
-		want       *int64
-		basis      string
-	}{
-		{name: "override", configured: true, request: Request{Argv: []string{"/bin/true"}, ResourceSignature: "sig", MemoryReserveOverride: i64(70), MemoryReserveBasis: "estimate:max=60,n=3,f=115"}, want: i64(70), basis: "estimate:max=60,n=3,f=115"},
-		{name: "static nil override", configured: true, request: Request{Argv: []string{"/bin/true"}, ResourceSignature: "sig"}, want: i64(40)},
-		{name: "no admit", configured: true, request: Request{Argv: []string{"/bin/true"}, ResourceSignature: "sig", NoAdmit: true}, basis: "disabled:no-admit"},
-		{name: "disabled config", request: Request{Argv: []string{"/bin/true"}, ResourceSignature: "sig"}, basis: "disabled:config"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			r := newRunner(t, test.configured)
-			r.startFn = func(*exec.Cmd) error { return errors.New("injected after record construction") }
-			if _, err := r.Launch(context.Background(), test.request); err == nil {
-				t.Fatal("injected launch failure was not returned")
-			}
-			record, err := r.Get("RUN-1")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if record.ResourceSignature != "sig" || record.AdmissionReserveBasis != test.basis || !equalInt64Pointer(record.AdmissionReserve, test.want) {
-				t.Fatalf("record signature=%q reserve=%v basis=%q", record.ResourceSignature, record.AdmissionReserve, record.AdmissionReserveBasis)
-			}
-			if err := r.ledger.project(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			var signature, basis sql.NullString
-			var reserve sql.NullInt64
-			var recordJSON []byte
-			db, err := sql.Open("sqlite", r.ledger.projection)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			if err := db.QueryRow(`SELECT resource_signature,admission_reserve,admission_reserve_basis,record_json FROM runs WHERE id=?`, record.ID).Scan(&signature, &reserve, &basis, &recordJSON); err != nil {
-				t.Fatal(err)
-			}
-			if !signature.Valid || signature.String != "sig" || reserve.Valid != (test.want != nil) || reserve.Valid && reserve.Int64 != *test.want || basis.Valid != (test.basis != "") || basis.Valid && basis.String != test.basis {
-				t.Fatalf("columns signature=%v reserve=%v basis=%v", signature, reserve, basis)
-			}
-			var projected RunRecord
-			if err := json.Unmarshal(recordJSON, &projected); err != nil {
-				t.Fatal(err)
-			}
-			if projected.ResourceSignature != "sig" || projected.AdmissionReserveBasis != test.basis || !equalInt64Pointer(projected.AdmissionReserve, test.want) {
-				t.Fatalf("record_json signature=%q reserve=%v basis=%q", projected.ResourceSignature, projected.AdmissionReserve, projected.AdmissionReserveBasis)
-			}
-		})
-	}
-}
-
-func equalInt64Pointer(left, right *int64) bool {
-	return left == nil && right == nil || left != nil && right != nil && *left == *right
-}
-
-func TestDaemonAdmitStatesAreByteIdenticalOnRunRecord(t *testing.T) {
-	for _, state := range []string{"immediate", "waited", "unevaluated"} {
-		t.Run(state, func(t *testing.T) {
-			path := currentSliceForTest(t)
-			runner, err := New(Config{
-				CommonDir: t.TempDir(), Backend: &memoryBackend{scope: &memoryScope{}},
-				MemorySlice: path, MemoryReserve: 40, AdmissionMaxWait: time.Second,
-				PollInterval: time.Millisecond, Clock: newInstantClock(),
-				sliceMemoryFn: func(string) (int64, int64, bool, string) { return 0, 100, true, "" },
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			client, server := net.Pipe()
-			runner.admitDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }
-			go func() {
-				defer server.Close()
-				var request runnerAdmitRequestFrame
-				if readRunnerAdmitFrame(server, &request) != nil {
-					return
-				}
-				data, _ := json.Marshal(runnerAdmitGrant{State: state, Reason: "wire-reason", WaitedMS: 11, Reserve: 40, Basis: "pinned:client"})
-				_ = writeRunnerAdmitFrame(server, runnerAdmitResponseFrame{OK: true, Code: "OK", Data: data})
-				var one [1]byte
-				_, _ = server.Read(one[:])
-			}()
-			runner.startFn = func(*exec.Cmd) error { return errors.New("injected after admission") }
-			if _, err := runner.Launch(context.Background(), Request{Argv: []string{"/bin/true"}}); err == nil {
-				t.Fatal("injected Start error not returned")
-			}
-			events, err := runner.ledger.read()
-			if err != nil || len(events) == 0 {
-				t.Fatalf("events=%d err=%v", len(events), err)
-			}
-			record := events[len(events)-1].Run
-			if record.Admission != state || record.AdmissionReason != "wire-reason" || record.AdmissionWaitedMS != 11 {
-				t.Fatalf("record admission=(%q,%q,%d)", record.Admission, record.AdmissionReason, record.AdmissionWaitedMS)
-			}
-		})
-	}
-}
-
 // S13 replaced the daemon-failure→flock fallback with reconnect (transport
 // failure) or a terminal refuse (well-formed refusal). The former
 // TestDaemonAdmitWedgedDaemonDeadlineFallsToFlock and
@@ -658,37 +530,6 @@ func TestAdmitWedgedDaemonBlocksUntilContextCancel(t *testing.T) {
 	_, err := runner.admit(ctx, Request{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err=%v, want context.Canceled (the client blocks on a wedged daemon until cancelled)", err)
-	}
-}
-
-func TestRunSaturatedAdmissionIsTerminalBeforeScopeOrLedger(t *testing.T) {
-	path := currentSliceForTest(t)
-	backend := &countingBackend{scope: &memoryScope{}}
-	r, err := New(Config{
-		CommonDir: t.TempDir(), Backend: backend, MemorySlice: path, MemoryReserve: 40,
-		AdmissionMaxWait: time.Second, PollInterval: time.Millisecond, Clock: newInstantClock(),
-		sliceMemoryFn: func(string) (int64, int64, bool, string) { return 0, 100, true, "" },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, server := net.Pipe()
-	r.admitDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }
-	go func() {
-		defer server.Close()
-		var request runnerAdmitRequestFrame
-		_ = readRunnerAdmitFrame(server, &request)
-		data, _ := json.Marshal(runnerAdmitRejection{Basis: "reject:saturated"})
-		_ = writeRunnerAdmitFrame(server, runnerAdmitResponseFrame{Code: "E_ADMIT_SATURATED", Error: "E_ADMIT_SATURATED: capacity remained full", Data: data})
-	}()
-	if record, err := r.Launch(context.Background(), Request{Argv: []string{"must-not-run"}}); err == nil || !strings.Contains(err.Error(), "E_ADMIT_SATURATED") || record != nil {
-		t.Errorf("record=%+v err=%v", record, err)
-	}
-	if backend.creates.Load() != 0 {
-		t.Fatalf("terminal run rejection created %d scopes", backend.creates.Load())
-	}
-	if events, err := r.ledger.read(); err != nil || len(events) != 0 {
-		t.Fatalf("terminal run rejection events=%d err=%v", len(events), err)
 	}
 }
 

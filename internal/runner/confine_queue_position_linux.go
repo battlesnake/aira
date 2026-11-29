@@ -330,7 +330,11 @@ func confineDiagnosisNote(position confineQueuePosition) (string, string, bool) 
 	case !known[ConfineBlockedCPU]:
 		gate = ConfineBlockedVRAM
 	}
-	return ", waiting for " + strings.Join(parts, "; "), gate, true
+	suffix := ""
+	if known[ConfineBlockedFastFloor] {
+		suffix = ", fast-lane floor withheld"
+	}
+	return ", waiting for " + strings.Join(parts, "; ") + suffix, gate, true
 }
 
 // confineBoxCPUNote is the machine's CPU load as context (AIRA-370): printed

@@ -241,29 +241,6 @@ func ejectLiveHolders(ctx context.Context, q interface {
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `SELECT run_id,actor,worktree_id,holder_pid,holder_boot_id,last_heartbeat_mono_ns,ttl_ns FROM supervisor_leases WHERE project_id=? AND state='held' ORDER BY run_id`, projectID)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var runID, actor, worktree, rowBoot string
-		var pid, last, ttl int64
-		if err := rows.Scan(&runID, &actor, &worktree, &pid, &rowBoot, &last, &ttl); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if last < 0 || ttl <= 0 {
-			_ = rows.Close()
-			return nil, errors.New("E_EJECT_UNVERIFIED: malformed supervisor lease")
-		}
-		live := rowBoot == bootID && (monoNS < uint64(last) || monoNS-uint64(last) < uint64(ttl))
-		if live {
-			holders = append(holders, fmt.Sprintf("run %s held by %s pid %d (%s)", runID, actor, pid, worktree))
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
 	sort.Strings(holders)
 	return holders, nil
 }
@@ -311,7 +288,7 @@ func (db *DB) Eject(ctx context.Context, project ProjectRegistration, force bool
 		for _, table := range []string{
 			"test_report_counter", "test_reports", "test_report_results",
 			"rant_counter", "rants", "rant_tags", "rant_git_context", "rant_context_refs", "rant_reviews",
-			"compute_event_counter", "compute_events", "command_event_counter", "command_events",
+			"compute_event_counter", "compute_events",
 			"quota_snapshot_counter", "quota_snapshots",
 		} {
 			result.TelemetryDiscarded[table] = result.RowsDropped[table]

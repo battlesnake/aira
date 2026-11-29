@@ -78,7 +78,7 @@ func resolveScopeDir(value string) (string, error) {
 // closed sets and would otherwise refuse it on every verb.
 //
 // The scan stops at the first bare "--". Everything after that delimiter
-// belongs to a launched target (run/time/confine) or to git's own refspec list,
+// belongs to a launched target (confine) or to git's own refspec list,
 // so a target's own --scope-dir must reach the target untouched. Stopping there
 // unconditionally costs nothing for the verbs that have no delimiter: their
 // parser already refuses a bare "--" as an unknown option.
@@ -151,7 +151,7 @@ func refuseAmbiguousImportPath(request core.Request, scopeDirOverride string) er
 // override instead of accepting and discarding it.
 func verbAcceptsScopeDir(verb string) bool {
 	switch verb {
-	case "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-budget", "confine-dump", "confine-status",
+	case "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-budget", "confine-stats", "confine-dump", "confine-status",
 		// AIRA-196. A detached confine job lives in a machine-wide record store
 		// and resolves no project, exactly like the rest of the family.
 		"confine-log", "confine-input",
@@ -183,7 +183,7 @@ func verbAcceptsScopeDir(verb string) bool {
 // no discovery for eject at all and requires an explicit selector.
 func toolAcceptsScopeDir(tool string) bool {
 	switch tool {
-	case "aira_eject", "aira_confine_list", "aira_confine_kill", "aira_confine_front", "aira_confine_resize", "aira_confine_budget",
+	case "aira_eject", "aira_confine_list", "aira_confine_kill", "aira_confine_front", "aira_confine_resize", "aira_confine_budget", "aira_confine_stats",
 		"aira_confine_log", "aira_confine_input":
 		return false
 	}

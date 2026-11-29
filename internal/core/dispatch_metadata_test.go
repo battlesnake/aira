@@ -8,6 +8,7 @@ import (
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
+	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -44,12 +45,10 @@ func TestDispatchMetadataMatchesInstrumentedHandlerReads(t *testing.T) {
 		}
 		if len(descriptor.Operations) > 0 {
 			discriminator := ""
-			if name == "find" || name == "req" || name == "test-report" || name == "spend" || name == "quota" || name == "insights" || name == "git" || name == "rant" || name == "commands" || name == "lease" {
+			if name == "find" || name == "req" || name == "test-report" || name == "spend" || name == "quota" || name == "insights" || name == "git" || name == "rant" || name == "lease" {
 				discriminator = "subverb"
 			} else if name == "link" {
 				discriminator = "list"
-			} else if name == "gate" {
-				discriminator = "subverb"
 			}
 			if discriminator == "" {
 				t.Fatalf("grouped verb %q has no discriminator", name)
@@ -109,20 +108,6 @@ func metadataProbeInputs(name string) []map[string]any {
 		"remote": "origin", "url": "git@github.com:owner/repo.git", "refspecs": []string{"HEAD:main"}, "dir": "repo",
 	}
 	switch name {
-	case "time":
-		values = cloneMetadataInputs(values, "argv", []string{"/bin/true"})
-		values = cloneMetadataInputs(values, "prefix", []string{})
-		values = cloneMetadataInputs(values, "no_prefix", false)
-		values = cloneMetadataInputs(values, "cwd", "")
-		values = cloneMetadataInputs(values, "env", []string{})
-		values = cloneMetadataInputs(values, "timeout", "")
-		values = cloneMetadataInputs(values, "phase", "implement")
-		values = cloneMetadataInputs(values, "label", "unit")
-		return []map[string]any{values}
-	case "commands":
-		values = cloneMetadataInputs(values, "query", "")
-		values = cloneMetadataInputs(values, "by", "status")
-		return []map[string]any{cloneMetadataInputs(values, "subverb", "ls"), cloneMetadataInputs(values, "subverb", "count")}
 	case "rant":
 		values = cloneMetadataInputs(values, "by", "")
 		values = cloneMetadataInputs(values, "severity", "annoyance")
@@ -157,20 +142,6 @@ func metadataProbeInputs(name string) []map[string]any {
 			cloneMetadataInputs(values, "list", false),
 			cloneMetadataInputs(values, "list", true),
 		}
-	case "gate":
-		return []map[string]any{
-			cloneMetadataInputs(values, "subverb", "add"),
-			cloneMetadataInputs(values, "subverb", "ls"),
-			cloneMetadataInputs(values, "subverb", "show"),
-			cloneMetadataInputs(values, "subverb", "set"),
-			cloneMetadataInputs(values, "subverb", "run"),
-			cloneMetadataInputs(values, "subverb", "check"),
-			cloneMetadataInputs(values, "subverb", "attest"),
-			cloneMetadataInputs(values, "subverb", "prove"),
-			cloneMetadataInputs(values, "subverb", "review"),
-			cloneMetadataInputs(values, "subverb", "canary-run"),
-			cloneMetadataInputs(values, "subverb", "canary-show"),
-		}
 	case "test-report":
 		return []map[string]any{
 			cloneMetadataInputs(values, "subverb", "add"),
@@ -193,6 +164,14 @@ func metadataProbeInputs(name string) []map[string]any {
 			cloneMetadataInputs(values, "subverb", "push"),
 			cloneMetadataInputs(values, "subverb", "ls-remote"),
 		}
+	case "confine-stats":
+		v := cloneMetadataInputs(values, "by", "command")
+		v["all"] = false
+		v["repo"] = "0123456789abcdef"
+		v["command"] = "go test"
+		v["since"] = "24h"
+		v["owner"] = "sess"
+		return []map[string]any{v}
 	default:
 		return []map[string]any{values}
 	}
@@ -339,17 +318,13 @@ func (metadataProbeStore) SpendByPhase(context.Context, string) ([]store.Compute
 func (metadataProbeStore) SpendBySession(context.Context, string) ([]store.ComputeSessionSummary, error) {
 	return nil, nil
 }
-func (metadataProbeStore) AddCommandEvent(context.Context, domain.CommandEventInput) (store.CommandEventAddResult, error) {
-	return store.CommandEventAddResult{}, nil
-}
-func (metadataProbeStore) ListCommandEvents(string) ([]domain.CommandEvent, error) { return nil, nil }
-func (metadataProbeStore) CommandDistribution(string, string) (store.CommandDistributionResult, error) {
-	return store.CommandDistributionResult{}, nil
-}
 func (metadataProbeStore) AddQuotaSnapshot(context.Context, domain.QuotaSnapshotInput) (store.QuotaSnapshotAddResult, error) {
 	return store.QuotaSnapshotAddResult{}, nil
 }
 func (metadataProbeStore) ListQuotaSnapshots(string) ([]domain.QuotaSnapshot, error) { return nil, nil }
+func (metadataProbeStore) QueryConfineRunsStats(context.Context, runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
+	return runner.ConfineStatsResult{Verdict: "ok", Scope: "all", By: "command"}, nil
+}
 
 func TestDispatchDescriptorsAreStableReadOnlyCopies(t *testing.T) {
 	c := New(nil)
@@ -421,7 +396,7 @@ func TestCanonicalDispatchNamesAndAliases(t *testing.T) {
 		got = append(got, descriptor.Name)
 	}
 	sort.Strings(got)
-	want := []string{"check", "claim", "commands", "confine", "confine-budget", "confine-dump", "confine-front", "confine-input", "confine-kill", "confine-list", "confine-log", "confine-reserve", "confine-resize", "confine-session-tier", "confine-status", "count", "create", "drain", "eject", "find", "gate", "git", "grep", "heartbeat", "help", "id", "import", "init", "insights", "install", "intent-retire", "lease", "link", "list", "mv", "quota", "rant", "ready", "reconcile", "release", "req", "review", "run", "run-input", "run-kill", "run-log", "set", "show", "spend", "test-report", "time", "touch", "unlink", "worktree-audit", "worktree-register"}
+	want := []string{"check", "claim", "confine", "confine-budget", "confine-dump", "confine-front", "confine-input", "confine-kill", "confine-list", "confine-log", "confine-reserve", "confine-resize", "confine-session-tier", "confine-stats", "confine-status", "count", "create", "drain", "eject", "find", "git", "grep", "heartbeat", "help", "id", "import", "init", "insights", "install", "intent-retire", "lease", "link", "list", "mv", "quota", "rant", "ready", "reconcile", "release", "req", "review", "set", "show", "spend", "test-report", "touch", "unlink", "worktree-audit", "worktree-register"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("dispatch names=%v, want=%v", got, want)
 	}

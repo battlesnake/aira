@@ -54,7 +54,7 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 			// Eject is a machine-level daemon operation; its safety checks are
 			// performed by the daemon and it has no project scope to discover.
 			scope = daemon.WorktreeScope{}
-		} else if canonical == "confine-log" || canonical == "confine-input" {
+		} else if canonical == "confine-log" || canonical == "confine-input" || canonical == "confine-stats" {
 			// AIRA-196. A detached confine job lives in a machine-wide record store
 			// and resolves no project, like the rest of the family. Neither verb
 			// takes a --slice, so unlike confine-list/kill there is none to resolve;

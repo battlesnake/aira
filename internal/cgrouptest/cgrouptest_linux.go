@@ -18,11 +18,10 @@ import (
 // IsolatedScopeParent returns a freshly created, delegated cgroup-v2 directory to
 // pass as runner.Config.CgroupParent, unique across processes.
 //
-// Every package's real-cgroup tests run inside one ambient cgroup (e.g. the shared
-// whale-run scope), and a runner left on the default ambient parent derives its run
-// scope name from the run id alone — RUN-1 for a fresh store. Two packages' runners
-// then race to `mkdir <ambient>/.aira-RUN-1` and one fails with "file exists".
-// Giving each test's runs a private parent removes that cross-package collision.
+// Every package's real-cgroup tests run inside one ambient cgroup (e.g. an aira
+// confine scope), and two packages' tests sharing the default ambient parent can
+// collide on child cgroup names.
+// Giving each test's scopes a private parent removes that cross-package collision.
 //
 // The name is allocated with os.MkdirTemp, whose kernel-atomic create-with-retry is
 // unique across processes and across repeated calls in one test — so a test that

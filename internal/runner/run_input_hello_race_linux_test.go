@@ -82,16 +82,9 @@ func serveOneRunInputStream(server net.Conn) {
 	}
 }
 
-// TestRunInputClientRetriesBusyThatBeatTheHelloWrite is the AIRA-173 regression:
-// a transient BUSY that arrives as a broken-pipe HELLO write is the SAME race the
-// client already retries on the read side, and must be retried identically. No
-// DATA has been sent at this point, so the retry cannot duplicate bytes.
 func TestRunInputClientRetriesBusyThatBeatTheHelloWrite(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
 	var dials atomic.Int32
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		if dials.Add(1) == 1 {
 			return refusedRunInputConn(t, func(w io.Writer) {
 				_ = writeRunInputError(w, "E_RUN_INPUT_BUSY", 0, "another writer is active")
@@ -101,33 +94,22 @@ func TestRunInputClientRetriesBusyThatBeatTheHelloWrite(t *testing.T) {
 		go serveOneRunInputStream(server)
 		return client, nil
 	}
-	res, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("hello")), Close: true})
-	if err != nil || res == nil || res.Accepted != 5 || !res.Closed {
-		t.Fatalf("res=%+v err=%v (want the BUSY-refused HELLO write retried into a full send)", res, err)
+	accepted, closed, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("hello")), true)
+	if err != nil || accepted != 5 || !closed {
+		t.Fatalf("accepted=%d closed=%v err=%v (want the BUSY-refused HELLO write retried into a full send)", accepted, closed, err)
 	}
 	if dials.Load() != 2 {
 		t.Fatalf("dials=%d (want exactly one retry)", dials.Load())
 	}
 }
 
-// TestRunInputClientReportsUnreachableWhenHelloWriteFindsNoRefusal proves the
-// honesty rule for the residual case: the peer vanished mid-handshake without a
-// refusal (acceptLoop closes with no frame when the plane went terminal under the
-// accept, or when the reject slots are exhausted). NO DATA frame has been sent, so
-// no byte can have reached the child's stdin and there is NO delivery ambiguity —
-// E_RUN_INPUT_OUTCOME_UNKNOWN, which the design defines as exactly that ambiguity,
-// would be a fabricated unknown. The spec's code for a dead/gone socket is
-// E_RUN_INPUT_UNREACHABLE.
 func TestRunInputClientReportsUnreachableWhenHelloWriteFindsNoRefusal(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
 	var dials atomic.Int32
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		dials.Add(1)
 		return refusedRunInputConn(t, nil), nil
 	}
-	_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
+	_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 	var inputErr *RunInputError
 	if !errors.As(err, &inputErr) {
 		t.Fatalf("err=%v (want a RunInputError)", err)
@@ -143,24 +125,17 @@ func TestRunInputClientReportsUnreachableWhenHelloWriteFindsNoRefusal(t *testing
 	}
 }
 
-// TestRunInputClientDoesNotRetryNonBusyRefusalThatBeatTheHelloWrite is the
-// discriminator that keeps the AIRA-173 fix from degrading into a blind retry
-// loop: a refusal the client must NOT retry stays terminal and immediate even
-// when it arrives as a broken-pipe write.
 func TestRunInputClientDoesNotRetryNonBusyRefusalThatBeatTheHelloWrite(t *testing.T) {
 	for _, code := range []string{"E_RUN_INPUT_CLOSED", "E_RUN_INPUT_FOREIGN_OWNER"} {
 		t.Run(code, func(t *testing.T) {
-			r, _ := newMemoryRunner(t, nil)
-			r.owner = "owner"
-			runInputConnectRecord(t, r)
 			var dials atomic.Int32
-			r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+			dialFn := func(context.Context, string) (net.Conn, error) {
 				dials.Add(1)
 				return refusedRunInputConn(t, func(w io.Writer) {
 					_ = writeRunInputError(w, code, 0, "refused")
 				}), nil
 			}
-			_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
+			_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 			var inputErr *RunInputError
 			if !errors.As(err, &inputErr) || inputErr.Code != code {
 				t.Fatalf("err=%v (want the server's own %s)", err, code)
@@ -257,25 +232,14 @@ func helloReadRunInputConn(t *testing.T, answer func(io.Writer)) net.Conn {
 	return conn
 }
 
-// TestRunInputClientReportsUnreachableWhenHelloReadFindsNoFrame is the AIRA-174
-// regression and the mirror of
-// TestRunInputClientReportsUnreachableWhenHelloWriteFindsNoRefusal: the peer takes
-// the HELLO and vanishes without answering. Nothing has been streamed, so
-// E_RUN_INPUT_OUTCOME_UNKNOWN would fabricate an unknown out of a known-empty
-// outcome.
 func TestRunInputClientReportsUnreachableWhenHelloReadFindsNoFrame(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
 	var dials atomic.Int32
 	var helloRead atomic.Bool
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		dials.Add(1)
 		return helloReadRunInputConn(t, func(io.Writer) { helloRead.Store(true) }), nil
 	}
-	_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
-	// The discriminator against silently re-testing the WRITE side: the peer must
-	// have consumed the HELLO, so the write succeeded and the read is what failed.
+	_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 	if !helloRead.Load() {
 		t.Fatal("the peer never read the HELLO: this exercised the write side, not the read side")
 	}
@@ -294,18 +258,9 @@ func TestRunInputClientReportsUnreachableWhenHelloReadFindsNoFrame(t *testing.T)
 	}
 }
 
-// TestRunInputClientKeepsTheProtocolVerdictOnAMalformedHelloAnswer keeps the
-// AIRA-174 fix from over-reaching: UNREACHABLE is for a transport that gave the
-// client nothing, not for a frame reader that reached its OWN determinate verdict.
-// A peer that answers the HELLO with an oversized frame header is a protocol
-// violation and must keep E_RUN_INPUT_PROTOCOL (before the fix it too was reported
-// as E_RUN_INPUT_OUTCOME_UNKNOWN).
 func TestRunInputClientKeepsTheProtocolVerdictOnAMalformedHelloAnswer(t *testing.T) {
-	r, _ := newMemoryRunner(t, nil)
-	r.owner = "owner"
-	runInputConnectRecord(t, r)
 	var dials atomic.Int32
-	r.inputDialFn = func(context.Context, string) (net.Conn, error) {
+	dialFn := func(context.Context, string) (net.Conn, error) {
 		dials.Add(1)
 		return helloReadRunInputConn(t, func(w io.Writer) {
 			var header [5]byte
@@ -314,7 +269,7 @@ func TestRunInputClientKeepsTheProtocolVerdictOnAMalformedHelloAnswer(t *testing
 			_, _ = w.Write(header[:])
 		}), nil
 	}
-	_, err := r.Input(context.Background(), RunInputRequest{RunID: "RUN-1", Reader: bytes.NewReader([]byte("x"))})
+	_, _, err := dialAndStreamRunInputForTest(context.Background(), "owner", false, dialFn, bytes.NewReader([]byte("x")), false)
 	var inputErr *RunInputError
 	if !errors.As(err, &inputErr) || inputErr.Code != "E_RUN_INPUT_PROTOCOL" {
 		t.Fatalf("err=%v (want the frame reader's own E_RUN_INPUT_PROTOCOL verdict)", err)

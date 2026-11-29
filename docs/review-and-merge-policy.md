@@ -35,7 +35,7 @@ the change touches. A significant absent layer or breadth gap is written down
 with a reason and must be accepted by the reviewers. Every confirmed adversarial
 counterexample becomes a regression test.
 
-For heavy commands, use `whale-run` and record the exact command and exit code.
+For heavy commands, use `aira confine -- <cmd>` and record the exact command and exit code.
 An unavailable or unrun check is `unevaluated`; it is never reported as green.
 
 ## Phase-1 plan gate

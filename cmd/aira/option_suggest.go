@@ -31,13 +31,14 @@ import (
 var (
 	confineLaunchValuedOptions = []string{
 		"slice", "name", "owner",
+		"label", "ticket", "phase",
 		"memory-reserve", "memory-max", "memory-high",
-		"vram",
+		"cpus", "vram",
 		"priority",
 		"timeout", "cpu-timeout",
 		"summary-file", "summary-tree-hash",
 	}
-	confineLaunchValuelessOptions = []string{"delegate-ram", "detach", "exclusive", "fail-fast", "require-admission", "stdin-connect"}
+	confineLaunchValuelessOptions = []string{"delegate-ram", "detach", "exclusive", "fail-fast", "no-cpu-env", "quiet", "require-admission", "stdin-connect"}
 )
 
 // confineLaunchOptionNames is the whole launch vocabulary, valued options first.

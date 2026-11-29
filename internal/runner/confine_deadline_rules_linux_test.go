@@ -239,10 +239,10 @@ func TestAIRA138ClassifyConfineTerminationDeadlineOrder(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-138 — deadlineFire.Kind is ADDITIVE. Both send sites still set
-// the same Actor and Code `aira run`'s Launch reads, and Kind agrees with the
-// Code rather than replacing it, so nothing about run's behaviour moves.
-func TestAIRA138DeadlineFireKindDoesNotChangeRun(t *testing.T) {
+// verifies: AIRA-138 — deadlineFire.Kind carries the typed discriminator for
+// both send sites (`deadlineKindWall` vs `deadlineKindCPU`), never colliding
+// with `deadlineKindUnset`.
+func TestAIRA138DeadlineFireKind(t *testing.T) {
 	t.Parallel()
 	wall := startDeadlineSource(deadlineConfig{Wall: time.Millisecond})
 	if wall == nil {
@@ -250,12 +250,8 @@ func TestAIRA138DeadlineFireKindDoesNotChangeRun(t *testing.T) {
 	}
 	defer wall.halt()
 	fired := receiveFire(t, wall)
-	// Launch reads Actor and Code and NOTHING else; both must be untouched.
-	if fired.Actor != "run-timeout" || fired.Code != "E_RUN_TIMEOUT" || fired.Budget != time.Millisecond {
+	if fired.Kind != deadlineKindWall || fired.Budget != time.Millisecond {
 		t.Fatalf("the wall send site changed: %+v", fired)
-	}
-	if fired.Kind != deadlineKindWall {
-		t.Fatalf("the wall fire did not carry its typed kind: %+v", fired)
 	}
 	// Observed stays zero for the wall bound, which is exactly why it is NOT a
 	// discriminator and Kind had to exist.
@@ -273,11 +269,8 @@ func TestAIRA138DeadlineFireKindDoesNotChangeRun(t *testing.T) {
 	}
 	defer cpu.halt()
 	firedCPU := receiveFire(t, cpu)
-	if firedCPU.Actor != "run-cpu-timeout" || firedCPU.Code != "E_RUN_CPU_TIMEOUT" {
+	if firedCPU.Kind != deadlineKindCPU || firedCPU.Budget != 50*time.Millisecond {
 		t.Fatalf("the CPU send site changed: %+v", firedCPU)
-	}
-	if firedCPU.Kind != deadlineKindCPU {
-		t.Fatalf("the CPU fire did not carry its typed kind: %+v", firedCPU)
 	}
 	// The zero value must never be read as either bound: that is the whole reason
 	// this is a typed discriminator rather than an inference from a zero field.
@@ -290,8 +283,8 @@ func TestAIRA138DeadlineFireKindDoesNotChangeRun(t *testing.T) {
 // and the budget, and never claims an action that did not happen.
 func TestAIRA138DeadlineWritesOneDiagnosticLinePerArm(t *testing.T) {
 	t.Parallel()
-	fire := deadlineFire{Actor: "run-cpu-timeout", Code: "E_RUN_CPU_TIMEOUT", Kind: deadlineKindCPU, Budget: 10 * time.Minute}
-	wallFire := deadlineFire{Actor: "run-timeout", Code: "E_RUN_TIMEOUT", Kind: deadlineKindWall, Budget: 30 * time.Minute}
+	fire := deadlineFire{Kind: deadlineKindCPU, Budget: 10 * time.Minute}
+	wallFire := deadlineFire{Kind: deadlineKindWall, Budget: 30 * time.Minute}
 	failed := errors.New("scope did not become empty")
 	for _, test := range []struct {
 		name     string

@@ -192,6 +192,32 @@ func (command *confineCommand) signal(sig os.Signal) error {
 	return unix.Kill(-command.process.Pid, number)
 }
 
+func (command *confineCommand) signalGroup(sig syscall.Signal) (sent bool, err error) {
+	command.mu.Lock()
+	defer command.mu.Unlock()
+	if command.process == nil || command.reaped {
+		return false, nil
+	}
+	if !command.group {
+		sigErr := command.process.Signal(sig)
+		if sigErr == nil {
+			return true, nil
+		}
+		if errors.Is(sigErr, os.ErrProcessDone) || errors.Is(sigErr, syscall.ESRCH) {
+			return false, nil
+		}
+		return false, sigErr
+	}
+	killErr := unix.Kill(-command.process.Pid, sig)
+	if killErr == nil {
+		return true, nil
+	}
+	if errors.Is(killErr, syscall.ESRCH) {
+		return false, nil
+	}
+	return false, killErr
+}
+
 type confineLockedWriter struct {
 	mu sync.Mutex
 	w  io.Writer
@@ -219,7 +245,9 @@ type confineDeps struct {
 	readCap               func(string) (int64, bool)
 	signalSource          func(withUSR1 bool) (<-chan os.Signal, func())
 	readUsage             func(string) cgroupUsage
+	readAnonBytes         func(string) *int64
 	reportPeak            func(context.Context, ConfineRequest, ConfinePeakReport) error
+	reportRun             func(context.Context, ConfineRequest, ConfineRunReport) error
 	// AIRA-247. sendFailfastTrip notifies the daemon that this --fail-fast job has
 	// failed. Production is SendFailfastTrip; tests substitute a recorder so the
 	// trip's arguments (and the fact that a victim/passing/non-fail-fast job never
@@ -242,9 +270,11 @@ type confineDeps struct {
 	// wait_ms are differences of it). Two seams, so a test can step the wall
 	// clock without moving the monotonic one. repoIdentity is the launch
 	// directory's RepoIdentity, called once, before admission.
-	wallNow      func() time.Time
-	monoNow      func() time.Duration
-	repoIdentity func() (string, bool)
+	wallNow            func() time.Time
+	monoNow            func() time.Duration
+	repoIdentity       func() (string, bool)
+	worktreeIdentity   func(string) (string, string, bool)
+	worktreeIDExplicit bool
 }
 
 // processEpoch anchors defaultMonoNow: time.Since of a reading that carries a
@@ -279,6 +309,17 @@ const defaultAdmitWaitDiagInterval = 15 * time.Second
 // wedge a supervisor that has already finished its own job.
 const confineFailfastTripTimeout = 3 * time.Second
 
+func defaultWorktreeIdentity(cwd string) (string, string, bool) {
+	if strings.TrimSpace(cwd) == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return "", "", false
+		}
+	}
+	return RepoAndWorktreeIdentity(cwd)
+}
+
 func defaultConfineDeps() confineDeps {
 	return confineDeps{
 		resolveSlicePath:      resolveSlicePath,
@@ -296,13 +337,16 @@ func defaultConfineDeps() confineDeps {
 		readCap:               effectiveConfineCap,
 		signalSource:          confineSignalSource,
 		readUsage:             readCgroupUsage,
+		readAnonBytes:         readMemoryAnonBytes,
 		reportPeak:            reportConfinePeak,
+		reportRun:             reportConfineRun,
 		sendFailfastTrip:      SendFailfastTrip,
 		queuePosition:         confineQueuePositionFromDaemon,
 		resolveMode:           ResolveConfineMode,
 		wallNow:               defaultWallNow,
 		monoNow:               defaultMonoNow,
 		repoIdentity:          defaultRepoIdentity,
+		worktreeIdentity:      defaultWorktreeIdentity,
 	}
 }
 
@@ -353,8 +397,14 @@ func fillConfineDeps(deps confineDeps) confineDeps {
 	if deps.readUsage == nil {
 		deps.readUsage = defaults.readUsage
 	}
+	if deps.readAnonBytes == nil {
+		deps.readAnonBytes = defaults.readAnonBytes
+	}
 	if deps.reportPeak == nil {
 		deps.reportPeak = defaults.reportPeak
+	}
+	if deps.reportRun == nil {
+		deps.reportRun = defaults.reportRun
 	}
 	if deps.queuePosition == nil {
 		deps.queuePosition = defaults.queuePosition
@@ -370,6 +420,11 @@ func fillConfineDeps(deps confineDeps) confineDeps {
 	}
 	if deps.repoIdentity == nil {
 		deps.repoIdentity = defaults.repoIdentity
+	}
+	if deps.worktreeIdentity == nil {
+		deps.worktreeIdentity = defaults.worktreeIdentity
+	} else {
+		deps.worktreeIDExplicit = true
 	}
 	return deps
 }
@@ -585,6 +640,38 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// AIRA-281. The owner travels beside the name for the --summary-file line, on
 	// both the shim and real paths.
 	result.Status.Owner = normalizedOwner
+	if request.Label != "" {
+		if err := ValidateConfineAttributionValue("label", request.Label); err != nil {
+			result.Status.Slice = attemptedSlice
+			return result, err
+		}
+		request.Label = strings.TrimSpace(request.Label)
+	}
+	if request.Ticket != "" {
+		if err := ValidateConfineAttributionValue("ticket", request.Ticket); err != nil {
+			result.Status.Slice = attemptedSlice
+			return result, err
+		}
+		request.Ticket = strings.TrimSpace(request.Ticket)
+	} else if envTicket := sanitizeAttributionEnv(lookupEnvInList(request.Env, "AIRA_TICKET")); envTicket != "" {
+		request.Ticket = envTicket
+	}
+	if request.Phase != "" {
+		if err := ValidateConfineAttributionValue("phase", request.Phase); err != nil {
+			result.Status.Slice = attemptedSlice
+			return result, err
+		}
+		request.Phase = strings.TrimSpace(request.Phase)
+	} else if envPhase := sanitizeAttributionEnv(lookupEnvInList(request.Env, "AIRA_PHASE")); envPhase != "" {
+		request.Phase = envPhase
+	}
+	request.Cwd = strings.TrimSpace(request.Cwd)
+	if request.Cwd == "" {
+		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+			request.Cwd = cwd
+		}
+	}
+	result.Status.CommandKey, result.Status.CommandKeySource = NormaliseCommandKey(request.Argv, request.Label)
 	// AIRA-121. The ci-shim branch, taken HERE: after every argument, cap,
 	// reserve-bound and identity check (all of which are mode-independent and
 	// must refuse identically in both modes), and BEFORE the first line that
@@ -748,13 +835,23 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	if diagInterval <= 0 {
 		diagInterval = defaultAdmitWaitDiagInterval
 	}
-	// AIRA-323. The repo identity is computed ONCE, before admission, so neither
-	// timed interval below includes it; an unevaluated identity is sent as
-	// absent (NULL), never as "none".
+	// AIRA-323/AIRA-383. Resolve repo identity via deps.repoIdentity (preserving
+	// all unit-test seams) and resolve worktreeID when ticket resolution may need it.
 	repoID, repoOK := deps.repoIdentity()
 	if !repoOK {
 		repoID = ""
 	}
+	worktreeID := ""
+	if repoID != "" && repoID != RepoIdentityNone && request.Ticket == "" && (request.AdmitSocketPath != "" || deps.worktreeIDExplicit) {
+		if _, wtID, wtOK := deps.worktreeIdentity(request.Cwd); wtOK {
+			worktreeID = wtID
+		}
+	}
+	parentScopeID := inheritedConfineScopeIDFromEnv(request.Env)
+	argvPreview := FormatArgvPreview(request.Argv)
+	enqueuedAtMS := deps.wallNow().UnixMilli()
+	var lastWaitReasonMu sync.Mutex
+	lastWaitReason := ""
 	admitWaitDone := make(chan struct{})
 	admitWaitStopped := make(chan struct{})
 	// AIRA-51: an unpinned request's `reserve` here is only the client's
@@ -783,6 +880,11 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 				// number" from "it honoured the one you pinned". It is never
 				// used as a stand-in for the resolved reserve itself.
 				queueNote, queued := confineQueueNote(ctx, deps, request, path, reserve, admitWaitDone)
+				if trimmedNote := strings.TrimSpace(queueNote); trimmedNote != "" {
+					lastWaitReasonMu.Lock()
+					lastWaitReason = trimmedNote
+					lastWaitReasonMu.Unlock()
+				}
 				// Sampled AFTER the probe, which can take up to its own
 				// timeout: reading the clock first would under-report the wait
 				// by however long the daemon took to answer.
@@ -798,6 +900,9 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 					return
 				default:
 				}
+				if request.Quiet {
+					continue
+				}
 				// AIRA-268. When VRAM is declared, name it in the waiting line so an
 				// operator does not misread a VRAM-contended hold as a RAM one. The
 				// client knows its own declared VRAM locally — no wire field needed;
@@ -811,7 +916,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		}
 	}()
 	admitEntered := deps.monoNow()
-	admission, err := deps.admit(ctx, path, request, reserve)
+	admission, err := deps.admit(ctx, path, withRequestRepo(request, repoID), reserve)
 	// AIRA-323. Both clocks are read at the admission return: wall_ms runs from
 	// here to the report, and started_at_ms is this wall reading (never derived
 	// later as `at - wall_ms`, which a clock step during the run would shift).
@@ -830,6 +935,12 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	}
 	close(admitWaitDone)
 	<-admitWaitStopped
+	lastWaitReasonMu.Lock()
+	waitReason := lastWaitReason
+	lastWaitReasonMu.Unlock()
+	if waitReason == "" && admission.reason != "" {
+		waitReason = admission.reason
+	}
 	resolvedReserve := reserve
 	if admission.reserve > 0 {
 		resolvedReserve = admission.reserve
@@ -844,7 +955,57 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	result.Status.ReserveBasis = admission.basis
 	result.Status.AdmissionState = admission.state
 	result.Status.AdmissionWaitedMS = admission.waitedMS
+	cpuReserved := DefaultConfineCPUCores
+	if request.CPUSet {
+		cpuReserved = request.CPUs
+	}
+	if (admission.state == "immediate" || admission.state == "waited") && admission.release != nil {
+		cpuReserved = admission.cpu
+	} else if admission.cpu > 0 {
+		cpuReserved = admission.cpu
+	}
+	reportNeverRan := func(outcomeErr error) {
+		admitOutcome := admission.state
+		if admitOutcome == "" {
+			admitOutcome = "rejected"
+		}
+		waited := (deps.monoNow() - admitEntered).Milliseconds()
+		if waited < 0 {
+			waited = 0
+		}
+		booked := result.Status.BookedBytes
+		if booked <= 0 {
+			booked = result.Status.ReserveBytes
+		}
+		reportConfineRunBestEffort(deps, request, ConfineRunReport{
+			ScopeID:       scopeID,
+			ParentScopeID: parentScopeID,
+			Owner:         normalizedOwner,
+			Repo:          normalizeRunRepo(repoID),
+			WorktreeID:    worktreeID,
+			TicketID:      request.Ticket,
+			Phase:         request.Phase,
+			Label:         request.Label,
+			CommandKey:    result.Status.CommandKey,
+			ArgvPreview:   argvPreview,
+			EnqueuedAtMS:  enqueuedAtMS,
+			StartedAtMS:   0,
+			EndedAtMS:     deps.wallNow().UnixMilli(),
+			WaitMS:        waited,
+			WallMS:        0,
+			AdmitOutcome:  admitOutcome,
+			WaitReason:    waitReason,
+			Containment:   "none",
+			ExitCode:      neverRanExitCode(outcomeErr),
+			TerminatedBy:  "never-ran",
+			BookedBytes:   booked,
+			CapBytes:      result.Status.ScopeMemoryMax,
+			CPUReserved:   cpuReserved,
+			ReserveBasis:  result.Status.ReserveBasis,
+		})
+	}
 	if err != nil {
+		reportNeverRan(err)
 		return result, err
 	}
 	var releaseAdmissionOnce sync.Once
@@ -870,6 +1031,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// disabled, unevaluated, refused, too_large/saturated, exclusive_unavailable and
 	// wait_too_long — never "timeout".
 	if refusal := requireAdmissionRefusal(request, sliceName, admission.state, admission.reason); refusal != nil {
+		reportNeverRan(refusal)
 		return result, refusal
 	}
 	// AIRA-101. Reaching here under --exclusive means a REAL grant: admit()
@@ -1248,6 +1410,11 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// operator's explicit-slice input would make every nested `aira confine` treat
 	// it as a declared --slice. See pylib.ConfineParentSliceEnv.
 	cmd.Env = pylib.AppendConfineChildEnvironment(confineEnvironment(request.Env), scopeID, path)
+	if !request.NoCPUEnv && (!request.DelegateRAM || request.CPUSet) {
+		cmd.Env = AppendConfineCPUEnvironment(cmd.Env, max(int64(1), cpuReserved))
+	} else {
+		cmd.Env = StripConfineCPUEnvironment(cmd.Env)
+	}
 	// AIRA-121 requirement 7, as AIRA-123 settled it: AitestBackendCanFunction is
 	// THE one gate on publishing the AIRA_AITEST_* coordinates, and it now also
 	// names the backend. It is trivially true on this (real) path -- the shim
@@ -1267,7 +1434,8 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		// parentCapFinite: a finite scope memory.max was written (997) above, so
 		// the daemon-down fallback pool must cap at one unconfined worker rather
 		// than group-OOM the parent-sized scope.
-		cmd.Env = pylib.AppendAitestChildEnvironment(cmd.Env, request.RuntimeDir, diagnostics, reserveCommand, scope.Reference(), AitestAdmissionSubScope, scopeMemoryMax > 0)
+		cmd.Env = pylib.AppendAitestChildEnvironment(cmd.Env, request.RuntimeDir, diagnostics, reserveCommand, scope.Reference(), AitestAdmissionSubScope, scopeMemoryMax > 0, repoID)
+		cmd.Env = pylib.AppendAitestLearnedOverhead(cmd.Env, admission.learnedWorkerOverheadBytes)
 	} else {
 		// Strip unconditionally, not just skip appending (Fable build-review,
 		// final gate): AppendAitestChildEnvironment was previously called
@@ -1412,6 +1580,8 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		return abortStarted(fmt.Errorf("release confined target: %w", writeErr))
 	}
 	_ = releaseWrite.Close()
+	stopAnonSampler := startMemoryAnonSampler(scope, deps.readAnonBytes)
+	defer func() { _ = stopAnonSampler() }()
 	// AIRA-281. Wall time starts at the successful release write: it excludes the
 	// admission wait and the setup handshake, for the same reason the job bounds
 	// do (a clock started at invocation would report time the job never had).
@@ -1493,73 +1663,31 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// critical section: from here on the handler records nothing and tears
 	// nothing down, so neither the verdict nor the counters readUsage is about
 	// to read can be changed by a signal that terminated nothing.
-	//
-	// One window is irreducible and is stated rather than papered over: a signal
-	// delivered between the child's own exit and this Lock -- a few instructions
-	// -- is still recorded, so an operator's Ctrl-C landing in that instant reads
-	// as `supervisor-signal:`. Closing it would need the wait and the signal to
-	// share one select, i.e. a rewrite of the wait path, for a window no operator
-	// can observe. Recorded as a deferral in the plan, section 6.
 	supervisorSignalMu.Lock()
 	terminatedBySignal := supervisorSignal
 	runEnded = true
 	supervisorSignalMu.Unlock()
+	maxAnonBytes := stopAnonSampler()
 	usage := deps.readUsage(scope.Reference())
 	if usage.PeakRSS != nil && *usage.PeakRSS <= 0 {
 		usage.PeakRSS = nil
 	}
 	result.Status.PeakRSS = usage.PeakRSS
-	// AIRA-104: usage already carries CPUUser/CPUSys from this SAME read
-	// (readCgroupUsage parses cpu.stat alongside memory.peak in one teardown
-	// read) -- no second read, no new timing. Assigned directly, without
-	// PeakRSS's <=0 clamp: a genuinely idle-but-scheduled subtree can read as
-	// zero user or system usec, and that is a real observation, not a bad one.
 	result.Status.CPUUser = usage.CPUUser
 	result.Status.CPUSys = usage.CPUSys
-	// The HIERARCHICAL counter, kept deliberately for reportPeak below: an OOM
-	// anywhere in the job is a signal that the estimate was low, which is an
-	// estimate-quality input rather than a claim made to an operator. AIRA-102
-	// records the consequence rather than hiding it (plan L6): a container OOM at
-	// a caller's small `--memory` marks this signature's history `oom`, and
-	// EstimateMemoryReserve then bumps future estimates to headroom.
+	result.Status.CPUUserUsec = usage.CPUUser
+	result.Status.CPUSystemUsec = usage.CPUSys
 	oom := usage.OOMKill != nil && *usage.OOMKill > 0
-	// The OPERATOR-facing attribution is a different question and is classified,
-	// never assumed from the hierarchical counter (AIRA-102).
+	result.Status.OOMKilled = oom
 	oomAttribution := classifyConfineOOM(usage)
-	// AIRA-264. A run whose WORKLOAD failed must not teach the estimator: only an
-	// OOM (kept, drives self-heal) or a clean success is a trustworthy peak
-	// sample. See shouldRecordConfinePeak.
-	// AIRA-217. The OOM advisory may say the kill was recorded only when the daemon
-	// ACKNOWLEDGED this report: ReportPeakSample returns nil only on the daemon's OK
-	// reply, sent after the sample commits. An error means "unconfirmed" (the daemon
-	// commits before it replies, so a lost reply follows a persisted sample), and no
-	// signature means no report was attempted.
-	peakAcknowledged := false
-	if signature != "" && shouldRecordConfinePeak(oom, termination, terminatedBySignal, exitCode) {
-		reportCtx, cancelReport := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		// AIRA-180. The budget term travels with the sample. Before this, the
-		// reserve/cap a confine job was actually granted was persisted NOWHERE
-		// (confine_shim_linux.go says so in as many words), so a usage history
-		// could say what a command peaked at but never what it had been given —
-		// which left the over-provisioned direction, the reported pain, entirely
-		// unevaluable. Read off result.Status rather than re-derived, so the
-		// reported budget is the same number the trailer prints.
-		budget, budgetBasis := ConfineBudgetTerm(result.Status)
-		// AIRA-323. wall_ms ends at the report's construction, after the
-		// teardown usage read; it is a monotonic difference, never a difference
-		// of wall readings.
-		wallMS := (deps.monoNow() - admitReturned).Milliseconds()
-		peakAcknowledged = deps.reportPeak(reportCtx, request, ConfinePeakReport{
-			Signature: signature, Peak: usage.PeakRSS, OOM: oom,
-			Budget: budget, BudgetBasis: budgetBasis,
-			WallMS: &wallMS, WaitMS: waitMS, StartedAtMS: &startedAtMS, Repo: repoID,
-		}) == nil
-		cancelReport()
-	}
+
+	// AIRA-225 + AIRA-383: establish scope integrity, termination verdict, and
+	// rusage BEFORE reportPeak so escaped/migrated scopes never poison
+	// confine_peak_history and sub-5ms single-process runs have RusageMaxRSS ready.
 	close(monitorStop)
 	monitorSummary := <-monitorResult
 	teardown := attestScopeTeardown(ctx, scope, pid, 2*time.Second)
-	integrity, _, _ := classifyLaunchScopeIntegrity(launchScopeFacts{
+	integrity, _ := classifyLaunchScopeIntegrity(launchScopeFacts{
 		ScopeVerified: true, PlacementGuaranteed: true, IdentityValid: true, WaitObserved: true,
 		ScopePath: scope.Reference(), Monitor: monitorSummary, Teardown: teardown,
 	})
@@ -1567,32 +1695,36 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	if observation := escapedObservation(scope.Reference(), monitorSummary.Escape, teardown.Escape); observation != nil {
 		result.Status.DescendantEscape = &DescendantEscapeEvidence{PIDIdentity: observation.Identity, Cgroup: observation.Cgroup}
 	}
-	// AIRA-138. A deadline reaches the termination verdict ONLY when its
-	// cgroup.kill write actually returned nil; a fire that signalled nothing never
-	// attributes a death to itself.
 	deadlineKillKind := deadlineKindUnset
 	if deadlineFired && deadlineAttempt.Started {
 		deadlineKillKind = fired.Kind
 	}
 	result.Status.TerminatedBy = classifyConfineTermination(termination, usage, terminatedBySignal, deadlineKillKind)
 	applyConfineRusage(&result.Status, releasedAt, termination)
-	// AIRA-138. The two bound facets, each derived by the one total rule in
-	// decisions.go and each rendered only if that bound was requested.
-	//
-	// finalEstablished is read off the POINTER fields, never off a sum: summing
-	// first would turn an unreadable counter into a MEASURED zero, which is the
-	// fake zero decideCPUBudgetUnenforced exists to refuse.
+
+	// Sub-5ms single-process fallback (P1-1): exit_mm() drops memory.stat anon to 0
+	// before wait4() returns. When the sampler caught >0, use that high-water mark;
+	// otherwise fall back to min(memory.peak, rusage_maxrss) ONLY when the scope had
+	// no descendants; otherwise leave AnonPeakBytes nil (SQL NULL, never 0).
+	if maxAnonBytes > 0 {
+		anonVal := maxAnonBytes
+		result.Status.AnonPeakBytes = &anonVal
+	} else if !monitorSummary.HadDescendants &&
+		usage.PeakRSS != nil && *usage.PeakRSS > 0 &&
+		result.Status.RusageMaxRSS != nil && *result.Status.RusageMaxRSS > 0 {
+		anonVal := min(*usage.PeakRSS, *result.Status.RusageMaxRSS)
+		result.Status.AnonPeakBytes = &anonVal
+	}
+
 	finalEstablished := usage.CPUUser != nil && usage.CPUSys != nil
 	var finalConsumed time.Duration
+	var cpuTotalUS *int64
 	if finalEstablished {
-		total := time.Duration(*usage.CPUUser+*usage.CPUSys) * time.Microsecond
+		sumUS := *usage.CPUUser + *usage.CPUSys
+		cpuTotalUS = &sumUS
+		total := time.Duration(sumUS) * time.Microsecond
 		finalConsumed = decideFinalCPUConsumed(total, cpuBaseline, cpuBaselineOK)
 	}
-	// STRICTER than `aira run`'s killedByCPUBudget, deliberately, and the
-	// divergence is named so a reviewer does not read it as drift: run's is true
-	// for a CPU fire whose kill did not execute, which AIRA-136's own build review
-	// recorded as overclaiming. confine requires the executed write. (Aligning run
-	// is filed as a follow-up, not ridden on this ticket.)
 	killedByCPUBudget := deadlineFired && fired.Kind == deadlineKindCPU && deadlineAttempt.Started
 	cpuUnenforced := decideCPUBudgetUnenforced(request.CPUTimeout, killedByCPUBudget, finalConsumed, finalEstablished)
 	result.Status.TimeoutBudget = request.Timeout
@@ -1603,59 +1735,102 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	result.Status.CPUTimeout = decideConfineDeadlineState(request.CPUTimeout > 0,
 		deadlineFired && fired.Kind == deadlineKindCPU,
 		deadlineAttempt, deadlineKillErr, deadlineNotExecuted, cpuUnenforced)
-	// AIRA-101, finalised beside its sibling facet and on the same completion
-	// path. A lease that closed mid-run downgrades granted -> lost, so a
-	// measurement taken while the hold was gone is never reported as clean.
 	if request.Exclusive && exclusiveKeeper != nil && exclusiveKeeper.exclusiveWasLost() {
 		result.Status.Exclusive = ConfineExclusiveLost
 	}
-	// AIRA-206: prepend \n so the trailer ALWAYS begins its own line. The child's
-	// last output block may lack a trailing newline (the normal shape for an
-	// oom.group SIGKILL of a block-buffered child); without this, an anchored
-	// ^confine: parse glues onto that partial line and misses terminated-by=. A
-	// lastByteWasNewline bool cannot fix it: the child's stdout is wired raw and
-	// never seen by the locked writer. One possibly-blank line is the accepted cost.
-	// Keep every AIRA-206 site ONE Fprintf -> one confineLockedWriter.Write: splitting
-	// the leading \n into its own write would let a concurrent child-stderr pump
-	// interleave between them and reintroduce exactly the glue this fixes.
-	_, _ = fmt.Fprintf(diagnostics, "\n%s\n", FormatConfineStatus(result.Status))
-	// Only an OWN-limit OOM may reach the "job OOM-killed at its memory cap" line
-	// (AIRA-102).
-	// AIRA-184. CapBytes is the SLICE's own finite cap, established by deps.readCap
-	// before this job launched (and a launch precondition, so it is set on every
-	// path that can reach a kill here) -- deliberately not ScopeMemoryMax, which is
-	// this job's own cap and is already the advisory's first argument.
+
+	wallMS := (deps.monoNow() - admitReturned).Milliseconds()
+	if wallMS < 0 {
+		wallMS = 0
+	}
+	peakAcknowledged := false
+	if signature != "" && shouldRecordConfinePeak(oom, termination, terminatedBySignal, exitCode, integrity) {
+		reportCtx, cancelReport := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		budget, budgetBasis := ConfineBudgetTerm(result.Status)
+		peakAcknowledged = deps.reportPeak(reportCtx, request, ConfinePeakReport{
+			Signature: signature, Peak: usage.PeakRSS, AnonPeak: result.Status.AnonPeakBytes,
+			CPUUS: cpuTotalUS, OOM: oom,
+			Budget: budget, BudgetBasis: budgetBasis,
+			WallMS: &wallMS, WaitMS: waitMS, StartedAtMS: &startedAtMS, Repo: repoID,
+		}) == nil
+		cancelReport()
+	}
+
+	if scopeID != "" {
+		waitedVal := admission.waitedMS
+		if waitMS != nil {
+			waitedVal = *waitMS
+		}
+		booked := result.Status.BookedBytes
+		if booked <= 0 {
+			booked = result.Status.ReserveBytes
+		}
+		timedOut := strings.HasPrefix(result.Status.TerminatedBy, ConfineTerminatedDeadlinePrefix) ||
+			ConfineDeadlineDidFire(result.Status.Timeout) || ConfineDeadlineDidFire(result.Status.CPUTimeout)
+		admitOutcome := result.Status.AdmissionState
+		if admitOutcome == "" {
+			admitOutcome = string(result.Status.Admission)
+		}
+		reportConfineRunBestEffort(deps, request, ConfineRunReport{
+			ScopeID:           scopeID,
+			ParentScopeID:     parentScopeID,
+			Owner:             normalizedOwner,
+			Repo:              normalizeRunRepo(repoID),
+			WorktreeID:        worktreeID,
+			TicketID:          request.Ticket,
+			Phase:             request.Phase,
+			Label:             request.Label,
+			CommandKey:        result.Status.CommandKey,
+			ArgvPreview:       argvPreview,
+			EnqueuedAtMS:      enqueuedAtMS,
+			StartedAtMS:       startedAtMS,
+			EndedAtMS:         deps.wallNow().UnixMilli(),
+			WaitMS:            waitedVal,
+			WallMS:            wallMS,
+			AdmitOutcome:      admitOutcome,
+			WaitReason:        waitReason,
+			Containment:       "enforced",
+			ScopeIntegrity:    string(integrity),
+			ExitCode:          exitCode,
+			OOMKilled:         oom,
+			TimedOut:          timedOut,
+			TerminatedBy:      result.Status.TerminatedBy,
+			BookedBytes:       booked,
+			CapBytes:          result.Status.ScopeMemoryMax,
+			CPUReserved:       cpuReserved,
+			ReserveBasis:      result.Status.ReserveBasis,
+			AnonPeakBytes:     result.Status.AnonPeakBytes,
+			CgroupPeakBytes:   result.Status.PeakRSS,
+			CPUUserUS:         result.Status.CPUUser,
+			CPUSysUS:          result.Status.CPUSys,
+			RusageMaxRSSBytes: result.Status.RusageMaxRSS,
+		})
+	}
+
+	suppressQuiet := request.Quiet && ConfineQuietSuppressesTrailer(result.Status, exitCode, oom)
+	if !suppressQuiet {
+		_, _ = fmt.Fprintf(diagnostics, "\n%s\n", FormatConfineStatus(result.Status))
+	}
 	if advisory := formatConfineReserveAdvisory(result.Status.ScopeMemoryMax, result.Status.PeakRSS, confineOwnCapAdviceWarranted(usage), result.Status.ScopeMemoryCapSource, result.Status.CapBytes, peakAcknowledged); advisory != "" {
 		_, _ = fmt.Fprintln(diagnostics, advisory)
 	}
-	// The remaining attributions get their OWN line, deliberately NOT gated on
-	// scopeMemoryMax: formatConfineReserveAdvisory returns "" for an uncapped
-	// scope, so inheriting its gate would make a container OOM inside an uncapped
-	// job silent again -- exactly the silence this classification exists to end.
 	if advisory := formatConfineOOMAttributionAdvisory(result.Status.TerminatedBy, oomAttribution, usage); advisory != "" {
 		_, _ = fmt.Fprintln(diagnostics, advisory)
 	}
-	// A separate line from the reserve advisory above, which stays cap-gated and
-	// OOM-worded exactly as it was: this one speaks only for the verdict the
-	// reserve advisory has never been able to see (AIRA-91 Part A).
 	if advisory := formatConfineTerminationAdvisory(result.Status.TerminatedBy, usage); advisory != "" {
 		_, _ = fmt.Fprintln(diagnostics, advisory)
 	}
 	if advisory := formatConfineOOMLimitAdvisory(result.Status.TerminatedBy, usage); advisory != "" {
 		_, _ = fmt.Fprintln(diagnostics, advisory)
 	}
-	// AIRA-310. The over-reservation hint, last, on diagnostics (stderr) only. The
-	// declared reserve is the provenance captured before ResolveConfineReserve
-	// widened `pinned`; the ci-shim path never reaches here and the function also
-	// refuses any containment but enforced. A reserve pinned only by an inherited
-	// AIRA_CONFINE_RESERVE counts as undeclared here: every nested confine shares
-	// it, so one per-job number is the wrong advice for the variable.
-	declaredHintBytes := int64(0)
-	if declaredReserve && !request.MemoryReserveFromEnv {
-		declaredHintBytes = declaredReserveBytes
-	}
-	if hint := formatConfineReserveHint(result.Status, exitCode, declaredHintBytes, os.Getenv(ConfineNoHintsEnv) == "1"); hint != "" {
-		_, _ = fmt.Fprintln(diagnostics, hint)
+	if !suppressQuiet {
+		declaredHintBytes := int64(0)
+		if declaredReserve && !request.MemoryReserveFromEnv {
+			declaredHintBytes = declaredReserveBytes
+		}
+		if hint := formatConfineReserveHint(result.Status, exitCode, declaredHintBytes, os.Getenv(ConfineNoHintsEnv) == "1"); hint != "" {
+			_, _ = fmt.Fprintln(diagnostics, hint)
+		}
 	}
 	// AIRA-247. The real-cgroup path does NOT send a fail-fast trip: fail-fast takes
 	// effect only in ci-shim mode (the daemon gates a real-mode trip to a no-op), so
@@ -2023,6 +2198,11 @@ func confineReserveDiscountable(request ConfineRequest, declaredReserve bool, de
 	return !request.DelegateRAM && !request.Exclusive && !request.MemoryReserveFromEnv
 }
 
+func withRequestRepo(request ConfineRequest, repoID string) ConfineRequest {
+	request.repoIdentityCached = repoID
+	return request
+}
+
 func admitConfine(ctx context.Context, path string, request ConfineRequest, reserve int64) (admissionResult, error) {
 	maxWait := request.AdmissionMaxWait
 	if maxWait <= 0 {
@@ -2036,6 +2216,11 @@ func admitConfine(ctx context.Context, path string, request ConfineRequest, rese
 		memorySlice: path, memoryReserve: reserve, admissionMaxWait: maxWait,
 		pollInterval: poll, clock: systemClock{}, sliceMemory: readSliceMemory,
 		diagnostics: request.Stderr, admitSocketPath: request.AdmitSocketPath,
+	}
+	repo := request.repoIdentityCached
+	cwd := strings.TrimSpace(request.Cwd)
+	if !request.DelegateRAM {
+		cwd = ""
 	}
 	return admitter.admit(ctx, Request{
 		ResourceSignature:    request.ResourceSignature,
@@ -2058,6 +2243,11 @@ func admitConfine(ctx context.Context, path string, request ConfineRequest, rese
 		// daemon exempts it from the hold it would otherwise deadlock against. An
 		// absent, stale or foreign token matches nothing and changes nothing.
 		ExclusiveHolder: InheritedExclusiveHolder(),
+		Repo:            repo,
+		Cwd:             cwd,
+		CPUs:            request.CPUs,
+		CPUSet:          request.CPUSet,
+		Timeout:         request.Timeout,
 	})
 }
 
@@ -3033,11 +3223,160 @@ func classifyConfineTermination(term confineTermination, usage cgroupUsage, supe
 // at the report site (whereas the deadline classification is computed later).
 // TestShouldRecordConfinePeakTracksTheClassifier pins this to the classifier as
 // an oracle so the two cannot drift.
-func shouldRecordConfinePeak(oom bool, term confineTermination, supervisorSignal os.Signal, exitCode int) bool {
+func shouldRecordConfinePeak(oom bool, term confineTermination, supervisorSignal os.Signal, exitCode int, integrity ScopeIntegrity) bool {
+	if integrity.EscapedOrUnplaced() {
+		return false
+	}
 	if oom {
 		return true
 	}
 	return term.Decoded && !term.Signaled && supervisorSignal == nil && exitCode == 0
+}
+
+var anonSampleBackoff = []time.Duration{
+	5 * time.Millisecond,
+	20 * time.Millisecond,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+}
+
+func startMemoryAnonSampler(scope Scope, fallbackRead func(string) *int64) func() int64 {
+	var (
+		mu      sync.Mutex
+		maxAnon int64
+		stopCh  = make(chan struct{})
+		doneCh  = make(chan struct{})
+		once    sync.Once
+	)
+	statFD := -1
+	if scope != nil && scope.FD() >= 0 {
+		if fd, err := unix.Openat(scope.FD(), "memory.stat", unix.O_RDONLY|unix.O_CLOEXEC, 0); err == nil {
+			statFD = fd
+		}
+	}
+	var buf [8192]byte
+	sampleOnce := func() {
+		var sample *int64
+		if statFD >= 0 {
+			sample = readMemoryAnonBytesFD(statFD, buf[:])
+		} else if scope != nil && fallbackRead != nil {
+			sample = fallbackRead(scope.Reference())
+		}
+		if sample != nil && *sample > 0 {
+			mu.Lock()
+			if *sample > maxAnon {
+				maxAnon = *sample
+			}
+			mu.Unlock()
+		}
+	}
+	go func() {
+		defer close(doneCh)
+		step := 0
+		timer := time.NewTimer(anonSampleBackoff[0])
+		defer timer.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-timer.C:
+				sampleOnce()
+				if step+1 < len(anonSampleBackoff) {
+					step++
+				}
+				timer.Reset(anonSampleBackoff[step])
+			}
+		}
+	}()
+	return func() int64 {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+			sampleOnce()
+			if statFD >= 0 {
+				_ = unix.Close(statFD)
+				statFD = -1
+			}
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		return maxAnon
+	}
+}
+
+func reportConfineRunBestEffort(deps confineDeps, request ConfineRequest, report ConfineRunReport) {
+	if deps.reportRun == nil || report.ScopeID == "" {
+		return
+	}
+	runCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	_ = deps.reportRun(runCtx, request, report)
+}
+
+func normalizeRunRepo(repo string) string {
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return RepoIdentityNone
+	}
+	return repo
+}
+
+func neverRanExitCode(err error) int {
+	if err == nil {
+		return 1
+	}
+	text := strings.TrimSpace(err.Error())
+	switch {
+	case strings.HasPrefix(text, "U_"):
+		return 3
+	case strings.HasPrefix(text, "E_CONFINE_ARGUMENT_INVALID"),
+		strings.HasPrefix(text, "E_ADMIT_TOO_LARGE"),
+		strings.HasPrefix(text, "E_ADMIT_VRAM_TOO_LARGE"),
+		strings.HasPrefix(text, "E_ADMIT_WAIT_TOO_LONG"):
+		return 2
+	case strings.HasPrefix(text, "E_ADMIT_FAILFAST_TRIPPED"):
+		return 1
+	default:
+		return 4
+	}
+}
+
+func lookupEnvInList(env []string, key string) string {
+	if env == nil {
+		return os.Getenv(key)
+	}
+	prefix := key + "="
+	found := ""
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			found = strings.TrimPrefix(entry, prefix)
+		}
+	}
+	return found
+}
+
+func sanitizeAttributionEnv(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 128 {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func inheritedConfineScopeIDFromEnv(env []string) string {
+	scopeID := strings.TrimSpace(lookupEnvInList(env, "AIRA_CONFINE_SCOPE_ID"))
+	if scopeID == "" {
+		return ""
+	}
+	if _, _, _, _, ok := parseConfineScopeID(scopeID); !ok {
+		return ""
+	}
+	return scopeID
 }
 
 // confineSignalName renders the kernel's own mnemonic ("SIGTERM"). Note that

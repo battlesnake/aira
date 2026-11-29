@@ -16,11 +16,13 @@ var (
 )
 
 var aitestEnvironmentKeys = map[string]struct{}{
-	"AIRA_AITEST_LIB":                  {},
-	"AIRA_AITEST_WORKER_ADMIT_CMD":     {},
-	"AIRA_AITEST_ADMISSION":            {},
-	"AIRA_AITEST_MAX_WORKERS_FALLBACK": {},
-	"AIRA_AITEST_OUTER_SCOPE":          {},
+	"AIRA_AITEST_LIB":                    {},
+	"AIRA_AITEST_WORKER_ADMIT_CMD":       {},
+	"AIRA_AITEST_ADMISSION":              {},
+	"AIRA_AITEST_MAX_WORKERS_FALLBACK":   {},
+	"AIRA_AITEST_OUTER_SCOPE":            {},
+	"AIRA_AITEST_LEARNED_OVERHEAD_BYTES": {},
+	"AIRA_AITEST_REPO":                   {},
 }
 
 // isAitestEnvironmentKey reports whether key is aitest launch coordination
@@ -72,7 +74,7 @@ func StripAitestEnvironment(env []string) []string {
 // With no finite parent cap (an unpinned, non-daemon-admitted launch, or ci-shim
 // with no cgroup at all) there is nothing to over-run, so the pool keeps its
 // NumCPU bound.
-func AppendAitestChildEnvironment(env []string, runtimeDir string, diagnostics io.Writer, workerAdmitCommand, outerScope, admission string, parentCapFinite bool) []string {
+func AppendAitestChildEnvironment(env []string, runtimeDir string, diagnostics io.Writer, workerAdmitCommand, outerScope, admission string, parentCapFinite bool, repo string) []string {
 	result := StripAitestEnvironment(env)
 	if strings.TrimSpace(runtimeDir) == "" || strings.TrimSpace(workerAdmitCommand) == "" {
 		return result
@@ -101,7 +103,29 @@ func AppendAitestChildEnvironment(env []string, runtimeDir string, diagnostics i
 	if grade := strings.TrimSpace(admission); grade != "" {
 		result = upsertChildEnv(result, "AIRA_AITEST_ADMISSION", grade)
 	}
+	if repoID := strings.TrimSpace(repo); repoID != "" {
+		result = upsertChildEnv(result, "AIRA_AITEST_REPO", repoID)
+	}
 	return result
+}
+
+// AppendAitestLearnedOverhead publishes the daemon-learned unannotated worker
+// overhead (AIRA-384) when positive and aitest coordinates were published.
+func AppendAitestLearnedOverhead(env []string, learnedBytes int64) []string {
+	if learnedBytes <= 0 {
+		return env
+	}
+	hasLib := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "AIRA_AITEST_LIB=") {
+			hasLib = true
+			break
+		}
+	}
+	if !hasLib {
+		return env
+	}
+	return upsertChildEnv(env, "AIRA_AITEST_LEARNED_OVERHEAD_BYTES", strconv.FormatInt(learnedBytes, 10))
 }
 
 // ConfineParentSliceEnv carries the RESOLVED slice cgroup path of the confine

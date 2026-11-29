@@ -14,13 +14,6 @@ func runWithInput(argv []string, stdout, stderr io.Writer, stdin io.Reader) int 
 }
 
 func (r *tuiRuntime) executeLaunchOnUI(launch executeLaunch) {
-	if launch.Detached {
-		if !r.detachedSubmitting.CompareAndSwap(false, true) {
-			return
-		}
-		r.executeDetachedLaunchOnUIGuarded(launch)
-		return
-	}
 	if !r.executeRunning.CompareAndSwap(false, true) {
 		return
 	}

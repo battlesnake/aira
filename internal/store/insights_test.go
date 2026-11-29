@@ -133,7 +133,7 @@ func TestTraceabilityStatusEnumeratesEveryBucketAndDangling(t *testing.T) {
 	if result.Unevaluated || result.Universe.Count != 7 || result.Universe.Scope != "project" || result.Fields["dangling"] != 1 || len(result.Breakdown) != result.Universe.Count {
 		t.Fatalf("trace status=%#v", result)
 	}
-	if result.Universe.AsOf["trace_scan"] == nil || result.Universe.AsOf["gate_audit_seq"] != nil || !result.Breakdown[".aira/requirements/bad.md"].Unevaluated {
+	if result.Universe.AsOf["trace_scan"] == nil || !result.Breakdown[".aira/requirements/bad.md"].Unevaluated {
 		t.Fatalf("trace watermark/breakdown=%#v", result)
 	}
 }

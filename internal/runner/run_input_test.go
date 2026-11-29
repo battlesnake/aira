@@ -38,35 +38,6 @@ func TestRunInputFrameRejectsOversizeBeforeAllocationAndClosePayload(t *testing.
 	}
 }
 
-func TestRunInputDiscoveryClassificationUsesPersistedBitAndStatusFirst(t *testing.T) {
-	cases := []struct {
-		name string
-		run  RunRecord
-		code string
-	}{
-		{"non-connect", RunRecord{Status: StatusRunning}, "E_RUN_INPUT_UNAVAILABLE"},
-		{"starting", RunRecord{Status: StatusStarting, StdinConnect: true}, "E_RUN_INPUT_NOT_READY"},
-		{"terminal", RunRecord{Status: StatusExited, StdinConnect: true, InputSocket: "/must/not/dial"}, "E_RUN_INPUT_CLOSED"},
-		{"running without socket", RunRecord{Status: StatusRunning, StdinConnect: true}, "E_RUN_INPUT_NOT_READY"},
-		{"running", RunRecord{Status: StatusRunning, StdinConnect: true, InputSocket: "/socket"}, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			path, err := classifyRunInputRecord(tc.run)
-			if tc.code == "" {
-				if err != nil || path != "/socket" {
-					t.Fatalf("path=%q err=%v", path, err)
-				}
-				return
-			}
-			var inputErr *RunInputError
-			if path != "" || !errors.As(err, &inputErr) || inputErr.Code != tc.code {
-				t.Fatalf("path=%q err=%v", path, err)
-			}
-		})
-	}
-}
-
 func TestRunInputAckPayloadIsExactCommittedCount(t *testing.T) {
 	payload := encodeRunInputAck(0x102030405060708)
 	committed, err := decodeRunInputAck(payload)

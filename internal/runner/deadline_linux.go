@@ -68,8 +68,6 @@ const (
 // bound that fired so the ONE kill site can attribute the kill honestly without
 // making a second decision.
 type deadlineFire struct {
-	Actor    string        // "run-timeout" | "run-cpu-timeout"
-	Code     string        // "E_RUN_TIMEOUT" | "E_RUN_CPU_TIMEOUT"
 	Kind     deadlineKind  // AIRA-138: which bound, typed rather than string-matched
 	Budget   time.Duration // the bound that was breached
 	Observed time.Duration // CPU-time consumed at the deciding sample; zero for the wall bound
@@ -139,7 +137,7 @@ func startDeadlineSource(cfg deadlineConfig) *deadlineSource {
 			case <-src.stop:
 				return
 			case <-wall:
-				src.C <- deadlineFire{Actor: "run-timeout", Code: "E_RUN_TIMEOUT", Kind: deadlineKindWall, Budget: cfg.Wall}
+				src.C <- deadlineFire{Kind: deadlineKindWall, Budget: cfg.Wall}
 				return
 			case <-tick:
 				used, ok := cfg.ReadCPU(cfg.ScopePath)
@@ -163,8 +161,9 @@ func startDeadlineSource(cfg deadlineConfig) *deadlineSource {
 					continue
 				}
 				src.C <- deadlineFire{
-					Actor: "run-cpu-timeout", Code: "E_RUN_CPU_TIMEOUT", Kind: deadlineKindCPU,
-					Budget: cfg.CPU, Observed: consumed,
+					Kind:     deadlineKindCPU,
+					Budget:   cfg.CPU,
+					Observed: consumed,
 				}
 				return
 			}

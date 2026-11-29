@@ -1,0 +1,107 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"aira/internal/core"
+	"aira/internal/daemon"
+	"aira/internal/runner"
+)
+
+func TestBothConfineStatsSpellingsReachManagementDispatch(t *testing.T) {
+	var seen []core.Request
+	sample := runner.ConfineStatsResult{
+		Verdict: "ok",
+		Scope:   "all",
+		By:      "command",
+		Totals:  runner.ConfineStatsTotals{TotalRuns: 2, LaunchedRuns: 2, CleanRuns: 2},
+		Groups: []runner.ConfineStatsGroupRow{
+			{Key: "label:unit", Runs: 2, Launched: 2},
+		},
+		TotalRows: 1,
+		Returned:  1,
+	}
+	fake := dispatcherFunc(func(_ context.Context, _ daemon.WorktreeScope, req core.Request) core.Response {
+		seen = append(seen, req)
+		return core.Response{
+			OK:   true,
+			Code: "OK",
+			Data: sample,
+		}
+	})
+
+	for _, argv := range [][]string{
+		{"confine", "--stats", "--all", "--by", "command", "--limit", "5"},
+		{"confine-stats", "--all", "--by", "command", "--limit", "5"},
+	} {
+		var out, errBuf bytes.Buffer
+		exit := runWithInputDispatcher(argv, &out, &errBuf, strings.NewReader(""), fake)
+		if exit != 0 {
+			t.Fatalf("argv=%v exit=%d stderr=%q stdout=%q", argv, exit, errBuf.String(), out.String())
+		}
+		var envelope struct {
+			OK   bool                      `json:"ok"`
+			Data runner.ConfineStatsResult `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &envelope); err != nil || !envelope.OK || envelope.Data.Totals.TotalRuns != 2 {
+			t.Fatalf("argv=%v unexpected JSON output=%q err=%v", argv, out.String(), err)
+		}
+	}
+	if len(seen) != 2 || seen[0].Verb != "confine-stats" || seen[1].Verb != "confine-stats" {
+		t.Fatalf("expected 2 confine-stats requests, got %+v", seen)
+	}
+
+	var textOut, textErr bytes.Buffer
+	exit := renderConfineStatsResponse(core.Response{OK: true, Code: "OK", Data: sample}, &textOut, &textErr)
+	if exit != 0 || !strings.Contains(textOut.String(), "label:unit") {
+		t.Fatalf("renderConfineStatsResponse exit=%d out=%q err=%q", exit, textOut.String(), textErr.String())
+	}
+}
+
+func TestConfineLaunchAttributionAndQuietOptionParsing(t *testing.T) {
+	target, opts, err := parseConfineArgs([]string{"--label", "unit", "--ticket", "AIRA-383", "--phase", "build", "--quiet", "--", "go", "test", "./..."})
+	if err != nil {
+		t.Fatalf("parseConfineArgs: %v", err)
+	}
+	if len(target) != 3 || opts["label"] != "unit" || opts["ticket"] != "AIRA-383" || opts["phase"] != "build" || opts["quiet"] != "true" {
+		t.Fatalf("target=%v opts=%v", target, opts)
+	}
+
+	if _, _, err := parseConfineArgs([]string{"--label", "   ", "--", "true"}); err == nil {
+		t.Fatal("expected empty --label to be rejected")
+	}
+}
+
+func TestConfineStatsInvalidArgsFailClosedWhenDaemonUnreachable(t *testing.T) {
+	disp := &daemonDispatcher{
+		paths: daemon.Paths{SocketPath: t.TempDir() + "/missing.sock"},
+	}
+
+	// Control: valid flags against unreachable daemon return Exit 3 UNEVALUATED.
+	validResp := disp.dispatchConfineManagementOnce(context.Background(), core.Request{
+		Verb: "confine-stats",
+		Args: map[string]any{"owner": "sess-1", "all": true, "by": "command", "limit": "5"},
+	})
+	if validResp.Exit != 3 || validResp.Code != "UNEVALUATED" {
+		t.Fatalf("valid confine-stats on unreachable daemon = %+v, want Exit=3 UNEVALUATED", validResp)
+	}
+
+	// Invalid --by, --since, and --limit must exit 2 with E_CONFINE_ARGUMENT_INVALID even when daemon is down!
+	for _, badArgs := range []map[string]any{
+		{"owner": "sess-1", "all": true, "by": "bogus"},
+		{"owner": "sess-1", "all": true, "since": "not-a-duration"},
+		{"owner": "sess-1", "all": true, "limit": "-1"},
+	} {
+		resp := disp.dispatchConfineManagementOnce(context.Background(), core.Request{
+			Verb: "confine-stats",
+			Args: badArgs,
+		})
+		if resp.OK || resp.Exit != 2 || resp.Code != "E_CONFINE_ARGUMENT_INVALID" {
+			t.Fatalf("bad args %v on unreachable daemon = %+v, want Exit=2 E_CONFINE_ARGUMENT_INVALID", badArgs, resp)
+		}
+	}
+}

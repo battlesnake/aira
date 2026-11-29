@@ -29,7 +29,6 @@ func TestScopeFromProjectMatchesLegacyClientProjection(t *testing.T) {
 						Review:      json.RawMessage(`{"default_tier":4}`),
 						TestReports: app.TestReportsConfig{MaxReports: 7, MaxAgeDays: 9},
 						Compute:     app.ComputeConfig{MaxEvents: 11, MaxAgeDays: 13, MaxQuotaSnapshots: 17},
-						Commands:    app.CommandsConfig{MaxEvents: 19, MaxAgeDays: 23},
 					},
 					Lease: app.LeaseConfig{TTLSeconds: 29},
 				},
@@ -90,7 +89,6 @@ func legacyClientScopeFromProject(project app.Project, paths Paths) (WorktreeSco
 		ReviewConfigured: reviewPolicy.Configured,
 		MaxReports:       project.Config.Project.TestReports.MaxReports, MaxAgeDays: project.Config.Project.TestReports.MaxAgeDays,
 		MaxComputeEvents: project.Config.Project.Compute.MaxEvents, MaxComputeAgeDays: project.Config.Project.Compute.MaxAgeDays,
-		MaxCommandEvents: project.Config.Project.Commands.MaxEvents, MaxCommandAgeDays: project.Config.Project.Commands.MaxAgeDays,
 		MaxQuotaSnapshots: project.Config.Project.Compute.MaxQuotaSnapshots,
 		LeaseTTLNS:        leaseTTL, ConfigDigest: hex.EncodeToString(digest[:]), StateID: paths.StateID,
 	}, nil

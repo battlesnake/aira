@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"aira/internal/domain"
+	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -141,20 +142,14 @@ func (unexpectedCarvedStore) SpendByPhase(context.Context, string) ([]store.Comp
 func (unexpectedCarvedStore) SpendBySession(context.Context, string) ([]store.ComputeSessionSummary, error) {
 	return nil, errUnexpectedCarvedStore
 }
-func (unexpectedCarvedStore) AddCommandEvent(context.Context, domain.CommandEventInput) (store.CommandEventAddResult, error) {
-	return store.CommandEventAddResult{}, errUnexpectedCarvedStore
-}
-func (unexpectedCarvedStore) ListCommandEvents(string) ([]domain.CommandEvent, error) {
-	return nil, errUnexpectedCarvedStore
-}
-func (unexpectedCarvedStore) CommandDistribution(string, string) (store.CommandDistributionResult, error) {
-	return store.CommandDistributionResult{}, errUnexpectedCarvedStore
-}
 func (unexpectedCarvedStore) AddQuotaSnapshot(context.Context, domain.QuotaSnapshotInput) (store.QuotaSnapshotAddResult, error) {
 	return store.QuotaSnapshotAddResult{}, errUnexpectedCarvedStore
 }
 func (unexpectedCarvedStore) ListQuotaSnapshots(string) ([]domain.QuotaSnapshot, error) {
 	return nil, errUnexpectedCarvedStore
+}
+func (unexpectedCarvedStore) QueryConfineRunsStats(context.Context, runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
+	return runner.ConfineStatsResult{}, errUnexpectedCarvedStore
 }
 
 var _ Store = unexpectedCarvedStore{}

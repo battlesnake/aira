@@ -57,7 +57,7 @@ func (s *Server) confineBudget(args map[string]any) core.Response {
 // confineBudgetRow maps one verdict onto the wire row.
 func confineBudgetRow(verdict store.ResourceBudgetVerdict) runner.ConfineBudgetRow {
 	return runner.ConfineBudgetRow{
-		Kind: string(verdict.Kind), Subject: store.RenderResourceBudgetSubject(verdict.Kind, verdict.Signature),
+		Kind: string(verdict.Kind), Subject: store.RenderResourceBudgetSubjectWithRepo(verdict.Kind, verdict.Repo, verdict.Signature),
 		Direction: verdict.Direction, Unevaluated: verdict.Unevaluated,
 		UnevaluatedReason: verdict.UnevaluatedReason,
 		Budget:            verdict.CurrentBudget, BudgetBasis: verdict.CurrentBudgetBasis,

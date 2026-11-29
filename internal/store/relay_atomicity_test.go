@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"aira/internal/domain"
@@ -15,16 +14,16 @@ func TestRelayedAppendCancellationBeforeCommitLeavesNoRow(t *testing.T) {
 	s := testStore(t, base, filepath.Join(base, "common"), filepath.Join(base, "state"))
 	ctx, cancel := context.WithCancel(context.Background())
 	s.beforeCommit = cancel
-	zero, wall := int64(0), int64(1)
-	_, err := s.AddCommandEvent(ctx, domain.CommandEventInput{
-		Key: "go test", KeySource: domain.CommandKeyProgramSubcommand, Program: "go",
-		ArgvDigest: strings.Repeat("a", 64), Status: domain.CommandExited, ExitCode: &zero, WallMS: &wall,
+	one := int64(1)
+	_, err := s.AddComputeEvent(ctx, domain.ComputeEventInput{
+		Model: "gpt", Provider: "openai", Source: "manual",
+		Raw: domain.RawUsage{Buckets: &domain.ComputeBuckets{Output: &one}},
 	})
 	if err == nil {
 		t.Fatal("cancelled append committed")
 	}
 	var rows int
-	if queryErr := s.db.QueryRow(`SELECT COUNT(*) FROM command_events WHERE project_id=?`, s.projectID).Scan(&rows); queryErr != nil {
+	if queryErr := s.db.QueryRow(`SELECT COUNT(*) FROM compute_events WHERE project_id=?`, s.projectID).Scan(&rows); queryErr != nil {
 		t.Fatal(queryErr)
 	}
 	if rows != 0 {

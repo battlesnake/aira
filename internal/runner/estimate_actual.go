@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 )
@@ -25,6 +26,10 @@ type AdmissionSample struct {
 // package var so a test can capture the exact DSN (proving the read-only,
 // fail-fast DSN is actually used) without an integration harness.
 var openAdmissionDB = func(dsn string) (*sql.DB, error) { return sql.Open("sqlite", dsn) }
+
+func readOnlyHistoryDSN(path string) string {
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(0)"}).String()
+}
 
 // EstimateAdmissionSamples reads every estimate-prefixed row from the runner's
 // project-local projection. An absent projection is expected fresh state;

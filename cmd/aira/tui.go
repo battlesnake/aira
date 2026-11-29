@@ -31,15 +31,14 @@ const (
 )
 
 type tuiRuntime struct {
-	app            *tview.Application
-	outerPages     *tview.Pages
-	panelPages     *tview.Pages
-	tabs           *tview.TextView
-	detachedStatus *tview.TextView
-	topBar         *tview.TextView
-	topCPUBar      *tview.TextView
-	topVRAMBar     *tview.TextView
-	views          []tuiView
+	app        *tview.Application
+	outerPages *tview.Pages
+	panelPages *tview.Pages
+	tabs       *tview.TextView
+	topBar     *tview.TextView
+	topCPUBar  *tview.TextView
+	topVRAMBar *tview.TextView
+	views      []tuiView
 	// projectless marks a face that resolves NO project/worktree scope (`aira
 	// top`). It changes what the tab line offers, never what a key does.
 	projectless bool
@@ -86,7 +85,6 @@ type tuiRuntime struct {
 	executeDispatcher    Dispatcher
 	canExecute           bool
 	executeRunning       atomic.Bool
-	detachedSubmitting   atomic.Bool
 	suspend              func(func()) bool
 	scope                daemon.WorktreeScope
 	stdin                io.Reader
@@ -302,18 +300,8 @@ func (r *tuiRuntime) buildWidgets() {
 		}
 		r.panelPages.AddPage(string(view), content, true, false)
 	}
-	r.detachedStatus = tview.NewTextView().SetWrap(true)
-	// The detached-run status strip only ever carries text a foreground/detached
-	// execute produced, so a face with no execute dispatcher (`aira top`) gives it
-	// no rows rather than two permanently blank ones. The widget still exists, so
-	// render's unconditional SetText stays valid.
-	detachedRows := 2
-	if !r.canExecute {
-		detachedRows = 0
-	}
 	dashboard := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(r.tabs, 1, 0, false).
-		AddItem(r.detachedStatus, detachedRows, 0, false).
 		AddItem(r.panelPages, 0, 1, true)
 	r.paletteList = r.makePaletteList()
 	r.outerPages = tview.NewPages().
@@ -532,9 +520,6 @@ func (r *tuiRuntime) applyAsync(message tuiMessage) {
 		r.state, commands = onTUIDetailResult(r.state, message.Detail)
 	case msgExecuteResume:
 		r.state, commands = onExecuteResume(r.state)
-	case msgExecuteDetachedResult:
-		r.state = onExecuteDetachedResult(r.state, message.DetachedResult)
-		r.detachedSubmitting.Store(false)
 	}
 	r.submitCommands(commands)
 }
@@ -609,7 +594,6 @@ func (r *tuiRuntime) render() {
 	}
 	r.renderTabLine()
 	views := r.runtimeViews()
-	r.detachedStatus.SetText(r.state.DetachedReport)
 	r.panelPages.SwitchToPage(string(r.state.Active))
 	for _, view := range views {
 		if view == viewInsights {
@@ -1480,14 +1464,10 @@ func (r *tuiRuntime) showExecuteConfirmation() {
 	} else {
 		text += "\n\n" + executeRequestText(launch.Request)
 	}
-	mode := "foreground"
-	if launch.Detached {
-		mode = "detached"
-	}
 	details := tview.NewTextView().SetWrap(true).SetText(text)
-	details.SetBorder(true).SetTitle(" Resolved " + mode + " request ")
+	details.SetBorder(true).SetTitle(" Resolved foreground request ")
 	form := tview.NewForm()
-	form.SetBorder(true).SetTitle(" Confirm " + mode + " action ")
+	form.SetBorder(true).SetTitle(" Confirm foreground action ")
 	r.executeSubmit = nil
 	r.executeSubmitButton = nil
 	r.executeConfirmAction = r.confirmExecuteOnUI
@@ -1531,20 +1511,6 @@ func executeRequestText(request core.Request) string {
 }
 
 func (r *tuiRuntime) confirmExecuteOnUI() {
-	pending := r.state.ExecuteConfirm
-	if pending != nil && pending.Detached {
-		if !r.detachedSubmitting.CompareAndSwap(false, true) {
-			return
-		}
-		var launch *executeLaunch
-		r.state, launch = onExecuteConfirm(r.state)
-		if launch == nil {
-			r.detachedSubmitting.Store(false)
-			return
-		}
-		r.executeDetachedLaunchOnUIGuarded(*launch)
-		return
-	}
 	// Publish the atomic signal guard before changing reducer state so there is
 	// no confirm→Suspend window in which SIGINT could cancel the TUI.
 	if !r.executeRunning.CompareAndSwap(false, true) {
@@ -1557,27 +1523,6 @@ func (r *tuiRuntime) confirmExecuteOnUI() {
 		return
 	}
 	r.executeLaunchOnUIGuarded(*launch)
-}
-
-func (r *tuiRuntime) executeDetachedLaunchOnUIGuarded(launch executeLaunch) {
-	r.state.ExecuteOpen = false
-	r.state.ExecuteSelected = nil
-	r.state.ExecuteConfirm = nil
-	r.state.ExecuteError = ""
-	r.state.DetachedReport = "detached run submitting…"
-	r.resetExecuteWidgets()
-	r.outerPages.HidePage(executePage).HidePage(executeConfirmPage).SwitchToPage(dashboardPage)
-	if table := r.tables[r.state.Active]; table != nil {
-		r.app.SetFocus(table)
-	} else {
-		r.app.SetFocus(r.insights)
-	}
-	r.render()
-	if !r.executor.submitDetached(launch) {
-		r.state.DetachedReport = "detached run not launched: E_TUI_EXECUTE_UNAVAILABLE"
-		r.detachedSubmitting.Store(false)
-		r.render()
-	}
 }
 
 func (r *tuiRuntime) executeLaunchOnUIGuarded(launch executeLaunch) {

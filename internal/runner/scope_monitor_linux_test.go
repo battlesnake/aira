@@ -38,6 +38,20 @@ func (s *countingMembersScope) calls() int {
 	return s.count
 }
 
+func procStatForTest(state byte, start uint64) []byte {
+	// The parser includes state as field zero; starttime is parser field 19.
+	fields := make([]string, 19)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[18] = fmtUint(start)
+	return []byte("123 (test) " + string(state) + " " + strings.Join(fields, " "))
+}
+
+func fmtUint(value uint64) string {
+	return strconv.FormatUint(value, 10)
+}
+
 func (s *countingMembersScope) setMembers(members []int) {
 	s.mu.Lock()
 	s.members = append([]int(nil), members...)
