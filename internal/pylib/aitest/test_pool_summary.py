@@ -240,6 +240,7 @@ def test_a_real_fallback_run_measures_every_completed_test(pytester, monkeypatch
     # Daemon-less fallback pool (no outer scope): real forked workers, real pipes.
     monkeypatch.delenv("AIRA_AITEST_OUTER_SCOPE", raising=False)
     monkeypatch.setenv("AIRA_AITEST_MAX_WORKERS_FALLBACK", "2")
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     items = pytester.getitems("""
         def test_a():
             pass

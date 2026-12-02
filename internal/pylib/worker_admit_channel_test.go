@@ -16,6 +16,15 @@ import (
 	"aira/internal/runner"
 )
 
+func admitSource(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("aitest", "admit.py"))
+	if err != nil {
+		t.Fatalf("read admit.py: %v", err)
+	}
+	return string(data)
+}
+
 func supervisorSource(t *testing.T) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("aitest", "supervisor.py"))
@@ -71,7 +80,7 @@ func pythonSetLiteral(t *testing.T, source, name string) []string {
 //
 // verifies: AIRA-42
 func TestWorkerAdmitOutcomeVocabularyMatchesTheSupervisor(t *testing.T) {
-	source := supervisorSource(t)
+	source := admitSource(t)
 
 	if marker := fmt.Sprintf("_OUTCOME_MARKER = %q", runner.WorkerAdmitOutcomeMarker); !strings.Contains(source, marker) {
 		t.Fatalf("supervisor.py does not declare %s", marker)
@@ -156,6 +165,7 @@ func TestWorkerAdmitOutcomeVocabularyMatchesTheSupervisor(t *testing.T) {
 // verifies: AIRA-42
 func TestSupervisorClassifiesWorkerAdmitByEnumNotBySubstring(t *testing.T) {
 	source := supervisorSource(t)
+	combined := admitSource(t) + "\n" + source
 
 	// Every prose token the retired classifier matched on, plus the reason
 	// prefixes that carried the disposition before it had a field of its own.
@@ -171,8 +181,8 @@ func TestSupervisorClassifiesWorkerAdmitByEnumNotBySubstring(t *testing.T) {
 		"i/o timeout",
 		"connection reset",
 	} {
-		if strings.Contains(source, retired) {
-			t.Errorf("supervisor.py still mentions the retired prose token %q — the "+
+		if strings.Contains(combined, retired) {
+			t.Errorf("admit.py/supervisor.py still mentions the retired prose token %q — the "+
 				"classification must come from the structured outcome line's `class` "+
 				"field, and nothing may reintroduce a second, prose channel", retired)
 		}

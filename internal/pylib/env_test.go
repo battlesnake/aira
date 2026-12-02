@@ -173,6 +173,7 @@ func TestAppendAitestChildEnvironmentInjectsAndStripsStaleKeys(t *testing.T) {
 		"PATH=/bin",
 		"AIRA_AITEST_LIB=/stale",
 		"AIRA_AITEST_WORKER_ADMIT_CMD=/stale/aira",
+		"AIRA_AITEST_WORKER_ADMIT_BROKER=0",
 		"AIRA_AITEST_ADMISSION=stale-grade",
 		"AIRA_AITEST_MAX_WORKERS_FALLBACK=999",
 		"AIRA_AITEST_OUTER_SCOPE=/stale/scope",
@@ -184,6 +185,9 @@ func TestAppendAitestChildEnvironmentInjectsAndStripsStaleKeys(t *testing.T) {
 	}
 	if got["AIRA_AITEST_WORKER_ADMIT_CMD"] != "/opt/aira" {
 		t.Fatalf("worker admit cmd=%v", got)
+	}
+	if got["AIRA_AITEST_WORKER_ADMIT_BROKER"] != "1" {
+		t.Fatalf("AIRA_AITEST_WORKER_ADMIT_BROKER=%q, want \"1\"", got["AIRA_AITEST_WORKER_ADMIT_BROKER"])
 	}
 	// The stale inherited grade is replaced by the launch's own (S2a).
 	if got["AIRA_AITEST_ADMISSION"] != "cgroup-sub-scope" {
