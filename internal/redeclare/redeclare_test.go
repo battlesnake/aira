@@ -204,6 +204,11 @@ func TestEncodeRejectsUnchargeableRecords(t *testing.T) {
 		"ram over int64":     {ScopeID: "s", RAMBytes: math.MaxInt64 + 1, CPUCores: 1},
 		"vram over int64":    {ScopeID: "s", RAMBytes: 1, CPUCores: 1, VRAMBytes: math.MaxInt64 + 1},
 		"invalid utf8 scope": {ScopeID: string([]byte{0xff}), RAMBytes: 1, CPUCores: 1},
+		"traversal scope":    {ScopeID: "../../etc/passwd", RAMBytes: 1, CPUCores: 1},
+		"absolute scope":     {ScopeID: "/sys/fs/cgroup", RAMBytes: 1, CPUCores: 1},
+		"backslash scope":    {ScopeID: `a\b`, RAMBytes: 1, CPUCores: 1},
+		"nul byte scope":     {ScopeID: "a\x00b", RAMBytes: 1, CPUCores: 1},
+		"traversal parent":   {ScopeID: "s", ParentScopeID: "../parent", RAMBytes: 1, CPUCores: 1},
 	}
 	for name, rec := range cases {
 		t.Run(name, func(t *testing.T) {

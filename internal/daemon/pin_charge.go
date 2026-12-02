@@ -107,10 +107,14 @@ func (s *Server) admitBookingFor(request admitRequest, reserve int64) int64 {
 	return reserve
 }
 
-// admitGrantCharge echoes charge on the wire only when the client asked for
-// discountable and the booking is below reserve (preserving client validation).
+// admitGrantCharge echoes charge on the wire whenever the grant's ledger
+// booking is strictly below its hard cap from either discountable operator pins
+// or history-derived grant-time working-set bookings (never post-grant --resize).
 func admitGrantCharge(waiter *admitWaiter) int64 {
-	if waiter == nil || !waiter.discountable || !waiter.discounted() {
+	if waiter == nil || !waiter.discounted() {
+		return 0
+	}
+	if !waiter.discountable && waiter.grantCharge <= 0 {
 		return 0
 	}
 	return waiter.ledgerCharge()

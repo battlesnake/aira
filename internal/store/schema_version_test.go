@@ -3,10 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"aira/internal/domain"
 )
 
 func TestSchemaVersionFastPathAndConfineDBSplit(t *testing.T) {
@@ -205,5 +209,150 @@ func TestAppendEventAndReceiptO1TailFastPath(t *testing.T) {
 	// Replaying seq 2 is idempotent.
 	if err := s.appendReceiptIfMissing(AllocationReceipt{ProjectID: s.projectID, WorktreeID: s.worktreeID, ID: "AIRA-1", Path: ".aira/tickets/AIRA-1.md", Seq: 2, State: "allocated"}); err != nil {
 		t.Fatalf("dedup receipt seq 2: %v", err)
+	}
+}
+
+func TestOutOfOrderJSONLHWMDetectsReplayConflict(t *testing.T) {
+	s := queryTestStore(t)
+	journalPath := filepath.Join(s.auditDir, "journal.jsonl")
+	ev12 := eventRecord{ProjectID: s.projectID, Seq: 12, At: "2026-12-01T00:00:12Z", Actor: "a", Verb: "v", Target: "t12", PayloadDigest: "d12"}
+	ev11 := eventRecord{ProjectID: s.projectID, Seq: 11, At: "2026-12-01T00:00:11Z", Actor: "a", Verb: "v", Target: "t11", PayloadDigest: "d11"}
+	if err := appendEventIfMissing(journalPath, ev12, journalPath+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendEventIfMissing(journalPath, ev11, journalPath+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	// Replay identical seq 12: must dedup without duplicating.
+	if err := appendEventIfMissing(journalPath, ev12, journalPath+".lock"); err != nil {
+		t.Fatalf("idempotent replay of out-of-order seq 12 failed: %v", err)
+	}
+	// Replay conflicting seq 12: HWM must still be 12 (not 11!) so full scan catches conflict.
+	conflict := ev12
+	conflict.Actor = "evil"
+	if err := appendEventIfMissing(journalPath, conflict, journalPath+".lock"); !errors.Is(err, errJournalKeyConflict) {
+		t.Fatalf("conflicting replay of seq 12 err=%v, want errJournalKeyConflict", err)
+	}
+}
+
+func TestUpgradeMigratesLegacyConfineTablesAndProjectCounters(t *testing.T) {
+	base := t.TempDir()
+	dbPath := filepath.Join(base, "state.db")
+	regPath := filepath.Join(base, "registry.jsonl")
+
+	legacyConn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := []string{
+		`CREATE TABLE projects (project_id TEXT PRIMARY KEY, slug TEXT NOT NULL, common_dir TEXT NOT NULL, config_digest TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+		`CREATE TABLE rant_counter (project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL)`,
+		`CREATE TABLE test_report_counter (project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL)`,
+		`CREATE TABLE compute_event_counter (project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL)`,
+		`CREATE TABLE quota_snapshot_counter (project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL)`,
+		`CREATE TABLE rants (project_id TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, severity TEXT NOT NULL DEFAULT '', idempotency_key TEXT, actor TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL, resolver_version TEXT NOT NULL DEFAULT '', seq INTEGER NOT NULL, redacted INTEGER NOT NULL DEFAULT 0, origin_project_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(project_id,id), UNIQUE(project_id,seq))`,
+		`CREATE TABLE confine_peak_history (signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'confine', budget INTEGER, budget_basis TEXT, wall_ms INTEGER, wait_ms INTEGER, started_at_ms INTEGER, repo TEXT, anon_peak INTEGER, cpu_us INTEGER)`,
+		`CREATE TABLE confine_runs (scope_id TEXT PRIMARY KEY, parent_scope_id TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL DEFAULT '', repo TEXT NOT NULL DEFAULT 'none', worktree_id TEXT NOT NULL DEFAULT '', ticket_id TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '', command_key TEXT NOT NULL DEFAULT '', argv_preview TEXT NOT NULL DEFAULT '', enqueued_at_ms INTEGER NOT NULL, started_at_ms INTEGER NOT NULL DEFAULT 0, ended_at_ms INTEGER NOT NULL, wait_ms INTEGER NOT NULL DEFAULT 0, wall_ms INTEGER NOT NULL DEFAULT 0, admit_outcome TEXT NOT NULL, wait_reason TEXT NOT NULL DEFAULT '', containment TEXT NOT NULL, scope_integrity TEXT NOT NULL DEFAULT '', exit_code INTEGER NOT NULL, oom_killed INTEGER NOT NULL DEFAULT 0, timed_out INTEGER NOT NULL DEFAULT 0, terminated_by TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE confine_session_tiers (owner TEXT PRIMARY KEY, tier TEXT NOT NULL)`,
+	}
+	for _, stmt := range legacyDDL {
+		if _, err := legacyConn.Exec(stmt); err != nil {
+			t.Fatalf("legacy DDL %s: %v", stmt, err)
+		}
+	}
+	if _, err := legacyConn.Exec(`INSERT INTO projects VALUES('p1','demo','/tmp/c','','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyConn.Exec(`INSERT INTO rants(project_id,id,body,actor,received_at,seq) VALUES('p1','RANT-1','old rant','a','2026-01-01T00:00:00Z',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyConn.Exec(`INSERT INTO rant_counter VALUES('p1', 4, 4)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo) VALUES('sig-legacy',104857600,0,'2026-01-01T00:00:00Z','0123456789abcdef')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyConn.Exec(`INSERT INTO confine_runs(scope_id,owner,repo,enqueued_at_ms,ended_at_ms,admit_outcome,containment,exit_code) VALUES('CONFINE-old-1','owner1','0123456789abcdef',100,200,'immediate','enforced',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyConn.Exec(`INSERT INTO confine_session_tiers VALUES('owner1','high')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := OpenDB(dbPath, regPath)
+	if err != nil {
+		t.Fatalf("OpenDB upgrade: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	stats, err := db.ConfinePeakHistoryForRepo(ctx, "0123456789abcdef", "sig-legacy")
+	if err != nil || stats.TotalCount != 1 || stats.PeakMax != 104857600 {
+		t.Fatalf("migrated confine_peak_history = (%+v, %v)", stats, err)
+	}
+	tiers, err := db.ConfineSessionTiers(ctx)
+	if err != nil || len(tiers) != 1 || tiers["owner1"] != "high" {
+		t.Fatalf("migrated confine_session_tiers = (%+v, %v)", tiers, err)
+	}
+	confineConn, err := db.getConfineDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runCount int
+	if err := confineConn.QueryRow(`SELECT COUNT(*) FROM confine_runs WHERE scope_id='CONFINE-old-1'`).Scan(&runCount); err != nil || runCount != 1 {
+		t.Fatalf("migrated confine_runs count=%d err=%v", runCount, err)
+	}
+	// Verify migrated project counter advances from 4 -> 5 without colliding at (1, 1).
+	var nextNum, nextSeq int64
+	if err := db.db.QueryRow(`SELECT next_number, next_seq FROM project_counters WHERE project_id='p1' AND kind='rant'`).Scan(&nextNum, &nextSeq); err != nil || nextNum != 4 || nextSeq != 4 {
+		t.Fatalf("migrated project_counters = (%d, %d, %v), want (4, 4)", nextNum, nextSeq, err)
+	}
+}
+
+func TestStoreGetIncomingRelationsDetectsStaleEdit(t *testing.T) {
+	s := queryTestStore(t)
+	ctx := context.Background()
+	t1, err := s.CreateTicket(ctx, testCreateInput("blocker", "body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := s.CreateTicket(ctx, testCreateInput("blocked", "body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Link(ctx, t1.ID, domain.RelationBlocks, t2.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate t1 on disk directly without re-indexing so SQLite has a stale incoming edge for t2.
+	t1Path := s.ticketPath(t1.ID)
+	raw, err := os.ReadFile(t1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(raw), `[{"kind":"blocks","from":"AIRA-1","to":"AIRA-2"}]`, `[]`, 1)
+	if edited == string(raw) {
+		t.Fatalf("unexpected ticket frontmatter layout:\n%s", raw)
+	}
+	if err := os.WriteFile(t1Path, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(t2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasStale := false
+	for _, w := range got.Warnings {
+		if w == "W_STALE_INDEX" {
+			hasStale = true
+		}
+	}
+	if !hasStale {
+		t.Fatalf("Get(%s) warnings=%v, want W_STALE_INDEX after mutating referencing ticket", t2.ID, got.Warnings)
+	}
+	if len(got.Relations) != 0 {
+		t.Fatalf("Get(%s) relations=%+v, want empty live relations after removing edge on disk", t2.ID, got.Relations)
 	}
 }

@@ -37,6 +37,7 @@ type scopeMonitorResult struct {
 type scopeTeardownResult struct {
 	Observed         bool
 	Empty            bool
+	Waited           bool
 	DescendantKilled bool
 	Gap              bool
 	Escape           *processCgroupObservation
@@ -393,6 +394,7 @@ func attestScopeTeardown(ctx context.Context, scope Scope, excludePID int, wait 
 	if err := waitEmpty(ctx, scope, wait); err != nil {
 		result.Gap = true
 	}
+	result.Waited = true
 	postEmpty, postErr := scope.Empty()
 	if postErr != nil || !postEmpty {
 		result.Gap = true

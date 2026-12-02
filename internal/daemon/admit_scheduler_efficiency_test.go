@@ -330,3 +330,80 @@ func TestResolveAdmitReserveCommandKeyColdStartFallback(t *testing.T) {
 		t.Fatalf("cold-start fallback reserve=%d basis=%q, want > 2 GiB from commandKey history", reserve, basis)
 	}
 }
+
+func TestTwoHorizonBurstAndInPassDoubleSpendGuard(t *testing.T) {
+	const G = int64(1) << 30
+	// P1 #3: liveAnon=58G > totalBookings=54G with ramRamp=4G must report 0G available, not 4G.
+	if got := twoHorizonAvailable(58*G, 64*G, 0, 54*G, 4*G, 2*G); got != 0 {
+		t.Fatalf("twoHorizonAvailable burst+ramp = %d, want 0", got)
+	}
+	now := time.Unix(750_000, 0)
+	s := cpuLedgerServer(&now, 4)
+	s.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 58 * G, 64 * G, 0, true, "" }
+	steady := &admitWaiter{seq: 1, reserve: 50 * G, cpu: 1, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Minute)}
+	w1 := &admitWaiter{seq: 2, reserve: 4 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	w2 := &admitWaiter{seq: 3, reserve: 4 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	q := &sliceQueue{path: "/slice", server: s, waiters: []*admitWaiter{steady, w1, w2}}
+	q.outstanding, q.cpuOutstanding, q.vramOutstanding, q.outstandingJobs = rederiveLedgerLocked(q)
+
+	s.evaluateAdmitQueue(q)
+	if w1.state != admitGranted || w2.state != admitQueued {
+		t.Fatalf("same-pass double spend: w1=%v w2=%v, want only w1 granted", w1.state, w2.state)
+	}
+	// Next pass before w1 allocates: liveAnon still 58G -> w2 must stay queued.
+	s.evaluateAdmitQueue(q)
+	if w2.state != admitQueued {
+		t.Fatalf("next-pass double spend: w2=%v, want queued while w1 still ramping", w2.state)
+	}
+}
+
+func TestSlowGPUJobPastRampWindowNotOverbookedAndHistoryBookingPreserved(t *testing.T) {
+	const G = int64(1) << 30
+	now := time.Unix(760_000, 0)
+	s := cpuLedgerServer(&now, 4)
+	s.vramHeadroom = G
+	s.vramBudgetBytes = 16 * G
+	s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: 10 * G, evaluated: true, sampledAt: now}) // 6G external
+	j1 := &admitWaiter{seq: 1, reserve: 1 << 20, cpu: 1, vram: 6 * G, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	j2 := &admitWaiter{seq: 2, reserve: 1 << 20, cpu: 1, vram: 6 * G, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	q := &sliceQueue{path: "/slice", server: s, waiters: []*admitWaiter{j1, j2}}
+	s.evaluateAdmitQueue(q)
+	if j1.state != admitGranted || j2.state != admitQueued {
+		t.Fatalf("initial VRAM pass: j1=%v j2=%v", j1.state, j2.state)
+	}
+	// Advance past vramRampWindow (10s) with j1 STILL unallocated (free still 10G): j2 must stay queued.
+	now = now.Add(20 * time.Second)
+	s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: 10 * G, evaluated: true, sampledAt: now})
+	s.evaluateAdmitQueue(q)
+	if j2.state != admitQueued {
+		t.Fatalf("slow-allocating GPU job overbooked physical VRAM: j2=%v", j2.state)
+	}
+
+	// History-derived booking preserved on admitGrantCharge and ARDR re-anchor.
+	w := &admitWaiter{reserve: 5 * G, charge: 4 * G, grantCharge: 4 * G, discountable: false}
+	if got := admitGrantCharge(w); got != 4*G {
+		t.Fatalf("admitGrantCharge(history) = %d, want 4 GiB", got)
+	}
+	if got := s.reAnchorBooking(w, 5*G); got != 4*G {
+		t.Fatalf("reAnchorBooking(history) = %d, want 4 GiB", got)
+	}
+}
+
+func TestServeReDeclareSetsVRAMEverRequested(t *testing.T) {
+	server := reDeclareTestServer()
+	server.vramReader = func() (int64, int64, bool) { return 16 << 30, 12 << 30, true }
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "gpu-ardr", RAMBytes: 2 << 30, CPUCores: 1, VRAMBytes: 4 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, done := driveReDeclare(t, server, frame)
+	readReDeclareAck(t, conn)
+	if !server.vramEverRequested.Load() {
+		t.Fatal("serveReDeclare with VRAMBytes > 0 did not set vramEverRequested")
+	}
+	if snap := server.vramCurrent(); !snap.evaluated || snap.total != 16<<30 {
+		t.Fatalf("serveReDeclare did not sample VRAM snapshot: %+v", snap)
+	}
+	_ = conn.Close()
+	waitClosed(t, done, "vram redeclare")
+}

@@ -413,20 +413,60 @@ func (s *Store) exactRelationViews(id string, ticket domain.Ticket, canonicalPat
 		}
 	}
 	rows, err := s.db.Query(
-		`SELECT kind, from_id, to_id, canonical_file FROM relations
-		 WHERE project_id=? AND worktree_id=? AND canonical_file <> ? AND (from_id=? OR to_id=?)`,
+		`SELECT r.kind, r.from_id, r.to_id, r.canonical_file, COALESCE(t.digest, '')
+		 FROM relations r
+		 LEFT JOIN tickets t ON t.project_id=r.project_id AND t.worktree_id=r.worktree_id AND t.path=r.canonical_file
+		 WHERE r.project_id=? AND r.worktree_id=? AND r.canonical_file <> ? AND (r.from_id=? OR r.to_id=?)`,
 		s.projectID, s.worktreeID, canonicalPath, id, id,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
+	type cfState int
+	const (
+		cfClean cfState = iota
+		cfMissing
+		cfStaleParsed
+	)
+	checkedCF := map[string]cfState{}
 	for rows.Next() {
-		var kindStr, fromID, toID, cf string
-		if err := rows.Scan(&kindStr, &fromID, &toID, &cf); err != nil {
+		var kindStr, fromID, toID, cf, indexedDigest string
+		if err := rows.Scan(&kindStr, &fromID, &toID, &cf, &indexedDigest); err != nil {
 			return nil, nil, err
 		}
-		if _, statErr := os.Lstat(repoAbsolutePath(s.root, cf)); statErr != nil {
+		state, checked := checkedCF[cf]
+		if !checked {
+			data, readErr := os.ReadFile(repoAbsolutePath(s.root, cf))
+			if readErr != nil {
+				if errors.Is(readErr, os.ErrNotExist) {
+					warnings = appendUniqueStrings(warnings, "W_STALE_INDEX")
+				}
+				state = cfMissing
+			} else if indexedDigest == "" || digestBytes(data) != indexedDigest {
+				warnings = appendUniqueStrings(warnings, "W_STALE_INDEX")
+				state = cfStaleParsed
+				if otherTicket, _, parseErr := domain.ParseTicket(data); parseErr == nil {
+					for _, rel := range otherTicket.Relations {
+						if !domain.ValidRelationKind(rel.Kind) || rel.From == rel.To {
+							continue
+						}
+						if domain.CanonicalRelationOwner(rel.From, rel.To) != otherTicket.ID {
+							continue
+						}
+						if rel.From == id {
+							addView(domain.RelationView{Kind: rel.Kind, From: id, To: rel.To})
+						} else if rel.To == id {
+							addView(domain.RelationView{Kind: rel.Kind.Inverse(), From: id, To: rel.From})
+						}
+					}
+				}
+			} else {
+				state = cfClean
+			}
+			checkedCF[cf] = state
+		}
+		if state != cfClean {
 			continue
 		}
 		kind := domain.RelationKind(kindStr)

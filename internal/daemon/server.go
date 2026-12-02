@@ -72,6 +72,7 @@ func (e *ErrDrainTimeout) Error() string { return CodeTimeout + ": graceful drai
 
 type scopeEntry struct {
 	view  *store.Store
+	err   error
 	ready chan struct{}
 }
 
@@ -825,6 +826,9 @@ func (s *Server) readyProjectViewsForUse() map[string]*store.Store {
 	for _, entry := range s.scopes {
 		select {
 		case <-entry.ready:
+			if entry.view == nil {
+				continue
+			}
 			projectID := entry.view.ProjectID()
 			if _, blocked := s.ejecting[projectID]; blocked {
 				continue
@@ -1168,6 +1172,14 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 		parentScopeID: charge.ParentScopeID,
 		conn:          conn,
 	}
+	if charge.VRAM > 0 {
+		s.vramEverRequested.Store(true)
+		if !s.vramCurrent().evaluated && s.vramReader != nil {
+			s.vramSampleOnce()
+		} else if !s.vramCurrent().evaluated {
+			go s.vramSampleOnce()
+		}
+	}
 	if uid, pid, credErr := s.peerCredentialOf(conn); credErr == nil {
 		request.peerSameUID = uid == os.Geteuid()
 		if pid > 0 {
@@ -1474,14 +1486,26 @@ func (s *Server) storeForScope(scope WorktreeScope) (*store.Store, bool, error) 
 	if cached := s.scopes[key]; cached != nil {
 		s.mu.Unlock()
 		<-cached.ready
+		if cached.err != nil {
+			return nil, false, cached.err
+		}
+		if cached.view == nil {
+			return nil, false, fmt.Errorf("E_NOT_ADOPTED: scope unavailable")
+		}
 		return cached.view, true, nil
 	}
 	if s.projectUses == nil {
 		s.projectUses = make(map[string]int)
 	}
 	// Hold a project use reference across both NewScope and the initial reap so
-	// eject waits for the entire fresh-scope construction to drain.
+	// eject waits for the entire fresh-scope construction to drain, and publish
+	// a pending entry immediately so concurrent cold callers coalesce here.
 	s.projectUses[projectID]++
+	if s.scopes == nil {
+		s.scopes = make(map[string]*scopeEntry)
+	}
+	entry := &scopeEntry{ready: make(chan struct{})}
+	s.scopes[key] = entry
 	s.mu.Unlock()
 	defer s.endProjectUse(projectID)
 
@@ -1490,21 +1514,27 @@ func (s *Server) storeForScope(scope WorktreeScope) (*store.Store, bool, error) 
 	options.ProjectID, options.WorktreeID = projectID, worktreeID
 	options.LeaseStateDir = filepath.Join(s.Paths.LeaseStateDir, worktreeID)
 	view, err := store.NewScope(s.db, options)
+	s.mu.Lock()
 	if err != nil {
+		if s.scopes[key] == entry {
+			delete(s.scopes, key)
+		}
+		entry.err = err
+		s.mu.Unlock()
+		close(entry.ready)
 		return nil, false, err
 	}
-	s.mu.Lock()
 	if _, blocked := s.ejecting[projectID]; blocked {
+		if s.scopes[key] == entry {
+			delete(s.scopes, key)
+		}
+		ejectErr := fmt.Errorf("E_NOT_ADOPTED: project %s is being ejected", projectID)
+		entry.err = ejectErr
 		s.mu.Unlock()
-		return nil, false, fmt.Errorf("E_NOT_ADOPTED: project %s is being ejected", projectID)
+		close(entry.ready)
+		return nil, false, ejectErr
 	}
-	if existing := s.scopes[key]; existing != nil {
-		s.mu.Unlock()
-		<-existing.ready
-		return existing.view, true, nil
-	}
-	entry := &scopeEntry{view: view, ready: make(chan struct{})}
-	s.scopes[key] = entry
+	entry.view = view
 	s.recordCoveredWorktreeLocked(worktreeID)
 	s.mu.Unlock()
 	defer close(entry.ready)

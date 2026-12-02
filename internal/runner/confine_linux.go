@@ -1115,11 +1115,13 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	var interrupted atomic.Bool
 	var cleanupOnce sync.Once
 	cpuWeightStop := func() {}
-	cleanupWithWait := func(wait time.Duration) {
+	cleanupConfirmed := false
+	cleanupWithWait := func(wait time.Duration) bool {
 		cleanupOnce.Do(func() {
 			cpuWeightStop()
-			cleanupConfineScopeWithWait(scope, started.Load() || interrupted.Load(), wait)
+			cleanupConfirmed = cleanupConfineScopeWithWait(scope, started.Load() || interrupted.Load(), wait)
 		})
+		return cleanupConfirmed
 	}
 	cleanup := func() { cleanupWithWait(2 * time.Second) }
 	defer cleanup()
@@ -1754,15 +1756,16 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 
 	// Tear down the scope and release the admission lease immediately BEFORE
 	// post-exit telemetry RPCs (reportPeak, reportConfineRun) and trailer writes
-	// so queued peers wake as soon as the scope is empty and removed. If
-	// attestScopeTeardown already spent the 2s waitEmpty budget, skip a second
-	// wait inside cleanup.
+	// so queued peers wake as soon as the scope is empty and removed. Only skip
+	// cleanup's wait when emptiness was already observed (or teardown waited
+	// cleanly), and only release early once the scope is confirmed empty/removed.
 	cleanupWait := 2 * time.Second
-	if teardown.Observed && !teardown.Empty {
+	if teardown.Empty || (teardown.Waited && !teardown.Gap) {
 		cleanupWait = 0
 	}
-	cleanupWithWait(cleanupWait)
-	releaseAdmission()
+	if cleanupWithWait(cleanupWait) {
+		releaseAdmission()
+	}
 
 	peakAcknowledged := false
 	if signature != "" && shouldRecordConfinePeak(oom, termination, terminatedBySignal, exitCode, integrity) {
@@ -3466,19 +3469,25 @@ func cleanupConfineScope(scope Scope, started bool) {
 	cleanupConfineScopeWithWait(scope, started, 2*time.Second)
 }
 
-func cleanupConfineScopeWithWait(scope Scope, started bool, wait time.Duration) {
+func cleanupConfineScopeWithWait(scope Scope, started bool, wait time.Duration) bool {
 	if scope == nil {
-		return
+		return true
 	}
 	if started {
 		_ = scope.Kill()
 	}
 	if wait > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), wait)
-		defer cancel()
-		_ = waitEmpty(ctx, scope, wait)
+		if empty, err := scope.Empty(); err != nil || !empty {
+			ctx, cancel := context.WithTimeout(context.Background(), wait)
+			defer cancel()
+			_ = waitEmpty(ctx, scope, wait)
+		}
 	}
-	_ = scope.Remove()
+	if rmErr := scope.Remove(); rmErr == nil || confineScopeGone(rmErr) {
+		return true
+	}
+	empty, err := scope.Empty()
+	return err == nil && empty
 }
 
 // RunConfineSetup verifies its own cgroup, applies child-local priority knobs,

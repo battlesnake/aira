@@ -602,7 +602,7 @@ func openOnce(ctx context.Context, dbPath, registryPath string) (*DB, error) {
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
 	db := &DB{db: conn, dbPath: dbPath, confinePath: ConfineDBPathFor(dbPath), registryPath: registry}
-	if err := (&Store{db: conn}).initDB(ctx); err != nil {
+	if err := (&Store{db: conn}).initDB(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -819,7 +819,7 @@ const (
 	confineSchemaVersion = 1
 )
 
-func (s *Store) initDB(ctx context.Context) error {
+func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 	var version int
 	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return translateDBError(err)
@@ -839,14 +839,257 @@ func (s *Store) initDB(ctx context.Context) error {
 				return err
 			}
 		}
-		for _, legacy := range []string{"confine_peak_history", "confine_runs", "confine_session_tiers"} {
-			if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+legacy); err != nil {
-				return err
-			}
+		if err := migrateLegacyProjectCounters(ctx, conn); err != nil {
+			return err
+		}
+		if err := migrateLegacyConfineTables(ctx, conn, ownerDB); err != nil {
+			return err
 		}
 		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, stateSchemaVersion))
 		return err
 	})
+}
+
+func sqliteTableExists(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
+	var count int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func sqliteTableColumns(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &primaryKey); err != nil {
+			return nil, err
+		}
+		cols = append(cols, name)
+	}
+	return cols, rows.Err()
+}
+
+func migrateLegacyConfineTables(ctx context.Context, stateConn *sql.Conn, ownerDB *DB) error {
+	legacyTables := []string{"confine_peak_history", "confine_runs", "confine_session_tiers"}
+	var present []string
+	for _, table := range legacyTables {
+		exists, err := sqliteTableExists(ctx, stateConn, table)
+		if err != nil {
+			return err
+		}
+		if exists {
+			present = append(present, table)
+		}
+	}
+	if len(present) > 0 && ownerDB != nil {
+		confineConn, err := ownerDB.getConfineDB(ctx)
+		if err != nil {
+			return err
+		}
+		if err := (&Store{db: confineConn}).withImmediate(ctx, func(dstConn *sql.Conn) error {
+			for _, table := range present {
+				if err := copyLegacyConfineTable(ctx, stateConn, dstConn, table); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	for _, table := range legacyTables {
+		if _, err := stateConn.ExecContext(ctx, `DROP TABLE IF EXISTS `+table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, table string) error {
+	srcCols, err := sqliteTableColumns(ctx, srcConn, table)
+	if err != nil {
+		return err
+	}
+	dstCols, err := sqliteTableColumns(ctx, dstConn, table)
+	if err != nil {
+		return err
+	}
+	dstSet := make(map[string]bool, len(dstCols))
+	for _, col := range dstCols {
+		dstSet[col] = true
+	}
+	var common []string
+	for _, col := range srcCols {
+		if dstSet[col] {
+			common = append(common, col)
+		}
+	}
+	if len(common) == 0 {
+		return nil
+	}
+	if table == "confine_peak_history" {
+		var dstExists int
+		if err := dstConn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM confine_peak_history)`).Scan(&dstExists); err != nil {
+			return err
+		}
+		if dstExists != 0 {
+			return nil
+		}
+	}
+	colList := strings.Join(common, ", ")
+	rows, err := srcConn.QueryContext(ctx, `SELECT `+colList+` FROM `+table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(common)), ",")
+	verb := "INSERT OR IGNORE INTO "
+	if table == "confine_peak_history" {
+		verb = "INSERT INTO "
+	}
+	stmt, err := dstConn.PrepareContext(ctx, verb+table+`(`+colList+`) VALUES(`+placeholders+`)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	vals := make([]any, len(common))
+	ptrs := make([]any, len(common))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	var copied int64
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
+			return err
+		}
+		copied++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if table == "confine_peak_history" {
+		var srcCount int64
+		if err := srcConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM confine_peak_history`).Scan(&srcCount); err != nil {
+			return err
+		}
+		if copied != srcCount {
+			return fmt.Errorf("migrate confine_peak_history: copied %d of %d rows", copied, srcCount)
+		}
+	}
+	return nil
+}
+
+func migrateLegacyProjectCounters(ctx context.Context, conn *sql.Conn) error {
+	legacyCounters := []struct {
+		table string
+		kind  string
+	}{
+		{"rant_counter", "rant"},
+		{"test_report_counter", "test_report"},
+		{"compute_event_counter", "compute_event"},
+		{"quota_snapshot_counter", "quota_snapshot"},
+	}
+	for _, lc := range legacyCounters {
+		exists, err := sqliteTableExists(ctx, conn, lc.table)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO project_counters(project_id, kind, next_number, next_seq)
+				SELECT project_id, ?, MAX(1, next_number), MAX(1, next_seq) FROM `+lc.table+` WHERE 1
+				ON CONFLICT(project_id, kind) DO UPDATE SET
+					next_number = MAX(project_counters.next_number, excluded.next_number),
+					next_seq    = MAX(project_counters.next_seq, excluded.next_seq)`, lc.kind); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+lc.table); err != nil {
+				return err
+			}
+		}
+	}
+	entitySeeds := []struct {
+		table  string
+		kind   string
+		seqCol string
+	}{
+		{"rants", "rant", "seq"},
+		{"test_reports", "test_report", "at_seq"},
+		{"compute_events", "compute_event", "at_seq"},
+		{"quota_snapshots", "quota_snapshot", "at_seq"},
+	}
+	for _, seed := range entitySeeds {
+		if err := seedProjectCounterFromEntity(ctx, conn, seed.table, seed.kind, seed.seqCol); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func seedProjectCounterFromEntity(ctx context.Context, conn *sql.Conn, table, kind, seqCol string) error {
+	rows, err := conn.QueryContext(ctx, `SELECT project_id, id, `+seqCol+` FROM `+table)
+	if err != nil {
+		return err
+	}
+	type highWater struct {
+		maxNum int64
+		maxSeq int64
+	}
+	perProject := map[string]highWater{}
+	for rows.Next() {
+		var projectID, id string
+		var seq int64
+		if err := rows.Scan(&projectID, &id, &seq); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		hw := perProject[projectID]
+		if seq > hw.maxSeq {
+			hw.maxSeq = seq
+		}
+		if idx := strings.LastIndexByte(id, '-'); idx >= 0 {
+			if num, parseErr := strconv.ParseInt(id[idx+1:], 10, 64); parseErr == nil && num > hw.maxNum {
+				hw.maxNum = num
+			}
+		}
+		perProject[projectID] = hw
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	for projectID, hw := range perProject {
+		nextNum := max(int64(1), hw.maxNum+1)
+		nextSeq := max(int64(1), hw.maxSeq+1)
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO project_counters(project_id, kind, next_number, next_seq) VALUES(?, ?, ?, ?)
+			ON CONFLICT(project_id, kind) DO UPDATE SET
+				next_number = MAX(project_counters.next_number, excluded.next_number),
+				next_seq    = MAX(project_counters.next_seq, excluded.next_seq)`, projectID, kind, nextNum, nextSeq); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func initConfineDB(ctx context.Context, db *sql.DB) error {
@@ -1801,35 +2044,43 @@ func (s *Store) appendReceiptIfMissing(receipt AllocationReceipt) error {
 	if err := repairJSONLTail(f); err != nil {
 		return fmt.Errorf("E_RECEIPT_IO: %w", err)
 	}
-	lastLine, err := readLastJSONLLine(f)
+	info, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("E_RECEIPT_IO: %w", err)
 	}
-	if len(lastLine) > 0 {
-		var last AllocationReceipt
-		if err := json.Unmarshal(lastLine, &last); err != nil {
-			return fmt.Errorf("E_RECEIPT_IO: malformed receipts: %w", err)
+	curSize := info.Size()
+	hwm, hwmOK := readJSONLHWM(path)
+	maxSeq := receipt.Seq
+	singleProject := true
+	if curSize > 0 && !(hwmOK && hwm.size == curSize && hwm.projectID == receipt.ProjectID && receipt.Seq > 0 && hwm.maxSeq > 0 && receipt.Seq > hwm.maxSeq) {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("E_RECEIPT_IO: %w", err)
 		}
-		// O(1) fast path: strictly monotonic receipt past the tail's seq.
-		if !(last.ProjectID == receipt.ProjectID && receipt.Seq > 0 && last.Seq > 0 && receipt.Seq > last.Seq) {
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
-				return fmt.Errorf("E_RECEIPT_IO: %w", err)
+		var scannedMax int64
+		dec := json.NewDecoder(f)
+		for {
+			var existing AllocationReceipt
+			err := dec.Decode(&existing)
+			if errors.Is(err, io.EOF) {
+				break
 			}
-			dec := json.NewDecoder(f)
-			for {
-				var existing AllocationReceipt
-				err := dec.Decode(&existing)
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if err != nil {
-					return fmt.Errorf("E_RECEIPT_IO: malformed receipts: %w", err)
-				}
-				if existing.ProjectID == receipt.ProjectID && existing.ID == receipt.ID && existing.Seq == receipt.Seq {
-					return nil
-				}
+			if err != nil {
+				return fmt.Errorf("E_RECEIPT_IO: malformed receipts: %w", err)
+			}
+			if existing.ProjectID != receipt.ProjectID {
+				singleProject = false
+			} else if existing.Seq > scannedMax {
+				scannedMax = existing.Seq
+			}
+			if existing.ProjectID == receipt.ProjectID && existing.ID == receipt.ID && existing.Seq == receipt.Seq {
+				return nil
 			}
 		}
+		if scannedMax > maxSeq {
+			maxSeq = scannedMax
+		}
+	} else if hwmOK && hwm.size == curSize && hwm.projectID == receipt.ProjectID && hwm.maxSeq > maxSeq {
+		maxSeq = hwm.maxSeq
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return fmt.Errorf("E_RECEIPT_IO: %w", err)
@@ -1839,6 +2090,11 @@ func (s *Store) appendReceiptIfMissing(receipt AllocationReceipt) error {
 	}
 	if err := syncFile(f); err != nil {
 		return fmt.Errorf("E_RECEIPT_IO: %w", err)
+	}
+	if singleProject && maxSeq > 0 {
+		if after, statErr := f.Stat(); statErr == nil {
+			writeJSONLHWM(path, after.Size(), maxSeq, receipt.ProjectID)
+		}
 	}
 	return nil
 }
@@ -3193,42 +3449,56 @@ func appendEventIfMissingLocked(path string, event eventRecord) error {
 	if err := repairJSONLTail(f); err != nil {
 		return err
 	}
-	lastLine, err := readLastJSONLLine(f)
+	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if len(lastLine) > 0 {
-		var last eventRecord
-		if err := json.Unmarshal(lastLine, &last); err != nil {
-			return fmt.Errorf("%w: %v", errJournalMalformed, err)
+	curSize := info.Size()
+	hwm, hwmOK := readJSONLHWM(path)
+	maxSeq := event.Seq
+	singleProject := true
+	if curSize > 0 && !(hwmOK && hwm.size == curSize && hwm.projectID == event.ProjectID && event.Seq > 0 && hwm.maxSeq > 0 && event.Seq > hwm.maxSeq) {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
-		// O(1) fast path: sequential monotonic append strictly past the tail's seq.
-		if !(last.ProjectID == event.ProjectID && event.Seq > last.Seq) {
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
+		var scannedMax int64
+		dec := json.NewDecoder(f)
+		found := false
+		for {
+			var existing eventRecord
+			err := dec.Decode(&existing)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("%w: %v", errJournalMalformed, err)
+			}
+			if existing.ProjectID != event.ProjectID {
+				singleProject = false
+			} else if existing.Seq > scannedMax {
+				scannedMax = existing.Seq
+			}
+			if existing.ProjectID == event.ProjectID && existing.Seq == event.Seq {
+				if !sameJournalLine(existing, event) {
+					return fmt.Errorf("%w: duplicate project/seq %s/%d has different identity", errJournalKeyConflict, event.ProjectID, event.Seq)
+				}
+				found = true
+			}
+		}
+		if scannedMax > maxSeq {
+			maxSeq = scannedMax
+		}
+		if found {
+			if err := syncFile(f); err != nil {
 				return err
 			}
-			dec := json.NewDecoder(f)
-			found := false
-			for {
-				var existing eventRecord
-				err := dec.Decode(&existing)
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if err != nil {
-					return fmt.Errorf("%w: %v", errJournalMalformed, err)
-				}
-				if existing.ProjectID == event.ProjectID && existing.Seq == event.Seq {
-					if !sameJournalLine(existing, event) {
-						return fmt.Errorf("%w: duplicate project/seq %s/%d has different identity", errJournalKeyConflict, event.ProjectID, event.Seq)
-					}
-					found = true
-				}
+			if singleProject && maxSeq > 0 {
+				writeJSONLHWM(path, curSize, maxSeq, event.ProjectID)
 			}
-			if found {
-				return syncFile(f)
-			}
+			return nil
 		}
+	} else if hwmOK && hwm.size == curSize && hwm.projectID == event.ProjectID && hwm.maxSeq > maxSeq {
+		maxSeq = hwm.maxSeq
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return err
@@ -3236,42 +3506,51 @@ func appendEventIfMissingLocked(path string, event eventRecord) error {
 	if err := appendJSONValue(f, event); err != nil {
 		return err
 	}
-	return syncFile(f)
+	if err := syncFile(f); err != nil {
+		return err
+	}
+	if singleProject && maxSeq > 0 {
+		if after, statErr := f.Stat(); statErr == nil {
+			writeJSONLHWM(path, after.Size(), maxSeq, event.ProjectID)
+		}
+	}
+	return nil
 }
 
-// readLastJSONLLine returns the final non-empty line of a newline-terminated
-// JSONL file in O(1) I/O by reading backward from EOF.
-func readLastJSONLLine(f *os.File) ([]byte, error) {
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
-		return nil, err
+type jsonlHWM struct {
+	size      int64
+	maxSeq    int64
+	projectID string
+}
+
+func readJSONLHWM(jsonlPath string) (jsonlHWM, bool) {
+	data, err := os.ReadFile(jsonlPath + ".hwm")
+	if err != nil {
+		return jsonlHWM{}, false
 	}
-	end := info.Size()
-	chunkSize := int64(4096)
-	for end > 0 {
-		start := end - chunkSize
-		if start < 0 {
-			start = 0
-		}
-		buf := make([]byte, end-start)
-		if _, err := f.ReadAt(buf, start); err != nil {
-			return nil, err
-		}
-		trimmed := bytes.TrimRight(buf, "\r\n")
-		if len(trimmed) == 0 {
-			end = start
-			continue
-		}
-		if nl := bytes.LastIndexByte(trimmed, '\n'); nl >= 0 {
-			return trimmed[nl+1:], nil
-		}
-		if start == 0 {
-			return trimmed, nil
-		}
-		end = start + int64(len(trimmed))
-		chunkSize *= 2
+	parts := strings.SplitN(strings.TrimSpace(string(data)), "\t", 3)
+	if len(parts) != 3 {
+		return jsonlHWM{}, false
 	}
-	return nil, nil
+	sz, err1 := strconv.ParseInt(parts[0], 10, 64)
+	seq, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil || sz < 0 || seq <= 0 || parts[2] == "" {
+		return jsonlHWM{}, false
+	}
+	return jsonlHWM{size: sz, maxSeq: seq, projectID: parts[2]}, true
+}
+
+func writeJSONLHWM(jsonlPath string, size, maxSeq int64, projectID string) {
+	if size < 0 || maxSeq <= 0 || projectID == "" || strings.ContainsAny(projectID, "\t\r\n") {
+		return
+	}
+	line := strconv.FormatInt(size, 10) + "\t" + strconv.FormatInt(maxSeq, 10) + "\t" + projectID + "\n"
+	hwmPath := jsonlPath + ".hwm"
+	tmpPath := hwmPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(line), 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmpPath, hwmPath)
 }
 
 func syncFile(f *os.File) error {

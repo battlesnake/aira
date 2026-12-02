@@ -390,3 +390,14 @@ def test_supervisor_does_not_use_select_select():
     assert "select.select" not in src
     assert "selectors.DefaultSelector" in src
     assert _DEFAULT_BATCH_MAX_TESTS == 8
+
+
+def test_await_placement_ack_emfile_cleans_up_pid_fds_and_lease(monkeypatch):
+    sup = Supervisor()
+    cleaned = []
+    monkeypatch.setattr(sup, "_cleanup_failed_fork", lambda pid, fds, handle, scope, kill=False: cleaned.append((pid, fds, handle, scope, kill)))
+    monkeypatch.setattr(supervisor_module, "read_line_fd", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EMFILE, "Too many open files")))
+    lease = object()
+    with pytest.raises(OSError):
+        sup._await_placement_ack(4242, {"scope": "/slice/.aira-w1"}, lease, {}, 10, 11)
+    assert cleaned == [(4242, (10, 11), lease, "/slice/.aira-w1", True)]

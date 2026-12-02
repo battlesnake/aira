@@ -152,12 +152,15 @@ func evaluateOOMSteer(mode oomSteerMode, state *oomSteerState, deps oomSteerDeps
 	live := make(map[string]struct{}, len(budgets))
 	targets := make([]oomSteerTarget, 0, len(budgets))
 	for scopeID, budget := range budgets {
+		dir, childOK := directChildScopeDir(path, scopeID)
+		if !childOK {
+			continue
+		}
 		base, err := deps.classAdj(scopeID)
 		if err != nil {
 			continue
 		}
 		live[scopeID] = struct{}{}
-		dir := filepath.Join(path, confineScopeDirName(scopeID))
 		if !state.full {
 			targets = append(targets, oomSteerTarget{scopeID: scopeID, dir: dir, base: base, want: base, budget: budget})
 			continue
@@ -193,8 +196,13 @@ func evaluateOOMSteer(mode oomSteerMode, state *oomSteerState, deps oomSteerDeps
 			delete(state.applied, scopeID)
 			continue
 		}
+		dir, childOK := directChildScopeDir(path, scopeID)
+		if !childOK {
+			delete(state.applied, scopeID)
+			continue
+		}
 		targets = append(targets, oomSteerTarget{
-			scopeID: scopeID, dir: filepath.Join(path, confineScopeDirName(scopeID)), base: base, want: base,
+			scopeID: scopeID, dir: dir, base: base, want: base,
 		})
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].scopeID < targets[j].scopeID })
@@ -234,6 +242,19 @@ func evaluateOOMSteer(mode oomSteerMode, state *oomSteerState, deps oomSteerDeps
 			verb, target.scopeID, target.want, target.base, target.rss, target.budget,
 			result.Written, result.PIDs, result.Cgroups, result.Failed, result.Skipped)
 	}
+}
+
+func directChildScopeDir(slicePath, scopeID string) (string, bool) {
+	if scopeID == "" || strings.ContainsAny(scopeID, "/\\\x00") || scopeID == "." || scopeID == ".." {
+		return "", false
+	}
+	cleanSlice := filepath.Clean(slicePath)
+	name := confineScopeDirName(scopeID)
+	dir := filepath.Join(cleanSlice, name)
+	if filepath.Dir(dir) != cleanSlice || filepath.Base(dir) != name {
+		return "", false
+	}
+	return dir, true
 }
 
 func oomSteerReportUnevaluated(state *oomSteerState, deps oomSteerDeps, reason string) {

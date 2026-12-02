@@ -126,51 +126,60 @@ func RunWorkerAdmitBroker(ctx context.Context, cfg WorkerAdmitBrokerConfig, stdi
 		return err
 	}
 
-	// Ensure context cancellation tears down all leases even if stdin is blocked.
-	watcherDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			b.closeAll()
-		case <-watcherDone:
-		}
-	}()
 	defer func() {
-		close(watcherDone)
 		b.closeAll()
 		b.wg.Wait()
 	}()
 
-	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 4096), workerAdmitBrokerMaxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	linesCh := make(chan string)
+	scanErrCh := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdin)
+		scanner.Buffer(make([]byte, 4096), workerAdmitBrokerMaxLineBytes)
+		for scanner.Scan() {
+			select {
+			case linesCh <- scanner.Text():
+			case <-brokerCtx.Done():
+				return
+			}
 		}
-		var req workerAdmitBrokerRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = b.emit(brokerInvalidArg("", "", WorkerAdmitReasonArgumentsInvalid, fmt.Sprintf("invalid json request: %v", err)))
-			continue
-		}
-		switch req.Op {
-		case "probe", "claim":
-			b.handleAdmit(req)
-		case "release":
-			b.handleRelease(req)
-		case "cancel":
-			b.handleCancel(req)
-		case "shutdown":
-			b.closeAll()
-			b.wg.Wait()
-			ok := true
-			_ = b.emit(workerAdmitBrokerResponse{ID: req.ID, Op: "shutdown", OK: &ok})
+		scanErrCh <- scanner.Err()
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
 			return nil
-		default:
-			_ = b.emit(brokerInvalidArg(req.ID, req.Op, WorkerAdmitReasonArgumentsInvalid, fmt.Sprintf("unknown op %q", req.Op)))
+		case err := <-scanErrCh:
+			return err
+		case rawLine := <-linesCh:
+			line := strings.TrimSpace(rawLine)
+			if line == "" {
+				continue
+			}
+			var req workerAdmitBrokerRequest
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				_ = b.emit(brokerInvalidArg("", "", WorkerAdmitReasonArgumentsInvalid, fmt.Sprintf("invalid json request: %v", err)))
+				continue
+			}
+			switch req.Op {
+			case "probe", "claim":
+				b.handleAdmit(req)
+			case "release":
+				b.handleRelease(req)
+			case "cancel":
+				b.handleCancel(req)
+			case "shutdown":
+				b.closeAll()
+				b.wg.Wait()
+				ok := true
+				_ = b.emit(workerAdmitBrokerResponse{ID: req.ID, Op: "shutdown", OK: &ok})
+				return nil
+			default:
+				_ = b.emit(brokerInvalidArg(req.ID, req.Op, WorkerAdmitReasonArgumentsInvalid, fmt.Sprintf("unknown op %q", req.Op)))
+			}
 		}
 	}
-	return scanner.Err()
 }
 
 func (b *workerAdmitBroker) handleAdmit(req workerAdmitBrokerRequest) {

@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -77,6 +78,26 @@ type Record struct {
 	VRAMBytes     uint64
 }
 
+func validScopeToken(s string) bool {
+	if s == "" || !utf8.ValidString(s) {
+		return false
+	}
+	if strings.ContainsAny(s, "\\\x00") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // EncodeFrame renders the full frame (magic + frame_len + body). When VRAMBytes
 // is zero the optional 8-byte vram_bytes suffix is omitted so golden v1 frames
 // remain byte-identical; non-zero VRAMBytes appends an 8-byte big-endian u64.
@@ -84,8 +105,11 @@ func EncodeFrame(rec Record) ([]byte, error) {
 	if rec.ScopeID == "" {
 		return nil, fmt.Errorf("%s: re-declare scope_id is empty", CodeProtocol)
 	}
-	if !utf8.ValidString(rec.ScopeID) || !utf8.ValidString(rec.ParentScopeID) {
-		return nil, fmt.Errorf("%s: re-declare scope_id/parent_scope_id must be valid utf8", CodeProtocol)
+	if !validScopeToken(rec.ScopeID) {
+		return nil, fmt.Errorf("%s: re-declare scope_id is invalid", CodeProtocol)
+	}
+	if rec.ParentScopeID != "" && !validScopeToken(rec.ParentScopeID) {
+		return nil, fmt.Errorf("%s: re-declare parent_scope_id is invalid", CodeProtocol)
 	}
 	if rec.RAMBytes > math.MaxInt64 {
 		return nil, fmt.Errorf("%s: re-declare ram_bytes %d exceeds the int64 ledger range", CodeProtocol, rec.RAMBytes)
@@ -148,8 +172,8 @@ func DecodeFrame(r io.Reader) (Record, error) {
 	if len(scope) == 0 {
 		return Record{}, fmt.Errorf("%s: re-declare scope_id is empty", CodeProtocol)
 	}
-	if !utf8.Valid(scope) {
-		return Record{}, fmt.Errorf("%s: re-declare scope_id is not valid utf8", CodeProtocol)
+	if !validScopeToken(string(scope)) {
+		return Record{}, fmt.Errorf("%s: re-declare scope_id is invalid", CodeProtocol)
 	}
 	ram, cur, err := takeU64(cur, "ram_bytes")
 	if err != nil {
@@ -166,8 +190,8 @@ func DecodeFrame(r io.Reader) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	if !utf8.Valid(parent) {
-		return Record{}, fmt.Errorf("%s: re-declare parent_scope_id is not valid utf8", CodeProtocol)
+	if len(parent) > 0 && !validScopeToken(string(parent)) {
+		return Record{}, fmt.Errorf("%s: re-declare parent_scope_id is invalid", CodeProtocol)
 	}
 	var vram uint64
 	if len(cur) == 8 {

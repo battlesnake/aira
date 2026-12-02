@@ -367,7 +367,11 @@ class Supervisor:
         return self._fork_worker_process(grant["scope"], grant, handle, estimated_bytes, estimated_cpu, req_us, _now_wall_us())
 
     def _await_placement_ack(self, pid, grant, admit_handle, state, result_read, dispatch_write):
-        ack, timed_out = read_line_fd(result_read, state=state, timeout=_env_seconds("AIRA_AITEST_PLACEMENT_ACK_TIMEOUT", _PLACEMENT_ACK_TIMEOUT_SECONDS))
+        try:
+            ack, timed_out = read_line_fd(result_read, state=state, timeout=_env_seconds("AIRA_AITEST_PLACEMENT_ACK_TIMEOUT", _PLACEMENT_ACK_TIMEOUT_SECONDS))
+        except BaseException:
+            self._cleanup_failed_fork(pid, (result_read, dispatch_write), admit_handle, grant["scope"], kill=True)
+            raise
         if ack != self._PLACED_LINE:
             self._cleanup_failed_fork(pid, (result_read, dispatch_write), admit_handle, grant["scope"], kill=timed_out)
             if timed_out:

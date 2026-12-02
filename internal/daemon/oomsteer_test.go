@@ -699,3 +699,14 @@ func TestConfineClassOOMScoreAdjFollowsTheLauncherPolicy(t *testing.T) {
 		t.Fatal("an unparseable AIRA_CONFINE_OOM_SCORE_ADJ was accepted; a bad override must be an error, never a silent fallback")
 	}
 }
+
+func TestOOMSteerRejectsNonDirectChildScopeIDs(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "../other", "aira.slice/child", `a\b`, "a\x00b"} {
+		if dir, ok := directChildScopeDir("/sys/fs/cgroup/aira.slice", bad); ok {
+			t.Fatalf("directChildScopeDir(%q) = (%q, true), want false", bad, dir)
+		}
+	}
+	if dir, ok := directChildScopeDir("/sys/fs/cgroup/aira.slice", "CONFINE-job-1-a@s"); !ok || dir != "/sys/fs/cgroup/aira.slice/.aira-CONFINE-job-1-a@s" {
+		t.Fatalf("directChildScopeDir valid = (%q, %v)", dir, ok)
+	}
+}

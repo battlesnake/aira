@@ -356,3 +356,35 @@ func TestWorkerAdmitBrokerARDRReconnectAndShutdown(t *testing.T) {
 		t.Fatalf("broker exited with error on shutdown: %v", err)
 	}
 }
+
+func TestWorkerAdmitBrokerContextCancelExitsWithOpenStdin(t *testing.T) {
+	inR, inW := io.Pipe()
+	defer inW.Close()
+	defer inR.Close()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		err := RunWorkerAdmitBroker(ctx, WorkerAdmitBrokerConfig{}, inR, outW)
+		_ = outW.Close()
+		done <- err
+	}()
+	sc := bufio.NewScanner(outR)
+	if !sc.Scan() {
+		t.Fatalf("failed reading ready banner: %v", sc.Err())
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("broker returned err=%v on ctx cancel", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("broker remained blocked on open stdin after ctx cancel")
+	}
+	if sc.Scan() {
+		t.Fatalf("expected closed stdout after ctx cancel, got %q", sc.Text())
+	}
+}

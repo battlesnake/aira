@@ -138,15 +138,15 @@ func (s *Server) laneEligibleLocked(waiter *admitWaiter) bool {
 // smallLanePassLocked runs the fast-job priority pre-pass using the already-
 // computed evaluation order and maintaining fast occupancy incrementally in
 // O(Q + W) instead of re-sorting or rescanning waiters per candidate.
-func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, gate exclusiveGate, current, effectiveMaximum, reclaimable int64, now time.Time) {
+func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, gate exclusiveGate, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, cpuCeiling int64, now time.Time) (inPassRAM, inPassVRAM int64) {
 	if !s.smallLaneOn() || len(order) == 0 {
-		return
+		return 0, 0
 	}
 	// Never take room a queued, ungated sub-reservation would fit right now.
 	for _, waiter := range order {
 		if waiter.isSubReservation() && !gate.blocks(queue, waiter) &&
-			s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable, now).all() {
-			return
+			s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, 0, 0, cpuCeiling).all() {
+			return 0, 0
 		}
 	}
 	nextRef := func(k int) int {
@@ -177,7 +177,7 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 			waiter.laneWait = laneWaitFull
 			continue
 		}
-		fit := s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable, now)
+		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling)
 		if !fit.all() {
 			continue
 		}
@@ -188,6 +188,10 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 		}
 		occ = nextOcc
 		s.grantWaiterLocked(queue, waiter)
+		inPassRAM = addClamp(inPassRAM, waiter.ledgerCharge())
+		if waiter.vram > 0 {
+			inPassVRAM = addClamp(inPassVRAM, waiter.vram)
+		}
 		s.logSmallLaneGrantLocked(waiter, occ, s.smallLaneCap, now)
 		if s.smallLaneGrantObserver != nil {
 			s.smallLaneGrantObserver(queue, waiter, ref, occ, effectiveMaximum)
@@ -196,6 +200,7 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 			reference = nextRef(index + 1)
 		}
 	}
+	return inPassRAM, inPassVRAM
 }
 
 func (s *Server) logSmallLaneGrantLocked(waiter *admitWaiter, occ laneOccupancy, laneCap int64, now time.Time) {
