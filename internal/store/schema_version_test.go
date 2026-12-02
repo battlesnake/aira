@@ -375,7 +375,7 @@ func TestPartialConfineMergeAndV1CounterRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := confineConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo,wall_ms) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef',1000)`); err != nil {
+	if _, err := confineConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo,wall_ms,command_key) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef',1000,'pytest')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := confineConn.Exec(`PRAGMA user_version = 1`); err != nil {
@@ -421,20 +421,48 @@ func TestPartialConfineMergeAndV1CounterRepair(t *testing.T) {
 		t.Fatalf("sig-old lost during partial merge: stats=%+v err=%v", oldStats, err)
 	}
 	newStats, err := db.ConfinePeakHistoryForRepo(ctx, "0123456789abcdef", "sig-new")
-	if err != nil || newStats.TotalCount != 2 || newStats.PeakMax != 209715200 {
-		t.Fatalf("sig-new distinct wall_ms rows dropped or duplicated during merge: stats=%+v err=%v", newStats, err)
+	if err != nil || newStats.TotalCount != 3 || newStats.PeakMax != 209715200 {
+		t.Fatalf("sig-new rows dropped during merge (want dst cmd=pytest + 2 legacy rows = 3): stats=%+v err=%v", newStats, err)
+	}
+	confineCheck, err := db.getConfineDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dstCmdPytest, legacyCmdEmpty int
+	if err := confineCheck.QueryRow(`SELECT COUNT(*) FROM confine_peak_history WHERE signature='sig-new' AND command_key='pytest'`).Scan(&dstCmdPytest); err != nil || dstCmdPytest != 1 {
+		t.Fatalf("sig-new command_key=pytest count=%d err=%v, want 1", dstCmdPytest, err)
+	}
+	if err := confineCheck.QueryRow(`SELECT COUNT(*) FROM confine_peak_history WHERE signature='sig-new' AND command_key=''`).Scan(&legacyCmdEmpty); err != nil || legacyCmdEmpty != 2 {
+		t.Fatalf("sig-new command_key='' count=%d err=%v, want 2", legacyCmdEmpty, err)
 	}
 	var nextNum, nextSeq int64
 	if err := db.db.QueryRow(`SELECT next_number, next_seq FROM project_counters WHERE project_id='p1' AND kind='rant'`).Scan(&nextNum, &nextSeq); err != nil || nextNum != 8 || nextSeq != 8 {
 		t.Fatalf("v1 counter repair = (%d, %d, %v), want (8, 8)", nextNum, nextSeq, err)
 	}
 
-	// Non-blocking FIFO check in readRegularTicket.
+	// Non-blocking FIFO check in readRegularTicket (direct FIFO + TOCTOU swap via scanReadHook).
 	fifoPath := filepath.Join(base, "test.fifo")
 	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := readRegularTicket(fifoPath); err == nil {
 		t.Fatal("readRegularTicket unexpectedly succeeded on FIFO")
+	}
+	swapPath := filepath.Join(base, "swap-ticket.yaml")
+	if err := os.WriteFile(swapPath, []byte("id: AIRA-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	scanReadHook = func() {
+		if swapped {
+			return
+		}
+		swapped = true
+		_ = os.Remove(swapPath)
+		_ = unix.Mkfifo(swapPath, 0o600)
+	}
+	defer func() { scanReadHook = nil }()
+	if _, _, err := readRegularTicket(swapPath); err == nil {
+		t.Fatal("readRegularTicket unexpectedly succeeded after swap to FIFO")
 	}
 }

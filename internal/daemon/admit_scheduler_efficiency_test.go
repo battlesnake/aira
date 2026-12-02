@@ -481,16 +481,18 @@ func TestEstablishedARDRGPUWaiterProtectsVRAMAndEjectHandlesPendingScope(t *test
 		t.Fatalf("ARDR GPU lease lost VRAM protection past vramRampWindow: j2=%v", j2.state)
 	}
 
-	// Multiple cold ARDR GPU leases initializing on first VRAM sample get distinct non-overlapping floors.
+	// Multiple cold ARDR GPU leases (including alongside an already-initialized GPU lease)
+	// get disjoint floors across sampling passes.
 	qCold := &sliceQueue{path: "/cold", server: s}
+	cInit := &admitWaiter{seq: 9, reserve: 1 << 20, cpu: 1, vram: 4 * G, vramGrantSet: true, vramGrantFloor: 6 * G, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-20 * time.Second)}
 	cA := &admitWaiter{seq: 10, reserve: 1 << 20, cpu: 1, vram: 4 * G, vramConservative: true, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now}
 	cB := &admitWaiter{seq: 11, reserve: 1 << 20, cpu: 1, vram: 4 * G, vramConservative: true, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now}
-	qCold.waiters = []*admitWaiter{cA, cB}
+	qCold.waiters = []*admitWaiter{cA, cInit, cB}
 	qCold.mu.Lock()
 	_, _, _, vramRamp := s.effectiveRampLocked(qCold, now, 0)
 	qCold.mu.Unlock()
-	if cA.vramGrantFloor != 6*G || cB.vramGrantFloor != 10*G || vramRamp != 8*G {
-		t.Fatalf("cold ARDR floors=(%d, %d) ramp=%d, want (6G, 10G, 8G)", cA.vramGrantFloor, cB.vramGrantFloor, vramRamp)
+	if cA.vramGrantFloor != 10*G || cB.vramGrantFloor != 14*G || vramRamp != 12*G {
+		t.Fatalf("cold ARDR floors=(%d, %d) ramp=%d, want (10G, 14G, 12G)", cA.vramGrantFloor, cB.vramGrantFloor, vramRamp)
 	}
 
 	// Concurrent beginEject must not nil-deref a pending cold scopeEntry (view == nil).

@@ -2958,7 +2958,7 @@ func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time, liveAnon 
 	if snap.evaluated {
 		usedNow = subtractFloor(snap.total, snap.free)
 	}
-	priorColdVRAM := int64(0)
+	var coldVRAM []*admitWaiter
 	for _, w := range queue.waiters {
 		if w == nil || w.state != admitGranted || !w.accounted {
 			continue
@@ -2981,10 +2981,13 @@ func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time, liveAnon 
 			}
 		}
 		if w.vram > 0 {
-			if !w.vramGrantSet && w.vramConservative && snap.evaluated {
-				w.vramGrantSet = true
-				w.vramGrantFloor = addClamp(usedNow, priorColdVRAM)
-				priorColdVRAM = addClamp(priorColdVRAM, w.vram)
+			if !w.vramGrantSet && w.vramConservative {
+				if snap.evaluated {
+					coldVRAM = append(coldVRAM, w)
+				} else {
+					vramRamp = addClamp(vramRamp, w.vram)
+				}
+				continue
 			}
 			if w.grantedAt.IsZero() || now.Sub(w.grantedAt) < vramRampWindow {
 				vramRamp = addClamp(vramRamp, w.vram)
@@ -2997,10 +3000,13 @@ func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time, liveAnon 
 					}
 					vramRamp = addClamp(vramRamp, rem)
 				}
-			} else if w.vramConservative {
-				vramRamp = addClamp(vramRamp, w.vram)
 			}
 		}
+	}
+	for _, w := range coldVRAM {
+		w.vramGrantSet = true
+		w.vramGrantFloor = addClamp(usedNow, vramRamp)
+		vramRamp = addClamp(vramRamp, w.vram)
 	}
 	return unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp
 }

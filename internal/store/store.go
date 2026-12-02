@@ -955,15 +955,28 @@ func canonicalPeakTuple(vals []any) string {
 	return b.String()
 }
 
-func loadLegacyPeakRowCounts(ctx context.Context, dstConn *sql.Conn, colList string, colCount int) (map[string]int, error) {
-	rows, err := dstConn.QueryContext(ctx, `SELECT `+colList+` FROM confine_peak_history`)
+func confinePeakColumnDefault(col string) any {
+	switch col {
+	case "kind":
+		return "confine"
+	case "command_key":
+		return ""
+	case "oom":
+		return int64(0)
+	default:
+		return nil
+	}
+}
+
+func loadLegacyPeakRowCounts(ctx context.Context, dstConn *sql.Conn, dstCols []string) (map[string]int, error) {
+	rows, err := dstConn.QueryContext(ctx, `SELECT `+strings.Join(dstCols, ", ")+` FROM confine_peak_history`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	counts := map[string]int{}
-	vals := make([]any, colCount)
-	ptrs := make([]any, colCount)
+	vals := make([]any, len(dstCols))
+	ptrs := make([]any, len(dstCols))
 	for i := range vals {
 		ptrs[i] = &vals[i]
 	}
@@ -990,8 +1003,10 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 		dstSet[col] = true
 	}
 	var common []string
+	commonIdx := make(map[string]int)
 	for _, col := range srcCols {
 		if dstSet[col] {
+			commonIdx[col] = len(common)
 			common = append(common, col)
 		}
 	}
@@ -1000,11 +1015,13 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 	}
 	colList := strings.Join(common, ", ")
 	var dstPeakCounts map[string]int
+	var normPeakVals []any
 	if table == "confine_peak_history" {
-		dstPeakCounts, err = loadLegacyPeakRowCounts(ctx, dstConn, colList, len(common))
+		dstPeakCounts, err = loadLegacyPeakRowCounts(ctx, dstConn, dstCols)
 		if err != nil {
 			return err
 		}
+		normPeakVals = make([]any, len(dstCols))
 	}
 	rows, err := srcConn.QueryContext(ctx, `SELECT `+colList+` FROM `+table)
 	if err != nil {
@@ -1034,7 +1051,14 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 			return err
 		}
 		if table == "confine_peak_history" {
-			k := canonicalPeakTuple(vals)
+			for i, col := range dstCols {
+				if idx, ok := commonIdx[col]; ok {
+					normPeakVals[i] = vals[idx]
+				} else {
+					normPeakVals[i] = confinePeakColumnDefault(col)
+				}
+			}
+			k := canonicalPeakTuple(normPeakVals)
 			if dstPeakCounts[k] > 0 {
 				dstPeakCounts[k]--
 				skipped++
