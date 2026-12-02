@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -980,9 +981,13 @@ func mismatchedRuntimeError(paths daemon.Paths, pid int, holderSocket, runtimeDi
 // without a deadline, so without this check such a launch is held forever
 // (AIRA-289b).
 func unreachableDaemonError(paths daemon.Paths, systemctl daemon.SystemctlRun, readFile func(string) ([]byte, error), getenv func(string) string) error {
-	// Status dials only this process's own socket (100 ms): a socket that
-	// answers is reachable, and a stale socket FILE left by a killed stray is
-	// not a daemon (it must not switch the refusals off).
+	// Fast path: dial only this process's own socket before inspecting lock
+	// files or systemd. A socket that answers is reachable, avoiding the
+	// redundant daemon.Status lock/flock/boot_id probe on healthy confine launches.
+	if conn, err := net.DialTimeout("unix", paths.SocketPath, 100*time.Millisecond); err == nil {
+		_ = conn.Close()
+		return nil
+	}
 	status := daemon.Status(paths)
 	if status.Ready {
 		return nil

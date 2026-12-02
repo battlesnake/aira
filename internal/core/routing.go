@@ -30,6 +30,17 @@ func CanonicalVerb(verb string) string {
 	}
 }
 
+func isClientConfineVerb(canonical string) bool {
+	switch canonical {
+	case "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front",
+		"confine-resize", "confine-session-tier", "confine-budget", "confine-dump",
+		"confine-status", "confine-log", "confine-input":
+		return true
+	default:
+		return false
+	}
+}
+
 // Classify returns the canonical verb and its execution location.
 func Classify(verb, selector string) (string, Route) {
 	_ = selector
@@ -37,34 +48,9 @@ func Classify(verb, selector string) (string, Route) {
 	switch {
 	case canonical == "watch":
 		return canonical, RouteDaemon
-	// AIRA-196 adds confine-log/confine-input to the client-routed confine family.
-	// Both reach the machine-wide detached-record store directly (the read half
-	// reaches no daemon at all, deliberately: AIRA-22 survivability), so neither
-	// can be served from inside the pure-store daemon.
-	case canonical == "confine" || canonical == "confine-reserve" || canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-session-tier" ||
-		canonical == "confine-budget" || canonical == "confine-dump" || canonical == "confine-status" || canonical == "confine-log" ||
-		canonical == "confine-input" || canonical == "eject":
+	case isClientConfineVerb(canonical) || canonical == "eject" || canonical == "drain" || canonical == "install" || canonical == "git":
 		return canonical, RouteClient
-	// AIRA-185. `drain` joins the confine family: it launches a real confine job
-	// in the CALLER's own process (that is what makes its hold connection-bound),
-	// so it can no more run inside the daemon than confine itself can.
-	case canonical == "drain":
-		return canonical, RouteClient
-	case canonical == "install":
-		return canonical, RouteClient
-	case canonical == "reconcile", canonical == "check", canonical == "git":
-		return canonical, RouteClient
-	// AIRA-176. This case is REQUIRED, not decorative. "Touches git locally" does
-	// not imply RouteClient anywhere in this switch: the default below is
-	// RouteDaemon, and every client-local verb above is a hand-added case. Left
-	// out, `worktree register`/`worktree audit` would run INSIDE the daemon and
-	// classify whatever repository the daemon process happened to be standing in
-	// — the exact hazard that disqualified `claim` from writing bindings.
-	//
-	// Client-local is also right on the merits: one audit here is ~85 checkouts
-	// times ~6 git subprocesses, and running that inside the machine-wide
-	// single-writer daemon would hold a project's store-op lane for the whole
-	// sweep and stall every other session working that project.
+	// AIRA-176: worktree verbs touch the caller's git checkout locally.
 	case strings.HasPrefix(canonical, "worktree-"):
 		return canonical, RouteClient
 	default:
@@ -82,8 +68,8 @@ func ClassifyRequest(req Request) (string, Route) {
 // observations deliberately do not opt in.
 func RequiresGitContext(req Request) bool {
 	canonical := CanonicalVerb(req.Verb)
-	descriptor, ok := New(nil).verbs[canonical]
-	if !ok || !descriptor.GitContext {
+	initStaticMeta()
+	if !cachedGitContextMap[canonical] {
 		return false
 	}
 	if canonical == "rant" {
@@ -99,11 +85,5 @@ func RequiresGitContext(req Request) bool {
 func StoreFreeCarved(verb string, args map[string]any) bool {
 	_ = args
 	canonical := CanonicalVerb(verb)
-	switch canonical {
-	case "git", "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-session-tier",
-		"confine-budget", "confine-dump", "confine-status", "confine-log", "confine-input", "drain", "eject":
-		return true
-	default:
-		return false
-	}
+	return isClientConfineVerb(canonical) || canonical == "git" || canonical == "drain" || canonical == "eject"
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -98,7 +97,7 @@ func preParseHelpVerb(argv []string) (verb string, jsonOutput bool, ok bool) {
 // canonical verb for an alias (new, ls, get), otherwise the verb's own entry.
 // found is false when the verb has no help-table entry.
 func verbHelpResponse(verb string) (core.Response, bool) {
-	response := core.New(nil).Do(context.Background(), core.Request{Verb: "help"})
+	response := core.HelpResponse()
 	all, ok := response.Data.([]map[string]string)
 	if !ok {
 		return response, false

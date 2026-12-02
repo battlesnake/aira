@@ -25,8 +25,8 @@ func TestDispatchPaletteRejectsClientRoutedRequestWithoutLocalExecution(t *testi
 	cancel()
 	for _, verb := range []core.Request{
 		{Verb: "git", Args: map[string]any{"subverb": "fetch"}},
-		{Verb: "reconcile", Args: map[string]any{}},
-		{Verb: "check", Args: map[string]any{}},
+		{Verb: "worktree-register", Args: map[string]any{"selector": "AIRA-1"}},
+		{Verb: "worktree-audit", Args: map[string]any{}},
 	} {
 		attempt := (&daemonDispatcher{}).DispatchPalette(ctx, daemon.WorktreeScope{}, verb)
 		if attempt.Send != paletteSendNotSent || attempt.Err == nil || !strings.Contains(attempt.Err.Error(), "E_SELECTOR_INVALID") {

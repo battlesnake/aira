@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
 
 	"aira/internal/app"
 	"aira/internal/codes"
@@ -14,6 +18,69 @@ import (
 )
 
 const mcpOutputCap = 64 * 1024
+
+type cachedMCPScope struct {
+	scope       daemon.WorktreeScope
+	configPath  string
+	configMtime time.Time
+	configSize  int64
+}
+
+type mcpScopeCache struct {
+	mu       sync.RWMutex
+	entries  map[string]cachedMCPScope
+	discover func(context.Context, string, daemon.Paths) (daemon.WorktreeScope, error)
+}
+
+func newMCPScopeCache(discover func(context.Context, string, daemon.Paths) (daemon.WorktreeScope, error)) *mcpScopeCache {
+	if discover == nil {
+		discover = scopeForCWD
+	}
+	return &mcpScopeCache{entries: map[string]cachedMCPScope{}, discover: discover}
+}
+
+func (c *mcpScopeCache) get(ctx context.Context, scopeDir string, paths daemon.Paths) (daemon.WorktreeScope, error) {
+	key, err := filepath.Abs(scopeDir)
+	if err != nil {
+		return c.discover(ctx, scopeDir, paths)
+	}
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if ok {
+		if info, statErr := os.Stat(entry.configPath); statErr == nil &&
+			info.ModTime().Equal(entry.configMtime) && info.Size() == entry.configSize {
+			return entry.scope, nil
+		}
+	}
+	scope, err := c.discover(ctx, scopeDir, paths)
+	if err != nil {
+		c.invalidate(scopeDir)
+		return daemon.WorktreeScope{}, err
+	}
+	configPath := filepath.Join(scope.Root, ".aira", "config")
+	if info, statErr := os.Stat(configPath); statErr == nil {
+		c.mu.Lock()
+		c.entries[key] = cachedMCPScope{
+			scope:       scope,
+			configPath:  configPath,
+			configMtime: info.ModTime(),
+			configSize:  info.Size(),
+		}
+		c.mu.Unlock()
+	}
+	return scope, nil
+}
+
+func (c *mcpScopeCache) invalidate(scopeDir string) {
+	key, err := filepath.Abs(scopeDir)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
+}
 
 func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnostics io.Writer, injected Dispatcher) int {
 	paths, err := daemon.PathsFromEnv()
@@ -29,36 +96,30 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 		production.outputCap = mcpOutputCap
 		dispatcher = production
 	}
+	scopeCache := newMCPScopeCache(scopeForCWD)
 	server := newMCPServer(nil)
 	server.dispatch = func(requestContext context.Context, request core.Request, scopeDirOverride string) core.Response {
 		var scope daemon.WorktreeScope
 		var scopeErr error
-		// An MCP request carries no working directory of its own, so without an
-		// explicit override every call is scoped against this server process's
-		// directory — which is wherever the host launched it, not the worktree
-		// the caller is working in (AIRA-82).
 		scopeDir, scopeDirErr := resolveScopeDir(scopeDirOverride)
 		if scopeDirErr != nil {
 			code := store.ErrorCode(scopeDirErr)
 			return core.Response{Code: code, Error: scopeDirErr.Error(), Exit: codes.ExitForCode(code)}
 		}
 		canonical := core.CanonicalVerb(request.Verb)
-		if canonical == "init" {
+		switch canonical {
+		case "init":
+			scopeCache.invalidate(scopeDir)
 			project, discoverErr := app.DiscoverBootstrap(requestContext, scopeDir)
 			if discoverErr != nil {
 				scopeErr = discoverErr
 			} else {
 				scope = bootstrapScope(project, paths)
 			}
-		} else if canonical == "eject" {
-			// Eject is a machine-level daemon operation; its safety checks are
-			// performed by the daemon and it has no project scope to discover.
+		case "eject":
+			scopeCache.invalidate(scopeDir)
 			scope = daemon.WorktreeScope{}
-		} else if canonical == "confine-log" || canonical == "confine-input" || canonical == "confine-stats" {
-			// AIRA-196. A detached confine job lives in a machine-wide record store
-			// and resolves no project, like the rest of the family. Neither verb
-			// takes a --slice, so unlike confine-list/kill there is none to resolve;
-			// only the owner is, and it is what scopes a name selector.
+		case "confine-log", "confine-input", "confine-stats":
 			scope = daemon.WorktreeScope{}
 			owner, ownerErr := resolveConfineOwner(requestContext, stringRequestArg(request.Args, "owner"))
 			if ownerErr != nil {
@@ -69,10 +130,7 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 				}
 				request.Args["owner"] = owner
 			}
-		} else if canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-budget" {
-			// Confine management is machine-local and project-less. Ownership,
-			// destructive confirmation, and populated-gate checks remain in the
-			// management handler; this bypasses project discovery only.
+		case "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-budget":
 			scope = daemon.WorktreeScope{}
 			owner, ownerErr := resolveConfineOwner(requestContext, stringRequestArg(request.Args, "owner"))
 			if ownerErr != nil {
@@ -84,19 +142,13 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 				request.Args["owner"] = owner
 				request.Args["slice"] = runner.ResolveConfineSlice(stringRequestArg(request.Args, "slice"))
 			}
-		} else {
-			scope, scopeErr = scopeForCWD(requestContext, scopeDir, paths)
+		default:
+			scope, scopeErr = scopeCache.get(requestContext, scopeDir, paths)
 		}
 		if scopeErr != nil {
 			code := store.ErrorCode(scopeErr)
 			return core.Response{Code: code, Error: scopeErr.Error(), Exit: codes.ExitForCode(code)}
 		}
-		// AIRA-176. Identity for `worktree register` is resolved from the RESOLVED
-		// SCOPE ROOT, never from ".". Over MCP "." is this server process's working
-		// directory — wherever the host launched it — so a cwd-rooted resolution
-		// would attribute the binding to a directory that is very likely not the
-		// caller's checkout at all, and its @cwd- inference would be actively
-		// misleading.
 		if ownerErr := stampWorktreeOwner(requestContext, scope, &request); ownerErr != nil {
 			code := store.ErrorCode(ownerErr)
 			return core.Response{Code: code, Error: ownerErr.Error(), Exit: codes.ExitForCode(code)}
@@ -111,6 +163,7 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 		}
 		response := dispatcher.Dispatch(requestContext, scope, request)
 		if canonical == "init" {
+			scopeCache.invalidate(scopeDir)
 			relativiseInitResponse(&response, scopeDir)
 		}
 		return response

@@ -287,6 +287,22 @@ func TestInitWithoutPrefixesIsRefusedAndWritesNothing(t *testing.T) {
 	}
 }
 
+func TestGitValueDoesNotRetryOutsideGitRepo(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Now()
+	_, err := gitValue(context.Background(), dir, "--show-toplevel")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("gitValue succeeded outside a git repository")
+	}
+	if !isDeterministicGitRevParseError(err) {
+		t.Fatalf("expected deterministic exit-128 error, got %v", err)
+	}
+	if elapsed >= 70*time.Millisecond {
+		t.Fatalf("gitValue slept/retried on non-git dir: elapsed=%v", elapsed)
+	}
+}
+
 func gitInit(t *testing.T, dir string) {
 	t.Helper()
 	if err := exec.Command("git", "-C", dir, "init", "-q").Run(); err != nil {

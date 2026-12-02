@@ -105,7 +105,7 @@ func validateStoreOpEnvelope(frame StoreOpFrame) error {
 	// checkout), so its one write reaches the single-writer daemon the same way
 	// every other client-routed write does: as a relayed store op. It carries a
 	// small JSON payload and no body.
-	case "add-compute-event", "add-command-event", "register-worktree-binding":
+	case "add-compute-event", "register-worktree-binding":
 		if frame.BodyLen != 0 {
 			return fmt.Errorf("%s: %s cannot carry a body", CodeProtocol, frame.Op)
 		}

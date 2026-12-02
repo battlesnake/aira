@@ -97,15 +97,16 @@ var optionVerbsNotBuilt = map[string]string{
 }
 
 func TestEveryAcceptedOptionIsConsumedOrRefused(t *testing.T) {
+	allowedOptions, _ := parseArgsOptionTables()
 	var failures []string
 	covered := map[string]bool{}
-	verbs := make([]string, 0, len(parseArgsAllowedOptions))
-	for verb := range parseArgsAllowedOptions {
+	verbs := make([]string, 0, len(allowedOptions))
+	for verb := range allowedOptions {
 		verbs = append(verbs, verb)
 	}
 	sort.Strings(verbs)
 	for _, verb := range verbs {
-		options := parseArgsAllowedOptions[verb]
+		options := allowedOptions[verb]
 		if len(options) == 0 {
 			continue
 		}
@@ -133,7 +134,7 @@ func TestEveryAcceptedOptionIsConsumedOrRefused(t *testing.T) {
 					continue
 				}
 				argv := append(append([]string(nil), base...), "--"+name)
-				if !optionIsBareFlag(verb, name) {
+				if !cliOptionIsBool(verb, name) {
 					value := optionProbeValue[name]
 					if value == "" {
 						value = "x"
@@ -170,28 +171,6 @@ func TestEveryAcceptedOptionIsConsumedOrRefused(t *testing.T) {
 			t.Errorf("optionConsumedLater lists %q but no such pair was exercised (stale entry)", label)
 		}
 	}
-}
-
-// optionIsBareFlag mirrors parseArgs' value-less options.
-func optionIsBareFlag(verb, name string) bool {
-	switch name {
-	case "rebuild", "steal", "strict":
-		return true
-	}
-	switch {
-	case name == "tickets" && verb == "import",
-		(name == "purge" || name == "force") && verb == "eject",
-		name == "close" && verb == "confine-input",
-		name == "from-start" && verb == "watch",
-		name == "list" && verb == "ready",
-		(name == "follow" || name == "full") && verb == "confine-log",
-		(name == "reasoning-subset" || name == "resolve-ticket") && verb == "spend",
-		name == "all" && (verb == "test-report" || verb == "confine-stats"),
-		(name == "newest" || name == "full") && verb == "rant",
-		name == "hold" && (verb == "create" || verb == "new"):
-		return true
-	}
-	return false
 }
 
 // subverbDepth is how many leading argv words name the operation in a label:

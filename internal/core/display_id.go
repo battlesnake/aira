@@ -35,15 +35,16 @@ var displayIDFields = map[string]bool{
 
 // displayIDVerbs are the (canonical) verbs whose success output is projected.
 var displayIDVerbs = map[string]bool{
-	"id":       true,
-	"list":     true,
-	"show":     true,
-	"create":   true,
-	"claim":    true,
-	"link":     true,
-	"ready":    true,
-	"find":     true,
-	"worktree": true,
+	"id":                true,
+	"list":              true,
+	"show":              true,
+	"create":            true,
+	"claim":             true,
+	"link":              true,
+	"ready":             true,
+	"find":              true,
+	"worktree-register": true,
+	"worktree-audit":    true,
 	// AIRA-237 Task 2 — requirement records/finding requirement ids print bare.
 	"req": true,
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"aira/internal/buildid"
 	"aira/internal/codes"
@@ -36,9 +37,10 @@ type mcpServer struct {
 	// dispatch takes the decoded request plus the call's own scope-directory
 	// override (empty = the face process's working directory), which is a face
 	// concern and deliberately never part of core.Request (AIRA-82).
-	dispatch func(context.Context, core.Request, string) core.Response
-	tools    []mcpTool
-	byName   map[string]mcpToolBinding
+	dispatch  func(context.Context, core.Request, string) core.Response
+	tools     []mcpTool
+	toolsJSON json.RawMessage
+	byName    map[string]mcpToolBinding
 }
 
 type mcpTool struct {
@@ -107,7 +109,7 @@ type mcpRPCError struct {
 }
 
 func newMCPServer(provider mcpProvider) *mcpServer {
-	descriptors := core.New(nil).DispatchDescriptors()
+	descriptors := core.DispatchDescriptors()
 	grouped := map[string][]core.DispatchDescriptor{}
 	for _, descriptor := range descriptors {
 		if !descriptor.Include {
@@ -128,6 +130,7 @@ func newMCPServer(provider mcpProvider) *mcpServer {
 		server.tools = append(server.tools, binding.tool)
 		server.byName[name] = binding
 	}
+	server.toolsJSON, _ = json.Marshal(map[string]any{"tools": server.tools})
 	return server
 }
 
@@ -322,27 +325,67 @@ func sortedOperationNames(operations map[string]mcpOperation) []string {
 	return result
 }
 
+const mcpMaxConcurrentReads = 8
+
 // Serve implements the minimal line-delimited JSON-RPC stdio lifecycle. It
-// intentionally writes no diagnostics to stdout.
+// intentionally writes no diagnostics to stdout. Read-only tool calls run
+// concurrently (up to mcpMaxConcurrentReads) so slow read/status queries never
+// stall quick reads or liveness pings; mutating tool calls drain in-flight work
+// first to preserve sequential request ordering.
 func (s *mcpServer) Serve(ctx context.Context, input io.Reader, output, diagnostics io.Writer) error {
 	reader := bufio.NewReader(input)
+	var writeMu sync.Mutex
+	var writeErr error
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, mcpMaxConcurrentReads)
+	emit := func(response mcpResponse) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if writeErr != nil {
+			return writeErr
+		}
+		if err := writeMCP(output, response); err != nil {
+			writeErr = err
+			return err
+		}
+		return nil
+	}
 	for {
 		line, err := reader.ReadString('\n')
 		if len(strings.TrimSpace(line)) > 0 {
-			response, respond := s.handle(ctx, []byte(line))
-			if !respond {
-				if err == io.EOF {
-					return nil
+			if asyncCall, ok := s.tryPrepareAsyncReadCall([]byte(line)); ok {
+				sem <- struct{}{}
+				wg.Add(1)
+				go func(call preparedMCPCall) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					response := s.executePreparedCall(ctx, call)
+					if call.respond {
+						_ = emit(response)
+					}
+				}(asyncCall)
+			} else {
+				// Drain in-flight read calls before any mutating tools/call so a
+				// pipelined mutation never races an earlier read.
+				if isToolsCallLine([]byte(line)) {
+					wg.Wait()
 				}
-				continue
-			}
-			if err := writeMCP(output, response); err != nil {
-				return err
+				response, respond := s.handle(ctx, []byte(line))
+				if respond {
+					if werr := emit(response); werr != nil {
+						wg.Wait()
+						return werr
+					}
+				}
 			}
 		}
 		if err != nil {
+			wg.Wait()
 			if err == io.EOF {
-				return nil
+				writeMu.Lock()
+				werr := writeErr
+				writeMu.Unlock()
+				return werr
 			}
 			if diagnostics != nil {
 				_, _ = fmt.Fprintf(diagnostics, "aira mcp: %v\n", err)
@@ -350,6 +393,67 @@ func (s *mcpServer) Serve(ctx context.Context, input io.Reader, output, diagnost
 			return err
 		}
 	}
+}
+
+type preparedMCPCall struct {
+	id       any
+	respond  bool
+	request  core.Request
+	scopeDir string
+}
+
+func isToolsCallLine(line []byte) bool {
+	var head struct {
+		Method string `json:"method"`
+	}
+	return json.Unmarshal(line, &head) == nil && head.Method == "tools/call"
+}
+
+func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool) {
+	var request mcpRequest
+	if err := json.Unmarshal(line, &request); err != nil || request.JSONRPC != "2.0" || request.Method != "tools/call" {
+		return preparedMCPCall{}, false
+	}
+	var params struct {
+		Name      string                     `json:"name"`
+		Arguments map[string]json.RawMessage `json:"arguments"`
+	}
+	if len(request.Params) == 0 || string(request.Params) == "null" || json.Unmarshal(request.Params, &params) != nil || params.Name == "" {
+		return preparedMCPCall{}, false
+	}
+	binding, ok := s.byName[params.Name]
+	if !ok || !binding.tool.Annotations.ReadOnlyHint {
+		return preparedMCPCall{}, false
+	}
+	decoded, scopeDir, err := decodeMCPRequest(binding, params.Arguments)
+	if err != nil {
+		return preparedMCPCall{}, false
+	}
+	return preparedMCPCall{
+		id:       requestID(request.ID),
+		respond:  hasRequestID(request.ID),
+		request:  decoded,
+		scopeDir: scopeDir,
+	}, true
+}
+
+func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCall) mcpResponse {
+	if s.dispatch != nil {
+		return toolResponse(call.id, s.dispatch(ctx, call.request, call.scopeDir))
+	}
+	if call.scopeDir != "" {
+		message := fmt.Sprintf("E_ARGUMENT_INVALID: argument %q is not supported by this face", scopeDirArgument)
+		return toolResponse(call.id, core.Response{Code: "E_ARGUMENT_INVALID", Error: message, Exit: codes.ExitForCode("E_ARGUMENT_INVALID")})
+	}
+	dispatcher, closeFn, err := s.provider(ctx, call.request)
+	if err != nil {
+		code := store.ErrorCode(err)
+		return toolResponse(call.id, core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)})
+	}
+	if closeFn != nil {
+		defer closeFn()
+	}
+	return toolResponse(call.id, dispatcher.Do(ctx, call.request))
 }
 
 func (s *mcpServer) handle(ctx context.Context, line []byte) (mcpResponse, bool) {
@@ -383,7 +487,7 @@ func (s *mcpServer) handle(ctx context.Context, line []byte) (mcpResponse, bool)
 	case "notifications/initialized":
 		return mcpResponse{}, false
 	case "tools/list":
-		return resultResponse(id, map[string]any{"tools": s.tools}), hasRequestID(request.ID)
+		return mcpResponse{JSONRPC: "2.0", ID: id, Result: s.toolsJSON}, hasRequestID(request.ID)
 	case "tools/call":
 		return s.call(ctx, id, request.Params), hasRequestID(request.ID)
 	case "ping":
@@ -410,26 +514,7 @@ func (s *mcpServer) call(ctx context.Context, id any, raw json.RawMessage) mcpRe
 	if err != nil {
 		return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
 	}
-	if s.dispatch != nil {
-		return toolResponse(id, s.dispatch(ctx, request, scopeDir))
-	}
-	if scopeDir != "" {
-		// The provider substrate builds a core directly and resolves no
-		// worktree scope, so it cannot honour an override. Refuse rather than
-		// accept and discard it.
-		message := fmt.Sprintf("E_ARGUMENT_INVALID: argument %q is not supported by this face", scopeDirArgument)
-		return toolResponse(id, core.Response{Code: "E_ARGUMENT_INVALID", Error: message, Exit: codes.ExitForCode("E_ARGUMENT_INVALID")})
-	}
-	dispatcher, closeFn, err := s.provider(ctx, request)
-	if err != nil {
-		code := store.ErrorCode(err)
-		response := core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
-		return toolResponse(id, response)
-	}
-	if closeFn != nil {
-		defer closeFn()
-	}
-	return toolResponse(id, dispatcher.Do(ctx, request))
+	return s.executePreparedCall(ctx, preparedMCPCall{id: id, respond: true, request: request, scopeDir: scopeDir})
 }
 
 func decodeMCPRequest(binding mcpToolBinding, values map[string]json.RawMessage) (core.Request, string, error) {
@@ -569,7 +654,7 @@ func toolResponse(id any, response core.Response) mcpResponse {
 	encoded, _ := json.Marshal(response)
 	result := map[string]any{
 		"isError":           !response.OK,
-		"structuredContent": response,
+		"structuredContent": json.RawMessage(encoded),
 		"content":           []map[string]string{{"type": "text", "text": string(encoded)}},
 	}
 	value := resultResponse(id, result)

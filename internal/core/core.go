@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aira/internal/codes"
@@ -469,11 +470,30 @@ func copyExample(example []string) []string {
 	return append([]string{}, example...)
 }
 
-// DispatchDescriptors returns a stable, detached view of the exact dispatch
-// table used by Do. Callers cannot mutate the table through this projection.
-func (c *Core) DispatchDescriptors() []DispatchDescriptor {
-	result := make([]DispatchDescriptor, 0, len(c.verbs))
-	for _, spec := range c.verbs {
+var (
+	staticMetaOnce      sync.Once
+	cachedDescriptors   []DispatchDescriptor
+	cachedGitContextMap map[string]bool
+	cachedHelpEntries   []map[string]string
+)
+
+func initStaticMeta() {
+	staticMetaOnce.Do(func() {
+		verbs := (&Core{}).dispatchTable()
+		cachedDescriptors = buildDispatchDescriptors(verbs)
+		cachedGitContextMap = make(map[string]bool, len(verbs))
+		for name, spec := range verbs {
+			if spec.GitContext {
+				cachedGitContextMap[name] = true
+			}
+		}
+		cachedHelpEntries = buildHelpEntries(verbs)
+	})
+}
+
+func buildDispatchDescriptors(verbs map[string]verbSpec) []DispatchDescriptor {
+	result := make([]DispatchDescriptor, 0, len(verbs))
+	for _, spec := range verbs {
 		args := make([]ArgSpec, len(spec.Args))
 		for i, arg := range spec.Args {
 			args[i] = arg
@@ -493,6 +513,73 @@ func (c *Core) DispatchDescriptors() []DispatchDescriptor {
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
+}
+
+func cloneDispatchDescriptors(src []DispatchDescriptor) []DispatchDescriptor {
+	result := make([]DispatchDescriptor, len(src))
+	for i, d := range src {
+		args := make([]ArgSpec, len(d.Args))
+		for j, arg := range d.Args {
+			args[j] = arg
+			args[j].Enum = append([]string(nil), arg.Enum...)
+		}
+		operations := make([]OperationSpec, len(d.Operations))
+		for j, op := range d.Operations {
+			operations[j] = op
+			operations[j].Args = append([]OperationArg(nil), op.Args...)
+			operations[j].Example = copyExample(op.Example)
+		}
+		d.Args = args
+		d.Example = copyExample(d.Example)
+		d.Operations = operations
+		result[i] = d
+	}
+	return result
+}
+
+func buildHelpEntries(verbs map[string]verbSpec) []map[string]string {
+	result := make([]map[string]string, 0, len(verbs))
+	for _, spec := range verbs {
+		entry := map[string]string{"verb": spec.Name, "usage": spec.Usage}
+		if spec.Summary != "" {
+			entry["summary"] = spec.Summary
+		}
+		result = append(result, entry)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i]["verb"] < result[j]["verb"] })
+	return result
+}
+
+func cloneHelpEntries(src []map[string]string) []map[string]string {
+	result := make([]map[string]string, len(src))
+	for i, entry := range src {
+		copied := make(map[string]string, len(entry))
+		for k, v := range entry {
+			copied[k] = v
+		}
+		result[i] = copied
+	}
+	return result
+}
+
+// DispatchDescriptors returns a stable, detached view of the static dispatch
+// table used by Do. Initialised once via sync.Once; callers cannot mutate the
+// cached table through the returned slice.
+func DispatchDescriptors() []DispatchDescriptor {
+	initStaticMeta()
+	return cloneDispatchDescriptors(cachedDescriptors)
+}
+
+// HelpResponse returns the static `help` response without allocating a Core.
+func HelpResponse() Response {
+	initStaticMeta()
+	return Response{OK: true, Code: "OK", Data: cloneHelpEntries(cachedHelpEntries)}
+}
+
+// DispatchDescriptors returns a stable, detached view of the exact dispatch
+// table used by Do. Callers cannot mutate the table through this projection.
+func (c *Core) DispatchDescriptors() []DispatchDescriptor {
+	return DispatchDescriptors()
 }
 
 func (c *Core) dispatchTable() map[string]verbSpec {
@@ -2049,16 +2136,8 @@ type verbMetadata struct {
 }
 
 func (c *Core) Help() []map[string]string {
-	result := make([]map[string]string, 0, len(c.verbs))
-	for _, spec := range c.verbs {
-		entry := map[string]string{"verb": spec.Name, "usage": spec.Usage}
-		if spec.Summary != "" {
-			entry["summary"] = spec.Summary
-		}
-		result = append(result, entry)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i]["verb"] < result[j]["verb"] })
-	return result
+	initStaticMeta()
+	return cloneHelpEntries(cachedHelpEntries)
 }
 
 func stringArg(args *argAccessor, key string) string {
