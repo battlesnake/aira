@@ -42,30 +42,46 @@ func decodeTUIResponse(response core.Response, target any) string {
 	return ""
 }
 
-// decodeTUIResponseWithWarnings is decodeTUIResponse plus the envelope's
-// Response.Warnings, which the plain decoder discards (AIRA-252). W_STALE_INDEX
-// rides the response envelope, NOT the row data (TicketRecord.Warnings is
-// json:"-"), so the board surfaces it as a board-level banner (spec §5).
-func decodeTUIResponseWithWarnings(response core.Response, target any) (code string, warnings []string) {
-	code = decodeTUIResponse(response, target)
-	return code, append([]string(nil), response.Warnings...)
+// decodeTUIResponseWithWarnings decodes response into target and returns its envelope warnings.
+func decodeTUIResponseWithWarnings(response core.Response, target any) (string, []string) {
+	return decodeTUIResponse(response, target), append([]string(nil), response.Warnings...)
 }
 
-func dispatchTUIDataWithWarnings(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, request core.Request, target any) (code string, warnings []string) {
+func dispatchTUIDataWithWarnings(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, request core.Request, target any) (string, []string) {
 	if err := ctx.Err(); err != nil {
 		return "E_TUI_CANCELLED", nil
 	}
 	return decodeTUIResponseWithWarnings(dispatcher.Dispatch(ctx, scope, request), target)
 }
 
+func dispatchTUIData(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, request core.Request, target any) string {
+	code, _ := dispatchTUIDataWithWarnings(ctx, dispatcher, scope, request, target)
+	return code
+}
+
+func fetchConfineList(ctx context.Context, dispatcher Dispatcher) (*runner.ConfineListResult, string) {
+	var confine runner.ConfineListResult
+	req := core.Request{Verb: "confine-list", Args: map[string]any{
+		"slice": runner.ResolveConfineSlice(""), "owner": runner.ConfineUnknownOwner,
+	}}
+	if code := dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, req, &confine); code != "" {
+		return nil, code
+	}
+	return &confine, ""
+}
+
+func fetchHeldLeases(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope) ([]store.HeldLeaseRow, string) {
+	var leases struct {
+		Total int                  `json:"total"`
+		Rows  []store.HeldLeaseRow `json:"rows"`
+	}
+	code := dispatchTUIData(ctx, dispatcher, scope, core.Request{Verb: "lease", Args: map[string]any{"subverb": "ls"}}, &leases)
+	return leases.Rows, code
+}
+
 func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, view tuiView, generation int) fetchResult {
 	result := fetchResult{View: view, Generation: generation}
 	if root, ok := overviewCardViewRoot(view); ok {
-		// AIRA-252 Increment 2. A dynamic per-project overview fetch: the View string
-		// carries the project's canonical root, which fetchOverviewCard resolves into
-		// a per-project scope for the count/lease dispatch. This is the viewTop
-		// scope-override precedent — a plain cmdFetch reaches here untouched, so the
-		// overview needs no executor change (spec §12).
 		result.OverviewCard = fetchOverviewCard(ctx, dispatcher, root)
 		return result
 	}
@@ -86,16 +102,14 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 		}
 		result.Model = readyListViewModel(data)
 	case viewLeases:
-		var data struct {
-			Total int                  `json:"total"`
-			Rows  []store.HeldLeaseRow `json:"rows"`
-		}
-		if result.Code = dispatchTUIData(ctx, dispatcher, scope, core.Request{Verb: "lease", Args: map[string]any{"subverb": "ls"}}, &data); result.Code != "" {
+		rows, code := fetchHeldLeases(ctx, dispatcher, scope)
+		if code != "" {
+			result.Code = code
 			return result
 		}
 		tokens := make(map[string]string)
 		if resolver, ok := dispatcher.(tuiLeaseTokenResolver); ok {
-			for _, lease := range data.Rows {
+			for _, lease := range rows {
 				if lease.WorktreeID != scope.WorktreeID {
 					continue
 				}
@@ -104,7 +118,7 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 				}
 			}
 		}
-		result.Model = leaseListViewModel(data.Rows, tokens)
+		result.Model = leaseListViewModel(rows, tokens)
 	case viewFindings:
 		var data listEnvelope
 		if result.Code = dispatchTUIData(ctx, dispatcher, scope, core.Request{Verb: "find", Args: map[string]any{"subverb": "ls"}}, &data); result.Code != "" {
@@ -118,56 +132,16 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 		result.Model, result.Code = fetchInsights(ctx, dispatcher, scope)
 	case viewEvents:
 		result.Model = eventViewModel(nil)
-	case viewTop:
-		// AIRA-127. The SAME request `aira confine --list` sends, dispatched with
-		// an EMPTY worktree scope because confine state is machine-wide and this
-		// verb resolves no project. The reply is carried raw to the reducer, which
-		// owns the slot table the model depends on.
-		//
-		// The owner argument is required by the daemon's own validation and is
-		// purely a caller identity here: `confine-list` filters nothing by it, so
-		// the fixed read-only marker below neither hides nor reveals any job.
-		var data runner.ConfineListResult
-		request := core.Request{Verb: "confine-list", Args: map[string]any{
-			"slice": runner.ResolveConfineSlice(""), "owner": runner.ConfineUnknownOwner,
-		}}
-		if result.Code = dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, request, &data); result.Code != "" {
-			return result
-		}
-		result.Top = &data
+	case viewTop, viewOverviewJobs:
+		result.Top, result.Code = fetchConfineList(ctx, dispatcher)
 	case viewOverview:
-		// AIRA-252 Increment 2. The all-projects overview list: the pure-read
-		// registry + per-project Discover + one machine-wide confine (spec §11). A
-		// registry read that fails wholesale becomes result.Code so the reducer keeps
-		// the last-good cards and raises a banner (spec §14); a per-project Discover
-		// failure or a confine failure is carried IN the data (that project reads
-		// "unavailable"; the jobs strip reads "unevaluated") and never blanks the rest.
 		data := fetchOverviewList(ctx, dispatcher)
 		if data.RegistryCode != "" {
 			result.Code = data.RegistryCode
 		} else {
 			result.Overview = data
 		}
-	case viewOverviewJobs:
-		// AIRA-252 Increment 2. The light machine-wide confine tick (spec §13),
-		// dispatched with an EMPTY scope exactly as viewTop does.
-		var confine runner.ConfineListResult
-		request := core.Request{Verb: "confine-list", Args: map[string]any{
-			"slice": runner.ResolveConfineSlice(""), "owner": runner.ConfineUnknownOwner,
-		}}
-		if result.Code = dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, request, &confine); result.Code == "" {
-			result.Top = &confine
-		}
 	case viewBoard:
-		// AIRA-252. One composite fetch of the whole board: seven per-status lists,
-		// the ready overlay, held leases, and the machine-wide confine listing. The
-		// raw envelopes are carried to the reducer, which builds the honest view-model
-		// (buildBoardModel) while preserving the interactive selection across refreshes.
-		//
-		// A shared transport failure (every grid section failed with the same code —
-		// the daemon went away) becomes result.Code so the reducer keeps the last-good
-		// columns and raises one banner (spec §14); a partial failure keeps the data
-		// and shows the failed columns' own error headers.
 		data := fetchBoardData(ctx, dispatcher, scope)
 		if code := boardHasTransportBanner(*data); code != "" {
 			result.Code = code
@@ -178,11 +152,9 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 	return result
 }
 
-// fetchBoardData composes the board's read surface. Each section carries its own
-// per-section code so a single failed column never blanks the other six; the
-// staleness warnings from every read are deduped into data.Warnings for the
-// board banner (spec §5, §14). The confine listing is machine-wide, so it is
-// dispatched with an EMPTY worktree scope exactly as viewTop does.
+// fetchBoardData composes the board's read surface in four RPCs: one unfiltered
+// `list` grouped by status in memory, `ready`, `lease ls`, and machine-wide
+// `confine-list`.
 func fetchBoardData(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope) *boardData {
 	data := &boardData{}
 	seen := map[string]bool{}
@@ -194,59 +166,52 @@ func fetchBoardData(ctx context.Context, dispatcher Dispatcher, scope daemon.Wor
 			}
 		}
 	}
-	for _, status := range domain.AllowedStatusStrings() {
-		var env listEnvelope
-		code, warnings := dispatchTUIDataWithWarnings(ctx, dispatcher, scope,
-			core.Request{Verb: "list", Args: map[string]any{"query": "status:" + status}}, &env)
-		collect(warnings)
-		data.Columns = append(data.Columns, boardColumnFetch{
-			Status: status, Total: env.Total, Truncated: env.Truncated, Rows: env.Rows, Code: code,
-		})
+
+	var env listEnvelope
+	listCode, warnings := dispatchTUIDataWithWarnings(ctx, dispatcher, scope,
+		core.Request{Verb: "list", Args: map[string]any{}}, &env)
+	collect(warnings)
+	byStatus := make(map[string][]map[string]any)
+	for _, row := range env.Rows {
+		status := textCell(row["status"])
+		byStatus[status] = append(byStatus[status], row)
 	}
-	// Dispatch ready directly (not via the decode helper) so the ENVELOPE verdict
-	// code survives: the no-selector ready overlay can arrive OK:true with response
-	// Code "UNEVALUATED" (core.go:619), which decodeTUIResponse flattens to "". A
-	// wholly-unevaluated overlay must not let an absent workable card read "ready".
+	for _, status := range domain.AllowedStatusStrings() {
+		rows := byStatus[status]
+		col := boardColumnFetch{Status: status, Rows: rows, Total: len(rows), Code: listCode}
+		if listCode == "" {
+			if env.Distribution != nil {
+				col.Total = max(env.Distribution[status], len(rows))
+				col.Truncated = len(rows) < col.Total
+			} else if env.Truncated {
+				col.Truncated = true
+			}
+		}
+		data.Columns = append(data.Columns, col)
+	}
+
+	// Dispatch ready directly so envelope verdict Code=="UNEVALUATED" survives.
 	if ctx.Err() != nil {
 		data.ReadyCode = "E_TUI_CANCELLED"
 	} else {
 		readyResponse := dispatcher.Dispatch(ctx, scope, core.Request{Verb: "ready", Args: map[string]any{}})
 		data.ReadyCode = decodeTUIResponse(readyResponse, &data.Ready)
-		if readyResponse.Code == "UNEVALUATED" {
-			data.ReadyUnevaluated = true
-		}
+		data.ReadyUnevaluated = readyResponse.Code == "UNEVALUATED"
 		collect(readyResponse.Warnings)
 	}
 
-	var leases struct {
-		Total int                  `json:"total"`
-		Rows  []store.HeldLeaseRow `json:"rows"`
-	}
-	data.LeaseCode = dispatchTUIData(ctx, dispatcher, scope,
-		core.Request{Verb: "lease", Args: map[string]any{"subverb": "ls"}}, &leases)
-	data.Leases = leases.Rows
-
-	var confine runner.ConfineListResult
-	confineRequest := core.Request{Verb: "confine-list", Args: map[string]any{
-		"slice": runner.ResolveConfineSlice(""), "owner": runner.ConfineUnknownOwner,
-	}}
-	if data.ConfineCode = dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, confineRequest, &confine); data.ConfineCode == "" {
-		data.Confine = &confine
-	}
+	data.Leases, data.LeaseCode = fetchHeldLeases(ctx, dispatcher, scope)
+	data.Confine, data.ConfineCode = fetchConfineList(ctx, dispatcher)
 	return data
 }
 
-// boardSearchFetch is the raw grep reply for a board content search. Query is
-// the ORIGINAL (unquoted) query, so onBoardSearchResult can drop a reply for a
-// superseded query. Code carries a refusal (e.g. E_QUERY_INVALID); Unevaluated
-// carries grep's {unevaluated:true} (E_INDEX_UNEVALUATED) — either is rendered
-// "search unevaluated", never "no results" (spec §10).
+// boardSearchFetch holds a board content-search grep reply.
 type boardSearchFetch struct {
 	Query       string
 	Rows        []map[string]any
 	Code        string
 	Unevaluated bool
-	Truncated   bool // grep hit the 50-cap (P2.6): the result set is partial
+	Truncated   bool
 }
 
 func fetchBoardSearch(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, query string) boardSearchFetch {
@@ -259,15 +224,11 @@ func fetchBoardSearch(ctx context.Context, dispatcher Dispatcher, scope daemon.W
 	}
 	fetch.Code = dispatchTUIData(ctx, dispatcher, scope,
 		core.Request{Verb: "grep", Args: map[string]any{"query": boardGrepPhrase(query), "kind": "ticket"}}, &env)
-	fetch.Rows = env.Rows
-	fetch.Unevaluated = env.Unevaluated
-	fetch.Truncated = env.Truncated
+	fetch.Rows, fetch.Unevaluated, fetch.Truncated = env.Rows, env.Unevaluated, env.Truncated
 	return fetch
 }
 
-// boardGetFetch is the reply to an id-shaped query's `show` existence probe
-// (P2.5). Found distinguishes a resolvable ticket (open it) from a genuine
-// E_NOT_FOUND (honest "not found") — never conflated with grep's "no matches".
+// boardGetFetch holds a `show` existence probe reply for an id-shaped query.
 type boardGetFetch struct {
 	Query string
 	Found bool
@@ -279,17 +240,12 @@ func fetchBoardGet(ctx context.Context, dispatcher Dispatcher, scope daemon.Work
 	var row map[string]any
 	if code := dispatchTUIData(ctx, dispatcher, scope,
 		core.Request{Verb: "show", Args: map[string]any{"selector": id}}, &row); code == "" && row != nil {
-		fetch.Found = true
-		fetch.Title = textCell(row["title"])
+		fetch.Found, fetch.Title = true, textCell(row["title"])
 	}
 	return fetch
 }
 
-// The overview's impure seams (AIRA-252 Increment 2), package vars so the pure
-// grouping/card logic is unit-tested directly and the runtime smoke test can
-// inject a controlled registry + Discover outcome without a real filesystem.
-// They default to the real reads: registry file, app.Discover, ScopeFromProject,
-// os.Stat — exactly what the daemon's discoverRegistryPass uses.
+// Overview impure seams, injectable in tests.
 var (
 	overviewRegistrySnapshot = func() ([]store.RegistryEntry, error) {
 		paths, err := daemon.PathsFromEnv()
@@ -312,24 +268,19 @@ var (
 	}
 )
 
-// overviewCardResult is one project's raw lazy count/lease reply (spec §11.6).
-// Code carries a count dispatch failure — E_NOT_ADOPTED means the project was
-// ejected though its registry entries persist (§11.5); any other code is
-// unevaluated. LeaseCode carries the lease read's own failure separately.
+// overviewCardResult holds one project's lazy count/lease fetch reply.
 type overviewCardResult struct {
 	ProjectID    string
 	Distribution map[string]int
 	Total        int
-	Stale        bool // the count reply's envelope carried W_STALE_INDEX (§14)
+	Stale        bool
 	Code         string
 	LeaseCount   int
 	LeaseCode    string
 }
 
-// fetchOverviewList composes the overview's list read: the pure-read registry,
-// grouped/deduped/dead-root-skipped, each canonical root Discovered for its slug
-// + scope, plus one machine-wide confine. Every failure is carried per-section —
-// a registry read failure is the only whole-list error (no cards to show).
+// fetchOverviewList composes the overview's list read: registry, Discover per
+// canonical root, plus one machine-wide confine listing.
 func fetchOverviewList(ctx context.Context, dispatcher Dispatcher) *overviewListData {
 	data := &overviewListData{Discoveries: map[string]overviewDiscovery{}, Scopes: map[string]daemon.WorktreeScope{}}
 	entries, err := overviewRegistrySnapshot()
@@ -339,7 +290,7 @@ func fetchOverviewList(ctx context.Context, dispatcher Dispatcher) *overviewList
 	}
 	data.Groups = overviewGroupProjects(entries, overviewRootExists)
 	for _, group := range data.Groups {
-		if err := ctx.Err(); err != nil {
+		if ctx.Err() != nil {
 			data.Discoveries[group.ProjectID] = overviewDiscovery{Code: "E_TUI_CANCELLED"}
 			continue
 		}
@@ -352,27 +303,15 @@ func fetchOverviewList(ctx context.Context, dispatcher Dispatcher) *overviewList
 		if scope, scopeErr := overviewBuildScope(project); scopeErr == nil {
 			data.Scopes[group.ProjectID] = scope
 		} else {
-			// Discovered but the scope could not be built: available in name only,
-			// so it reads unavailable rather than pretending it is dispatchable.
 			discovery.Code = decodeErrorCode(scopeErr)
 		}
 		data.Discoveries[group.ProjectID] = discovery
 	}
-	var confine runner.ConfineListResult
-	confineRequest := core.Request{Verb: "confine-list", Args: map[string]any{
-		"slice": runner.ResolveConfineSlice(""), "owner": runner.ConfineUnknownOwner,
-	}}
-	if data.ConfineCode = dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, confineRequest, &confine); data.ConfineCode == "" {
-		data.Confine = &confine
-	}
+	data.Confine, data.ConfineCode = fetchConfineList(ctx, dispatcher)
 	return data
 }
 
-// fetchOverviewCard is one project's lazy count/lease read (spec §11.6). It
-// re-Discovers the root (a project can vanish between the list and the card
-// fetch) and dispatches count --by status + lease ls with the per-project scope.
-// It ALWAYS returns a non-nil result carrying the ProjectID (or "" when Discover
-// failed) so the reducer can key it — the honest join never fabricates a "0".
+// fetchOverviewCard performs one project's lazy count/lease read.
 func fetchOverviewCard(ctx context.Context, dispatcher Dispatcher, root string) *overviewCardResult {
 	result := &overviewCardResult{}
 	project, err := overviewDiscover(ctx, root)
@@ -390,9 +329,6 @@ func fetchOverviewCard(ctx context.Context, dispatcher Dispatcher, root string) 
 		Total        int            `json:"total"`
 		Distribution map[string]int `json:"distribution"`
 	}
-	// Use the warnings-carrying decode so W_STALE_INDEX on the count envelope is
-	// surfaced as a per-card stale marker (spec §14) rather than the distribution
-	// reading authoritative when a reconcile is pending (P2 review fix).
 	var warnings []string
 	result.Code, warnings = dispatchTUIDataWithWarnings(ctx, dispatcher, scope,
 		core.Request{Verb: "count", Args: map[string]any{"query": "", "by": "status"}}, &count)
@@ -404,20 +340,15 @@ func fetchOverviewCard(ctx context.Context, dispatcher Dispatcher, root string) 
 			}
 		}
 	}
-	var leases struct {
-		Total int                  `json:"total"`
-		Rows  []store.HeldLeaseRow `json:"rows"`
-	}
-	result.LeaseCode = dispatchTUIData(ctx, dispatcher, scope,
-		core.Request{Verb: "lease", Args: map[string]any{"subverb": "ls"}}, &leases)
-	if result.LeaseCode == "" {
-		result.LeaseCount = len(leases.Rows)
+	leases, leaseCode := fetchHeldLeases(ctx, dispatcher, scope)
+	result.LeaseCode = leaseCode
+	if leaseCode == "" {
+		result.LeaseCount = len(leases)
 	}
 	return result
 }
 
-// decodeErrorCode extracts a stable error code from an app/store error string
-// (its "E_CODE: message" prefix), for the honest per-project state code.
+// decodeErrorCode extracts a stable error code from an app/store error.
 func decodeErrorCode(err error) string {
 	if err == nil {
 		return ""
@@ -426,13 +357,6 @@ func decodeErrorCode(err error) string {
 		return code
 	}
 	return "E_INTERNAL"
-}
-
-func dispatchTUIData(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, request core.Request, target any) string {
-	if err := ctx.Err(); err != nil {
-		return "E_TUI_CANCELLED"
-	}
-	return decodeTUIResponse(dispatcher.Dispatch(ctx, scope, request), target)
 }
 
 func fetchTicketDetail(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope, id string) string {

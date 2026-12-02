@@ -3,15 +3,13 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"aira/internal/store"
 )
 
-// listEnvelope models the conditional list/ready/find response envelope.
-// Distribution and Truncated retain their zero values when the keys are absent.
 type listEnvelope struct {
 	Total        int              `json:"total"`
 	Rows         []map[string]any `json:"rows"`
@@ -41,19 +39,14 @@ func ticketListViewModel(data listEnvelope) panelModel {
 func readyListViewModel(data listEnvelope) panelModel {
 	model := panelModel{Headers: []string{"ID", "Status", "Kind", "Severity", "Ready", "Verdict"}}
 	for _, item := range data.Rows {
-		// The batch `ready` verb returns an authoritative per-row `ready` bool.
-		// Present-true → yes, present-false → no. An ABSENT or malformed field is
-		// NOT evidence of "not ready" — render it UNEVALUATED, never a fabricated "no".
-		ready := "UNEVALUATED"
-		style := ""
+		ready, style := "UNEVALUATED", "unevaluated"
 		if value, ok := item["ready"].(bool); ok {
+			style = ""
 			if value {
 				ready = "yes"
 			} else {
 				ready = "no"
 			}
-		} else {
-			style = "unevaluated"
 		}
 		model.Rows = append(model.Rows, tableRow{ID: textCell(item["id"]), Style: style, Cells: []string{
 			textCell(item["id"]), textCell(item["status"]), textCell(item["kind"]), textCell(item["severity"]), ready, textCell(item["verdict"]),
@@ -70,14 +63,12 @@ func findingListViewModel(data listEnvelope) panelModel {
 		if status == "" {
 			status = textCell(item["verdict"])
 		}
-		evaluation := "evaluated"
-		style := ""
+		evaluation, style := "evaluated", ""
 		if value, _ := item["unevaluated"].(bool); value {
-			evaluation = "UNEVALUATED"
+			evaluation, style = "UNEVALUATED", "unevaluated"
 			if reason := textCell(item["error"]); reason != "" {
 				evaluation += ": " + reason
 			}
-			style = "unevaluated"
 		}
 		model.Rows = append(model.Rows, tableRow{ID: textCell(item["id"]), Style: style, Cells: []string{
 			textCell(item["id"]), textCell(item["ticket"]), textCell(item["severity"]), status, evaluation,
@@ -94,14 +85,11 @@ func leaseListViewModel(rows []store.HeldLeaseRow, tokenSnapshots ...map[string]
 		tokens = tokenSnapshots[0]
 	}
 	for _, lease := range rows {
-		state := "HELD"
-		style := ""
+		state, style := "HELD", ""
 		if lease.AgeNote == "stale (prior boot)" {
-			state = "STALE"
-			style = "stale"
+			state, style = "STALE", "stale"
 		} else if lease.Expired {
-			state = "EXPIRED"
-			style = "expired"
+			state, style = "EXPIRED", "expired"
 		}
 		age := lease.AgeNote
 		if age != "" {
@@ -124,15 +112,11 @@ func insightViewModel(fetches []gaugeFetch) panelModel {
 		tile := gaugeTile{Name: name}
 		switch {
 		case fetch.ErrorCode != "":
-			tile.Value = "ERROR"
-			tile.ErrorCode = fetch.ErrorCode
+			tile.Value, tile.ErrorCode = "ERROR", fetch.ErrorCode
 		case fetch.Result.Unevaluated:
-			tile.Value = "UNEVALUATED"
-			tile.Unevaluated = true
-			tile.Reason = fetch.Result.UnevaluatedReason
+			tile.Value, tile.Unevaluated, tile.Reason = "UNEVALUATED", true, fetch.Result.UnevaluatedReason
 		default:
-			tile.Value = gaugeValue(fetch.Result)
-			tile.Direction = fetch.Result.Direction
+			tile.Value, tile.Direction = gaugeValue(fetch.Result), fetch.Result.Direction
 			if fetch.Result.Baseline != nil {
 				tile.Baseline = honestJSONValue(fetch.Result.Baseline)
 			}
@@ -143,25 +127,16 @@ func insightViewModel(fetches []gaugeFetch) panelModel {
 }
 
 func gaugeValue(result store.GaugeResult) string {
-	value := result.Value
-	if value == nil && result.Breakdown != nil {
-		value = result.Breakdown
+	for _, candidate := range []any{result.Value, result.Breakdown, result.Fields, result.Distributions} {
+		if candidate != nil {
+			return strings.TrimSpace(honestJSONValue(candidate) + " " + string(result.Kind))
+		}
 	}
-	if value == nil && result.Fields != nil {
-		value = result.Fields
-	}
-	if value == nil && result.Distributions != nil {
-		value = result.Distributions
-	}
-	if value == nil {
-		return "(no observed value)"
-	}
-	return strings.TrimSpace(honestJSONValue(value) + " " + string(result.Kind))
+	return "(no observed value)"
 }
 
 func honestJSONValue(value any) string {
-	raw, err := json.Marshal(value)
-	if err == nil {
+	if raw, err := json.Marshal(value); err == nil {
 		return strings.Trim(string(raw), `"`)
 	}
 	return fmt.Sprint(value)
@@ -187,7 +162,7 @@ func envelopeFooter(data listEnvelope) string {
 		for key := range data.Distribution {
 			keys = append(keys, key)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		cells := make([]string, 0, len(keys))
 		for _, key := range keys {
 			cells = append(cells, fmt.Sprintf("%s=%d", key, data.Distribution[key]))
@@ -198,17 +173,15 @@ func envelopeFooter(data listEnvelope) string {
 }
 
 func textCell(value any) string {
-	if value == nil {
-		return ""
-	}
 	switch value := value.(type) {
+	case nil:
+		return ""
 	case string:
 		return value
 	case fmt.Stringer:
 		return value.String()
 	default:
-		raw, err := json.Marshal(value)
-		if err == nil && string(raw) != "null" {
+		if raw, err := json.Marshal(value); err == nil && string(raw) != "null" {
 			return strings.Trim(string(raw), `"`)
 		}
 		return fmt.Sprint(value)

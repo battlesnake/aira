@@ -31,13 +31,9 @@ type executeReport struct {
 	Execution string
 }
 
-func (r executeReport) String() string {
-	return "execution: " + r.Execution
-}
+func (r executeReport) String() string { return "execution: " + r.Execution }
 
-// buildExecuteList is deliberately an allowlist. SafetyExecute metadata is not
-// an admission predicate: reconcile and check share that metadata and must
-// never appear in this foreground launcher.
+// buildExecuteList is an explicit allowlist of foreground launcher verbs.
 func buildExecuteList(descriptors []core.DispatchDescriptor, canExecute bool) []executeEntry {
 	byName := make(map[string]core.DispatchDescriptor, len(descriptors))
 	for _, descriptor := range descriptors {
@@ -57,15 +53,18 @@ func buildExecuteList(descriptors []core.DispatchDescriptor, canExecute bool) []
 	return entries
 }
 
-func onExecuteOpen(state tuiState) tuiState {
-	state = cloneTUIState(state)
-	if state.PaletteOpen || state.PaletteDispatching || state.ExecuteRunning {
-		return state
-	}
-	state.ExecuteOpen = true
+func clearExecuteOverlay(state *tuiState, open bool) {
+	state.ExecuteOpen = open
 	state.ExecuteSelected = nil
 	state.ExecuteConfirm = nil
 	state.ExecuteError = ""
+}
+
+func onExecuteOpen(state tuiState) tuiState {
+	state = cloneTUIState(state)
+	if !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteRunning {
+		clearExecuteOverlay(&state, true)
+	}
 	return state
 }
 
@@ -75,14 +74,11 @@ func onExecuteSelect(state tuiState, entry executeEntry) tuiState {
 		return state
 	}
 	if !entry.Enabled {
-		state.ExecuteError = entry.Unavailable
-		state.ExecuteSelected = nil
+		state.ExecuteError, state.ExecuteSelected = entry.Unavailable, nil
 		return state
 	}
 	selected := entry
-	state.ExecuteSelected = &selected
-	state.ExecuteConfirm = nil
-	state.ExecuteError = ""
+	state.ExecuteSelected, state.ExecuteConfirm, state.ExecuteError = &selected, nil, ""
 	return state
 }
 
@@ -107,8 +103,7 @@ func onExecuteSubmit(state tuiState, line string) (tuiState, error) {
 		state.ExecuteError = err.Error()
 		return state, err
 	}
-	state.ExecuteError = ""
-	state.ExecuteConfirm = &launch
+	state.ExecuteError, state.ExecuteConfirm = "", &launch
 	return state, nil
 }
 
@@ -118,36 +113,25 @@ func onExecuteConfirm(state tuiState) (tuiState, *executeLaunch) {
 		return state, nil
 	}
 	launch := cloneExecuteLaunch(*state.ExecuteConfirm)
-	state.ExecuteConfirm = nil
-	state.ExecuteRunning = true
+	state.ExecuteConfirm, state.ExecuteRunning = nil, true
 	return state, &launch
 }
 
 func onExecuteCancel(state tuiState) tuiState {
 	state = cloneTUIState(state)
-	if state.ExecuteRunning {
-		return state
+	if !state.ExecuteRunning {
+		clearExecuteOverlay(&state, false)
 	}
-	state.ExecuteOpen = false
-	state.ExecuteSelected = nil
-	state.ExecuteConfirm = nil
-	state.ExecuteError = ""
 	return state
 }
 
 func onExecuteComplete(state tuiState) tuiState {
 	state = cloneTUIState(state)
 	state.ExecuteRunning = false
-	state.ExecuteOpen = false
-	state.ExecuteSelected = nil
-	state.ExecuteConfirm = nil
-	state.ExecuteError = ""
+	clearExecuteOverlay(&state, false)
 	return state
 }
 
-// onExecuteResume keeps ExecuteRunning set while scheduling the complete
-// source-of-truth refresh. The runtime clears it only after Sync and command
-// submission, which keeps the signal swallow guard active through resume.
 func onExecuteResume(state tuiState) (tuiState, []tuiCmd) {
 	state = cloneTUIState(state)
 	var commands []tuiCmd
@@ -164,18 +148,14 @@ func cloneExecuteLaunch(launch executeLaunch) executeLaunch {
 	return launch
 }
 
-// shellWords is a deliberately small POSIX-ish lexer for one argv field. It
-// supports whitespace separation, single/double quotes, and backslash escapes;
-// it does not perform expansion, substitution, globbing, or operator parsing.
+// shellWords lexes whitespace, single/double quotes, and backslash escapes.
 func shellWords(input string) ([]string, error) {
 	const (
 		unquoted = iota
 		singleQuoted
 		doubleQuoted
 	)
-	state := unquoted
-	escaped := false
-	started := false
+	state, escaped, started := unquoted, false, false
 	var word strings.Builder
 	words := []string{}
 	flush := func() {
@@ -188,8 +168,7 @@ func shellWords(input string) ([]string, error) {
 	for _, r := range input {
 		if escaped {
 			word.WriteRune(r)
-			started = true
-			escaped = false
+			started, escaped = true, false
 			continue
 		}
 		switch state {
@@ -215,14 +194,11 @@ func shellWords(input string) ([]string, error) {
 			case unicode.IsSpace(r):
 				flush()
 			case r == '\'':
-				state = singleQuoted
-				started = true
+				state, started = singleQuoted, true
 			case r == '"':
-				state = doubleQuoted
-				started = true
+				state, started = doubleQuoted, true
 			case r == '\\':
-				escaped = true
-				started = true
+				escaped, started = true, true
 			default:
 				word.WriteRune(r)
 				started = true
@@ -247,14 +223,10 @@ func parseExecuteRequest(verb, line string) (core.Request, error) {
 	if !containsString(argv, "--") {
 		return core.Request{}, fmt.Errorf("E_TUI_EXECUTE_ARGV: %s requires the standalone -- launch delimiter", verb)
 	}
-	var positional []string
-	var options map[string]string
-	switch verb {
-	case "git":
-		positional, options, err = parseGitArgs(argv)
-	default:
+	if verb != "git" {
 		return core.Request{}, fmt.Errorf("E_TUI_EXECUTE_ARGV: unsupported execute verb %q", verb)
 	}
+	positional, options, err := parseGitArgs(argv)
 	if err != nil {
 		return core.Request{}, err
 	}
@@ -307,66 +279,41 @@ func dispatchExecuteLaunch(ctx context.Context, dispatcher Dispatcher, scope dae
 	if dispatcher == nil || !launch.Entry.Enabled {
 		return executeReport{Execution: "not launched: execute unavailable"}
 	}
-	response := dispatcher.Dispatch(ctx, scope, launch.Request)
-	return classifyExecuteResponse(launch.Entry.Verb, response)
+	return classifyExecuteResponse(launch.Entry.Verb, dispatcher.Dispatch(ctx, scope, launch.Request))
 }
 
 func classifyExecuteResponse(verb string, response core.Response) executeReport {
-	if executeNotLaunchedCode(response.Code) || !response.OK && !executeHasLaunchEvidence(verb, response.Code) {
+	launched := verb == "git" && strings.HasPrefix(response.Code, "E_GIT_")
+	if executeNotLaunchedCode(response.Code) || (!response.OK && !launched) {
 		return executeReport{Execution: "not launched: " + response.Code}
 	}
-	report := executeReport{}
-	switch verb {
-	case "git":
-		gitData := decodeGitExecuteData(response)
-		if gitData.ExitCode != nil {
-			report.Execution = fmt.Sprintf("gitops exit %d", *gitData.ExitCode)
-			if response.Code != "" && response.Code != "OK" {
-				report.Execution += " (" + response.Code + ")"
-			}
-		} else if !response.OK {
-			report.Execution = response.Code
-		} else {
-			report.Execution = fmt.Sprintf("gitops exit %d", response.Exit)
+	if verb != "git" {
+		return executeReport{Execution: response.Code}
+	}
+	gitData, _ := decodeResponseData[struct {
+		ExitCode *int `json:"exit_code"`
+	}](response)
+	if gitData.ExitCode != nil {
+		execText := fmt.Sprintf("gitops exit %d", *gitData.ExitCode)
+		if response.Code != "" && response.Code != "OK" {
+			execText += " (" + response.Code + ")"
 		}
-	default:
-		report.Execution = response.Code
+		return executeReport{Execution: execText}
 	}
-	return report
-}
-
-func executeHasLaunchEvidence(verb, code string) bool {
-	if verb == "git" {
-		return strings.HasPrefix(code, "E_GIT_")
+	if !response.OK {
+		return executeReport{Execution: response.Code}
 	}
-	return false
+	return executeReport{Execution: fmt.Sprintf("gitops exit %d", response.Exit)}
 }
 
 func executeNotLaunchedCode(code string) bool {
 	switch code {
-	// E_TICKET_INVALID joins E_CONFIG_INVALID here (AIRA-170): a refusal raised
-	// before anything was launched must keep reporting NOT LAUNCHED, whichever
-	// of the two codes the broken artefact carries. Reporting a launch that
-	// never happened is the failure this classifier exists to prevent.
 	case daemon.CodeUnavailable, daemon.CodeTimeout, daemon.CodeProjectInvalid, "E_CONFIG_INVALID", domain.CodeTicketInvalid:
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-type gitExecuteData struct {
-	ExitCode *int `json:"exit_code"`
-}
-
-func decodeGitExecuteData(response core.Response) gitExecuteData {
-	data, _ := decodeResponseData[gitExecuteData](response)
-	return data
-}
-
-// runTUISignalLoop owns only the TUI cancellation policy. Registered signals
-// are swallowed while a foreground execute runs; the child receives terminal
-// signals independently through foreground-process-group delivery.
 func runTUISignalLoop(ctx context.Context, signals <-chan os.Signal, executeRunning func() bool, cancel func(), processed func()) {
 	for {
 		select {

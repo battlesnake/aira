@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,22 +10,7 @@ import (
 	"aira/internal/core"
 )
 
-// AIRA-127. The SLOT COLOUR palette, added to this module because the ticket
-// directs the top view to reuse "the existing colour palette module,
-// cmd/aira/tui_palette.go". A note for whoever reads this next: everything below
-// the colour block is a COMMAND palette (the `:` verb picker) and there was no
-// pre-existing colour-allocation mechanism anywhere in the TUI to extend — the
-// dashboard's only colours are three literal tcell constants keyed off
-// tableRow.Style. So this is the module's first colour table rather than an
-// extension of one, and it is placed here so a second palette never appears.
-//
-// The colours are chosen to stay distinguishable on both light and dark
-// terminals and to avoid the greys the bar reserves for out-of-slice usage.
-// A slot beyond the table's length WRAPS, so two rows can share a colour on a
-// slice running more than len(topSlotColours) scopes at once. That is a stated
-// limit, not a defect to be hidden: the SLOT is the identity the bar and the row
-// agree on, and the colour is a lookup from it, so a wrap costs legibility and
-// never correctness.
+// topSlotColours maps stable top slot indices to distinct terminal colours (wrapping past len).
 var topSlotColours = []string{
 	"#5fafff", // blue
 	"#5fd75f", // green
@@ -36,10 +22,6 @@ var topSlotColours = []string{
 	"#87af5f", // olive
 }
 
-// topSlotColour is the ONE mapping from a stable slot index to a colour. The bar
-// region and the process-list row for the same reservation both call it, which
-// is what makes requirement 6 — identical colour in both places — structural
-// rather than a convention two call sites have to remember.
 func topSlotColour(slot int) string {
 	if slot < 0 {
 		return topColourScopeless
@@ -47,30 +29,11 @@ func topSlotColour(slot int) string {
 	return topSlotColours[slot%len(topSlotColours)]
 }
 
-// AIRA-135's used/idle split is drawn in ONE slot colour by block character
-// (a solid █ for the used part, a shaded ▒ for the idle remainder), so there is
-// no second, darkened shade of a slot colour to compute here. The glyphs live
-// in tui.go's topBarGlyph.
-
 const (
-	// topColourScopeless marks the aggregate scope-less-reservation region. It is
-	// deliberately outside the slot table: that region has no slot, no row, and no
-	// stable identity to hold one.
 	topColourScopeless = "#d7af00"
-	// topColourOutside is the grey of requirement 5 — memory used by the rest of
-	// the system, anchored to the bar's right edge.
-	topColourOutside = "#6c6c6c"
-	// topColourQueued greys the rows of jobs that are queued, not running
-	// (AIRA-308): a waiting job has no slot, no bar region and nothing held, so it
-	// is drawn in no slot colour and visibly recessed. It is deliberately NOT
-	// topColourOutside (#6c6c6c, the bar's rest-of-system grey): a queued row has
-	// no span anywhere, and sharing that grey would suggest it maps to one. It is
-	// the lighter of the two so it stays legible on a dark terminal (about 5:1
-	// against black) while still reading as dim beside the saturated slot colours,
-	// none of which is a grey.
-	topColourQueued = "#808080"
-	// topColourMarker draws the soft/hard/ceiling limit ticks.
-	topColourMarker = "#ffffff"
+	topColourOutside   = "#6c6c6c"
+	topColourQueued    = "#808080"
+	topColourMarker    = "#ffffff"
 )
 
 type paletteArg struct {
@@ -113,8 +76,6 @@ func buildPalette(descriptors []core.DispatchDescriptor) []paletteEntry {
 			for _, operationArg := range operation.Args {
 				spec, ok := byName[operationArg.Name]
 				if !ok {
-					// Metadata validation catches this elsewhere. Retaining a string
-					// field here keeps palette construction fail-closed at parse time.
 					spec = core.ArgSpec{Name: operationArg.Name, Kind: core.ArgKindString}
 				}
 				entry.Args = append(entry.Args, paletteArg{Spec: spec, Required: operationArg.Required})
@@ -133,11 +94,7 @@ func paletteOperationAdmitted(verb, operation string, safety core.SafetyClass) b
 	if _, route := core.Classify(verb, operation); route != core.RouteDaemon {
 		return false
 	}
-	return !isPaletteFileContentOperation(verb, operation)
-}
-
-func isPaletteFileContentOperation(verb, operation string) bool {
-	return verb == "import" || verb == "req" && operation == "import" || verb == "test-report" && operation == "add"
+	return verb != "import" && !(verb == "req" && operation == "import") && !(verb == "test-report" && operation == "add")
 }
 
 func entryKey(entry paletteEntry) string {
@@ -148,12 +105,12 @@ func entryKey(entry paletteEntry) string {
 }
 
 func parsePaletteRequest(entry paletteEntry, values map[string]string) (core.Request, error) {
-	allowed := make(map[string]paletteArg, len(entry.Args))
+	allowed := make(map[string]bool, len(entry.Args))
 	for _, arg := range entry.Args {
-		allowed[arg.Spec.Name] = arg
+		allowed[arg.Spec.Name] = true
 	}
 	for name := range values {
-		if _, ok := allowed[name]; !ok {
+		if !allowed[name] {
 			return core.Request{}, fmt.Errorf("E_SELECTOR_INVALID: unknown argument %q", name)
 		}
 	}
@@ -163,8 +120,6 @@ func parsePaletteRequest(entry paletteEntry, values map[string]string) (core.Req
 		case entry.Verb == "link" && entry.Operation == "list":
 			args["list"] = true
 		case entry.Verb == "link" && entry.Operation == "link":
-			// The link handler uses only the list discriminator. The mutation
-			// operation deliberately has no synthetic subverb.
 		default:
 			args["subverb"] = entry.Operation
 		}
@@ -177,8 +132,6 @@ func parsePaletteRequest(entry paletteEntry, values map[string]string) (core.Req
 			}
 			continue
 		}
-		// AIRA-210: no enum pre-check here. core.Do is the one enforcement
-		// point; the palette shows its refusal (naming the value and the set).
 		switch arg.Spec.Kind {
 		case core.ArgKindBool:
 			value, err := strconv.ParseBool(raw)
@@ -187,14 +140,13 @@ func parsePaletteRequest(entry paletteEntry, values map[string]string) (core.Req
 			}
 			args[arg.Spec.Name] = value
 		case core.ArgKindStringList:
-			parts := strings.Split(raw, ",")
-			values := make([]string, 0, len(parts))
-			for _, part := range parts {
+			var list []string
+			for _, part := range strings.Split(raw, ",") {
 				if value := strings.TrimSpace(part); value != "" {
-					values = append(values, value)
+					list = append(list, value)
 				}
 			}
-			args[arg.Spec.Name] = values
+			args[arg.Spec.Name] = list
 		default:
 			args[arg.Spec.Name] = raw
 		}
@@ -207,10 +159,5 @@ func parsePaletteRequest(entry paletteEntry, values map[string]string) (core.Req
 }
 
 func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(values, target)
 }
