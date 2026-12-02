@@ -692,8 +692,12 @@ func (s *Server) runSliceCeiling(ctx context.Context, mode sliceCeilingMode, int
 
 func (s *Server) publishSliceCeilingSnapshot(snapshot sliceCeilingSnapshot) {
 	s.sliceCeilingMu.Lock()
+	prev := s.sliceCeilingState
 	s.sliceCeilingState = snapshot
 	s.sliceCeilingMu.Unlock()
+	if snapshot.Ceiling != prev.Ceiling || snapshot.State != prev.State || snapshot.Mode != prev.Mode {
+		s.kickAdmitQueue()
+	}
 }
 
 func (s *Server) sliceCeilingSnapshotFor(path string) sliceCeilingSnapshot {

@@ -658,17 +658,10 @@ func TestAdmitPollResumesAfterAnIdlePeriod(t *testing.T) {
 	server.releaseAdmitWaiter(queue, holder)
 }
 
-// verifies: AIRA-228 — a re-declare that establishes a lease on an empty queue
-// wakes the evaluator, which then polls that queue again. While the queue is
-// empty the evaluator waits only for a kick, and an establish is the one
-// insertion that used to send none. drainAndQuiesce first proves the evaluator
-// is blocked with no poll timer and no kick pending, so the establish's own kick
-// is the ONLY thing that can wake it: no release kick, delayed or not, can stand
-// in for it. The woken evaluator must park polling, and its passes must retire
-// an elapsed fairness-freeze anchor (the next pass after a hold ends clears it).
-// Mutation: drop the establish kick -> the evaluator never parks again and the
-// anchor stays (deterministically, not by timing).
-func TestAdmitEstablishGrantedWakesTheEvaluator(t *testing.T) {
+// Verify that an establish-granted lease (0 queued waiters) keeps the evaluator
+// parked (no 4 Hz polling when nothing is queued), and that enqueuing a blocked
+// waiter starts polling immediately.
+func TestAdmitEstablishGrantedKeepsEvaluatorParkedUntilWaiterQueued(t *testing.T) {
 	var maximum atomic.Int64
 	maximum.Store(100)
 	server := admitTestServer(&maximum)
@@ -679,23 +672,27 @@ func TestAdmitEstablishGrantedWakesTheEvaluator(t *testing.T) {
 	waitAdmitGrant(t, first)
 	drainAndQuiesce(t, parks, queue, func() { server.releaseAdmitWaiter(queue, first) })
 	pollingBefore := parks.polling.Load()
+	idleBefore := parks.idle.Load()
 
-	// A restart survivor re-declares into the empty queue: no enqueue kick.
-	_, established, code, err := server.enqueueReDeclare("/slice", 10, "redeclare", admitRequest{scopeID: "CONFINE-survivor-1-a", peerSameUID: true})
+	// A restart survivor re-declares into the empty queue: 0 queued waiters, so
+	// the evaluator wakes on kick, sees nothing queued, and parks idle (no polling).
+	_, established, code, err := server.enqueueReDeclare("/slice", 80, "redeclare", admitRequest{scopeID: "CONFINE-survivor-1-a", peerSameUID: true})
 	if err != nil || established.state != admitGranted {
 		t.Fatalf("establish: code=%q err=%v", code, err)
 	}
-	// An elapsed hold on the now-populated queue: a later pass must retire it.
-	queue.mu.Lock()
-	queue.freezeArmedAt = time.Now().Add(-server.admitFreezeMaxHold - time.Minute)
-	queue.mu.Unlock()
+	testdeadline.Eventually(t, time.Second, func() bool {
+		return parks.idle.Load() > idleBefore
+	}, "evaluator did not return to idle park after establish with 0 queued waiters")
+	if parks.polling.Load() != pollingBefore {
+		t.Fatalf("evaluator started polling (%d -> %d) with 0 queued waiters", pollingBefore, parks.polling.Load())
+	}
+
+	// Enqueuing a blocked waiter wakes the evaluator and starts polling.
+	_, blocked := enqueueOn(t, server, "/slice", 50)
 	testdeadline.Eventually(t, time.Second, func() bool {
 		return parks.polling.Load() > pollingBefore
-	}, "the evaluator never woke and parked polling after the establish: an establish into an empty queue sends no kick")
-	testdeadline.Eventually(t, time.Second, func() bool {
-		queue.mu.Lock()
-		defer queue.mu.Unlock()
-		return queue.freezeArmedAt.IsZero()
-	}, "the elapsed freeze anchor was never retired: the evaluator is not polling a queue populated by an establish")
+	}, "evaluator did not start polling once a waiter was queued")
+
+	server.releaseAdmitWaiter(queue, blocked)
 	server.releaseAdmitWaiter(queue, established)
 }

@@ -323,25 +323,28 @@ func TestAdmitUnfittableWaiterIsNeverAHead(t *testing.T) {
 		waitAdmitGrant(t, plain)
 		requireAdmitQueued(t, gpu)
 	})
-	t.Run("vram evaluated and held by others is still a head", func(t *testing.T) {
+	t.Run("vram evaluated and held by others holds vram waiters but not cpu/ram-only waiters", func(t *testing.T) {
 		now := time.Unix(47300, 0)
 		server := queueOrderServer(t, 64*qGiB, &now)
-		// A fresh reading with the card mostly in use by another AIRA job: the
-		// pushed GPU job does not fit NOW, but fits the empty card, so it is a
-		// head and freezes the job behind it ("drain the slice for this job").
-		server.vramSnap.Store(&vramSnapshot{total: 16 * qGiB, free: 2 * qGiB, evaluated: true, sampledAt: now})
+		// Resource-specific HoL protection: a pushed GPU head blocked solely on
+		// VRAM holds another VRAM waiter behind it, while letting a vram==0
+		// CPU/RAM-only job proceed immediately.
+		server.vramSnap.Store(&vramSnapshot{total: 16 * qGiB, free: 3 * qGiB, evaluated: true, sampledAt: now})
 		holder := heldLease(1, 1*qGiB)
 		holder.vram = 12 * qGiB
 		gpu := queuedWaiter(2, 1*qGiB, now)
 		gpu.vram = 8 * qGiB
 		plain := queuedWaiter(3, 1*qGiB, now)
-		queue := queueOf(server, holder, gpu, plain)
+		smallGPU := queuedWaiter(4, 1*qGiB, now)
+		smallGPU.vram = 1 * qGiB // fits remaining 2 GiB VRAM, but held behind pushed VRAM head
+		queue := queueOf(server, holder, gpu, plain, smallGPU)
 		queue.seq++
 		gpu.pushSeq = queue.seq
 
 		server.evaluateAdmitQueue(queue)
 		requireAdmitQueued(t, gpu)
-		requireAdmitQueued(t, plain)
+		waitAdmitGrant(t, plain)
+		requireAdmitQueued(t, smallGPU)
 	})
 }
 

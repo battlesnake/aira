@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,6 +92,13 @@ const (
 	oomSteerIntervalCeiling                   = time.Second
 	admitSliceHeadroomBaseDefault       int64 = 2 << 30
 	admitSliceHeadroomSupervisorDefault int64 = 64 << 20
+	// Unified two-horizon overcommit constants:
+	// - admitRampWindow: newly granted leases are charged at 100% booking for
+	//   their initial ramp window before live slice anon measures them.
+	// - admitOvercommitAlphaPct: aggregate booking floor (75% => up to 1.33x
+	//   overcommit when steady live anon is below bookings).
+	admitRampWindow               = 20 * time.Second
+	admitOvercommitAlphaPct int64 = 75
 
 	// admitExclusiveWaitCeilingDefault bounds how long an EXCLUSIVE request may
 	// drain the slice. It is deliberately far below the shared 24-hour
@@ -386,6 +394,43 @@ type admitWaiter struct {
 	anchor           net.Conn
 	clientPID        int
 	processStartTick uint64
+
+	// Cached parsed scope/parent metadata to avoid repeated ParseConfineScopeID
+	// calls in hot admission loops (protected by queue.mu).
+	parsedScopeID     string
+	parsedName        string
+	parsedPID         int
+	parsedOwner       string
+	parsedOK          bool
+	parsedParentID    string
+	parsedParentOwner string
+}
+
+func (w *admitWaiter) scopeMeta() (name string, pid int, owner string, ok bool) {
+	if w == nil || w.scopeID == "" {
+		return "", 0, "", false
+	}
+	if w.parsedScopeID != w.scopeID {
+		w.parsedScopeID = w.scopeID
+		w.parsedName, w.parsedPID, _, w.parsedOwner, w.parsedOK = runner.ParseConfineScopeID(w.scopeID)
+	}
+	return w.parsedName, w.parsedPID, w.parsedOwner, w.parsedOK
+}
+
+func (w *admitWaiter) parentOwner() string {
+	if w == nil || w.parentScopeID == "" {
+		return ""
+	}
+	if w.parsedParentID != w.parentScopeID {
+		w.parsedParentID = w.parentScopeID
+		_, _, _, owner, ok := runner.ParseConfineScopeID(w.parentScopeID)
+		if ok {
+			w.parsedParentOwner = owner
+		} else {
+			w.parsedParentOwner = ""
+		}
+	}
+	return w.parsedParentOwner
 }
 
 // ledgerCharge is what this waiter contributes to queue.outstanding: its
@@ -420,46 +465,23 @@ func (w *admitWaiter) discounted() bool {
 	return w != nil && w.ledgerCharge() < w.reserve
 }
 
-// rederiveLedgerLocked recomputes the queue's ledger from its waiters: the sum
-// of ledgerCharge() over every granted && accounted waiter, and the count of
-// them. queue.mu must be held.
-//
-// It is the ONE writer of queue.outstanding / queue.outstandingJobs, called
-// after every grant and every release. Those fields are therefore a re-derived
-// CACHE of the waiter set -- `available = ceiling - Σleases` derived from the
-// leases themselves (design §2) -- never a running total mutated in two places.
-// A grant that flips a waiter to granted && accounted, or a release that removes
-// it (and marks it admitReleased), changes exactly one term of this sum, so the
-// derived figure equals what the old `+=` / `-=` counter produced for any real
-// waiter set; what changes is only that nothing can now set the scalar out of
-// step with the waiters it is supposed to describe.
-//
-// The scope-id keying the design names IS the waiter set: enqueueAdmitInternal
-// refuses a queued/rejected duplicate scope id and re-anchors a granted one in place
-// (see leaseByScopeIDLocked), so at most one non-released waiter carries any scope id.
-// A separate per-queue map keyed by scope id would
-// be a second copy of that fact to keep in sync -- the double-mutated state §2
-// exists to remove -- and scope-less `confine-reserve` waiters (scopeID == "")
-// have no key at all, so the walk over waiters is the honest ledger here.
-//
-// S5. It re-derives BOTH ledger resources in the one walk: outstanding (RAM, via
-// ledgerCharge) and cpu (Σ lease cores). Both are PER-SLICE caches the caller stores
-// on the queue (queue.outstanding and queue.cpuOutstanding); CPU is gated per slice
-// on the one-slice (aira.slice) assertion (D1). jobs counts either resource's
-// granted && accounted waiters (they are the same set).
+// rederiveLedgerLocked recomputes the queue's ledger caches from its waiters.
+// queue.mu must be held.
 func rederiveLedgerLocked(queue *sliceQueue) (outstanding int64, cpu int64, vram int64, jobs int) {
-	var pinnedTotal int64
+	supervisorJobs := 0
 	for _, waiter := range queue.waiters {
 		if waiter == nil || waiter.state != admitGranted || !waiter.accounted {
 			continue
 		}
 		outstanding += waiter.ledgerCharge()
-		pinnedTotal = addClamp(pinnedTotal, waiter.reserve)
 		cpu = addClamp(cpu, waiter.cpu)
-		vram = addClamp(vram, waiter.vram) // AIRA-268: third ledger resource
+		vram = addClamp(vram, waiter.vram)
 		jobs++
+		if !waiter.isSubReservation() {
+			supervisorJobs++
+		}
 	}
-	queue.pinnedTotal = pinnedTotal
+	queue.supervisorJobs = supervisorJobs
 	return outstanding, cpu, vram, jobs
 }
 
@@ -483,60 +505,42 @@ func (w *admitWaiter) isSubReservation() bool {
 	return w != nil && w.parentScopeID != ""
 }
 
-// admitOrderLocked is THE admission evaluation order (AIRA-309, AIRA-340),
-// derived on every call and never stored. With no session marks:
-//
-//  1. pushed waiters (`aira confine --front`), LATEST push first (descending
-//     pushSeq);
-//  2. `--priority high` waiters, in ENQUEUE order (FIFO, not latest-first: with
-//     latest-first a box where every session marks its jobs high would degrade
-//     to newest-first and starve the older ones);
-//  3. every other queued waiter, in enqueue order.
-//
-// Session marks (AIRA-381) split 2 and 3 by tier, below.
-//
-// Enqueue order is the order queue.waiters already holds; queue.waiters itself
-// is never reordered. queue.mu must be held.
-//
-// It has three readers and must stay their only source, or the client's "queue
-// position N of M" line, the queued-ahead total and the `aira top` row order
-// would describe a queue the evaluator does not run: the evaluator, and
-// admitSliceSnapshotFor (position, queued-ahead bytes, queuedEntries), which
-// feeds the AIRA-308 rows. (The small-job lane reads it too, for both its
-// candidates and its reference waiter.)
-//
-// AIRA-381. The session tier is the PRIMARY key below the push, and the job's
-// `--priority high` a sub-level inside each tier: pushed; HIGH session
-// job-high, HIGH normal; MEDIUM job-high, MEDIUM normal; LOW job-high, LOW
-// normal; enqueue order inside each bucket. tiers is the table the caller
-// loaded (nil or empty: every unpushed waiter is MEDIUM, which is exactly the
-// pre-381 `pushed, high, rest`). Untiered waiters are MEDIUM (waiterTier).
-// fairShareOwner extracts the attested session owner from w.scopeID exclusively
-// via runner.ParseConfineScopeID (never unattested w.owner, preserving AIRA-381
-// I6). Sub-reservations, scope-less waiters, and ownerless scope IDs return "".
+// fairShareOwner extracts the attested session owner from canonical scope IDs
+// (w.scopeID or, for sub-reservations without an owner tail, w.parentScopeID),
+// never reading unattested w.owner (preserving AIRA-381 I6).
 func fairShareOwner(w *admitWaiter) string {
-	if w == nil || w.isSubReservation() || w.scopeID == "" {
+	if w == nil {
 		return ""
 	}
-	_, _, _, owner, ok := runner.ParseConfineScopeID(w.scopeID)
-	if !ok {
-		return ""
+	if _, _, owner, ok := w.scopeMeta(); ok && owner != "" {
+		return owner
 	}
-	return owner
+	if w.isSubReservation() {
+		return w.parentOwner()
+	}
+	return ""
 }
 
+// admitOrderLocked computes the admission evaluation order:
+//  1. pushed waiters (`--front`), latest push first;
+//  2. session tier (HIGH > MEDIUM > LOW) x job priority (`--priority high` > normal),
+//     fair-share ordered by active owner weight (including worker sub-reservations
+//     and booked CPU cores) so incumbent sessions cannot starve newcomers.
 func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier) []*admitWaiter {
 	var pushed []*admitWaiter
-	// buckets[2*rank + 0] is the tier's job-high waiters, [2*rank + 1] its normal.
 	var buckets [6][]*admitWaiter
-	activeJobs := map[string]int{}
+	activeWeight := map[string]int{}
 	for _, waiter := range queue.waiters {
 		if waiter == nil {
 			continue
 		}
-		if waiter.state == admitGranted && waiter.accounted && !waiter.isSubReservation() {
+		if waiter.state == admitGranted && waiter.accounted {
 			if owner := fairShareOwner(waiter); owner != "" {
-				activeJobs[owner]++
+				weight := int(waiter.cpu)
+				if weight < 1 {
+					weight = 1
+				}
+				activeWeight[owner] += weight
 			}
 			continue
 		}
@@ -555,7 +559,7 @@ func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier) []*admitW
 	}
 	sortPushedLatestFirst(pushed)
 	for _, bucket := range buckets {
-		sortBucketFairShare(bucket, activeJobs)
+		sortBucketFairShare(bucket, activeWeight)
 		pushed = append(pushed, bucket...)
 	}
 	return pushed
@@ -567,7 +571,7 @@ type fairShareKey struct {
 	firstOwnerSeq int64
 }
 
-func sortBucketFairShare(bucket []*admitWaiter, activeJobs map[string]int) {
+func sortBucketFairShare(bucket []*admitWaiter, activeWeight map[string]int) {
 	if len(bucket) <= 1 {
 		return
 	}
@@ -589,40 +593,49 @@ func sortBucketFairShare(bucket []*admitWaiter, activeJobs map[string]int) {
 		queuedByOwner[owner] = k + 1
 		keys[i] = fairShareKey{
 			waiter:        waiter,
-			round:         activeJobs[owner] + k,
+			round:         activeWeight[owner] + k,
 			firstOwnerSeq: firstSeq,
 		}
 	}
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && fairShareKeyLess(keys[j], keys[j-1]); j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
+	slices.SortFunc(keys, func(a, b fairShareKey) int {
+		if a.round != b.round {
+			if a.round < b.round {
+				return -1
+			}
+			return 1
 		}
-	}
+		if a.firstOwnerSeq != b.firstOwnerSeq {
+			if a.firstOwnerSeq < b.firstOwnerSeq {
+				return -1
+			}
+			return 1
+		}
+		if a.waiter.seq < b.waiter.seq {
+			return -1
+		}
+		if a.waiter.seq > b.waiter.seq {
+			return 1
+		}
+		return 0
+	})
 	for i, key := range keys {
 		bucket[i] = key.waiter
 	}
 }
 
-func fairShareKeyLess(a, b fairShareKey) bool {
-	if a.round != b.round {
-		return a.round < b.round
-	}
-	if a.firstOwnerSeq != b.firstOwnerSeq {
-		return a.firstOwnerSeq < b.firstOwnerSeq
-	}
-	return a.waiter.seq < b.waiter.seq
-}
-
-// sortPushedLatestFirst orders pushed waiters by descending pushSeq. pushSeq
-// values are distinct (each push takes a fresh queue.seq), so this order is
-// total; insertion sort keeps it allocation-free for the handful of pushes a
-// queue ever carries.
 func sortPushedLatestFirst(pushed []*admitWaiter) {
-	for i := 1; i < len(pushed); i++ {
-		for j := i; j > 0 && pushed[j].pushSeq > pushed[j-1].pushSeq; j-- {
-			pushed[j], pushed[j-1] = pushed[j-1], pushed[j]
-		}
+	if len(pushed) <= 1 {
+		return
 	}
+	slices.SortFunc(pushed, func(a, b *admitWaiter) int {
+		if a.pushSeq > b.pushSeq {
+			return -1
+		}
+		if a.pushSeq < b.pushSeq {
+			return 1
+		}
+		return 0
+	})
 }
 
 // admitBypassBudget is the AIRA-307 budget of a head: half its own requested
@@ -896,16 +909,11 @@ type sliceQueue struct {
 	// concurrent slices are ever introduced, CPU accounting must become machine-wide
 	// (sum across slices) — revisit then. Per-slice keeps it parallel to RAM and
 	// makes cross-slice ledger-clobber unrepresentable.
-	outstanding    int64
-	pinnedTotal    int64
-	cpuOutstanding int64
-	// AIRA-268. vramOutstanding is the Σ declared GPU-VRAM over granted leases, the
-	// third ledger resource. Like cpuOutstanding it is a re-derived cache (only
-	// rederiveLedgerLocked writes it). VRAM is machine-wide; under the one-slice
-	// (aira.slice) assertion this per-slice sum coincides with the machine-wide sum
-	// — same latent cross-slice caveat noted for cpuOutstanding above.
+	outstanding     int64
+	cpuOutstanding  int64
 	vramOutstanding int64
 	outstandingJobs int
+	supervisorJobs  int
 	seq             int64
 	kick            chan struct{}
 	stop            chan struct{}
@@ -1073,6 +1081,7 @@ type admitRequest struct {
 	// it (a §6 collision flagged for the owner — the ceilings are now vestigial).
 	nonBlocking bool
 	signature   string
+	commandKey  string
 	repo        string
 	cwd         string
 	pinned      bool
@@ -1215,7 +1224,7 @@ func (s *Server) admitSliceHeadroom(jobs int) int64 {
 
 func (s *Server) admitOutstandingJobs(path string) int {
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
 		return 0
@@ -1234,6 +1243,7 @@ func (s *Server) admitOutstandingJobs(path string) int {
 type admitSnapshot struct {
 	outstanding     int64
 	outstandingJobs int
+	supervisorJobs  int
 	queued          int
 	phase           string
 	present         bool
@@ -1495,35 +1505,14 @@ func (s *Server) admitSliceSnapshot(path string) admitSnapshot {
 // tiers is the session table the caller loaded (AIRA-381), so the rows,
 // position and queued-ahead total follow the order the evaluator runs.
 func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]sessionTier) admitSnapshot {
-	// With the duty cycle off a freeze may be actively blocking this queue, so
-	// reporting "idle" would state the opposite of the truth.
 	phase := admitFreezeIdle.String()
 	if s.admitFreezeMaxHold <= 0 {
 		phase = "disabled"
 	}
-	var memCurrent, memMaximum, memReclaimable, memEffectiveMax int64
-	var memOK bool
-	if s.smallLaneOn() {
-		memCurrent, memMaximum, memReclaimable, memOK, _ = s.memoryReader()(path)
-		if memOK {
-			memEffectiveMax = s.admitEffectiveMaximum(path, memMaximum)
-		}
-	}
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
-		// An absent queue positively establishes that nothing is WAITING and that
-		// there is no exclusive holder — the diagnostics half (queued/phase) is a
-		// genuine idle zero and callers render it as such. But it says NOTHING
-		// about the granted LEDGER: admitQueueForLocked reads a queue that holds
-		// nothing connection-held as absent, so an absent queue is exactly "the
-		// ledger was never built or holds nothing". present stays false here precisely so a caller
-		// reports the granted pair unevaluated rather than as a fabricated empty
-		// slice (AIRA-220). CeilingBytes is an independent memory read and is
-		// unaffected. The lane's configuration is published here too (AIRA-350),
-		// so `confine --list` shows the lane before the first admission; S and
-		// J_s stay absent, and the caller renders them unevaluated.
 		snapshot := admitSnapshot{phase: phase}
 		if s.smallLaneOn() {
 			snapshot.laneOn, snapshot.laneCapacity, snapshot.laneJobMax = true, s.smallLaneCap, s.smallLaneJobMax
@@ -1531,30 +1520,31 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		return snapshot
 	}
 	queue.mu.Lock()
+	if len(queue.waiters) == 0 {
+		queue.mu.Unlock()
+		s.admitRegistryMu.Unlock()
+		snapshot := admitSnapshot{phase: phase}
+		if s.smallLaneOn() {
+			snapshot.laneOn, snapshot.laneCapacity, snapshot.laneJobMax = true, s.smallLaneCap, s.smallLaneJobMax
+		}
+		return snapshot
+	}
 	snapshot := admitSnapshot{
-		outstanding: queue.outstanding, outstandingJobs: queue.outstandingJobs, cpuOutstanding: queue.cpuOutstanding,
-		phase: phase, present: true,
+		outstanding: queue.outstanding, outstandingJobs: queue.outstandingJobs,
+		cpuOutstanding: queue.cpuOutstanding,
+		phase:          phase, present: true,
 		scopeReserves:   make(map[string]int64, len(queue.waiters)),
 		scopePins:       map[string]int64{},
-		vramOutstanding: queue.vramOutstanding, // AIRA-269: the re-derived VRAM ledger total
+		vramOutstanding: queue.vramOutstanding,
 		scopeVRAM:       make(map[string]int64, len(queue.waiters)),
 		scopeSmall:      map[string]bool{},
 	}
-	// ONE reading of the clock for the whole walk (AIRA-108): ages taken per-row
-	// would drift across a long waiter list, so two rows could report an ordering
-	// the queue never had.
 	now := s.admitNowTime()
-	// S11. The freeze state at this same instant — part of the GrantedEstablished bit.
 	snapshot.restartFrozen = s.restartFrozenAt(now)
-	// AIRA-350, diagnosis only: the lane's occupancy from the same walk the
-	// evaluator derives it with, never a stored counter.
 	if s.smallLaneOn() {
 		occ := smallLeasesLocked(queue, s.smallLaneJobMax, now)
 		snapshot.laneOn, snapshot.laneCapacity, snapshot.laneJobMax = true, s.smallLaneCap, s.smallLaneJobMax
 		snapshot.laneUsed, snapshot.laneJobs = occ.booked, occ.jobs
-		if !snapshot.restartFrozen && memOK {
-			snapshot.laneEffectiveCapacity = s.liveFastLaneEffectiveCapLocked(queue, memCurrent, memEffectiveMax, memReclaimable, occ, tiers)
-		}
 	}
 	queuedBytes := int64(0)
 	// AIRA-309. The QUEUED half is walked in EVALUATION order (admitOrderLocked),
@@ -1612,6 +1602,9 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// classifying on the wrong fact.
 		if waiter.state != admitGranted || !waiter.accounted {
 			continue
+		}
+		if !waiter.isSubReservation() {
+			snapshot.supervisorJobs++
 		}
 		// These three sum ledgerCharge(), the same quantity the ledger itself
 		// carries. They must move with queue.outstanding or residualBytes() -- a
@@ -1719,8 +1712,8 @@ func (s *Server) admitQueueDiagnostics(path string) (queued int, phase string) {
 	return snapshot.queued, snapshot.phase
 }
 
-func (s *Server) admitCeiling(path string, maximum int64) int64 {
-	return subtractFloor(maximum, s.admitSliceHeadroom(s.admitOutstandingJobs(path)+1))
+func (s *Server) admitCeiling(_ string, maximum int64) int64 {
+	return subtractFloor(maximum, s.admitSliceHeadroom(1))
 }
 
 func (s *Server) readAdmitPeakStats(request admitRequest) (runner.PeakRSSStats, bool, error) {
@@ -2033,19 +2026,20 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		s.writeAdmitError(conn, CodeBusy, CodeBusy+": too many concurrent admission requests")
 		return
 	}
-	defer s.releaseAdmitSlot()
+	slotReleased := false
+	releaseSlot := func() {
+		if !slotReleased {
+			slotReleased = true
+			s.releaseAdmitSlot()
+		}
+	}
+	defer releaseSlot()
 
 	request, err := validateAdmitArgs(args, admitWaitCeilingMs)
 	if err != nil {
-		// The code is carried BY the error, not hardcoded here: a wait-ceiling
-		// refusal must reach the client as CodeAdmitWaitTooLong, which the runner
-		// treats as terminal. Sending it as CodeProtocol would make the runner fall
-		// through to the flock fallback and launch the job outside the ledger.
 		s.writeAdmitError(conn, admitErrorCode(err), err.Error())
 		return
 	}
-	// AIRA-385 / AIRA-386: single PeakRSSStats lookup shared by resolveAdmitCPU,
-	// resolveAdmitReserve, and fast-lane classification.
 	s.populateAdmitPeakStats(&request)
 	request.cpu = s.resolveAdmitCPU(request, request.stats)
 	if request.cpu > s.cpuCeiling() {
@@ -2054,18 +2048,15 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		})
 		return
 	}
-	// AIRA-268. VRAM enqueue refusals, synchronous like cpu-too-large — decided
-	// HERE, before the request is ever queued, with the ceiling seam (a one-shot
-	// nvidia-smi read, OFF queue.mu; ~50 ms once per GPU job). A vram==0 request
-	// skips this entirely and its wire/behaviour are unchanged.
 	if request.vram > 0 {
 		s.vramEverRequested.Store(true)
-		s.vramSampleOnce() // bootstrap a fresh reading so the first job evaluates immediately
 		snap := s.vramCurrent()
 		if !snap.evaluated {
-			// The GPU could not be read: refuse up front rather than queue a job that
-			// would HOLD forever with no ceiling to fit against. Never fabricate a 0
-			// or infinite ceiling (the honesty rule).
+			// Bootstrap once synchronously only when no fresh snapshot exists.
+			s.vramSampleOnce()
+			snap = s.vramCurrent()
+		}
+		if !snap.evaluated {
 			s.writeAdmitRejection(conn, CodeAdmitVRAMUnavailable, admitRejection{Basis: "reject:vram-unavailable"})
 			return
 		}
@@ -2137,9 +2128,10 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		s.writeAdmitFailClosed(conn, request.exclusive, reason)
 		return
 	}
-	jobs := s.admitOutstandingJobs(path)
-	headroom := s.admitSliceHeadroom(jobs + 1)
-	ceiling := subtractFloor(maximum, headroom)
+	// Gate terminal CodeAdmitTooLarge and SliceFittedReserve on empty-slice
+	// headroom(1), never headroom(outstandingJobs+1), so concurrency cannot turn
+	// a valid job into a terminal refusal.
+	ceiling := subtractFloor(maximum, s.admitSliceHeadroom(1))
 	reserve, basis := s.resolveAdmitReserve(request, ceiling)
 	if reserve > ceiling {
 		s.writeAdmitRejection(conn, CodeAdmitTooLarge, admitRejection{Required: reserve, Ceiling: ceiling, Basis: basis})
@@ -2281,10 +2273,12 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		return
 	}
 	grant := AdmitResponse{State: waiter.outcome, Reason: waiter.reason, WaitedMS: waiter.waitedMS, Reserve: waiter.reserve, Cpu: waiter.cpu, Basis: waiter.basis}
-	// AIRA-324. The booking is echoed only for a DISCOUNTED grant (see
-	// admitGrantCharge), so every other grant's frame carries no charge.
 	grant.Charge = admitGrantCharge(waiter)
 	queue.mu.Unlock()
+
+	// Release the admission-negotiation slot immediately upon grant (matching
+	// workerAdmitConnection) so long-running leases never consume admitSlots.
+	releaseSlot()
 
 	if strings.HasPrefix(request.signature, runner.AitestParentSignaturePrefix) && request.cwd != "" {
 		grant.LearnedWorkerOverheadBytes = s.resolveLearnedWorkerOverhead(request.repo, request.cwd)
@@ -2374,6 +2368,7 @@ func newEstablishedWaiter(seq, reserve, cpu int64, basis string, request admitRe
 		scopeID: request.scopeID, name: request.name, owner: request.owner,
 		signature:     boundedAdmitSignature(request.signature),
 		parentScopeID: request.parentScopeID,
+		fastClass:     fastNone,
 	}
 }
 
@@ -2444,11 +2439,28 @@ func (s *Server) admitQueueLocked(path string) (*sliceQueue, error) {
 	return queue, nil
 }
 
-// liveAdmitQueueLocked returns the admission queue while it holds a waiter or
-// lease, else nil. admitRegistryMu must be held; queue.mu is taken briefly.
-// A drained queue reads as ABSENT on purpose: before AIRA-228 an emptied queue
-// was deleted, and every reader (AIRA-220's `present` bit, the CI dump, the OOM
-// steer, the management verbs) answers exactly as it did then.
+// admitQueueEntryLocked returns the admission queue serving path without
+// taking queue.mu, avoiding double-locking when the caller will lock queue.mu
+// itself. admitRegistryMu must be held.
+func (s *Server) admitQueueEntryLocked(path string) *sliceQueue {
+	queue := s.admitQueue
+	if queue == nil || queue.path != path {
+		return nil
+	}
+	return queue
+}
+
+// kickAdmitQueue wakes the admission evaluator if a queue exists. Safe to call
+// from off-lock samplers (sliceceiling, vram, session_tiers).
+func (s *Server) kickAdmitQueue() {
+	s.admitRegistryMu.Lock()
+	queue := s.admitQueue
+	s.admitRegistryMu.Unlock()
+	if queue != nil {
+		queue.signal()
+	}
+}
+
 func (s *Server) liveAdmitQueueLocked() *sliceQueue {
 	queue := s.admitQueue
 	if queue == nil {
@@ -2463,14 +2475,31 @@ func (s *Server) liveAdmitQueueLocked() *sliceQueue {
 	return queue
 }
 
-// admitQueueForLocked is liveAdmitQueueLocked for a reader that names a slice:
-// nil unless the live queue serves exactly that path. admitRegistryMu must be held.
 func (s *Server) admitQueueForLocked(path string) *sliceQueue {
 	queue := s.liveAdmitQueueLocked()
 	if queue == nil || queue.path != path {
 		return nil
 	}
 	return queue
+}
+
+func queuedCountLocked(queue *sliceQueue) int {
+	n := 0
+	for _, w := range queue.waiters {
+		if w != nil && w.state == admitQueued {
+			n++
+		}
+	}
+	return n
+}
+
+func hasQueuedWaitersLocked(queue *sliceQueue) bool {
+	for _, w := range queue.waiters {
+		if w != nil && w.state == admitQueued {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) enqueueResolvedConfineAdmit(path string, reserve int64, basis string, maximum int64, request admitRequest) (*sliceQueue, *admitWaiter, string, error) {
@@ -2633,24 +2662,14 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 			return queue, waiter, "", nil
 		}
 	}
-	if len(queue.waiters) >= admitMaxWaiters {
+	// Separate maxQueued from maxGranted: admitMaxWaiters bounds only queued
+	// waiters so active granted leases/workers never block new jobs from queuing.
+	if queuedCountLocked(queue) >= admitMaxWaiters {
 		return nil, nil, CodeBusy, fmt.Errorf("%s: too many admission waiters for slice", CodeBusy)
 	}
-	if enforceCeiling && reserve > subtractFloor(maximum, s.admitSliceHeadroom(queue.outstandingJobs+1)) {
+	if enforceCeiling && reserve > subtractFloor(maximum, s.admitSliceHeadroom(1)) {
 		return nil, nil, CodeAdmitTooLarge, fmt.Errorf("%s: required reserve exceeds cap minus headroom", CodeAdmitTooLarge)
 	}
-	// AIRA-101. At most ONE exclusive waiter per slice, refused here under
-	// queue.mu so the check is race-free beside the duplicate-scope-id check
-	// above.
-	//
-	// This makes "fairness among multiple simultaneous exclusive requesters"
-	// unrepresentable rather than something to arbitrate. Without it, exclusive
-	// requesters chain — a second becomes the drain head the instant the first
-	// releases — and ordinary waiters on the slice starve indefinitely.
-	//
-	// exclusiveActive() and NOT `state != admitReleased`: see its doc comment. A
-	// rejected-but-not-yet-removed waiter matching here would refuse every future
-	// exclusive request on this slice until a daemon restart.
 	if request.exclusive {
 		for _, existing := range queue.waiters {
 			if existing.exclusiveActive() {
@@ -2664,15 +2683,9 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 		return nil, nil, CodeProtocol, fmt.Errorf("%s: admission arrival sequence overflow", CodeProtocol)
 	}
 	queue.seq++
-	// AIRA-324. The booking is decided HERE, once, and frozen on the waiter: the
-	// mode and factor are fixed for the daemon's lifetime, so this is also the
-	// booking at grant. Off and observe give charge 0 (the booking is reserve).
-	charge := bookingField(s.pinChargeFor(request.discountable, reserve), reserve)
+	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
 	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, laneKind: laneKindOf(request.signature)}
 	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, request.stats)
-	// Anchor the fresh lease to its connection through the same helper a re-declare
-	// uses, so the anchor identity is set uniformly. The connection's EOF release
-	// compares its own conn against this anchor.
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 	queue.waiters = append(queue.waiters, waiter)
 	queue.signal()
@@ -2680,8 +2693,6 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 }
 
 func (q *sliceQueue) runEvaluator() {
-	// Closed on exit so a caller can establish this goroutine is GONE, not merely
-	// asked to stop. See sliceQueue.stopped.
 	defer func() {
 		if q.stopped != nil {
 			close(q.stopped)
@@ -2690,15 +2701,12 @@ func (q *sliceQueue) runEvaluator() {
 	ticker := time.NewTicker(q.poll)
 	defer ticker.Stop()
 	for {
-		// AIRA-228. The queue outlives its population, so it polls only while it
-		// holds someone: while it is empty the loop selects on a nil channel, and
-		// an idle daemon takes no poll wakeups (since Go 1.23 a ticker is in the
-		// timer heap only while a receiver blocks on its channel), as when an
-		// empty queue had no evaluator at all. Every insertion signals kick, which
-		// brings the loop back here to poll again.
+		// Park the 250ms ticker whenever 0 waiters are queued (even while
+		// leases are actively granted); re-evaluation wakes immediately on
+		// enqueue, release, sliceceiling, vram, or session_tiers signals.
 		var tick <-chan time.Time
 		q.mu.Lock()
-		if len(q.waiters) != 0 {
+		if hasQueuedWaitersLocked(q) {
 			tick = ticker.C
 		}
 		q.mu.Unlock()
@@ -2709,7 +2717,7 @@ func (q *sliceQueue) runEvaluator() {
 		case <-q.kick:
 			q.server.evaluateAdmitQueue(q)
 		case <-tick:
-			q.signal()
+			q.server.evaluateAdmitQueue(q)
 		case <-q.stop:
 			return
 		}
@@ -2723,148 +2731,111 @@ func (q *sliceQueue) signal() {
 	}
 }
 
-func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
-	// Production has exactly one caller: this queue's runEvaluator goroutine, the
-	// single writer of queue state; other goroutines read it only under queue.mu.
-	// S14 deleted the periodic cgroup scan that used to run here — emptiness is now
-	// derived from the signed ledger (sliceProvablyEmpty), so a pass touches only
-	// queue state.
-	queue.mu.Lock()
-	defer queue.mu.Unlock()
-	// AIRA-381. The session tiers, loaded ONCE for the whole pass: the lane
-	// and the walk below order by the same table.
-	tiers := tierTable(s.tiers.Load())
-	// AIRA-228. The clock is read UNDER queue.mu: the queue outlives its
-	// population, so a pass that read it first and then waited for the lock
-	// could arm a population that arrived meanwhile with a pre-drain instant,
-	// and its fairness hold would read as already elapsed.
-	now := s.admitNowTime()
-	// AIRA-247. A tripped slice admits NOTHING: reject every queued waiter and
-	// return before the ceiling read, since no ceiling could let one through.
-	// Rejecting a QUEUED waiter is ledger-neutral — only granted && accounted
-	// waiters charge the ledger (rederiveLedgerLocked), so this removes no charge
-	// and leaves the running jobs (torn down by the sweep) to release on their own
-	// connection close. This is the single-writer evaluator, so the state writes
-	// here need no extra synchronisation beyond queue.mu. A newly enqueued waiter
-	// re-signals the queue and is rejected on the next pass; the latch lives on
-	// the one queue, which outlives the population the sweep empties.
-	if queue.failfastTripped {
-		for _, waiter := range queue.waiters {
-			if waiter.state != admitQueued {
-				continue
-			}
-			waiter.state = admitRejected
-			waiter.outcome = admitOutcomeFailfast
-			waiter.waitedMS = elapsedMilliseconds(waiter.enqueued, now)
-			close(waiter.grantedCh)
+func rejectFailfastQueuedLocked(queue *sliceQueue, now time.Time) {
+	for _, waiter := range queue.waiters {
+		if waiter == nil || waiter.state != admitQueued {
+			continue
 		}
+		waiter.state = admitRejected
+		waiter.outcome = admitOutcomeFailfast
+		waiter.waitedMS = elapsedMilliseconds(waiter.enqueued, now)
+		close(waiter.grantedCh)
+	}
+}
+
+// waiterContendsWithHead reports whether a waiter behind `head` actually
+// competes for any resource blocking `head`: a VRAM-only head only holds VRAM
+// waiters, and a CPU-only head does not hold cpu==0 I/O waiters.
+func waiterContendsWithHead(waiter *admitWaiter, headNeedsRAM, headNeedsCPU, headNeedsVRAM bool) bool {
+	if headNeedsRAM && waiter.ledgerCharge() > 0 {
+		return true
+	}
+	if headNeedsCPU && waiter.cpu > 0 {
+		return true
+	}
+	if headNeedsVRAM && waiter.vram > 0 {
+		return true
+	}
+	return false
+}
+
+func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
+	// Fast pre-check under lock: handle failfast without cgroupfs I/O and skip
+	// reading slice memory altogether when 0 waiters are queued.
+	queue.mu.Lock()
+	if queue.failfastTripped {
+		rejectFailfastQueuedLocked(queue, s.admitNowTime())
+		queue.mu.Unlock()
 		return
 	}
-	// AIRA-350/370. The wait diagnoses describe THIS pass: cleared on every queued
-	// waiter, then rewritten by the lane pre-pass (laneWait), the head rule
-	// (heldByHead) and the walk's refusals (blocked). Cleared BEFORE the slice
-	// read, so a pass that cannot read the slice leaves every waiter unevaluated
-	// rather than showing the previous pass's reason as current. Diagnosis only.
+	if !hasQueuedWaitersLocked(queue) {
+		_ = s.admitNowTime()
+		queue.freezeHolderSeq = 0
+		queue.mu.Unlock()
+		return
+	}
+	queuePath := queue.path
+	queue.mu.Unlock()
+
+	// Read slice memory OUTSIDE queue.mu so cgroupfs syscalls never stall
+	// concurrent enqueue/release/snapshot operations.
+	current, maximum, reclaimable, memOK, _ := s.memoryReader()(queuePath)
+
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	tiers := tierTable(s.tiers.Load())
+	now := s.admitNowTime()
+	if queue.failfastTripped {
+		rejectFailfastQueuedLocked(queue, now)
+		return
+	}
 	for _, waiter := range queue.waiters {
 		if waiter != nil && waiter.state == admitQueued {
 			waiter.laneWait, waiter.heldByHead, waiter.blocked = "", false, 0
 		}
 	}
-	readMemory := s.memoryReader()
-	current, maximum, reclaimable, ok, _ := readMemory(queue.path)
-	if !ok {
-		// Fail CLOSED: without a slice-memory read the ceiling cannot be
-		// established, so granting queued waiters would be uncounted (no
-		// outstanding/outstandingJobs) and abandon the Σ(reserve) ≤ cap-headroom
-		// invariant — re-opening the slice-cap random-victim OOM this design
-		// prevents. Leave the waiters queued; the poll ticker re-evaluates when
-		// the read recovers, and each waiter's own maxWait deadline still fires
-		// (timeoutAdmitWaiter → E_ADMIT_SATURATED) if it never does.
+	if !memOK {
 		return
 	}
-	// AIRA-59 duty cycle. Deliberately placed AFTER the fail-closed slice-read
-	// return above, so a transient unreadable-slice pass can never advance or
-	// restart a phase — a blip must not hand anyone a fresh exclusive window.
 	maxHold := s.admitFreezeMaxHold
-	// Derived, not stored. Uses pass-start `now`, the same instant the arm below
-	// uses.
 	phase := admitFreezePhaseAt(queue.freezeArmedAt, now, maxHold)
 	if maxHold > 0 && phase == admitFreezeIdle && !queue.freezeArmedAt.IsZero() {
-		// The hold is over: this is the TIME BACKSTOP (AIRA-307 §3.5). Clearing
-		// the anchor and treating THIS pass as a yield makes the first pass at or
-		// after armed+maxHold exactly ONE backfilling pass, in which every waiter
-		// behind an UNPUSHED head that fits is granted regardless of the head's
-		// budget. It is a single pass, never a window: the maxHold-long yield that
-		// used to follow a hold refilled the slice from the backlog and starved the
-		// heads on 2026-10-12. Grants are only ever made by an evaluator pass, so a
-		// hold that elapsed entirely between passes still yields this one pass
-		// before the next arm — "at least one backfilling pass per hold", which is
-		// what actually admits waiters, rather than wall time spent nominally
-		// yielding. The next pass whose budget withholds a fitting grant re-arms
-		// from idle.
 		queue.freezeArmedAt = time.Time{}
 		phase = admitFreezeYield
 	}
-	// S14: the drain head no longer needs an abort path. Emptiness is ledger-
-	// derived and always readable under queue.mu, so a drain converges as leases
-	// release (sliceProvablyEmpty) and is otherwise ended by the waiter's own
-	// max_wait or connection close — there is no "unreadable slice" case left to
-	// stall it.
 	gate := exclusiveGateLocked(queue)
-	// AIRA-103. The one place the pressure throttle actually gates admission.
-	// Hoisted out of the waiter loop: it is a per-pass fact, and a pure leaf-lock
-	// lookup that must not be repeated per waiter while queue.mu is held.
-	// DELIBERATELY not applied to the ceiling admitConnection computes from the
-	// same file: that one decides the TERMINAL E_ADMIT_TOO_LARGE and sizes a
-	// job's own hard scope cap, so a job too large for the throttled ceiling must
-	// WAIT here rather than be refused there.
-	// S4 (D4): the AIRA-103/106 pressure ceiling is MemAvailable-aware and part of
-	// the DEV system-aware gate ONLY. CI (ci-shim / advisory) is ledger-only —
-	// nothing runs outside the container, so the container memory.max IS the
-	// ceiling; there is no slice pressure to throttle against and the sampler does
-	// not run. Mode-gating it here (rather than relying on the shim snapshot being
-	// inert) is the explicit seam the "dev skips the system-RAM check" mutation
-	// flips.
 	effectiveMaximum := maximum
 	if !s.shimMode() {
 		effectiveMaximum = s.admitEffectiveMaximum(queue.path, maximum)
 	}
-	// AIRA-307/309. head is the queue's protected waiter for THIS pass, derived
-	// fresh every pass and never stored: the first waiter in admitOrderLocked order
-	// that the exclusivity gate lets through, that is job-level work (not a
-	// sub-reservation), that is refused on capacity, and that could fit an EMPTY
-	// slice at the current ceilings (admitCouldFitBesideLocked at zero occupancy). Every later
-	// job-level waiter is judged against it below.
-	var head *admitWaiter
-	// S11 restart freeze (design §4): a per-pass fact like `phase`. While active, NO
-	// NEW admission is granted — survivors must re-declare (re-anchor / establish) their
-	// leases before a new admission can take space they are about to re-claim. Re-declares
-	// do NOT come through here: they SET/establish directly under queue.mu in
-	// enqueueAdmitInternal, so they are never frozen (Invariant 6).
 	restartFrozen := s.restartFrozenAt(now)
-	// AIRA-370, diagnosis only: whether this pass's RAM ceiling is cut below the
-	// slice's memory.max (always false in ci-shim mode, where effectiveMaximum is
-	// maximum).
 	ceilingCut := effectiveMaximum < maximum
-	// AIRA-350. The small-job lane's grant-only pre-pass (small_lane.go), before
-	// today's walk and after every per-pass fact it reads is derived. Skipped
-	// during the restart freeze, as every new admission is; a no-op while the
-	// lane is off, so the walk below is then exactly today's.
+
+	// Compute the evaluation order ONCE per pass and share it between the fast
+	// pre-pass and the main walk.
+	order := admitOrderLocked(queue, tiers)
 	if !restartFrozen {
-		s.smallLanePassLocked(queue, gate, current, effectiveMaximum, reclaimable, now, tiers)
+		s.smallLanePassLocked(queue, order, gate, current, effectiveMaximum, reclaimable, now)
 	}
-	// AIRA-149. Still-queued waiters already examined in THIS pass, i.e.
-	// genuinely AHEAD of any waiter reached later in it. Diagnosis only.
+
+	ramRamp, vramRamp := queueRampLocked(queue, now)
+	cpuCeiling := s.cpuCeiling()
+
+	var head *admitWaiter
+	var headNeedsRAM, headNeedsCPU, headNeedsVRAM bool
 	queuedAhead := 0
-	for _, waiter := range admitOrderLocked(queue, tiers) {
+	for _, waiter := range order {
+		if waiter.state != admitQueued {
+			continue
+		}
 		if restartFrozen {
 			waiter.waited = true
-			waiter.blocked = admitBlockedRestartFreeze // AIRA-370 diagnosis
+			waiter.blocked = admitBlockedRestartFreeze
 			continue
 		}
 		if gate.blocks(queue, waiter) {
 			waiter.waited = true
-			waiter.blocked = admitBlockedExclusive // AIRA-370 diagnosis
+			waiter.blocked = admitBlockedExclusive
 			if gate.draining != nil && waiter == gate.draining {
 				waiter.joinContentionLocked(soloReadingLocked(queue, queuedAhead))
 			} else {
@@ -2873,132 +2844,59 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 			queuedAhead++
 			continue
 		}
-		walkMax := effectiveMaximum
-		walkCPUCeiling := s.cpuCeiling()
-		if s.smallLaneOn() && !waiter.isSubReservation() && !s.laneEligibleLocked(waiter) {
-			fastOcc := smallLeasesLocked(queue, s.smallLaneJobMax, now)
-			nonFastEmpty := subtractJobCount(queue.outstandingJobs, fastOcc.jobs) == 0
-			if !(nonFastEmpty && head == nil) {
-				fastRAMFloor := min(s.smallLaneCap, effectiveMaximum/8)
-				fastCPUFloor := min(fastFloorMaxCPU, walkCPUCeiling/4)
-				walkMax = subtractFloor(effectiveMaximum, subtractFloor(fastRAMFloor, fastOcc.booked))
-				walkCPUCeiling = subtractFloor(walkCPUCeiling, subtractFloor(fastCPUFloor, fastOcc.cpu))
-			}
-		}
-		fit := s.admitFitWithCeilingsLocked(queue, waiter, current, walkMax, reclaimable, walkCPUCeiling)
-		available, physicalFree, ramFits := fit.available, fit.physicalFree, fit.ramFits
+		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, vramRamp, cpuCeiling)
+		available, ramFits := fit.available, fit.ramFits
 		fits := fit.all()
-		blocked := fit.refused(ceilingCut)
-		if !fits && (walkMax < effectiveMaximum || walkCPUCeiling < s.cpuCeiling()) {
-			fullFit := s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable)
-			if (!fit.ramFits && fullFit.ramFits) || (!fit.cpuFits && fullFit.cpuFits) {
-				blocked |= admitBlockedFastFloor
-			}
-		}
-		waiter.blocked = blocked // AIRA-370 diagnosis; zero when it fits
-		// AIRA-307/309. The head's protection, applied to every LATER job-level
-		// waiter. A sub-reservation is exempt from every form of it and judged on
-		// fit alone, on exclusiveGate.blocks' drain argument: it is an admitted
-		// job's internal progress, and blocking it deadlocks a head (a running
-		// --delegate-ram suite cannot finish, so its lease never releases, so the
-		// head never fits). Its grants are not counted against the budget either.
-		//
-		//   pushed head:   the waiter waits — no budget, no backstop pass, no anchor.
-		//                  Only another push goes ahead of it (admitOrderLocked).
-		//   unpushed head: the backstop pass (phase == yield) grants on fit alone;
-		//                  otherwise a fit is granted only within the head's
-		//                  remaining budget, bypassed + reserve <= reserve/2.
+		waiter.blocked = fit.refused(ceilingCut)
+
 		budgetWithheld := false
-		protected := head != nil && !waiter.isSubReservation()
+		protected := head != nil && !waiter.isSubReservation() && waiterContendsWithHead(waiter, headNeedsRAM, headNeedsCPU, headNeedsVRAM)
 		if protected && fits {
 			switch {
 			case head.pushSeq > 0:
 				fits = false
-				waiter.heldByHead = true // AIRA-350 diagnosis
+				waiter.heldByHead = true
 			case phase == admitFreezeYield:
 			case addClamp(head.bypassed, waiter.ledgerCharge()) > admitBypassBudget(head):
 				fits = false
 				budgetWithheld = true
-				waiter.heldByHead = true // AIRA-350 diagnosis
+				waiter.heldByHead = true
 			}
 		}
 		if fits {
-			s.grantWaiterLocked(queue, waiter, physicalFree)
+			s.grantWaiterLocked(queue, waiter)
+			ramRamp = addClamp(ramRamp, waiter.ledgerCharge())
+			if waiter.vram > 0 {
+				vramRamp = addClamp(vramRamp, waiter.vram)
+			}
 			if protected {
-				// Every job-level grant past an unpushed head counts against its
-				// budget, the backstop pass's included (a pushed head grants nothing
-				// past itself, so it never reaches here).
 				head.bypassed = addClamp(head.bypassed, waiter.ledgerCharge())
 			}
 			continue
 		}
-		// Refused on capacity (RAM, CPU or VRAM short), or held behind the head.
-		//
-		// ACCEPTED GAP (S5, out of scope): noteGrantableLocked records the RAM
-		// `available` figure even for a CPU-only refusal, so a non-blocking job
-		// refused purely on CPU is rejected with E_ADMIT_SATURATED rendering the
-		// RAM-flavoured "no memory admission within the wait". Diagnosis only. A
-		// WAITING job's CPU refusal is named by waiter.blocked (AIRA-370) on the
-		// wait line, `aira top` and `confine --list --json`; the rejection payload
-		// is unchanged. The contention latch below still tells the honest truth
-		// (observed, never a fabricated solitude).
 		waiter.waited = true
-		// AIRA-149 contention latch, S5-aware. A RAM refusal (ramFits == false) is a
-		// fact about THIS slice's ledger, so it takes the honest solo reading — which
-		// may legitimately be none-observed (the residual-page case). A CPU refusal
-		// (ramFits but !cpuFits), or a waiter held behind a head, latches `observed`
-		// directly: something IS in the way by construction. soloReadingLocked is
-		// the ONLY site that may latch none-observed, and only the RAM arm may reach
-		// it — and never behind a head, which is itself queued ahead.
 		if ramFits {
 			waiter.joinContentionLocked(contentionObserved)
 		} else {
 			waiter.joinContentionLocked(soloReadingLocked(queue, queuedAhead))
 		}
-		// AIRA-324. A discounted waiter's diagnosis is stated in PIN bytes, the
-		// unit the rejection's Required carries: the largest pin whose discounted
-		// booking fits the ledger room, capped by the physical room its full pin
-		// must also fit.
-		grantable := available
-		if waiter.discounted() && !s.shimMode() {
-			grantable = largestDiscountedPin(available, s.pinChargePercent)
-			if physicalFree < grantable {
-				grantable = physicalFree
-			}
-		}
-		waiter.noteGrantableLocked(grantable)
+		waiter.noteGrantableLocked(available)
 		queuedAhead++
 		if budgetWithheld && maxHold > 0 && phase == admitFreezeIdle {
-			// The arm: one of the two anchor writes (see the struct). It fires only
-			// when the budget is actually withholding a grant that FITS, and it is
-			// guarded by idle, so an active hold cannot renew itself and a new head
-			// exhausting its own budget mid-hold cannot buy a fresh window.
 			queue.freezeArmedAt = now
 			phase = admitFreezeHold
 		}
 		if head == nil && !waiter.isSubReservation() && s.admitCouldFitBesideLocked(waiter, effectiveMaximum, laneOccupancy{}) {
-			// This waiter becomes the head. A waiter that could not fit even an
-			// EMPTY slice at the current (possibly throttled) ceilings is never a
-			// head: freezing others cannot help it, and a pushed one would otherwise
-			// wedge every session (E_ADMIT_TOO_LARGE is decided against the
-			// UNthrottled maximum, so such a job can be queued and pushed). It
-			// becomes a head again on the first pass after the ceiling recovers.
 			head = waiter
+			headNeedsRAM, headNeedsCPU, headNeedsVRAM = !fit.ramFits, !fit.cpuFits, !fit.vramFits
 			queue.freezeHolderSeq = waiter.seq
 		}
 	}
-	// Log BEFORE clearing the diagnostics holder: a hold->yield transition is
-	// exactly the moment an operator wants to see WHICH waiter was being
-	// protected, and clearing first would strip that from the one line reporting it.
 	if maxHold > 0 && phase != queue.freezeLogged {
 		s.logAdmitFreezeTransition(queue, phase, now)
 		queue.freezeLogged = phase
 	}
 	if head == nil {
-		// No waiter is protected this pass. Clear only the DIAGNOSTICS seq — the
-		// anchor deliberately survives, because clearing it here would let
-		// repeated holder-fit churn restart fresh holds, which is the same
-		// unbounded-freeze defect as re-anchoring, by another route.
 		queue.freezeHolderSeq = 0
 	}
 }
@@ -3029,131 +2927,104 @@ func (s *Server) admitReportedPhaseLocked(queue *sliceQueue, now time.Time) stri
 	return admitFreezePhaseAt(queue.freezeArmedAt, now, s.admitFreezeMaxHold).String()
 }
 
-// admitFit is one waiter's fit at one instant of a pass: each conjunct, and the
-// two RAM figures the diagnosis and the AIRA-324 grant log need.
 type admitFit struct {
-	available    int64 // the signed RAM ledger room (the AIRA-149 grantable figure)
-	physicalFree int64 // ceiling − headroom − effectiveCurrent; 0 in ci-shim mode
-	ramFits      bool
-	cpuFits      bool
-	vramFits     bool
+	available int64
+	ramFits   bool
+	cpuFits   bool
+	vramFits  bool
 }
 
 func (f admitFit) all() bool { return f.ramFits && f.cpuFits && f.vramFits }
 
-// admitFitLocked is THE fit: whether this waiter could be granted now, in every
-// resource, against the ledger as it stands (every earlier grant of this pass
-// already folded in by rederiveLedgerLocked). It is the main walk's fit, moved
-// here verbatim so that the small-job lane's pre-pass (AIRA-350) calls the same
-// function and a lane grant faces exactly the RAM ledger, physical, CPU and VRAM
-// fit of a main grant (spec T23: no lane-only copy). queue.mu must be held.
-func (s *Server) admitFitLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable int64) admitFit {
-	return s.admitFitWithCeilingsLocked(queue, waiter, current, effectiveMaximum, reclaimable, s.cpuCeiling())
+// queueRampLocked sums bookings of granted leases still within their initial
+// RAM/VRAM ramp windows. Leases with zero grantedAt (synthetic test fixtures)
+// count as ramping conservatively. queue.mu must be held.
+func queueRampLocked(queue *sliceQueue, now time.Time) (ramRamp, vramRamp int64) {
+	for _, w := range queue.waiters {
+		if w == nil || w.state != admitGranted || !w.accounted {
+			continue
+		}
+		if w.grantedAt.IsZero() || now.Sub(w.grantedAt) < admitRampWindow {
+			ramRamp = addClamp(ramRamp, w.ledgerCharge())
+		}
+		if w.vram > 0 && (w.grantedAt.IsZero() || now.Sub(w.grantedAt) < vramRampWindow) {
+			vramRamp = addClamp(vramRamp, w.vram)
+		}
+	}
+	return ramRamp, vramRamp
 }
 
-func (s *Server) admitFitWithCeilingsLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, cpuCeiling int64) admitFit {
-	jobs := addJobCountClamp(queue.outstandingJobs, 1)
-	headroom := s.admitSliceHeadroom(jobs)
-	outstanding := queue.outstanding
+// supervisorJobsLocked returns the count of non-sub-reservation granted leases.
+// Falls back to scanning waiters if a test constructed sliceQueue directly
+// without calling rederiveLedgerLocked. queue.mu must be held.
+func supervisorJobsLocked(queue *sliceQueue) int {
+	if queue.supervisorJobs > 0 || queue.outstandingJobs == 0 {
+		return queue.supervisorJobs
+	}
+	count := 0
+	found := false
+	for _, w := range queue.waiters {
+		if w != nil && w.state == admitGranted && w.accounted {
+			found = true
+			if !w.isSubReservation() {
+				count++
+			}
+		}
+	}
+	if !found {
+		return queue.outstandingJobs
+	}
+	return count
+}
+
+// admitHeadroomForWaiterLocked returns the slice headroom for one candidate
+// waiter. COW worker sub-reservations are exempt from the 64 MiB per-supervisor
+// multiplier. queue.mu must be held.
+func (s *Server) admitHeadroomForWaiterLocked(queue *sliceQueue, waiter *admitWaiter) int64 {
+	sup := supervisorJobsLocked(queue)
+	if waiter != nil && waiter.isSubReservation() {
+		if sup < 1 {
+			sup = 1
+		}
+		return s.admitSliceHeadroom(sup)
+	}
+	return s.admitSliceHeadroom(addJobCountClamp(sup, 1))
+}
+
+func (s *Server) admitFitLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable int64, now time.Time) admitFit {
+	ramRamp, vramRamp := queueRampLocked(queue, now)
+	return s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, vramRamp, s.cpuCeiling())
+}
+
+func (s *Server) admitFitWithRampLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, ramRamp, vramRamp, cpuCeiling int64) admitFit {
+	headroom := s.admitHeadroomForWaiterLocked(queue, waiter)
 	var available int64
 	if s.shimMode() {
-		available = ledgerAvailable(effectiveMaximum, outstanding, headroom)
+		available = ledgerAvailable(effectiveMaximum, queue.outstanding, headroom)
 	} else {
-		available = checkedAvailable(current, effectiveMaximum, reclaimable, outstanding, headroom)
-	}
-	physicalFree := int64(0)
-	if !s.shimMode() {
-		physicalFree = checkedAvailable(current, effectiveMaximum, reclaimable, 0, headroom)
+		available = twoHorizonAvailable(current, effectiveMaximum, reclaimable, queue.outstanding, ramRamp, headroom)
 	}
 	ramFits := waiter.ledgerCharge() <= available
-	if waiter.discounted() && !s.shimMode() && waiter.reserve > physicalFree {
-		ramFits = false
-	}
 	cpuFits := waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOutstanding)
-	vramFits := waiter.vram == 0 || s.vramWaiterFitsLocked(waiter.vram, queue.vramOutstanding)
-	return admitFit{available: available, physicalFree: physicalFree, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
+	vramFits := waiter.vram == 0 || s.vramWaiterFitsLocked(waiter.vram, queue.vramOutstanding, vramRamp)
+	return admitFit{available: available, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
 }
 
-func (s *Server) admitFitWithSlackLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, slackBorrow, unclaimedPhysical, safetyFloor, passGrantedPins int64) admitFit {
-	if slackBorrow <= 0 || s.shimMode() {
-		return s.admitFitLocked(queue, waiter, current, effectiveMaximum, reclaimable)
-	}
-	jobs := addJobCountClamp(queue.outstandingJobs, 1)
-	headroom := s.admitSliceHeadroom(jobs)
-	physicalFree := checkedAvailable(current, effectiveMaximum, reclaimable, 0, headroom)
-	available := checkedAvailable(current, effectiveMaximum, reclaimable, queue.outstanding, headroom)
-	effectiveCurrent := subtractFloor(current, max(int64(0), reclaimable))
-	ramFits := effectiveMaximum > headroom &&
-		addClamp(max(effectiveCurrent, queue.outstanding), waiter.ledgerCharge()) <= addClamp(subtractFloor(effectiveMaximum, headroom), slackBorrow) &&
-		addClamp(passGrantedPins, waiter.reserve) <= subtractFloor(unclaimedPhysical, safetyFloor)
-	cpuFits := waiter.cpu <= cpuAvailable(s.cpuCeiling(), queue.cpuOutstanding)
-	vramFits := waiter.vram == 0 || s.vramWaiterFitsLocked(waiter.vram, queue.vramOutstanding)
-	return admitFit{available: available, physicalFree: physicalFree, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
-}
-
-// grantWaiterLocked grants one queued waiter that fits: today's grant body,
-// shared by the main walk and the small-job lane (AIRA-350). It writes no head
-// bookkeeping (bypassed, budgetWithheld, the fairness anchor): the main walk adds
-// head.bypassed itself, and a lane grant writes none (spec I5). queue.mu must be
-// held.
-//
-// grantedAt marks "the daemon just decided this job may proceed", deliberately
-// separate from enqueued (a long queue wait is not launch abandonment — the
-// AIRA-49 v3 defect); nothing but this grant sets it.
-func (s *Server) grantWaiterLocked(queue *sliceQueue, waiter *admitWaiter, physicalFree int64) {
+func (s *Server) grantWaiterLocked(queue *sliceQueue, waiter *admitWaiter) {
+	now := s.admitNowTime()
 	waiter.state = admitGranted
-	waiter.grantedAt = s.admitNowTime()
+	waiter.grantedAt = now
 	waiter.accounted = true
-	// The ledger is DERIVED, not incremented: this waiter is now granted &&
-	// accounted, so re-deriving over the waiter set folds in BOTH its RAM
-	// ledgerCharge() and its cores. Done here, before the next queued waiter is
-	// evaluated, so a later grant in this same pass reads this one at the
-	// fit-check — exactly as the old `outstanding +=` did, now for every
-	// resource at once.
 	queue.outstanding, queue.cpuOutstanding, queue.vramOutstanding, queue.outstandingJobs = rederiveLedgerLocked(queue)
-	// AIRA-324: the observe/enforce record of a discountable grant.
-	s.logPinChargeGrantLocked(waiter, physicalFree)
 	if waiter.waited {
 		waiter.outcome = "waited"
-		waiter.waitedMS = elapsedMilliseconds(waiter.enqueued, s.admitNowTime())
+		waiter.waitedMS = elapsedMilliseconds(waiter.enqueued, now)
 	} else {
 		waiter.outcome = "immediate"
 	}
 	close(waiter.grantedCh)
 }
 
-// admitCouldFitBesideLocked is whether this waiter could be granted on a ledger
-// holding only `occ` (and nothing else), at the CURRENT ceilings, in every
-// resource. queue.mu must be held. It is ONE function with two callers, so head
-// eligibility and the small-job lane's guard G cannot drift (AIRA-350 §2.3):
-//
-//   - at zero occupancy it is the AIRA-307/309 empty-slice clause of "who is the
-//     head" (and of the lane's reference waiter);
-//   - with occ the small leases plus the waiter the lane is about to grant, it is
-//     guard G: the reference must still fit beside them.
-//
-// Per resource:
-//
-//   - RAM, on the PIN: reserve <= effectiveMaximum − headroom(occ.jobs+1) −
-//     occ.pins, the possibly pressure-throttled ceiling this pass gates on. Pins,
-//     not bookings: a scoped small lease uses at most its pin (memory.max).
-//   - CPU: cpu <= cpuCeiling() − occ.cpu.
-//   - VRAM: vram == 0, or a FRESH evaluated snapshot with vram <=
-//     vramAdmitAvailable(budget, total, total − occ.vram, headroom, occ.vram).
-//     At zero occupancy this is the configured budget, or the card's total, less
-//     headroom: deliberately NOT the current free figure, since other AIRA GPU
-//     jobs hold free VRAM and a pushed GPU head must still drain them. With
-//     occupancy each lease in occ is assumed to use its whole declaration, which
-//     today's fit charges twice (in the card's free and in the ledger). An
-//     unevaluated or stale reading means NOT a head (and no lane grant past it) —
-//     without this arm a pushed GPU job would freeze the whole machine for as
-//     long as nvidia-smi was failing, and a pushed head has no backstop.
-//
-// AIRA-324. RAM is judged on the PIN (reserve), never the booking: a discounted
-// waiter is head-eligible only if charge AND pin fit an empty slice, and since
-// charge <= pin the pin alone decides. A charge-only test would make a pin above
-// the throttled ceiling a head that the physical-fit rule can never grant, and
-// a pushed one would freeze the queue (TestPinChargeHeadEligibilityIsOnThePin).
 func (s *Server) admitCouldFitBesideLocked(waiter *admitWaiter, effectiveMaximum int64, occ laneOccupancy) bool {
 	if waiter.reserve > subtractFloor(effectiveMaximum, s.admitSliceHeadroom(addJobCountClamp(occ.jobs, 1)))-occ.pins {
 		return false
@@ -3168,7 +3039,7 @@ func (s *Server) admitCouldFitBesideLocked(waiter *admitWaiter, effectiveMaximum
 	if !snap.evaluated {
 		return false
 	}
-	return waiter.vram <= vramAdmitAvailable(s.vramBudgetBytes, snap.total, snap.total-occ.vram, s.vramHeadroomBytes(), occ.vram)
+	return waiter.vram <= vramAdmitAvailable(s.vramBudgetBytes, snap.total, snap.total-occ.vram, s.vramHeadroomBytes(), occ.vram, 0)
 }
 
 // logAdmitFreezeTransition reports ONLY phase transitions, never a steady state:
@@ -3204,19 +3075,43 @@ func subtractJobCount(value, subtract int) int {
 	return value - subtract
 }
 
-// checkedAvailable is the DEV (real-cgroup) physical-floor availability:
-// ceiling − max(effectiveCurrent, Σleases). The charge is the LARGER of the
-// slice's own physical use (memory.current less the AIRA-21 reclaimable discount)
-// and the declared ledger, so a slice already over its declared reserve is gated
-// on the real bytes.
+// twoHorizonAvailable computes signed RAM availability under the unified
+// booking-vs-cap + live-anon/ramp overcommit model:
 //
-// S4 (D4): the result is SIGNED. A charge that exceeds a VALID ceiling — the
-// ledger driven past the ceiling during the restart re-declare window (§4), or a
-// physical over-use — yields a NEGATIVE available, which makes the next NEW
-// admission wait until a release recovers it, rather than a clamp-at-zero that
-// hides the deficit. Only INVALID inputs and a degenerate ceiling (headroom >=
-// maximum) report 0: those are an unusable reading, not a legitimately
-// over-subscribed ledger.
+//	liveAndRamp = min(liveAnon + rampBookings, max(liveAnon, totalBookings))
+//	used        = max(liveAndRamp, alpha * totalBookings)
+//	available   = (maximum - headroom) - used
+//
+// Ramping leases (< admitRampWindow) are protected at 100% of booking without
+// double-counting fast-ramping liveAnon; steady leases are measured by liveAnon
+// while alpha bounds aggregate overcommit.
+func twoHorizonAvailable(current, maximum, reclaimable, totalBookings, rampBookings, headroom int64) int64 {
+	if current < 0 || maximum < 0 || totalBookings < 0 || rampBookings < 0 || headroom < 0 || maximum <= headroom {
+		return 0
+	}
+	if reclaimable < 0 {
+		reclaimable = 0
+	}
+	liveAnon := subtractFloor(current, reclaimable)
+	ceiling := maximum - headroom
+	upper := liveAnon
+	if totalBookings > upper {
+		upper = totalBookings
+	}
+	liveAndRamp := addClamp(liveAnon, rampBookings)
+	if upper < liveAndRamp {
+		liveAndRamp = upper
+	}
+	alphaFloor := pctClamp(totalBookings, admitOvercommitAlphaPct)
+	used := liveAndRamp
+	if alphaFloor > used {
+		used = alphaFloor
+	}
+	return ceiling - used
+}
+
+// checkedAvailable is the conservative 100%-booking physical-floor availability
+// (retained for ci_dump and direct tests): ceiling - max(effectiveCurrent, outstanding).
 func checkedAvailable(current, maximum, reclaimable, outstanding, headroom int64) int64 {
 	if current < 0 || maximum < 0 || outstanding < 0 || headroom < 0 || maximum <= headroom {
 		return 0
@@ -3673,11 +3568,11 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 	// pattern: the client sends it only when true, and an older daemon's
 	// allow-list refusal of it is re-asked once without it (the job is then
 	// booked at its full pin, today's behaviour).
-	if len(args) < 3 || len(args) > 20 {
-		return admitRequest{}, fmt.Errorf("%s: admit requires slice, reserve, optional max_wait_ms/cpu/cpu_pinned/timeout_ms/vram/signature/repo/cwd/pinned/exclusive/exclusive_holder/parent_scope_id/reason/priority/discountable, and an optional complete scope_id/name/owner tuple", CodeProtocol)
+	if len(args) < 3 || len(args) > 21 {
+		return admitRequest{}, fmt.Errorf("%s: admit requires slice, reserve, optional max_wait_ms/cpu/cpu_pinned/timeout_ms/vram/signature/command_key/repo/cwd/pinned/exclusive/exclusive_holder/parent_scope_id/reason/priority/discountable, and an optional complete scope_id/name/owner tuple", CodeProtocol)
 	}
 	for name := range args {
-		if name != "slice" && name != "reserve" && name != "cpu" && name != "cpu_pinned" && name != "timeout_ms" && name != "vram" && name != "max_wait_ms" && name != "signature" && name != "repo" && name != "cwd" && name != "pinned" && name != "scope_id" && name != "name" && name != "owner" && name != "exclusive" && name != "exclusive_holder" && name != "parent_scope_id" && name != "reason" && name != "priority" && name != "discountable" {
+		if name != "slice" && name != "reserve" && name != "cpu" && name != "cpu_pinned" && name != "timeout_ms" && name != "vram" && name != "max_wait_ms" && name != "signature" && name != "command_key" && name != "repo" && name != "cwd" && name != "pinned" && name != "scope_id" && name != "name" && name != "owner" && name != "exclusive" && name != "exclusive_holder" && name != "parent_scope_id" && name != "reason" && name != "priority" && name != "discountable" {
 			return admitRequest{}, fmt.Errorf("%s: unexpected admit field %q", CodeProtocol, name)
 		}
 	}
@@ -3759,6 +3654,14 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		signature, valid = raw.(string)
 		if !valid {
 			return admitRequest{}, fmt.Errorf("%s: admit signature must be a string", CodeProtocol)
+		}
+	}
+	commandKey := ""
+	if raw, exists := args["command_key"]; exists {
+		var valid bool
+		commandKey, valid = raw.(string)
+		if !valid {
+			return admitRequest{}, fmt.Errorf("%s: admit command_key must be a string", CodeProtocol)
 		}
 	}
 	repo := ""
@@ -3988,20 +3891,12 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		if embeddedOwner != "" && embeddedOwner != expectedOwner {
 			return admitRequest{}, fmt.Errorf("%s: admit owner does not match scope_id", CodeProtocol)
 		}
-		return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, repo: repo, cwd: cwd, pinned: pinned, scopeID: scopeText, name: nameText, owner: ownerText, exclusive: exclusive, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
+		return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, commandKey: commandKey, repo: repo, cwd: cwd, pinned: pinned, scopeID: scopeText, name: nameText, owner: ownerText, exclusive: exclusive, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
 	}
-	// An exclusive request MUST carry the scope tuple. Exclusivity is attributed
-	// to, reported by, and reaped through the holder's scope id: a scope-less
-	// exclusive could never be named in `confine --list`, never matched by a
-	// nested job's holder token, and never reclaimed by the stale-lease sweep.
 	if exclusive {
 		return admitRequest{}, fmt.Errorf("%s: admit exclusive requires the scope_id, name and owner tuple", CodeProtocol)
 	}
-	// exclusiveReason is provably empty on this path (it requires exclusive, and
-	// exclusive requires the tuple refused just above), and it is transcribed
-	// anyway so that relaxing either rule later cannot silently drop the field
-	// instead of failing a test.
-	return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, repo: repo, cwd: cwd, pinned: pinned, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
+	return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, commandKey: commandKey, repo: repo, cwd: cwd, pinned: pinned, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
 }
 
 func exactAdmitInt64(value any) (int64, bool) {

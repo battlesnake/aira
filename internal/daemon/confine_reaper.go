@@ -52,12 +52,7 @@ func (s *Server) reapOrphanedScopesPass(ctx context.Context) {
 	// cannot. Scope IDs are unique per launch, so a released scope's ID is never
 	// re-leased, and a directory with no live lease is genuinely orphaned.
 	hasLiveLease := func(scopeID string) bool {
-		for _, entry := range s.activeConfines(path) {
-			if entry.ScopeID == scopeID {
-				return true
-			}
-		}
-		return false
+		return s.hasLiveLease(path, scopeID)
 	}
 	result, err := runner.ReapOrphanedConfineScopes(ctx, path, grace, nil, hasLiveLease)
 	if err != nil {

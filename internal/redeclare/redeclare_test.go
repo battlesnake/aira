@@ -17,6 +17,8 @@ func TestFrameRoundTrip(t *testing.T) {
 		"zero ram legal":          {ScopeID: "s", RAMBytes: 0, CPUCores: 4, ParentScopeID: ""},
 		"max representable ram":   {ScopeID: "big", RAMBytes: math.MaxInt64, CPUCores: 2, ParentScopeID: "p"},
 		"multibyte utf8 scope id": {ScopeID: "aira.slice/café.scope", RAMBytes: 1 << 20, CPUCores: 1, ParentScopeID: "naïve"},
+		"gpu job with vram":       {ScopeID: "aira.slice/gpu.scope", RAMBytes: 4 << 30, CPUCores: 2, ParentScopeID: "", VRAMBytes: 8 << 30},
+		"max representable vram":  {ScopeID: "maxgpu", RAMBytes: 1 << 30, CPUCores: 1, VRAMBytes: math.MaxInt64},
 	}
 	for name, rec := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -200,6 +202,7 @@ func TestEncodeRejectsUnchargeableRecords(t *testing.T) {
 	cases := map[string]Record{
 		"empty scope":        {ScopeID: "", RAMBytes: 1, CPUCores: 1},
 		"ram over int64":     {ScopeID: "s", RAMBytes: math.MaxInt64 + 1, CPUCores: 1},
+		"vram over int64":    {ScopeID: "s", RAMBytes: 1, CPUCores: 1, VRAMBytes: math.MaxInt64 + 1},
 		"invalid utf8 scope": {ScopeID: string([]byte{0xff}), RAMBytes: 1, CPUCores: 1},
 	}
 	for name, rec := range cases {

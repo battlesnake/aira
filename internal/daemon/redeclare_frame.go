@@ -47,16 +47,18 @@ type redeclareCharge struct {
 	ScopeID       string
 	RAM           int64
 	CPU           int64
+	VRAM          int64
 	ParentScopeID string
 }
 
-// redeclareChargeOf maps a wire record to the ledger charge. RAMBytes is bounded
-// to math.MaxInt64 at decode, so the int64 conversion never wraps negative.
+// redeclareChargeOf maps a wire record to the ledger charge. RAMBytes and
+// VRAMBytes are bounded to math.MaxInt64 at decode.
 func redeclareChargeOf(r reDeclareRecord) redeclareCharge {
 	return redeclareCharge{
 		ScopeID:       r.ScopeID,
 		RAM:           int64(r.RAMBytes),
 		CPU:           int64(r.CPUCores),
+		VRAM:          int64(r.VRAMBytes),
 		ParentScopeID: r.ParentScopeID,
 	}
 }

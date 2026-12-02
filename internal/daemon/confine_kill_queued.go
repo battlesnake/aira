@@ -113,17 +113,20 @@ func (s *Server) scopeCancelledLocked(scopeID string, now time.Time) bool {
 // AIRA-328.
 func (s *Server) cancelQueuedConfine(path, selector, callerOwner string, steal bool) (runner.ConfineKillResult, bool, error) {
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
 		return runner.ConfineKillResult{}, false, nil
 	}
 	queue.mu.Lock()
+	if len(queue.waiters) == 0 {
+		queue.mu.Unlock()
+		s.admitRegistryMu.Unlock()
+		return runner.ConfineKillResult{}, false, nil
+	}
 	now := s.admitNowTime()
 	result, handled, err := cancelQueuedConfineLocked(queue, selector, callerOwner, steal, now)
 	if handled && err == nil {
-		// Under admitRegistryMu, which every enqueue takes first, so no
-		// reconnect can slip between the cancel and its record.
 		s.recordCancelledScopeLocked(result.ScopeID, now)
 	}
 	queue.mu.Unlock()
@@ -134,9 +137,6 @@ func (s *Server) cancelQueuedConfine(path, selector, callerOwner string, steal b
 	return result, handled, err
 }
 
-// grantedConfineMatch returns the scope id of the one GRANTED waiter on path's
-// queue that selector names, or "" when none does (or more than one does: that
-// is the scope kill's ambiguity to report, not this hint's).
 func (s *Server) grantedConfineMatch(path, selector string) string {
 	selector = strings.TrimSpace(selector)
 	if selector == "" {
@@ -144,12 +144,15 @@ func (s *Server) grantedConfineMatch(path, selector string) string {
 	}
 	s.admitRegistryMu.Lock()
 	defer s.admitRegistryMu.Unlock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		return ""
 	}
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
+	if len(queue.waiters) == 0 {
+		return ""
+	}
 	match := ""
 	for _, waiter := range queue.waiters {
 		if waiter != nil && waiter.state == admitGranted && confineFrontSelects(waiter, selector) {

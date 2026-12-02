@@ -87,6 +87,20 @@ func TestReDeclareGoldenBytesCharge(t *testing.T) {
 	if !bytes.Equal(roundTrip, goldenReDeclareFrame) {
 		t.Fatalf("encoder produced %x, want the frozen golden %x", roundTrip, goldenReDeclareFrame)
 	}
+	// With VRAMBytes set, encode/decode preserves VRAM in redeclareCharge.
+	gpuRec := reDeclareRecord{ScopeID: "gpu", RAMBytes: 4 << 30, CPUCores: 2, VRAMBytes: 8 << 30}
+	gpuFrame, err := encodeReDeclareFrame(gpuRec)
+	if err != nil {
+		t.Fatalf("encode gpu record: %v", err)
+	}
+	decodedGPU, err := decodeReDeclareFrame(bytes.NewReader(gpuFrame))
+	if err != nil {
+		t.Fatalf("decode gpu record: %v", err)
+	}
+	wantGPU := redeclareCharge{ScopeID: "gpu", RAM: 4 << 30, CPU: 2, VRAM: 8 << 30}
+	if got := redeclareChargeOf(decodedGPU); got != wantGPU {
+		t.Fatalf("gpu charge = %+v, want %+v", got, wantGPU)
+	}
 }
 
 // The TOTAL-parser contract (TestReDeclareParserIsTotal), the encode/decode

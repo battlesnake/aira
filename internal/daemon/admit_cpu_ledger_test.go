@@ -119,7 +119,7 @@ func TestS5ConjunctiveFitBlocksOnEitherResource(t *testing.T) {
 		server := cpuLedgerServer(&now, numCPU)
 		const maximum = 64 * gib
 		server.admitReadMemory = func(string) (int64, int64, int64, bool, string) {
-			return 0, maximum, 0, true, ""
+			return 60 * gib, maximum, 0, true, ""
 		}
 		// A 60 GiB held lease with 0 cores => RAM avail = 4 GiB, CPU avail = 4 cores.
 		newcomer := buildS5Queue(server, "/slice", now,

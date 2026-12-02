@@ -61,13 +61,13 @@ func confineReservationRows(rows []admitReservationRow) []runner.ConfineReservat
 
 func (s *Server) activeConfines(path string) []runner.ConfineRegistryEntry {
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
 		return []runner.ConfineRegistryEntry{}
 	}
 	queue.mu.Lock()
-	result := make([]runner.ConfineRegistryEntry, 0)
+	result := make([]runner.ConfineRegistryEntry, 0, len(queue.waiters))
 	for _, waiter := range queue.waiters {
 		if waiter != nil && waiter.state == admitGranted && waiter.scopeID != "" {
 			result = append(result, runner.ConfineRegistryEntry{ScopeID: waiter.scopeID})
@@ -78,9 +78,34 @@ func (s *Server) activeConfines(path string) []runner.ConfineRegistryEntry {
 	return result
 }
 
+// hasLiveLease reports whether scopeID has a granted lease on path's queue
+// without allocating a registry slice (used per-directory by the orphan reaper).
+func (s *Server) hasLiveLease(path, scopeID string) bool {
+	if scopeID == "" {
+		return false
+	}
+	s.admitRegistryMu.Lock()
+	queue := s.admitQueueEntryLocked(path)
+	if queue == nil {
+		s.admitRegistryMu.Unlock()
+		return false
+	}
+	queue.mu.Lock()
+	found := false
+	for _, waiter := range queue.waiters {
+		if waiter != nil && waiter.state == admitGranted && waiter.scopeID == scopeID {
+			found = true
+			break
+		}
+	}
+	queue.mu.Unlock()
+	s.admitRegistryMu.Unlock()
+	return found
+}
+
 func (s *Server) releaseActiveConfine(path, scopeID string) {
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
 		return
@@ -274,19 +299,11 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 				// dump/unanchored layer, and the bit stays correct because snapshot.present
 				// ("a queue exists") survived both.
 				GrantedEstablished: snapshot.present && !snapshot.restartFrozen,
-				// Ceiling is what one MORE job would face; scale headroom by the
-				// admitted job count so it stays consistent with the Jobs shown.
-				CeilingBytes: subtractFloor(ceilingMaximum, s.admitSliceHeadroom(addJobCountClamp(snapshot.outstandingJobs, 1))),
-				// AIRA-103. What the ceiling WOULD be if applied. In enforce mode
-				// it equals CeilingBytes; in OBSERVE mode CeilingBytes is the
-				// untouched static capacity (observe applies nothing), so
-				// rendering that as the observed decision would leave the
-				// prescribed observe-then-enforce rollout blind on its own
-				// operator surface. ZERO when the subsystem is off -- an ABSENCE,
-				// because "off adds nothing to the wire" is the claim this ships
-				// on, pinned by TestConfineListSliceReserveSummary.
+				// Ceiling is what one MORE job would face; COW worker sub-reservations
+				// are exempt from the per-supervisor headroom multiplier.
+				CeilingBytes: subtractFloor(ceilingMaximum, s.admitSliceHeadroom(addJobCountClamp(snapshot.supervisorJobs, 1))),
 				CeilingWouldBeBytes: sliceCeilingWouldBeBytes(ceiling, ceilingMaximum,
-					s.admitSliceHeadroom(addJobCountClamp(snapshot.outstandingJobs, 1))),
+					s.admitSliceHeadroom(addJobCountClamp(snapshot.supervisorJobs, 1))),
 				Jobs:        snapshot.outstandingJobs,
 				Queued:      queued,
 				FreezePhase: freezePhase,

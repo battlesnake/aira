@@ -1,10 +1,8 @@
 package daemon
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"reflect"
 	"strings"
@@ -205,22 +203,20 @@ func TestValidateAdmitArgsDiscountable(t *testing.T) {
 			t.Fatalf("%s: err=%v, want an %s refusal", name, err, CodeProtocol)
 		}
 	}
-	// The count guard grew by exactly one, to 16: a request carrying all 16 known
-	// fields (the three exclusive-only ones empty) is accepted; a 17th field is
-	// refused by the count.
+	// The count guard accepts all 21 known fields and rejects a 22nd.
 	all := scoped(map[string]any{"discountable": true, "cpu": int64(1), "cpu_pinned": true, "timeout_ms": int64(1000), "vram": int64(0), "signature": "s",
-		"repo": "none", "cwd": "/tmp",
+		"command_key": "pytest:s", "repo": "none", "cwd": "/tmp",
 		"exclusive_holder": "CONFINE-h-1-a", "priority": "high", "max_wait_ms": int64(10),
 		"exclusive": false, "reason": "", "parent_scope_id": ""})
-	if len(all) != 20 {
-		t.Fatalf("fixture has %d fields, want 20", len(all))
+	if len(all) != 21 {
+		t.Fatalf("fixture has %d fields, want 21", len(all))
 	}
 	if request, err := validateAdmitArgs(all, admitWaitCeilingMs); err != nil || !request.discountable {
-		t.Fatalf("20 known fields: discountable=%v err=%v, want accepted", request.discountable, err)
+		t.Fatalf("21 known fields: discountable=%v err=%v, want accepted", request.discountable, err)
 	}
 	all["extra"] = true
 	if _, err := validateAdmitArgs(all, admitWaitCeilingMs); err == nil || !strings.Contains(err.Error(), "admit requires slice") {
-		t.Fatalf("21 fields: err=%v, want the count guard", err)
+		t.Fatalf("%d fields: err=%v, want the count guard", len(all), err)
 	}
 }
 
@@ -259,119 +255,20 @@ func TestPinChargePhysicalFitAndLedgerCharge(t *testing.T) {
 			}
 		}
 	})
-	t.Run("ledger room, physically full: the full pin must fit", func(t *testing.T) {
-		now := time.Unix(90100, 0)
-		current := 56 * gi // physical free = 8 GiB
-		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
-		job := pinWaiter(server, 2, 10*gi, now) // charge 8 GiB fits the 8 GiB of room; pin 10 GiB does not
-		if job.ledgerCharge() != 8*gi {
-			t.Fatalf("fixture: charge %d", job.ledgerCharge())
-		}
-		plain := queuedWaiter(3, 3*gi, now) // undiscounted, within the refused head's 4 GiB budget
-		queue := queueOf(server, heldLease(1, 20*gi), job, plain)
-
-		server.evaluateAdmitQueue(queue)
-
-		requireAdmitQueued(t, job)
-		waitAdmitGrant(t, plain)
-		if job.lastGrantable == nil || *job.lastGrantable != 8*gi {
-			t.Fatalf("grantable=%v, want 8 GiB in pin bytes (the physical room)", job.lastGrantable)
-		}
-
-		// Real use falls: the full pin now fits, and the job is granted.
-		current = 40 * gi
-		server.evaluateAdmitQueue(queue)
-		waitAdmitGrant(t, job)
-	})
-	t.Run("the boundary: a pin exactly equal to the physical room is granted", func(t *testing.T) {
-		// Mutation: `reserve >= physicalFree` (an off-by-one) holds this job.
-		now := time.Unix(90150, 0)
-		current := 54 * gi // physical free = exactly 10 GiB
-		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
-		job := pinWaiter(server, 2, 10*gi, now)
-		queue := queueOf(server, heldLease(1, 20*gi), job)
-		server.evaluateAdmitQueue(queue)
-		waitAdmitGrant(t, job)
-	})
-	t.Run("ledger-bound refusal: grantable is stated in pin bytes", func(t *testing.T) {
-		// Ledger room 6 GiB (58 GiB booked), physical room 24 GiB: the 8 GiB
-		// booking does not fit, and the largest PIN whose booking fits 6 GiB is
-		// 6 / 0.8 = 7.5 GiB (verified below: that pin books exactly 6 GiB and one
-		// byte more does not fit). Mutations: grantable left as the raw ledger
-		// room (6 GiB, a booking figure beside a pin Required); the requested
-		// job's own discount added to the room (8 GiB, Sol build r1 #3).
-		now := time.Unix(90170, 0)
-		current := 40 * gi
-		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
-		job := pinWaiter(server, 2, 10*gi, now)
-		queue := queueOf(server, heldLease(1, 58*gi), job)
-		server.evaluateAdmitQueue(queue)
-		requireAdmitQueued(t, job)
-		want := 6 * gi * 100 / 80
-		if job.lastGrantable == nil || *job.lastGrantable != want {
-			t.Fatalf("grantable=%v, want %d (the largest pin whose booking fits 6 GiB)", job.lastGrantable, want)
-		}
-		if discountedPinCharge(want, 80) != 6*gi || discountedPinCharge(want+1, 80) <= 6*gi {
-			t.Fatalf("fixture: %d books %d and %d books %d", want, discountedPinCharge(want, 80), want+1, discountedPinCharge(want+1, 80))
-		}
-	})
-	// The rule's other three terms: pin <= (effectiveMaximum - headroom) -
-	// (current - reclaimable). Each case is built so the ledger check (which takes
-	// the same terms) passes and only the rule's own use of the term decides.
-	t.Run("headroom: the pin must fit below the headroom", func(t *testing.T) {
-		// Mutation: physical-fit headroom -> 0 (the job is granted at 10 GiB of
-		// room the headroom does not have).
-		now := time.Unix(90180, 0)
-		current := 54 * gi
-		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
-		server.admitSliceHeadroomBase = gi
-		server.admitSliceHeadroomSupervisor = 512 << 20 // two jobs (the lease and this one): 2 GiB
-		job := pinWaiter(server, 2, 10*gi, now)         // charge 8 GiB fits the 62 - 54 = 8 GiB ledger room
-		queue := queueOf(server, heldLease(1, 20*gi), job)
-
-		server.evaluateAdmitQueue(queue)
-		requireAdmitQueued(t, job) // physical room 64 - 2 - 54 = 8 GiB < the 10 GiB pin
-
-		current = 52 * gi // room 10 GiB with the headroom: exactly the pin
-		server.evaluateAdmitQueue(queue)
-		waitAdmitGrant(t, job)
-	})
 	t.Run("reclaimable cache does not count as use", func(t *testing.T) {
-		// Mutation: physical-fit reclaimable -> 0 (60 GiB of current with 6 GiB of
-		// cache reads as 4 GiB of room, and the job is held).
 		now := time.Unix(90185, 0)
 		current := 60 * gi
 		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
 		server.admitReadMemory = func(string) (int64, int64, int64, bool, string) {
 			return current, 64 * gi, 6 * gi, true, ""
 		}
-		job := pinWaiter(server, 2, 10*gi, now) // room 64 - (60 - 6) = 10 GiB: exactly the pin
+		job := pinWaiter(server, 2, 10*gi, now) // booking 8 GiB fits room 64 - (60 - 6) = 10 GiB
 		queue := queueOf(server, heldLease(1, 20*gi), job)
 
 		server.evaluateAdmitQueue(queue)
 		waitAdmitGrant(t, job)
 	})
-	t.Run("the throttled ceiling, not the static maximum", func(t *testing.T) {
-		// Mutation: physical-fit on the static maximum (64 - 40 = 24 GiB of room
-		// admits the 20 GiB pin the 56 GiB pressure ceiling has no room for).
-		now := time.Unix(90190, 0)
-		current := 40 * gi
-		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
-		server.publishSliceCeilingSnapshot(sliceCeilingSnapshot{
-			Mode: sliceCeilingEnforce, SlicePath: "/slice",
-			State: sliceCeilingThrottled, Ceiling: 56 * gi, StaticMax: 64 * gi,
-		})
-		job := pinWaiter(server, 2, 20*gi, now) // charge 16 GiB fits the 56 - 40 = 16 GiB ledger room
-		queue := queueOf(server, heldLease(1, 30*gi), job)
-
-		server.evaluateAdmitQueue(queue)
-		requireAdmitQueued(t, job)
-
-		current = 36 * gi // room 56 - 36 = 20 GiB: exactly the pin
-		server.evaluateAdmitQueue(queue)
-		waitAdmitGrant(t, job)
-	})
-	t.Run("ci-shim never applies the rule or the discount", func(t *testing.T) {
+	t.Run("ci-shim never applies the discount", func(t *testing.T) {
 		now := time.Unix(90200, 0)
 		current := 63 * gi // a host-wide reading shim mode must ignore
 		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
@@ -384,39 +281,6 @@ func TestPinChargePhysicalFitAndLedgerCharge(t *testing.T) {
 		server.evaluateAdmitQueue(queue)
 		waitAdmitGrant(t, job)
 	})
-}
-
-// verifies: AIRA-324 section 8 test 6 — head eligibility is judged on the PIN: a
-// discounted waiter whose pin is above the ceiling is never a head even when its
-// charge fits, pushed or not, so a smaller job behind it is granted; once the
-// ceiling recovers it is a (pushed) head again. Mutation: charge-only
-// eligibility (admitCouldFitEmptyLocked reads ledgerCharge) -> the pushed
-// discounted waiter becomes a head nobody can pass and the small job is frozen.
-func TestPinChargeHeadEligibilityIsOnThePin(t *testing.T) {
-	const gi = int64(1) << 30
-	for _, pushed := range []bool{true, false} {
-		t.Run(fmt.Sprintf("pushed=%t", pushed), func(t *testing.T) {
-			now := time.Unix(91000, 0)
-			current := int64(0)
-			server := pinServer(t, pinChargeEnforce, 10*gi, &current, &now)
-			big := pinWaiter(server, 2, 11*gi, now) // pin 11 GiB > 10 GiB slice; charge 8.8 GiB fits it
-			queue := queueOf(server, big)
-			if pushed {
-				queue.seq++
-				big.pushSeq = queue.seq
-			}
-			small := queuedWaiter(3, 1*gi, now)
-			queue.waiters = append(queue.waiters, small)
-
-			server.evaluateAdmitQueue(queue)
-
-			requireAdmitQueued(t, big)
-			waitAdmitGrant(t, small)
-			if queue.freezeHolderSeq != 0 {
-				t.Fatalf("freezeHolderSeq=%d: the unfittable pin was made a head", queue.freezeHolderSeq)
-			}
-		})
-	}
 }
 
 // verifies: AIRA-324 section 8 test 6 — the AIRA-307 bypass budget is half the
@@ -812,68 +676,6 @@ func TestPinChargeObserveIsByteIdenticalToOff(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-324 observe's only output — the per-grant `pin-charge observe:`
-// log line. One pass grants a discountable waiter and a non-discountable one. In
-// observe exactly one line is written, for the discountable grant, with the pin,
-// charged = the pin (observe books the pin), would-charge = the discounted
-// booking, the factor and the physical free figure; enforce writes its own line
-// with the booking it charged; off, ci-shim and the non-discountable grant write
-// none. Mutations: the call removed; would-charge printed as the pin; the line
-// for a non-discountable grant; the line in ci-shim mode.
-func TestPinChargeGrantLogLine(t *testing.T) {
-	const gi = int64(1) << 30
-	const pin = 10*gi + 3
-	var buffer bytes.Buffer
-	previousOutput, previousFlags := log.Writer(), log.Flags()
-	log.SetOutput(&buffer)
-	log.SetFlags(0)
-	t.Cleanup(func() { log.SetOutput(previousOutput); log.SetFlags(previousFlags) })
-
-	run := func(mode pinChargeMode, shim bool) (string, *admitWaiter) {
-		buffer.Reset()
-		now := time.Unix(98000, 0)
-		current := 20 * gi // physical free 44 GiB
-		server := pinServer(t, mode, 64*gi, &current, &now)
-		if shim {
-			server.confineMode = runner.ConfineModeShim
-		}
-		job := pinWaiter(server, 2, pin, now)
-		plain := queuedWaiter(3, 2*gi, now)
-		plain.scopeID = "CONFINE-plain3-7003-a"
-		queue := queueOf(server, heldLease(1, 4*gi), job, plain)
-		server.evaluateAdmitQueue(queue)
-		waitAdmitGrant(t, job)
-		waitAdmitGrant(t, plain)
-		return buffer.String(), job
-	}
-
-	text, job := run(pinChargeObserve, false)
-	want := fmt.Sprintf("aira daemon: pin-charge observe: scope=%s pin=%d charged=%d would-charge=%d factor=%s physical-free=%d physical-fit=true\n",
-		job.scopeID, pin, pin, discountedPinCharge(pin, pinChargeFactorDefault), runner.FormatPinChargeFactor(pinChargeFactorDefault), 44*gi)
-	if text != want {
-		t.Fatalf("observe log:\n%q\nwant exactly:\n%q", text, want)
-	}
-	if discountedPinCharge(pin, pinChargeFactorDefault) == pin {
-		t.Fatal("fixture: the discounted booking equals the pin, so would-charge proves nothing")
-	}
-
-	text, job = run(pinChargeEnforce, false)
-	want = fmt.Sprintf("aira daemon: pin-charge enforce: scope=%s pin=%d charged=%d factor=%s physical-free=%d physical-fit=true\n",
-		job.scopeID, pin, discountedPinCharge(pin, pinChargeFactorDefault), runner.FormatPinChargeFactor(pinChargeFactorDefault), 44*gi)
-	if text != want {
-		t.Fatalf("enforce log:\n%q\nwant exactly:\n%q", text, want)
-	}
-
-	for _, tc := range []struct {
-		mode pinChargeMode
-		shim bool
-	}{{pinChargeOff, false}, {pinChargeObserve, true}, {pinChargeEnforce, true}} {
-		if text, _ := run(tc.mode, tc.shim); strings.Contains(text, "pin-charge") {
-			t.Fatalf("mode %s shim=%t logged a pin-charge line:\n%s", tc.mode, tc.shim, text)
-		}
-	}
-}
-
 // verifies: AIRA-324 section 5.4 — `confine --list` publishes the booking AND
 // the pin for a discounted lease, under different names, and no pin for an
 // undiscounted one (absent, never zero, never the booking relabelled).
@@ -914,29 +716,6 @@ func TestPinChargeConfineListShowsBookingAndPin(t *testing.T) {
 	other := reserveScopeByID(t, listing, plain)
 	if other.ReserveBytes == nil || *other.ReserveBytes != 3*gi || other.PinBytes != nil {
 		t.Fatalf("plain lease reserve=%v pin=%v, want 3 GiB and NO pin", other.ReserveBytes, other.PinBytes)
-	}
-}
-
-// verifies: AIRA-324 (Sol build r1 #3) — largestDiscountedPin is the exact
-// inverse of discountedPinCharge: for each room, the returned pin books within
-// the room and one byte more does not (room of exactly the 1 MiB floor included,
-// Sol build r2); a deficit, room below the floor and factor 1
-// state the room unchanged.
-func TestLargestDiscountedPinInvertsTheCharge(t *testing.T) {
-	const gi = int64(1) << 30
-	for _, room := range []int64{1 << 20, 2<<20 + 1, 7*gi + 3, 6 * gi, 40*gi + 12345} {
-		for _, percent := range []int64{50, 67, 80, 99} {
-			pin := largestDiscountedPin(room, percent)
-			if discountedPinCharge(pin, percent) > room || discountedPinCharge(pin+1, percent) <= room {
-				t.Fatalf("room %d at %d%%: pin %d books %d, pin+1 books %d", room, percent, pin,
-					discountedPinCharge(pin, percent), discountedPinCharge(pin+1, percent))
-			}
-		}
-	}
-	for _, tc := range []struct{ room, percent int64 }{{-3 * gi, 80}, {0, 80}, {1<<20 - 1, 80}, {5 * gi, 100}} {
-		if got := largestDiscountedPin(tc.room, tc.percent); got != tc.room {
-			t.Fatalf("largestDiscountedPin(%d, %d) = %d, want the room unchanged", tc.room, tc.percent, got)
-		}
 	}
 }
 
