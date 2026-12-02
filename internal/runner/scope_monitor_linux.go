@@ -179,15 +179,19 @@ func processStartTick(pid int) uint64 {
 	return tick
 }
 
-// scopeMembershipSampleInterval is the coarse liveness cadence of the
-// scope-membership sampler (paired with cgroup.events inotify and final
-// teardown attestation). Keeping it at 500ms instead of 50ms cuts per-job
-// /proc polling by 10x under multi-session concurrency.
-const scopeMembershipSampleInterval = 500 * time.Millisecond
+// scopeMembershipFastSampleInterval is used for the first second of job life
+// (10 ticks) to witness short-lived sibling escapes deterministically before
+// backing off to scopeMembershipSampleInterval (500ms) for steady-state jobs.
+const (
+	scopeMembershipFastSampleInterval = 100 * time.Millisecond
+	scopeMembershipSampleInterval     = 500 * time.Millisecond
+	scopeMembershipFastSampleTicks    = 10
+)
 
 func monitorScopeMembership(scope Scope, leader PIDIdentity, initialMembers []int, stop <-chan struct{}, result chan<- scopeMonitorResult) {
-	ticker := time.NewTicker(scopeMembershipSampleInterval)
+	ticker := time.NewTicker(scopeMembershipFastSampleInterval)
 	defer ticker.Stop()
+	fastTicks := 0
 	events := scopeMembershipEvents(scope, stop)
 	summary := scopeMonitorResult{}
 	everMembers := make(map[PIDIdentity]struct{})
@@ -286,6 +290,12 @@ func monitorScopeMembership(scope Scope, leader PIDIdentity, initialMembers []in
 			return
 		case <-ticker.C:
 			sample(nil)
+			if fastTicks < scopeMembershipFastSampleTicks {
+				fastTicks++
+				if fastTicks == scopeMembershipFastSampleTicks {
+					ticker.Reset(scopeMembershipSampleInterval)
+				}
+			}
 		case <-events:
 			sample(nil)
 		}

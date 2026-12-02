@@ -3241,12 +3241,15 @@ func shouldRecordConfinePeak(oom bool, term confineTermination, supervisorSignal
 	return term.Decoded && !term.Signaled && supervisorSignal == nil && exitCode == 0
 }
 
-var anonSampleBackoff = []time.Duration{
-	5 * time.Millisecond,
-	20 * time.Millisecond,
-	100 * time.Millisecond,
-	250 * time.Millisecond,
-	500 * time.Millisecond,
+func anonSampleInterval(elapsed time.Duration) time.Duration {
+	switch {
+	case elapsed < 2*time.Second:
+		return 20 * time.Millisecond
+	case elapsed < 10*time.Second:
+		return 100 * time.Millisecond
+	default:
+		return 250 * time.Millisecond
+	}
 }
 
 func startMemoryAnonSampler(scope Scope, fallbackRead func(string) *int64) func() int64 {
@@ -3281,8 +3284,8 @@ func startMemoryAnonSampler(scope Scope, fallbackRead func(string) *int64) func(
 	}
 	go func() {
 		defer close(doneCh)
-		step := 0
-		timer := time.NewTimer(anonSampleBackoff[0])
+		started := time.Now()
+		timer := time.NewTimer(5 * time.Millisecond)
 		defer timer.Stop()
 		for {
 			select {
@@ -3290,10 +3293,7 @@ func startMemoryAnonSampler(scope Scope, fallbackRead func(string) *int64) func(
 				return
 			case <-timer.C:
 				sampleOnce()
-				if step+1 < len(anonSampleBackoff) {
-					step++
-				}
-				timer.Reset(anonSampleBackoff[step])
+				timer.Reset(anonSampleInterval(time.Since(started)))
 			}
 		}
 	}()

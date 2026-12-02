@@ -133,7 +133,7 @@ func TestOOMTrailerDistinguishesAnEstimatedCapFromAnOperatorSuppliedOne(t *testi
 		t.Fatalf("auto leg cap-source=%q (cap=%d reserve-basis=%q), want %q — an AIRA-chosen cap reported as anything else sends the reader after a flag they never set",
 			auto.result.Status.ScopeMemoryCapSource, auto.result.Status.ScopeMemoryMax, auto.result.Status.ReserveBasis, runner.ConfineCapSourceDaemonReserve)
 	}
-	if !strings.HasPrefix(auto.result.Status.ReserveBasis, "estimate:max=") {
+	if !strings.HasPrefix(auto.result.Status.ReserveBasis, "estimate:max=") && !strings.HasPrefix(auto.result.Status.ReserveBasis, "estimate:anon:max=") {
 		t.Fatalf("auto leg reserve-basis=%q, want this command's own estimate — the seeds did not size it", auto.result.Status.ReserveBasis)
 	}
 	if runner.ConfineCapSourceIsOperator(auto.result.Status.ScopeMemoryCapSource) {

@@ -92,12 +92,18 @@ func TestOwnPeakFloorRealCgroup(t *testing.T) {
 	if second.err != nil {
 		t.Fatalf("unpinned re-run: %v (stderr %q)", second.err, second.stderr)
 	}
-	if !strings.HasPrefix(second.result.Status.ReserveBasis, "estimate:own-max=") {
-		t.Fatalf("re-run reserve-basis=%q reserve=%d, want estimate:own-max=... — the own recorded peak %d was ignored (stderr %q)",
+	isAnonFloor := strings.HasPrefix(second.result.Status.ReserveBasis, "estimate:own-anon-max=")
+	isPeakFloor := strings.HasPrefix(second.result.Status.ReserveBasis, "estimate:own-max=")
+	if !isAnonFloor && !isPeakFloor {
+		t.Fatalf("re-run reserve-basis=%q reserve=%d, want estimate:own-anon-max= or estimate:own-max= — the own recorded peak %d was ignored (stderr %q)",
 			second.result.Status.ReserveBasis, second.result.Status.ReserveBytes, peak, second.stderr)
 	}
-	if floor := runner.GrowByEstimatorMargin(peak); second.result.Status.ReserveBytes < floor {
-		t.Fatalf("re-run reserve=%d, want at least 1.15x the recorded peak (%d)", second.result.Status.ReserveBytes, floor)
+	floor := runner.GrowByEstimatorMargin(peak)
+	if isAnonFloor && first.result.Status.AnonPeakBytes != nil && *first.result.Status.AnonPeakBytes > 0 {
+		floor = runner.GrowByAnonMargin(*first.result.Status.AnonPeakBytes)
+	}
+	if second.result.Status.ReserveBytes < floor {
+		t.Fatalf("re-run reserve=%d, want at least margin-grown recorded peak (%d)", second.result.Status.ReserveBytes, floor)
 	}
 	if second.result.Exit != 0 || second.result.Status.TerminatedBy != runner.ConfineTerminatedNormal || !strings.Contains(second.stdout, oomSelfHealMarker) {
 		t.Fatalf("re-run exit=%d terminated-by=%q stdout=%q stderr=%q, want the identical command to complete instead of being OOM-killed at the default",

@@ -96,7 +96,7 @@ func TestRealPytestAitestMeasurementReport(t *testing.T) {
 	command.Dir = filepath.Join(harness.aitestDir, "testdata")
 	command.WaitDelay = 15 * time.Second // load-bearing on a real-cgroup run (see the pass/fail e2e).
 	command.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(harness.outerFile.Fd())}
-	command.Env = append(os.Environ(),
+	command.Env = append(environForRealDaemonAitest(),
 		"PYTHONPATH="+filepath.Dir(harness.aitestDir),
 		"PYTHONDONTWRITEBYTECODE=1",
 		"AIRA_AITEST_LIB="+harness.pythonDir,

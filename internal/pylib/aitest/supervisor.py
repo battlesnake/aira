@@ -156,6 +156,14 @@ class Supervisor:
             if _aira_failfast_for_item(item): failfast.add(nid)
         self.aira_mem_bytes, self._annotated = mem_map, annotated
         cap = _resolve_batch_cap()
+        if _BATCH_ENV not in os.environ and cap > 1 and self.config is not None and items:
+            try:
+                wopt = self.config.getoption("aitest_workers", default=None)
+            except Exception:
+                wopt = None
+            workers = (os.cpu_count() or 1) if wopt == "auto" else (int(wopt) if isinstance(wopt, (int, str)) and str(wopt).isdigit() else 0)
+            if workers > 1:
+                cap = min(cap, max(1, len(items) // workers))
         self._batch_cap, self._chunks, self._chunk_lengths_cut = cap, {}, collections.Counter()
         if cap == 1:
             queue = [item.nodeid for item in items]
