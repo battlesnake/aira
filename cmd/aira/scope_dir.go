@@ -150,24 +150,11 @@ func refuseAmbiguousImportPath(request core.Request, scopeDirOverride string) er
 // scope at all. The machine-local, project-less verbs do not, so they refuse the
 // override instead of accepting and discarding it.
 func verbAcceptsScopeDir(verb string) bool {
+	if strings.HasPrefix(verb, "confine") {
+		return false
+	}
 	switch verb {
-	case "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-budget", "confine-stats", "confine-dump", "confine-status",
-		// AIRA-196. A detached confine job lives in a machine-wide record store
-		// and resolves no project, exactly like the rest of the family.
-		"confine-log", "confine-input",
-		"worker-admit", "confine-report",
-		// AIRA-127. `top` watches the machine-wide slice and resolves no project.
-		"top",
-		// AIRA-185. A drain holds the machine-wide slice and resolves no project,
-		// exactly like the confine family it is sugar over, so the override is
-		// REFUSED rather than accepted and discarded.
-		"drain", "drain-hold",
-		// AIRA-202. `version` asks what BINARY is running. It resolves no project
-		// and opens no store, so the override is refused rather than accepted and
-		// discarded -- silently discarding it is the confidently-wrong shape this
-		// list exists to prevent.
-		"version", "--version", "-v",
-		"help", "--help", "-h":
+	case "worker-admit", "top", "drain", "drain-hold", "version", "--version", "-v", "help", "--help", "-h":
 		return false
 	}
 	return true
@@ -176,16 +163,6 @@ func verbAcceptsScopeDir(verb string) bool {
 // toolAcceptsScopeDir is the MCP-side twin of verbAcceptsScopeDir. These tools
 // are dispatched with an empty WorktreeScope by design (mcp_project.go), so they
 // neither declare nor accept the override.
-//
-// eject is deliberately asymmetric with the CLI, which DOES accept the override
-// for it: the CLI defaults eject's project selector from a discovered project
-// (main.go), so a directory is meaningful there, whereas the MCP face performs
-// no discovery for eject at all and requires an explicit selector.
 func toolAcceptsScopeDir(tool string) bool {
-	switch tool {
-	case "aira_eject", "aira_confine_list", "aira_confine_kill", "aira_confine_front", "aira_confine_resize", "aira_confine_budget", "aira_confine_stats",
-		"aira_confine_log", "aira_confine_input":
-		return false
-	}
-	return true
+	return tool != "aira_eject" && !strings.HasPrefix(tool, "aira_confine_")
 }

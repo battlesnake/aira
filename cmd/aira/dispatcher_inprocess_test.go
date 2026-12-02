@@ -567,9 +567,14 @@ func TestStoreTouchingCarvedDispatchUsesReadOnlyClientAndRelaysWrite(t *testing.
 			if scopeErr != nil {
 				t.Fatal(scopeErr)
 			}
+			if _, _, err := view.CreateTicketWithEvent(context.Background(), domain.CreateTicketInput{
+				Title: "relay ticket", Kind: domain.KindFeature, Severity: domain.SeverityP2,
+			}); err != nil {
+				t.Fatal(err)
+			}
 			return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
-		case "check":
-			data, marshalErr := json.Marshal(validCheckReport())
+		case "register-worktree-binding":
+			data, marshalErr := json.Marshal(validRelayedWorktreeBinding(scope, "AIRA-1"))
 			if marshalErr != nil {
 				t.Fatal(marshalErr)
 			}
@@ -579,8 +584,10 @@ func TestStoreTouchingCarvedDispatchUsesReadOnlyClientAndRelaysWrite(t *testing.
 			return daemon.ResponseFrame{}, nil
 		}
 	}
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "check", Args: map[string]any{}})
-	if !response.OK || len(ops) != 2 || ops[0] != "ensure-scope" || ops[1] != "check" {
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{
+		Verb: "worktree-register", Args: map[string]any{"selector": "AIRA-1", "owner": "session-a"},
+	})
+	if !response.OK || len(ops) != 2 || ops[0] != "ensure-scope" || ops[1] != "register-worktree-binding" {
 		t.Fatalf("response=%+v ops=%v", response, ops)
 	}
 	if view == nil {
@@ -724,10 +731,16 @@ func TestStoreTouchingEnsureScopeReplacesProtoThreeBeforeRelayOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := store.NewScope(db, store.ScopeOptions{
+	view, err := store.NewScope(db, store.ScopeOptions{
 		Root: scope.Root, CommonDir: scope.CommonDir, GitDir: scope.GitDir,
 		ProjectID: scope.ProjectID, WorktreeID: scope.WorktreeID, ProjectSlug: scope.Slug,
 		Prefixes: scope.Prefixes, ConfigDigest: scope.ConfigDigest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := view.CreateTicketWithEvent(context.Background(), domain.CreateTicketInput{
+		Title: "proto upgrade ticket", Kind: domain.KindFeature, Severity: domain.SeverityP2,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -747,14 +760,20 @@ func TestStoreTouchingEnsureScopeReplacesProtoThreeBeforeRelayOp(t *testing.T) {
 			}
 			return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
 		default:
-			if frame.Op != "reconcile" {
+			if frame.Op != "register-worktree-binding" {
 				t.Fatalf("relay op after replacement=%q", frame.Op)
 			}
-			return daemon.ResponseFrame{OK: true, Code: "OK"}, nil
+			data, marshalErr := json.Marshal(validRelayedWorktreeBinding(scope, "AIRA-1"))
+			if marshalErr != nil {
+				t.Fatal(marshalErr)
+			}
+			return daemon.ResponseFrame{OK: true, Code: "OK", Data: data}, nil
 		}
 	}
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "reconcile", Args: map[string]any{}})
-	if !response.OK || exchanges.Load() != 3 || strings.Join(ops, ",") != "ensure-scope,ensure-scope,reconcile" {
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{
+		Verb: "worktree-register", Args: map[string]any{"selector": "AIRA-1", "owner": "session-a"},
+	})
+	if !response.OK || exchanges.Load() != 3 || strings.Join(ops, ",") != "ensure-scope,ensure-scope,register-worktree-binding" {
 		t.Fatalf("response=%+v exchanges=%d ops=%v", response, exchanges.Load(), ops)
 	}
 	select {
@@ -771,7 +790,9 @@ func TestStoreTouchingEnsureScopeConflictPreventsExecution(t *testing.T) {
 		ops = append(ops, frame.Op)
 		return daemon.ResponseFrame{Code: "E_PREFIX_OWNERSHIP_CONFLICT", Error: "E_PREFIX_OWNERSHIP_CONFLICT: owned by another project", Exit: 1}, nil
 	}
-	response := dispatcher.Dispatch(context.Background(), scope, core.Request{Verb: "reconcile", Args: map[string]any{}})
+	response := dispatcher.Dispatch(context.Background(), scope, core.Request{
+		Verb: "worktree-register", Args: map[string]any{"selector": "AIRA-1", "owner": "session-a"},
+	})
 	if response.Code != "E_PREFIX_OWNERSHIP_CONFLICT" || response.Exit != 1 || strings.Join(ops, ",") != "ensure-scope" {
 		t.Fatalf("response=%+v ops=%v", response, ops)
 	}
@@ -1272,12 +1293,11 @@ func TestD7bRealCLIStoreTouchingVerbsRelayThroughDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Two store-touching carved verbs each do one ensure-scope handshake
-	// (reconcile, check); `spend ls` is routed (no handshake). More than two
-	// would mean a writable client open added a registration — the D7b invariant
-	// this guards.
-	if lines := strings.Count(strings.TrimSpace(string(registry)), "\n") + 1; lines != 2 {
-		t.Fatalf("registry lines=%d want exactly two daemon handshakes; a writable client open would add registrations", lines)
+	// reconcile, check, and spend ls are all daemon-routed, so the daemon opens
+	// and registers the scope once on first request and zero local client opens
+	// write to registry.jsonl.
+	if lines := strings.Count(strings.TrimSpace(string(registry)), "\n") + 1; lines != 1 {
+		t.Fatalf("registry lines=%d want 1 daemon registration; a writable client open would add registrations", lines)
 	}
 }
 

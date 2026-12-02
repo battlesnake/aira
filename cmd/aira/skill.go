@@ -17,7 +17,7 @@ const skillInstallUsage = "usage: aira skill install <dir> [--force] (<dir> is r
 
 func runSkill(argv []string, stdout, stderr io.Writer) int {
 	if len(argv) == 1 && strings.ToLower(argv[0]) == "guide" {
-		artifacts, err := core.GenerateSkillArtifacts(core.New(nil).DispatchDescriptors())
+		artifacts, err := core.GenerateSkillArtifacts(core.DispatchDescriptors())
 		if err != nil {
 			return skillError(stderr, err)
 		}
@@ -60,7 +60,7 @@ func installSkill(dir string, force bool, stdout, stderr io.Writer) int {
 			return skillError(stderr, fmt.Errorf("E_SKILL_INSTALL: cannot create target: %w", err))
 		}
 	}
-	artifacts, err := core.GenerateSkillArtifacts(core.New(nil).DispatchDescriptors())
+	artifacts, err := core.GenerateSkillArtifacts(core.DispatchDescriptors())
 	if err != nil {
 		return skillError(stderr, err)
 	}

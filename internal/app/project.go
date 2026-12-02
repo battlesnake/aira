@@ -128,17 +128,7 @@ func discoverGitRoot(ctx context.Context, cwd, notProject string) (string, error
 	return filepath.Abs(strings.TrimSpace(root))
 }
 
-func gitIdentity(ctx context.Context, root string) (Project, error) {
-	common, err := gitValue(ctx, root, "--git-common-dir")
-	if err != nil {
-		return Project{}, errors.New("E_NOT_PROJECT: git common directory is unavailable")
-	}
-	common = absoluteGitPath(root, strings.TrimSpace(common))
-	gitDir, err := gitValue(ctx, root, "--git-dir")
-	if err != nil {
-		return Project{}, errors.New("E_NOT_PROJECT: worktree git directory is unavailable")
-	}
-	gitDir = absoluteGitPath(root, strings.TrimSpace(gitDir))
+func buildGitProject(root, common, gitDir string) (Project, error) {
 	canonicalCommon, err := filepath.EvalSymlinks(common)
 	if err != nil {
 		canonicalCommon = common
@@ -158,16 +148,48 @@ func gitIdentity(ctx context.Context, root string) (Project, error) {
 	}, nil
 }
 
+func discoverGitIdentity(ctx context.Context, cwd, notProject string) (Project, error) {
+	out, err := gitValue(ctx, cwd, "--show-toplevel", "--git-common-dir", "--git-dir")
+	if err != nil {
+		return Project{}, errors.New("E_NOT_PROJECT: " + notProject)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	if len(lines) != 3 {
+		return Project{}, errors.New("E_NOT_PROJECT: " + notProject)
+	}
+	root, err := filepath.Abs(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return Project{}, err
+	}
+	cwdAbs, err := filepath.Abs(cwd)
+	if err != nil {
+		cwdAbs = root
+	}
+	common := absoluteGitPath(cwdAbs, strings.TrimSpace(lines[1]))
+	gitDir := absoluteGitPath(cwdAbs, strings.TrimSpace(lines[2]))
+	return buildGitProject(root, common, gitDir)
+}
+
+func gitIdentity(ctx context.Context, root string) (Project, error) {
+	out, err := gitValue(ctx, root, "--git-common-dir", "--git-dir")
+	if err != nil {
+		return Project{}, errors.New("E_NOT_PROJECT: git directory is unavailable")
+	}
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	if len(lines) != 2 {
+		return Project{}, errors.New("E_NOT_PROJECT: git directory is unavailable")
+	}
+	common := absoluteGitPath(root, strings.TrimSpace(lines[0]))
+	gitDir := absoluteGitPath(root, strings.TrimSpace(lines[1]))
+	return buildGitProject(root, common, gitDir)
+}
+
 func Discover(ctx context.Context, cwd string) (Project, error) {
-	root, err := discoverGitRoot(ctx, cwd, "current directory is not a git worktree")
+	project, err := discoverGitIdentity(ctx, cwd, "current directory is not a git worktree")
 	if err != nil {
 		return Project{}, err
 	}
-	project, err := gitIdentity(ctx, root)
-	if err != nil {
-		return Project{}, err
-	}
-	configPath, err := findConfig(root)
+	configPath, err := findConfig(project.Root)
 	if err != nil {
 		return Project{}, err
 	}
@@ -182,11 +204,7 @@ func Discover(ctx context.Context, cwd string) (Project, error) {
 // DiscoverBootstrap returns git identity before .aira/config exists. It is
 // read-only and is used by the client to describe a routed init request.
 func DiscoverBootstrap(ctx context.Context, cwd string) (Project, error) {
-	root, err := discoverGitRoot(ctx, cwd, "aira init requires a git repository")
-	if err != nil {
-		return Project{}, err
-	}
-	return gitIdentity(ctx, root)
+	return discoverGitIdentity(ctx, cwd, "aira init requires a git repository")
 }
 
 func Open(ctx context.Context, cwd string) (*store.Store, Project, error) {
@@ -597,6 +615,17 @@ func writeConfig(path string, data []byte) error {
 	return nil
 }
 
+func isDeterministicGitRevParseError(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
+		return false
+	}
+	stderr := strings.ToLower(string(exitErr.Stderr))
+	return strings.Contains(stderr, "not a git repository") ||
+		strings.Contains(stderr, "cannot change to") ||
+		strings.Contains(stderr, "dubious ownership")
+}
+
 func gitValue(ctx context.Context, dir string, args ...string) (string, error) {
 	commandArgs := append([]string{"-C", dir, "rev-parse"}, args...)
 	var lastErr error
@@ -606,7 +635,7 @@ func gitValue(ctx context.Context, dir string, args ...string) (string, error) {
 			return out, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || isDeterministicGitRevParseError(err) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)

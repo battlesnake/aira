@@ -129,4 +129,18 @@ func TestDisplayIDProjectionThroughCore(t *testing.T) {
 	if checkResp.Code == "FAIL" {
 		t.Fatalf("check FAILED under namespacing (identity invariant broken): %s", string(checkResp.RawData))
 	}
+
+	// worktree-register and worktree-audit are the canonical verb names (not "worktree").
+	if displayIDVerbs["worktree"] {
+		t.Fatal(`displayIDVerbs must not contain non-canonical "worktree"`)
+	}
+	for _, verb := range []string{"worktree-register", "worktree-audit"} {
+		if !displayIDVerbs[verb] {
+			t.Fatalf("displayIDVerbs missing canonical %q", verb)
+		}
+		projected := c.projectDisplayIDs(verb, map[string]any{"ticket_id": "FEE-BL-2", "id": "FEE-BL-2"})
+		if got := string(projected); !strings.Contains(got, `"ticket_id":"BL-2"`) || strings.Contains(got, "FEE-BL-2") {
+			t.Fatalf("projectDisplayIDs(%q) = %s; want bare BL-2", verb, got)
+		}
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -90,7 +91,6 @@ func gaugeCellUnevaluated(reason string) GaugeCell {
 }
 
 var insightRegistry = []Gauge{
-	{Name: "admission-reserve-adequacy", Title: "Admission reserve vs observed peak RSS", Kind: GaugeKindRatio},
 	{Name: "reviewer-verdict-ratio", Title: "Reviewer verdict kill-rate by source", Kind: GaugeKindRatio},
 	{Name: "recurring-mistakes", Title: "Open findings by category", Kind: GaugeKindDistribution},
 	{Name: "flaky-rate", Title: "Flaky identity-cell rate", Kind: GaugeKindRate},
@@ -105,8 +105,6 @@ var insightRegistry = []Gauge{
 func init() {
 	for i := range insightRegistry {
 		switch insightRegistry[i].Name {
-		case "admission-reserve-adequacy":
-			insightRegistry[i].Compute = computeAdmissionReserveAdequacy
 		case "reviewer-verdict-ratio":
 			insightRegistry[i].Compute = computeReviewerVerdictRatio
 		case "recurring-mistakes":
@@ -525,6 +523,23 @@ func firstReason(existing, fallback string) string {
 		return existing
 	}
 	return fallback
+}
+
+// marginBucket places reserve/peak using exact integer cross-multiplication so
+// no float64 rounding can misclassify a value at the 1.25 or 2.0 boundary.
+func marginBucket(reserve, peak int64) string {
+	r := big.NewInt(reserve)
+	p := big.NewInt(peak)
+	if r.Cmp(p) < 0 {
+		return "shortfall(<1.0)"
+	}
+	if new(big.Int).Mul(r, big.NewInt(4)).Cmp(new(big.Int).Mul(p, big.NewInt(5))) < 0 {
+		return "1.0–1.25"
+	}
+	if r.Cmp(new(big.Int).Mul(p, big.NewInt(2))) < 0 {
+		return "1.25–2.0"
+	}
+	return ">=2.0"
 }
 
 func isLowerHex64(value string) bool {

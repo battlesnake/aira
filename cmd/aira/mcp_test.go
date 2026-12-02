@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"aira/internal/core"
+	"aira/internal/daemon"
 	"aira/internal/store"
 )
 
@@ -530,4 +535,104 @@ func mustCLIRequest(t *testing.T, verb string, positional []string, options map[
 		t.Fatalf("CLI request %s: %v", verb, err)
 	}
 	return request
+}
+
+func TestMCPScopeCacheReusesAndInvalidatesOnConfigChange(t *testing.T) {
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, ".aira")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config")
+	if err := os.WriteFile(cfgPath, []byte(`{"schema":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	cache := newMCPScopeCache(func(_ context.Context, _ string, _ daemon.Paths) (daemon.WorktreeScope, error) {
+		calls++
+		return daemon.WorktreeScope{Root: root, ProjectID: fmt.Sprintf("p-%d", calls)}, nil
+	})
+	first, err := cache.get(context.Background(), root, daemon.Paths{})
+	if err != nil || first.ProjectID != "p-1" || calls != 1 {
+		t.Fatalf("first=%+v calls=%d err=%v", first, calls, err)
+	}
+	second, err := cache.get(context.Background(), root, daemon.Paths{})
+	if err != nil || second.ProjectID != "p-1" || calls != 1 {
+		t.Fatalf("cached second=%+v calls=%d err=%v", second, calls, err)
+	}
+	// Modifying config size/mtime forces fresh discovery.
+	if err := os.WriteFile(cfgPath, []byte(`{"schema":1,"changed":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	third, err := cache.get(context.Background(), root, daemon.Paths{})
+	if err != nil || third.ProjectID != "p-2" || calls != 2 {
+		t.Fatalf("invalidated third=%+v calls=%d err=%v", third, calls, err)
+	}
+}
+
+func TestMCPConcurrentReadOnlyCallDoesNotBlockPing(t *testing.T) {
+	server := newMCPServer(nil)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server.dispatch = func(_ context.Context, req core.Request, _ string) core.Response {
+		close(entered)
+		<-release
+		return core.Response{OK: true, Code: "OK", Data: map[string]any{"verb": req.Verb}}
+	}
+	pr, pw := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		defer outW.Close()
+		done <- server.Serve(context.Background(), pr, outW, io.Discard)
+	}()
+	// Send slow read-only call, wait until it's in flight, then send ping.
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_list","arguments":{}}}`+"\n")
+	<-entered
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n")
+
+	lineCh := make(chan string, 2)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc string
+		for {
+			n, err := outR.Read(buf)
+			if n > 0 {
+				acc += string(buf[:n])
+				for {
+					idx := strings.IndexByte(acc, '\n')
+					if idx < 0 {
+						break
+					}
+					lineCh <- acc[:idx]
+					acc = acc[idx+1:]
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case first := <-lineCh:
+		if !strings.Contains(first, `"id":2`) {
+			t.Fatalf("expected ping id:2 first while read-only call blocked, got %s", first)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ping blocked behind slow read-only tools/call")
+	}
+	close(release)
+	_ = pw.Close()
+	select {
+	case second := <-lineCh:
+		if !strings.Contains(second, `"id":1`) {
+			t.Fatalf("expected read-only call id:1 second, got %s", second)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow read-only call did not finish")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
 }

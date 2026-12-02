@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -30,7 +31,12 @@ import (
 	"aira/internal/store"
 )
 
-func main() { os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "__confine-setup" {
+		os.Exit(runner.RunConfineSetup(os.Args[2:], os.Stderr))
+	}
+	os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
 var runConfined = runner.Confine
 var reserveConfined = runner.ConfineReserve
@@ -58,6 +64,9 @@ func RunWithDispatcher(argv []string, stdout, stderr io.Writer, dispatcher Dispa
 }
 
 func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Reader, injected Dispatcher) int {
+	if len(argv) > 0 && argv[0] == "__confine-setup" {
+		return runner.RunConfineSetup(argv[1:], stderr)
+	}
 	// AIRA-211. `<verb> --help` / `<verb> -h` is answered from the help table
 	// before ANY verb parser or intercept below can refuse or swallow it. Only the
 	// token right after the verb is read (preParseHelpVerb), and a verb with no
@@ -76,9 +85,6 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 			return codes.ExitForCode(store.ErrorCode(err))
 		}
 		return 0
-	}
-	if len(argv) > 0 && argv[0] == "__confine-setup" {
-		return runner.RunConfineSetup(argv[1:], stderr)
 	}
 	if len(argv) > 0 && argv[0] == runner.ConfineSupervisorVerb {
 		return runConfineSupervisor(argv[1:])
@@ -178,7 +184,7 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		return renderVerbHelp(response, renderJSON, stdout, stderr)
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		response := core.New(nil).Do(context.Background(), core.Request{Verb: "help"})
+		response := core.HelpResponse()
 		if !renderJSON && response.OK {
 			return renderHelp(response, stdout, stderr)
 		}
@@ -670,66 +676,102 @@ func stdoutIsTerminal(w io.Writer) bool {
 	return term.IsTerminal(int(file.Fd()))
 }
 
-// parseArgsAllowedOptions is parseArgs' per-VERB option set for the shared
-// positional parser. A test walks it: every option it admits must reach a
-// builder that consumes it, or be refused (an accepted-and-discarded option
-// reads as applied).
-var parseArgsAllowedOptions = map[string]map[string]bool{
-	"init":   {"project": true, "prefixes": true, "id-prefix": true},
-	"eject":  {"project": true, "prefix": true, "purge": true, "force": true},
-	"create": {"kind": true, "severity": true, "labels": true, "body": true, "milestone": true, "hold": true},
-	"rant":   {"tag": true, "severity": true, "ref": true, "idem": true, "by": true, "status": true, "actor": true, "grep": true, "since": true, "limit": true, "newest": true, "full": true, "outcome": true, "note": true, "resolved-by": true, "project": true, "prefix": true},
-	"new":    {"kind": true, "severity": true, "labels": true, "body": true, "milestone": true, "hold": true},
-	"show":   {"fields": true}, "get": {"fields": true}, "review": {"paths": true},
-	"list": {"by": true, "fields": true}, "ls": {"by": true, "fields": true},
-	"grep":   {"kind": true, "by": true, "fields": true},
-	"import": {"strict": true, "tickets": true, "allocated-max": true},
-	"count":  {"by": true}, "reconcile": {"rebuild": true},
-	"claim":   {"steal": true, "actor": true},
-	"release": {"token": true}, "heartbeat": {"token": true},
-	"touch": {"token": true},
-	"ready": {"list": true},
-	// AIRA-176. --owner is accepted on register only; audit has no identity of
-	// its own to declare. Neither takes --owner-attested: attestation is
-	// DERIVED from the resolved owner by the face and can never be asserted on
-	// the command line, or the evidence grade would be forgeable.
-	"worktree-register": {"base": true, "owner": true},
-	"worktree-audit":    {"base": true},
-	"find":              {"category": true, "severity": true, "verdict": true, "source": true, "message": true, "file": true, "requirement": true, "by": true, "fields": true, "disposition": true, "reason": true, "actor": true},
-	"req":               {"status": true, "fields": true},
-	"test-report":       {"format": true, "explain": true, "all": true, "ticket": true, "phase": true, "commit": true, "branch": true, "suite": true, "config": true, "config-env": true, "shard": true, "retry": true},
-	"spend":             {"provider": true, "model": true, "source": true, "ticket": true, "phase": true, "at": true, "session": true, "agent": true, "turn-id": true, "total": true, "cost-usd": true, "usage-file": true, "bucket": true, "reasoning-subset": true, "resolve-ticket": true, "by": true},
-	"quota":             {"provider": true, "source": true, "at": true, "window": true, "used": true, "limit": true, "remaining": true, "reset-at": true},
-	"insights":          {},
-	"lease":             {},
-	"tui":               nil,
-	// AIRA-252. `board` takes no options today; the nil entry refuses an unknown
-	// one by name rather than silently accepting and discarding it.
-	"board": nil,
-	// AIRA-127. `top` takes no options today; the entry exists so an unknown
-	// one is refused by name rather than silently accepted and discarded.
-	"top":            nil,
-	"git":            {},
-	"confine-list":   {"slice": true, "owner": true},
-	"confine-budget": {"slice": true, "owner": true, "limit": true, "direction": true, "grep": true},
-	"confine-stats":  {"repo": true, "all": true, "session": true, "command": true, "ticket": true, "since": true, "by": true, "limit": true, "owner": true},
-	// AIRA (admission-counter rebuild) S18.
-	"confine-dump": {"dump": true, "slice": true, "owner": true},
-	"confine-kill": {"steal": true, "slice": true, "owner": true},
-	// AIRA-309, the kill verb's option set: same selector, same owner guard.
-	"confine-front": {"steal": true, "slice": true, "owner": true},
-	// AIRA-381. No --slice: session tiers are machine-wide, and an
-	// accepted-and-ignored --slice is what AIRA-82/196 refuse.
-	"confine-session-tier": {"owner": true},
-	// AIRA-312, the kill verb's option set plus the new reserve, which uses the
-	// launch form's own --memory-reserve spelling and size grammar.
-	"confine-resize": {"memory-reserve": true, "steal": true, "slice": true, "owner": true},
-	// AIRA-196. No --slice on either: both address a job through the durable
-	// record store, never a cgroup slice, and an accepted-and-ignored --slice
-	// is exactly the silently discarded scope AIRA-82 refuses.
-	"confine-log":   {"stream": true, "from": true, "tail": true, "follow": true, "full": true, "grep": true, "owner": true},
-	"confine-input": {"close": true, "steal": true, "owner": true},
-	"watch":         {"from": true, "from-start": true, "verb": true},
+// parseArgsOptionTables derives per-verb allowed CLI options and boolean flags
+// from core.DispatchDescriptors() once via sync.Once, applying the small set of
+// CLI-specific renames/exclusions and non-descriptor CLI verbs.
+var (
+	parseArgsTablesOnce sync.Once
+	cliAllowedOptions   map[string]map[string]bool
+	cliBoolOptions      map[string]map[string]bool
+)
+
+func parseArgsOptionTables() (map[string]map[string]bool, map[string]map[string]bool) {
+	parseArgsTablesOnce.Do(func() {
+		allowed := map[string]map[string]bool{
+			"tui":   nil,
+			"board": nil,
+			"top":   nil,
+			"git":   {},
+			"watch": {"from": true, "from-start": true, "verb": true},
+		}
+		bools := map[string]map[string]bool{
+			"watch": {"from-start": true},
+		}
+		// CLI options that rename or omit a core descriptor ArgSpec.
+		renames := map[string]map[string]string{
+			"rant":        {"tags": "tag", "refs": "ref", "idempotency_key": "idem"},
+			"test-report": {"env_digest": "config-env"},
+		}
+		excluded := map[string]map[string]bool{
+			"rant":              {"severity_filter": true},
+			"worktree-register": {"owner_attested": true},
+			"find":              {"line": true, "query": true},
+			"test-report":       {"raw": true},
+			"spend":             {"raw": true, "query": true},
+			"quota":             {"query": true},
+			"insights":          {"name": true},
+			"link":              {"list": true},
+			"confine-input":     {"data": true},
+		}
+		// Verbs handled by dedicated parsers outside parseArgs' generic loop.
+		dedicated := map[string]bool{
+			"help": true, "install": true, "confine": true, "confine-reserve": true,
+			"confine-status": true, "drain": true, "git": true,
+		}
+		for _, desc := range core.DispatchDescriptors() {
+			if dedicated[desc.Name] {
+				continue
+			}
+			opts := map[string]bool{}
+			bopts := map[string]bool{}
+			for _, arg := range desc.Args {
+				if arg.Name == "subverb" || excluded[desc.Name][arg.Name] {
+					continue
+				}
+				// eject accepts --project in addition to positional [project-id].
+				if arg.Positional && !(desc.Name == "eject" && arg.Name == "project") {
+					continue
+				}
+				cliName := strings.ReplaceAll(arg.Name, "_", "-")
+				if renamed, ok := renames[desc.Name][arg.Name]; ok {
+					cliName = renamed
+				}
+				opts[cliName] = true
+				if arg.Kind == core.ArgKindBool {
+					bopts[cliName] = true
+				}
+			}
+			if desc.Name == "confine-dump" {
+				opts["dump"] = true
+			}
+			if desc.Name == "ready" {
+				opts["list"] = true
+				bopts["list"] = true
+			}
+			allowed[desc.Name] = opts
+			if len(bopts) > 0 {
+				bools[desc.Name] = bopts
+			}
+		}
+		// CLI verb aliases share their canonical verb's option and bool sets.
+		for alias, canonical := range map[string]string{"new": "create", "get": "show", "ls": "list"} {
+			allowed[alias] = allowed[canonical]
+			if b, ok := bools[canonical]; ok {
+				bools[alias] = b
+			}
+		}
+		cliAllowedOptions = allowed
+		cliBoolOptions = bools
+	})
+	return cliAllowedOptions, cliBoolOptions
+}
+
+func cliOptionIsBool(verb, name string) bool {
+	if name == "rebuild" || name == "steal" || name == "strict" {
+		return true
+	}
+	_, bools := parseArgsOptionTables()
+	return bools[verb][name]
 }
 
 func parseArgs(verb string, argv []string) ([]string, map[string]string, error) {
@@ -777,7 +819,7 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 		if name == "help" {
 			return nil, nil, &helpRequestError{flag: "--help"}
 		}
-		if name == "rebuild" || name == "steal" || name == "strict" || (name == "tickets" && verb == "import") || ((name == "purge" || name == "force") && verb == "eject") || (name == "close" && verb == "confine-input") || (name == "from-start" && verb == "watch") || (name == "list" && verb == "ready") || ((name == "follow" || name == "full") && verb == "confine-log") || ((name == "reasoning-subset" || name == "resolve-ticket") && verb == "spend") || (name == "all" && (verb == "test-report" || verb == "confine-stats")) || ((name == "newest" || name == "full") && verb == "rant") || (name == "hold" && (verb == "create" || verb == "new")) {
+		if cliOptionIsBool(verb, name) {
 			options[name] = "true"
 			continue
 		}
@@ -806,7 +848,7 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 			options[name] = argv[i]
 		}
 	}
-	allowed := parseArgsAllowedOptions
+	allowed, _ := parseArgsOptionTables()
 	// Sorted, so which bad option is named does not depend on map order.
 	for _, name := range sortedKeys(options) {
 		if !allowed[verb][name] {
@@ -1488,7 +1530,7 @@ var confineHelpVerbs = []string{"confine", "confine-list", "confine-budget", "co
 func runConfineHelpCommand(renderJSON bool, stdout, stderr io.Writer) int {
 	response, found := verbHelpResponse("confine")
 	if !found {
-		return render(core.New(nil).Do(context.Background(), core.Request{Verb: "help"}), renderJSON, stdout, stderr)
+		return render(core.HelpResponse(), renderJSON, stdout, stderr)
 	}
 	return renderVerbHelp(response, renderJSON, stdout, stderr)
 }
@@ -2209,9 +2251,11 @@ func resolveOwnerIn(ctx context.Context, explicit, dir string) (string, error) {
 	if discoverDir == "" {
 		discoverDir = "."
 	}
-	if project, err := app.Discover(ctx, discoverDir); err == nil && project.WorktreeID != "" {
-		if err := runner.ValidateConfineIdentity(project.WorktreeID); err == nil {
-			return project.WorktreeID, nil
+	if hasAiraConfigInAncestors(discoverDir) {
+		if project, err := app.Discover(ctx, discoverDir); err == nil && project.WorktreeID != "" {
+			if err := runner.ValidateConfineIdentity(project.WorktreeID); err == nil {
+				return project.WorktreeID, nil
+			}
 		}
 	}
 	if dir != "" {
@@ -2233,6 +2277,29 @@ func resolveOwnerIn(ctx context.Context, explicit, dir string) (string, error) {
 		return runner.ConfineUnknownOwner, nil
 	}
 	return runner.InferConfineOwner(cwd), nil
+}
+
+// hasAiraConfigInAncestors reports whether any ancestor of dir contains
+// .aira/config. Checking this before app.Discover avoids forking git in
+// directories that cannot belong to an initialised AIRA project.
+func hasAiraConfigInAncestors(dir string) bool {
+	current, err := filepath.Abs(dir)
+	if err != nil {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(current); err == nil {
+		current = resolved
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(current, ".aira", "config")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
 }
 
 func runConfineManagementCommand(ctx context.Context, options map[string]string, jsonOutput bool, stdout, stderr io.Writer, injected Dispatcher) int {
@@ -3109,7 +3176,7 @@ func refuseOptionsNotDeclared(verb string, args map[string]any, options map[stri
 	if subverb == "" || len(options) == 0 {
 		return nil
 	}
-	descriptor, ok := descriptorNamed(core.New(nil).DispatchDescriptors(), verb)
+	descriptor, ok := descriptorNamed(core.DispatchDescriptors(), verb)
 	if !ok || len(descriptor.Operations) == 0 {
 		return nil
 	}
