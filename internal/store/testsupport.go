@@ -22,25 +22,31 @@ func TotalRowChanges(db *DB) int64 {
 	if err := db.db.QueryRow(`SELECT total_changes()`).Scan(&changes); err != nil {
 		return -1
 	}
+	db.confineMu.Lock()
+	confineConn := db.confineDB
+	db.confineMu.Unlock()
+	if confineConn != nil {
+		var confineChanges int64
+		if err := confineConn.QueryRow(`SELECT total_changes()`).Scan(&confineChanges); err != nil {
+			return -1
+		}
+		changes += confineChanges
+	}
 	return changes
 }
 
 // SeedConfinePeakHistoryBulk directly inserts n synthetic confine_peak_history
 // rows, ONE per distinct signature ("bulk-seed-<i>"), in a SINGLE transaction —
-// bypassing RecordConfinePeak's per-call BeginTx/Commit (and this database's
-// synchronous=FULL fsync) so a test can cheaply grow the table to a volume that
-// exercises a real batch-read's wall-clock cost (AIRA-242).
-//
-// One row per signature deliberately stays under RecordConfinePeak's
-// per-(kind,signature) retention cap (20, confinePeakHistoryLimit) so nothing
-// written here is later evicted by that trimming logic — every row this
-// function writes is still present for the whole test.
+// bypassing RecordConfinePeak's per-call BeginTx/Commit so a test can cheaply
+// grow the table to a volume that exercises a real batch-read's wall-clock cost
+// (AIRA-242).
 func SeedConfinePeakHistoryBulk(db *DB, n int) error {
-	if db == nil || db.db == nil {
-		return fmt.Errorf("E_DAEMON_UNAVAILABLE: state database is unavailable")
-	}
 	ctx := context.Background()
-	tx, err := db.db.BeginTx(ctx, nil)
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return translateDBError(err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return translateDBError(err)
 	}

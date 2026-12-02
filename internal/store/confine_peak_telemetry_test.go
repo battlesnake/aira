@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -59,7 +58,7 @@ func TestRecordConfinePeakStoresTheTelemetryAsGiven(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	present := readTelemetryRows(t, db.db, "present")
+	present := readTelemetryRows(t, db.confineDB, "present")
 	if len(present) != 1 {
 		t.Fatalf("rows=%+v", present)
 	}
@@ -68,7 +67,7 @@ func TestRecordConfinePeakStoresTheTelemetryAsGiven(t *testing.T) {
 		!row.startedAtMS.Valid || row.startedAtMS.Int64 != 1_763_078_400_000 || !row.repo.Valid || row.repo.String != "0123456789abcdef" {
 		t.Fatalf("stored values differ from the given ones: %+v", row)
 	}
-	absent := readTelemetryRows(t, db.db, "absent")
+	absent := readTelemetryRows(t, db.confineDB, "absent")
 	if len(absent) != 1 || absent[0].wallMS.Valid || absent[0].waitMS.Valid || absent[0].startedAtMS.Valid || absent[0].repo.Valid {
 		t.Fatalf("absent facts must be NULL, never 0 or \"\": %+v", absent)
 	}
@@ -96,7 +95,7 @@ func TestConfinePeakHistoryTelemetryChangesNothingElse(t *testing.T) {
 				}
 			}
 		}
-		rows := readTelemetryRows(t, db.db, "make\x00test")
+		rows := readTelemetryRows(t, db.confineDB, "make\x00test")
 		if len(rows) != 40 {
 			t.Fatalf("retained=%d, want 40 (20 per repo)", len(rows))
 		}
@@ -149,84 +148,4 @@ func TestConfinePeakHistoryTelemetryChangesNothingElse(t *testing.T) {
 			}
 		}
 	})
-}
-
-// TestConfinePeakHistoryTelemetryUpgrade is T8: a store written with the
-// pre-323 DDL opens to the new shape, its old rows read NULL (not 0) in the new
-// columns, and the upgraded columns have exactly the fresh DDL's shape.
-//
-// verifies: AIRA-323
-func TestConfinePeakHistoryTelemetryUpgrade(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "state.db")
-	legacy, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// master's DDL immediately before AIRA-323 (post-AIRA-180).
-	if _, err := legacy.ExecContext(ctx, `CREATE TABLE confine_peak_history (
-		    signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL,
-		    kind TEXT NOT NULL DEFAULT 'confine', budget INTEGER, budget_basis TEXT,
-		    CHECK(length(signature)>0), CHECK(peak_rss IS NULL OR peak_rss>0), CHECK(oom IN (0,1)),
-		    CHECK(length(kind)>0), CHECK(budget IS NULL OR budget>0)
-		)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := legacy.ExecContext(ctx,
-		`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,kind) VALUES('legacy',4096,0,'2026-11-01T00:00:00Z','confine')`); err != nil {
-		t.Fatal(err)
-	}
-	if err := legacy.Close(); err != nil {
-		t.Fatal(err)
-	}
-	upgraded, err := OpenDB(path, filepath.Join(dir, "registry.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer upgraded.Close()
-	rows := readTelemetryRows(t, upgraded.db, "legacy")
-	if len(rows) != 1 || rows[0].wallMS.Valid || rows[0].waitMS.Valid || rows[0].startedAtMS.Valid || rows[0].repo.Valid {
-		t.Fatalf("a pre-323 row must read NULL (unevaluated) in every new column, not a default: %+v", rows)
-	}
-	fresh := openConfineHistoryTestDB(t)
-	want := telemetryColumnShapes(t, fresh.db)
-	got := telemetryColumnShapes(t, upgraded.db)
-	for _, column := range telemetryColumns {
-		if want[column] == "" {
-			t.Fatalf("fresh DDL lacks %s: %v", column, want)
-		}
-		if got[column] != want[column] {
-			t.Fatalf("column %s: upgraded shape %q != fresh DDL shape %q", column, got[column], want[column])
-		}
-	}
-	// Re-opening is the losing side of the concurrent-opener race.
-	second, err := OpenDB(path, filepath.Join(dir, "registry.jsonl"))
-	if err != nil {
-		t.Fatalf("second open after migration: %v", err)
-	}
-	_ = second.Close()
-}
-
-// telemetryColumnShapes returns "type|notnull|default" per new column.
-func telemetryColumnShapes(t *testing.T, conn *sql.DB) map[string]string {
-	t.Helper()
-	rows, err := conn.Query(`SELECT name, type, "notnull", COALESCE(dflt_value, '<null>') FROM pragma_table_info('confine_peak_history')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	shapes := map[string]string{}
-	for rows.Next() {
-		var name, kind, def string
-		var notNull int
-		if err := rows.Scan(&name, &kind, &notNull, &def); err != nil {
-			t.Fatal(err)
-		}
-		shapes[name] = fmt.Sprintf("%s|%d|%s", kind, notNull, def)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return shapes
 }

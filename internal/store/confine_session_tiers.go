@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 )
 
 // ConfineSessionTiers reads every stored session priority mark (AIRA-381):
@@ -10,10 +9,11 @@ import (
 // validates the rows itself (an unusable row makes the whole table unevaluated,
 // never a silently dropped mark), so this reader returns them as stored.
 func (db *DB) ConfineSessionTiers(ctx context.Context) (map[string]string, error) {
-	if db == nil || db.db == nil {
-		return nil, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return nil, translateDBError(err)
 	}
-	rows, err := db.db.QueryContext(ctx, `SELECT owner, tier FROM confine_session_tiers`)
+	rows, err := conn.QueryContext(ctx, `SELECT owner, tier FROM confine_session_tiers`)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -37,10 +37,11 @@ func (db *DB) ConfineSessionTiers(ctx context.Context) (map[string]string, error
 // only with a table it loaded from here and then changed by one set, so it
 // never deletes a row the daemon did not read (AIRA-381 §3.1).
 func (db *DB) ReplaceConfineSessionTiers(ctx context.Context, marks map[string]string) error {
-	if db == nil || db.db == nil {
-		return errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return translateDBError(err)
 	}
-	tx, err := db.db.BeginTx(ctx, nil)
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return translateDBError(err)
 	}

@@ -232,7 +232,7 @@ func (s *Store) gitValue(ctx context.Context, args ...string) string {
 }
 
 func nextTestReportNumbers(ctx context.Context, conn *sql.Conn, project string) (int64, int64, error) {
-	return nextCounterNumbers(ctx, conn, project, "test_report_counter", "E_TESTREPORT_INVALID: report counter is invalid")
+	return nextCounterNumbers(ctx, conn, project, "test_report", "E_TESTREPORT_INVALID: report counter is invalid")
 }
 
 func (s *Store) findIdempotentReport(ctx context.Context, conn *sql.Conn, input domain.TestReportInput) (domain.TestReport, bool, error) {

@@ -18,17 +18,15 @@ func resourceBudgetTestTime() time.Time {
 // the owner handle NewScope already stores.
 func newResourceBudgetTestScope(t *testing.T, db *DB) *Store {
 	t.Helper()
-	return &Store{db: db.db, owner: db, clock: systemClock{}}
+	return &Store{db: db.db, sharedDB: db, owner: db, clock: systemClock{}}
 }
 
-// totalChanges is SQLite's own row-write counter for this connection. The store
-// pins the pool to one connection (OpenDB's SetMaxOpenConns(1)), so it is an
-// exact write count for everything this test does.
+// totalChanges is SQLite's own row-write counter across state.db and confine.db.
 func (db *DB) totalChanges(t *testing.T) int64 {
 	t.Helper()
-	var changes int64
-	if err := db.db.QueryRow(`SELECT total_changes()`).Scan(&changes); err != nil {
-		t.Fatal(err)
+	changes := TotalRowChanges(db)
+	if changes < 0 {
+		t.Fatal("TotalRowChanges returned -1")
 	}
 	return changes
 }
@@ -399,6 +397,7 @@ func TestResourceBudgetDaemonScopeRepoPartitionAndAnonMargin(t *testing.T) {
 	// Daemon scope has owner == nil and 64-hex projectID starting with repoA.
 	daemonScope := &Store{
 		db:        db.db,
+		sharedDB:  db,
 		owner:     nil,
 		projectID: repoA + strings.Repeat("0", 48),
 		clock:     systemClock{},

@@ -367,40 +367,6 @@ func TestRantRedactReportsIncompletePhysicalErasureWhenWALHeld(t *testing.T) {
 	}
 }
 
-func TestRantRedactWorksAfterUpgradingStaleReviewTrigger(t *testing.T) {
-	base := t.TempDir()
-	root := filepath.Join(base, "repo")
-	s := openRantStore(t, base, root)
-	// Simulate a pre-fix database: swap the current trigger for the old
-	// unconditional one that blocks ANY update to rant_reviews.
-	if _, err := s.db.Exec(`DROP TRIGGER rant_reviews_no_update`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`CREATE TRIGGER rant_reviews_no_update BEFORE UPDATE ON rant_reviews BEGIN SELECT RAISE(ABORT,'rant reviews are append-only'); END`); err != nil {
-		t.Fatal(err)
-	}
-	// Reopening must upgrade the stale trigger so redaction of a reviewed rant
-	// scrubs the note instead of aborting the whole redaction.
-	s2 := openRantStore(t, base, root)
-	added, err := s2.AddRant(context.Background(), domain.RantInput{Body: "secret to scrub", Actor: "terra"}, gitcontext.GitContext{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s2.ReviewRant(context.Background(), added.Rant.ID, domain.RantReviewInput{Reviewer: "owner", Outcome: domain.RantOutcomePlanned, Note: "a note"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s2.RedactRant(context.Background(), added.Rant.ID); err != nil {
-		t.Fatalf("redaction aborted against a non-upgraded trigger: %v", err)
-	}
-	got, err := s2.GetRant(added.Rant.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Reviews) != 1 || got.Reviews[0].Note != domain.RedactedRantBody {
-		t.Fatalf("note not scrubbed after trigger upgrade: %#v", got.Reviews)
-	}
-}
-
 func TestRantListUnreviewedSinceAndCountByActor(t *testing.T) {
 	s, _ := rantTestStore(t)
 	one := mustAddRant(t, s, domain.RantInput{Body: "one", Tags: []string{"infra"}, Actor: "terra"})

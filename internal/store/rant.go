@@ -505,7 +505,7 @@ func (s *Store) CountRants(query, by string) (RantCountResult, error) {
 }
 
 func nextRantNumbers(ctx context.Context, conn *sql.Conn, project string) (int64, int64, error) {
-	return nextCounterNumbers(ctx, conn, project, "rant_counter", domain.CodeRantInvalid+": rant counter is invalid")
+	return nextCounterNumbers(ctx, conn, project, "rant", domain.CodeRantInvalid+": rant counter is invalid")
 }
 
 func (s *Store) loadRant(ctx context.Context, queryer interface {

@@ -224,7 +224,7 @@ func TestStreamOnEmptyHistory(t *testing.T) {
 func TestStreamKeepsUnknownMeasurementsNil(t *testing.T) {
 	db := streamFixture(t)
 	// A row written outside RecordConfinePeak with NULLs and a NULL basis.
-	if _, err := db.db.Exec(`INSERT INTO confine_peak_history(kind,signature,peak_rss,oom,at,budget,budget_basis) VALUES('confine','nulls',NULL,0,'2026-09-01T00:00:00Z',NULL,NULL)`); err != nil {
+	if _, err := db.confineDB.Exec(`INSERT INTO confine_peak_history(kind,signature,peak_rss,oom,at,budget,budget_basis) VALUES('confine','nulls',NULL,0,'2026-09-01T00:00:00Z',NULL,NULL)`); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := drain(t, db, "confine", "", "a\x00b")

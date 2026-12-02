@@ -355,7 +355,7 @@ func (s *Store) exactRecord(id, anchor string) (TicketRecord, error) {
 		return TicketRecord{}, fmt.Errorf("E_CONFIG_INVALID: filename/frontmatter mismatch %s", repoPath(s.root, path))
 	}
 	record := TicketRecord{Ticket: ticket, Body: body, Path: repoPath(s.root, path), WorktreeID: s.worktreeID, Digest: digestBytes(data)}
-	if relations, relationWarnings, relationErr := s.derivedRelationViewsWithWarnings(id); relationErr != nil {
+	if relations, relationWarnings, relationErr := s.exactRelationViews(id, ticket, record.Path); relationErr != nil {
 		return TicketRecord{}, relationErr
 	} else {
 		record.Relations = relations
@@ -371,6 +371,84 @@ func (s *Store) exactRecord(id, anchor string) (TicketRecord, error) {
 		return TicketRecord{}, err
 	}
 	return record, nil
+}
+
+// exactRelationViews builds relation views and relation warnings for one ticket
+// using its parsed frontmatter plus indexed SQLite relation edges stored on
+// other tickets — avoiding an O(N) full-directory scan of .aira/tickets/*.md.
+func (s *Store) exactRelationViews(id string, ticket domain.Ticket, canonicalPath string) ([]domain.RelationView, []string, error) {
+	views := make([]domain.RelationView, 0, len(ticket.Relations))
+	seen := make(map[domain.RelationView]struct{}, len(ticket.Relations))
+	var warnings []string
+	addView := func(v domain.RelationView) {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			views = append(views, v)
+		}
+	}
+	for _, rel := range ticket.Relations {
+		if !domain.ValidRelationKind(rel.Kind) || rel.From == rel.To {
+			warnings = appendUniqueStrings(warnings, "W_RELATION_INVALID")
+			continue
+		}
+		for _, ep := range []string{rel.From, rel.To} {
+			if ep == id {
+				continue
+			}
+			if _, statErr := os.Lstat(s.ticketPath(ep)); statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					warnings = appendUniqueStrings(warnings, "W_RELATION_TARGET_MISSING")
+				} else {
+					warnings = appendUniqueStrings(warnings, "W_RELATION_UNOBSERVABLE")
+				}
+			}
+		}
+		if domain.CanonicalRelationOwner(rel.From, rel.To) != id {
+			warnings = appendUniqueStrings(warnings, "W_RELATION_INVALID")
+		}
+		if rel.From == id {
+			addView(domain.RelationView{Kind: rel.Kind, From: id, To: rel.To})
+		} else if rel.To == id {
+			addView(domain.RelationView{Kind: rel.Kind.Inverse(), From: id, To: rel.From})
+		}
+	}
+	rows, err := s.db.Query(
+		`SELECT kind, from_id, to_id, canonical_file FROM relations
+		 WHERE project_id=? AND worktree_id=? AND canonical_file <> ? AND (from_id=? OR to_id=?)`,
+		s.projectID, s.worktreeID, canonicalPath, id, id,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kindStr, fromID, toID, cf string
+		if err := rows.Scan(&kindStr, &fromID, &toID, &cf); err != nil {
+			return nil, nil, err
+		}
+		if _, statErr := os.Lstat(repoAbsolutePath(s.root, cf)); statErr != nil {
+			continue
+		}
+		kind := domain.RelationKind(kindStr)
+		if fromID == id {
+			addView(domain.RelationView{Kind: kind, From: id, To: toID})
+		} else if toID == id {
+			addView(domain.RelationView{Kind: kind.Inverse(), From: id, To: fromID})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	sort.Slice(views, func(i, j int) bool {
+		if views[i].Kind != views[j].Kind {
+			return views[i].Kind < views[j].Kind
+		}
+		if views[i].From != views[j].From {
+			return domain.IDLess(views[i].From, views[j].From)
+		}
+		return domain.IDLess(views[i].To, views[j].To)
+	})
+	return views, warnings, nil
 }
 
 func appendUniqueStrings(values []string, additions ...string) []string {

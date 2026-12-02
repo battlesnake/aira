@@ -582,9 +582,14 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		s.runScopeReaper(scopeReaperCtx, scopeReapInterval)
 	}()
 	// AIRA-268. The VRAM sampler refreshes the GPU-memory snapshot off-lock so the
-	// admission fit never forks nvidia-smi under queue.mu. It exits on ctx and forks
-	// only after VRAM has actually been requested (a non-GPU box never forks).
-	go s.runVRAMSampler(ctx)
+	// admission fit never forks nvidia-smi under queue.mu. It exits on cancel and
+	// forks only after VRAM has actually been requested (a non-GPU box never forks).
+	vramSamplerCtx, cancelVRAMSampler := context.WithCancel(ctx)
+	vramSamplerDone := make(chan struct{})
+	go func() {
+		defer close(vramSamplerDone)
+		s.runVRAMSampler(vramSamplerCtx)
+	}()
 	watchdogCtx, cancelWatchdog := context.WithCancel(ctx)
 	watchdogDone := make(chan struct{})
 	watchdogRuntimeDeps := watchdogDeps{}
@@ -691,6 +696,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	cancelFlusher()
 	cancelDiscovery()
 	cancelScopeReaper()
+	cancelVRAMSampler()
 	cancelWatchdog()
 	cancelSliceCeiling()
 	cancelOOMSteer()
@@ -704,6 +710,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		<-flusherDone
 		<-discoveryDone
 		<-scopeReaperDone
+		<-vramSamplerDone
 		<-watchdogDone
 		<-sliceCeilingDone
 		<-steerDone
@@ -1420,11 +1427,8 @@ func (s *Server) coreForScope(scope WorktreeScope) (*core.Core, error) {
 	return core.New(view), nil
 }
 
-func (s *Server) ensureScope(ctx context.Context, scope WorktreeScope) core.Response {
-	view, cached, err := s.storeForScope(scope)
-	if err == nil && cached {
-		err = view.Register(ctx)
-	}
+func (s *Server) ensureScope(_ context.Context, scope WorktreeScope) core.Response {
+	_, _, err := s.storeForScope(scope)
 	if err != nil {
 		code := store.ErrorCode(err)
 		if strings.HasPrefix(err.Error(), CodeProjectInvalid) {
@@ -1437,9 +1441,9 @@ func (s *Server) ensureScope(ctx context.Context, scope WorktreeScope) core.Resp
 	return core.Response{OK: true, Code: "OK"}
 }
 
-// storeForScope returns whether the scope came from the cache. A fresh
-// NewScope has already registered exactly once; callers use cached to decide
-// whether an explicit refresh is required.
+// storeForScope returns a cached or newly constructed scope view. Blocking
+// store.NewScope disk and SQLite I/O runs without holding s.mu while keeping a
+// project-use count active so concurrent eject waits for completion.
 func (s *Server) storeForScope(scope WorktreeScope) (*store.Store, bool, error) {
 	root, err := store.CanonicalPath(scope.Root)
 	if err != nil {
@@ -1471,26 +1475,37 @@ func (s *Server) storeForScope(scope WorktreeScope) (*store.Store, bool, error) 
 		<-cached.ready
 		return cached.view, true, nil
 	}
+	if s.projectUses == nil {
+		s.projectUses = make(map[string]int)
+	}
+	// Hold a project use reference across both NewScope and the initial reap so
+	// eject waits for the entire fresh-scope construction to drain.
+	s.projectUses[projectID]++
+	s.mu.Unlock()
+	defer s.endProjectUse(projectID)
+
 	options := scope.StoreOptions()
 	options.Root, options.CommonDir, options.GitDir = root, common, gitDir
 	options.ProjectID, options.WorktreeID = projectID, worktreeID
 	options.LeaseStateDir = filepath.Join(s.Paths.LeaseStateDir, worktreeID)
 	view, err := store.NewScope(s.db, options)
 	if err != nil {
-		s.mu.Unlock()
 		return nil, false, err
+	}
+	s.mu.Lock()
+	if _, blocked := s.ejecting[projectID]; blocked {
+		s.mu.Unlock()
+		return nil, false, fmt.Errorf("E_NOT_ADOPTED: project %s is being ejected", projectID)
+	}
+	if existing := s.scopes[key]; existing != nil {
+		s.mu.Unlock()
+		<-existing.ready
+		return existing.view, true, nil
 	}
 	entry := &scopeEntry{view: view, ready: make(chan struct{})}
 	s.scopes[key] = entry
 	s.recordCoveredWorktreeLocked(worktreeID)
-	if s.projectUses == nil {
-		s.projectUses = make(map[string]int)
-	}
-	// Fresh scope construction continues with a reap after releasing s.mu.
-	// Count that tail as active so eject's exclusion waits for it to finish.
-	s.projectUses[projectID]++
 	s.mu.Unlock()
-	defer s.endProjectUse(projectID)
 	defer close(entry.ready)
 	if _, err := s.reap(context.Background(), view); err != nil {
 		log.Printf("aira daemon: initial reap project %s: %v", view.ProjectID(), err)

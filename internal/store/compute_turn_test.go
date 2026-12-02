@@ -284,36 +284,6 @@ func TestComputeTurnUniqueIndexBackstopsTheLookup(t *testing.T) {
 	}
 }
 
-func TestComputeTurnMigrationOnLegacyDatabase(t *testing.T) {
-	base, dbPath := legacyComputeDB(t, false)
-	s, err := Open(context.Background(), Options{
-		Root: base, CommonDir: filepath.Join(base, "common"), DBPath: dbPath,
-		RegistryPath: filepath.Join(base, "state", "registry.jsonl"), ProjectID: "project-aira",
-		WorktreeID: "main", ProjectSlug: "aira", Prefixes: []string{"AIRA"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	for _, column := range []string{"turn_id", "ticket_status"} {
-		if !columnPresent(t, s.db, "compute_events", column) {
-			t.Fatalf("migration omitted %s", column)
-		}
-	}
-	rows, err := s.ListComputeEvents("")
-	if err != nil || len(rows) != 1 || rows[0].TurnID != "" || rows[0].TicketStatus != domain.TicketStatusUnknown {
-		t.Fatalf("legacy row = %+v err=%v, want turn_id empty and ticket_status unknown", rows, err)
-	}
-	// The index exists on the migrated database too: the backstop must hold there.
-	if _, err := s.AddComputeEvent(context.Background(), anthropicTurn("s1", "t1", 1, 1)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO compute_events(project_id,id,model,provider,at,session,agent,source,conservation,at_seq,turn_id)
-		VALUES('project-aira','CE-dup','m','anthropic','2026-10-09T00:00:00Z','s1','','claude-mod','unevaluated',99,'t1')`); err == nil {
-		t.Fatal("migrated database lacks the unique turn index")
-	}
-}
-
 // ---- ticket association (opt-in --resolve-ticket) ----
 
 func resolveInput(session, turn string) domain.ComputeEventInput {

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -189,53 +188,5 @@ func TestRantIdempotencyDiscriminatesOnOriginWhenGitContextIsUnevaluated(t *test
 	retry, err := redirected.AddRant(context.Background(), domain.RantInput{Body: "foreign", Actor: "opus", IdempotencyKey: "attempt-2"}, gitcontext.GitContext{})
 	if err != nil || !retry.Idempotent || retry.Rant.ID != first.Rant.ID {
 		t.Fatalf("honest foreign retry: %#v err=%v", retry, err)
-	}
-}
-
-// A rant row written before the origin column existed reads back as LOCAL, not
-// as a foreign rant of unknown origin.
-func TestRantOriginColumnIsAddedToAnOlderDatabaseAndDefaultsToLocal(t *testing.T) {
-	base := t.TempDir()
-	dbPath := filepath.Join(base, "state.db")
-	registry := filepath.Join(base, "registry.jsonl")
-	root := filepath.Join(base, "repo")
-	common := filepath.Join(root, ".git")
-	if err := os.MkdirAll(common, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	first, err := Open(context.Background(), Options{Root: root, CommonDir: common, DBPath: dbPath, RegistryPath: registry, ProjectID: "project-old", WorktreeID: "wt-old", ProjectSlug: "old", Prefixes: []string{"OLD"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	added, err := first.AddRant(context.Background(), domain.RantInput{Body: "written before the column existed", Actor: "opus"}, gitcontext.GitContext{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	raw, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(`ALTER TABLE rants DROP COLUMN origin_project_id`); err != nil {
-		t.Fatalf("simulate the older schema: %v", err)
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	reopened, err := Open(context.Background(), Options{Root: root, CommonDir: common, DBPath: dbPath, RegistryPath: registry, ProjectID: "project-old", WorktreeID: "wt-old", ProjectSlug: "old", Prefixes: []string{"OLD"}})
-	if err != nil {
-		t.Fatalf("reopen an older database: %v", err)
-	}
-	t.Cleanup(func() { _ = reopened.Close() })
-	stored, err := reopened.GetRant(added.Rant.ID)
-	if err != nil {
-		t.Fatalf("GetRant after migration: %v", err)
-	}
-	if stored.OriginProjectID != "" {
-		t.Fatalf("migrated rant origin = %q, want empty (local)", stored.OriginProjectID)
 	}
 }

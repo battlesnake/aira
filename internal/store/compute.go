@@ -375,7 +375,7 @@ func optionalFloat64(value *float64) any {
 }
 
 func nextComputeNumbers(ctx context.Context, conn *sql.Conn, project string) (int64, int64, error) {
-	return nextCounterNumbers(ctx, conn, project, "compute_event_counter", domain.ComputeCodeInvalid+": compute event counter is invalid")
+	return nextCounterNumbers(ctx, conn, project, "compute_event", domain.ComputeCodeInvalid+": compute event counter is invalid")
 }
 
 // computeModSource is the fixed source of the Claude usage mod (AIRA-284).
@@ -638,7 +638,7 @@ func (s *Store) AddQuotaSnapshot(ctx context.Context, input domain.QuotaSnapshot
 }
 
 func nextQuotaNumbers(ctx context.Context, conn *sql.Conn, project string) (int64, int64, error) {
-	return nextCounterNumbers(ctx, conn, project, "quota_snapshot_counter", domain.ComputeCodeInvalid+": quota snapshot counter is invalid")
+	return nextCounterNumbers(ctx, conn, project, "quota_snapshot", domain.ComputeCodeInvalid+": quota snapshot counter is invalid")
 }
 
 func (s *Store) evictQuotaSnapshots(ctx context.Context, conn *sql.Conn) (int, error) {

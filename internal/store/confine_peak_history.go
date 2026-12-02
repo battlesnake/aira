@@ -90,6 +90,7 @@ func ResourceBudgetFamily(basis string) string {
 type ResourcePeakObservation struct {
 	Kind        ResourcePeakKind
 	Signature   string
+	CommandKey  string
 	Peak        *int64
 	OOM         bool
 	Budget      *int64
@@ -106,15 +107,10 @@ type ResourcePeakObservation struct {
 // RecordConfinePeak appends one project-less machine-wide observation and
 // retains only the newest observations for that exact (kind, COALESCE(repo, ”), signature).
 // A nil peak is durable evidence that a run happened but capture was unknown.
-//
-// AIRA-323 precondition: WallMS, WaitMS, StartedAtMS and Repo have already
-// passed the confine-report handler's rules (daemon.confineReport, their one
-// owner and this writer's only production caller). The writer stores them as
-// given -- nil or "" as NULL -- and deliberately does not re-check or repair
-// them; the peak/budget repairs below are pre-existing and are not a precedent.
 func (db *DB) RecordConfinePeak(ctx context.Context, observation ResourcePeakObservation) error {
-	if db == nil || db.db == nil {
-		return errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return translateDBError(err)
 	}
 	if !validResourcePeakKind(observation.Kind) {
 		return fmt.Errorf("E_DAEMON_PROTOCOL: confine peak kind %q is not a known subject kind", observation.Kind)
@@ -134,9 +130,6 @@ func (db *DB) RecordConfinePeak(ctx context.Context, observation ResourcePeakObs
 	if cpuUS != nil && *cpuUS < 0 {
 		cpuUS = nil
 	}
-	// A non-positive budget degrades to unknown exactly as a non-positive peak
-	// does, and takes its basis with it: a basis describing a budget that is not
-	// there would be provenance for nothing.
 	budget := observation.Budget
 	basis := observation.BudgetBasis
 	if budget != nil && *budget <= 0 {
@@ -153,7 +146,7 @@ func (db *DB) RecordConfinePeak(ctx context.Context, observation ResourcePeakObs
 			return fmt.Errorf("E_DAEMON_PROTOCOL: confine peak budget_basis %q names no cap:/reserve: family", basis)
 		}
 	}
-	tx, err := db.db.BeginTx(ctx, nil)
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return translateDBError(err)
 	}
@@ -174,17 +167,14 @@ func (db *DB) RecordConfinePeak(ctx context.Context, observation ResourcePeakObs
 	if observation.Repo != "" {
 		repoValue = observation.Repo
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO confine_peak_history(kind,signature,peak_rss,oom,at,budget,budget_basis,wall_ms,wait_ms,started_at_ms,repo,anon_peak,cpu_us) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO confine_peak_history(kind,signature,peak_rss,oom,at,budget,budget_basis,wall_ms,wait_ms,started_at_ms,repo,anon_peak,cpu_us,command_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		string(observation.Kind), observation.Signature, peakValue, oomValue,
 		observation.At.UTC().Format(time.RFC3339Nano), budgetValue, basisValue,
 		nullableInt64(observation.WallMS), nullableInt64(observation.WaitMS),
 		nullableInt64(observation.StartedAtMS), repoValue,
-		nullableInt64(anonPeak), nullableInt64(cpuUS)); err != nil {
+		nullableInt64(anonPeak), nullableInt64(cpuUS), observation.CommandKey); err != nil {
 		return translateDBError(err)
 	}
-	// Retention is per (kind, COALESCE(repo, ''), signature): generic commands
-	// (`pytest`, `go test`) in unrelated repositories retain independent 20-row
-	// windows, while legacy/unit-test rows with NULL/"" repo share COALESCE(repo,'') == ''.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM confine_peak_history
 WHERE kind=? AND COALESCE(repo, '')=? AND signature=? AND rowid NOT IN (
  SELECT rowid FROM confine_peak_history WHERE kind=? AND COALESCE(repo, '')=? AND signature=? ORDER BY at DESC,rowid DESC LIMIT ?
@@ -228,14 +218,51 @@ func scalePctFloor(b, p int64) int64 {
 	return (b/100)*p + ((b%100)*p)/100
 }
 
+// ConfinePeakHistoryForCommandKey returns aggregate confine observations for
+// one normalized (repo, commandKey) cold-start fallback subject.
+func (db *DB) ConfinePeakHistoryForCommandKey(ctx context.Context, repo, commandKey string) (runner.PeakRSSStats, error) {
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return runner.PeakRSSStats{}, translateDBError(err)
+	}
+	if commandKey == "" {
+		return runner.PeakRSSStats{}, nil
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT peak_rss, anon_peak, oom, budget, budget_basis, wall_ms, cpu_us
+FROM confine_peak_history
+WHERE kind=? AND COALESCE(repo, '')=? AND command_key=?
+ORDER BY at DESC, rowid DESC
+LIMIT ?`, string(ResourcePeakKindConfine), repo, commandKey, confinePeakHistoryLimit)
+	if err != nil {
+		return runner.PeakRSSStats{}, translateDBError(err)
+	}
+	defer rows.Close()
+	return scanPeakRSSStats(rows)
+}
+
+// ConfinePeakHistoryWithFallback returns exact (repo, signature) history when
+// observed, falling back to normalized (repo, commandKey) on cold start.
+func (db *DB) ConfinePeakHistoryWithFallback(ctx context.Context, repo, signature, commandKey string) (runner.PeakRSSStats, bool, error) {
+	stats, err := db.ConfinePeakHistoryForRepo(ctx, repo, signature)
+	if err != nil || stats.TotalCount > 0 || commandKey == "" {
+		return stats, false, err
+	}
+	fallback, err := db.ConfinePeakHistoryForCommandKey(ctx, repo, commandKey)
+	if err != nil {
+		return runner.PeakRSSStats{}, false, err
+	}
+	return fallback, fallback.TotalCount > 0, nil
+}
+
 // ResourcePeakHistoryForRepo scans the newest 20 rows for (kind, COALESCE(repo, ”), signature)
 // and computes anon-aware effective clean demand, per-row cap-ratchet clamping
 // (AIRA-318), and nearest-rank P80 wall_ms / avg CPU cores.
 func (db *DB) ResourcePeakHistoryForRepo(ctx context.Context, kind ResourcePeakKind, repo, signature string) (runner.PeakRSSStats, error) {
-	if db == nil || db.db == nil {
-		return runner.PeakRSSStats{}, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return runner.PeakRSSStats{}, translateDBError(err)
 	}
-	rows, err := db.db.QueryContext(ctx, `SELECT peak_rss, anon_peak, oom, budget, budget_basis, wall_ms, cpu_us
+	rows, err := conn.QueryContext(ctx, `SELECT peak_rss, anon_peak, oom, budget, budget_basis, wall_ms, cpu_us
 FROM confine_peak_history
 WHERE kind=? AND COALESCE(repo, '')=? AND signature=?
 ORDER BY at DESC, rowid DESC
@@ -244,7 +271,10 @@ LIMIT ?`, string(kind), repo, signature, confinePeakHistoryLimit)
 		return runner.PeakRSSStats{}, translateDBError(err)
 	}
 	defer rows.Close()
+	return scanPeakRSSStats(rows)
+}
 
+func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 	var stats runner.PeakRSSStats
 	var cleanWalls []int64
 	var cleanAvgCores []float64
@@ -525,10 +555,11 @@ func reverseEqualAtSamples(samples []ResourceBudgetSample) {
 //
 // AIRA-280 / AIRA-384. This is the reader behind the paged confine dump and budget.
 func (db *DB) StreamResourceBudgetSubjects(ctx context.Context, afterKind, afterRepo, afterSignature string, take func(ResourceBudgetSubjectRows) bool) (bool, error) {
-	if db == nil || db.db == nil {
-		return false, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return false, translateDBError(err)
 	}
-	rows, err := db.db.QueryContext(ctx, resourceBudgetSelect+` WHERE kind >= ? AND (kind > ? OR (COALESCE(repo, '') >= ? AND (COALESCE(repo, '') > ? OR signature > ?))) ORDER BY kind ASC,COALESCE(repo, '') ASC,signature ASC,at DESC`,
+	rows, err := conn.QueryContext(ctx, resourceBudgetSelect+` WHERE kind >= ? AND (kind > ? OR (COALESCE(repo, '') >= ? AND (COALESCE(repo, '') > ? OR signature > ?))) ORDER BY kind ASC,COALESCE(repo, '') ASC,signature ASC,at DESC`,
 		afterKind, afterKind, afterRepo, afterRepo, afterSignature)
 	if err != nil {
 		return false, translateDBError(err)
@@ -567,10 +598,11 @@ func (db *DB) StreamResourceBudgetSubjects(ctx context.Context, afterKind, after
 // ResourceBudgetSubjects returns every retained subject with its window, newest
 // sample first within each subject. Read-only.
 func (db *DB) ResourceBudgetSubjects(ctx context.Context) ([]ResourceBudgetSubjectRows, error) {
-	if db == nil || db.db == nil {
-		return nil, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return nil, translateDBError(err)
 	}
-	rows, err := db.db.QueryContext(ctx, resourceBudgetSelectWithRowID)
+	rows, err := conn.QueryContext(ctx, resourceBudgetSelectWithRowID)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -581,10 +613,11 @@ func (db *DB) ResourceBudgetSubjects(ctx context.Context) ([]ResourceBudgetSubje
 // ResourceBudgetSubjectsForRepo returns every retained subject scoped to repo
 // (`COALESCE(repo, ”) = ?`), newest sample first within each subject (AIRA-321).
 func (db *DB) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) ([]ResourceBudgetSubjectRows, error) {
-	if db == nil || db.db == nil {
-		return nil, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return nil, translateDBError(err)
 	}
-	rows, err := db.db.QueryContext(ctx, resourceBudgetSelectWithRowID+` WHERE COALESCE(repo, '')=?`, repo)
+	rows, err := conn.QueryContext(ctx, resourceBudgetSelectWithRowID+` WHERE COALESCE(repo, '')=?`, repo)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -592,22 +625,24 @@ func (db *DB) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) ([
 	return scanResourceBudgetRowsUnordered(rows)
 }
 
-// ResourceBudgetSubjects returns every retained subject via s.db directly
+// ResourceBudgetSubjects returns every retained subject via s.getConfineDB directly
 // (safe on daemon scopes where s.owner == nil).
 func (s *Store) ResourceBudgetSubjects(ctx context.Context) ([]ResourceBudgetSubjectRows, error) {
-	if s == nil || s.db == nil {
-		return nil, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := s.getConfineDB(ctx)
+	if err != nil {
+		return nil, translateDBError(err)
 	}
-	return (&DB{db: s.db}).ResourceBudgetSubjects(ctx)
+	return (&DB{confineDB: conn}).ResourceBudgetSubjects(ctx)
 }
 
-// ResourceBudgetSubjectsForRepo returns retained subjects for repo via s.db directly
+// ResourceBudgetSubjectsForRepo returns retained subjects for repo via s.getConfineDB directly
 // (safe on daemon scopes where s.owner == nil).
 func (s *Store) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) ([]ResourceBudgetSubjectRows, error) {
-	if s == nil || s.db == nil {
-		return nil, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := s.getConfineDB(ctx)
+	if err != nil {
+		return nil, translateDBError(err)
 	}
-	return (&DB{db: s.db}).ResourceBudgetSubjectsForRepo(ctx, repo)
+	return (&DB{confineDB: conn}).ResourceBudgetSubjectsForRepo(ctx, repo)
 }
 
 // ResourceBudgetSubject returns one subject's window, newest sample first. A
@@ -615,10 +650,11 @@ func (s *Store) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) 
 // than an error: "never observed" is an answer, not a failure.
 func (db *DB) ResourceBudgetSubject(ctx context.Context, kind ResourcePeakKind, signature string) (ResourceBudgetSubjectRows, error) {
 	empty := ResourceBudgetSubjectRows{Kind: kind, Signature: signature}
-	if db == nil || db.db == nil {
-		return empty, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return empty, translateDBError(err)
 	}
-	rows, err := db.db.QueryContext(ctx, resourceBudgetSelectWithRowID+` WHERE kind=? AND COALESCE(repo, '')='' AND signature=?`,
+	rows, err := conn.QueryContext(ctx, resourceBudgetSelectWithRowID+` WHERE kind=? AND COALESCE(repo, '')='' AND signature=?`,
 		string(kind), signature)
 	if err != nil {
 		return empty, translateDBError(err)

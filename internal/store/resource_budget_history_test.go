@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -140,58 +138,6 @@ func TestRecordConfinePeakRefusesUnrepresentableBudget(t *testing.T) {
 	if len(subject.Samples) != 1 || subject.Samples[0].Budget != nil || subject.Samples[0].BudgetBasis != "" {
 		t.Fatalf("a non-positive budget must read as unknown: %+v", subject.Samples)
 	}
-}
-
-// TestResourceBudgetMigrationBackfillsKindConfine proves a database written
-// before this feature reads back as confine rows with an unknown budget, and
-// that the guarded migration is a no-op on the losing side of the AIRA-97
-// concurrent-opener race.
-//
-// verifies: AIRA-180
-func TestResourceBudgetMigrationBackfillsKindConfine(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "state.db")
-	registry := filepath.Join(dir, "registry.jsonl")
-	legacy, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if _, err := legacy.ExecContext(ctx, `CREATE TABLE confine_peak_history (
-		    signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL,
-		    CHECK(length(signature)>0), CHECK(peak_rss IS NULL OR peak_rss>0), CHECK(oom IN (0,1))
-		)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := legacy.ExecContext(ctx,
-		`INSERT INTO confine_peak_history(signature,peak_rss,oom,at) VALUES('legacy',4096,0,'2026-09-01T00:00:00Z')`); err != nil {
-		t.Fatal(err)
-	}
-	if err := legacy.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenDB(path, registry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	subject, err := db.ResourceBudgetSubject(ctx, ResourcePeakKindConfine, "legacy")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(subject.Samples) != 1 {
-		t.Fatalf("legacy row did not backfill to kind=confine: %+v", subject.Samples)
-	}
-	if subject.Samples[0].Budget != nil {
-		t.Fatalf("legacy row must read budget-unknown, not a fabricated zero: %+v", subject.Samples[0])
-	}
-	// Re-opening is the losing side of the concurrent-opener race: the columns
-	// are already present and the guarded migration must be a silent no-op.
-	second, err := OpenDB(path, registry)
-	if err != nil {
-		t.Fatalf("second open after migration: %v", err)
-	}
-	_ = second.Close()
 }
 
 // TestResourceBudgetSubjectsEnumeratesBothKinds pins the reader the gauge is

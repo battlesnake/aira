@@ -23,6 +23,7 @@ type Paths struct {
 	StateHome     string
 	StateID       string
 	DBPath        string
+	ConfineDBPath string
 	RegistryPath  string
 	LeaseStateDir string
 	// ConfineDetachDir holds one durable directory per detached confine job
@@ -240,7 +241,7 @@ func sliceCeilingIntervalFromEnv() (time.Duration, error) {
 func oomSteerModeFromEnv() (oomSteerMode, error) {
 	mode := oomSteerMode(strings.TrimSpace(os.Getenv("AIRA_DAEMON_OOM_STEER_MODE")))
 	if mode == "" {
-		return oomSteerOff, nil
+		return oomSteerEnforce, nil
 	}
 	switch mode {
 	case oomSteerOff, oomSteerObserve, oomSteerEnforce:
@@ -436,7 +437,8 @@ func PathsFromEnvironment(stateHome, runtimeDir, home string) (Paths, error) {
 	stateDir := filepath.Join(stateHome, "aira")
 	return Paths{
 		StateHome: stateHome, StateID: stateID,
-		DBPath: filepath.Join(stateDir, "state.db"), RegistryPath: filepath.Join(stateDir, "registry.jsonl"),
+		DBPath: filepath.Join(stateDir, "state.db"), ConfineDBPath: filepath.Join(stateDir, "confine.db"),
+		RegistryPath:     filepath.Join(stateDir, "registry.jsonl"),
 		LeaseStateDir:    filepath.Join(stateDir, "leases"),
 		ConfineDetachDir: filepath.Join(stateDir, "confine"), RuntimeDir: daemonDir,
 		SocketPath: filepath.Join(daemonDir, "daemon.sock"),

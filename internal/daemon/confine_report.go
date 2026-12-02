@@ -23,7 +23,7 @@ var confineReportFields = map[string]bool{
 	"signature": true, "peak_rss": true, "oom": true,
 	"kind": true, "budget": true, "budget_basis": true,
 	"wall_ms": true, "wait_ms": true, "started_at_ms": true, "repo": true,
-	"anon_peak": true, "cpu_us": true,
+	"anon_peak": true, "cpu_us": true, "command_key": true,
 }
 
 // AIRA-323 bounds. The handler is the ONE layer that validates the four
@@ -155,13 +155,21 @@ func (s *Server) confineReport(args map[string]any) core.Response {
 		}
 		repo = named
 	}
+	commandKey := ""
+	if raw, exists := args["command_key"]; exists {
+		named, valid := raw.(string)
+		if !valid {
+			return core.Response{Code: CodeProtocol, Error: CodeProtocol + ": confine-report command_key must be a string"}
+		}
+		commandKey = named
+	}
 	if s.db == nil {
 		return core.Response{Code: CodeUnavailable, Error: CodeUnavailable + ": state database is unavailable"}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), admitHistoryTimeout)
 	defer cancel()
 	if err := s.db.RecordConfinePeak(ctx, store.ResourcePeakObservation{
-		Kind: kind, Signature: signature, Peak: peak, OOM: oom,
+		Kind: kind, Signature: signature, CommandKey: commandKey, Peak: peak, OOM: oom,
 		Budget: budget, BudgetBasis: basis, At: time.Now(),
 		WallMS: wallMS, WaitMS: waitMS, StartedAtMS: startedAtMS, Repo: repo,
 		AnonPeak: anonPeak, CPUUS: cpuUS,

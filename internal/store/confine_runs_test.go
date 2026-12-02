@@ -2,10 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"math"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -130,7 +128,7 @@ func TestConfineRunsLedgerStatsRetentionAndCommandLatency(t *testing.T) {
 	// Verify command-latency gauge works even when s.owner is nil (daemon scope),
 	// both via commonDir fallback and via 64-hex projectID, and never panics when
 	// projectID is a short non-hex string (P1-2).
-	daemonScope := &Store{db: s.db, projectID: s.projectID, commonDir: s.commonDir}
+	daemonScope := &Store{db: s.db, sharedDB: s.sharedDB, projectID: s.projectID, commonDir: s.commonDir}
 	gauge, err := ComputeGauge(daemonScope, "command-latency")
 	if err != nil {
 		t.Fatalf("ComputeGauge(command-latency): %v", err)
@@ -143,13 +141,13 @@ func TestConfineRunsLedgerStatsRetentionAndCommandLatency(t *testing.T) {
 		t.Fatalf("expected evaluated p50_ms on 6 runs: %+v", unitCell)
 	}
 
-	hexScope := &Store{db: s.db, projectID: repoID + strings.Repeat("0", 48)}
+	hexScope := &Store{db: s.db, sharedDB: s.sharedDB, projectID: repoID + strings.Repeat("0", 48)}
 	hexGauge, err := ComputeGauge(hexScope, "command-latency")
 	if err != nil || hexGauge.Unevaluated || hexGauge.Universe.Count != 2 {
 		t.Fatalf("expected 64-hex projectID scope to resolve repoID: %+v err=%v", hexGauge, err)
 	}
 
-	shortScope := &Store{db: s.db, projectID: "routing-project"}
+	shortScope := &Store{db: s.db, sharedDB: s.sharedDB, projectID: "routing-project"}
 	shortGauge, err := ComputeGauge(shortScope, "command-latency")
 	if err != nil || !shortGauge.Unevaluated {
 		t.Fatalf("short non-hex projectID with no commonDir must return unevaluated without panic: %+v err=%v", shortGauge, err)
@@ -286,27 +284,6 @@ func TestConfinePeakHistoryRepoKeyingCapClampAndP80(t *testing.T) {
 	if !ok || est != 1<<30 {
 		t.Fatalf("EstimateMemoryReserve(clampedStats) = (%d, %v, %q), want 1 GiB", est, ok, basis)
 	}
-
-	// Verify migration guard on anon_peak and cpu_us.
-	legacyDir := t.TempDir()
-	legacyPath := filepath.Join(legacyDir, "legacy.db")
-	raw, err := sql.Open("sqlite", legacyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(`CREATE TABLE confine_peak_history (
-		signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	_ = raw.Close()
-	migrated, err := OpenDB(legacyPath, filepath.Join(legacyDir, "registry.jsonl"))
-	if err != nil {
-		t.Fatalf("OpenDB migrate: %v", err)
-	}
-	defer migrated.Close()
-	assertLosingRacerIsANoOp(t, migrated, "confine_peak_history", "anon_peak", `ALTER TABLE confine_peak_history ADD COLUMN anon_peak INTEGER`)
-	assertLosingRacerIsANoOp(t, migrated, "confine_peak_history", "cpu_us", `ALTER TABLE confine_peak_history ADD COLUMN cpu_us INTEGER`)
 }
 
 func TestConfineIndexesCursorPruneWorktreeTicketsAndOverflow(t *testing.T) {
@@ -315,11 +292,15 @@ func TestConfineIndexesCursorPruneWorktreeTicketsAndOverflow(t *testing.T) {
 	db := s.owner
 	ctx := context.Background()
 
-	// 1. Verify confine_peak_history_at and idx_confine_runs_ended exist in sqlite_master.
-	for _, idxName := range []string{"confine_peak_history_at", "idx_confine_runs_ended"} {
+	// 1. Verify confine_peak_history_at, confine_peak_history_cmd_key, and idx_confine_runs_ended exist in confine.db.
+	confineConn, err := db.getConfineDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, idxName := range []string{"confine_peak_history_at", "confine_peak_history_cmd_key", "idx_confine_runs_ended"} {
 		var found string
-		if err := db.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&found); err != nil || found != idxName {
-			t.Fatalf("missing index %q in sqlite_master: err=%v", idxName, err)
+		if err := confineConn.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&found); err != nil || found != idxName {
+			t.Fatalf("missing index %q in confine.db sqlite_master: err=%v", idxName, err)
 		}
 	}
 
@@ -416,7 +397,7 @@ func TestConfineIndexesCursorPruneWorktreeTicketsAndOverflow(t *testing.T) {
 		t.Fatalf("pruneConfineRunsMaxRows(2): %v", err)
 	}
 	var kept []string
-	rows, err := db.db.QueryContext(ctx, `SELECT scope_id FROM confine_runs ORDER BY ended_at_ms DESC, scope_id DESC`)
+	rows, err := db.confineDB.QueryContext(ctx, `SELECT scope_id FROM confine_runs ORDER BY ended_at_ms DESC, scope_id DESC`)
 	if err != nil {
 		t.Fatal(err)
 	}

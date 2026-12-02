@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,8 +23,9 @@ const (
 // RecordConfineRun upserts one execution record into the machine-wide
 // confine_runs ledger (AIRA-383).
 func (db *DB) RecordConfineRun(ctx context.Context, row runner.ConfineRunReport) error {
-	if db == nil || db.db == nil {
-		return errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return translateDBError(err)
 	}
 	if strings.TrimSpace(row.ScopeID) == "" {
 		return errors.New("E_DAEMON_PROTOCOL: confine-run scope_id is empty")
@@ -42,7 +42,7 @@ func (db *DB) RecordConfineRun(ctx context.Context, row runner.ConfineRunReport)
 	if row.TimedOut {
 		timedOut = 1
 	}
-	_, err := db.db.ExecContext(ctx, `INSERT OR REPLACE INTO confine_runs (
+	_, err = conn.ExecContext(ctx, `INSERT OR REPLACE INTO confine_runs (
 		scope_id, parent_scope_id, owner, repo, worktree_id, ticket_id, phase, label,
 		command_key, argv_preview, enqueued_at_ms, started_at_ms, ended_at_ms,
 		wait_ms, wall_ms, admit_outcome, wait_reason, containment, scope_integrity,
@@ -111,19 +111,20 @@ func (db *DB) ResolveUnambiguousWorktreeTicket(ctx context.Context, repo, worktr
 // PruneConfineTables enforces machine-wide retention on confine_runs (14 days
 // and newest 100,000 rows) and confine_peak_history (30 days UTC).
 func (db *DB) PruneConfineTables(ctx context.Context, now time.Time) error {
-	if db == nil || db.db == nil {
-		return errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return translateDBError(err)
 	}
 	utc := now.UTC()
 	runsCutoffMS := utc.Add(-confineRunsRetentionAge).UnixMilli()
-	if _, err := db.db.ExecContext(ctx, `DELETE FROM confine_runs WHERE ended_at_ms < ?`, runsCutoffMS); err != nil {
+	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_runs WHERE ended_at_ms < ?`, runsCutoffMS); err != nil {
 		return translateDBError(err)
 	}
 	if err := db.pruneConfineRunsMaxRows(ctx, confineRunsRetentionMaxRows); err != nil {
 		return err
 	}
 	peakCutoff := utc.Add(-confinePeakRetentionAge).Format("2006-01-02T15:04:05Z")
-	if _, err := db.db.ExecContext(ctx, `DELETE FROM confine_peak_history WHERE at < ?`, peakCutoff); err != nil {
+	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_peak_history WHERE at < ?`, peakCutoff); err != nil {
 		return translateDBError(err)
 	}
 	return nil
@@ -133,9 +134,13 @@ func (db *DB) pruneConfineRunsMaxRows(ctx context.Context, maxRows int) error {
 	if maxRows <= 0 {
 		return nil
 	}
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return translateDBError(err)
+	}
 	var cutoffEndedMS int64
 	var cutoffScopeID string
-	err := db.db.QueryRowContext(ctx,
+	err = conn.QueryRowContext(ctx,
 		`SELECT ended_at_ms, scope_id FROM confine_runs ORDER BY ended_at_ms DESC, scope_id DESC LIMIT 1 OFFSET ?`,
 		maxRows,
 	).Scan(&cutoffEndedMS, &cutoffScopeID)
@@ -145,7 +150,7 @@ func (db *DB) pruneConfineRunsMaxRows(ctx context.Context, maxRows int) error {
 	if err != nil {
 		return translateDBError(err)
 	}
-	if _, err := db.db.ExecContext(ctx,
+	if _, err := conn.ExecContext(ctx,
 		`DELETE FROM confine_runs WHERE ended_at_ms < ? OR (ended_at_ms = ? AND scope_id <= ?)`,
 		cutoffEndedMS, cutoffEndedMS, cutoffScopeID,
 	); err != nil {
@@ -154,22 +159,29 @@ func (db *DB) pruneConfineRunsMaxRows(ctx context.Context, maxRows int) error {
 	return nil
 }
 
-// QueryConfineRunsStats queries confine_runs via s.db directly so both
+// QueryConfineRunsStats queries confine_runs via s.getConfineDB directly so both
 // project-scoped and project-less callers share one implementation.
 func (s *Store) QueryConfineRunsStats(ctx context.Context, filter runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
-	if s == nil || s.db == nil {
-		return runner.ConfineStatsResult{}, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := s.getConfineDB(ctx)
+	if err != nil {
+		return runner.ConfineStatsResult{}, translateDBError(err)
 	}
-	return queryConfineRunsStatsConn(ctx, s.db, filter)
+	return queryConfineRunsStatsConn(ctx, conn, filter)
 }
 
-// QueryConfineRunsStats queries confine_runs on the machine-wide DB.
+// QueryConfineRunsStats queries confine_runs on the machine-wide confine DB.
 func (db *DB) QueryConfineRunsStats(ctx context.Context, filter runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
-	if db == nil || db.db == nil {
-		return runner.ConfineStatsResult{}, errors.New("E_DAEMON_UNAVAILABLE: state database is unavailable")
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return runner.ConfineStatsResult{}, translateDBError(err)
 	}
-	return queryConfineRunsStatsConn(ctx, db.db, filter)
+	return queryConfineRunsStatsConn(ctx, conn, filter)
 }
+
+const (
+	escapedIntegritySQL = `scope_integrity IN ('migrated','descendant-escaped','handoff-unverified')`
+	failedRunSQL        = `(exit_code <> 0 OR oom_killed = 1 OR timed_out = 1)`
+)
 
 func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
 	by := filter.By
@@ -217,20 +229,246 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
 	}
 
+	var totals runner.ConfineStatsTotals
+	if err := conn.QueryRowContext(ctx, `SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms <= 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND NOT `+failedRunSQL+` AND NOT `+escapedIntegritySQL+` THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND `+failedRunSQL+` THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND oom_killed = 1 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND timed_out = 1 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND `+escapedIntegritySQL+` THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(wait_ms), 0),
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 THEN wall_ms ELSE 0 END), 0)
+	FROM confine_runs`+whereSQL, queryArgs...).Scan(
+		&totals.TotalRuns, &totals.LaunchedRuns, &totals.NeverRanRuns,
+		&totals.CleanRuns, &totals.FailedRuns, &totals.OOMRuns,
+		&totals.TimedOutRuns, &totals.EscapedRuns,
+		&totals.TotalWaitMS, &totals.TotalWallMS,
+	); err != nil {
+		return runner.ConfineStatsResult{}, translateDBError(err)
+	}
+
+	result := runner.ConfineStatsResult{
+		Verdict: "ok",
+		Scope:   scope,
+		By:      by,
+		Totals:  totals,
+	}
+	if totals.TotalRuns == 0 {
+		result.Verdict = "unevaluated"
+		result.Reason = "no matching confine runs recorded"
+		return result, nil
+	}
+
+	switch by {
+	case "command", "session", "outcome":
+		groups, totalGroups, err := queryConfineRunGroupsSQL(ctx, conn, whereSQL, queryArgs, by, limit)
+		if err != nil {
+			return runner.ConfineStatsResult{}, err
+		}
+		result.TotalRows = totalGroups
+		result.Groups = groups
+		result.Truncated = totalGroups > limit
+		result.Returned = len(groups)
+	case "slowest", "wasted", "oom", "failed":
+		runs, totalRuns, err := queryConfineRunsModeSQL(ctx, conn, clauses, queryArgs, by, limit)
+		if err != nil {
+			return runner.ConfineStatsResult{}, err
+		}
+		result.TotalRows = totalRuns
+		result.Runs = runs
+		result.Truncated = totalRuns > limit
+		result.Returned = len(runs)
+	}
+	return result, nil
+}
+
+func confineGroupKeySQL(by string) string {
+	switch by {
+	case "command":
+		return `CASE WHEN command_key = '' THEN '(unknown)' ELSE command_key END`
+	case "session":
+		return fmt.Sprintf(`CASE WHEN owner = '' THEN '%s' ELSE owner END`, runner.ConfineUnknownOwner)
+	case "outcome":
+		return `CASE WHEN started_at_ms = 0 THEN 'ran=no:' || admit_outcome WHEN terminated_by <> '' THEN terminated_by ELSE admit_outcome END`
+	default:
+		return `command_key`
+	}
+}
+
+func queryConfineRunGroupsSQL(ctx context.Context, conn *sql.DB, whereSQL string, queryArgs []any, by string, limit int) ([]runner.ConfineStatsGroupRow, int, error) {
+	keyExpr := confineGroupKeySQL(by)
+	orderSQL := `total_wall_ms DESC, runs DESC, grp_key ASC`
+	if by == "outcome" {
+		orderSQL = `runs DESC, grp_key ASC`
+	}
+	args := append(append([]any(nil), queryArgs...), limit)
+	rows, err := conn.QueryContext(ctx, `SELECT
+		`+keyExpr+` AS grp_key,
+		COUNT(*) AS runs,
+		SUM(CASE WHEN started_at_ms > 0 THEN 1 ELSE 0 END) AS launched,
+		SUM(CASE WHEN started_at_ms <= 0 THEN 1 ELSE 0 END) AS never_ran,
+		SUM(CASE WHEN started_at_ms > 0 AND `+failedRunSQL+` THEN 1 ELSE 0 END) AS failed,
+		SUM(CASE WHEN started_at_ms > 0 AND oom_killed = 1 THEN 1 ELSE 0 END) AS oom,
+		SUM(CASE WHEN started_at_ms > 0 AND timed_out = 1 THEN 1 ELSE 0 END) AS timed_out,
+		SUM(CASE WHEN started_at_ms > 0 AND `+escapedIntegritySQL+` THEN 1 ELSE 0 END) AS escaped,
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 THEN wall_ms ELSE 0 END), 0) AS total_wall_ms,
+		SUM(wait_ms) / COUNT(*) AS mean_wait_ms,
+		MAX(CASE WHEN started_at_ms > 0 THEN wall_ms END) AS max_wall_ms,
+		MAX(CASE WHEN booked_bytes > 0 THEN booked_bytes END) AS max_booked_bytes,
+		MAX(CASE WHEN anon_peak_bytes > 0 THEN anon_peak_bytes END) AS max_anon_peak_bytes,
+		MAX(CASE WHEN cgroup_peak_bytes > 0 THEN cgroup_peak_bytes END) AS max_cgroup_peak_bytes,
+		COUNT(*) OVER() AS total_groups
+	FROM confine_runs`+whereSQL+`
+	GROUP BY grp_key
+	ORDER BY `+orderSQL+`
+	LIMIT ?`, args...)
+	if err != nil {
+		return nil, 0, translateDBError(err)
+	}
+	defer rows.Close()
+
+	groups := make([]runner.ConfineStatsGroupRow, 0, limit)
+	keyIdx := make(map[string]int, limit)
+	var launchedKeys []string
+	totalGroups := 0
+	for rows.Next() {
+		var g runner.ConfineStatsGroupRow
+		var meanWait, maxWall, maxBooked, maxAnon, maxCgroup sql.NullInt64
+		if err := rows.Scan(
+			&g.Key, &g.Runs, &g.Launched, &g.NeverRan,
+			&g.Failed, &g.OOM, &g.TimedOut, &g.Escaped,
+			&g.TotalWallMS, &meanWait, &maxWall,
+			&maxBooked, &maxAnon, &maxCgroup, &totalGroups,
+		); err != nil {
+			return nil, 0, translateDBError(err)
+		}
+		if meanWait.Valid {
+			v := meanWait.Int64
+			g.MeanWaitMS = &v
+		}
+		if maxWall.Valid {
+			v := maxWall.Int64
+			g.MaxWallMS = &v
+		}
+		if maxBooked.Valid {
+			v := maxBooked.Int64
+			g.MaxBookedBytes = &v
+		}
+		if maxAnon.Valid {
+			v := maxAnon.Int64
+			g.MaxAnonPeakBytes = &v
+		}
+		if maxCgroup.Valid {
+			v := maxCgroup.Int64
+			g.MaxCgroupPeakBytes = &v
+		}
+		keyIdx[g.Key] = len(groups)
+		if g.Launched > 0 {
+			launchedKeys = append(launchedKeys, g.Key)
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, translateDBError(err)
+	}
+
+	if len(launchedKeys) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(launchedKeys)), ",")
+		pctWhere := " WHERE started_at_ms > 0 AND " + keyExpr + " IN (" + placeholders + ")"
+		if whereSQL != "" {
+			pctWhere = whereSQL + " AND started_at_ms > 0 AND " + keyExpr + " IN (" + placeholders + ")"
+		}
+		pctArgs := make([]any, 0, len(queryArgs)+len(launchedKeys))
+		pctArgs = append(pctArgs, queryArgs...)
+		for _, k := range launchedKeys {
+			pctArgs = append(pctArgs, k)
+		}
+		pctRows, err := conn.QueryContext(ctx, `WITH ranked AS (
+			SELECT `+keyExpr+` AS grp_key, wall_ms,
+				ROW_NUMBER() OVER (PARTITION BY `+keyExpr+` ORDER BY wall_ms ASC) AS rn,
+				COUNT(*) OVER (PARTITION BY `+keyExpr+`) AS cnt
+			FROM confine_runs`+pctWhere+`
+		)
+		SELECT grp_key, wall_ms, rn, cnt
+		FROM ranked
+		WHERE rn = ((50 * cnt + 99) / 100) OR rn = ((95 * cnt + 99) / 100)`, pctArgs...)
+		if err != nil {
+			return nil, 0, translateDBError(err)
+		}
+		defer pctRows.Close()
+		for pctRows.Next() {
+			var k string
+			var wallMS, rn, cnt int64
+			if err := pctRows.Scan(&k, &wallMS, &rn, &cnt); err != nil {
+				return nil, 0, translateDBError(err)
+			}
+			idx, ok := keyIdx[k]
+			if !ok {
+				continue
+			}
+			if rn == (50*cnt+99)/100 {
+				v := wallMS
+				groups[idx].P50WallMS = &v
+			}
+			if rn == (95*cnt+99)/100 {
+				v := wallMS
+				groups[idx].P95WallMS = &v
+			}
+		}
+		if err := pctRows.Err(); err != nil {
+			return nil, 0, translateDBError(err)
+		}
+	}
+	return groups, totalGroups, nil
+}
+
+func queryConfineRunsModeSQL(ctx context.Context, conn *sql.DB, baseClauses []string, queryArgs []any, by string, limit int) ([]runner.ConfineStatsRunRow, int, error) {
+	clauses := append([]string(nil), baseClauses...)
+	var orderSQL string
+	switch by {
+	case "slowest":
+		clauses = append(clauses, "started_at_ms > 0")
+		orderSQL = "wall_ms DESC, ended_at_ms DESC, scope_id DESC"
+	case "wasted":
+		clauses = append(clauses, "started_at_ms > 0", "booked_bytes > 0", "(anon_peak_bytes > 0 OR cgroup_peak_bytes > 0)")
+		usedExpr := `CASE WHEN anon_peak_bytes > 0 THEN anon_peak_bytes ELSE cgroup_peak_bytes END`
+		slackExpr := `CASE WHEN booked_bytes > ` + usedExpr + ` THEN booked_bytes - ` + usedExpr + ` ELSE 0 END`
+		durExpr := `CASE WHEN wall_ms < 1 THEN 1 ELSE wall_ms END`
+		orderSQL = `MIN(9.223372036854775e18, CAST(` + slackExpr + ` AS REAL) * CAST(` + durExpr + ` AS REAL)) DESC, booked_bytes DESC, ended_at_ms DESC, scope_id DESC`
+	case "oom":
+		clauses = append(clauses, "oom_killed = 1")
+		orderSQL = "ended_at_ms DESC, scope_id DESC"
+	case "failed":
+		clauses = append(clauses, "started_at_ms > 0", failedRunSQL)
+		orderSQL = "ended_at_ms DESC, scope_id DESC"
+	}
+	whereSQL := " WHERE " + strings.Join(clauses, " AND ")
+
+	var total int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM confine_runs`+whereSQL, queryArgs...).Scan(&total); err != nil {
+		return nil, 0, translateDBError(err)
+	}
+	if total == 0 {
+		return nil, 0, nil
+	}
+
+	args := append(append([]any(nil), queryArgs...), limit)
 	rows, err := conn.QueryContext(ctx, `SELECT
 		scope_id, owner, repo, ticket_id, phase, label, command_key, argv_preview,
 		started_at_ms, ended_at_ms, wait_ms, wall_ms, admit_outcome, containment,
 		scope_integrity, exit_code, oom_killed, timed_out, terminated_by,
 		booked_bytes, cap_bytes, cpu_reserved, reserve_basis,
 		anon_peak_bytes, cgroup_peak_bytes
-	FROM confine_runs`+whereSQL+` ORDER BY ended_at_ms DESC, scope_id DESC`, queryArgs...)
+	FROM confine_runs`+whereSQL+` ORDER BY `+orderSQL+` LIMIT ?`, args...)
 	if err != nil {
-		return runner.ConfineStatsResult{}, translateDBError(err)
+		return nil, 0, translateDBError(err)
 	}
 	defer rows.Close()
 
-	var allRuns []runner.ConfineStatsRunRow
-	var totals runner.ConfineStatsTotals
+	out := make([]runner.ConfineStatsRunRow, 0, min(total, limit))
 	for rows.Next() {
 		var r runner.ConfineStatsRunRow
 		var oomInt, timedOutInt int
@@ -243,7 +481,7 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 			&r.TerminatedBy, &r.BookedBytes, &r.CapBytes, &r.CPUReserved,
 			&r.ReserveBasis, &anonPeak, &cgroupPeak,
 		); err != nil {
-			return runner.ConfineStatsResult{}, translateDBError(err)
+			return nil, 0, translateDBError(err)
 		}
 		r.OOMKilled = oomInt == 1
 		r.TimedOut = timedOutInt == 1
@@ -255,203 +493,15 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 			v := cgroupPeak.Int64
 			r.CgroupPeakBytes = &v
 		}
-		totals.TotalRuns++
-		totals.TotalWaitMS += r.WaitMS
-		if r.StartedAtMS > 0 {
-			totals.LaunchedRuns++
-			totals.TotalWallMS += r.WallMS
-			escaped := runner.ScopeIntegrity(r.ScopeIntegrity).EscapedOrUnplaced()
-			failed := r.ExitCode != 0 || r.OOMKilled || r.TimedOut
-			if failed {
-				totals.FailedRuns++
-			} else if !escaped {
-				totals.CleanRuns++
-			}
-			if r.OOMKilled {
-				totals.OOMRuns++
-			}
-			if r.TimedOut {
-				totals.TimedOutRuns++
-			}
-			if escaped {
-				totals.EscapedRuns++
-			}
-		} else {
-			totals.NeverRanRuns++
-		}
-		allRuns = append(allRuns, r)
-	}
-	if err := rows.Err(); err != nil {
-		return runner.ConfineStatsResult{}, translateDBError(err)
-	}
-
-	result := runner.ConfineStatsResult{
-		Verdict: "ok",
-		Scope:   scope,
-		By:      by,
-		Totals:  totals,
-	}
-	if len(allRuns) == 0 {
-		result.Verdict = "unevaluated"
-		result.Reason = "no matching confine runs recorded"
-		return result, nil
-	}
-
-	switch by {
-	case "command", "session", "outcome":
-		groups := aggregateConfineRunGroups(allRuns, by)
-		result.TotalRows = len(groups)
-		if len(groups) > limit {
-			result.Groups = groups[:limit]
-			result.Truncated = true
-		} else {
-			result.Groups = groups
-		}
-		result.Returned = len(result.Groups)
-	case "slowest", "wasted", "oom", "failed":
-		filtered := selectConfineRunsByMode(allRuns, by)
-		result.TotalRows = len(filtered)
-		if len(filtered) > limit {
-			result.Runs = filtered[:limit]
-			result.Truncated = true
-		} else {
-			result.Runs = filtered
-		}
-		result.Returned = len(result.Runs)
-	}
-	return result, nil
-}
-
-type confineGroupAcc struct {
-	row       runner.ConfineStatsGroupRow
-	walls     []int64
-	waitSum   int64
-	waitCount int64
-}
-
-func aggregateConfineRunGroups(runs []runner.ConfineStatsRunRow, by string) []runner.ConfineStatsGroupRow {
-	accs := map[string]*confineGroupAcc{}
-	for _, r := range runs {
-		key := ""
-		switch by {
-		case "command":
-			key = r.CommandKey
-			if key == "" {
-				key = "(unknown)"
-			}
-		case "session":
-			key = r.Owner
-			if key == "" {
-				key = runner.ConfineUnknownOwner
-			}
-		case "outcome":
-			if r.StartedAtMS == 0 {
-				key = "ran=no:" + r.AdmitOutcome
-			} else if r.TerminatedBy != "" {
-				key = r.TerminatedBy
-			} else {
-				key = r.AdmitOutcome
-			}
-		}
-		acc := accs[key]
-		if acc == nil {
-			acc = &confineGroupAcc{row: runner.ConfineStatsGroupRow{Key: key}}
-			accs[key] = acc
-		}
-		acc.row.Runs++
-		acc.waitSum += r.WaitMS
-		acc.waitCount++
-		if r.BookedBytes > 0 && (acc.row.MaxBookedBytes == nil || r.BookedBytes > *acc.row.MaxBookedBytes) {
-			v := r.BookedBytes
-			acc.row.MaxBookedBytes = &v
-		}
-		if r.AnonPeakBytes != nil && (acc.row.MaxAnonPeakBytes == nil || *r.AnonPeakBytes > *acc.row.MaxAnonPeakBytes) {
-			v := *r.AnonPeakBytes
-			acc.row.MaxAnonPeakBytes = &v
-		}
-		if r.CgroupPeakBytes != nil && (acc.row.MaxCgroupPeakBytes == nil || *r.CgroupPeakBytes > *acc.row.MaxCgroupPeakBytes) {
-			v := *r.CgroupPeakBytes
-			acc.row.MaxCgroupPeakBytes = &v
-		}
-		if r.StartedAtMS == 0 {
-			acc.row.NeverRan++
-			continue
-		}
-		acc.row.Launched++
-		acc.row.TotalWallMS += r.WallMS
-		acc.walls = append(acc.walls, r.WallMS)
-		if r.ExitCode != 0 || r.OOMKilled || r.TimedOut {
-			acc.row.Failed++
-		}
-		if r.OOMKilled {
-			acc.row.OOM++
-		}
-		if r.TimedOut {
-			acc.row.TimedOut++
-		}
-		if runner.ScopeIntegrity(r.ScopeIntegrity).EscapedOrUnplaced() {
-			acc.row.Escaped++
-		}
-	}
-
-	out := make([]runner.ConfineStatsGroupRow, 0, len(accs))
-	for _, acc := range accs {
-		if acc.waitCount > 0 {
-			mean := acc.waitSum / acc.waitCount
-			acc.row.MeanWaitMS = &mean
-		}
-		if len(acc.walls) > 0 {
-			sort.Slice(acc.walls, func(i, j int) bool { return acc.walls[i] < acc.walls[j] })
-			p50 := acc.walls[nearestRankIdx(len(acc.walls), 50)]
-			p95 := acc.walls[nearestRankIdx(len(acc.walls), 95)]
-			mx := acc.walls[len(acc.walls)-1]
-			acc.row.P50WallMS = &p50
-			acc.row.P95WallMS = &p95
-			acc.row.MaxWallMS = &mx
-		}
-		out = append(out, acc.row)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if by == "outcome" {
-			if out[i].Runs != out[j].Runs {
-				return out[i].Runs > out[j].Runs
-			}
-			return out[i].Key < out[j].Key
-		}
-		if out[i].TotalWallMS != out[j].TotalWallMS {
-			return out[i].TotalWallMS > out[j].TotalWallMS
-		}
-		if out[i].Runs != out[j].Runs {
-			return out[i].Runs > out[j].Runs
-		}
-		return out[i].Key < out[j].Key
-	})
-	return out
-}
-
-func selectConfineRunsByMode(runs []runner.ConfineStatsRunRow, by string) []runner.ConfineStatsRunRow {
-	var selected []runner.ConfineStatsRunRow
-	for _, r := range runs {
-		switch by {
-		case "slowest":
-			if r.StartedAtMS > 0 {
-				selected = append(selected, r)
-			}
-		case "wasted":
-			if r.StartedAtMS <= 0 || r.BookedBytes <= 0 {
-				continue
-			}
+		if by == "wasted" {
 			var used int64
-			switch {
-			case r.AnonPeakBytes != nil && *r.AnonPeakBytes > 0:
+			if r.AnonPeakBytes != nil && *r.AnonPeakBytes > 0 {
 				used = *r.AnonPeakBytes
-			case r.CgroupPeakBytes != nil && *r.CgroupPeakBytes > 0:
+			} else if r.CgroupPeakBytes != nil && *r.CgroupPeakBytes > 0 {
 				used = *r.CgroupPeakBytes
-			default:
-				continue
 			}
 			slack := r.BookedBytes - used
-			if slack <= 0 {
+			if slack < 0 {
 				slack = 0
 			}
 			dur := r.WallMS
@@ -465,42 +515,11 @@ func selectConfineRunsByMode(runs []runner.ConfineStatsRunRow, by string) []runn
 				wasted = slack * dur
 			}
 			r.WastedByteMS = &wasted
-			selected = append(selected, r)
-		case "oom":
-			if r.OOMKilled {
-				selected = append(selected, r)
-			}
-		case "failed":
-			if r.StartedAtMS > 0 && (r.ExitCode != 0 || r.OOMKilled || r.TimedOut) {
-				selected = append(selected, r)
-			}
 		}
+		out = append(out, r)
 	}
-	sort.Slice(selected, func(i, j int) bool {
-		switch by {
-		case "slowest":
-			if selected[i].WallMS != selected[j].WallMS {
-				return selected[i].WallMS > selected[j].WallMS
-			}
-		case "wasted":
-			wi, wj := int64(0), int64(0)
-			if selected[i].WastedByteMS != nil {
-				wi = *selected[i].WastedByteMS
-			}
-			if selected[j].WastedByteMS != nil {
-				wj = *selected[j].WastedByteMS
-			}
-			if wi != wj {
-				return wi > wj
-			}
-			if selected[i].BookedBytes != selected[j].BookedBytes {
-				return selected[i].BookedBytes > selected[j].BookedBytes
-			}
-		}
-		if selected[i].EndedAtMS != selected[j].EndedAtMS {
-			return selected[i].EndedAtMS > selected[j].EndedAtMS
-		}
-		return selected[i].ScopeID > selected[j].ScopeID
-	})
-	return selected
+	if err := rows.Err(); err != nil {
+		return nil, 0, translateDBError(err)
+	}
+	return out, total, nil
 }

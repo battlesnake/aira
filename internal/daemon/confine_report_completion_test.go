@@ -6,8 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -33,7 +35,11 @@ type completionRow struct {
 
 func readCompletionRows(t *testing.T, dbPath, signature string) []completionRow {
 	t.Helper()
-	conn, err := sql.Open("sqlite", dbPath)
+	confinePath := store.ConfineDBPathFor(dbPath)
+	if _, err := os.Stat(confinePath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	conn, err := sql.Open("sqlite", confinePath)
 	if err != nil {
 		t.Fatal(err)
 	}

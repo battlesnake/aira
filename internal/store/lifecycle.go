@@ -286,10 +286,10 @@ func (db *DB) Eject(ctx context.Context, project ProjectRegistration, force bool
 			result.RowsDropped[table] = count
 		}
 		for _, table := range []string{
-			"test_report_counter", "test_reports", "test_report_results",
-			"rant_counter", "rants", "rant_tags", "rant_git_context", "rant_context_refs", "rant_reviews",
-			"compute_event_counter", "compute_events",
-			"quota_snapshot_counter", "quota_snapshots",
+			"project_counters",
+			"test_reports", "test_report_results",
+			"rants", "rant_tags", "rant_git_context", "rant_context_refs", "rant_reviews",
+			"compute_events", "quota_snapshots",
 		} {
 			result.TelemetryDiscarded[table] = result.RowsDropped[table]
 		}
@@ -376,6 +376,40 @@ func projectTablesOnConn(ctx context.Context, conn *sql.Conn) ([]string, error) 
 		}
 	}
 	return result, nil
+}
+
+func tableColumnNames(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+quoteIdentifier(table)+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return nil, err
+		}
+		columns = append(columns, name)
+	}
+	return columns, rows.Err()
+}
+
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func stringSliceContains(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 // TrimRegistryProject removes every breadcrumb for projectID under the same

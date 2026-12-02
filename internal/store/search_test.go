@@ -344,3 +344,64 @@ func TestSearchRealIndexFailureIsUnevaluated(t *testing.T) {
 		t.Fatalf("closed search store error = %v", err)
 	}
 }
+
+func TestGrepServesAReadOnlyStore(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	common := filepath.Join(base, "common")
+	gitDir := filepath.Join(common, "worktrees", "main")
+	for _, path := range []string{root, common, gitDir} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projectID, worktreeID, err := CanonicalScopeIdentity(common, gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(base, "state", "state.db")
+	registryPath := filepath.Join(base, "state", "registry.jsonl")
+
+	writable, err := Open(context.Background(), Options{
+		Root: root, CommonDir: common, DBPath: dbPath, RegistryPath: registryPath,
+		ProjectID: projectID, WorktreeID: worktreeID, ProjectSlug: "demo", Prefixes: []string{"AIRA"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writable.CreateTicket(context.Background(), testCreateInput("readonly ticket", "the readonlyneedle is here")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writable.AddRant(context.Background(), domain.RantInput{Body: "readonlyrantneedle in a rant", Actor: "terra"}, gitcontext.GitContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writable.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(dbPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dbPath, 0o600) })
+
+	readOnly, err := OpenReadOnly(dbPath, ScopeOptions{
+		Root: root, CommonDir: common, GitDir: gitDir, ProjectID: projectID, WorktreeID: worktreeID,
+		ProjectSlug: "demo", Prefixes: []string{"AIRA"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+
+	rows, err := readOnly.Search(context.Background(), "readonlyneedle", "")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read-only grep for a ticket = %#v, %v", rows, err)
+	}
+	rows, err = readOnly.Search(context.Background(), "readonlyrantneedle", "rant")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read-only grep for a rant = %#v, %v", rows, err)
+	}
+	if _, err := readOnly.Search(context.Background(), `"unterminated`, ""); ErrorCode(err) != "E_QUERY_INVALID" || codes.ExitForCode(ErrorCode(err)) != 2 {
+		t.Fatalf("malformed query on a read-only store = %v", err)
+	}
+}

@@ -2,9 +2,7 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -147,72 +145,6 @@ func TestComputeGitContextScopeMismatchPersistsHeadMismatch(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].GitContext.HeadHash.Value != "abc123" || rows[0].GitContext.HeadHash.Status != gitcontext.StatusMismatch ||
 		rows[0].GitContext.HeadRef.Value != "refs/heads/other" || rows[0].GitContext.HeadRef.Status != gitcontext.StatusMismatch {
 		t.Fatalf("round trip rows=%#v err=%v", rows, err)
-	}
-}
-
-const legacyComputeEventsDDL = `CREATE TABLE compute_events (
-	project_id TEXT NOT NULL, id TEXT NOT NULL, ticket_id TEXT NOT NULL DEFAULT '',
-	phase TEXT NOT NULL DEFAULT '', model TEXT NOT NULL, provider TEXT NOT NULL,
-	at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
-	source TEXT NOT NULL, fresh_input INTEGER, cache_read INTEGER, cache_write INTEGER,
-	output INTEGER, reasoning INTEGER, reported_total INTEGER, cost_usd REAL,
-	conservation TEXT NOT NULL, reasoning_subset INTEGER NOT NULL DEFAULT 0,
-	wall_ms INTEGER, cpu_user INTEGER, cpu_sys INTEGER, peak_rss INTEGER,
-	at_seq INTEGER NOT NULL, PRIMARY KEY(project_id,id))`
-
-func legacyComputeDB(t *testing.T, partial bool) (string, string) {
-	t.Helper()
-	base := t.TempDir()
-	state := filepath.Join(base, "state")
-	if err := os.MkdirAll(state, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(state, "state.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(legacyComputeEventsDDL); err != nil {
-		t.Fatal(err)
-	}
-	if partial {
-		if _, err := db.Exec(`ALTER TABLE compute_events ADD COLUMN head_hash TEXT NOT NULL DEFAULT ''`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := db.Exec(`INSERT INTO compute_events(project_id,id,model,provider,at,source,conservation,at_seq) VALUES('project-aira','CE-old','gpt','openai','2026-08-18T00:00:00Z','manual','unevaluated',1)`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return base, path
-}
-
-func TestComputeGitContextMigrationPreservesOldRowsAndResumesPartialPair(t *testing.T) {
-	for _, partial := range []bool{false, true} {
-		t.Run(map[bool]string{false: "legacy", true: "partial-head-hash-pair"}[partial], func(t *testing.T) {
-			base, dbPath := legacyComputeDB(t, partial)
-			s, err := Open(context.Background(), Options{
-				Root: base, CommonDir: filepath.Join(base, "common"), DBPath: dbPath,
-				RegistryPath: filepath.Join(base, "state", "registry.jsonl"), ProjectID: "project-aira",
-				WorktreeID: "main", ProjectSlug: "aira", Prefixes: []string{"AIRA"},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close() })
-			for _, column := range []string{"head_hash", "head_hash_status", "head_ref", "head_ref_status", "worktree_id", "worktree_id_status"} {
-				if !columnPresent(t, s.db, "compute_events", column) {
-					t.Fatalf("migration omitted %s", column)
-				}
-			}
-			rows, err := s.ListComputeEvents("")
-			if err != nil || len(rows) != 1 || rows[0].ID != "CE-old" || rows[0].GitContext.HeadHash.Status != gitcontext.StatusUnevaluated ||
-				rows[0].GitContext.HeadRef.Status != gitcontext.StatusUnevaluated || rows[0].GitContext.WorktreeID.Status != gitcontext.StatusUnevaluated {
-				t.Fatalf("migrated rows=%#v err=%v", rows, err)
-			}
-		})
 	}
 }
 

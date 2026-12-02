@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aira/internal/domain"
@@ -110,25 +111,103 @@ type ScopeOptions struct {
 	Clock             Clock
 }
 
-// DB is the owner of one machine-wide SQLite connection and its pinned path
-// identity. Many Store scopes may share it; only DB.Close closes the
-// connection.
+// ConfineDBPathFor returns the dedicated confine telemetry/admission SQLite path
+// beside stateDBPath (`confine.db` in the same directory).
+func ConfineDBPathFor(stateDBPath string) string {
+	if stateDBPath == "" || stateDBPath == ":memory:" {
+		return stateDBPath
+	}
+	return filepath.Join(filepath.Dir(stateDBPath), "confine.db")
+}
+
+// DB owns the machine-wide coordination SQLite connection (`state.db`) and a
+// lazily opened separate admission/telemetry SQLite connection (`confine.db`)
+// so coordination and confine telemetry never contend on MaxOpenConns(1) or
+// share secure_delete / synchronous settings. Many Store scopes may share it;
+// only DB.Close closes the connections.
 type DB struct {
 	db           *sql.DB
 	dbPath       string
+	confinePath  string
 	registryPath string
+
+	confineMu sync.Mutex
+	confineDB *sql.DB
 }
 
-// Close releases the connection owned by db.
+// ConfineDBPath returns the path to the dedicated confine.db owned by db.
+func (db *DB) ConfineDBPath() string {
+	if db == nil {
+		return ""
+	}
+	if db.confinePath != "" {
+		return db.confinePath
+	}
+	return ConfineDBPathFor(db.dbPath)
+}
+
+func (db *DB) getConfineDB(ctx context.Context) (*sql.DB, error) {
+	if db == nil {
+		return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+	}
+	db.confineMu.Lock()
+	defer db.confineMu.Unlock()
+	if db.confineDB != nil {
+		return db.confineDB, nil
+	}
+	confinePath := db.confinePath
+	if confinePath == "" {
+		confinePath = ConfineDBPathFor(db.dbPath)
+	}
+	if confinePath == "" {
+		return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+	}
+	if err := os.MkdirAll(filepath.Dir(confinePath), 0o755); err != nil {
+		return nil, err
+	}
+	dsn := confinePath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=secure_delete(OFF)"
+	conn, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetMaxOpenConns(1)
+	conn.SetMaxIdleConns(1)
+	if err := initConfineDB(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	db.confineDB = conn
+	db.confinePath = confinePath
+	return conn, nil
+}
+
+// Close releases the connections owned by db.
 func (db *DB) Close() error {
-	if db == nil || db.db == nil {
+	if db == nil {
 		return nil
 	}
-	return db.db.Close()
+	var errs []error
+	db.confineMu.Lock()
+	confineConn := db.confineDB
+	db.confineDB = nil
+	db.confineMu.Unlock()
+	if confineConn != nil {
+		if err := confineConn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if db.db != nil {
+		if err := db.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type Store struct {
 	db                *sql.DB
+	confineDB         *sql.DB
+	sharedDB          *DB
 	owner             *DB
 	root              string
 	commonDir         string
@@ -177,12 +256,6 @@ type Store struct {
 	// beforeRebuildFindingReconstruct is a test-only seam for the finding
 	// scan/reconstruct race boundary; production leaves it nil.
 	beforeRebuildFindingReconstruct func()
-	// findingsMigrationHook is a test-only seam for crash points between
-	// transactional schema-migration statements; production leaves it nil.
-	findingsMigrationHook func(string) error
-	// allocationMigrationHook is a test-only seam for crash points between the
-	// two-table entity-kind schema migration statements; production leaves it nil.
-	allocationMigrationHook func(string) error
 	// beforeSearchIndexBuild is a test-only seam after the canonical file scan
 	// and before the rant read that completes a grep's snapshot; production
 	// leaves it nil.
@@ -380,9 +453,23 @@ func OpenReadOnly(dbPath string, opts ScopeOptions) (*Store, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	owner := &DB{db: conn, dbPath: dbPath, registryPath: filepath.Join(filepath.Dir(dbPath), "registry.jsonl")}
+	confinePath := ConfineDBPathFor(dbPath)
+	var confineConn *sql.DB
+	if _, statErr := os.Stat(confinePath); statErr == nil {
+		confineDSN := (&url.URL{Scheme: "file", Path: confinePath, RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)"}).String()
+		if cc, openErr := sql.Open("sqlite", confineDSN); openErr == nil {
+			cc.SetMaxOpenConns(1)
+			cc.SetMaxIdleConns(1)
+			if pingErr := cc.PingContext(context.Background()); pingErr == nil {
+				confineConn = cc
+			} else {
+				_ = cc.Close()
+			}
+		}
+	}
+	owner := &DB{db: conn, confineDB: confineConn, dbPath: dbPath, confinePath: confinePath, registryPath: filepath.Join(filepath.Dir(dbPath), "registry.jsonl")}
 	s := &Store{
-		db: conn, owner: owner, root: root, commonDir: common,
+		db: conn, confineDB: confineConn, owner: owner, root: root, commonDir: common,
 		auditDir: filepath.Join(common, "aira"), dbPath: dbPath, registryPath: owner.registryPath,
 		projectID: projectID, worktreeID: worktreeID, projectSlug: opts.ProjectSlug,
 		configDigest: opts.ConfigDigest, reviewPolicy: reviewPolicy, prefixes: map[string]string{},
@@ -514,7 +601,7 @@ func openOnce(ctx context.Context, dbPath, registryPath string) (*DB, error) {
 	}
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
-	db := &DB{db: conn, dbPath: dbPath, registryPath: registry}
+	db := &DB{db: conn, dbPath: dbPath, confinePath: ConfineDBPathFor(dbPath), registryPath: registry}
 	if err := (&Store{db: conn}).initDB(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -584,7 +671,7 @@ func newScopeContext(ctx context.Context, db *DB, opts ScopeOptions, checkIdenti
 		return nil, err
 	}
 	s := &Store{
-		db: db.db, root: root, commonDir: common, auditDir: filepath.Join(common, "aira"),
+		db: db.db, sharedDB: db, root: root, commonDir: common, auditDir: filepath.Join(common, "aira"),
 		dbPath: db.dbPath, registryPath: db.registryPath, projectID: projectID,
 		worktreeID: worktreeID, projectSlug: opts.ProjectSlug, configDigest: opts.ConfigDigest,
 		reviewPolicy: reviewPolicy, prefixes: map[string]string{},
@@ -714,8 +801,81 @@ func (s *Store) ProjectID() string { return s.projectID }
 // WorktreeID returns the path-derived worktree identity owned by this scope.
 func (s *Store) WorktreeID() string { return s.worktreeID }
 
+func (s *Store) getConfineDB(ctx context.Context) (*sql.DB, error) {
+	if s == nil {
+		return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+	}
+	if s.confineDB != nil {
+		return s.confineDB, nil
+	}
+	if s.sharedDB != nil {
+		return s.sharedDB.getConfineDB(ctx)
+	}
+	return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+}
+
+const (
+	stateSchemaVersion   = 1
+	confineSchemaVersion = 1
+)
+
 func (s *Store) initDB(ctx context.Context) error {
-	statements := []string{
+	var version int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return translateDBError(err)
+	}
+	if version == stateSchemaVersion {
+		return nil
+	}
+	return s.withImmediate(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+			return err
+		}
+		if version == stateSchemaVersion {
+			return nil
+		}
+		for _, statement := range stateSchemaDDL() {
+			if _, err := conn.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		for _, legacy := range []string{"confine_peak_history", "confine_runs", "confine_session_tiers"} {
+			if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+legacy); err != nil {
+				return err
+			}
+		}
+		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, stateSchemaVersion))
+		return err
+	})
+}
+
+func initConfineDB(ctx context.Context, db *sql.DB) error {
+	var version int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return translateDBError(err)
+	}
+	if version == confineSchemaVersion {
+		return nil
+	}
+	return (&Store{db: db}).withImmediate(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+			return err
+		}
+		if version == confineSchemaVersion {
+			return nil
+		}
+		for _, statement := range confineSchemaDDL() {
+			if _, err := conn.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, confineSchemaVersion))
+		return err
+	})
+}
+
+func stateSchemaDDL() []string {
+	return []string{
 		`CREATE TABLE IF NOT EXISTS projects (
             project_id TEXT PRIMARY KEY, slug TEXT NOT NULL, common_dir TEXT NOT NULL,
             config_digest TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
@@ -740,7 +900,13 @@ func (s *Store) initDB(ctx context.Context) error {
             PRIMARY KEY(project_id, prefix),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
         )`,
-		allocationsDDL("allocations", true),
+		`CREATE TABLE IF NOT EXISTS allocations (
+            project_id TEXT NOT NULL, prefix TEXT NOT NULL, number INTEGER NOT NULL,
+            worktree_id TEXT NOT NULL, state TEXT NOT NULL, path TEXT NOT NULL,
+            seq INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'ticket', suffix TEXT NOT NULL,
+            PRIMARY KEY(project_id, prefix, number, suffix),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS outbox (
             project_id TEXT NOT NULL, seq INTEGER NOT NULL, worktree_id TEXT NOT NULL,
             path TEXT NOT NULL, verb TEXT NOT NULL, precondition_digest TEXT NOT NULL,
@@ -750,11 +916,6 @@ func (s *Store) initDB(ctx context.Context) error {
             PRIMARY KEY(project_id, seq),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
         )`,
-		// One truth per intent (AIRA-73): `materialised` alone says whether an
-		// intent is still outstanding. The former companion column `resolution`
-		// was never written by any code path, so `resolution IS NULL` was a
-		// tautology on every row and the predicate below selects exactly the
-		// same set it always did.
 		`CREATE UNIQUE INDEX IF NOT EXISTS unresolved_path_intent
             ON outbox(project_id, worktree_id, path)
             WHERE materialised = 0`,
@@ -769,9 +930,9 @@ func (s *Store) initDB(ctx context.Context) error {
             project_id TEXT NOT NULL, worktree_id TEXT NOT NULL, id TEXT NOT NULL,
             path TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, hold INTEGER NOT NULL,
             title TEXT NOT NULL, kind TEXT NOT NULL, severity TEXT NOT NULL,
-	            PRIMARY KEY(project_id, worktree_id, id),
-	            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-	        )`,
+            PRIMARY KEY(project_id, worktree_id, id),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS requirements (
             project_id TEXT NOT NULL, worktree_id TEXT NOT NULL, id TEXT NOT NULL,
             path TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
@@ -779,23 +940,25 @@ func (s *Store) initDB(ctx context.Context) error {
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
         )`,
 		`CREATE TABLE IF NOT EXISTS relations (
-	            project_id TEXT NOT NULL, worktree_id TEXT NOT NULL, kind TEXT NOT NULL,
-	            from_id TEXT NOT NULL, to_id TEXT NOT NULL, canonical_file TEXT NOT NULL,
-	            PRIMARY KEY(project_id, worktree_id, kind, from_id, to_id),
-	            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-	        )`,
+            project_id TEXT NOT NULL, worktree_id TEXT NOT NULL, kind TEXT NOT NULL,
+            from_id TEXT NOT NULL, to_id TEXT NOT NULL, canonical_file TEXT NOT NULL,
+            PRIMARY KEY(project_id, worktree_id, kind, from_id, to_id),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
+		`CREATE INDEX IF NOT EXISTS relations_from ON relations(project_id, worktree_id, from_id)`,
+		`CREATE INDEX IF NOT EXISTS relations_to ON relations(project_id, worktree_id, to_id)`,
 		`CREATE TABLE IF NOT EXISTS findings (
-			project_id TEXT NOT NULL, worktree_id TEXT NOT NULL DEFAULT '', finding_key TEXT NOT NULL,
-			subtype TEXT NOT NULL DEFAULT 'reconciliation', code TEXT NOT NULL DEFAULT '',
-			subject TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-			ticket_id TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '',
-			verdict TEXT NOT NULL DEFAULT '', disposition TEXT NOT NULL DEFAULT 'open', source TEXT NOT NULL DEFAULT '',
-			file TEXT NOT NULL DEFAULT '', line INTEGER NOT NULL DEFAULT 0, requirement_id TEXT NOT NULL DEFAULT '',
-			waiver_reason TEXT NOT NULL DEFAULT '', waiver_actor TEXT NOT NULL DEFAULT '', canonical_file TEXT NOT NULL DEFAULT '',
-			message TEXT NOT NULL DEFAULT '',
-			PRIMARY KEY(project_id, worktree_id, finding_key),
-			FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-	        )`,
+            project_id TEXT NOT NULL, worktree_id TEXT NOT NULL DEFAULT '', finding_key TEXT NOT NULL,
+            subtype TEXT NOT NULL DEFAULT 'reconciliation', code TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+            ticket_id TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '',
+            verdict TEXT NOT NULL DEFAULT '', disposition TEXT NOT NULL DEFAULT 'open', source TEXT NOT NULL DEFAULT '',
+            file TEXT NOT NULL DEFAULT '', line INTEGER NOT NULL DEFAULT 0, requirement_id TEXT NOT NULL DEFAULT '',
+            waiver_reason TEXT NOT NULL DEFAULT '', waiver_actor TEXT NOT NULL DEFAULT '', canonical_file TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(project_id, worktree_id, finding_key),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS leases (
             project_id TEXT NOT NULL, ticket_id TEXT NOT NULL, state TEXT NOT NULL,
             generation INTEGER NOT NULL, holder_token_hash TEXT, boot_id TEXT,
@@ -804,98 +967,19 @@ func (s *Store) initDB(ctx context.Context) error {
             CHECK (state IN ('free', 'held')),
             CHECK ((state = 'free' AND generation >= 0 AND holder_token_hash IS NULL AND boot_id IS NULL AND
                     last_heartbeat_mono_ns IS NULL AND ttl_ns IS NULL AND actor IS NULL AND worktree_id IS NULL)
-	                OR (state = 'held' AND generation >= 1 AND holder_token_hash IS NOT NULL AND length(holder_token_hash) = 43 AND
+                OR (state = 'held' AND generation >= 1 AND holder_token_hash IS NOT NULL AND length(holder_token_hash) = 43 AND
                     boot_id IS NOT NULL AND length(trim(boot_id)) > 0 AND
                     last_heartbeat_mono_ns IS NOT NULL AND last_heartbeat_mono_ns >= 0 AND
                     ttl_ns IS NOT NULL AND ttl_ns > 0 AND actor IS NOT NULL AND length(trim(actor)) > 0 AND
                     worktree_id IS NOT NULL AND length(trim(worktree_id)) > 0)),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-	        )`,
-		// AIRA-323 adds wall_ms/wait_ms/started_at_ms/repo: plain nullable
-		// columns with NO CHECK -- their rules have one owner, the confine-report
-		// handler -- and NULL (never 0) on every row that predates them.
-		// AIRA-180 adds kind/budget/budget_basis. A database written before that
-		// reaches the same shape through ensureConfinePeakHistorySubject below;
-		// the column defaults here and there must stay identical, which is why
-		// each ALTER states the same DEFAULT this DDL does.
-		`CREATE TABLE IF NOT EXISTS confine_peak_history (
-		    signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL,
-		    kind TEXT NOT NULL DEFAULT 'confine', budget INTEGER, budget_basis TEXT,
-		    wall_ms INTEGER, wait_ms INTEGER, started_at_ms INTEGER, repo TEXT,
-		    anon_peak INTEGER, cpu_us INTEGER,
-		    CHECK(length(signature)>0), CHECK(peak_rss IS NULL OR peak_rss>0), CHECK(oom IN (0,1)),
-		    CHECK(length(kind)>0), CHECK(budget IS NULL OR budget>0)
-		)`,
-		`CREATE INDEX IF NOT EXISTS confine_peak_history_signature
-		    ON confine_peak_history(signature)`,
-		`CREATE INDEX IF NOT EXISTS confine_peak_history_at
-		    ON confine_peak_history(at)`,
-		// AIRA-383. Machine-wide write-behind execution ledger for every `aira confine`
-		// launch (enforced, ci-shim advisory, and post-scopeID ran=no rejections).
-		// Keyed by repo (16-hex RepoIdentity or 'none') rather than project_id so
-		// launches outside registered projects are recorded uniformly.
-		`CREATE TABLE IF NOT EXISTS confine_runs (
-		    scope_id TEXT PRIMARY KEY,
-		    parent_scope_id TEXT NOT NULL DEFAULT '',
-		    owner TEXT NOT NULL DEFAULT '',
-		    repo TEXT NOT NULL DEFAULT 'none',
-		    worktree_id TEXT NOT NULL DEFAULT '',
-		    ticket_id TEXT NOT NULL DEFAULT '',
-		    phase TEXT NOT NULL DEFAULT '',
-		    label TEXT NOT NULL DEFAULT '',
-		    command_key TEXT NOT NULL DEFAULT '',
-		    argv_preview TEXT NOT NULL DEFAULT '',
-		    enqueued_at_ms INTEGER NOT NULL,
-		    started_at_ms INTEGER NOT NULL DEFAULT 0,
-		    ended_at_ms INTEGER NOT NULL,
-		    wait_ms INTEGER NOT NULL DEFAULT 0,
-		    wall_ms INTEGER NOT NULL DEFAULT 0,
-		    admit_outcome TEXT NOT NULL,
-		    wait_reason TEXT NOT NULL DEFAULT '',
-		    containment TEXT NOT NULL,
-		    scope_integrity TEXT NOT NULL DEFAULT '',
-		    exit_code INTEGER NOT NULL,
-		    oom_killed INTEGER NOT NULL DEFAULT 0,
-		    timed_out INTEGER NOT NULL DEFAULT 0,
-		    terminated_by TEXT NOT NULL DEFAULT '',
-		    booked_bytes INTEGER NOT NULL DEFAULT 0,
-		    cap_bytes INTEGER NOT NULL DEFAULT 0,
-		    cpu_reserved INTEGER NOT NULL DEFAULT 0,
-		    reserve_basis TEXT NOT NULL DEFAULT '',
-		    anon_peak_bytes INTEGER,
-		    cgroup_peak_bytes INTEGER,
-		    cpu_user_us INTEGER,
-		    cpu_sys_us INTEGER,
-		    rusage_maxrss_bytes INTEGER
-		)`,
-		`CREATE INDEX IF NOT EXISTS confine_runs_ended_at
-		    ON confine_runs(ended_at_ms DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_confine_runs_ended
-		    ON confine_runs(ended_at_ms DESC, scope_id DESC)`,
-		`CREATE INDEX IF NOT EXISTS confine_runs_repo_cmd_ended
-		    ON confine_runs(repo, command_key, ended_at_ms DESC)`,
-		`CREATE INDEX IF NOT EXISTS confine_runs_owner_ended
-		    ON confine_runs(owner, ended_at_ms DESC)`,
-		// AIRA-381. The owner's session priority marks: owner -> high|low (no row
-		// is medium). Machine-wide like confine_peak_history, so no project_id;
-		// the daemon loads it once at start and rewrites it whole on each set
-		// (internal/daemon/session_tiers.go).
-		`CREATE TABLE IF NOT EXISTS confine_session_tiers (
-		    owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('high','low'))
-		)`,
+        )`,
 		`CREATE TABLE IF NOT EXISTS area_hints (
             project_id TEXT NOT NULL, ticket_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
             generation INTEGER NOT NULL DEFAULT 0, glob TEXT NOT NULL,
             PRIMARY KEY(project_id, ticket_id, worktree_id, glob),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-	        )`,
-		// AIRA-176. The ONE durable thing an audit cannot recompute: which ticket
-		// an agent DECLARED a checkout is for. Keyed per (worktree, ticket)
-		// because one checkout here routinely serves several live tickets at once;
-		// ticket_id carries no FK to `tickets` for the same reason area_hints does
-		// not (tickets is keyed per worktree, so a ticket ID has no single parent
-		// row to reference). No classification verdict is stored: every fact the
-		// audit reports is recomputed from git on each run.
+        )`,
 		`CREATE TABLE IF NOT EXISTS worktree_bindings (
             project_id TEXT NOT NULL, worktree_id TEXT NOT NULL, ticket_id TEXT NOT NULL,
             branch TEXT NOT NULL DEFAULT '', base_ref TEXT NOT NULL DEFAULT '',
@@ -906,298 +990,188 @@ func (s *Store) initDB(ctx context.Context) error {
             CHECK (owner_attested IN (0, 1)),
             CHECK (owner_attested = 0 OR length(trim(owner)) > 0),
             FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-	        )`,
-		`CREATE TABLE IF NOT EXISTS test_report_counter (
-		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL,
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS rant_counter (
-		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL CHECK(next_number >= 1),
-		    next_seq INTEGER NOT NULL CHECK(next_seq >= 1),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
+        )`,
+		`CREATE TABLE IF NOT EXISTS project_counters (
+            project_id TEXT NOT NULL, kind TEXT NOT NULL,
+            next_number INTEGER NOT NULL CHECK(next_number >= 1),
+            next_seq INTEGER NOT NULL CHECK(next_seq >= 1),
+            PRIMARY KEY(project_id, kind),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS rants (
-		    project_id TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
-		    severity TEXT NOT NULL DEFAULT '' CHECK(severity IN ('','papercut','annoyance','blocker')),
-		    idempotency_key TEXT, actor TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
-		    observed_at TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL, resolver_version TEXT NOT NULL DEFAULT '',
-		    seq INTEGER NOT NULL CHECK(seq >= 1), redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0,1)),
-		    origin_project_id TEXT NOT NULL DEFAULT '',
-		    PRIMARY KEY(project_id,id), UNIQUE(project_id,seq), UNIQUE(project_id,idempotency_key),
-		    CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 8192), CHECK(instr(body,char(0)) = 0),
-		    CHECK(idempotency_key IS NULL OR (length(CAST(idempotency_key AS BLOB)) BETWEEN 1 AND 256 AND instr(idempotency_key,char(0)) = 0)),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
+            project_id TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT '' CHECK(severity IN ('','papercut','annoyance','blocker')),
+            idempotency_key TEXT, actor TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+            observed_at TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL, resolver_version TEXT NOT NULL DEFAULT '',
+            seq INTEGER NOT NULL CHECK(seq >= 1), redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0,1)),
+            origin_project_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(project_id,id), UNIQUE(project_id,seq), UNIQUE(project_id,idempotency_key),
+            CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 8192), CHECK(instr(body,char(0)) = 0),
+            CHECK(idempotency_key IS NULL OR (length(CAST(idempotency_key AS BLOB)) BETWEEN 1 AND 256 AND instr(idempotency_key,char(0)) = 0)),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS rant_tags (
-		    project_id TEXT NOT NULL, rant_id TEXT NOT NULL, tag TEXT NOT NULL,
-		    PRIMARY KEY(project_id,rant_id,tag),
-		    CHECK(length(CAST(tag AS BLOB)) BETWEEN 1 AND 64), CHECK(instr(tag,char(0)) = 0),
-		    FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
-		)`,
+            project_id TEXT NOT NULL, rant_id TEXT NOT NULL, tag TEXT NOT NULL,
+            PRIMARY KEY(project_id,rant_id,tag),
+            CHECK(length(CAST(tag AS BLOB)) BETWEEN 1 AND 64), CHECK(instr(tag,char(0)) = 0),
+            FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS rant_git_context (
-		    project_id TEXT NOT NULL, rant_id TEXT NOT NULL, field TEXT NOT NULL,
-		    value TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
-		    PRIMARY KEY(project_id,rant_id,field),
-		    CHECK(field IN ('repo_root','worktree_path','worktree_id','head_hash','head_ref','remote_url')),
-		    CHECK(status IN ('value','none','unevaluated','mismatch')),
-		    CHECK((status IN ('value','mismatch') AND length(value)>0) OR (status IN ('none','unevaluated') AND value='')),
-		    FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
-		)`,
+            project_id TEXT NOT NULL, rant_id TEXT NOT NULL, field TEXT NOT NULL,
+            value TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(project_id,rant_id,field),
+            CHECK(field IN ('repo_root','worktree_path','worktree_id','head_hash','head_ref','remote_url')),
+            CHECK(status IN ('value','none','unevaluated','mismatch')),
+            CHECK((status IN ('value','mismatch') AND length(value)>0) OR (status IN ('none','unevaluated') AND value='')),
+            FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS rant_context_refs (
-		    project_id TEXT NOT NULL, rant_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL,
-		    PRIMARY KEY(project_id,rant_id,kind,ref_id), CHECK(kind IN ('run','ticket','finding','gate')),
-		    CHECK(length(ref_id)>0), CHECK(instr(ref_id,char(0)) = 0),
-		    FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
-		)`,
+            project_id TEXT NOT NULL, rant_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL,
+            PRIMARY KEY(project_id,rant_id,kind,ref_id), CHECK(kind IN ('ticket','finding')),
+            CHECK(length(ref_id)>0), CHECK(instr(ref_id,char(0)) = 0),
+            FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS rant_reviews (
-		    project_id TEXT NOT NULL, review_id INTEGER PRIMARY KEY AUTOINCREMENT, rant_id TEXT NOT NULL,
-		    reviewer TEXT NOT NULL, at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '',
-		    resolved_kind TEXT, resolved_id TEXT,
-		    CHECK(length(reviewer)>0), CHECK(length(at)>0),
-		    CHECK(outcome IN ('','actioned','planned','duplicate','wont-fix','needs-evidence')),
-		    CHECK((resolved_kind IS NULL AND resolved_id IS NULL) OR
-		          (resolved_kind IN ('run','ticket','finding','gate') AND resolved_id IS NOT NULL AND length(resolved_id)>0)),
-		    CHECK(length(CAST(note AS BLOB)) <= 8192), CHECK(instr(note,char(0)) = 0),
-		    FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
-		)`,
-		// rant_reviews_no_update is created/upgraded atomically by
-		// ensureRantReviewTriggerCurrent after this loop, not here, so a stale
-		// pre-redaction-exception definition can be replaced without a window in
-		// which append-only protection is absent.
+            project_id TEXT NOT NULL, review_id INTEGER PRIMARY KEY AUTOINCREMENT, rant_id TEXT NOT NULL,
+            reviewer TEXT NOT NULL, at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '',
+            resolved_kind TEXT, resolved_id TEXT,
+            CHECK(length(reviewer)>0), CHECK(length(at)>0),
+            CHECK(outcome IN ('','actioned','planned','duplicate','wont-fix','needs-evidence')),
+            CHECK((resolved_kind IS NULL AND resolved_id IS NULL) OR
+                  (resolved_kind IN ('ticket','finding') AND resolved_id IS NOT NULL AND length(resolved_id)>0)),
+            CHECK(length(CAST(note AS BLOB)) <= 8192), CHECK(instr(note,char(0)) = 0),
+            FOREIGN KEY(project_id,rant_id) REFERENCES rants(project_id,id) ON DELETE CASCADE
+        )`,
 		`CREATE TRIGGER IF NOT EXISTS rant_reviews_no_delete BEFORE DELETE ON rant_reviews
-		 BEGIN SELECT RAISE(ABORT,'rant reviews are append-only'); END`,
+         BEGIN SELECT RAISE(ABORT,'rant reviews are append-only'); END`,
+		`DROP TRIGGER IF EXISTS rant_reviews_no_update`,
+		rantReviewNoUpdateTriggerDDL,
 		`CREATE TABLE IF NOT EXISTS test_reports (
-		    project_id TEXT NOT NULL, id TEXT NOT NULL, ticket_id TEXT NOT NULL DEFAULT '',
-		    phase TEXT NOT NULL DEFAULT '', "commit" TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
-		    worktree_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '',
-		    at TEXT NOT NULL, run_ref TEXT NOT NULL DEFAULT '', suite_id TEXT NOT NULL DEFAULT '',
-		    runner TEXT NOT NULL DEFAULT '', config TEXT NOT NULL DEFAULT '', env_digest TEXT NOT NULL DEFAULT '',
-		    shard TEXT NOT NULL, retry_index INTEGER NOT NULL DEFAULT 0, parser_complete INTEGER NOT NULL,
-		    coverage_pct REAL, lines_covered INTEGER, lines_total INTEGER, format TEXT NOT NULL,
-		    source_digest TEXT NOT NULL, at_seq INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
-		    PRIMARY KEY(project_id, id),
-		    UNIQUE(project_id, source_digest, format, "commit", suite_id, config, env_digest, shard, retry_index),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
+            project_id TEXT NOT NULL, id TEXT NOT NULL, ticket_id TEXT NOT NULL DEFAULT '',
+            phase TEXT NOT NULL DEFAULT '', "commit" TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+            worktree_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '',
+            at TEXT NOT NULL, run_ref TEXT NOT NULL DEFAULT '', suite_id TEXT NOT NULL DEFAULT '',
+            runner TEXT NOT NULL DEFAULT '', config TEXT NOT NULL DEFAULT '', env_digest TEXT NOT NULL DEFAULT '',
+            shard TEXT NOT NULL, retry_index INTEGER NOT NULL DEFAULT 0, parser_complete INTEGER NOT NULL,
+            coverage_pct REAL, lines_covered INTEGER, lines_total INTEGER, format TEXT NOT NULL,
+            source_digest TEXT NOT NULL, at_seq INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(project_id, id),
+            UNIQUE(project_id, source_digest, format, "commit", suite_id, config, env_digest, shard, retry_index),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS test_report_results (
-		    project_id TEXT NOT NULL, report_id TEXT NOT NULL, name TEXT NOT NULL,
-		    outcome TEXT NOT NULL, duration_ns INTEGER, message TEXT NOT NULL DEFAULT '',
-		    PRIMARY KEY(project_id, report_id, name),
-		    FOREIGN KEY(project_id, report_id) REFERENCES test_reports(project_id, id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS compute_event_counter (
-		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL,
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
+            project_id TEXT NOT NULL, report_id TEXT NOT NULL, name TEXT NOT NULL,
+            outcome TEXT NOT NULL, duration_ns INTEGER, message TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(project_id, report_id, name),
+            FOREIGN KEY(project_id, report_id) REFERENCES test_reports(project_id, id) ON DELETE CASCADE
+        )`,
 		`CREATE TABLE IF NOT EXISTS compute_events (
-		    project_id TEXT NOT NULL, id TEXT NOT NULL, ticket_id TEXT NOT NULL DEFAULT '',
-		    phase TEXT NOT NULL DEFAULT '', model TEXT NOT NULL, provider TEXT NOT NULL,
-		    at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
-		    source TEXT NOT NULL, fresh_input INTEGER, cache_read INTEGER, cache_write INTEGER,
-		    output INTEGER, reasoning INTEGER, reported_total INTEGER, cost_usd REAL,
-		    conservation TEXT NOT NULL, reasoning_subset INTEGER NOT NULL DEFAULT 0,
-		    wall_ms INTEGER, cpu_user INTEGER, cpu_sys INTEGER, peak_rss INTEGER,
-		    head_hash TEXT NOT NULL DEFAULT '', head_hash_status TEXT NOT NULL DEFAULT 'unevaluated',
-		    head_ref TEXT NOT NULL DEFAULT '', head_ref_status TEXT NOT NULL DEFAULT 'unevaluated',
-		    worktree_id TEXT NOT NULL DEFAULT '', worktree_id_status TEXT NOT NULL DEFAULT 'unevaluated',
-		    at_seq INTEGER NOT NULL,
-		    PRIMARY KEY(project_id, id),
-		    CHECK(head_hash_status IN ('value','none','unevaluated','mismatch')),
-		    CHECK(head_ref_status IN ('value','none','unevaluated','mismatch')),
-		    CHECK(worktree_id_status IN ('value','none','unevaluated','mismatch')),
-		    CHECK((head_hash_status IN ('value','mismatch') AND length(head_hash)>0) OR (head_hash_status IN ('none','unevaluated') AND head_hash='')),
-		    CHECK((head_ref_status IN ('value','mismatch') AND length(head_ref)>0) OR (head_ref_status IN ('none','unevaluated') AND head_ref='')),
-		    CHECK((worktree_id_status IN ('value','mismatch') AND length(worktree_id)>0) OR (worktree_id_status IN ('none','unevaluated') AND worktree_id='')),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS quota_snapshot_counter (
-		    project_id TEXT PRIMARY KEY, next_number INTEGER NOT NULL, next_seq INTEGER NOT NULL,
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS quota_snapshots (
-		    project_id TEXT NOT NULL, id TEXT NOT NULL, provider TEXT NOT NULL, at TEXT NOT NULL,
-		    window TEXT NOT NULL DEFAULT '', used INTEGER, limit_value INTEGER, remaining INTEGER,
-		    reset_at TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, at_seq INTEGER NOT NULL,
-		    PRIMARY KEY(project_id, id),
-		    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS ejections (
-		    project_id TEXT PRIMARY KEY, ejected_at TEXT NOT NULL
-		)`,
-	}
-	for _, statement := range statements {
-		if _, err := s.db.ExecContext(ctx, statement); err != nil {
-			return translateDBError(err)
-		}
-	}
-	// gate_baselines/gate_baseline_active served only the ratchet gate kind,
-	// which never accumulated a production row before being deleted (AIRA-78).
-	// No data-preserving migration is needed -- an unconditional, idempotent
-	// drop is the whole story, unlike the careful in-place rebuilds below for
-	// tables that carry real data.
-	for _, table := range []string{"gate_baselines", "gate_baseline_active"} {
-		if _, err := s.db.ExecContext(ctx, `DROP TABLE IF EXISTS `+table); err != nil {
-			return translateDBError(err)
-		}
-	}
-	if err := s.dropRetiredTables(ctx); err != nil {
-		return err
-	}
-	// The rant_reviews_no_update trigger gained a redaction exception. Upgrading
-	// a stale pre-exception definition (which CREATE ... IF NOT EXISTS cannot
-	// replace, and which would abort the redaction note scrub) is done atomically
-	// so append-only protection is never absent for a concurrent opener.
-	if err := s.ensureRantReviewTriggerCurrent(ctx); err != nil {
-		return err
-	}
-	for _, column := range []string{"wall_ms", "cpu_user", "cpu_sys", "peak_rss"} {
-		if err := s.ensureColumnAdded(ctx, "compute_events", column,
-			`ALTER TABLE compute_events ADD COLUMN `+column+` INTEGER`); err != nil {
-			return err
-		}
-	}
-	computeGitColumns := []struct {
-		name, definition string
-	}{
-		{name: "head_hash", definition: `head_hash TEXT NOT NULL DEFAULT ''`},
-		{name: "head_hash_status", definition: `head_hash_status TEXT NOT NULL DEFAULT 'unevaluated'
-			CHECK(head_hash_status IN ('value','none','unevaluated','mismatch'))
-			CHECK((head_hash_status IN ('value','mismatch') AND length(head_hash)>0) OR (head_hash_status IN ('none','unevaluated') AND head_hash=''))`},
-		{name: "head_ref", definition: `head_ref TEXT NOT NULL DEFAULT ''`},
-		{name: "head_ref_status", definition: `head_ref_status TEXT NOT NULL DEFAULT 'unevaluated'
-			CHECK(head_ref_status IN ('value','none','unevaluated','mismatch'))
-			CHECK((head_ref_status IN ('value','mismatch') AND length(head_ref)>0) OR (head_ref_status IN ('none','unevaluated') AND head_ref=''))`},
-		{name: "worktree_id", definition: `worktree_id TEXT NOT NULL DEFAULT ''`},
-		{name: "worktree_id_status", definition: `worktree_id_status TEXT NOT NULL DEFAULT 'unevaluated'
-			CHECK(worktree_id_status IN ('value','none','unevaluated','mismatch'))
-			CHECK((worktree_id_status IN ('value','mismatch') AND length(worktree_id)>0) OR (worktree_id_status IN ('none','unevaluated') AND worktree_id=''))`},
-	}
-	for _, column := range computeGitColumns {
-		if err := s.ensureColumnAdded(ctx, "compute_events", column.name,
-			`ALTER TABLE compute_events ADD COLUMN `+column.definition); err != nil {
-			return err
-		}
-	}
-	// AIRA-284: turn_id is the idempotency key, ticket_status says how ticket_id
-	// was established. ticket_status is NULLABLE on purpose: NULL (legacy rows and
-	// writes that asked for neither --ticket nor --resolve-ticket) reads as
-	// "unknown", which must never be confused with a resolved "none".
-	for _, column := range []struct{ name, definition string }{
-		{"turn_id", `turn_id TEXT NOT NULL DEFAULT ''`},
-		{"ticket_status", `ticket_status TEXT CHECK(ticket_status IS NULL OR ticket_status IN ('lease-held','none','unevaluated','declared'))`},
-	} {
-		if err := s.ensureColumnAdded(ctx, "compute_events", column.name, `ALTER TABLE compute_events ADD COLUMN `+column.definition); err != nil {
-			return err
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS compute_events_turn_key ON compute_events(project_id, source, session, agent, turn_id) WHERE turn_id <> ''`); err != nil {
-		return translateDBError(err)
-	}
-	// AIRA-284: one partial index per retention pool so the per-turn count-cap
-	// check is an ordered walk (see evictComputeEvents). The WHERE terms must
-	// match computePartitions exactly.
-	for _, index := range []string{
+            project_id TEXT NOT NULL, id TEXT NOT NULL, ticket_id TEXT NOT NULL DEFAULT '',
+            phase TEXT NOT NULL DEFAULT '', model TEXT NOT NULL, provider TEXT NOT NULL,
+            at TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL, fresh_input INTEGER, cache_read INTEGER, cache_write INTEGER,
+            output INTEGER, reasoning INTEGER, reported_total INTEGER, cost_usd REAL,
+            conservation TEXT NOT NULL, reasoning_subset INTEGER NOT NULL DEFAULT 0,
+            wall_ms INTEGER, cpu_user INTEGER, cpu_sys INTEGER, peak_rss INTEGER,
+            head_hash TEXT NOT NULL DEFAULT '', head_hash_status TEXT NOT NULL DEFAULT 'unevaluated',
+            head_ref TEXT NOT NULL DEFAULT '', head_ref_status TEXT NOT NULL DEFAULT 'unevaluated',
+            worktree_id TEXT NOT NULL DEFAULT '', worktree_id_status TEXT NOT NULL DEFAULT 'unevaluated',
+            at_seq INTEGER NOT NULL,
+            turn_id TEXT NOT NULL DEFAULT '',
+            ticket_status TEXT CHECK(ticket_status IS NULL OR ticket_status IN ('lease-held','none','unevaluated','declared')),
+            PRIMARY KEY(project_id, id),
+            CHECK(head_hash_status IN ('value','none','unevaluated','mismatch')),
+            CHECK(head_ref_status IN ('value','none','unevaluated','mismatch')),
+            CHECK(worktree_id_status IN ('value','none','unevaluated','mismatch')),
+            CHECK((head_hash_status IN ('value','mismatch') AND length(head_hash)>0) OR (head_hash_status IN ('none','unevaluated') AND head_hash='')),
+            CHECK((head_ref_status IN ('value','mismatch') AND length(head_ref)>0) OR (head_ref_status IN ('none','unevaluated') AND head_ref='')),
+            CHECK((worktree_id_status IN ('value','mismatch') AND length(worktree_id)>0) OR (worktree_id_status IN ('none','unevaluated') AND worktree_id='')),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS compute_events_turn_key ON compute_events(project_id, source, session, agent, turn_id) WHERE turn_id <> ''`,
 		`CREATE INDEX IF NOT EXISTS compute_events_mod_seq ON compute_events(project_id, at_seq) WHERE ` + computePartitions[0],
 		`CREATE INDEX IF NOT EXISTS compute_events_other_seq ON compute_events(project_id, at_seq) WHERE ` + computePartitions[1],
-	} {
-		if _, err := s.db.ExecContext(ctx, index); err != nil {
-			return translateDBError(err)
-		}
+		`CREATE TABLE IF NOT EXISTS quota_snapshots (
+            project_id TEXT NOT NULL, id TEXT NOT NULL, provider TEXT NOT NULL, at TEXT NOT NULL,
+            window TEXT NOT NULL DEFAULT '', used INTEGER, limit_value INTEGER, remaining INTEGER,
+            reset_at TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, at_seq INTEGER NOT NULL,
+            PRIMARY KEY(project_id, id),
+            FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+        )`,
+		`CREATE TABLE IF NOT EXISTS ejections (
+            project_id TEXT PRIMARY KEY, ejected_at TEXT NOT NULL
+        )`,
 	}
-	if err := s.ensureAreaHintsGeneration(ctx); err != nil {
-		return err
-	}
-	if err := s.ensureOutboxKind(ctx); err != nil {
-		return err
-	}
-	if err := s.ensureRantOriginProjectID(ctx); err != nil {
-		return err
-	}
-	if err := s.ensureConfinePeakHistorySubject(ctx); err != nil {
-		return err
-	}
-	// Runs before ensureProjectOwnershipFKs, which recreates tables by
-	// replaying their existing DDL: dropping the column first means the FK
-	// migration carries forward the current shape, not the deleted one.
-	if err := s.ensureOutboxResolutionDropped(ctx); err != nil {
-		return err
-	}
-	if err := s.ensureAllocationKind(ctx); err != nil {
-		return err
-	}
-	// Runs before ensureProjectOwnershipFKs for the same reason as
-	// ensureOutboxResolutionDropped above: it recreates allocations by replaying
-	// the DDL, so widening the PK here means the FK migration (if it runs at all)
-	// carries the 4-column shape forward, not the pre-suffix one.
-	if err := s.ensureAllocationsSuffix(ctx); err != nil {
-		return err
-	}
-	if err := s.ensureFindingsSchema(ctx); err != nil {
-		return err
-	}
-	if err := s.dropLegacySearchFTS(ctx); err != nil {
-		return err
-	}
-	return s.ensureProjectOwnershipFKs(ctx)
 }
 
-var retiredTablesDropOrder = []string{
-	"gate_attestations",
-	"gate_proofs",
-	"gate_results",
-	"gates",
-	"command_events",
-	"command_event_counter",
-	"supervisor_leases",
+func confineSchemaDDL() []string {
+	return []string{
+		`CREATE TABLE IF NOT EXISTS confine_peak_history (
+            signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'confine', budget INTEGER, budget_basis TEXT,
+            wall_ms INTEGER, wait_ms INTEGER, started_at_ms INTEGER, repo TEXT,
+            anon_peak INTEGER, cpu_us INTEGER, command_key TEXT NOT NULL DEFAULT '',
+            CHECK(length(signature)>0), CHECK(peak_rss IS NULL OR peak_rss>0), CHECK(oom IN (0,1)),
+            CHECK(length(kind)>0), CHECK(budget IS NULL OR budget>0)
+        )`,
+		`CREATE INDEX IF NOT EXISTS confine_peak_history_subject_repo
+            ON confine_peak_history(kind, COALESCE(repo, ''), signature, at DESC)`,
+		`CREATE INDEX IF NOT EXISTS confine_peak_history_cmd_key
+            ON confine_peak_history(kind, COALESCE(repo, ''), command_key, at DESC)
+            WHERE command_key <> ''`,
+		`CREATE INDEX IF NOT EXISTS confine_peak_history_at
+            ON confine_peak_history(at)`,
+		`CREATE TABLE IF NOT EXISTS confine_runs (
+            scope_id TEXT PRIMARY KEY,
+            parent_scope_id TEXT NOT NULL DEFAULT '',
+            owner TEXT NOT NULL DEFAULT '',
+            repo TEXT NOT NULL DEFAULT 'none',
+            worktree_id TEXT NOT NULL DEFAULT '',
+            ticket_id TEXT NOT NULL DEFAULT '',
+            phase TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT '',
+            command_key TEXT NOT NULL DEFAULT '',
+            argv_preview TEXT NOT NULL DEFAULT '',
+            enqueued_at_ms INTEGER NOT NULL,
+            started_at_ms INTEGER NOT NULL DEFAULT 0,
+            ended_at_ms INTEGER NOT NULL,
+            wait_ms INTEGER NOT NULL DEFAULT 0,
+            wall_ms INTEGER NOT NULL DEFAULT 0,
+            admit_outcome TEXT NOT NULL,
+            wait_reason TEXT NOT NULL DEFAULT '',
+            containment TEXT NOT NULL,
+            scope_integrity TEXT NOT NULL DEFAULT '',
+            exit_code INTEGER NOT NULL,
+            oom_killed INTEGER NOT NULL DEFAULT 0,
+            timed_out INTEGER NOT NULL DEFAULT 0,
+            terminated_by TEXT NOT NULL DEFAULT '',
+            booked_bytes INTEGER NOT NULL DEFAULT 0,
+            cap_bytes INTEGER NOT NULL DEFAULT 0,
+            cpu_reserved INTEGER NOT NULL DEFAULT 0,
+            reserve_basis TEXT NOT NULL DEFAULT '',
+            anon_peak_bytes INTEGER,
+            cgroup_peak_bytes INTEGER,
+            cpu_user_us INTEGER,
+            cpu_sys_us INTEGER,
+            rusage_maxrss_bytes INTEGER
+        )`,
+		`CREATE INDEX IF NOT EXISTS idx_confine_runs_ended
+            ON confine_runs(ended_at_ms DESC, scope_id DESC)`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_repo_cmd_ended
+            ON confine_runs(repo, command_key, ended_at_ms DESC)`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_owner_ended
+            ON confine_runs(owner, ended_at_ms DESC)`,
+		`CREATE TABLE IF NOT EXISTS confine_session_tiers (
+            owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('high','low'))
+        )`,
+	}
 }
 
-func (s *Store) dropRetiredTables(ctx context.Context) error {
-	anyPresent, err := anyRetiredTableExists(ctx, s.db)
-	if err != nil {
-		return translateDBError(err)
-	}
-	if !anyPresent {
-		return nil
-	}
-	return s.withImmediate(ctx, func(conn *sql.Conn) error {
-		return dropRetiredTablesLocked(ctx, conn)
-	})
-}
-
-func anyRetiredTableExists(ctx context.Context, db schemaQuerier) (bool, error) {
-	for _, table := range retiredTablesDropOrder {
-		present, err := tableExists(ctx, db, table)
-		if err != nil {
-			return false, err
-		}
-		if present {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func dropRetiredTablesLocked(ctx context.Context, conn schemaConn) error {
-	anyPresent, err := anyRetiredTableExists(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if !anyPresent {
-		return nil
-	}
-	for _, table := range retiredTablesDropOrder {
-		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+table); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func nextCounterNumbers(ctx context.Context, conn *sql.Conn, project, table, corrupt string) (int64, int64, error) {
+func nextCounterNumbers(ctx context.Context, conn *sql.Conn, project, kind, corrupt string) (int64, int64, error) {
 	var number, sequence int64
-	err := conn.QueryRowContext(ctx, `SELECT next_number,next_seq FROM `+table+` WHERE project_id=?`, project).Scan(&number, &sequence)
+	err := conn.QueryRowContext(ctx, `SELECT next_number,next_seq FROM project_counters WHERE project_id=? AND kind=?`, project, kind).Scan(&number, &sequence)
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err := conn.ExecContext(ctx, `INSERT INTO `+table+`(project_id,next_number,next_seq) VALUES(?,?,?)`, project, 2, 2); err != nil {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO project_counters(project_id,kind,next_number,next_seq) VALUES(?,?,?,?)`, project, kind, 2, 2); err != nil {
 			return 0, 0, err
 		}
 		return 1, 1, nil
@@ -1208,7 +1182,7 @@ func nextCounterNumbers(ctx context.Context, conn *sql.Conn, project, table, cor
 	if number < 1 || sequence < 1 {
 		return 0, 0, errors.New(corrupt)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE `+table+` SET next_number=?,next_seq=? WHERE project_id=?`, number+1, sequence+1, project); err != nil {
+	if _, err := conn.ExecContext(ctx, `UPDATE project_counters SET next_number=?,next_seq=? WHERE project_id=? AND kind=?`, number+1, sequence+1, project, kind); err != nil {
 		return 0, 0, err
 	}
 	return number, sequence, nil
@@ -1225,796 +1199,6 @@ const rantReviewNoUpdateTriggerDDL = `CREATE TRIGGER rant_reviews_no_update BEFO
 		   OR NEW.resolved_kind IS NOT OLD.resolved_kind OR NEW.resolved_id IS NOT OLD.resolved_id
 		   OR NEW.note <> '[redacted]'
 		 BEGIN SELECT RAISE(ABORT,'rant reviews are append-only'); END`
-
-// rantReviewTriggerIsCurrent reports whether the installed trigger already
-// carries the redaction-exception sentinel, using a single read so the common
-// (already-current) path never takes the write lock.
-func rantReviewTriggerIsCurrent(sqlText sql.NullString) bool {
-	return sqlText.Valid && strings.Contains(sqlText.String, "'"+domain.RedactedRantBody+"'")
-}
-
-// ensureRantReviewTriggerCurrent installs the current rant_reviews_no_update
-// trigger, replacing a stale pre-redaction-exception definition. A read-only
-// fast path avoids the write lock when the trigger is already current (every
-// Open would otherwise serialise on it). Otherwise detect, drop, and recreate
-// run in one BEGIN IMMEDIATE transaction, re-checked under the lock, so a
-// concurrent opener never observes a window with append-only protection absent
-// and a partial init cannot leave the trigger missing.
-func (s *Store) ensureRantReviewTriggerCurrent(ctx context.Context) error {
-	var triggerSQL sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='trigger' AND name='rant_reviews_no_update'`).Scan(&triggerSQL)
-	if err == nil && rantReviewTriggerIsCurrent(triggerSQL) {
-		return nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return translateDBError(err)
-	}
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return translateDBError(err)
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return translateDBError(err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
-		}
-	}()
-	// Re-check under the write lock: another opener may have installed it since
-	// the fast read.
-	err = conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='trigger' AND name='rant_reviews_no_update'`).Scan(&triggerSQL)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		// absent — create below
-	case err != nil:
-		return translateDBError(err)
-	case rantReviewTriggerIsCurrent(triggerSQL):
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-			return translateDBError(err)
-		}
-		committed = true
-		return nil
-	default:
-		if _, err := conn.ExecContext(ctx, `DROP TRIGGER rant_reviews_no_update`); err != nil {
-			return translateDBError(err)
-		}
-	}
-	if _, err := conn.ExecContext(ctx, rantReviewNoUpdateTriggerDDL); err != nil {
-		return translateDBError(err)
-	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return translateDBError(err)
-	}
-	committed = true
-	return nil
-}
-
-// ensureAreaHintsGeneration adds the area_hints.generation column to a database
-// written before it existed. Guarded against the concurrent-opener race — see
-// ensureColumnAdded (AIRA-97 Finding 1).
-func (s *Store) ensureAreaHintsGeneration(ctx context.Context) error {
-	return s.ensureColumnAdded(ctx, "area_hints", "generation",
-		`ALTER TABLE area_hints ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`)
-}
-
-// ensureOutboxKind adds the outbox.kind column to a database written before it
-// existed. Guarded against the concurrent-opener race — see ensureColumnAdded
-// (AIRA-97 Finding 1).
-func (s *Store) ensureOutboxKind(ctx context.Context) error {
-	return s.ensureColumnAdded(ctx, "outbox", "kind",
-		`ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'ticket-file'`)
-}
-
-// ensureRantOriginProjectID adds the rants.origin_project_id column to a
-// database written before AIRA-179's explicit rant target selector existed.
-// Guarded against the concurrent-opener race — see ensureColumnAdded (AIRA-97
-// Finding 1). The default is the empty string, which is exactly what a local
-// rant records, so an already-written rant reads back as local rather than as
-// a foreign rant of unknown origin.
-func (s *Store) ensureRantOriginProjectID(ctx context.Context) error {
-	return s.ensureColumnAdded(ctx, "rants", "origin_project_id",
-		`ALTER TABLE rants ADD COLUMN origin_project_id TEXT NOT NULL DEFAULT ''`)
-}
-
-// ensureConfinePeakHistorySubject adds AIRA-180's subject-kind discriminator and
-// budget pair to a database written before them, then indexes the composite key
-// the retention window and every reader now use.
-//
-// `DEFAULT 'confine'` backfills every pre-existing row correctly by
-// construction: they ARE confine rows — nothing else has ever written to this
-// table. The budget pair is deliberately left NULL on those rows rather than
-// backfilled from anything: the reserve a past confine job was granted is
-// persisted nowhere, so any value invented here would be a fabricated fact, and
-// the classifier is built to report an unknown budget as unevaluated.
-//
-// AIRA-323's four completion facts (wall_ms, wait_ms, started_at_ms, repo) are
-// added the same way, each ALTER spelling exactly the DDL's column type with no
-// DEFAULT, so a pre-323 row reads NULL (unevaluated), never a fabricated 0.
-//
-// The index is created AFTER the columns, in this function rather than in the
-// DDL block, because the DDL block runs before any migration: naming `kind` in a
-// CREATE INDEX up there would fail on exactly the pre-AIRA-180 database this
-// migration exists for. Guarded against the concurrent-opener race the same way
-// each column is — see ensureColumnAdded (AIRA-97 Finding 1).
-func (s *Store) ensureConfinePeakHistorySubject(ctx context.Context) error {
-	for _, column := range []struct{ name, ddl string }{
-		{"kind", `ALTER TABLE confine_peak_history ADD COLUMN kind TEXT NOT NULL DEFAULT 'confine'`},
-		{"budget", `ALTER TABLE confine_peak_history ADD COLUMN budget INTEGER`},
-		{"budget_basis", `ALTER TABLE confine_peak_history ADD COLUMN budget_basis TEXT`},
-		{"wall_ms", `ALTER TABLE confine_peak_history ADD COLUMN wall_ms INTEGER`},
-		{"wait_ms", `ALTER TABLE confine_peak_history ADD COLUMN wait_ms INTEGER`},
-		{"started_at_ms", `ALTER TABLE confine_peak_history ADD COLUMN started_at_ms INTEGER`},
-		{"repo", `ALTER TABLE confine_peak_history ADD COLUMN repo TEXT`},
-		{"anon_peak", `ALTER TABLE confine_peak_history ADD COLUMN anon_peak INTEGER`},
-		{"cpu_us", `ALTER TABLE confine_peak_history ADD COLUMN cpu_us INTEGER`},
-	} {
-		if err := s.ensureColumnAdded(ctx, "confine_peak_history", column.name, column.ddl); err != nil {
-			return err
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS confine_peak_history_kind_signature
-		    ON confine_peak_history(kind, signature)`); err != nil {
-		return translateDBError(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS confine_peak_history_subject_repo
-		    ON confine_peak_history(kind, COALESCE(repo, ''), signature, at DESC)`); err != nil {
-		return translateDBError(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS confine_peak_history_at
-		    ON confine_peak_history(at)`); err != nil {
-		return translateDBError(err)
-	}
-	return nil
-}
-
-// ensureColumnAdded is the guarded form of "add this column if it is absent",
-// and is how a standalone column addition should be made here. (The two
-// multi-statement migrations, ensureAllocationKind and ensureFindingsSchema,
-// still issue their own ALTERs, because their columns must land atomically with
-// other work in one transaction. Their locking is AIRA-97's documented
-// deferral, not an exemption from this pattern.)
-//
-// Several processes Open this one machine-wide database at once (the daemon,
-// the CLI fallback through app.OpenWithDiagnostics, a detached supervisor), so
-// an unguarded check-then-ALTER lets two of them both observe the column absent
-// and both issue the ALTER; the loser gets `duplicate column name` and its
-// whole Open fails (AIRA-97 Finding 1). The cheap read below is ONLY a fast
-// path for the already-migrated case, so a current database takes no write
-// lock; it is not the decision. The decision is re-taken inside a BEGIN
-// IMMEDIATE transaction, which holds the write lock across the re-check, so the
-// process that raced through the fast path and lost finds the column already
-// present and returns without writing.
-//
-// Same shape as ensureProjectOwnershipFKs and ensureOutboxResolutionDropped,
-// which is deliberate: this is one settled pattern, not a third one.
-func (s *Store) ensureColumnAdded(ctx context.Context, table, column, ddl string) error {
-	present, err := tableHasColumn(ctx, s.db, table, column)
-	if err != nil {
-		return translateDBError(err)
-	}
-	if present {
-		return nil
-	}
-	return s.withImmediate(ctx, func(conn *sql.Conn) error {
-		return addColumnLocked(ctx, conn, table, column, ddl)
-	})
-}
-
-// addColumnLocked is the write half of ensureColumnAdded, split out so the
-// re-check can be exercised directly: calling it against an already-migrated
-// connection must be a no-op returning nil, which is exactly what the losing
-// side of a two-process race executes. It assumes the caller already holds the
-// write lock (BEGIN IMMEDIATE).
-func addColumnLocked(ctx context.Context, conn schemaConn, table, column, ddl string) error {
-	present, err := tableHasColumn(ctx, conn, table, column)
-	if err != nil {
-		return err
-	}
-	if present {
-		return nil
-	}
-	_, err = conn.ExecContext(ctx, ddl)
-	return err
-}
-
-// ensureOutboxResolutionDropped removes the never-written `outbox.resolution`
-// column and re-points the partial unique index at `materialised` alone
-// (AIRA-73). No code path in any released version ever assigned the column, so
-// every existing row holds NULL and the old index predicate
-// `materialised = 0 AND resolution IS NULL` covered exactly the rows the new
-// `materialised = 0` predicate covers — the migration is set-preserving, not a
-// widening.
-//
-// SQLite refuses to drop a column a partial index references, so the index is
-// dropped first and recreated after. Both statements plus the DROP COLUMN run
-// in one transaction, so a process that dies mid-migration leaves either the
-// full pre-AIRA-73 schema or the full current one — never a table without its
-// single-writer index (the M5/M9 non-transactional-migration lesson).
-//
-// Fail-closed in both directions it can fail. If a row somehow did carry a
-// non-NULL resolution, recreating the index could find a duplicate: that aborts
-// the transaction and fails Open loudly rather than silently discarding one of
-// two conflicting intents (such a row cannot be produced by this codebase, so
-// its existence means something outside it wrote to the DB). And if the column
-// probe itself cannot be answered, that error is surfaced rather than read as
-// "already migrated" — see tableHasColumn.
-//
-// Concurrency: several processes may Open the same machine-wide database at
-// once (the daemon, the CLI fallback via app.OpenWithDiagnostics, a detached
-// supervisor). The cheap read below is only a fast path for the already-
-// migrated case, so an already-current Open takes no write lock; it is NOT the
-// decision. The decision is re-taken inside a BEGIN IMMEDIATE transaction,
-// which holds the write lock across the re-check, so a second process that
-// raced through the fast path finds the column already gone and returns
-// without attempting a DROP that would fail with "no such column" and take
-// its whole Open down with it.
-func (s *Store) ensureOutboxResolutionDropped(ctx context.Context) error {
-	present, err := tableHasColumn(ctx, s.db, "outbox", "resolution")
-	if err != nil {
-		return translateDBError(err)
-	}
-	if !present {
-		return nil
-	}
-	return s.withImmediate(ctx, func(conn *sql.Conn) error {
-		return dropOutboxResolutionLocked(ctx, conn)
-	})
-}
-
-// dropOutboxResolutionLocked is the write half of ensureOutboxResolutionDropped,
-// split out so the re-check can be exercised directly: calling it against an
-// already-migrated connection must be a no-op returning nil, which is exactly
-// what the losing side of a two-process race executes. It assumes the caller
-// already holds the write lock (BEGIN IMMEDIATE).
-func dropOutboxResolutionLocked(ctx context.Context, conn schemaConn) error {
-	present, err := tableHasColumn(ctx, conn, "outbox", "resolution")
-	if err != nil {
-		return err
-	}
-	if !present {
-		return nil
-	}
-	if _, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS unresolved_path_intent`); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `ALTER TABLE outbox DROP COLUMN resolution`); err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS unresolved_path_intent
-            ON outbox(project_id, worktree_id, path)
-            WHERE materialised = 0`)
-	return err
-}
-
-// allocationKindSchemaCurrent reports, using only reads, whether both
-// kind-bearing tables already carry the entity-kind column, so an
-// already-migrated Open takes no write lock (the M5 ensureFindingsSchema lesson).
-// It takes its querier rather than reading s.db so a test can fail one probe
-// and not the other, which is the only way to show the error is propagated
-// rather than collapsed into "not current".
-func allocationKindSchemaCurrent(ctx context.Context, q schemaQuerier) (bool, error) {
-	allocations, err := tableHasColumn(ctx, q, "allocations", "kind")
-	if err != nil || !allocations {
-		return false, err
-	}
-	return tableHasColumn(ctx, q, "prefix_ownership", "kind")
-}
-
-// ensureAllocationKind adds the entity-kind column to the allocations and
-// prefix_ownership tables and backfills existing rows to 'ticket'. A single
-// transaction covers BOTH tables so the upgrade is crash-atomic: a process that
-// dies mid-migration leaves either the fully pre-M9 schema or the fully migrated
-// one, never one table ahead of the other. CREATE TABLE IF NOT EXISTS never
-// alters an existing table, so a pre-M9 database reaches these columns only
-// here (the M5 F1 non-transactional-migration lesson applied to two tables).
-func (s *Store) ensureAllocationKind(ctx context.Context) error {
-	current, err := allocationKindSchemaCurrent(ctx, s.db)
-	if err != nil {
-		return translateDBError(err)
-	}
-	if current {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return translateDBError(err)
-	}
-	defer tx.Rollback()
-	allocations, err := tableHasColumn(ctx, tx, "allocations", "kind")
-	if err != nil {
-		return translateDBError(err)
-	}
-	if !allocations {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE allocations ADD COLUMN kind TEXT NOT NULL DEFAULT 'ticket'`); err != nil {
-			return translateDBError(err)
-		}
-	}
-	if err := s.runAllocationMigrationHook("after-allocations"); err != nil {
-		return err
-	}
-	ownership, err := tableHasColumn(ctx, tx, "prefix_ownership", "kind")
-	if err != nil {
-		return translateDBError(err)
-	}
-	if !ownership {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE prefix_ownership ADD COLUMN kind TEXT NOT NULL DEFAULT 'ticket'`); err != nil {
-			return translateDBError(err)
-		}
-	}
-	if err := s.runAllocationMigrationHook("after-prefix-ownership"); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return translateDBError(err)
-	}
-	return nil
-}
-
-func (s *Store) runAllocationMigrationHook(statement string) error {
-	if s.allocationMigrationHook == nil {
-		return nil
-	}
-	return s.allocationMigrationHook(statement)
-}
-
-// schemaQuerier is the read surface a schema probe needs. *sql.DB, *sql.Tx and
-// *sql.Conn all satisfy it, so one probe serves the pool fast path and the
-// in-transaction re-check alike.
-type schemaQuerier interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
-// schemaConn is the read+write surface a locked migration step needs. It is an
-// interface rather than *sql.Conn for one reason: it is the seam that lets a
-// test fail the column probe WITHOUT failing the write, which is the only way
-// to distinguish a probe that fails closed from one that collapses its error
-// into "column absent" and then blindly issues the ALTER.
-type schemaConn interface {
-	schemaQuerier
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
-
-// tableHasColumn reports whether table carries the named column. It is a
-// fail-CLOSED probe: a query, scan or iteration error is returned, never
-// collapsed into "the column is absent".
-//
-// That distinction is the whole of AIRA-97 Finding 2. A migration that reads an
-// unanswered probe as a verdict either skips a migration that never ran (when
-// "present" means "return nil") or takes a write branch it was never entitled
-// to take. This repo's rule is that a check which cannot establish its result
-// must say so rather than report a convenient answer, so the error is surfaced
-// and Open fails loudly instead. Same signature and same discipline as
-// tableHasAnyForeignKey.
-//
-// Invariant: this must drain and close its rows before returning. The pool is
-// pinned to a single connection (openOnce sets SetMaxOpenConns(1)), so a
-// *sql.Rows still open on it would hold the only connection, and the
-// fast-path-then-withImmediate handoff in ensureColumnAdded — which asks the
-// pool for that connection — would block forever rather than fail (the caller
-// there is OpenDB's context.Background()). It is what the explicit rows.Close()
-// in the pre-AIRA-97 ensureAreaHintsGeneration was defending.
-//
-// ACCEPTED COVERAGE GAP (AIRA-97, recorded rather than left silent). The gap is
-// PROPAGATION, not leakage: the `defer rows.Close()` below is unconditional, so
-// no return path can skip it and the invariant above holds structurally. What
-// is untested is the Scan-error and rows.Err() returns themselves — every
-// failing querier in the tests fails at QueryContext, so reverting these to the
-// old skip-the-row form stays green. The same gap covers
-// findingsHasCompositePrimaryKey and tableExists's rows.Err()/Close path.
-// Closing it deterministically needs a registered fake driver whose Rows.Next
-// errors after the first row: more machinery than these three returns are
-// worth, but it is the thing to build if that ever changes.
-func tableHasColumn(ctx context.Context, db schemaQuerier, table, wanted string) (bool, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+quoteIdentifier(table)+`)`)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	found := false
-	for rows.Next() {
-		var cid, notNull, pk int
-		var name, columnType string
-		var defaultValue sql.NullString
-		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
-			return false, err
-		}
-		if name == wanted {
-			found = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	return found, nil
-}
-
-// tableExists reports whether the named table exists, fail-closed for the same
-// reason as tableHasColumn: findingsSchemaCurrent negates this answer, so a
-// collapsed error there would report an unmigrated schema "already current" on
-// the strength of a question that was never answered.
-func tableExists(ctx context.Context, db schemaQuerier, table string) (bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`, table)
-	if err != nil {
-		return false, err
-	}
-	exists := rows.Next()
-	err = rows.Err()
-	if closeErr := rows.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return false, err
-	}
-	return exists, nil
-}
-
-// dropLegacySearchFTS erases and removes the persistent `search_fts` table.
-// grep now builds a private per-query index instead (see internal/store/search.go),
-// so the table is dead weight — on this machine it held 24.5 MB across 3801
-// rows, 60% of the whole database — 720 of those rows re-indexing just 19
-// distinct rants under most of the 40 worktree tags the table had accumulated,
-// only ~8 of which are live worktrees.
-//
-// Removing the schema WITHOUT this migration would be a security regression,
-// not a cleanup: RedactRant's FTS5 secure-delete scrub goes away with the
-// table, so a rant redacted afterwards would have had its body survive in a
-// table nothing maintained any more.
-//
-// Recipe, and why it is not the DELETE-based one the ticket suggested. Measured
-// on byte-for-byte copies of the live 40.8 MB database, with a needle taken
-// from a ticket FTS row (a string present in the index and in no ordinary
-// table, so the check cannot be satisfied by another copy of the same bytes):
-//
-//	DROP + checkpoint, no VACUUM      0.15 s in-txn   needle absent   40.8 MB
-//	DROP + ck + VACUUM + ck (chosen)  0.15 s in-txn   needle absent   15.1 MB
-//	fts5 secure-delete + DELETE ...   3.9-5.8 s in-txn
-//
-// The DROP is the erasure: the writable DSN carries secure_delete(ON), so
-// freeing the shadow-table pages zeroes them, and the checkpoint publishes
-// those zeroed images into the main file. VACUUM only reclaims space. The fts5
-// secure-delete + DELETE route adds nothing and holds BEGIN IMMEDIATE for
-// 3.9-5.8 s against a 5 s busy_timeout, which is exactly the hard-failing
-// concurrent-opener race AIRA-97 records — worse here, because the daemon opens
-// the DB before it listens and the client's startWait is 5 s.
-//
-// Failure semantics are asymmetric on purpose, because everything after the
-// committed DROP is ONE-SHOT: the presence fast path is consumed, so a later
-// Open skips the migration entirely and none of it is ever retried.
-//   - The DROP transaction fails closed. The table is still there, so the next
-//     Open retries the whole migration.
-//   - The erasure-barrier checkpoint treats a genuine PRAGMA error as fatal but
-//     SILENTLY TOLERATES a busy result — initDB has no diagnostics channel, so
-//     "tolerated" here means exactly that: unobserved, with no trace. Failing
-//     Open instead would buy one failed daemon start and no retry, and the
-//     guarantee does not depend on it: once the DROP commits the zeroed images
-//     are in the WAL, and any later
-//     checkpoint publishes them — including the wal_checkpoint(TRUNCATE) that
-//     RedactRant itself performs on every redaction, which already reports
-//     E_RANT_REDACTION_INCOMPLETE rather than claiming an erasure it did not do.
-//   - VACUUM and its trailing checkpoint are space reclamation past the barrier.
-//     Their failure never fails Open, and is likewise silent: it means ~25 MB is
-//     never reclaimed, with nothing recorded anywhere. That is a deliberate
-//     trade, not an oversight — but it is silent, and calling it anything softer
-//     would be untrue.
-//
-// This also closes AIRA-97 Finding 1b by construction. That finding is
-// ensureSearchFTS's unguarded hasTable-then-CREATE, measured failing ~7.5% of
-// six-way concurrent opens with "table search_fts already exists". There is no
-// CREATE here to race. The drop is nevertheless built to AIRA-73's pattern
-// (ensureOutboxResolutionDropped): AIRA-97's shared fail-closed tableExists
-// probe, then the same predicate re-checked inside BEGIN IMMEDIATE so the losing
-// racer is a no-op. AIRA-97 left `hasTable`/`hasTableColumn` alive as documented
-// fail-OPEN wrappers for this function alone, and asked whoever rewrote it to
-// finish the job; this change does, so both wrappers are deleted here.
-func (s *Store) dropLegacySearchFTS(ctx context.Context) error {
-	present, err := tableExists(ctx, s.db, "search_fts")
-	if err != nil {
-		return translateDBError(err)
-	}
-	if !present {
-		return nil
-	}
-	dropped := false
-	if err := s.withImmediate(ctx, func(conn *sql.Conn) error {
-		var err error
-		dropped, err = dropSearchFTSLocked(ctx, conn)
-		return err
-	}); err != nil {
-		return err
-	}
-	if !dropped {
-		// The racer that lost has nothing to erase or reclaim; the winner is
-		// already doing both.
-		return nil
-	}
-	// The erasure barrier. A genuine PRAGMA error here still fails Open; only a
-	// BUSY checkpoint is tolerated, silently, for the reason given above.
-	if err := s.searchFTSMigrationStage(ctx, searchFTSStageBarrier); err != nil {
-		return translateDBError(err)
-	}
-	// Past the barrier nothing may fail Open. Space reclamation's failure is
-	// deliberately discarded: the erasure is done, the table is gone, and this
-	// stage is one-shot anyway, so failing Open here would report a
-	// security-shaped failure for a cosmetic one and still never retry. The
-	// cost of that trade is that ~25 MB is then never reclaimed, silently.
-	_ = s.searchFTSMigrationStage(ctx, searchFTSStageReclaim)
-	return nil
-}
-
-const (
-	searchFTSStageBarrier = "erasure-barrier"
-	searchFTSStageReclaim = "reclaim"
-)
-
-// searchFTSMigrationStage runs one post-DROP stage of the search_fts migration,
-// or defers to the test seam when one is installed.
-func (s *Store) searchFTSMigrationStage(ctx context.Context, stage string) error {
-	if searchFTSMigrationHook != nil {
-		handled, err := searchFTSMigrationHook(stage)
-		if handled {
-			return err
-		}
-	}
-	switch stage {
-	case searchFTSStageBarrier:
-		return checkpointTruncateTolerateBusy(ctx, s.db)
-	default:
-		if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
-			return err
-		}
-		return checkpointTruncateTolerateBusy(ctx, s.db)
-	}
-}
-
-// dropSearchFTSLocked is the write half of the migration, run inside
-// BEGIN IMMEDIATE. It re-checks the presence predicate that the caller's
-// pre-transaction fast path already cleared, because more than one process
-// opens this machine-wide database at once (the daemon, the CLI fallback
-// through app.OpenWithDiagnostics, a detached supervisor): both can clear the
-// fast path, one wins the write lock and drops, and the loser must then be a
-// no-op rather than running DROP TABLE against a table that is already gone and
-// failing its whole Open. Tests call this directly, since going through
-// dropLegacySearchFTS would stop at the fast path and never reach the re-check.
-// It reports whether it actually dropped, so the losing racer skips the erasure
-// barrier and the VACUUM the winner is already performing.
-func dropSearchFTSLocked(ctx context.Context, conn *sql.Conn) (bool, error) {
-	present, err := tableExists(ctx, conn, "search_fts")
-	if err != nil {
-		return false, err
-	}
-	if !present {
-		return false, nil
-	}
-	if _, err := conn.ExecContext(ctx, `DROP TABLE search_fts`); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// searchFTSMigrationHook is a test-only seam over one post-DROP stage of the
-// search_fts migration — the erasure-barrier checkpoint, or the VACUUM-and-
-// checkpoint reclaim. It returns (handled, err): `handled` false means "run the
-// real stage", which is what lets a test fail ONE stage while the other still
-// runs for real. Without that, a test injecting a reclaim failure would also
-// silently suppress the barrier, and would then pass whether or not the barrier
-// existed. Production leaves it nil.
-var searchFTSMigrationHook func(stage string) (bool, error)
-
-// checkpointTruncateTolerateBusy folds and truncates the WAL. Unlike
-// Store.checkpointTruncate, which backs a redaction's physical-erasure claim and
-// must therefore refuse to call a busy checkpoint a success, this one reports
-// only real PRAGMA errors: its caller is a one-shot migration whose guarantee
-// does not depend on the checkpoint landing now (see dropLegacySearchFTS).
-func checkpointTruncateTolerateBusy(ctx context.Context, db *sql.DB) error {
-	var busy, walFrames, checkpointed int
-	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &checkpointed); err != nil {
-		return err
-	}
-	return nil
-}
-
-// findingsSchemaCurrent reports whether the findings schema is already at the
-// M5 target (all typed columns, composite PK, no orphan rebuild table) using
-// only reads. When true, ensureFindingsSchema is a pure no-op and must NOT open
-// a write transaction — every Open would otherwise take the write lock, adding
-// needless contention for the common already-migrated case.
-// It takes its querier rather than reading s.db so a test can fail exactly one
-// of its probes. The findings_m5 probe is the one that matters: its answer is
-// NEGATED, so a collapsed error there used to make this function report an
-// unmigrated schema "already current" on the strength of a question it never
-// answered (AIRA-97 Finding 2).
-func findingsSchemaCurrent(ctx context.Context, q schemaQuerier) (bool, error) {
-	for _, name := range []string{
-		"worktree_id", "subtype", "ticket_id", "category", "severity", "verdict",
-		"disposition", "source", "file", "line", "requirement_id", "waiver_reason",
-		"waiver_actor", "canonical_file", "message",
-	} {
-		present, err := tableHasColumn(ctx, q, "findings", name)
-		if err != nil {
-			return false, err
-		}
-		if !present {
-			return false, nil
-		}
-	}
-	composite, err := findingsHasCompositePrimaryKey(ctx, q)
-	if err != nil || !composite {
-		return false, err
-	}
-	orphan, err := tableExists(ctx, q, "findings_m5")
-	if err != nil {
-		return false, err
-	}
-	return !orphan, nil
-}
-
-func (s *Store) ensureFindingsSchema(ctx context.Context) error {
-	current, err := findingsSchemaCurrent(ctx, s.db)
-	if err != nil {
-		return translateDBError(err)
-	}
-	if current {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return translateDBError(err)
-	}
-	defer tx.Rollback()
-
-	columns := []struct{ name, definition string }{
-		{"worktree_id", `TEXT NOT NULL DEFAULT ''`},
-		{"subtype", `TEXT NOT NULL DEFAULT 'reconciliation'`},
-		{"ticket_id", `TEXT NOT NULL DEFAULT ''`}, {"category", `TEXT NOT NULL DEFAULT ''`},
-		{"severity", `TEXT NOT NULL DEFAULT ''`}, {"verdict", `TEXT NOT NULL DEFAULT ''`},
-		{"disposition", `TEXT NOT NULL DEFAULT 'open'`}, {"source", `TEXT NOT NULL DEFAULT ''`},
-		{"file", `TEXT NOT NULL DEFAULT ''`}, {"line", `INTEGER NOT NULL DEFAULT 0`},
-		{"requirement_id", `TEXT NOT NULL DEFAULT ''`}, {"waiver_reason", `TEXT NOT NULL DEFAULT ''`},
-		{"waiver_actor", `TEXT NOT NULL DEFAULT ''`}, {"canonical_file", `TEXT NOT NULL DEFAULT ''`},
-		{"message", `TEXT NOT NULL DEFAULT ''`},
-	}
-	for _, column := range columns {
-		present, err := tableHasColumn(ctx, tx, "findings", column.name)
-		if err != nil {
-			return translateDBError(err)
-		}
-		if present {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE findings ADD COLUMN `+column.name+` `+column.definition); err != nil {
-			return translateDBError(err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE findings SET subtype=COALESCE(NULLIF(subtype,''),'reconciliation'), message=CASE WHEN message='' THEN details ELSE message END, disposition=CASE WHEN disposition='' THEN 'open' ELSE disposition END`); err != nil {
-		return translateDBError(err)
-	}
-	// Fail closed on the branch selector itself: the else-branch below DROPs and
-	// rebuilds the findings table, and selecting a destructive rebuild because a
-	// PRAGMA could not be read is the worst form of AIRA-97 Finding 2.
-	//
-	// ACCEPTED COVERAGE GAP (AIRA-97, recorded rather than left silent; widened
-	// from two probes to five by build review, which was right that the first
-	// wording understated it). FIVE probes run on a *sql.Tx that their own
-	// function begins — the three here (column, composite-PK, findings_m5) and
-	// the two in ensureAllocationKind — so there is no seam to fail a probe
-	// without failing the writes, and a mutation that dropped any of those five
-	// errors (`composite, _ := …`) would compile with no test failing. The
-	// stakes are NOT uniform, and saying so is the point of writing it down:
-	// only the composite-PK selector immediately below fails SILENT and
-	// DESTRUCTIVE (a collapsed error picks the DROP-and-rebuild branch). The
-	// other four fail loud — a duplicate-column ALTER, or an INSERT from a
-	// table that is not there — which is why the seam is worth building for
-	// this one first if the gap is ever closed piecemeal.
-	// What IS covered: tableHasColumn, tableExists and
-	// findingsHasCompositePrimaryKey are each shown to surface an unanswerable
-	// probe, and the identical compositions in findingsSchemaCurrent and
-	// allocationKindSchemaCurrent are shown to propagate through their
-	// schemaQuerier seam (migration_guard_test.go). Closing it needs either the
-	// deferred-to-immediate restructuring this ticket defers, or lifting each
-	// transaction body behind schemaConn so a read can be failed while writes
-	// still work — both larger than this change.
-	composite, err := findingsHasCompositePrimaryKey(ctx, tx)
-	if err != nil {
-		return translateDBError(err)
-	}
-	if composite {
-		// If a process died after DROP and before RENAME, initDB has already
-		// recreated an empty modern findings table. Recover any copied rows
-		// before removing the orphan instead of accepting silent data loss.
-		orphan, err := tableExists(ctx, tx, "findings_m5")
-		if err != nil {
-			return translateDBError(err)
-		}
-		if orphan {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO findings(project_id,worktree_id,finding_key,subtype,code,subject,details,created_at,ticket_id,category,severity,verdict,disposition,source,file,line,requirement_id,waiver_reason,waiver_actor,canonical_file,message) SELECT project_id,worktree_id,finding_key,subtype,code,subject,details,created_at,ticket_id,category,severity,verdict,disposition,source,file,line,requirement_id,waiver_reason,waiver_actor,canonical_file,message FROM findings_m5`); err != nil {
-				return translateDBError(err)
-			}
-			if _, err := tx.ExecContext(ctx, `DROP TABLE findings_m5`); err != nil {
-				return translateDBError(err)
-			}
-		}
-	} else {
-		// Clear a table left by an interrupted prior attempt before starting
-		// the rebuild. The transaction keeps the legacy table authoritative
-		// until the replacement is completely ready.
-		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS findings_m5`); err != nil {
-			return translateDBError(err)
-		}
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE findings_m5 (
-			project_id TEXT NOT NULL, worktree_id TEXT NOT NULL DEFAULT '', finding_key TEXT NOT NULL,
-			subtype TEXT NOT NULL DEFAULT 'reconciliation', code TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-			ticket_id TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '', verdict TEXT NOT NULL DEFAULT '', disposition TEXT NOT NULL DEFAULT 'open', source TEXT NOT NULL DEFAULT '', file TEXT NOT NULL DEFAULT '', line INTEGER NOT NULL DEFAULT 0, requirement_id TEXT NOT NULL DEFAULT '', waiver_reason TEXT NOT NULL DEFAULT '', waiver_actor TEXT NOT NULL DEFAULT '', canonical_file TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
-			PRIMARY KEY(project_id, worktree_id, finding_key)
-		)`); err != nil {
-			return translateDBError(err)
-		}
-		if err := s.runFindingsMigrationHook("after-create"); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO findings_m5(project_id,worktree_id,finding_key,subtype,code,subject,details,created_at,ticket_id,category,severity,verdict,disposition,source,file,line,requirement_id,waiver_reason,waiver_actor,canonical_file,message) SELECT project_id,worktree_id,finding_key,subtype,code,subject,details,created_at,ticket_id,category,severity,verdict,disposition,source,file,line,requirement_id,waiver_reason,waiver_actor,canonical_file,message FROM findings`); err != nil {
-			return translateDBError(err)
-		}
-		if _, err := tx.ExecContext(ctx, `DROP TABLE findings`); err != nil {
-			return translateDBError(err)
-		}
-		if err := s.runFindingsMigrationHook("after-drop"); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE findings_m5 RENAME TO findings`); err != nil {
-			return translateDBError(err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return translateDBError(err)
-	}
-	return nil
-}
-
-func (s *Store) runFindingsMigrationHook(statement string) error {
-	if s.findingsMigrationHook == nil {
-		return nil
-	}
-	return s.findingsMigrationHook(statement)
-}
-
-// findingsHasCompositePrimaryKey is fail-closed for the same reason as
-// tableHasColumn, and more urgently: ensureFindingsSchema uses its answer to
-// choose between "adopt the existing table" and "DROP and rebuild it", so a
-// collapsed error would pick a destructive branch on an unanswered question.
-//
-// Its Scan/rows.Err() propagation carries the same accepted coverage gap as
-// tableHasColumn's, for the same reason and with the same structural defence.
-func findingsHasCompositePrimaryKey(ctx context.Context, db schemaQuerier) (bool, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(findings)`)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	project, worktree, key := 0, 0, 0
-	for rows.Next() {
-		var cid, notNull, pk int
-		var name, columnType string
-		var defaultValue sql.NullString
-		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
-			return false, err
-		}
-		switch name {
-		case "project_id":
-			project = pk
-		case "worktree_id":
-			worktree = pk
-		case "finding_key":
-			key = pk
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	return project > 0 && worktree > 0 && key > 0, nil
-}
 
 // Register refreshes this project/worktree registration and validates global
 // prefix ownership. NewScope already calls it once while constructing a scope.
@@ -2617,21 +1801,34 @@ func (s *Store) appendReceiptIfMissing(receipt AllocationReceipt) error {
 	if err := repairJSONLTail(f); err != nil {
 		return fmt.Errorf("E_RECEIPT_IO: %w", err)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	lastLine, err := readLastJSONLLine(f)
+	if err != nil {
 		return fmt.Errorf("E_RECEIPT_IO: %w", err)
 	}
-	dec := json.NewDecoder(f)
-	for {
-		var existing AllocationReceipt
-		err := dec.Decode(&existing)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
+	if len(lastLine) > 0 {
+		var last AllocationReceipt
+		if err := json.Unmarshal(lastLine, &last); err != nil {
 			return fmt.Errorf("E_RECEIPT_IO: malformed receipts: %w", err)
 		}
-		if existing.ProjectID == receipt.ProjectID && existing.ID == receipt.ID && existing.Seq == receipt.Seq {
-			return nil
+		// O(1) fast path: strictly monotonic receipt past the tail's seq.
+		if !(last.ProjectID == receipt.ProjectID && receipt.Seq > 0 && last.Seq > 0 && receipt.Seq > last.Seq) {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("E_RECEIPT_IO: %w", err)
+			}
+			dec := json.NewDecoder(f)
+			for {
+				var existing AllocationReceipt
+				err := dec.Decode(&existing)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return fmt.Errorf("E_RECEIPT_IO: malformed receipts: %w", err)
+				}
+				if existing.ProjectID == receipt.ProjectID && existing.ID == receipt.ID && existing.Seq == receipt.Seq {
+					return nil
+				}
+			}
 		}
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
@@ -3996,29 +3193,42 @@ func appendEventIfMissingLocked(path string, event eventRecord) error {
 	if err := repairJSONLTail(f); err != nil {
 		return err
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	lastLine, err := readLastJSONLLine(f)
+	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(f)
-	found := false
-	for {
-		var existing eventRecord
-		err := dec.Decode(&existing)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
+	if len(lastLine) > 0 {
+		var last eventRecord
+		if err := json.Unmarshal(lastLine, &last); err != nil {
 			return fmt.Errorf("%w: %v", errJournalMalformed, err)
 		}
-		if existing.ProjectID == event.ProjectID && existing.Seq == event.Seq {
-			if !sameJournalLine(existing, event) {
-				return fmt.Errorf("%w: duplicate project/seq %s/%d has different identity", errJournalKeyConflict, event.ProjectID, event.Seq)
+		// O(1) fast path: sequential monotonic append strictly past the tail's seq.
+		if !(last.ProjectID == event.ProjectID && event.Seq > last.Seq) {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return err
 			}
-			found = true
+			dec := json.NewDecoder(f)
+			found := false
+			for {
+				var existing eventRecord
+				err := dec.Decode(&existing)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return fmt.Errorf("%w: %v", errJournalMalformed, err)
+				}
+				if existing.ProjectID == event.ProjectID && existing.Seq == event.Seq {
+					if !sameJournalLine(existing, event) {
+						return fmt.Errorf("%w: duplicate project/seq %s/%d has different identity", errJournalKeyConflict, event.ProjectID, event.Seq)
+					}
+					found = true
+				}
+			}
+			if found {
+				return syncFile(f)
+			}
 		}
-	}
-	if found {
-		return syncFile(f)
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return err
@@ -4027,6 +3237,41 @@ func appendEventIfMissingLocked(path string, event eventRecord) error {
 		return err
 	}
 	return syncFile(f)
+}
+
+// readLastJSONLLine returns the final non-empty line of a newline-terminated
+// JSONL file in O(1) I/O by reading backward from EOF.
+func readLastJSONLLine(f *os.File) ([]byte, error) {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil, err
+	}
+	end := info.Size()
+	chunkSize := int64(4096)
+	for end > 0 {
+		start := end - chunkSize
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, end-start)
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return nil, err
+		}
+		trimmed := bytes.TrimRight(buf, "\r\n")
+		if len(trimmed) == 0 {
+			end = start
+			continue
+		}
+		if nl := bytes.LastIndexByte(trimmed, '\n'); nl >= 0 {
+			return trimmed[nl+1:], nil
+		}
+		if start == 0 {
+			return trimmed, nil
+		}
+		end = start + int64(len(trimmed))
+		chunkSize *= 2
+	}
+	return nil, nil
 }
 
 func syncFile(f *os.File) error {

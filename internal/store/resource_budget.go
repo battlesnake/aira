@@ -383,7 +383,7 @@ func ResourceBudgetUniverseScope() string { return resourceBudgetScope }
 func computeResourceBudget(s *Store) (GaugeResult, error) {
 	universe := gaugeUniverse(0, resourceBudgetScope, nil)
 	drilldown := GaugeDrilldown{Verb: "confine --budget", Query: ""}
-	if s == nil || s.db == nil {
+	if s == nil || (s.confineDB == nil && s.sharedDB == nil) {
 		result := unevaluatedGauge(resourceBudgetName, resourceBudgetTitle, GaugeKindDistribution,
 			"machine-wide usage history is unavailable to this scope", universe, drilldown)
 		result.Direction = "down"

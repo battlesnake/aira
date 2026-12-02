@@ -119,7 +119,7 @@ func TestServerRoutedRoundTripAndProtocolEvidence(t *testing.T) {
 	}
 }
 
-func TestEnsureScopeRegistersFreshAndRefreshesCachedScopeExactlyOnce(t *testing.T) {
+func TestEnsureScopeRegistersOnceAndSkipsRegisterOnCacheHit(t *testing.T) {
 	paths := testPaths(t)
 	db, err := store.OpenDB(paths.DBPath, paths.RegistryPath)
 	if err != nil {
@@ -139,8 +139,8 @@ func TestEnsureScopeRegistersFreshAndRefreshesCachedScopeExactlyOnce(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if lines := strings.Count(strings.TrimSpace(string(data)), "\n") + 1; lines != invocation {
-			t.Fatalf("invocation %d registry lines = %d, want exactly %d", invocation, lines, invocation)
+		if lines := strings.Count(strings.TrimSpace(string(data)), "\n") + 1; lines != 1 {
+			t.Fatalf("invocation %d registry lines = %d, want 1 (cache hit must not re-register)", invocation, lines)
 		}
 	}
 

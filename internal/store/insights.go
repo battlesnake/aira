@@ -555,7 +555,7 @@ func (s *Store) resolveConfineRepoID() (string, bool) {
 	return "", false
 }
 
-// computeCommandLatency reads machine-wide confine_runs directly through s.db
+// computeCommandLatency reads machine-wide confine_runs via s.getConfineDB
 // (safe on daemon scopes where s.owner == nil) scoped to this repository's
 // 16-hex RepoIdentity (AIRA-383 §2.3 / P1-2).
 func computeCommandLatency(s *Store) (GaugeResult, error) {
@@ -564,15 +564,16 @@ func computeCommandLatency(s *Store) (GaugeResult, error) {
 	const scopeDesc = "repo confine runs (enforced and advisory)"
 	drilldown := GaugeDrilldown{Verb: "confine --stats", Query: "--by command"}
 	universe := gaugeUniverse(0, scopeDesc, map[string]any{"ended_at_ms": int64(0)})
-	if s == nil || s.db == nil {
-		return unevaluatedGauge(name, title, GaugeKindDuration, "state database is unavailable", universe, drilldown), nil
+	confineConn, err := s.getConfineDB(context.Background())
+	if err != nil {
+		return unevaluatedGauge(name, title, GaugeKindDuration, "confine database is unavailable", universe, drilldown), nil
 	}
 	repoID, ok := s.resolveConfineRepoID()
 	if !ok {
 		return unevaluatedGauge(name, title, GaugeKindDuration, "repository identity is unavailable to this scope", universe, drilldown), nil
 	}
 
-	rows, err := s.db.QueryContext(context.Background(), `SELECT
+	rows, err := confineConn.QueryContext(context.Background(), `SELECT
 		command_key, wall_ms, exit_code, oom_killed, timed_out, terminated_by, ended_at_ms
 	FROM confine_runs
 	WHERE repo = ? AND containment IN ('enforced', 'advisory') AND started_at_ms > 0
