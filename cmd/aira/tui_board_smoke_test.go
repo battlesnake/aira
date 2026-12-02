@@ -28,18 +28,11 @@ func (boardSmokeDispatcher) Dispatch(ctx context.Context, _ daemon.WorktreeScope
 	raw := "{}"
 	switch request.Verb {
 	case "list":
-		query, _ := request.Args["query"].(string)
-		switch {
-		case strings.Contains(query, "status:planned"):
-			raw = `{"total":3,"rows":[` +
-				`{"id":"AIRA-1","status":"planned","severity":"P0","kind":"bug","title":"boom","hold":true,"relations":[{"kind":"blocks","from":"AIRA-2","to":"AIRA-1"}]},` +
-				`{"id":"AIRA-2","status":"planned","severity":"P1","kind":"feature","title":"prereq","hold":false},` +
-				`{"id":"AIRA-3","status":"planned","severity":"P2","kind":"chore","title":"[x]","hold":false}]}`
-		case strings.Contains(query, "status:done"):
-			raw = `{"total":1,"rows":[{"id":"AIRA-50","status":"done","severity":"P2","kind":"chore","title":"finished","hold":false}]}`
-		default:
-			raw = `{"total":0,"rows":[]}`
-		}
+		raw = `{"total":4,"rows":[` +
+			`{"id":"AIRA-1","status":"planned","severity":"P0","kind":"bug","title":"boom","hold":true,"relations":[{"kind":"blocks","from":"AIRA-2","to":"AIRA-1"}]},` +
+			`{"id":"AIRA-2","status":"planned","severity":"P1","kind":"feature","title":"prereq","hold":false},` +
+			`{"id":"AIRA-3","status":"planned","severity":"P2","kind":"chore","title":"[x]","hold":false},` +
+			`{"id":"AIRA-50","status":"done","severity":"P2","kind":"chore","title":"finished","hold":false}]}`
 	case "ready":
 		if _, ok := request.Args["selector"]; ok {
 			raw = `{"id":"AIRA-1","ready":false,"blockers":[],"verdict":"pass"}`
@@ -315,11 +308,7 @@ func (d boardInfoDispatcher) Dispatch(ctx context.Context, scope daemon.Worktree
 	}
 	switch request.Verb {
 	case "list":
-		query, _ := request.Args["query"].(string)
-		if strings.Contains(query, "status:planned") {
-			return ok(`{"total":1,"rows":[{"id":"AIRA-1","status":"planned","severity":"P0","kind":"bug","title":"` + boardInfoLongTitle + `","hold":false}]}`)
-		}
-		return ok(`{"total":0,"rows":[]}`)
+		return ok(`{"total":1,"rows":[{"id":"AIRA-1","status":"planned","severity":"P0","kind":"bug","title":"` + boardInfoLongTitle + `","hold":false}]}`)
 	case "show":
 		return ok(`{"title":"` + boardInfoLongTitle + `","status":"planned","severity":"P0","kind":"bug","assignee":"opus","labels":["ui","board"],"milestone":"v0.11","body":"BODYWORD is the first line of the body.\nA second body line follows here."}`)
 	case "link":

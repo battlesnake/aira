@@ -86,3 +86,46 @@ func TestFetchInsightsKeepsPerTileErrorsInOneGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchBoardDataUsesSingleListRPC(t *testing.T) {
+	dispatcher := &tuiFakeDispatcher{responses: []core.Response{
+		{OK: true, Code: "OK", Warnings: []string{"W_STALE_INDEX"}, RawData: json.RawMessage(`{
+			"total": 60, "truncated": true,
+			"distribution": {"planned": 2, "in-progress": 5, "done": 53},
+			"rows": [
+				{"id": "AIRA-1", "status": "planned", "title": "one"},
+				{"id": "AIRA-2", "status": "planned", "title": "two"},
+				{"id": "AIRA-3", "status": "in-progress", "title": "wip"}
+			]
+		}`)},
+		{OK: true, Code: "OK", Warnings: []string{"W_STALE_INDEX"}, RawData: json.RawMessage(`{"total": 1, "rows": [{"id": "AIRA-1", "ready": true}]}`)},
+		{OK: true, Code: "OK", RawData: json.RawMessage(`{"total": 0, "rows": []}`)},
+		{OK: true, Code: "OK", RawData: json.RawMessage(`{"verdict": "ok", "scopes": []}`)},
+	}}
+	data := fetchBoardData(context.Background(), dispatcher, daemon.WorktreeScope{})
+	if len(dispatcher.requests) != 4 {
+		t.Fatalf("expected 4 RPCs (list, ready, lease, confine-list), got %d: %#v", len(dispatcher.requests), dispatcher.requests)
+	}
+	if dispatcher.requests[0].Verb != "list" || len(dispatcher.requests[0].Args) != 0 {
+		t.Fatalf("first request must be unfiltered list, got %#v", dispatcher.requests[0])
+	}
+	if len(data.Warnings) != 1 || data.Warnings[0] != "W_STALE_INDEX" {
+		t.Fatalf("expected deduped warnings, got %v", data.Warnings)
+	}
+	byStatus := map[string]boardColumnFetch{}
+	for _, col := range data.Columns {
+		byStatus[col.Status] = col
+	}
+	if col := byStatus["planned"]; col.Total != 2 || len(col.Rows) != 2 || col.Truncated {
+		t.Fatalf("planned column = %#v, want total=2 len=2 truncated=false", col)
+	}
+	if col := byStatus["in-progress"]; col.Total != 5 || len(col.Rows) != 1 || !col.Truncated {
+		t.Fatalf("in-progress column = %#v, want total=5 len=1 truncated=true", col)
+	}
+	if col := byStatus["done"]; col.Total != 53 || len(col.Rows) != 0 || !col.Truncated {
+		t.Fatalf("done column = %#v, want total=53 len=0 truncated=true", col)
+	}
+	if col := byStatus["draft"]; col.Total != 0 || len(col.Rows) != 0 || col.Truncated {
+		t.Fatalf("draft column = %#v, want total=0 len=0 truncated=false", col)
+	}
+}
