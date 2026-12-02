@@ -815,7 +815,7 @@ func (s *Store) getConfineDB(ctx context.Context) (*sql.DB, error) {
 }
 
 const (
-	stateSchemaVersion   = 1
+	stateSchemaVersion   = 2
 	confineSchemaVersion = 1
 )
 
@@ -919,6 +919,85 @@ func migrateLegacyConfineTables(ctx context.Context, stateConn *sql.Conn, ownerD
 	return nil
 }
 
+type legacyPeakRowKey struct {
+	kind      string
+	repo      string
+	signature string
+	at        string
+	peakRSS   sql.NullInt64
+	oom       int64
+}
+
+func sqlValueString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func sqlValueNullInt64(v any) sql.NullInt64 {
+	switch x := v.(type) {
+	case int64:
+		return sql.NullInt64{Int64: x, Valid: true}
+	case int:
+		return sql.NullInt64{Int64: int64(x), Valid: true}
+	case nil:
+		return sql.NullInt64{}
+	default:
+		n, err := strconv.ParseInt(fmt.Sprint(x), 10, 64)
+		if err != nil {
+			return sql.NullInt64{}
+		}
+		return sql.NullInt64{Int64: n, Valid: true}
+	}
+}
+
+func loadLegacyPeakRowCounts(ctx context.Context, dstConn *sql.Conn) (map[legacyPeakRowKey]int, error) {
+	rows, err := dstConn.QueryContext(ctx, `SELECT COALESCE(kind,'confine'), COALESCE(repo,''), signature, at, peak_rss, oom FROM confine_peak_history`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[legacyPeakRowKey]int{}
+	for rows.Next() {
+		var k legacyPeakRowKey
+		if err := rows.Scan(&k.kind, &k.repo, &k.signature, &k.at, &k.peakRSS, &k.oom); err != nil {
+			return nil, err
+		}
+		counts[k]++
+	}
+	return counts, rows.Err()
+}
+
+func peakKeyFromRow(common []string, vals []any) legacyPeakRowKey {
+	k := legacyPeakRowKey{kind: "confine"}
+	for i, col := range common {
+		switch col {
+		case "kind":
+			if s := sqlValueString(vals[i]); s != "" {
+				k.kind = s
+			}
+		case "repo":
+			k.repo = sqlValueString(vals[i])
+		case "signature":
+			k.signature = sqlValueString(vals[i])
+		case "at":
+			k.at = sqlValueString(vals[i])
+		case "peak_rss":
+			k.peakRSS = sqlValueNullInt64(vals[i])
+		case "oom":
+			k.oom = sqlValueNullInt64(vals[i]).Int64
+		}
+	}
+	return k
+}
+
 func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, table string) error {
 	srcCols, err := sqliteTableColumns(ctx, srcConn, table)
 	if err != nil {
@@ -941,13 +1020,11 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 	if len(common) == 0 {
 		return nil
 	}
+	var dstPeakCounts map[legacyPeakRowKey]int
 	if table == "confine_peak_history" {
-		var dstExists int
-		if err := dstConn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM confine_peak_history)`).Scan(&dstExists); err != nil {
+		dstPeakCounts, err = loadLegacyPeakRowCounts(ctx, dstConn)
+		if err != nil {
 			return err
-		}
-		if dstExists != 0 {
-			return nil
 		}
 	}
 	colList := strings.Join(common, ", ")
@@ -973,10 +1050,18 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 	for i := range vals {
 		ptrs[i] = &vals[i]
 	}
-	var copied int64
+	var copied, skipped int64
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
 			return err
+		}
+		if table == "confine_peak_history" {
+			k := peakKeyFromRow(common, vals)
+			if dstPeakCounts[k] > 0 {
+				dstPeakCounts[k]--
+				skipped++
+				continue
+			}
 		}
 		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
 			return err
@@ -991,8 +1076,8 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 		if err := srcConn.QueryRowContext(ctx, `SELECT COUNT(*) FROM confine_peak_history`).Scan(&srcCount); err != nil {
 			return err
 		}
-		if copied != srcCount {
-			return fmt.Errorf("migrate confine_peak_history: copied %d of %d rows", copied, srcCount)
+		if copied+skipped != srcCount {
+			return fmt.Errorf("migrate confine_peak_history: accounted %d (%d copied, %d skipped) of %d rows", copied+skipped, copied, skipped, srcCount)
 		}
 	}
 	return nil

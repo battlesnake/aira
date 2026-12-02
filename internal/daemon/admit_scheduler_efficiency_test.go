@@ -339,6 +339,7 @@ func TestTwoHorizonBurstAndInPassDoubleSpendGuard(t *testing.T) {
 	}
 	now := time.Unix(750_000, 0)
 	s := cpuLedgerServer(&now, 4)
+	s.admitSliceHeadroomBase = 2 * G
 	s.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 58 * G, 64 * G, 0, true, "" }
 	steady := &admitWaiter{seq: 1, reserve: 50 * G, cpu: 1, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Minute)}
 	w1 := &admitWaiter{seq: 2, reserve: 4 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
@@ -406,4 +407,72 @@ func TestServeReDeclareSetsVRAMEverRequested(t *testing.T) {
 	}
 	_ = conn.Close()
 	waitClosed(t, done, "vram redeclare")
+}
+
+func TestTwoHorizonBoundaryLiveAnon58Bookings55Ceiling62(t *testing.T) {
+	const G = int64(1) << 30
+	now := time.Unix(770_000, 0)
+	s := cpuLedgerServer(&now, 4)
+	s.admitSliceHeadroomBase = 2 * G
+	s.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 58 * G, 64 * G, 0, true, "" }
+	// steady=55G bursting to liveAnon=58G (headroom=2G -> ceiling=62G).
+	steady := &admitWaiter{seq: 1, reserve: 55 * G, cpu: 1, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Minute)}
+	w1 := &admitWaiter{seq: 2, reserve: 3 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	w2 := &admitWaiter{seq: 3, reserve: 3 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	q := &sliceQueue{path: "/slice", server: s, waiters: []*admitWaiter{steady, w1, w2}}
+	q.outstanding, q.cpuOutstanding, q.vramOutstanding, q.outstandingJobs = rederiveLedgerLocked(q)
+
+	// Pass 1: w1 (3G) fits (58 + 3 = 61 <= 62), w2 (3G) must queue (61 + 3 = 64 > 62).
+	s.evaluateAdmitQueue(q)
+	if w1.state != admitGranted || w2.state != admitQueued {
+		t.Fatalf("same-pass boundary double-spend: w1=%v w2=%v, want only w1 granted", w1.state, w2.state)
+	}
+	// Pass 2 before w1 allocates: liveAnon still 58G, totalBookings=58G, priorRamp=3G -> w2 MUST stay queued.
+	s.evaluateAdmitQueue(q)
+	if w2.state != admitQueued {
+		t.Fatalf("next-pass boundary double-spend: w2=%v, want queued while w1 still unallocated", w2.state)
+	}
+}
+
+func TestEstablishedARDRGPUWaiterProtectsVRAMAndEjectHandlesPendingScope(t *testing.T) {
+	const G = int64(1) << 30
+	now := time.Unix(780_000, 0)
+	s := cpuLedgerServer(&now, 4)
+	s.vramHeadroom = G
+	s.vramBudgetBytes = 16 * G
+	s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: 10 * G, evaluated: true, sampledAt: now}) // 6G external
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	q, w1, code, err := s.enqueueReDeclare("/slice", 1<<20, "redeclare", admitRequest{
+		reDeclare: true, peerSameUID: true, scopeID: "ardr-gpu-1", cpu: 1, vram: 6 * G, conn: c1,
+	})
+	if err != nil {
+		t.Fatalf("enqueueReDeclare: code=%s err=%v", code, err)
+	}
+	if !w1.vramGrantSet || w1.vramGrantFloor != 6*G {
+		t.Fatalf("redeclare vramGrant=(%v, %d), want (true, 6G)", w1.vramGrantSet, w1.vramGrantFloor)
+	}
+	j2 := &admitWaiter{seq: 2, reserve: 1 << 20, cpu: 1, vram: 6 * G, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	q.mu.Lock()
+	q.waiters = append(q.waiters, j2)
+	q.mu.Unlock()
+
+	now = now.Add(20 * time.Second)
+	s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: 10 * G, evaluated: true, sampledAt: now})
+	s.evaluateAdmitQueue(q)
+	if j2.state != admitQueued {
+		t.Fatalf("ARDR GPU lease lost VRAM protection past vramRampWindow: j2=%v", j2.state)
+	}
+
+	// Concurrent beginEject must not nil-deref a pending cold scopeEntry (view == nil).
+	s.scopes["pending-key"] = &scopeEntry{projectID: "proj-1", worktreeID: "wt-1", ready: make(chan struct{})}
+	if err := s.beginEject(store.ProjectRegistration{ProjectID: "proj-1"}); err != nil {
+		t.Fatalf("beginEject with pending scopeEntry: %v", err)
+	}
+	if _, ok := s.scopes["pending-key"]; ok {
+		t.Fatal("beginEject did not remove pending scopeEntry for matching projectID")
+	}
+	s.endEject("proj-1")
 }

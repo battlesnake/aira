@@ -111,10 +111,18 @@ func (s *Server) beginEject(target store.ProjectRegistration) error {
 	}
 	s.ejecting[target.ProjectID] = struct{}{}
 	for key, entry := range s.scopes {
-		if entry.view.ProjectID() == target.ProjectID {
+		entryProjectID := entry.projectID
+		entryWorktreeID := entry.worktreeID
+		if entry.view != nil {
+			entryProjectID = entry.view.ProjectID()
+			entryWorktreeID = entry.view.WorktreeID()
+		}
+		if entryProjectID == target.ProjectID {
 			delete(s.scopes, key)
-			delete(s.coveredWorktrees, entry.view.WorktreeID())
-			delete(s.discoveryFailed, entry.view.WorktreeID())
+			if entryWorktreeID != "" {
+				delete(s.coveredWorktrees, entryWorktreeID)
+				delete(s.discoveryFailed, entryWorktreeID)
+			}
 		}
 	}
 	for _, worktree := range target.Worktrees {

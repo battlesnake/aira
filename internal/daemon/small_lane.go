@@ -138,14 +138,15 @@ func (s *Server) laneEligibleLocked(waiter *admitWaiter) bool {
 // smallLanePassLocked runs the fast-job priority pre-pass using the already-
 // computed evaluation order and maintaining fast occupancy incrementally in
 // O(Q + W) instead of re-sorting or rescanning waiters per candidate.
-func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, gate exclusiveGate, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, cpuCeiling int64, now time.Time) (inPassRAM, inPassVRAM int64) {
+func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, gate exclusiveGate, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, cpuCeiling int64, now time.Time) (inPassRAM, inPassVRAM int64) {
 	if !s.smallLaneOn() || len(order) == 0 {
 		return 0, 0
 	}
+	liveAnon := subtractFloor(current, reclaimable)
 	// Never take room a queued, ungated sub-reservation would fit right now.
 	for _, waiter := range order {
 		if waiter.isSubReservation() && !gate.blocks(queue, waiter) &&
-			s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, 0, 0, cpuCeiling).all() {
+			s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, 0, 0, cpuCeiling).all() {
 			return 0, 0
 		}
 	}
@@ -177,7 +178,7 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 			waiter.laneWait = laneWaitFull
 			continue
 		}
-		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling)
+		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling)
 		if !fit.all() {
 			continue
 		}
@@ -187,7 +188,7 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 			continue
 		}
 		occ = nextOcc
-		s.grantWaiterLocked(queue, waiter)
+		s.grantWaiterLocked(queue, waiter, liveAnon)
 		inPassRAM = addClamp(inPassRAM, waiter.ledgerCharge())
 		if waiter.vram > 0 {
 			inPassVRAM = addClamp(inPassVRAM, waiter.vram)

@@ -195,26 +195,29 @@ type admitWaiter struct {
 	// nor resized, and every hand-built test waiter). Two writers: the enqueue and
 	// the re-anchoring SET (pinChargeFor, the discount), and `confine --resize`
 	// (AIRA-312, a lowered booking). Read ONLY through ledgerCharge().
-	charge         int64
-	grantCharge    int64
-	discountable   bool
-	cpu            int64
-	vram           int64
-	vramGrantSet   bool
-	vramGrantFloor int64
-	state          admitWaiterState
-	grantedCh      chan struct{}
-	enqueued       time.Time
-	grantedAt      time.Time
-	waited         bool
-	accounted      bool
-	outcome        string
-	reason         string
-	waitedMS       int64
-	basis          string
-	scopeID        string
-	name           string
-	owner          string
+	charge           int64
+	grantCharge      int64
+	discountable     bool
+	cpu              int64
+	vram             int64
+	ramGrantSet      bool
+	ramGrantFloor    int64
+	vramGrantSet     bool
+	vramGrantFloor   int64
+	vramConservative bool
+	state            admitWaiterState
+	grantedCh        chan struct{}
+	enqueued         time.Time
+	grantedAt        time.Time
+	waited           bool
+	accounted        bool
+	outcome          string
+	reason           string
+	waitedMS         int64
+	basis            string
+	scopeID          string
+	name             string
+	owner            string
 
 	// AIRA-108. A BOUNDED copy of the client's own resource signature, retained
 	// purely so `confine --list` can NAME a scope-less reservation rather than
@@ -2631,7 +2634,14 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 				return nil, nil, CodeProtocol, fmt.Errorf("%s: admission arrival sequence overflow", CodeProtocol)
 			}
 			queue.seq++
-			waiter := newEstablishedWaiter(queue.seq, reserve, request.cpu, basis, request, s.admitNowTime())
+			now := s.admitNowTime()
+			waiter := newEstablishedWaiter(queue.seq, reserve, request.cpu, basis, request, now)
+			if waiter.vram > 0 {
+				s.recordVRAMGrantFloorLocked(queue, waiter, now)
+				if !waiter.vramGrantSet {
+					waiter.vramConservative = true
+				}
+			}
 			anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 			queue.waiters = append(queue.waiters, waiter)
 			// DERIVED, not incremented (the one ledger writer): folds in this lease's RAM
@@ -2797,11 +2807,12 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	// Compute the evaluation order ONCE per pass and share it between the fast
 	// pre-pass and the main walk.
 	order := admitOrderLocked(queue, tiers)
-	ramRamp, fixtureRAM, vramRamp := s.effectiveRampLocked(queue, now)
+	liveAnon := subtractFloor(current, reclaimable)
+	unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp := s.effectiveRampLocked(queue, now, liveAnon)
 	cpuCeiling := s.cpuCeiling()
 	var inPassRAM, inPassVRAM int64
 	if !restartFrozen {
-		inPassRAM, inPassVRAM = s.smallLanePassLocked(queue, order, gate, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, cpuCeiling, now)
+		inPassRAM, inPassVRAM = s.smallLanePassLocked(queue, order, gate, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, cpuCeiling, now)
 	}
 
 	var head *admitWaiter
@@ -2827,7 +2838,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 			queuedAhead++
 			continue
 		}
-		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling)
+		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling)
 		available, ramFits := fit.available, fit.ramFits
 		fits := fit.all()
 		waiter.blocked = fit.refused(ceilingCut)
@@ -2847,7 +2858,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 			}
 		}
 		if fits {
-			s.grantWaiterLocked(queue, waiter)
+			s.grantWaiterLocked(queue, waiter, liveAnon)
 			inPassRAM = addClamp(inPassRAM, waiter.ledgerCharge())
 			if waiter.vram > 0 {
 				inPassVRAM = addClamp(inPassVRAM, waiter.vram)
@@ -2937,10 +2948,11 @@ func queueRampLocked(queue *sliceQueue, now time.Time) (ramRamp, vramRamp int64)
 	return ramRamp, vramRamp
 }
 
-// effectiveRampLocked separates active ramping grants from zero-grantedAt
-// synthetic test fixtures and keeps slow-allocating GPU leases in vramRamp past
-// vramRampWindow while their VRAM remains unallocated. queue.mu must be held.
-func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time) (ramRamp, fixtureRAM, vramRamp int64) {
+// effectiveRampLocked separates grant-floor-tracked unallocated RAM ramp,
+// legacy/synthetic uncertain RAM ramp, zero-grantedAt test fixtures, and
+// VRAM ramp (including slow-allocating and ARDR-redeclared GPU leases past
+// vramRampWindow). queue.mu must be held.
+func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time, liveAnon int64) (unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp int64) {
 	snap := s.vramCurrent()
 	usedNow := int64(0)
 	if snap.evaluated {
@@ -2950,12 +2962,28 @@ func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time) (ramRamp,
 		if w == nil || w.state != admitGranted || !w.accounted {
 			continue
 		}
+		charge := w.ledgerCharge()
 		if w.grantedAt.IsZero() {
-			fixtureRAM = addClamp(fixtureRAM, w.ledgerCharge())
+			fixtureRAM = addClamp(fixtureRAM, charge)
 		} else if now.Sub(w.grantedAt) < admitRampWindow {
-			ramRamp = addClamp(ramRamp, w.ledgerCharge())
+			if w.ramGrantSet {
+				expectedUsed := addClamp(w.ramGrantFloor, charge)
+				if liveAnon < expectedUsed {
+					rem := expectedUsed - liveAnon
+					if rem > charge {
+						rem = charge
+					}
+					unallocatedRAM = addClamp(unallocatedRAM, rem)
+				}
+			} else {
+				uncertainRAM = addClamp(uncertainRAM, charge)
+			}
 		}
 		if w.vram > 0 {
+			if !w.vramGrantSet && w.vramConservative && snap.evaluated {
+				w.vramGrantSet = true
+				w.vramGrantFloor = usedNow
+			}
 			if w.grantedAt.IsZero() || now.Sub(w.grantedAt) < vramRampWindow {
 				vramRamp = addClamp(vramRamp, w.vram)
 			} else if w.vramGrantSet && snap.evaluated {
@@ -2967,10 +2995,23 @@ func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time) (ramRamp,
 					}
 					vramRamp = addClamp(vramRamp, rem)
 				}
+			} else if w.vramConservative {
+				vramRamp = addClamp(vramRamp, w.vram)
 			}
 		}
 	}
-	return ramRamp, fixtureRAM, vramRamp
+	return unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp
+}
+
+func (s *Server) recordVRAMGrantFloorLocked(queue *sliceQueue, waiter *admitWaiter, now time.Time) {
+	if waiter.vram <= 0 {
+		return
+	}
+	if snap := s.vramCurrent(); snap.evaluated {
+		_, _, _, priorVRAMRamp := s.effectiveRampLocked(queue, now, 0)
+		waiter.vramGrantSet = true
+		waiter.vramGrantFloor = addClamp(subtractFloor(snap.total, snap.free), priorVRAMRamp)
+	}
 }
 
 func (s *Server) reAnchorBooking(existing *admitWaiter, reserve int64) int64 {
@@ -3020,22 +3061,23 @@ func (s *Server) admitHeadroomForWaiterLocked(queue *sliceQueue, waiter *admitWa
 	return s.admitSliceHeadroom(addJobCountClamp(sup, 1))
 }
 
-func (s *Server) admitFitWithRampLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, ramRamp, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling int64) admitFit {
+func (s *Server) admitFitWithRampLocked(queue *sliceQueue, waiter *admitWaiter, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling int64) admitFit {
 	headroom := s.admitHeadroomForWaiterLocked(queue, waiter)
 	var available int64
 	if s.shimMode() {
 		available = ledgerAvailable(effectiveMaximum, queue.outstanding, headroom)
 	} else {
 		liveAnon := subtractFloor(current, reclaimable)
-		effectiveRamp := addClamp(ramRamp, inPassRAM)
-		if fixtureRAM > 0 && liveAnon < queue.outstanding {
-			room := queue.outstanding - liveAnon
+		priorBookings := subtractFloor(queue.outstanding, inPassRAM)
+		effectiveUncertain := uncertainRAM
+		if fixtureRAM > 0 && liveAnon < priorBookings {
+			room := priorBookings - liveAnon
 			if fixtureRAM < room {
 				room = fixtureRAM
 			}
-			effectiveRamp = addClamp(effectiveRamp, room)
+			effectiveUncertain = addClamp(effectiveUncertain, room)
 		}
-		available = twoHorizonAvailable(current, effectiveMaximum, reclaimable, queue.outstanding, effectiveRamp, headroom)
+		available = twoHorizonAvailableWithUnallocated(current, effectiveMaximum, reclaimable, priorBookings, queue.outstanding, effectiveUncertain, addClamp(unallocatedRAM, inPassRAM), headroom)
 	}
 	ramFits := waiter.ledgerCharge() <= available
 	cpuFits := waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOutstanding)
@@ -3043,14 +3085,15 @@ func (s *Server) admitFitWithRampLocked(queue *sliceQueue, waiter *admitWaiter, 
 	return admitFit{available: available, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
 }
 
-func (s *Server) grantWaiterLocked(queue *sliceQueue, waiter *admitWaiter) {
+func (s *Server) grantWaiterLocked(queue *sliceQueue, waiter *admitWaiter, liveAnon int64) {
 	now := s.admitNowTime()
-	if waiter.vram > 0 {
-		if snap := s.vramCurrent(); snap.evaluated {
-			_, _, priorVRAMRamp := s.effectiveRampLocked(queue, now)
-			waiter.vramGrantSet = true
-			waiter.vramGrantFloor = addClamp(subtractFloor(snap.total, snap.free), priorVRAMRamp)
+	if !s.shimMode() || waiter.vram > 0 {
+		unallocatedPrior, uncertainPrior, _, _ := s.effectiveRampLocked(queue, now, liveAnon)
+		if !s.shimMode() {
+			waiter.ramGrantSet = true
+			waiter.ramGrantFloor = addClamp(liveAnon, addClamp(unallocatedPrior, uncertainPrior))
 		}
+		s.recordVRAMGrantFloorLocked(queue, waiter, now)
 	}
 	waiter.state = admitGranted
 	waiter.grantedAt = now
@@ -3126,7 +3169,11 @@ func subtractJobCount(value, subtract int) int {
 // double-counting fast-ramping liveAnon; steady leases are measured by liveAnon
 // while alpha bounds aggregate overcommit.
 func twoHorizonAvailable(current, maximum, reclaimable, totalBookings, rampBookings, headroom int64) int64 {
-	if current < 0 || maximum < 0 || totalBookings < 0 || rampBookings < 0 || headroom < 0 || maximum <= headroom {
+	return twoHorizonAvailableWithUnallocated(current, maximum, reclaimable, totalBookings, totalBookings, rampBookings, 0, headroom)
+}
+
+func twoHorizonAvailableWithUnallocated(current, maximum, reclaimable, priorBookings, totalBookings, uncertainRamp, unallocatedRamp, headroom int64) int64 {
+	if current < 0 || maximum < 0 || priorBookings < 0 || totalBookings < 0 || uncertainRamp < 0 || unallocatedRamp < 0 || headroom < 0 || maximum <= headroom {
 		return 0
 	}
 	if reclaimable < 0 {
@@ -3134,13 +3181,14 @@ func twoHorizonAvailable(current, maximum, reclaimable, totalBookings, rampBooki
 	}
 	liveAnon := subtractFloor(current, reclaimable)
 	ceiling := maximum - headroom
-	// Steady-state burst or external usage above totalBookings must not mask
-	// ramping bookings; when liveAnon <= totalBookings, bound by totalBookings
-	// so fast-allocating ramping leases are not double-counted.
-	liveAndRamp := addClamp(liveAnon, rampBookings)
-	if liveAnon <= totalBookings && totalBookings < liveAndRamp {
-		liveAndRamp = totalBookings
+	// Only uncertain (pre-existing/untracked) ramp may already overlap liveAnon;
+	// tracked unallocated ramp and in-pass grants are strictly outside liveAnon
+	// and are never clamped below liveAnon + unallocatedRamp.
+	priorLiveAndRamp := addClamp(liveAnon, uncertainRamp)
+	if liveAnon <= priorBookings && priorBookings < priorLiveAndRamp {
+		priorLiveAndRamp = priorBookings
 	}
+	liveAndRamp := addClamp(priorLiveAndRamp, unallocatedRamp)
 	alphaFloor := pctClamp(totalBookings, admitOvercommitAlphaPct)
 	used := liveAndRamp
 	if alphaFloor > used {
@@ -3309,13 +3357,19 @@ func releaseAdmitWaiterLocked(queue *sliceQueue, waiter *admitWaiter) bool {
 	if waiter.state == admitReleased {
 		return false
 	}
-	if waiter.state == admitGranted && waiter.accounted && waiter.vram > 0 {
+	if waiter.state == admitGranted && waiter.accounted {
+		ramCharge := waiter.ledgerCharge()
 		for _, other := range queue.waiters {
-			if other == nil || other == waiter || !other.vramGrantSet {
+			if other == nil || other == waiter {
 				continue
 			}
 			if other.seq > waiter.seq || !other.grantedAt.Before(waiter.grantedAt) {
-				other.vramGrantFloor = subtractFloor(other.vramGrantFloor, waiter.vram)
+				if other.ramGrantSet && ramCharge > 0 {
+					other.ramGrantFloor = subtractFloor(other.ramGrantFloor, ramCharge)
+				}
+				if other.vramGrantSet && waiter.vram > 0 {
+					other.vramGrantFloor = subtractFloor(other.vramGrantFloor, waiter.vram)
+				}
 			}
 		}
 	}

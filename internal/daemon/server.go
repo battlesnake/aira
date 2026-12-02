@@ -71,9 +71,11 @@ func releaseInstanceLock(file *os.File) {
 func (e *ErrDrainTimeout) Error() string { return CodeTimeout + ": graceful drain timed out" }
 
 type scopeEntry struct {
-	view  *store.Store
-	err   error
-	ready chan struct{}
+	projectID  string
+	worktreeID string
+	view       *store.Store
+	err        error
+	ready      chan struct{}
 }
 
 type Server struct {
@@ -1173,10 +1175,12 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 		conn:          conn,
 	}
 	if charge.VRAM > 0 {
-		s.vramEverRequested.Store(true)
-		if !s.vramCurrent().evaluated && s.vramReader != nil {
-			s.vramSampleOnce()
-		} else if !s.vramCurrent().evaluated {
+		if s.vramReader != nil {
+			s.vramEverRequested.Store(true)
+			if !s.vramCurrent().evaluated {
+				s.vramSampleOnce()
+			}
+		} else if s.vramEverRequested.CompareAndSwap(false, true) && !s.vramCurrent().evaluated {
 			go s.vramSampleOnce()
 		}
 	}
@@ -1411,7 +1415,7 @@ func (s *Server) bootstrap(ctx context.Context, scope WorktreeScope, args map[st
 	existing := s.scopes[key]
 	var entry *scopeEntry
 	if existing == nil {
-		entry = &scopeEntry{view: view, ready: make(chan struct{})}
+		entry = &scopeEntry{projectID: view.ProjectID(), worktreeID: view.WorktreeID(), view: view, ready: make(chan struct{})}
 		s.scopes[key] = entry
 		s.recordCoveredWorktreeLocked(worktreeID)
 	}
@@ -1504,7 +1508,7 @@ func (s *Server) storeForScope(scope WorktreeScope) (*store.Store, bool, error) 
 	if s.scopes == nil {
 		s.scopes = make(map[string]*scopeEntry)
 	}
-	entry := &scopeEntry{ready: make(chan struct{})}
+	entry := &scopeEntry{projectID: projectID, worktreeID: worktreeID, ready: make(chan struct{})}
 	s.scopes[key] = entry
 	s.mu.Unlock()
 	defer s.endProjectUse(projectID)

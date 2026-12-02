@@ -437,11 +437,11 @@ func (s *Store) exactRelationViews(id string, ticket domain.Ticket, canonicalPat
 		}
 		state, checked := checkedCF[cf]
 		if !checked {
-			data, readErr := os.ReadFile(repoAbsolutePath(s.root, cf))
+			data, outcome, readErr := readRegularTicket(repoAbsolutePath(s.root, cf))
 			if readErr != nil {
-				if errors.Is(readErr, os.ErrNotExist) {
-					warnings = appendUniqueStrings(warnings, "W_STALE_INDEX")
-				}
+				state = cfMissing
+			} else if outcome == scanReadInconclusive {
+				warnings = appendUniqueStrings(warnings, "W_STALE_INDEX")
 				state = cfMissing
 			} else if indexedDigest == "" || digestBytes(data) != indexedDigest {
 				warnings = appendUniqueStrings(warnings, "W_STALE_INDEX")

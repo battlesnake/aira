@@ -356,3 +356,75 @@ func TestStoreGetIncomingRelationsDetectsStaleEdit(t *testing.T) {
 		t.Fatalf("Get(%s) relations=%+v, want empty live relations after removing edge on disk", t2.ID, got.Relations)
 	}
 }
+
+func TestPartialConfineMergeAndV1CounterRepair(t *testing.T) {
+	base := t.TempDir()
+	dbPath := filepath.Join(base, "state.db")
+	regPath := filepath.Join(base, "registry.jsonl")
+
+	// Simulate a DB partially touched at user_version=1 (e.g. b1d67d14):
+	// confine.db already exists with one newer row + one matching row, while
+	// state.db still holds legacy confine_peak_history rows and unseeded rants.
+	confineConn, err := sql.Open("sqlite", ConfineDBPathFor(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range confineSchemaDDL() {
+		if _, err := confineConn.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := confineConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confineConn.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	_ = confineConn.Close()
+
+	stateConn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range stateSchemaDDL() {
+		if _, err := stateConn.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := stateConn.Exec(`CREATE TABLE confine_peak_history (signature TEXT NOT NULL, peak_rss INTEGER, oom INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'confine', budget INTEGER, budget_basis TEXT, wall_ms INTEGER, wait_ms INTEGER, started_at_ms INTEGER, repo TEXT, anon_peak INTEGER, cpu_us INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stateConn.Exec(`INSERT INTO projects VALUES('p1','demo','/tmp/c','','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stateConn.Exec(`INSERT INTO rants(project_id,id,body,actor,received_at,seq) VALUES('p1','RANT-7','unseeded','a','2026-01-01T00:00:00Z',7)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stateConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef'),('sig-old',104857600,0,'2026-01-01T00:00:00Z','0123456789abcdef')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stateConn.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	_ = stateConn.Close()
+
+	db, err := OpenDB(dbPath, regPath)
+	if err != nil {
+		t.Fatalf("OpenDB upgrade from v1: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	oldStats, err := db.ConfinePeakHistoryForRepo(ctx, "0123456789abcdef", "sig-old")
+	if err != nil || oldStats.TotalCount != 1 || oldStats.PeakMax != 104857600 {
+		t.Fatalf("sig-old lost during partial merge: stats=%+v err=%v", oldStats, err)
+	}
+	newStats, err := db.ConfinePeakHistoryForRepo(ctx, "0123456789abcdef", "sig-new")
+	if err != nil || newStats.TotalCount != 1 || newStats.PeakMax != 209715200 {
+		t.Fatalf("sig-new duplicated or lost during merge: stats=%+v err=%v", newStats, err)
+	}
+	var nextNum, nextSeq int64
+	if err := db.db.QueryRow(`SELECT next_number, next_seq FROM project_counters WHERE project_id='p1' AND kind='rant'`).Scan(&nextNum, &nextSeq); err != nil || nextNum != 8 || nextSeq != 8 {
+		t.Fatalf("v1 counter repair = (%d, %d, %v), want (8, 8)", nextNum, nextSeq, err)
+	}
+}
