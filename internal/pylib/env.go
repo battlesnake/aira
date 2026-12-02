@@ -18,6 +18,7 @@ var (
 var aitestEnvironmentKeys = map[string]struct{}{
 	"AIRA_AITEST_LIB":                    {},
 	"AIRA_AITEST_WORKER_ADMIT_CMD":       {},
+	"AIRA_AITEST_WORKER_ADMIT_BROKER":    {},
 	"AIRA_AITEST_ADMISSION":              {},
 	"AIRA_AITEST_MAX_WORKERS_FALLBACK":   {},
 	"AIRA_AITEST_OUTER_SCOPE":            {},
@@ -96,6 +97,7 @@ func AppendAitestChildEnvironment(env []string, runtimeDir string, diagnostics i
 	}
 	result = upsertChildEnv(result, "AIRA_AITEST_LIB", aitestDir)
 	result = upsertChildEnv(result, "AIRA_AITEST_WORKER_ADMIT_CMD", workerAdmitCommand)
+	result = upsertChildEnv(result, "AIRA_AITEST_WORKER_ADMIT_BROKER", "1")
 	result = upsertChildEnv(result, "AIRA_AITEST_MAX_WORKERS_FALLBACK", strconv.Itoa(fallbackWorkers))
 	if scope := strings.TrimSpace(outerScope); scope != "" {
 		result = upsertChildEnv(result, "AIRA_AITEST_OUTER_SCOPE", scope)

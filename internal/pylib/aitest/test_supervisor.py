@@ -640,6 +640,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setenv("AIRA_AITEST_WORKER_MAX_TESTS", "1")
 
     items = pytester.getitems("""
@@ -690,6 +691,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setenv("AIRA_AITEST_WORKER_MAX_TESTS", "1")
 
     timed_out_waits = []
@@ -887,6 +889,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         import os
@@ -922,6 +925,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         import os
@@ -1234,6 +1238,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setenv("AIRA_AITEST_WORKER_MAX_TESTS", "1")
     monkeypatch.setattr("aitest.supervisor._DENIAL_RETRY_SECONDS", 0.01)
 
@@ -1301,6 +1306,7 @@ sys.exit(0)
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         def test_one():
@@ -1354,6 +1360,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         def test_one():
@@ -1421,6 +1428,7 @@ else:
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setenv("AIRA_AITEST_WORKER_MAX_TESTS", "1")  # force recycle after test_one
 
     items = pytester.getitems("""
@@ -1463,6 +1471,7 @@ sys.exit(1)
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         def test_one():
@@ -1517,6 +1526,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setattr("aitest.supervisor._DENIAL_RETRY_SECONDS", 0.01)
 
     items = pytester.getitems("""
@@ -1554,6 +1564,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         import pytest
@@ -1724,6 +1735,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         def test_only_one():
@@ -1759,6 +1771,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         import time
@@ -1999,6 +2012,7 @@ def test_drain_worker_validates_the_whole_batch_before_replaying_any_of_it(pytes
     ] + ["%s passed" % nodeid]
 
     supervisor = Supervisor(config=item.config)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     supervisor.collect(items)
     assert supervisor.next_nodeid() == nodeid  # first dispatch, exactly as run() does
     monkeypatch.setattr(supervisor, "_replace_worker", lambda: None)
@@ -2037,6 +2051,7 @@ def test_drain_worker_rejects_a_well_formed_event_for_the_wrong_nodeid(pytester,
     mixed = event_lines[:2] + other_lines[1:2] + ["%s passed" % nodeid]
 
     supervisor = Supervisor(config=item.config)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     supervisor.collect(items)
     assert supervisor.next_nodeid() == nodeid  # first dispatch, exactly as run() does
     monkeypatch.setattr(supervisor, "_replace_worker", lambda: None)
@@ -2098,6 +2113,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     marker = tmp_path / "attempt-marker"
     items = pytester.getitems(f"""
@@ -2151,6 +2167,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         import os
@@ -2215,6 +2232,7 @@ else:
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setenv("AIRA_AITEST_WORKER_MAX_TESTS", "1")  # force recycle after test_one
 
     items = pytester.getitems("""
@@ -2410,6 +2428,7 @@ def test_drain_worker_rejects_a_logstart_event_for_the_wrong_nodeid(pytester, mo
     mixed = event_lines[:1] + other_lines[:1] + event_lines[1:] + ["%s passed" % nodeid]
 
     supervisor = Supervisor(config=item.config)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     supervisor.collect(items)
     assert supervisor.next_nodeid() == nodeid
     monkeypatch.setattr(supervisor, "_replace_worker", lambda: None)
@@ -3163,6 +3182,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     attempts = tmp_path / "attempts"
     grandchild_pid_path = tmp_path / "grandchild-pid"
@@ -4288,6 +4308,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
     items = pytester.getitems("""
         import pytest
@@ -4404,6 +4425,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     monkeypatch.setenv("AIRA_AITEST_WORKER_MAX_TESTS", "1")  # recycle after every test
 
     items = pytester.getitems("""
@@ -4510,7 +4532,8 @@ def clear_batch_warnings():
 
 
 @pytest.mark.parametrize("raw, worker_max, expected, warns", [
-    (None, None, 1, False),
+    (None, None, 8, False),        # default batch cap is 8
+    (None, "4", 4, False),         # default clamped to AIRA_AITEST_WORKER_MAX_TESTS
     ("1", None, 1, False),
     ("5", None, 5, False),
     ("500", None, 200, False),   # clamped to the default worker count limit
@@ -4673,7 +4696,7 @@ def test_an_exported_batch_cap_never_reaches_a_test(pytester, monkeypatch):
     pytester.runpytest().assert_outcomes(passed=1)
 
 
-@pytest.mark.parametrize("raw", [None, "1"])
+@pytest.mark.parametrize("raw", ["1"])
 def test_batching_off_keeps_the_queue_and_the_wire_byte_identical(pytester, monkeypatch, capsys, raw):
     """S2, default byte-identity. Unset or 1: the queue is exactly the nodeid list,
     no chunk exists, no batching line prints, and every dispatch line is a bare
@@ -5039,6 +5062,7 @@ sys.stdin.buffer.read()
     monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
     monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
     monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", admit)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
 
 
 def _counting_module(tmp_path, count):
@@ -5232,6 +5256,7 @@ def test_a_fresh_measurement_directory_keeps_every_workers_fixture_and_memory_sa
     three memory rows. Mutant: the pre-fork creation removed (no TSV at all)."""
     monkeypatch.delenv("AIRA_AITEST_OUTER_SCOPE", raising=False)
     monkeypatch.setenv("AIRA_AITEST_MAX_WORKERS_FALLBACK", "2")
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
     measure = tmp_path / "not" / "yet" / "there"
     monkeypatch.setenv("AIRA_AITEST_MEASURE_DIR", str(measure))
     _log, body = _counting_module(tmp_path, 3)

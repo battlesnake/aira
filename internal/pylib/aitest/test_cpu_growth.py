@@ -106,11 +106,12 @@ _NO_ROOM = (0, 0)
 # probe reports headroom; when a probe first shows none and later shows room, the
 # pool grows. Without this a contended run keeps whatever it got for its lifetime.
 def test_growth_probe_regrows_a_throttled_pool():
-    supervisor = _ready_supervisor(probe_script=[_NO_ROOM, _ROOM], claim_script=["grant"])
+    supervisor = _ready_supervisor(probe_script=[_NO_ROOM, _ROOM], claim_script=["grant"] * 4)
     assert supervisor._maybe_grow_pool() is False, "first probe showed no room"
     supervisor._last_growth_probe = 0.0
-    assert supervisor._maybe_grow_pool() is True, "capacity freed -- the pool must grow"
-    assert len(supervisor.workers) == 1
+    assert supervisor._maybe_grow_pool() is True, "capacity freed -- the pool must batch-grow"
+    assert len(supervisor.workers) == 4
+    assert supervisor.probe_calls == 2, "all 4 workers must batch-grow from one probe snapshot"
 
 
 # verifies: S16 -- the probe is rate-limited, or a contended run would hammer the
@@ -131,10 +132,10 @@ def test_growth_probe_is_rate_limited():
 # is read with a BOUNDED grace, never blocking. A blocking claim would freeze the
 # single-threaded dispatch loop; only the empty-pool claim may block.
 def test_growth_claim_is_bounded_not_blocking():
-    supervisor = _ready_supervisor(probe_script=[_ROOM], claim_script=["grant"])
+    supervisor = _ready_supervisor(probe_script=[_ROOM], claim_script=["grant"] * 4)
     supervisor._maybe_grow_pool()
-    assert supervisor.claim_blocking == [False], (
-        "a growth claim must be issued blocking=False so a lost race cannot wedge the loop"
+    assert supervisor.claim_blocking == [False] * 4, (
+        "every growth claim must be issued blocking=False so a lost race cannot wedge the loop"
     )
 
 
@@ -337,13 +338,12 @@ def test_acquire_worker_surfaces_cpu_slots_from_a_real_outcome_line(tmp_path, mo
 # verifies: AIRA-235 -- opportunistic growth sizes the new worker to the LARGEST
 # ready test that fits the measured headroom, and skips the tick when nothing fits.
 def test_opportunistic_growth_sizes_to_the_largest_fitting_test():
-    supervisor = _ready_supervisor(probe_script=[_ROOM], claim_script=["grant"], queued=0)
+    supervisor = _ready_supervisor(probe_script=[_ROOM], claim_script=["grant"] * 3, queued=0)
     supervisor.queue = ["small", "big", "mid"]
     supervisor.reservation_need = {"small": 8 << 20, "big": 40 << 20, "mid": 16 << 20}
     assert supervisor._maybe_grow_pool() is True
-    assert supervisor.claim_bytes == [40 << 20], (
-        "the new worker must be sized to the LARGEST ready test that fits the 64 MiB "
-        "headroom, not the run estimate or the smallest"
+    assert supervisor.claim_bytes == [40 << 20, 16 << 20, 8 << 20], (
+        "batch-grow must size workers largest-first from the single 64 MiB probe snapshot"
     )
 
 

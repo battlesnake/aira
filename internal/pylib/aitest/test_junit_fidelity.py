@@ -166,7 +166,7 @@ def _fresh_barrier(suite, name):
 def _run_suite(suite, barrier_dir, xml_path, extra_args, tmp_path, extra_env=None):
     pylib_dir = os.path.dirname(os.path.dirname(os.path.abspath(worker_module.__file__)))
     env = dict(os.environ)
-    env.pop("AIRA_AITEST_BATCH_MAX_TESTS", None)
+    env["AIRA_AITEST_BATCH_MAX_TESTS"] = "1"
     env.update(extra_env or {})
     env["PYTHONPATH"] = os.pathsep.join([pylib_dir, str(suite)])
     env["PYTHONDONTWRITEBYTECODE"] = "1"
