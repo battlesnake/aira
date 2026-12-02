@@ -399,7 +399,10 @@ func TestDiscoveredScopeFeedsReaperAndFlusher(t *testing.T) {
 
 	reaped := make(chan string, 1)
 	server.reapScope = func(ctx context.Context, view *store.Store) (int, error) {
-		reaped <- view.ProjectID()
+		select {
+		case reaped <- view.ProjectID():
+		default:
+		}
 		return 0, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
