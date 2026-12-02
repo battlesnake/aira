@@ -1723,7 +1723,8 @@ func (s *Server) readAdmitPeakStats(request admitRequest) (runner.PeakRSSStats, 
 	read := s.admitPeakHistory
 	if read == nil && s.db != nil {
 		read = func(readCtx context.Context, signature string) (runner.PeakRSSStats, error) {
-			return s.db.ConfinePeakHistoryForRepo(readCtx, request.repo, signature)
+			stats, _, err := s.db.ConfinePeakHistoryWithFallback(readCtx, request.repo, signature, request.commandKey)
+			return stats, err
 		}
 	}
 	if read == nil {

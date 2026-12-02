@@ -154,7 +154,7 @@ func verbAcceptsScopeDir(verb string) bool {
 		return false
 	}
 	switch verb {
-	case "worker-admit", "top", "drain", "drain-hold", "version", "--version", "-v", "help", "--help", "-h":
+	case "worker-admit", "worker-admit-broker", "top", "drain", "drain-hold", "version", "--version", "-v", "help", "--help", "-h":
 		return false
 	}
 	return true

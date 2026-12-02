@@ -418,3 +418,53 @@ func TestReDeclareCrashRestartFloodSkipsMaxWaiters(t *testing.T) {
 		t.Fatalf("all %d crash-restart survivors must establish, jobs=%d", n, jobs)
 	}
 }
+
+func TestReDeclareGateEstablishesAndReanchorsVRAM(t *testing.T) {
+	server := reDeclareTestServer()
+	frame1, err := encodeReDeclareFrame(reDeclareRecord{
+		ScopeID:   "gpu-child",
+		RAMBytes:  4 << 30,
+		CPUCores:  2,
+		VRAMBytes: 6 << 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, d1 := driveReDeclare(t, server, frame1)
+	readReDeclareAck(t, c1)
+
+	withReDeclareLease(t, server, "gpu-child", func(w *admitWaiter) {
+		if w.vram != 6<<30 {
+			t.Fatalf("established vram=%d, want 6 GiB", w.vram)
+		}
+	})
+	if got := reDeclareQueue(server).vramOutstanding; got != 6<<30 {
+		t.Fatalf("queue vramOutstanding=%d, want 6 GiB", got)
+	}
+
+	frame2, err := encodeReDeclareFrame(reDeclareRecord{
+		ScopeID:   "gpu-child",
+		RAMBytes:  4 << 30,
+		CPUCores:  2,
+		VRAMBytes: 8 << 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, d2 := driveReDeclare(t, server, frame2)
+	readReDeclareAck(t, c2)
+
+	withReDeclareLease(t, server, "gpu-child", func(w *admitWaiter) {
+		if w.vram != 8<<30 {
+			t.Fatalf("re-anchored vram=%d, want 8 GiB", w.vram)
+		}
+	})
+	if got := reDeclareQueue(server).vramOutstanding; got != 8<<30 {
+		t.Fatalf("queue vramOutstanding after reanchor=%d, want 8 GiB", got)
+	}
+
+	_ = c1.Close()
+	waitClosed(t, d1, "stale redeclare connection")
+	_ = c2.Close()
+	waitClosed(t, d2, "active redeclare connection")
+}

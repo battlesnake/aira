@@ -17,6 +17,7 @@ import (
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/runner"
+	"aira/internal/store"
 	"aira/internal/testdeadline"
 )
 
@@ -50,7 +51,7 @@ func tierDaemon(t *testing.T, sliceDir string) daemon.Paths {
 
 func storedSessionTiers(t *testing.T, paths daemon.Paths) map[string]string {
 	t.Helper()
-	conn, err := sql.Open("sqlite", paths.DBPath+"?mode=ro")
+	conn, err := sql.Open("sqlite", store.ConfineDBPathFor(paths.DBPath)+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}

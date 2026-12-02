@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"aira/internal/runner"
+	"aira/internal/store"
 )
 
 // AIRA-381. Session priority tiers (spec
@@ -140,10 +141,14 @@ func (s *Server) loadSessionTiers(ctx context.Context) {
 	}
 	table, err := sessionTiersFromRows(rows)
 	if err != nil {
+		confinePath := s.Paths.ConfineDBPath
+		if confinePath == "" {
+			confinePath = store.ConfineDBPathFor(s.Paths.DBPath)
+		}
 		log.Printf("aira daemon: session tiers: did not load (%v); unevaluated: ordered as no marks, every set refused. "+
 			"Remedy by hand, then restart the daemon: sqlite3 %s \"SELECT owner, tier FROM confine_session_tiers\" to see the rows, "+
 			"and \"DELETE FROM confine_session_tiers WHERE owner='<owner>'\" to remove a bad one (at most %d rows)",
-			err, s.Paths.DBPath, runner.ConfineSessionTierCap)
+			err, confinePath, runner.ConfineSessionTierCap)
 		return
 	}
 	s.tiers.Store(&table)

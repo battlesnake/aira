@@ -362,6 +362,13 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		}
 		return runWorkerAdmitCommand(context.Background(), options, stdin, stdout, stderr)
 	}
+	if verb == "worker-admit-broker" {
+		if jsonOutput {
+			_, _ = fmt.Fprintln(stderr, "E_CONFINE_ARGUMENT_INVALID: option --json is not valid for worker-admit-broker")
+			return codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")
+		}
+		return runWorkerAdmitBrokerCommand(context.Background(), options, stdin, stdout, stderr)
+	}
 	if verb == "confine-report" {
 		if jsonOutput {
 			_, _ = fmt.Fprintln(stderr, "E_CONFINE_ARGUMENT_INVALID: option --json is not valid for confine-report")
@@ -795,6 +802,9 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 	}
 	if verb == "worker-admit" {
 		return parseWorkerAdmitArgs(argv)
+	}
+	if verb == "worker-admit-broker" {
+		return parseWorkerAdmitBrokerArgs(argv)
 	}
 	if verb == "confine-report" {
 		return parseConfineReportArgs(argv)
@@ -1241,6 +1251,23 @@ func parseWorkerAdmitArgs(argv []string) ([]string, map[string]string, error) {
 		if _, present := options[required]; !present {
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is required for worker-admit", required)
 		}
+	}
+	return nil, options, nil
+}
+
+func parseWorkerAdmitBrokerArgs(argv []string) ([]string, map[string]string, error) {
+	options := map[string]string{}
+	valid := map[string]bool{"job-id": true, "outer-scope": true, "parent-scope-id": true}
+	for i := 0; i < len(argv); i++ {
+		name := strings.TrimPrefix(argv[i], "--")
+		if !valid[name] {
+			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s is not valid for worker-admit-broker", name)
+		}
+		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s requires a value", name)
+		}
+		i++
+		options[name] = argv[i]
 	}
 	return nil, options, nil
 }
@@ -2198,6 +2225,27 @@ func runWorkerAdmitCommand(ctx context.Context, options map[string]string, stdin
 	case <-signalCtx.Done():
 	}
 	_ = lease.Close()
+	return 0
+}
+
+func runWorkerAdmitBrokerCommand(ctx context.Context, options map[string]string, stdin io.Reader, stdout, stderr io.Writer) int {
+	paths, err := daemon.PathsFromEnv()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "E_CONFINE_UNAVAILABLE: daemon paths unavailable: %v\n", err)
+		return codes.ExitForCode("E_CONFINE_UNAVAILABLE")
+	}
+	signalCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	err = runner.RunWorkerAdmitBroker(signalCtx, runner.WorkerAdmitBrokerConfig{
+		SocketPath:    paths.SocketPath,
+		JobID:         options["job-id"],
+		OuterScope:    options["outer-scope"],
+		ParentScopeID: options["parent-scope-id"],
+	}, stdin, stdout)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "E_CONFINE_UNAVAILABLE: worker-admit-broker: %v\n", err)
+		return codes.ExitForCode("E_CONFINE_UNAVAILABLE")
+	}
 	return 0
 }
 

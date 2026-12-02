@@ -87,7 +87,7 @@ func socketList(t *testing.T, paths Paths) (core.Response, map[string]json.RawMe
 
 func storedTiers(t *testing.T, paths Paths) map[string]string {
 	t.Helper()
-	conn, err := sql.Open("sqlite", paths.DBPath+"?mode=ro")
+	conn, err := sql.Open("sqlite", store.ConfineDBPathFor(paths.DBPath)+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,17 +108,21 @@ func storedTiers(t *testing.T, paths Paths) map[string]string {
 	return marks
 }
 
-// seedTiers writes rows straight into a fresh state database (schema from OpenDB).
+// seedTiers writes rows straight into a fresh confine database (schema from OpenDB + lazy init).
 func seedTiers(t *testing.T, paths Paths, rows map[string]string) {
 	t.Helper()
 	db, err := store.OpenDB(paths.DBPath, paths.RegistryPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ConfineSessionTiers(context.Background()); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	conn, err := sql.Open("sqlite", paths.DBPath)
+	conn, err := sql.Open("sqlite", store.ConfineDBPathFor(paths.DBPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +232,7 @@ func TestSessionTiersT12bFailedLoadIsUnevaluated(t *testing.T) {
 				t.Fatalf("table published after a failed load: %v", *server.tiers.Load())
 			}
 			text := journal.String()
-			if !strings.Contains(text, "session tiers: did not load") || !strings.Contains(text, "sqlite3 "+paths.DBPath) ||
+			if !strings.Contains(text, "session tiers: did not load") || !strings.Contains(text, "sqlite3 "+store.ConfineDBPathFor(paths.DBPath)) ||
 				!strings.Contains(text, "DELETE FROM confine_session_tiers") {
 				t.Fatalf("journal does not name the cause and the remedy:\n%s", text)
 			}

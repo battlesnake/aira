@@ -641,12 +641,13 @@ func TestOOMSteerConfigFromEnv(t *testing.T) {
 	t.Setenv("AIRA_DAEMON_OOM_STEER_INTERVAL", "")
 	os.Unsetenv("AIRA_DAEMON_OOM_STEER_INTERVAL")
 	mode, interval, err := oomSteerConfigFromEnv()
-	if err != nil || mode != oomSteerOff || interval != defaultOOMSteerInterval {
-		t.Fatalf("unset = (%q, %s, %v), want (off, %s, nil)", mode, interval, err, defaultOOMSteerInterval)
+	if err != nil || mode != oomSteerEnforce || interval != defaultOOMSteerInterval {
+		t.Fatalf("unset = (%q, %s, %v), want (enforce, %s, nil)", mode, interval, err, defaultOOMSteerInterval)
 	}
 
-	// A malformed interval must NOT refuse to start a daemon that never asked for
-	// the subsystem: off is exactly today's behaviour, and it must stay reachable.
+	// A malformed interval must NOT refuse to start a daemon explicitly configured
+	// with OOM steering off.
+	t.Setenv("AIRA_DAEMON_OOM_STEER_MODE", "off")
 	t.Setenv("AIRA_DAEMON_OOM_STEER_INTERVAL", "not-a-duration")
 	if mode, _, err := oomSteerConfigFromEnv(); err != nil || mode != oomSteerOff {
 		t.Fatalf("off with a malformed interval = (%q, %v), want (off, nil)", mode, err)

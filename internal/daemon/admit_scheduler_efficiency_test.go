@@ -3,11 +3,13 @@ package daemon
 import (
 	"context"
 	"net"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"aira/internal/runner"
+	"aira/internal/store"
 )
 
 func TestTwoHorizonOvercommitAndBookingDecoupling(t *testing.T) {
@@ -284,5 +286,47 @@ func TestARDRFastNoneCommandKeyHasLiveLeaseAndKicks(t *testing.T) {
 	}
 	if !drainKick() {
 		t.Fatal("setSessionTier did not kick queue on tier change")
+	}
+}
+
+func TestResolveAdmitReserveCommandKeyColdStartFallback(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.OpenDB(filepath.Join(dir, "state.db"), filepath.Join(dir, "registry.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	repo := "0123456789abcdef"
+	peak := int64(2 << 30)
+	anon := int64(2 << 30)
+	for i := 0; i < 3; i++ {
+		if err := db.RecordConfinePeak(ctx, store.ResourcePeakObservation{
+			Kind:       store.ResourcePeakKindConfine,
+			Repo:       repo,
+			Signature:  "/wt/a/pytest\x00-k\x00test_one",
+			CommandKey: "pytest",
+			Peak:       &peak,
+			AnonPeak:   &anon,
+			At:         time.Now().UTC().Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	server := NewServer(Paths{})
+	server.db = db
+
+	req := admitRequest{
+		reserve:    1 << 30,
+		repo:       repo,
+		signature:  "/wt/b/pytest\x00-k\x00test_two",
+		commandKey: "pytest",
+	}
+	server.populateAdmitPeakStats(&req)
+	reserve, basis := server.resolveAdmitReserve(req, 64<<30)
+	if reserve <= 2<<30 {
+		t.Fatalf("cold-start fallback reserve=%d basis=%q, want > 2 GiB from commandKey history", reserve, basis)
 	}
 }

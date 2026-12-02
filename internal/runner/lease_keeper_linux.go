@@ -100,10 +100,15 @@ func newLeaseKeeper(conn net.Conn, req Request, grant runnerAdmitGrant, dial fun
 	if grant.Cpu > 0 {
 		cpuCores = uint32(grant.Cpu)
 	}
+	var vramBytes uint64
+	if req.VRAMBytes > 0 {
+		vramBytes = uint64(req.VRAMBytes)
+	}
 	frame, err := redeclare.EncodeFrame(redeclare.Record{
 		ScopeID:       req.ConfineScopeID, // VERBATIM: the daemon keys the lease on this string
 		RAMBytes:      uint64(grant.Reserve),
 		CPUCores:      cpuCores,
+		VRAMBytes:     vramBytes,
 		ParentScopeID: req.ParentScopeID,
 	})
 	if err != nil {

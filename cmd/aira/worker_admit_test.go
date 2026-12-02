@@ -74,3 +74,31 @@ func TestRunWorkerAdmitCommandRejectsEstimatedBytesAboveOnePiBCeiling(t *testing
 		t.Fatalf("stderr=%q, want a clear --estimated-bytes/1PiB client-argument message", stderr.String())
 	}
 }
+
+func TestWorkerAdmitBrokerCLIHandshakeAndOptionalFlags(t *testing.T) {
+	if _, options, err := parseWorkerAdmitBrokerArgs(nil); err != nil || len(options) != 0 {
+		t.Fatalf("parseWorkerAdmitBrokerArgs(nil) = (%v, %v), want no error", options, err)
+	}
+	if _, options, err := parseWorkerAdmitBrokerArgs([]string{"--job-id", "j1", "--outer-scope", "/outer", "--parent-scope-id", "p1"}); err != nil ||
+		options["job-id"] != "j1" || options["outer-scope"] != "/outer" || options["parent-scope-id"] != "p1" {
+		t.Fatalf("parseWorkerAdmitBrokerArgs optional flags = (%v, %v)", options, err)
+	}
+	if _, _, err := parseWorkerAdmitBrokerArgs([]string{"--bogus", "1"}); err == nil {
+		t.Fatal("parseWorkerAdmitBrokerArgs accepted unknown option")
+	}
+
+	var stdout, stderr bytes.Buffer
+	exit := runWithInputDispatcher(
+		[]string{"worker-admit-broker"},
+		&stdout,
+		&stderr,
+		strings.NewReader("{\"id\":\"1\",\"op\":\"shutdown\"}\n"),
+		nil,
+	)
+	if exit != 0 {
+		t.Fatalf("worker-admit-broker exit=%d stderr=%q stdout=%q", exit, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stdout.String(), `"op":"ready","version":1`) || !strings.Contains(stdout.String(), `"op":"shutdown","ok":true`) {
+		t.Fatalf("worker-admit-broker stdout=%q, want ready+shutdown frames", stdout.String())
+	}
+}

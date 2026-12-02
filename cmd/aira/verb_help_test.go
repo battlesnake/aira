@@ -251,7 +251,7 @@ func TestConfineHelpAmongLaunchArgumentsSaysNeverRan(t *testing.T) {
 // entry must not claim the verb is unknown: E_UNKNOWN_VERB is reserved for a
 // verb that does not exist (a script may use it to test existence).
 func TestHelpForAVerbWithoutAnEntryIsNotUnknown(t *testing.T) {
-	for _, verb := range []string{"top", "board", "tui", "skill", "mcp", "daemon", "version", "watch", "worker-admit", "confine-report", "drain-hold"} {
+	for _, verb := range []string{"top", "board", "tui", "skill", "mcp", "daemon", "version", "watch", "worker-admit", "worker-admit-broker", "confine-report", "drain-hold"} {
 		var stdout, stderr bytes.Buffer
 		exit := RunWithDispatcher([]string{"help", verb}, &stdout, &stderr, failDispatcher{t})
 		if exit != 2 || strings.Contains(stdout.String(), "E_UNKNOWN_VERB") || !strings.Contains(stdout.String(), "no help entry for") {

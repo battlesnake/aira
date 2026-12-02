@@ -1164,6 +1164,7 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 	request := admitRequest{
 		scopeID:       charge.ScopeID,
 		cpu:           charge.CPU,
+		vram:          charge.VRAM,
 		parentScopeID: charge.ParentScopeID,
 		conn:          conn,
 	}

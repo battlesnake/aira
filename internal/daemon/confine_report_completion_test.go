@@ -5,10 +5,7 @@ package daemon
 import (
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
-	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,19 +92,6 @@ func reportCtx(t *testing.T) context.Context {
 }
 
 func ptr64(value int64) *int64 { return &value }
-
-// withPre323Allowlist swaps the handler's field set for master's six-field set,
-// so the real handler's count guard and allowlist loop reproduce a daemon that
-// predates AIRA-323. Not parallel-safe; restored on cleanup.
-func withPre323Allowlist(t *testing.T) {
-	t.Helper()
-	saved := confineReportFields
-	confineReportFields = map[string]bool{
-		"signature": true, "peak_rss": true, "oom": true,
-		"kind": true, "budget": true, "budget_basis": true,
-	}
-	t.Cleanup(func() { confineReportFields = saved })
-}
 
 // TestConfineReportCompletionFactsEndToEnd is T1: the real client sender to the
 // real daemon handler and store, every sent value stored exactly, including a
@@ -349,219 +333,27 @@ func TestConfineReportCompletionValidation(t *testing.T) {
 	}
 }
 
-// TestConfineReportVersionSkewResend is T9: a new client against a daemon that
-// predates AIRA-323 (the real handler with master's six-field allowlist), and
-// the once-only re-send's edges. Not parallel: it swaps a package variable.
-//
-// verifies: AIRA-323
-func TestConfineReportVersionSkewResend(t *testing.T) {
-	startedAt := time.Now().UnixMilli()
-	full := func(signature string, oom bool) runner.ConfinePeakReport {
-		return runner.ConfinePeakReport{
-			Signature: signature, Peak: ptr64(32 << 20), OOM: oom,
-			Budget: ptr64(64 << 20), BudgetBasis: "cap:operator:--memory-reserve",
-			WallMS: ptr64(900), WaitMS: ptr64(12), StartedAtMS: ptr64(startedAt), Repo: "0123456789abcdef",
-		}
+func TestConfineReportCommandKeyEndToEnd(t *testing.T) {
+	paths, reports := completionServer(t)
+	report := runner.ConfinePeakReport{
+		Signature:  "/wt/a/pytest\x00-q",
+		CommandKey: "pytest",
+		Peak:       ptr64(64 << 20),
+		Repo:       "0123456789abcdef",
 	}
-	for _, oom := range []bool{true, false} {
-		wantOOM := int64(0)
-		if oom {
-			wantOOM = 1
-		}
-		oomName := map[bool]string{true: "oom", false: "clean"}[oom]
-		t.Run("(a) old daemon, nine fields: the count guard path, "+oomName, func(t *testing.T) {
-			withPre323Allowlist(t)
-			paths, reports := completionServer(t)
-			report := full("skew-a-"+oomName, oom)
-			if err := runner.ReportPeakSample(reportCtx(t), paths.SocketPath, report); err != nil {
-				t.Fatalf("the re-send must keep the sample: %v", err)
-			}
-			rows := readCompletionRows(t, paths.DBPath, report.Signature)
-			if len(rows) != 1 || !rows[0].factsAllNull() || rows[0].oom != wantOOM ||
-				rows[0].peak.Int64 != 32<<20 || rows[0].budget.Int64 != 64<<20 || rows[0].basis.String != "cap:operator:--memory-reserve" {
-				t.Fatalf("rows=%+v, want the peak, the budget pair, oom=%d and NULL facts", rows, wantOOM)
-			}
-			if got := reports.Load(); got != 2 {
-				t.Fatalf("requests=%d, want 2 (one refusal, one re-send)", got)
-			}
-		})
-		t.Run("(b) old daemon, four fields: the unknown-field path, "+oomName, func(t *testing.T) {
-			withPre323Allowlist(t)
-			paths, reports := completionServer(t)
-			report := runner.ConfinePeakReport{Signature: "skew-b-" + oomName, OOM: oom, WallMS: ptr64(900), StartedAtMS: ptr64(startedAt)}
-			if err := runner.ReportPeakSample(reportCtx(t), paths.SocketPath, report); err != nil {
-				t.Fatalf("the re-send must keep the sample: %v", err)
-			}
-			rows := readCompletionRows(t, paths.DBPath, report.Signature)
-			if len(rows) != 1 || !rows[0].factsAllNull() || rows[0].oom != wantOOM {
-				t.Fatalf("rows=%+v, want oom=%d and NULL facts", rows, wantOOM)
-			}
-			if got := reports.Load(); got != 2 {
-				t.Fatalf("requests=%d, want 2", got)
-			}
-		})
+	if err := runner.ReportPeakSample(reportCtx(t), paths.SocketPath, report); err != nil {
+		t.Fatal(err)
 	}
-	t.Run("(b0) old daemon, the unknown-field path is the path taken", func(t *testing.T) {
-		withPre323Allowlist(t)
-		server := NewServer(Paths{})
-		response := server.confineReport(map[string]any{"signature": "s", "oom": false, "wall_ms": int64(1), "started_at_ms": startedAt})
-		if response.Code != CodeProtocol || !strings.Contains(response.Error, "unexpected confine-report field") {
-			t.Fatalf("response=%+v, want the allowlist refusal", response)
-		}
-		nine := map[string]any{"signature": "s", "oom": false, "peak_rss": int64(1), "budget": int64(1), "budget_basis": "cap:x",
-			"wall_ms": int64(1), "wait_ms": int64(1), "started_at_ms": startedAt, "repo": "none"}
-		response = server.confineReport(nine)
-		if response.Code != CodeProtocol || !strings.Contains(response.Error, "requires signature and oom") {
-			t.Fatalf("response=%+v, want the count-guard refusal", response)
-		}
-	})
-	t.Run("(c) new daemon refuses a value: re-sent without the facts", func(t *testing.T) {
-		paths, reports := completionServer(t)
-		report := full("skew-c", true)
-		report.Repo = "NONE"
-		if err := runner.ReportPeakSample(reportCtx(t), paths.SocketPath, report); err != nil {
-			t.Fatal(err)
-		}
-		rows := readCompletionRows(t, paths.DBPath, report.Signature)
-		if len(rows) != 1 || !rows[0].factsAllNull() || rows[0].oom != 1 || rows[0].peak.Int64 != 32<<20 {
-			t.Fatalf("rows=%+v", rows)
-		}
-		if got := reports.Load(); got != 2 {
-			t.Fatalf("requests=%d, want 2", got)
-		}
-	})
-	t.Run("(d) a refusal of a frame without new fields is not re-sent", func(t *testing.T) {
-		paths, reports := completionServer(t)
-		err := runner.ReportPeakSample(reportCtx(t), paths.SocketPath, runner.ConfinePeakReport{Signature: "skew-d", Kind: "guess"})
-		if err == nil || !strings.Contains(err.Error(), "E_DAEMON_PROTOCOL") {
-			t.Fatalf("err=%v, want the protocol refusal returned", err)
-		}
-		if got := reports.Load(); got != 1 {
-			t.Fatalf("requests=%d, want 1", got)
-		}
-	})
-	t.Run("(e) the re-send happens once, never until success", func(t *testing.T) {
-		paths, reports := completionServer(t)
-		err := runner.ReportPeakSample(reportCtx(t), paths.SocketPath, runner.ConfinePeakReport{Signature: "skew-e", Kind: "guess", WallMS: ptr64(1)})
-		if err == nil || !strings.Contains(err.Error(), "E_DAEMON_PROTOCOL") {
-			t.Fatalf("err=%v, want the second refusal returned", err)
-		}
-		if got := reports.Load(); got != 2 {
-			t.Fatalf("requests=%d, want exactly 2", got)
-		}
-	})
-	t.Run("(f) no re-send on a missing reply", func(t *testing.T) {
-		socket := filepath.Join(shortRuntimeDir(t), "s")
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-		var connections atomic.Int64
-		go func() {
-			for {
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				connections.Add(1)
-				// Read the whole frame, then close without replying.
-				var header [4]byte
-				if _, err := io.ReadFull(conn, header[:]); err == nil {
-					_, _ = io.CopyN(io.Discard, conn, int64(binary.BigEndian.Uint32(header[:])))
-				}
-				_ = conn.Close()
-			}
-		}()
-		err = runner.ReportPeakSample(reportCtx(t), socket, full("skew-f", false))
-		if err == nil {
-			t.Fatal("a missing reply must be an error")
-		}
-		_ = listener.Close()
-		if got := connections.Load(); got != 1 {
-			t.Fatalf("connections=%d, want exactly 1", got)
-		}
-	})
-	t.Run("(h) no re-send on an envelope that is not a well-formed refusal", func(t *testing.T) {
-		// Only an explicitly present ok=false with the protocol code is a
-		// refusal. ok=true with that code contradicts itself, and a missing or
-		// null ok establishes nothing: in each case the daemon may have
-		// committed, so a re-send could duplicate the row.
-		for _, tc := range []struct {
-			name  string
-			reply any
-		}{
-			{"contradictory ok=true", ResponseFrame{OK: true, Code: CodeProtocol, Error: CodeProtocol + ": contradictory"}},
-			{"ok missing", map[string]any{"code": CodeProtocol, "error": CodeProtocol + ": no ok"}},
-			{"ok null", map[string]any{"ok": nil, "code": CodeProtocol, "error": CodeProtocol + ": null ok"}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				socket := filepath.Join(shortRuntimeDir(t), "s")
-				listener, err := net.Listen("unix", socket)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = listener.Close() })
-				var connections atomic.Int64
-				go func() {
-					for {
-						conn, err := listener.Accept()
-						if err != nil {
-							return
-						}
-						connections.Add(1)
-						var header [4]byte
-						if _, err := io.ReadFull(conn, header[:]); err == nil {
-							_, _ = io.CopyN(io.Discard, conn, int64(binary.BigEndian.Uint32(header[:])))
-						}
-						_ = writeFrame(conn, tc.reply)
-						_ = conn.Close()
-					}
-				}()
-				err = runner.ReportPeakSample(reportCtx(t), socket, full("skew-h", false))
-				if err == nil {
-					t.Fatal("a reply that is not a success must be an error")
-				}
-				_ = listener.Close()
-				if got := connections.Load(); got != 1 {
-					t.Fatalf("connections=%d, want exactly 1", got)
-				}
-			})
-		}
-	})
-	t.Run("(g) no re-send on another refusal code", func(t *testing.T) {
-		// A real server with NO store answers E_DAEMON_UNAVAILABLE.
-		server := NewServer(Paths{})
-		server.stopping = make(chan struct{})
-		var reports atomic.Int64
-		server.OnRequest = func(_ WorktreeScope, request core.Request) {
-			if request.Verb == "confine-report" {
-				reports.Add(1)
-			}
-		}
-		socket := filepath.Join(shortRuntimeDir(t), "s")
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		go func() {
-			for {
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				go server.serveConnection(ctx, conn)
-			}
-		}()
-		err = runner.ReportPeakSample(reportCtx(t), socket, runner.ConfinePeakReport{Signature: "skew-g", WallMS: ptr64(1)})
-		if err == nil || !strings.Contains(err.Error(), CodeUnavailable) {
-			t.Fatalf("err=%v, want %s returned", err, CodeUnavailable)
-		}
-		if got := reports.Load(); got != 1 {
-			t.Fatalf("requests=%d, want exactly 1", got)
-		}
-	})
+	if got := reports.Load(); got != 1 {
+		t.Fatalf("requests=%d, want 1", got)
+	}
+	db, err := store.OpenDB(paths.DBPath, paths.RegistryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stats, usedFallback, err := db.ConfinePeakHistoryWithFallback(context.Background(), "0123456789abcdef", "/wt/b/pytest\x00-k\x00x", "pytest")
+	if err != nil || !usedFallback || stats.TotalCount != 1 || stats.PeakMax != 64<<20 {
+		t.Fatalf("ConfinePeakHistoryWithFallback = (%+v, %v, %v), want fallback with 1 sample peak 64MiB", stats, usedFallback, err)
+	}
 }

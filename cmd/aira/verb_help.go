@@ -63,7 +63,7 @@ func (e *helpRequestError) otherArgumentsRefusal(verb string) string {
 // (the spec's list). `aira help <one of these>` must not say the verb is unknown.
 var verbsWithoutHelpEntry = map[string]bool{
 	"skill": true, "top": true, "board": true, "tui": true, "mcp": true, "daemon": true,
-	"version": true, "watch": true, "worker-admit": true, "confine-report": true, "drain-hold": true,
+	"version": true, "watch": true, "worker-admit": true, "worker-admit-broker": true, "confine-report": true, "drain-hold": true,
 }
 
 func verbExistsWithoutHelpEntry(verb string) bool {

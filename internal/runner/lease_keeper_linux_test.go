@@ -381,3 +381,38 @@ func TestLeaseKeeperDownDaemonRetriesThenReAnchors(t *testing.T) {
 		t.Fatalf("dials=%d, want 6 (5 refused + 1 grant); refused dials must not count toward maxNoAck", dials.Load())
 	}
 }
+
+func TestLeaseKeeperReDeclaresVRAMBytes(t *testing.T) {
+	got := make(chan redeclare.Record, 1)
+	dial := func(context.Context, string) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			rec, err := redeclare.DecodeFrame(s)
+			if err != nil {
+				return
+			}
+			got <- rec
+			_, _ = s.Write([]byte{redeclare.AckByte})
+			var one [1]byte
+			_, _ = s.Read(one[:])
+		}()
+		return c, nil
+	}
+	initialClient, initialServer := net.Pipe()
+	req := Request{ConfineScopeID: "aira.slice/aira-CONFINE-gpu.scope@session", VRAMBytes: 6 << 30}
+	grant := runnerAdmitGrant{State: "immediate", Reserve: 4 << 30, Cpu: 2, Basis: "pinned:client"}
+	k := newLeaseKeeper(initialClient, req, grant, dial, "/sock")
+	defer k.Close()
+
+	_ = initialServer.Close()
+
+	select {
+	case rec := <-got:
+		if rec.VRAMBytes != uint64(req.VRAMBytes) {
+			t.Fatalf("re-declared vram=%d, want %d", rec.VRAMBytes, req.VRAMBytes)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("keeper did not re-declare VRAMBytes after EOF")
+	}
+}
