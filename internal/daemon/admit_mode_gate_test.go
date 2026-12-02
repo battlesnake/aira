@@ -36,7 +36,7 @@ func buildS4Queue(server *Server, path string, now time.Time, heldReserves []int
 		seq++
 		waiters = append(waiters, &admitWaiter{
 			seq: seq, reserve: reserve, state: admitGranted, accounted: true,
-			grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Hour),
+			grantedCh: make(chan struct{}), grantedAt: now,
 		})
 		outstanding += reserve
 	}

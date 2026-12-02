@@ -36,12 +36,17 @@ func (s *Server) pushQueuedConfine(path, selector, callerOwner string, steal boo
 		return runner.ConfineFrontResult{}, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: confine-front requires one selector")
 	}
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
 		return runner.ConfineFrontResult{}, fmt.Errorf("%s: selector %q matched no queued confine job (nothing is waiting for admission)", runner.CodeConfineNotFound, selector)
 	}
 	queue.mu.Lock()
+	if len(queue.waiters) == 0 {
+		queue.mu.Unlock()
+		s.admitRegistryMu.Unlock()
+		return runner.ConfineFrontResult{}, fmt.Errorf("%s: selector %q matched no queued confine job (nothing is waiting for admission)", runner.CodeConfineNotFound, selector)
+	}
 	result, err := pushQueuedConfineLocked(queue, selector, callerOwner, steal)
 	queue.mu.Unlock()
 	s.admitRegistryMu.Unlock()
@@ -66,7 +71,7 @@ func confineFrontSelects(waiter *admitWaiter, selector string) bool {
 	if waiter.isSubReservation() {
 		return false
 	}
-	name, pid, _, _, ok := runner.ParseConfineScopeID(waiter.scopeID)
+	name, pid, _, ok := waiter.scopeMeta()
 	if !ok || runner.IsAitestWorkerScopeName(name) {
 		return false
 	}

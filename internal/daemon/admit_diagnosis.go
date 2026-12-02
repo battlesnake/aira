@@ -21,7 +21,6 @@ const (
 	admitBlockedRAM
 	admitBlockedCeilingCut
 	admitBlockedCPU
-	admitBlockedFastFloor
 	admitBlockedVRAM
 )
 
@@ -66,7 +65,6 @@ func admitBlockedTokens(blocked admitBlocked, heldByHead bool) []string {
 		{admitBlockedRAM, runner.ConfineBlockedRAM},
 		{admitBlockedCeilingCut, runner.ConfineBlockedCeilingCut},
 		{admitBlockedCPU, runner.ConfineBlockedCPU},
-		{admitBlockedFastFloor, runner.ConfineBlockedFastFloor},
 		{admitBlockedVRAM, runner.ConfineBlockedVRAM},
 	} {
 		if blocked&resource.bit != 0 {

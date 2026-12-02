@@ -41,9 +41,11 @@ func TestSingleCeilingRefusesWhenSumReserveExceedsCeiling(t *testing.T) {
 		server.admitReadMemory = func(string) (int64, int64, int64, bool, string) {
 			return 0, maximum, 0, true, ""
 		}
+		// Granted within the ramp window so its full booking counts in the
+		// two-horizon live+ramp term (exact ceiling boundary).
 		granted := &admitWaiter{
 			seq: 1, reserve: held, state: admitGranted, accounted: true,
-			grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Hour),
+			grantedCh: make(chan struct{}), grantedAt: now,
 		}
 		queued := &admitWaiter{
 			seq: 2, reserve: newcomer, state: admitQueued,
@@ -100,12 +102,12 @@ func TestDelegateScopesAdmitOnDeclaredReserveNotContainmentCap(t *testing.T) {
 		suiteA := &admitWaiter{
 			seq: 1, reserve: suiteReserve, scopeID: "CONFINE-suite-1-a@session-a",
 			state: admitGranted, accounted: true,
-			grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Hour),
+			grantedCh: make(chan struct{}), grantedAt: now,
 		}
 		suiteB := &admitWaiter{
 			seq: 2, reserve: suiteReserve, scopeID: "CONFINE-suite-2-b@session-b",
 			state: admitGranted, accounted: true,
-			grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Hour),
+			grantedCh: make(chan struct{}), grantedAt: now,
 		}
 		queued := &admitWaiter{
 			seq: 3, reserve: newcomerReserve, scopeID: "CONFINE-suite-3-c@session-c",

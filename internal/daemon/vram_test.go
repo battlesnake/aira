@@ -36,30 +36,24 @@ func TestParseNvidiaSmiMemory(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-268 — the DERIVED fit formula min(budget, free−headroom) −
-// outstanding, SIGNED. Each term is exercised so a mutation dropping any one reds.
 func TestVRAMAdmitAvailable(t *testing.T) {
 	G := vramTestGiB
 	cases := []struct {
-		name                                     string
-		budget, total, free, headroom, out, want int64
+		name                                           string
+		budget, total, free, headroom, out, ramp, want int64
 	}{
-		// GPU mostly free: the budget binds. min(14, 16-1=15→ capped by budget 14) - 0.
-		{"budget binds when the GPU is free", 14 * G, 16 * G, 16 * G, G, 0, 14 * G},
-		// Desktop hogging: only 3G free, so the physical floor binds, NOT the 14G budget.
-		{"physical-free floor binds when the desktop hogs VRAM", 14 * G, 16 * G, 3 * G, G, 0, 2 * G},
-		// The ledger term: 4G already granted → 14 - 4 = 10 available.
-		{"outstanding ledger is subtracted", 14 * G, 16 * G, 16 * G, G, 4 * G, 10 * G},
-		// Auto-detect (budget 0) uses the physical total as the budget.
-		{"auto-detect budget uses the total", 0, 16 * G, 16 * G, G, 0, 15 * G},
-		// Over-subscribed → SIGNED negative (the next admission waits), never clamped to 0.
-		{"signed negative when over-subscribed", 14 * G, 16 * G, 3 * G, G, 5 * G, -3 * G},
+		{"budget binds when the GPU is free", 14 * G, 16 * G, 16 * G, G, 0, 0, 14 * G},
+		{"physical-free floor binds when desktop hogs VRAM", 14 * G, 16 * G, 3 * G, G, 0, 0, 2 * G},
+		{"steady running job not double-counted against nvidia-smi free", 14 * G, 16 * G, 10 * G, G, 6 * G, 0, 8 * G},
+		{"ramping job deducted from free until ramp window expires", 14 * G, 16 * G, 15 * G, G, 8 * G, 8 * G, 6 * G},
+		{"auto-detect budget uses the total", 0, 16 * G, 16 * G, G, 0, 0, 15 * G},
+		{"signed negative when over-subscribed", 14 * G, 16 * G, 3 * G, G, 5 * G, 5 * G, -3 * G},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := vramAdmitAvailable(tc.budget, tc.total, tc.free, tc.headroom, tc.out); got != tc.want {
-				t.Fatalf("vramAdmitAvailable(budget=%d,total=%d,free=%d,headroom=%d,out=%d) = %d, want %d",
-					tc.budget, tc.total, tc.free, tc.headroom, tc.out, got, tc.want)
+			if got := vramAdmitAvailable(tc.budget, tc.total, tc.free, tc.headroom, tc.out, tc.ramp); got != tc.want {
+				t.Fatalf("vramAdmitAvailable(budget=%d,total=%d,free=%d,headroom=%d,out=%d,ramp=%d) = %d, want %d",
+					tc.budget, tc.total, tc.free, tc.headroom, tc.out, tc.ramp, got, tc.want)
 			}
 		})
 	}
@@ -123,25 +117,19 @@ func TestVRAMWaiterFitsLocked(t *testing.T) {
 		s.vramSnap.Store(&vramSnapshot{total: total, free: free, evaluated: evaluated, sampledAt: now.Add(-age)})
 		return s
 	}
-	// Budget 14G, GPU free (15G free): a 10G job fits (avail = min(14,14)-0 = 14).
-	if s := newServer(14*G, 16*G, 15*G, true, 0); !s.vramWaiterFitsLocked(10*G, 0) {
+	if s := newServer(14*G, 16*G, 15*G, true, 0); !s.vramWaiterFitsLocked(10*G, 0, 0) {
 		t.Fatal("a 10G job must fit when 14G is available")
 	}
-	// Desktop hogging (3G free): a 10G job is HELD (avail = min(14,2)-0 = 2).
-	if s := newServer(14*G, 16*G, 3*G, true, 0); s.vramWaiterFitsLocked(10*G, 0) {
+	if s := newServer(14*G, 16*G, 3*G, true, 0); s.vramWaiterFitsLocked(10*G, 0, 0) {
 		t.Fatal("a 10G job must be HELD when only 2G is physically free (the desktop hogs VRAM)")
 	}
-	// POST-RESTART FLOOR: the ledger is empty (outstanding 0) yet a big job is still
-	// HELD by the physical-free floor ALONE — the sole post-restart protection.
-	if s := newServer(14*G, 16*G, 3*G, true, 0); s.vramWaiterFitsLocked(10*G, 0) {
+	if s := newServer(14*G, 16*G, 3*G, true, 0); s.vramWaiterFitsLocked(10*G, 0, 0) {
 		t.Fatal("post-restart: with an empty ledger, the physical-free floor alone must hold a 10G job when 2G is free")
 	}
-	// Unevaluated ceiling → HOLD (never a fabricated fit).
-	if s := newServer(14*G, 16*G, 15*G, false, 0); s.vramWaiterFitsLocked(1*G, 0) {
+	if s := newServer(14*G, 16*G, 15*G, false, 0); s.vramWaiterFitsLocked(1*G, 0, 0) {
 		t.Fatal("an unevaluated ceiling must HOLD a vram job, never fabricate a fit")
 	}
-	// Stale snapshot → HOLD.
-	if s := newServer(14*G, 16*G, 15*G, true, time.Hour); s.vramWaiterFitsLocked(1*G, 0) {
+	if s := newServer(14*G, 16*G, 15*G, true, time.Hour); s.vramWaiterFitsLocked(1*G, 0, 0) {
 		t.Fatal("a stale snapshot must HOLD a vram job")
 	}
 }

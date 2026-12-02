@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"aira/internal/runner"
 
@@ -136,20 +137,41 @@ func (s *Server) cpuCoreCounter() func() int {
 	return runtime.NumCPU
 }
 
+var shimCPUCoresCache struct {
+	mu     sync.Mutex
+	cached bool
+	path   string
+	cores  int
+}
+
 // readShimCPUCores derives the container's physical CPU core ceiling in ci-shim
-// mode (AIRA-386 §5.3): min over ancestor cgroup v2 cpu.max finite quotas
-// (with cgroup v1 cpu.cfs_quota_us/cpu.cfs_period_us fallback), sched_getaffinity
-// CPU count, and runtime.NumCPU(), clamped >= 1. Read-only; no cpu.max is ever
-// written.
+// mode once per cgroup path and caches the result so the admission hot path
+// never re-walks /proc/self/cgroup or /sys/fs/cgroup.
 func (s *Server) readShimCPUCores() int {
-	return probeShimCPUCores(
+	path := s.shimBudget.CgroupPath
+	shimCPUCoresCache.mu.Lock()
+	if shimCPUCoresCache.cached && shimCPUCoresCache.path == path {
+		cores := shimCPUCoresCache.cores
+		shimCPUCoresCache.mu.Unlock()
+		return cores
+	}
+	shimCPUCoresCache.mu.Unlock()
+
+	cores := probeShimCPUCores(
 		"/sys/fs/cgroup",
 		[]string{"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"},
-		s.shimBudget.CgroupPath,
+		path,
 		"/proc/self/cgroup",
 		readProcessAffinityCores,
 		runtime.NumCPU(),
 	)
+
+	shimCPUCoresCache.mu.Lock()
+	shimCPUCoresCache.cached = true
+	shimCPUCoresCache.path = path
+	shimCPUCoresCache.cores = cores
+	shimCPUCoresCache.mu.Unlock()
+	return cores
 }
 
 func readProcessAffinityCores() (int, bool) {

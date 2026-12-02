@@ -96,7 +96,7 @@ func waiterTier(waiter *admitWaiter, tiers map[string]sessionTier) sessionTier {
 	if len(tiers) == 0 || waiter.isSubReservation() || waiter.scopeID == "" {
 		return tierMedium
 	}
-	_, _, _, owner, ok := runner.ParseConfineScopeID(waiter.scopeID)
+	_, _, owner, ok := waiter.scopeMeta()
 	if !ok || owner == "" {
 		return tierMedium
 	}
@@ -208,6 +208,7 @@ func (s *Server) setSessionTier(ctx context.Context, callerOwner string, args ma
 		return runner.ConfineSessionTierResult{}, fmt.Errorf("E_CONFINE_UNAVAILABLE: store session tiers: %v", err)
 	}
 	s.tiers.Store(&next)
+	s.kickAdmitQueue()
 	log.Printf("aira daemon: confine-session-tier: setter=%s session=%s tier=%s->%s", callerOwner, session, previous, tier)
 	return runner.ConfineSessionTierResult{Session: session, Tier: tier.String(), Previous: previous.String()}, nil
 }

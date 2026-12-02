@@ -55,12 +55,17 @@ func (s *Server) resizeRunningConfine(path, selector, rawReserve, callerOwner st
 	}
 	readUsage := s.scopeUsageReader()
 	s.admitRegistryMu.Lock()
-	queue := s.admitQueueForLocked(path)
+	queue := s.admitQueueEntryLocked(path)
 	if queue == nil {
 		s.admitRegistryMu.Unlock()
 		return runner.ConfineResizeResult{}, 0, fmt.Errorf("%s: selector %q matched no running confine job (the daemon holds no admission for this slice)", runner.CodeConfineNotFound, selector)
 	}
 	queue.mu.Lock()
+	if len(queue.waiters) == 0 {
+		queue.mu.Unlock()
+		s.admitRegistryMu.Unlock()
+		return runner.ConfineResizeResult{}, 0, fmt.Errorf("%s: selector %q matched no running confine job (the daemon holds no admission for this slice)", runner.CodeConfineNotFound, selector)
+	}
 	result, usage, err := resizeRunningConfineLocked(queue, selector, newReserve, callerOwner, steal, readUsage)
 	queue.mu.Unlock()
 	s.admitRegistryMu.Unlock()

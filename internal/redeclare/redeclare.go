@@ -68,19 +68,18 @@ const MaxBodyBytes = 64 << 10
 // frame-length/magic separation cannot silently drift.
 var Magic = [4]byte{'A', 'R', 'D', 'R'}
 
-// Record is the decoded re-declare frame — a pure wire projection. The ledger
-// meaning (daemon's redeclareCharge) is derived from it; nothing here is
-// interpreted as a policy.
+// Record is the decoded re-declare frame — a pure wire projection.
 type Record struct {
 	ScopeID       string
 	RAMBytes      uint64
 	CPUCores      uint32
 	ParentScopeID string
+	VRAMBytes     uint64
 }
 
-// EncodeFrame renders the frozen full frame (magic + frame_len + body). It
-// refuses to encode a record it would then refuse to decode, so the encoder and
-// the decoder share one structural contract.
+// EncodeFrame renders the full frame (magic + frame_len + body). When VRAMBytes
+// is zero the optional 8-byte vram_bytes suffix is omitted so golden v1 frames
+// remain byte-identical; non-zero VRAMBytes appends an 8-byte big-endian u64.
 func EncodeFrame(rec Record) ([]byte, error) {
 	if rec.ScopeID == "" {
 		return nil, fmt.Errorf("%s: re-declare scope_id is empty", CodeProtocol)
@@ -91,9 +90,15 @@ func EncodeFrame(rec Record) ([]byte, error) {
 	if rec.RAMBytes > math.MaxInt64 {
 		return nil, fmt.Errorf("%s: re-declare ram_bytes %d exceeds the int64 ledger range", CodeProtocol, rec.RAMBytes)
 	}
+	if rec.VRAMBytes > math.MaxInt64 {
+		return nil, fmt.Errorf("%s: re-declare vram_bytes %d exceeds the int64 ledger range", CodeProtocol, rec.VRAMBytes)
+	}
 	scope := []byte(rec.ScopeID)
 	parent := []byte(rec.ParentScopeID)
 	bodyLen := 4 + len(scope) + 8 + 4 + 4 + len(parent)
+	if rec.VRAMBytes > 0 {
+		bodyLen += 8
+	}
 	if bodyLen > MaxBodyBytes {
 		return nil, fmt.Errorf("%s: re-declare frame body %d exceeds %d", CodeProtocol, bodyLen, MaxBodyBytes)
 	}
@@ -106,6 +111,9 @@ func EncodeFrame(rec Record) ([]byte, error) {
 	buf = binary.BigEndian.AppendUint32(buf, rec.CPUCores)
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(parent)))
 	buf = append(buf, parent...)
+	if rec.VRAMBytes > 0 {
+		buf = binary.BigEndian.AppendUint64(buf, rec.VRAMBytes)
+	}
 	return buf, nil
 }
 
@@ -161,7 +169,16 @@ func DecodeFrame(r io.Reader) (Record, error) {
 	if !utf8.Valid(parent) {
 		return Record{}, fmt.Errorf("%s: re-declare parent_scope_id is not valid utf8", CodeProtocol)
 	}
-	if len(cur) != 0 {
+	var vram uint64
+	if len(cur) == 8 {
+		vram, cur, err = takeU64(cur, "vram_bytes")
+		if err != nil {
+			return Record{}, err
+		}
+		if vram > math.MaxInt64 {
+			return Record{}, fmt.Errorf("%s: re-declare vram_bytes %d exceeds the int64 ledger range", CodeProtocol, vram)
+		}
+	} else if len(cur) != 0 {
 		return Record{}, fmt.Errorf("%s: re-declare frame has %d trailing bytes", CodeProtocol, len(cur))
 	}
 	return Record{
@@ -169,6 +186,7 @@ func DecodeFrame(r io.Reader) (Record, error) {
 		RAMBytes:      ram,
 		CPUCores:      cpu,
 		ParentScopeID: string(parent),
+		VRAMBytes:     vram,
 	}, nil
 }
 

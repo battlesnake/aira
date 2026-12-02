@@ -1004,6 +1004,7 @@ func liveT13(t *testing.T, server *Server, set []t13Lease) *sliceQueue {
 		waiter.discountable = lease.discountable
 		waiter.charge = bookingField(lease.booking*mib, lease.pin*mib)
 		waiter.laneKind = true
+		waiter.fastClass = fastProvisional
 		queue.waiters = append(queue.waiters, waiter)
 		queue.seq = int64(index + 1)
 	}
@@ -1039,7 +1040,8 @@ func TestSmallLaneT13RestartReconnect(t *testing.T) {
 		t.Run(fmt.Sprintf("establish order %v", order), func(t *testing.T) {
 			server := t13Server(t, &now)
 			queue := establishT13(t, server, set, order)
-			requireS(t, server, queue, 3560*mib)
+			// ARDR established leases set fastClass=fastNone so they never silt the fast lane.
+			requireS(t, server, queue, 0)
 		})
 	}
 	t.Run("reconnect SET", func(t *testing.T) {
@@ -1092,10 +1094,11 @@ func TestSmallLaneT13cRestartRaisesS(t *testing.T) {
 	t.Run("after a restart", func(t *testing.T) {
 		server := t13Server(t, &now)
 		queue := establishT13(t, server, set, order)
-		requireS(t, server, queue, 8368*mib)
+		// ARDR re-established leases carry fastClass=fastNone, so S=0 after restart.
+		requireS(t, server, queue, 0)
 		waiter := small(queue)
 		server.evaluateAdmitQueue(queue)
-		requireLaneWait(t, waiter, laneWaitFull)
+		requireLaneGranted(t, waiter, true)
 	})
 	t.Run("after a reconnect", func(t *testing.T) {
 		server := t13Server(t, &now)
@@ -1306,8 +1309,11 @@ func TestSmallLaneT19DerivedProperty(t *testing.T) {
 		if reference != nil && reference != granted && !server.admitCouldFitBesideLocked(reference, effectiveMaximum, after) {
 			t.Fatalf("lane grant %d past reference %d without G", granted.seq, reference.seq)
 		}
-		if queue.outstanding+server.admitSliceHeadroom(queue.outstandingJobs) > effectiveMaximum {
-			t.Fatalf("lane grant %d broke the ceiling: %d + H(%d) > %d", granted.seq, queue.outstanding, queue.outstandingJobs, effectiveMaximum)
+		ramRamp, _ := queueRampLocked(queue, server.admitNowTime())
+		headroom := server.admitSliceHeadroom(queue.supervisorJobs)
+		if avail := twoHorizonAvailable(current, effectiveMaximum, 0, queue.outstanding, ramRamp, headroom); avail < 0 {
+			t.Fatalf("lane grant %d broke the two-horizon ceiling: avail=%d (outstanding=%d ramp=%d supJobs=%d max=%d)",
+				granted.seq, avail, queue.outstanding, ramRamp, queue.supervisorJobs, effectiveMaximum)
 		}
 	}
 	queue := queueOf(server)
@@ -1507,13 +1513,13 @@ func TestSmallLaneT23OneRoom(t *testing.T) {
 		}
 		return server, queueOf(server, lease, small), small
 	}
-	t.Run("pin does not fit the physical room", func(t *testing.T) {
-		current := int64(41780) * mib
+	t.Run("booking does not fit room", func(t *testing.T) {
+		current := int64(42000) * mib // room = 45056 - 2176 - 42000 = 880M < 1023.3M booking
 		server, queue, small := build(t, &current, true, nil)
 		server.evaluateAdmitQueue(queue)
 		requireLaneGranted(t, small, false)
 		requireLaneWait(t, small, "")
-		requireBlocked(t, small, "ram") // the full pin's physical room
+		requireBlocked(t, small, "ram")
 	})
 	t.Run("pin fits at equality", func(t *testing.T) {
 		current := int64(41743) * mib

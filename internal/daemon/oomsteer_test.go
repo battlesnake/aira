@@ -327,20 +327,10 @@ func TestOOMSteerNeverGoesBelowTheClassBaseline(t *testing.T) {
 // double-book guard, and it is the finding AIRA-29's own build review made in
 // the opposite direction.
 //
-// A --delegate-ram suite's own waiter charges only its own (ordinary)
-// parent-scope reserve; its per-worker sub-reservations carry the real bytes.
-// The parent's memory.current is HIERARCHICAL and already includes every byte
-// they allocated. Comparing 30 GiB of hierarchical usage against that small
-// parent reserve would mark the most compliant job on the machine as the
-// offender — on EVERY full slice, which is exactly when getting it wrong costs a kill.
-//
-// The promise is SCOPED to sub-reservation children: the parent is spared only
-// because those children are separate waiters whose reserves are summed into its
-// budget (admitScopeBudgets). Under declared-only accounting an aitest outer
-// scope that books only its small parent reserve and registers no
-// sub-reservation children is NOT excluded — its live usage above that reserve reads
-// as an under-declaration, exactly as the signal now intends.
-func TestOOMSteerDoesNotSteerAnAitestParentWhoseChildrenHoldTheCharge(t *testing.T) {
+// Under S2a sibling worker scopes live directly under the slice (not nested
+// under the parent), so admitScopeBudgets reports the parent's own booking
+// without folding sibling worker sub-reservations into it.
+func TestOOMSteerBudgetsDoNotFoldSiblingSubReservationsIntoParent(t *testing.T) {
 	server := NewServer(Paths{})
 	queue := &sliceQueue{path: "/slice", server: server}
 	queue.waiters = []*admitWaiter{
@@ -351,21 +341,40 @@ func TestOOMSteerDoesNotSteerAnAitestParentWhoseChildrenHoldTheCharge(t *testing
 	registerAdmitQueue(server, queue)
 
 	budgets := server.admitScopeBudgets("/slice")
-	want := int64(512<<20) + int64(32<<30)
-	if budgets[steerDelegateScope] != want {
-		t.Fatalf("budget = %d, want %d (the parent's own overhead plus both sub-reservations)", budgets[steerDelegateScope], want)
+	if budgets[steerDelegateScope] != 512<<20 {
+		t.Fatalf("budget = %d, want %d (parent's own booking without dead S2a child fold)", budgets[steerDelegateScope], 512<<20)
 	}
+	if len(budgets) != 1 {
+		t.Fatalf("len(budgets) = %d, want 1", len(budgets))
+	}
+}
 
+func TestOOMSteerShortCircuitsBeforeBudgetsWhenNotFullAndUnsteered(t *testing.T) {
 	h := newSteerHarness()
-	h.slicePath = "/slice"
-	h.atPercent(95)
-	h.budgets = budgets
-	h.rss[h.scopeDir(steerDelegateScope)] = 30 << 30
+	h.atPercent(50) // well below 90% enterPct
+	deps := h.deps()
+	budgetsCalls := 0
+	deps.budgets = func(string) map[string]int64 {
+		budgetsCalls++
+		return h.budgets
+	}
 	state := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &state, deps)
+	if budgetsCalls != 0 {
+		t.Fatalf("budgets called %d times on idle non-full slice with no active raises, want 0", budgetsCalls)
+	}
+}
 
-	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
-
-	h.assertWrites(t, "a compliant suite whose children hold the charge")
+func TestParseScopeMemoryAnonIgnoresFileCache(t *testing.T) {
+	stat := []byte("anon 104857600\nfile 2147483648\nshmem 10485760\nslab_reclaimable 52428800\nslab_unreclaimable 5242880\n")
+	got, ok := parseScopeMemoryAnon(stat)
+	want := int64(104857600 + 10485760 + 5242880)
+	if !ok || got != want {
+		t.Fatalf("parseScopeMemoryAnon = (%d, %v), want (%d, true)", got, ok, want)
+	}
+	if _, ok := parseScopeMemoryAnon([]byte("file 1024\n")); ok {
+		t.Fatal("parseScopeMemoryAnon must return ok=false when anon line is absent")
+	}
 }
 
 // TestAdmitScopeBudgetsCountsOnlyWhatItCanEstablish covers the populations the
