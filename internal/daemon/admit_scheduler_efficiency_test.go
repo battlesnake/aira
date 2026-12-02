@@ -415,22 +415,36 @@ func TestTwoHorizonBoundaryLiveAnon58Bookings55Ceiling62(t *testing.T) {
 	s := cpuLedgerServer(&now, 4)
 	s.admitSliceHeadroomBase = 2 * G
 	s.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 58 * G, 64 * G, 0, true, "" }
-	// steady=55G bursting to liveAnon=58G (headroom=2G -> ceiling=62G).
-	steady := &admitWaiter{seq: 1, reserve: 55 * G, cpu: 1, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Minute)}
-	w1 := &admitWaiter{seq: 2, reserve: 3 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
-	w2 := &admitWaiter{seq: 3, reserve: 3 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
-	q := &sliceQueue{path: "/slice", server: s, waiters: []*admitWaiter{steady, w1, w2}}
+	// steady=50G + idle=5G (=55G) bursting to liveAnon=58G (headroom=2G -> ceiling=62G).
+	idle := &admitWaiter{seq: 1, reserve: 5 * G, cpu: 1, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Minute)}
+	steady := &admitWaiter{seq: 2, reserve: 50 * G, cpu: 1, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now.Add(-time.Minute)}
+	w1 := &admitWaiter{seq: 3, reserve: 3 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	w2 := &admitWaiter{seq: 4, reserve: 3 * G, cpu: 1, state: admitQueued, grantedCh: make(chan struct{}), enqueued: now}
+	q := &sliceQueue{path: "/slice", server: s, waiters: []*admitWaiter{idle, steady, w1, w2}}
 	q.outstanding, q.cpuOutstanding, q.vramOutstanding, q.outstandingJobs = rederiveLedgerLocked(q)
+	s.admitQueue = q
 
 	// Pass 1: w1 (3G) fits (58 + 3 = 61 <= 62), w2 (3G) must queue (61 + 3 = 64 > 62).
 	s.evaluateAdmitQueue(q)
 	if w1.state != admitGranted || w2.state != admitQueued {
 		t.Fatalf("same-pass boundary double-spend: w1=%v w2=%v, want only w1 granted", w1.state, w2.state)
 	}
+	// workerAdmitSnapshot must agree with claim (1 GiB available, not 4 GiB).
+	if snap := s.workerAdmitSnapshot("/slice", 58*G, 64*G, 0); snap.AvailableBytes != G {
+		t.Fatalf("workerAdmitSnapshot AvailableBytes = %d, want 1 GiB", snap.AvailableBytes)
+	}
 	// Pass 2 before w1 allocates: liveAnon still 58G, totalBookings=58G, priorRamp=3G -> w2 MUST stay queued.
 	s.evaluateAdmitQueue(q)
 	if w2.state != admitQueued {
 		t.Fatalf("next-pass boundary double-spend: w2=%v, want queued while w1 still unallocated", w2.state)
+	}
+	// Release the older 5G idle lease while liveAnon remains 58G -> w1's unallocated 3G floor must NOT drop.
+	q.mu.Lock()
+	releaseAdmitWaiterLocked(q, idle)
+	q.mu.Unlock()
+	s.evaluateAdmitQueue(q)
+	if w2.state != admitQueued {
+		t.Fatalf("older idle release erased w1 ramp floor: w2=%v, want queued", w2.state)
 	}
 }
 
@@ -438,6 +452,7 @@ func TestEstablishedARDRGPUWaiterProtectsVRAMAndEjectHandlesPendingScope(t *test
 	const G = int64(1) << 30
 	now := time.Unix(780_000, 0)
 	s := cpuLedgerServer(&now, 4)
+	s.admitManualEvaluation = true
 	s.vramHeadroom = G
 	s.vramBudgetBytes = 16 * G
 	s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: 10 * G, evaluated: true, sampledAt: now}) // 6G external
@@ -464,6 +479,18 @@ func TestEstablishedARDRGPUWaiterProtectsVRAMAndEjectHandlesPendingScope(t *test
 	s.evaluateAdmitQueue(q)
 	if j2.state != admitQueued {
 		t.Fatalf("ARDR GPU lease lost VRAM protection past vramRampWindow: j2=%v", j2.state)
+	}
+
+	// Multiple cold ARDR GPU leases initializing on first VRAM sample get distinct non-overlapping floors.
+	qCold := &sliceQueue{path: "/cold", server: s}
+	cA := &admitWaiter{seq: 10, reserve: 1 << 20, cpu: 1, vram: 4 * G, vramConservative: true, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now}
+	cB := &admitWaiter{seq: 11, reserve: 1 << 20, cpu: 1, vram: 4 * G, vramConservative: true, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), grantedAt: now}
+	qCold.waiters = []*admitWaiter{cA, cB}
+	qCold.mu.Lock()
+	_, _, _, vramRamp := s.effectiveRampLocked(qCold, now, 0)
+	qCold.mu.Unlock()
+	if cA.vramGrantFloor != 6*G || cB.vramGrantFloor != 10*G || vramRamp != 8*G {
+		t.Fatalf("cold ARDR floors=(%d, %d) ramp=%d, want (6G, 10G, 8G)", cA.vramGrantFloor, cB.vramGrantFloor, vramRamp)
 	}
 
 	// Concurrent beginEject must not nil-deref a pending cold scopeEntry (view == nil).

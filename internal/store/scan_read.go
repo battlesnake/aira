@@ -108,8 +108,10 @@ func stableReadFile(path string) ([]byte, scanReadOutcome, error) {
 	return nil, scanReadInconclusive, nil
 }
 
+var errNotRegularScanFile = errors.New("scan read: not a regular file")
+
 func readScanFileOnce(path string) ([]byte, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -119,5 +121,12 @@ func readScanFileOnce(path string) ([]byte, error) {
 		return nil, errors.New("scan read: could not create file handle")
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegularScanFile
+	}
 	return io.ReadAll(file)
 }

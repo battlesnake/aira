@@ -919,83 +919,61 @@ func migrateLegacyConfineTables(ctx context.Context, stateConn *sql.Conn, ownerD
 	return nil
 }
 
-type legacyPeakRowKey struct {
-	kind      string
-	repo      string
-	signature string
-	at        string
-	peakRSS   sql.NullInt64
-	oom       int64
-}
-
-func sqlValueString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case []byte:
-		return string(x)
-	case nil:
-		return ""
-	default:
-		return fmt.Sprint(x)
-	}
-}
-
-func sqlValueNullInt64(v any) sql.NullInt64 {
-	switch x := v.(type) {
-	case int64:
-		return sql.NullInt64{Int64: x, Valid: true}
-	case int:
-		return sql.NullInt64{Int64: int64(x), Valid: true}
-	case nil:
-		return sql.NullInt64{}
-	default:
-		n, err := strconv.ParseInt(fmt.Sprint(x), 10, 64)
-		if err != nil {
-			return sql.NullInt64{}
+func canonicalPeakTuple(vals []any) string {
+	var b strings.Builder
+	for i, v := range vals {
+		if i > 0 {
+			b.WriteByte('\x00')
 		}
-		return sql.NullInt64{Int64: n, Valid: true}
+		switch x := v.(type) {
+		case nil:
+			b.WriteString("N:")
+		case int64:
+			b.WriteString("I:")
+			b.WriteString(strconv.FormatInt(x, 10))
+		case float64:
+			b.WriteString("F:")
+			b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		case string:
+			b.WriteString("S:")
+			b.WriteString(strconv.Itoa(len(x)))
+			b.WriteByte(':')
+			b.WriteString(x)
+		case []byte:
+			b.WriteString("B:")
+			b.WriteString(strconv.Itoa(len(x)))
+			b.WriteByte(':')
+			b.Write(x)
+		default:
+			s := fmt.Sprint(x)
+			b.WriteString("O:")
+			b.WriteString(strconv.Itoa(len(s)))
+			b.WriteByte(':')
+			b.WriteString(s)
+		}
 	}
+	return b.String()
 }
 
-func loadLegacyPeakRowCounts(ctx context.Context, dstConn *sql.Conn) (map[legacyPeakRowKey]int, error) {
-	rows, err := dstConn.QueryContext(ctx, `SELECT COALESCE(kind,'confine'), COALESCE(repo,''), signature, at, peak_rss, oom FROM confine_peak_history`)
+func loadLegacyPeakRowCounts(ctx context.Context, dstConn *sql.Conn, colList string, colCount int) (map[string]int, error) {
+	rows, err := dstConn.QueryContext(ctx, `SELECT `+colList+` FROM confine_peak_history`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	counts := map[legacyPeakRowKey]int{}
+	counts := map[string]int{}
+	vals := make([]any, colCount)
+	ptrs := make([]any, colCount)
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
 	for rows.Next() {
-		var k legacyPeakRowKey
-		if err := rows.Scan(&k.kind, &k.repo, &k.signature, &k.at, &k.peakRSS, &k.oom); err != nil {
+		if err := rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
-		counts[k]++
+		counts[canonicalPeakTuple(vals)]++
 	}
 	return counts, rows.Err()
-}
-
-func peakKeyFromRow(common []string, vals []any) legacyPeakRowKey {
-	k := legacyPeakRowKey{kind: "confine"}
-	for i, col := range common {
-		switch col {
-		case "kind":
-			if s := sqlValueString(vals[i]); s != "" {
-				k.kind = s
-			}
-		case "repo":
-			k.repo = sqlValueString(vals[i])
-		case "signature":
-			k.signature = sqlValueString(vals[i])
-		case "at":
-			k.at = sqlValueString(vals[i])
-		case "peak_rss":
-			k.peakRSS = sqlValueNullInt64(vals[i])
-		case "oom":
-			k.oom = sqlValueNullInt64(vals[i]).Int64
-		}
-	}
-	return k
 }
 
 func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, table string) error {
@@ -1020,14 +998,14 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 	if len(common) == 0 {
 		return nil
 	}
-	var dstPeakCounts map[legacyPeakRowKey]int
+	colList := strings.Join(common, ", ")
+	var dstPeakCounts map[string]int
 	if table == "confine_peak_history" {
-		dstPeakCounts, err = loadLegacyPeakRowCounts(ctx, dstConn)
+		dstPeakCounts, err = loadLegacyPeakRowCounts(ctx, dstConn, colList, len(common))
 		if err != nil {
 			return err
 		}
 	}
-	colList := strings.Join(common, ", ")
 	rows, err := srcConn.QueryContext(ctx, `SELECT `+colList+` FROM `+table)
 	if err != nil {
 		return err
@@ -1056,7 +1034,7 @@ func copyLegacyConfineTable(ctx context.Context, srcConn, dstConn *sql.Conn, tab
 			return err
 		}
 		if table == "confine_peak_history" {
-			k := peakKeyFromRow(common, vals)
+			k := canonicalPeakTuple(vals)
 			if dstPeakCounts[k] > 0 {
 				dstPeakCounts[k]--
 				skipped++

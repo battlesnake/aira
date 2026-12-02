@@ -574,7 +574,11 @@ func readRegularFile(path, notRegular string) ([]byte, scanReadOutcome, error) {
 	if !info.Mode().IsRegular() {
 		return nil, scanReadStable, errors.New(notRegular)
 	}
-	return stableReadFile(path)
+	data, outcome, err := stableReadFile(path)
+	if errors.Is(err, errNotRegularScanFile) {
+		return nil, scanReadStable, errors.New(notRegular)
+	}
+	return data, outcome, err
 }
 
 func matchesTerms(record TicketRecord, terms []queryTerm) bool {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"aira/internal/domain"
+	"golang.org/x/sys/unix"
 )
 
 func TestSchemaVersionFastPathAndConfineDBSplit(t *testing.T) {
@@ -374,7 +375,7 @@ func TestPartialConfineMergeAndV1CounterRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := confineConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef')`); err != nil {
+	if _, err := confineConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo,wall_ms) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef',1000)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := confineConn.Exec(`PRAGMA user_version = 1`); err != nil {
@@ -400,7 +401,7 @@ func TestPartialConfineMergeAndV1CounterRepair(t *testing.T) {
 	if _, err := stateConn.Exec(`INSERT INTO rants(project_id,id,body,actor,received_at,seq) VALUES('p1','RANT-7','unseeded','a','2026-01-01T00:00:00Z',7)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stateConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef'),('sig-old',104857600,0,'2026-01-01T00:00:00Z','0123456789abcdef')`); err != nil {
+	if _, err := stateConn.Exec(`INSERT INTO confine_peak_history(signature,peak_rss,oom,at,repo,wall_ms) VALUES('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef',1000),('sig-new',209715200,0,'2026-02-01T00:00:00Z','0123456789abcdef',9000),('sig-old',104857600,0,'2026-01-01T00:00:00Z','0123456789abcdef',500)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := stateConn.Exec(`PRAGMA user_version = 1`); err != nil {
@@ -420,11 +421,20 @@ func TestPartialConfineMergeAndV1CounterRepair(t *testing.T) {
 		t.Fatalf("sig-old lost during partial merge: stats=%+v err=%v", oldStats, err)
 	}
 	newStats, err := db.ConfinePeakHistoryForRepo(ctx, "0123456789abcdef", "sig-new")
-	if err != nil || newStats.TotalCount != 1 || newStats.PeakMax != 209715200 {
-		t.Fatalf("sig-new duplicated or lost during merge: stats=%+v err=%v", newStats, err)
+	if err != nil || newStats.TotalCount != 2 || newStats.PeakMax != 209715200 {
+		t.Fatalf("sig-new distinct wall_ms rows dropped or duplicated during merge: stats=%+v err=%v", newStats, err)
 	}
 	var nextNum, nextSeq int64
 	if err := db.db.QueryRow(`SELECT next_number, next_seq FROM project_counters WHERE project_id='p1' AND kind='rant'`).Scan(&nextNum, &nextSeq); err != nil || nextNum != 8 || nextSeq != 8 {
 		t.Fatalf("v1 counter repair = (%d, %d, %v), want (8, 8)", nextNum, nextSeq, err)
+	}
+
+	// Non-blocking FIFO check in readRegularTicket.
+	fifoPath := filepath.Join(base, "test.fifo")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readRegularTicket(fifoPath); err == nil {
+		t.Fatal("readRegularTicket unexpectedly succeeded on FIFO")
 	}
 }

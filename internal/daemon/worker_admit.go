@@ -234,7 +234,8 @@ func (s *Server) workerAdmitSnapshot(path string, current, maximum, reclaimable 
 			Detail: "restart freeze: available is transiently unestablished",
 		}
 	}
-	var outstanding, ramRamp, cpuOutstanding int64
+	liveAnon := subtractFloor(current, reclaimable)
+	var outstanding, unallocatedRAM, uncertainRAM, fixtureRAM, cpuOutstanding int64
 	supervisorJobs := 0
 	s.admitRegistryMu.Lock()
 	queue := s.admitQueueEntryLocked(path)
@@ -243,7 +244,7 @@ func (s *Server) workerAdmitSnapshot(path string, current, maximum, reclaimable 
 		queue.mu.Lock()
 		if len(queue.waiters) != 0 {
 			outstanding, cpuOutstanding, supervisorJobs = queue.outstanding, queue.cpuOutstanding, queue.supervisorJobs
-			ramRamp, _ = queueRampLocked(queue, now)
+			unallocatedRAM, uncertainRAM, fixtureRAM, _ = s.effectiveRampLocked(queue, now, liveAnon)
 		}
 		queue.mu.Unlock()
 	}
@@ -257,7 +258,7 @@ func (s *Server) workerAdmitSnapshot(path string, current, maximum, reclaimable 
 		available = ledgerAvailable(effectiveMaximum, outstanding, headroom)
 	} else {
 		effectiveMaximum = s.admitEffectiveMaximum(path, maximum)
-		available = twoHorizonAvailable(current, effectiveMaximum, reclaimable, outstanding, ramRamp, headroom)
+		available = twoHorizonFitAvailable(current, effectiveMaximum, reclaimable, outstanding, outstanding, unallocatedRAM, uncertainRAM, fixtureRAM, headroom)
 	}
 	return WorkerAdmitResponse{
 		State: runner.WorkerAdmitStateDenied, Class: runner.WorkerAdmitClassContended,
