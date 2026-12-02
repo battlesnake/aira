@@ -779,7 +779,14 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	if request.DelegateRAM && signature != "" {
 		signature = AitestParentSignaturePrefix + signature
 	}
+	commandKey := strings.TrimSpace(request.CommandKey)
+	if commandKey == "" {
+		commandKey = NormalizedResourceCommandKey(request.Argv, request.Label, request.DelegateRAM)
+	} else if request.DelegateRAM && !strings.HasPrefix(commandKey, AitestParentSignaturePrefix) {
+		commandKey = AitestParentSignaturePrefix + commandKey
+	}
 	request.ResourceSignature = signature
+	request.CommandKey = commandKey
 	request.MemoryReserve = reserve
 	request.MemoryReservePinned = pinned
 	// AIRA-324. Decided here, from the same provenance the cap branch below uses,
@@ -1108,12 +1115,13 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	var interrupted atomic.Bool
 	var cleanupOnce sync.Once
 	cpuWeightStop := func() {}
-	cleanup := func() {
+	cleanupWithWait := func(wait time.Duration) {
 		cleanupOnce.Do(func() {
 			cpuWeightStop()
-			cleanupConfineScope(scope, started.Load() || interrupted.Load())
+			cleanupConfineScopeWithWait(scope, started.Load() || interrupted.Load(), wait)
 		})
 	}
+	cleanup := func() { cleanupWithWait(2 * time.Second) }
 	defer cleanup()
 	if delegation.cpuWeight {
 		config := confineCPUWeightConfig()
@@ -1475,7 +1483,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// belongsToHolder matches only the LIVE holder's unique scope id, so a token
 	// from a finished holder matches nothing and grants nothing.
 	if request.Exclusive {
-		cmd.Env = upsertConfineEnv(cmd.Env, ExclusiveHolderEnv, scopeID)
+		cmd.Env = setEnvKeyValue(cmd.Env, ExclusiveHolderEnv, scopeID)
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, diagnostics
 	cmd.ExtraFiles = []*os.File{handshakeWrite, releaseRead}
@@ -1743,12 +1751,25 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	if wallMS < 0 {
 		wallMS = 0
 	}
+
+	// Tear down the scope and release the admission lease immediately BEFORE
+	// post-exit telemetry RPCs (reportPeak, reportConfineRun) and trailer writes
+	// so queued peers wake as soon as the scope is empty and removed. If
+	// attestScopeTeardown already spent the 2s waitEmpty budget, skip a second
+	// wait inside cleanup.
+	cleanupWait := 2 * time.Second
+	if teardown.Observed && !teardown.Empty {
+		cleanupWait = 0
+	}
+	cleanupWithWait(cleanupWait)
+	releaseAdmission()
+
 	peakAcknowledged := false
 	if signature != "" && shouldRecordConfinePeak(oom, termination, terminatedBySignal, exitCode, integrity) {
 		reportCtx, cancelReport := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		budget, budgetBasis := ConfineBudgetTerm(result.Status)
 		peakAcknowledged = deps.reportPeak(reportCtx, request, ConfinePeakReport{
-			Signature: signature, Peak: usage.PeakRSS, AnonPeak: result.Status.AnonPeakBytes,
+			Signature: signature, CommandKey: commandKey, Peak: usage.PeakRSS, AnonPeak: result.Status.AnonPeakBytes,
 			CPUUS: cpuTotalUS, OOM: oom,
 			Budget: budget, BudgetBasis: budgetBasis,
 			WallMS: &wallMS, WaitMS: waitMS, StartedAtMS: &startedAtMS, Repo: repoID,
@@ -2214,7 +2235,7 @@ func admitConfine(ctx context.Context, path string, request ConfineRequest, rese
 	}
 	admitter := &Runner{
 		memorySlice: path, memoryReserve: reserve, admissionMaxWait: maxWait,
-		pollInterval: poll, clock: systemClock{}, sliceMemory: readSliceMemory,
+		pollInterval: poll, clock: systemClock{},
 		diagnostics: request.Stderr, admitSocketPath: request.AdmitSocketPath,
 	}
 	repo := request.repoIdentityCached
@@ -2224,6 +2245,7 @@ func admitConfine(ctx context.Context, path string, request ConfineRequest, rese
 	}
 	return admitter.admit(ctx, Request{
 		ResourceSignature:    request.ResourceSignature,
+		CommandKey:           request.CommandKey,
 		MemoryReservePinned:  request.MemoryReservePinned,
 		DaemonEstimateMemory: true,
 		DelegateRAM:          request.DelegateRAM,
@@ -2249,27 +2271,6 @@ func admitConfine(ctx context.Context, path string, request ConfineRequest, rese
 		CPUSet:          request.CPUSet,
 		Timeout:         request.Timeout,
 	})
-}
-
-// upsertConfineEnv sets key=value in env, replacing any existing entry so a
-// child can never see two values for the same variable (the last would win in
-// some readers and the first in others).
-func upsertConfineEnv(env []string, key, value string) []string {
-	result := removeConfineEnv(env, key)
-	return append(result, key+"="+value)
-}
-
-// removeConfineEnv drops every entry for key.
-func removeConfineEnv(env []string, key string) []string {
-	prefix := key + "="
-	result := make([]string, 0, len(env))
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			continue
-		}
-		result = append(result, entry)
-	}
-	return result
 }
 
 // ExclusiveHolderEnv carries the scope id of the exclusive job a process is
@@ -2373,7 +2374,11 @@ func readConfineCap(path string) (int64, bool) {
 	if err != nil || strings.TrimSpace(string(data)) == "max" {
 		return 0, false
 	}
-	return parseAdmissionMemory(data)
+	parsed := parseMemoryPeak(data)
+	if parsed == nil {
+		return 0, false
+	}
+	return *parsed, true
 }
 
 func confineEnvironment(env []string) []string {
@@ -3238,6 +3243,7 @@ var anonSampleBackoff = []time.Duration{
 	20 * time.Millisecond,
 	100 * time.Millisecond,
 	250 * time.Millisecond,
+	500 * time.Millisecond,
 }
 
 func startMemoryAnonSampler(scope Scope, fallbackRead func(string) *int64) func() int64 {
@@ -3457,15 +3463,21 @@ func formatConfineOOMLimitAdvisory(verdict string, usage cgroupUsage) string {
 }
 
 func cleanupConfineScope(scope Scope, started bool) {
+	cleanupConfineScopeWithWait(scope, started, 2*time.Second)
+}
+
+func cleanupConfineScopeWithWait(scope Scope, started bool, wait time.Duration) {
 	if scope == nil {
 		return
 	}
 	if started {
 		_ = scope.Kill()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = waitEmpty(ctx, scope, 2*time.Second)
+	if wait > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		_ = waitEmpty(ctx, scope, wait)
+	}
 	_ = scope.Remove()
 }
 

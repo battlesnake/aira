@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"aira/internal/redeclare"
 )
@@ -82,142 +80,9 @@ func TestDiscountableReachesTheAdmitWire(t *testing.T) {
 	}
 }
 
-// oldDaemonDiscountRefusalFrame is the pre-324 daemon's exact allow-list refusal,
-// measured against the live daemon (docs/dev/aira-324-old-daemon-probe.py).
-const oldDaemonDiscountRefusalFrame = `E_DAEMON_PROTOCOL: unexpected admit field "discountable"`
-
-// verifies: AIRA-324 wire compatibility, new client / OLD daemon — the old
-// daemon's allow-list refuses `discountable`; the client re-asks ONCE without
-// it and is granted (booked at the full pin, today's behaviour), printing
-// nothing. Composed with AIRA-340: against a daemon that predates BOTH fields,
-// whichever the allow-list names first is dropped, then the other, and the third
-// frame carries neither. Mutations: no re-ask (refused); re-ask keeping the
-// field; a notice printed; Discountable not cleared (loops until ctx).
-func TestDiscountableAgainstAnOldDaemonDegradesToTheFullPin(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		high       bool
-		wantFrames int
-		refusals   []string // by frame: the field the old daemon names, while the frame carries it
-	}{
-		{"discountable only", false, 2, []string{"discountable"}},
-		{"both, discountable named first", true, 3, []string{"discountable", "priority"}},
-		{"both, priority named first", true, 3, []string{"priority", "discountable"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, _ := gateOnlyRunner(t, newInstantClock(), func(string) (int64, int64, bool, string) { return 0, 100, true, "" })
-			var diagnostics strings.Builder
-			r.diagnostics = &diagnostics
-			var mu sync.Mutex
-			var frames []map[string]any
-			r.admitDialFn = func(context.Context, string) (net.Conn, error) {
-				client, server := net.Pipe()
-				go func() {
-					defer server.Close()
-					var request runnerAdmitRequestFrame
-					if err := readRunnerAdmitFrame(server, &request); err != nil {
-						return
-					}
-					mu.Lock()
-					frames = append(frames, request.Request.Args)
-					mu.Unlock()
-					for _, field := range tc.refusals {
-						if _, sent := request.Request.Args[field]; sent {
-							_ = writeRunnerAdmitFrame(server, runnerAdmitResponseFrame{Code: "E_DAEMON_PROTOCOL", Error: `E_DAEMON_PROTOCOL: unexpected admit field "` + field + `"`})
-							return
-						}
-					}
-					grantFrame(server)
-				}()
-				return client, nil
-			}
-			reserve := int64(1 << 20)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			result, err := r.admit(ctx, Request{MemoryReserveOverride: &reserve, Discountable: true, HighPriority: tc.high})
-			if err != nil {
-				t.Fatalf("refused instead of degraded: %v", err)
-			}
-			defer result.releaseAdmission()
-			if result.charge != 0 {
-				t.Fatalf("charge=%d from an old daemon's grant", result.charge)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if len(frames) != tc.wantFrames {
-				t.Fatalf("frames=%d, want %d", len(frames), tc.wantFrames)
-			}
-			last := frames[len(frames)-1]
-			if _, sent := last["discountable"]; sent {
-				t.Fatalf("the final frame still carried discountable: %#v", last)
-			}
-			if frames[0]["discountable"] != true {
-				t.Fatalf("first frame discountable=%#v", frames[0]["discountable"])
-			}
-			if !tc.high && diagnostics.Len() != 0 {
-				t.Fatalf("a discount degrade printed %q; it must be silent (the outcome is today's)", diagnostics.String())
-			}
-		})
-	}
-	if oldDaemonDiscountRefusalFrame != "E_DAEMON_PROTOCOL: "+oldDaemonDiscountRefusal {
-		t.Fatal("the matched text drifted from the measured frame")
-	}
-}
-
-// verifies: AIRA-324 false-pass direction — only the old daemon's refusal of the
-// `discountable` FIELD degrades. Any other E_DAEMON_PROTOCOL refusal of a
-// discountable request (a validation refusal from a NEW daemon, another field)
-// stays terminal: one dial, refused. A non-discountable request never re-asks on
-// that text. Mutations: degrade on any E_DAEMON_PROTOCOL; drop the Discountable
-// guard; match on the code alone.
-func TestOnlyTheOldDaemonDiscountRefusalDegrades(t *testing.T) {
-	for _, tc := range []struct {
-		name, refusal string
-		discountable  bool
-	}{
-		{"new daemon validation refusal", `E_DAEMON_PROTOCOL: admit discountable requires pinned: only an operator's own pin may be discounted`, true},
-		{"another unknown field", `E_DAEMON_PROTOCOL: unexpected admit field "vram"`, true},
-		{"not discountable", oldDaemonDiscountRefusalFrame, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, _ := gateOnlyRunner(t, newInstantClock(), func(string) (int64, int64, bool, string) { return 0, 100, true, "" })
-			dials := 0
-			r.admitDialFn = func(context.Context, string) (net.Conn, error) {
-				dials++
-				if dials > 1 {
-					return nil, errors.New("second dial: the refusal was retried")
-				}
-				client, server := net.Pipe()
-				go func() {
-					defer server.Close()
-					var request runnerAdmitRequestFrame
-					if err := readRunnerAdmitFrame(server, &request); err != nil {
-						return
-					}
-					_ = writeRunnerAdmitFrame(server, runnerAdmitResponseFrame{Code: "E_DAEMON_PROTOCOL", Error: tc.refusal})
-				}()
-				return client, nil
-			}
-			reserve := int64(1 << 20)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			result, err := r.admit(ctx, Request{MemoryReserveOverride: &reserve, Discountable: tc.discountable})
-			if err == nil {
-				result.releaseAdmission()
-				t.Fatal("granted: the refusal was degraded")
-			}
-			if dials != 1 {
-				t.Fatalf("dials=%d, want 1", dials)
-			}
-		})
-	}
-}
-
-// verifies: AIRA-324 — the grant's `charge` is accepted only on a discountable
-// request and only strictly between 0 and the granted reserve; any other charge
-// is a malformed grant, refused (refuse, never repair). The keeper re-declares
-// the GRANTED reserve (the pin), never the charge. Mutations: accept a charge on
-// a non-discountable request; accept charge >= reserve; re-declare the charge.
+// verifies: grant `charge` (booked working set) is accepted when absent (0) or
+// strictly between 0 and the granted reserve (hard cap), and refused otherwise.
+// The keeper always re-declares the GRANTED reserve (hard cap), never the charge.
 func TestAdmitGrantChargeIsValidatedAndNeverReDeclared(t *testing.T) {
 	const pin = int64(4<<30) + 3
 	for _, tc := range []struct {
@@ -227,8 +92,8 @@ func TestAdmitGrantChargeIsValidatedAndNeverReDeclared(t *testing.T) {
 		wantErr      bool
 	}{
 		{"discounted grant", true, pin - pin/5, false},
+		{"booking below cap on non-discountable grant", false, pin - pin/5, false},
 		{"no charge", true, 0, false},
-		{"charge on a request that did not ask", false, pin - pin/5, true},
 		{"charge equal to the reserve", true, pin, true},
 		{"charge above the reserve", true, pin + 1, true},
 		{"negative charge", true, -1, true},

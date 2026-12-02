@@ -75,13 +75,7 @@ func CurrentCgroupPath(mount string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "0::") {
-			rel := strings.TrimPrefix(line, "0::")
-			return filepath.Join(mount, strings.TrimPrefix(rel, "/")), nil
-		}
-	}
-	return "", errors.New("unified cgroup membership not found")
+	return processUnifiedCgroupPath(data, mount)
 }
 
 func kernelAtLeast514() bool {

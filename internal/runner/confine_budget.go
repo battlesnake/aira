@@ -15,8 +15,9 @@ type ConfinePeakReport struct {
 	// Kind names the subject family (store.ResourcePeakKind). Empty means
 	// confine, which is what every confine launch reports and what the store's
 	// column default already says.
-	Kind      string
-	Signature string
+	Kind       string
+	Signature  string
+	CommandKey string
 	// Peak and Budget are both nil when unestablished. Neither is ever sent as a
 	// zero standing in for "unknown": a fabricated zero budget would make a
 	// subject look infinitely over-provisioned.

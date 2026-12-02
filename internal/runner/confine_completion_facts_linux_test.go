@@ -382,6 +382,7 @@ func TestConfineCompletionFactsReachTheWire(t *testing.T) {
 		"wait_ms":       float64(250),
 		"started_at_ms": float64(t0.Add(250 * time.Millisecond).UnixMilli()),
 		"repo":          "0123456789abcdef",
+		"command_key":   "true",
 	}
 	for name, value := range want {
 		if args[name] != value {

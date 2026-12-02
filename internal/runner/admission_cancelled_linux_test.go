@@ -33,7 +33,6 @@ func TestAdmissionCancelledIsDistinctTerminalRefusal(t *testing.T) {
 		admissionMaxWait: time.Second,
 		pollInterval:     time.Millisecond,
 		clock:            newInstantClock(),
-		sliceMemory:      func(string) (int64, int64, bool, string) { return 0, 64 << 30, true, "" },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -113,7 +112,6 @@ func TestAdmissionCancelAfterALostReplyEndsOnTheReconnect(t *testing.T) {
 		admissionMaxWait: time.Second,
 		pollInterval:     time.Millisecond,
 		clock:            newInstantClock(),
-		sliceMemory:      func(string) (int64, int64, bool, string) { return 0, 64 << 30, true, "" },
 	}
 	const scopeID = "CONFINE-lost-7502-zz@s-1"
 	var dials atomic.Int32

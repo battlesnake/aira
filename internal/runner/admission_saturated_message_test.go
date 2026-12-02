@@ -32,7 +32,6 @@ func saturatedMessage(t *testing.T, clientReserve int64, rejection runnerAdmitRe
 		admissionMaxWait: time.Second,
 		pollInterval:     time.Millisecond,
 		clock:            newInstantClock(),
-		sliceMemory:      func(string) (int64, int64, bool, string) { return 0, 64 << 30, true, "" },
 	}
 	client, server := net.Pipe()
 	runner.admitDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }
@@ -242,7 +241,6 @@ func tooLargeAdmissionForRequest(t *testing.T, req Request, clientReserve int64,
 		admissionMaxWait: time.Second,
 		pollInterval:     time.Millisecond,
 		clock:            newInstantClock(),
-		sliceMemory:      func(string) (int64, int64, bool, string) { return 0, 1 << 30, true, "" },
 	}
 	client, server := net.Pipe()
 	runner.admitDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }

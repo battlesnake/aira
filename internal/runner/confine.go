@@ -695,6 +695,7 @@ type ConfineRequest struct {
 	Phase             string
 	Quiet             bool
 	ResourceSignature string
+	CommandKey        string
 	// DetachStateDir is the durable record-store root a detached launch writes
 	// under (AIRA-22). The runner never derives it: internal/runner must not
 	// import internal/daemon, so the CLI transcribes it exactly as it already

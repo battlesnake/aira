@@ -95,7 +95,14 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	if request.DelegateRAM && signature != "" {
 		signature = AitestParentSignaturePrefix + signature
 	}
+	commandKey := strings.TrimSpace(request.CommandKey)
+	if commandKey == "" {
+		commandKey = NormalizedResourceCommandKey(request.Argv, request.Label, request.DelegateRAM)
+	} else if request.DelegateRAM && !strings.HasPrefix(commandKey, AitestParentSignaturePrefix) {
+		commandKey = AitestParentSignaturePrefix + commandKey
+	}
 	request.ResourceSignature = signature
+	request.CommandKey = commandKey
 	request.MemoryReserve = reserve
 	request.MemoryReservePinned = pinned
 
@@ -415,7 +422,7 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 		// mode before the request is queued -- but the token is stamped for the
 		// same reason the real path stamps it, so this cannot become a silent
 		// divergence if the refusal is ever relaxed.
-		cmd.Env = upsertConfineEnv(cmd.Env, ExclusiveHolderEnv, scopeID)
+		cmd.Env = setEnvKeyValue(cmd.Env, ExclusiveHolderEnv, scopeID)
 	}
 	cmd.Stdin = stdin
 	cmd.Stdout, cmd.Stderr = childStdout, childStderr
@@ -618,6 +625,9 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	terminatedBySignal := supervisorSignal
 	runEnded = true
 	supervisorSignalMu.Unlock()
+	// Release the advisory admission lease as soon as the job is reaped, before
+	// pipe drains, telemetry RPCs, and trailer writes.
+	releaseAdmission()
 	drainStdout(shimTeardownGrace)
 	drainStderr(shimTeardownGrace)
 	result.Exit = exitCode

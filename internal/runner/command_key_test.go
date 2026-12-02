@@ -91,3 +91,41 @@ func TestCommandArgvDigestDistinguishesTokenBoundaries(t *testing.T) {
 		t.Fatalf("CommandArgvDigest collided: %q vs %q", a, b)
 	}
 }
+
+func TestNormalizedResourceCommandKey(t *testing.T) {
+	wtA := NormalizedResourceCommandKey([]string{"env", "FOO=1", "/home/mark/worktrees/wt-a/.venv/bin/pytest", "-k", "test_x"}, "", false)
+	wtB := NormalizedResourceCommandKey([]string{"/home/mark/worktrees/wt-b/.venv/bin/pytest", "tests/unit/test_y.py"}, "", false)
+	if wtA != "pytest" || wtA != wtB {
+		t.Fatalf("worktree variants diverged: wtA=%q wtB=%q, want %q", wtA, wtB, "pytest")
+	}
+	goA := NormalizedResourceCommandKey([]string{"env", "CGO_ENABLED=0", "/usr/local/go/bin/go", "-C", "/wt/a", "test", "-race", "./internal/runner/..."}, "", false)
+	goB := NormalizedResourceCommandKey([]string{"go", "test", "./..."}, "", false)
+	if goA != "go test" || goA != goB {
+		t.Fatalf("go test variants diverged: goA=%q goB=%q", goA, goB)
+	}
+	del := NormalizedResourceCommandKey([]string{"pytest", "-q"}, "", true)
+	if del != AitestParentSignaturePrefix+"pytest" {
+		t.Fatalf("delegate key = %q, want %q", del, AitestParentSignaturePrefix+"pytest")
+	}
+	if empty := NormalizedResourceCommandKey(nil, "", false); empty != "" {
+		t.Fatalf("empty argv key = %q, want empty", empty)
+	}
+}
+
+func TestEstimateMemoryReserveWithFallback(t *testing.T) {
+	exactCold := PeakRSSStats{TotalCount: 1, SampleCount: 1, PeakMax: 512 << 20}
+	familyWarm := PeakRSSStats{TotalCount: 5, SampleCount: 5, PeakMax: 2 << 30}
+	reserve, ok, basis := EstimateMemoryReserveWithFallback(exactCold, familyWarm, 0)
+	if !ok || reserve <= 2<<30 || !strings.HasPrefix(basis, "estimate:family:") {
+		t.Fatalf("cold fallback = (%d, %v, %q), want family estimate > 2GiB", reserve, ok, basis)
+	}
+	exactWarm := PeakRSSStats{TotalCount: 4, SampleCount: 4, PeakMax: 4 << 30}
+	reserve, ok, basis = EstimateMemoryReserveWithFallback(exactWarm, familyWarm, 0)
+	if !ok || reserve <= 4<<30 || strings.HasPrefix(basis, "estimate:family:") {
+		t.Fatalf("warm exact = (%d, %v, %q), want exact estimate > 4GiB", reserve, ok, basis)
+	}
+	reserve, ok, basis = EstimateMemoryReserveWithFallback(exactCold, PeakRSSStats{}, 0)
+	if ok || reserve != 0 || !strings.HasPrefix(basis, "fallback:") {
+		t.Fatalf("both cold = (%d, %v, %q), want fallback", reserve, ok, basis)
+	}
+}

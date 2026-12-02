@@ -257,10 +257,9 @@ func TestAIRA386ConfineCPUEnvironmentCallerOverrideAndNesting(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-385 & AIRA-386 — admitThroughDaemon sends cpu_pinned and timeout_ms,
-// and cleanly re-asks once without them when an older daemon rejects unknown fields
-// with E_DAEMON_PROTOCOL.
-func TestAIRA386AdmitWireFieldsAndOldDaemonFallback(t *testing.T) {
+// verifies: AIRA-385 & AIRA-386 — admitThroughDaemon sends cpu_pinned,
+// timeout_ms, and command_key on the admit wire in a single exchange.
+func TestAIRA386AdmitWireFields(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
@@ -280,29 +279,11 @@ func TestAIRA386AdmitWireFieldsAndOldDaemonFallback(t *testing.T) {
 				mu.Lock()
 				seenArgs = append(seenArgs, reqFrame.Request.Args)
 				mu.Unlock()
-				if _, hasPinned := reqFrame.Request.Args["cpu_pinned"]; hasPinned {
-					_ = writeRunnerAdmitFrame(serverConn, map[string]any{
-						"ok":    false,
-						"code":  "E_DAEMON_PROTOCOL",
-						"error": `E_DAEMON_PROTOCOL: unexpected admit field "cpu_pinned"`,
-					})
-					_ = serverConn.Close()
-					return
-				}
-				if _, hasTimeout := reqFrame.Request.Args["timeout_ms"]; hasTimeout {
-					_ = writeRunnerAdmitFrame(serverConn, map[string]any{
-						"ok":    false,
-						"code":  "E_DAEMON_PROTOCOL",
-						"error": `E_DAEMON_PROTOCOL: unexpected admit field "timeout_ms"`,
-					})
-					_ = serverConn.Close()
-					return
-				}
 				grantPayload, _ := json.Marshal(map[string]any{
 					"state":     "immediate",
 					"waited_ms": 0,
 					"reserve":   int64(64 << 20),
-					"cpu":       int64(1),
+					"cpu":       int64(4),
 					"basis":     "pinned:client",
 				})
 				_ = writeRunnerAdmitFrame(serverConn, runnerAdmitResponseFrame{
@@ -319,9 +300,10 @@ func TestAIRA386AdmitWireFieldsAndOldDaemonFallback(t *testing.T) {
 	}
 
 	res, granted, err := r.admitThroughDaemon(context.Background(), Request{
-		CPUs:    4,
-		CPUSet:  true,
-		Timeout: 15 * time.Second,
+		CPUs:       4,
+		CPUSet:     true,
+		Timeout:    15 * time.Second,
+		CommandKey: "go test",
 	}, 64<<20)
 	if err != nil || !granted {
 		t.Fatalf("admitThroughDaemon granted=%v err=%v", granted, err)
@@ -334,23 +316,11 @@ func TestAIRA386AdmitWireFieldsAndOldDaemonFallback(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenArgs) != 3 {
-		t.Fatalf("expected 3 attempts (initial -> strip cpu_pinned -> strip timeout_ms), got %d: %#v", len(seenArgs), seenArgs)
+	if len(seenArgs) != 1 {
+		t.Fatalf("expected 1 attempt, got %d: %#v", len(seenArgs), seenArgs)
 	}
-	if seenArgs[0]["cpu_pinned"] != true || seenArgs[0]["cpu"] != float64(4) || seenArgs[0]["timeout_ms"] != float64(15000) {
-		t.Fatalf("attempt 0 args=%#v, want cpu=4, cpu_pinned=true, timeout_ms=15000", seenArgs[0])
-	}
-	if _, has := seenArgs[1]["cpu_pinned"]; has {
-		t.Fatalf("attempt 1 still sent cpu_pinned: %#v", seenArgs[1])
-	}
-	if seenArgs[1]["cpu"] != float64(4) {
-		t.Fatalf("attempt 1 dropped cpu=4 on pre-AIRA-386 fallback: %#v", seenArgs[1])
-	}
-	if _, has := seenArgs[2]["timeout_ms"]; has {
-		t.Fatalf("attempt 2 still sent timeout_ms: %#v", seenArgs[2])
-	}
-	if seenArgs[2]["cpu"] != float64(4) {
-		t.Fatalf("attempt 2 dropped cpu=4 on pre-AIRA-386 fallback: %#v", seenArgs[2])
+	if seenArgs[0]["cpu_pinned"] != true || seenArgs[0]["cpu"] != float64(4) || seenArgs[0]["timeout_ms"] != float64(15000) || seenArgs[0]["command_key"] != "go test" {
+		t.Fatalf("attempt 0 args=%#v, want cpu=4, cpu_pinned=true, timeout_ms=15000, command_key=go test", seenArgs[0])
 	}
 }
 
