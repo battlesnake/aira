@@ -73,6 +73,9 @@ func TestScopeMembershipSamplerIsRateLimited(t *testing.T) {
 	if scopeMembershipSampleInterval < 500*time.Millisecond {
 		t.Fatalf("scopeMembershipSampleInterval=%v is below the 500ms coarse cadence floor", scopeMembershipSampleInterval)
 	}
+	if scopeMembershipFastSampleInterval < 100*time.Millisecond {
+		t.Fatalf("scopeMembershipFastSampleInterval=%v is below the 100ms warmup cadence floor", scopeMembershipFastSampleInterval)
+	}
 	leader, err := currentPIDIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -89,15 +92,26 @@ func TestScopeMembershipSamplerIsRateLimited(t *testing.T) {
 	stop := make(chan struct{})
 	result := make(chan scopeMonitorResult, 1)
 	go monitorScopeMembership(scope, leader, []int{leader.PID}, stop, result)
+	warmup := scopeMembershipFastSampleInterval*time.Duration(scopeMembershipFastSampleTicks) + 150*time.Millisecond
+	time.Sleep(warmup)
+	warmupCalls := scope.calls()
+	warmupCeiling := scopeMembershipFastSampleTicks + 2
+	if warmupCalls > warmupCeiling {
+		t.Fatalf("sampler polled Members() %d times in warmup %v; ceiling %d", warmupCalls, warmup, warmupCeiling)
+	}
+	if warmupCalls < 1 {
+		t.Fatalf("sampler never polled Members() in warmup %v", warmup)
+	}
 	window := scopeMembershipSampleInterval + 250*time.Millisecond
 	time.Sleep(window)
 	calls := scope.calls()
+	steadyCalls := calls - warmupCalls
 	ceiling := int(window/scopeMembershipSampleInterval) + 2
-	if calls > ceiling {
-		t.Fatalf("sampler polled Members() %d times in %v; ceiling %d at interval %v", calls, window, ceiling, scopeMembershipSampleInterval)
+	if steadyCalls > ceiling {
+		t.Fatalf("sampler polled Members() %d times in steady-state %v; ceiling %d at interval %v", steadyCalls, window, ceiling, scopeMembershipSampleInterval)
 	}
-	if calls < 1 {
-		t.Fatalf("sampler never polled Members() in %v", window)
+	if steadyCalls < 1 {
+		t.Fatalf("sampler never polled Members() in steady-state %v", window)
 	}
 	// A descendant that joins right before stop must be seen by the on-stop
 	// sample (it confirms new members with a second Members() read).
