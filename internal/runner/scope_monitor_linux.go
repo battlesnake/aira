@@ -56,7 +56,7 @@ type processCgroupObservation struct {
 // best-effort positive: it means the leader was positively verified in the scope
 // and no descendant was observed across the samples taken. It is NOT a whole-tree
 // proof — a descendant that forks and migrates out entirely within a single
-// sampler period (scopeMembershipSampleInterval, 50ms) is never observed and such
+// sampler period (scopeMembershipSampleInterval, 500ms) is never observed and such
 // a run can still read Contained.
 func classifyLaunchScopeIntegrity(facts launchScopeFacts) (ScopeIntegrity, bool) {
 	if witnessedEscape(facts.ScopePath, facts.Monitor.Escape) || witnessedEscape(facts.ScopePath, facts.Teardown.Escape) {
@@ -128,11 +128,7 @@ func pathEqualOrUnder(root, candidate string) bool {
 	if root == "." || candidate == "." || !filepath.IsAbs(root) || !filepath.IsAbs(candidate) {
 		return false
 	}
-	relative, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return false
-	}
-	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative))
+	return pathWithin(root, candidate)
 }
 
 const procRoot = "/proc"
@@ -182,10 +178,11 @@ func processStartTick(pid int) uint64 {
 	return tick
 }
 
-// scopeMembershipSampleInterval is the period of the scope-membership sampler.
-// It is the accepted coverage gap of scope-integrity attestation: a descendant
-// that forks and exits or migrates out within one period is never observed.
-const scopeMembershipSampleInterval = 50 * time.Millisecond
+// scopeMembershipSampleInterval is the coarse liveness cadence of the
+// scope-membership sampler (paired with cgroup.events inotify and final
+// teardown attestation). Keeping it at 500ms instead of 50ms cuts per-job
+// /proc polling by 10x under multi-session concurrency.
+const scopeMembershipSampleInterval = 500 * time.Millisecond
 
 func monitorScopeMembership(scope Scope, leader PIDIdentity, initialMembers []int, stop <-chan struct{}, result chan<- scopeMonitorResult) {
 	ticker := time.NewTicker(scopeMembershipSampleInterval)
@@ -213,11 +210,14 @@ func monitorScopeMembership(scope Scope, leader PIDIdentity, initialMembers []in
 			return
 		}
 		memberNow := make(map[int]struct{}, len(members))
+		observedNow := make(map[PIDIdentity]struct{}, len(members))
 		for _, pid := range members {
 			memberNow[pid] = struct{}{}
-			observed := PIDIdentity{PID: pid, StartTick: processStartTick(pid), BootID: bootID}
+			var observed PIDIdentity
 			if pid == leader.PID && leader.StartTick != 0 && leader.BootID != "" {
 				observed = leader
+			} else {
+				observed = PIDIdentity{PID: pid, StartTick: processStartTick(pid), BootID: bootID}
 			}
 			if observed.StartTick == 0 || observed.BootID == "" {
 				summary.Gap = true
@@ -231,6 +231,7 @@ func monitorScopeMembership(scope Scope, leader PIDIdentity, initialMembers []in
 				}
 			}
 			everMembers[observed] = struct{}{}
+			observedNow[observed] = struct{}{}
 			if pid != leader.PID {
 				summary.HadDescendants = true
 			}
@@ -245,6 +246,9 @@ func monitorScopeMembership(scope Scope, leader PIDIdentity, initialMembers []in
 			}
 		}
 		for observed := range everMembers {
+			if _, stillInScope := observedNow[observed]; stillInScope {
+				continue
+			}
 			live := processLive(observed)
 			if live == processDead {
 				delete(everMembers, observed)
@@ -514,16 +518,7 @@ func processLive(identity PIDIdentity) processLiveness {
 	if startTick != identity.StartTick {
 		return processDead
 	}
-	i := strings.LastIndexByte(string(data), ')')
-	if i < 0 || i+2 >= len(data) {
-		return processUnknown
-	}
-	switch data[i+2] {
-	case 'Z', 'X', 'x':
-		return processDead
-	default:
-		return processAlive
-	}
+	return processLivenessFromStat(data)
 }
 
 func processIdentityMatches(identity PIDIdentity) bool {

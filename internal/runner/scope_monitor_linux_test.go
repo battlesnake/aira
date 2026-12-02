@@ -70,8 +70,8 @@ func TestScopeMembershipSamplerIsRateLimited(t *testing.T) {
 	// The contract floor: below ~20ms the sampler's O(tree) /proc reads cost
 	// whole percents of a core per supervisor (13% idle, 112% for a 31-process
 	// tree at 2ms), and several supervisors run concurrently on a shared box.
-	if scopeMembershipSampleInterval < 20*time.Millisecond {
-		t.Fatalf("scopeMembershipSampleInterval=%v is below the 20ms contract floor", scopeMembershipSampleInterval)
+	if scopeMembershipSampleInterval < 500*time.Millisecond {
+		t.Fatalf("scopeMembershipSampleInterval=%v is below the 500ms coarse cadence floor", scopeMembershipSampleInterval)
 	}
 	leader, err := currentPIDIdentity()
 	if err != nil {
@@ -89,7 +89,7 @@ func TestScopeMembershipSamplerIsRateLimited(t *testing.T) {
 	stop := make(chan struct{})
 	result := make(chan scopeMonitorResult, 1)
 	go monitorScopeMembership(scope, leader, []int{leader.PID}, stop, result)
-	const window = 300 * time.Millisecond
+	window := scopeMembershipSampleInterval + 250*time.Millisecond
 	time.Sleep(window)
 	calls := scope.calls()
 	ceiling := int(window/scopeMembershipSampleInterval) + 2

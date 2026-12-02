@@ -46,8 +46,9 @@ type WorkerAdmitLease struct {
 	// swap could be bounded -- see runner.WorkerAdmitSwapCap* and
 	// CreateWorkerScope. It replaces MemoryHigh, which AIRA-35 retired along
 	// with the memory.high write it named.
-	SwapCap string
-	keeper  *leaseKeeper
+	SwapCap       string
+	ParentScopeID string
+	keeper        *leaseKeeper
 }
 
 func (l *WorkerAdmitLease) Close() error {
@@ -285,7 +286,8 @@ func RequestWorkerAdmit(ctx context.Context, req WorkerAdmitClientRequest) Worke
 			WorkerID: grant.WorkerID, ScopePath: grant.ScopePath,
 			MemoryMax: grant.MemoryMax, SwapCap: grant.SwapCap,
 			Containment: grant.Containment, Reserved: grant.Reserved,
-			keeper: newLeaseKeeperFrame(conn, reDeclareFrame, grant.ScopePath, dial, req.SocketPath),
+			ParentScopeID: grant.ParentScopeID,
+			keeper:        newLeaseKeeperFrame(conn, reDeclareFrame, grant.ScopePath, dial, req.SocketPath),
 		},
 	}
 }

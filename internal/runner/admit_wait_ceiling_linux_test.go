@@ -203,7 +203,6 @@ func TestAdmitRefusesOverCeilingWaitEvenWithNoDaemon(t *testing.T) {
 		admissionMaxWait: AdmitWaitCeiling + time.Hour,
 		pollInterval:     time.Millisecond,
 		clock:            newInstantClock(),
-		sliceMemory:      func(string) (int64, int64, bool, string) { return 0, 64 << 30, true, "" },
 	}
 	result, err := r.admit(context.Background(), Request{})
 	if err == nil {

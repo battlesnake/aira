@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,16 +18,14 @@ import (
 // socket) and the queued row `--list` and `aira top` show.
 
 // fakePriorityDaemon is a unix-socket admit endpoint that records every
-// request's args. A priority-aware daemon (refuseField false) grants each
-// request; an OLD one refuses a request that carries `priority` with the
-// proto-15 daemon's exact refusal and grants one that does not.
+// request's args and grants each request.
 type fakePriorityDaemon struct {
 	socket string
 	mu     sync.Mutex
 	frames []map[string]any
 }
 
-func startFakePriorityDaemon(t *testing.T, refuseField bool) *fakePriorityDaemon {
+func startFakePriorityDaemon(t *testing.T) *fakePriorityDaemon {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "a348")
 	if err != nil {
@@ -56,10 +53,6 @@ func startFakePriorityDaemon(t *testing.T, refuseField bool) *fakePriorityDaemon
 				daemon.mu.Lock()
 				daemon.frames = append(daemon.frames, request.Request.Args)
 				daemon.mu.Unlock()
-				if _, sent := request.Request.Args["priority"]; sent && refuseField {
-					_ = writeRunnerAdmitFrame(conn, runnerAdmitResponseFrame{Code: "E_DAEMON_PROTOCOL", Error: oldDaemonPriorityRefusalFrame})
-					return
-				}
 				grantFrame(conn)
 			}()
 		}
@@ -131,7 +124,7 @@ func TestPrioritySourceReachesTheAdmitWireAndTheQueuedRow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("resolve: %v", err)
 			}
-			daemon := startFakePriorityDaemon(t, false)
+			daemon := startFakePriorityDaemon(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			result, err := admitConfine(ctx, currentSliceForTest(t), ConfineRequest{AdmitSocketPath: daemon.socket, HighPriority: high}, 1<<20)
@@ -152,48 +145,5 @@ func TestPrioritySourceReachesTheAdmitWireAndTheQueuedRow(t *testing.T) {
 				t.Fatalf("queued rows=%+v, want priority %q", rows, tc.want)
 			}
 		})
-	}
-}
-
-// verifies: AIRA-348 with AIRA-340's old-daemon fallback — an ENV-sourced high
-// against a daemon that predates the field degrades exactly as a flag-sourced
-// one does: one refused request carrying `priority: "high"`, then exactly one
-// re-ask at normal (no field), granted, with the visible notice. The variable
-// only supplies the client's choice. Mutations: Getenv-style resolution that
-// ignores the variable (one frame, no field, no notice); no re-ask (refused);
-// a re-ask still carrying the field (refused again); drop the notice.
-func TestEnvSourcedHighAgainstAnOldDaemonReasksOnceAtNormal(t *testing.T) {
-	setPriorityEnvForTest(t, ConfinePriorityHigh)
-	high, err := ResolveConfinePriority("", os.LookupEnv)
-	if err != nil || !high {
-		t.Fatalf("%s=high resolved high=%v err=%v", ConfinePriorityEnv, high, err)
-	}
-	daemon := startFakePriorityDaemon(t, true)
-	var diagnostics strings.Builder
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result, err := admitConfine(ctx, currentSliceForTest(t), ConfineRequest{AdmitSocketPath: daemon.socket, HighPriority: high, Stderr: &diagnostics}, 1<<20)
-	if err != nil {
-		t.Fatalf("an env-sourced high against an old daemon was refused instead of degraded: %v", err)
-	}
-	result.releaseAdmission()
-	frames := daemon.recorded()
-	if len(frames) != 2 {
-		t.Fatalf("frames=%d, want 2 (the refused high request, then one re-ask at normal)", len(frames))
-	}
-	if frames[0]["priority"] != ConfinePriorityHigh {
-		t.Fatalf("first frame priority=%#v, want %q", frames[0]["priority"], ConfinePriorityHigh)
-	}
-	if _, sent := frames[1]["priority"]; sent {
-		t.Fatalf("the re-ask still carried priority=%#v", frames[1]["priority"])
-	}
-	notice := diagnostics.String()
-	if strings.Count(notice, "confine: notice:") != 1 {
-		t.Fatalf("want exactly one notice, got %q", notice)
-	}
-	for _, want := range []string{"NORMAL", "restart aira-daemon.service"} {
-		if !strings.Contains(notice, want) {
-			t.Fatalf("notice %q does not contain %q", notice, want)
-		}
 	}
 }

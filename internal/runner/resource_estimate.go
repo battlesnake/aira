@@ -89,6 +89,37 @@ func ResourceSignature(_, _, argv []string) (string, error) {
 	return strings.Join(argv, "\x00"), nil
 }
 
+// NormalizedResourceCommandKey computes the worktree- and flag-agnostic command
+// family key used for cold-start estimator fallback (env/nohup/timeout prefixes
+// and leading directory/worktree paths stripped via NormaliseCommandKey). When
+// delegateRAM is true, the key is namespaced with AitestParentSignaturePrefix
+// so a --delegate-ram parent scope never inherits whole-job peak history.
+func NormalizedResourceCommandKey(argv []string, explicitLabel string, delegateRAM bool) string {
+	key, _ := NormaliseCommandKey(argv, explicitLabel)
+	key = strings.TrimSpace(key)
+	if key == "" || key == "unknown" {
+		return ""
+	}
+	if delegateRAM && !strings.HasPrefix(key, AitestParentSignaturePrefix) {
+		return AitestParentSignaturePrefix + key
+	}
+	return key
+}
+
+// EstimateMemoryReserveWithFallback runs EstimateMemoryReserve on exact
+// signature history first, falling back to normalized command-key history when
+// exact history has insufficient samples so fresh worktrees and flag variants
+// inherit same-repo sizing instead of hitting the 1 GiB cold-start default.
+func EstimateMemoryReserveWithFallback(exact, normalized PeakRSSStats, headroom int64) (reserve int64, override bool, basis string) {
+	if reserve, override, basis = EstimateMemoryReserve(exact, headroom); override {
+		return reserve, true, basis
+	}
+	if fbReserve, fbOK, fbBasis := EstimateMemoryReserve(normalized, headroom); fbOK {
+		return fbReserve, true, strings.Replace(fbBasis, "estimate:", "estimate:family:", 1)
+	}
+	return reserve, false, basis
+}
+
 // GrowByEstimatorMargin applies the ONE growth margin this codebase sizes
 // anything by (memoryEstimateSafetyPct), so a figure derived anywhere else can
 // never drift from the one admission itself uses. SliceFittedReserve is its

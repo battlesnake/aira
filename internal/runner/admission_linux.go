@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -46,49 +45,6 @@ type admissionResult struct {
 // waiting, never falling open to an ungoverned launch (design §4/§6; the AIRA-222
 // class this slice closes). It never escapes admitThroughDaemon.
 var errAdmitReconnect = errors.New("aira: admission transport failed; reconnect")
-
-// errAdmitPriorityUnknown is an INTERNAL sentinel (AIRA-340): a `--priority high`
-// request met a daemon that predates the field (oldDaemonPriorityRefusal).
-// Priority is queue order only, never a safety property, so admitThroughDaemon
-// re-asks ONCE without the field and prints a visible notice that the job runs at
-// NORMAL priority: a hook or Makefile carrying `--priority high` keeps working
-// across a new-client / not-yet-restarted-daemon skew, and nothing claims a
-// priority the job did not get. It never escapes admitThroughDaemon.
-var errAdmitPriorityUnknown = errors.New("aira: the admission daemon predates --priority")
-
-// oldDaemonPriorityRefusal is the refusal an admission daemon that predates the
-// `priority` field (proto 15 before AIRA-340) answers a high request with, from
-// its admit-field allowlist. Matched exactly, so any OTHER protocol refusal of a
-// high request stays terminal.
-const oldDaemonPriorityRefusal = `unexpected admit field "priority"`
-
-// errAdmitDiscountUnknown is the AIRA-324 twin of errAdmitPriorityUnknown: a
-// discountable request met a daemon that predates the `discountable` field
-// (oldDaemonDiscountRefusal). admitThroughDaemon re-asks ONCE without it, so the
-// job is booked at its full pin, which is exactly what that daemon books every
-// job at. No notice is printed: the operator asked for nothing (the discount is
-// daemon policy), and the outcome is today's behaviour, which the trailer shows
-// by carrying no `booked=`. It never escapes admitThroughDaemon.
-var errAdmitDiscountUnknown = errors.New("aira: the admission daemon predates the discountable field")
-
-// oldDaemonDiscountRefusal is the allow-list refusal an admission daemon that
-// predates AIRA-324 answers a discountable request with. Matched exactly, with
-// the code, so any other protocol refusal stays terminal. A discountable request
-// carries at most 12 admit fields, below the old daemon's 15-field count guard,
-// so the allow-list loop is the only refusal path an old daemon can take
-// (measured: docs/dev/aira-324-old-daemon-probe.py).
-const oldDaemonDiscountRefusal = `unexpected admit field "discountable"`
-
-var errAdmitRepoContextUnknown = errors.New("aira: the admission daemon predates repo/cwd fields")
-var errAdmitCPUPinnedUnknown = errors.New("aira: the admission daemon predates cpu_pinned field")
-var errAdmitTimeoutUnknown = errors.New("aira: the admission daemon predates timeout_ms field")
-
-const (
-	oldDaemonRepoRefusal      = `unexpected admit field "repo"`
-	oldDaemonCwdRefusal       = `unexpected admit field "cwd"`
-	oldDaemonCPUPinnedRefusal = `unexpected admit field "cpu_pinned"`
-	oldDaemonTimeoutRefusal   = `unexpected admit field "timeout_ms"`
-)
 
 func (result admissionResult) releaseAdmission() {
 	if result.release != nil {
@@ -312,43 +268,11 @@ func (r *Runner) admitThroughDaemon(ctx context.Context, req Request, effectiveR
 	}
 	reconnectStart := r.clock.Now()
 	lastNote := time.Time{}
-	omitCPUPinned := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return admissionResult{}, false, err
 		}
-		result, granted, err := r.admitExchangeOnce(ctx, req, omitCPUPinned, effectiveReserve, dial)
-		if errors.Is(err, errAdmitPriorityUnknown) {
-			// The refused request left no state on the daemon (the allowlist runs
-			// before any enqueue), so re-asking is a fresh, normal request. HighPriority
-			// is cleared on this local copy, so the re-ask and every later reconnect
-			// omit the field: exactly one degrade, never a loop.
-			req.HighPriority = false
-			if r.diagnostics != nil {
-				_, _ = fmt.Fprintln(r.diagnostics, "confine: notice: the admission daemon predates --priority high (it refused the field); this job queues at NORMAL priority. Run `systemctl --user restart aira-daemon.service` after installing this aira to enable it.")
-			}
-			continue
-		}
-		if errors.Is(err, errAdmitDiscountUnknown) {
-			// AIRA-324. Refused in the allow-list, before any enqueue, so the re-ask
-			// is a fresh request; Discountable is cleared on this local copy, so the
-			// re-ask and every later reconnect omit the field: one degrade, no loop.
-			req.Discountable = false
-			continue
-		}
-		if errors.Is(err, errAdmitRepoContextUnknown) {
-			req.Repo = ""
-			req.Cwd = ""
-			continue
-		}
-		if errors.Is(err, errAdmitCPUPinnedUnknown) {
-			omitCPUPinned = true
-			continue
-		}
-		if errors.Is(err, errAdmitTimeoutUnknown) {
-			req.Timeout = 0
-			continue
-		}
+		result, granted, err := r.admitExchangeOnce(ctx, req, effectiveReserve, dial)
 		if !errors.Is(err, errAdmitReconnect) {
 			return result, granted, err
 		}
@@ -375,7 +299,7 @@ func (r *Runner) admitThroughDaemon(ctx context.Context, req Request, effectiveR
 // reconnect). An EXCLUSIVE request never reconnects: any incomplete exchange refuses
 // (exclusivity cannot be silently re-tried into a contended launch —
 // admit_exclusive_unwedge stays green).
-func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, omitCPUPinned bool, effectiveReserve int64, dial func(context.Context, string) (net.Conn, error)) (admissionResult, bool, error) {
+func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveReserve int64, dial func(context.Context, string) (net.Conn, error)) (admissionResult, bool, error) {
 	admissionStarted := time.Now()
 	// Dial with a bounded 500 ms timeout (design §4). There is NO transport deadline
 	// on the exchange itself: §4/§6 specify no client deadline, so a long legitimate
@@ -447,7 +371,10 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, omitCPUPinn
 		"signature": req.ResourceSignature,
 		"pinned":    !req.DaemonEstimateMemory || req.MemoryReservePinned,
 	}
-	if req.CPUSet && !omitCPUPinned {
+	if req.CommandKey != "" {
+		frame.Request.Args["command_key"] = req.CommandKey
+	}
+	if req.CPUSet {
 		frame.Request.Args["cpu_pinned"] = true
 	}
 	if req.Timeout > 0 {
@@ -532,39 +459,8 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, omitCPUPinn
 		// operator believed otherwise. Handled before the structured-payload
 		// branch so a malformed body still refuses rather than degrading.
 		//
-		// E_DAEMON_PROTOCOL is included because that is precisely what an OLDER
-		// daemon answers to the unknown `exclusive` field: version skew must be
-		// loud, not a silently contended benchmark.
-		// AIRA-340. The one refusal a NEW client meets against an OLDER daemon: it
-		// does not know the `priority` field. Handed back for one re-ask at normal
-		// priority (see errAdmitPriorityUnknown); every other refusal stays terminal.
-		// Matched BEFORE the exclusive block, which makes every other
-		// E_DAEMON_PROTOCOL terminal for an exclusive request: an exclusive high
-		// request re-asks too, and the re-ask keeps `exclusive` (only HighPriority
-		// is cleared), so exclusivity is still granted or refused by the daemon.
-		if req.HighPriority && response.Code == "E_DAEMON_PROTOCOL" && strings.Contains(response.Error, oldDaemonPriorityRefusal) {
-			_ = conn.Close()
-			return admissionResult{}, false, errAdmitPriorityUnknown
-		}
-		if req.Discountable && response.Code == "E_DAEMON_PROTOCOL" && strings.Contains(response.Error, oldDaemonDiscountRefusal) {
-			_ = conn.Close()
-			return admissionResult{}, false, errAdmitDiscountUnknown
-		}
-		if req.CPUSet && !omitCPUPinned && response.Code == "E_DAEMON_PROTOCOL" &&
-			(strings.Contains(response.Error, oldDaemonCPUPinnedRefusal) || strings.Contains(response.Error, "admit accepts at most") || strings.Contains(response.Error, "admit requires slice")) {
-			_ = conn.Close()
-			return admissionResult{}, false, errAdmitCPUPinnedUnknown
-		}
-		if req.Timeout > 0 && response.Code == "E_DAEMON_PROTOCOL" &&
-			(strings.Contains(response.Error, oldDaemonTimeoutRefusal) || strings.Contains(response.Error, "admit accepts at most") || strings.Contains(response.Error, "admit requires slice")) {
-			_ = conn.Close()
-			return admissionResult{}, false, errAdmitTimeoutUnknown
-		}
-		if (req.Repo != "" || req.Cwd != "") && response.Code == "E_DAEMON_PROTOCOL" &&
-			(strings.Contains(response.Error, oldDaemonRepoRefusal) || strings.Contains(response.Error, oldDaemonCwdRefusal) || strings.Contains(response.Error, "admit accepts at most") || strings.Contains(response.Error, "admit requires slice")) {
-			_ = conn.Close()
-			return admissionResult{}, false, errAdmitRepoContextUnknown
-		}
+		// E_DAEMON_PROTOCOL is included because version skew must be loud, not a
+		// silently contended benchmark.
 		if req.Exclusive {
 			switch response.Code {
 			case "E_ADMIT_EXCLUSIVE_ACTIVE", "U_ADMIT_EXCLUSIVE_UNESTABLISHED", "E_DAEMON_PROTOCOL", "E_DAEMON_BUSY":
@@ -734,7 +630,7 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, omitCPUPinn
 			fmt.Errorf("%s; refusing to launch ungoverned", message)
 	}
 	var grant runnerAdmitGrant
-	if err := json.Unmarshal(response.Data, &grant); err != nil || !validRunnerAdmitGrant(grant) || !validRunnerAdmitCharge(req, grant) {
+	if err := json.Unmarshal(response.Data, &grant); err != nil || !validRunnerAdmitGrant(grant) || !validRunnerAdmitCharge(grant) {
 		if req.Exclusive {
 			_ = conn.Close()
 			return admissionResult{state: "exclusive_unavailable", basis: "reject:exclusive-unavailable"}, false,
@@ -787,17 +683,10 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, omitCPUPinn
 	}, true, nil
 }
 
-// validRunnerAdmitCharge (AIRA-324) accepts a grant's `charge` only where it can
-// mean what it says: absent, or strictly between 0 and the granted reserve on a
-// request that asked to be discountable. A charge on any other grant is a daemon
-// fault, refused like every other malformed grant (refuse, never repair): a
-// client that wrote it into the trailer would claim a booking the daemon may not
-// hold.
-func validRunnerAdmitCharge(req Request, grant runnerAdmitGrant) bool {
-	if grant.Charge == 0 {
-		return true
-	}
-	return req.Discountable && grant.Charge > 0 && grant.Charge < grant.Reserve
+// validRunnerAdmitCharge accepts a grant's `charge` (booked working set) only
+// when absent (0) or strictly between 0 and the granted reserve (hard cap).
+func validRunnerAdmitCharge(grant runnerAdmitGrant) bool {
+	return grant.Charge == 0 || (grant.Charge > 0 && grant.Charge < grant.Reserve)
 }
 
 // warnDaemonWait emits the periodic "waiting for the daemon" line while the client
@@ -899,67 +788,29 @@ func reportConfinePeak(ctx context.Context, request ConfineRequest, report Confi
 
 // ReportPeakSample sends one usage sample to the daemon over the project-less
 // admit socket. Exported because the aitest supervisor's pool sample travels the
-// same verb through the `aira confine-report` CLI face (S17 retired the prior,
-// separately-named CLI relay; the CLI verb is now spelled the same as the wire
-// verb it always sent), and a second transport for the same frame is exactly
-// the kind of duplicate that drifts.
-//
-// AIRA-323 version skew, without a protocol bump. The four completion facts are
-// optional fields a daemon that predates them refuses (E_DAEMON_PROTOCOL, from
-// its count guard or its field allowlist, always before it writes). When a frame
-// that carried any of them is refused with that code, the report is re-sent
-// ONCE without them, so the peak/OOM/budget sample is kept and only the four
-// facts of this run are lost. The same rule keeps the sample when a new daemon
-// refuses one of the values. No re-send on a transport error, a missing reply
-// or any other code: the daemon commits before it replies, so re-sending after
-// a lost reply could write the row twice.
+// same verb through the `aira confine-report` CLI face.
 func ReportPeakSample(ctx context.Context, socketPath string, report ConfinePeakReport) error {
 	if strings.TrimSpace(socketPath) == "" || report.Signature == "" {
 		return errors.New("daemon report unavailable")
 	}
-	err := reportPeakExchangeOnce(ctx, socketPath, confinePeakReportArgs(report, true))
-	if errors.Is(err, errReportCompletionFactsRefused) {
-		return reportPeakExchangeOnce(ctx, socketPath, confinePeakReportArgs(report, false))
-	}
-	return err
+	return reportPeakExchangeOnce(ctx, socketPath, confinePeakReportArgs(report))
 }
 
-// errReportCompletionFactsRefused is an INTERNAL sentinel (AIRA-323), the
-// confine-report counterpart of errAdmitPriorityUnknown: the daemon answered a
-// frame carrying an AIRA-323 completion fact with an E_DAEMON_PROTOCOL refusal.
-// ReportPeakSample answers it with exactly one re-send without the facts. It is
-// matched on the CODE, not the text: a pre-323 daemon has two refusal texts (its
-// count guard and its allowlist), and a refused report is not a launch decision.
-// It never escapes ReportPeakSample.
-var errReportCompletionFactsRefused = errors.New("aira: the daemon refused this report's completion facts")
-
-// confinePeakReportCompletionFields are the optional AIRA-323/AIRA-384 frame fields.
-var confinePeakReportCompletionFields = []string{"wall_ms", "wait_ms", "started_at_ms", "repo", "anon_peak", "cpu_us"}
-
-// confinePeakReportArgs builds the confine-report Request.Args. With
-// withCompletion false it is the pre-323 frame, the re-send's shape: identical
-// to the first frame except that it lacks the completion facts.
-func confinePeakReportArgs(report ConfinePeakReport, withCompletion bool) map[string]any {
+func confinePeakReportArgs(report ConfinePeakReport) map[string]any {
 	args := map[string]any{"signature": report.Signature, "oom": report.OOM}
+	if report.CommandKey != "" {
+		args["command_key"] = report.CommandKey
+	}
 	if report.Kind != "" {
 		args["kind"] = report.Kind
 	}
 	if report.Peak != nil && *report.Peak > 0 {
 		args["peak_rss"] = *report.Peak
 	}
-	// The pair travels together or not at all: the daemon refuses half of it,
-	// because a budget with no provenance is a quantity the classifier cannot
-	// compare with anything.
 	if report.Budget != nil && *report.Budget > 0 && report.BudgetBasis != "" {
 		args["budget"] = *report.Budget
 		args["budget_basis"] = report.BudgetBasis
 	}
-	if !withCompletion {
-		return args
-	}
-	// Nil is the only "absent": the `> 0` idiom above must NOT be copied, since
-	// 0 is a real duration. The values are sent as measured; the daemon's
-	// handler is the one layer that validates them.
 	if report.WallMS != nil {
 		args["wall_ms"] = *report.WallMS
 	}
@@ -1059,29 +910,12 @@ func reportPeakExchangeOnce(ctx context.Context, socketPath string, args map[str
 		return err
 	}
 	if response.OK == nil || !*response.OK || response.Code != "OK" {
-		// Only a WELL-FORMED refusal (ok present and false AND the protocol code)
-		// is re-sent: a contradictory envelope such as ok=true with an error code,
-		// or one with no ok at all, establishes nothing, and the daemon may have
-		// committed before sending it.
-		refused := response.OK != nil && !*response.OK
-		if refused && response.Code == "E_DAEMON_PROTOCOL" && carriesCompletionFacts(args) {
-			return errReportCompletionFactsRefused
-		}
 		if response.Error != "" {
 			return errors.New(response.Error)
 		}
 		return errors.New("daemon rejected confine report")
 	}
 	return nil
-}
-
-func carriesCompletionFacts(args map[string]any) bool {
-	for _, name := range confinePeakReportCompletionFields {
-		if _, present := args[name]; present {
-			return true
-		}
-	}
-	return false
 }
 
 // SendFailfastTrip tells the daemon a --fail-fast task in `slice` has FAILED
@@ -1142,19 +976,6 @@ func readRunnerAdmitFrame(r io.Reader, value any) error {
 		return err
 	}
 	return json.Unmarshal(payload, value)
-}
-
-func jitteredPoll(interval time.Duration, iteration uint64) time.Duration {
-	// Deterministic +/-10% jitter avoids a shared random source and keeps fake
-	// clock tests exact at the max-wait clamp.
-	switch iteration % 3 {
-	case 1:
-		return interval + interval/10
-	case 2:
-		return interval - interval/10
-	default:
-		return interval
-	}
 }
 
 func (r *Runner) warnAdmission(state, reason string) {
@@ -1286,37 +1107,4 @@ func hasParentComponent(path string) bool {
 func pathWithin(root, path string) bool {
 	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func readSliceMemory(path string) (cur, max int64, ok bool, reason string) {
-	currentData, err := os.ReadFile(filepath.Join(path, "memory.current"))
-	if err != nil {
-		return 0, 0, false, "read-error"
-	}
-	maxData, err := os.ReadFile(filepath.Join(path, "memory.max"))
-	if err != nil {
-		return 0, 0, false, "read-error"
-	}
-	current, valid := parseAdmissionMemory(currentData)
-	if !valid {
-		return 0, 0, false, "parse-error"
-	}
-	maxText := strings.TrimSpace(string(maxData))
-	if maxText == "max" {
-		return 0, 0, false, "unbounded"
-	}
-	limit, valid := parseAdmissionMemory(maxData)
-	if !valid {
-		return 0, 0, false, "parse-error"
-	}
-	return current, limit, true, ""
-}
-
-func parseAdmissionMemory(data []byte) (int64, bool) {
-	text := strings.TrimSpace(string(data))
-	if text == "" || len(strings.Fields(text)) != 1 {
-		return 0, false
-	}
-	value, err := strconv.ParseInt(text, 10, 64)
-	return value, err == nil && value >= 0
 }

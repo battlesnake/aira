@@ -103,62 +103,10 @@ func currentSliceForTest(t *testing.T) string {
 	return path
 }
 
-func gateOnlyRunner(t *testing.T, clock Clock, fn func(string) (int64, int64, bool, string)) (*Runner, string) {
+func gateOnlyRunner(t *testing.T, clock Clock, _ func(string) (int64, int64, bool, string)) (*Runner, string) {
 	t.Helper()
 	path := currentSliceForTest(t)
-	return &Runner{memorySlice: path, memoryReserve: 40, admissionMaxWait: 100 * time.Millisecond, pollInterval: 10 * time.Millisecond, clock: clock, sliceMemory: fn}, path
-}
-
-func TestReadSliceMemoryTable(t *testing.T) {
-	for _, tc := range []struct {
-		name, current, max, reason string
-		ok                         bool
-		wantCurrent, wantMax       int64
-		missing                    string
-	}{
-		{name: "values", current: "25\n", max: "100\n", ok: true, wantCurrent: 25, wantMax: 100},
-		{name: "unbounded", current: "25", max: "max", reason: "unbounded"},
-		{name: "empty current", current: "", max: "100", reason: "parse-error"},
-		{name: "negative current", current: "-1", max: "100", reason: "parse-error"},
-		{name: "nonnumeric max", current: "1", max: "many", reason: "parse-error"},
-		{name: "overflow", current: "9223372036854775808", max: "100", reason: "parse-error"},
-		{name: "missing current", max: "100", missing: "memory.current", reason: "read-error"},
-		{name: "missing max", current: "1", missing: "memory.max", reason: "read-error"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if tc.missing != "memory.current" {
-				if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte(tc.current), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.missing != "memory.max" {
-				if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(tc.max), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			cur, max, ok, reason := readSliceMemory(dir)
-			if ok != tc.ok || reason != tc.reason || (ok && (cur != tc.wantCurrent || max != tc.wantMax)) {
-				t.Fatalf("read=(%d,%d,%v,%q)", cur, max, ok, reason)
-			}
-		})
-	}
-
-	t.Run("permission", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root bypasses file permission bits")
-		}
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1"), 0); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte("2"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, ok, reason := readSliceMemory(dir); ok || reason != "read-error" {
-			t.Fatalf("ok=%v reason=%q", ok, reason)
-		}
-	})
+	return &Runner{memorySlice: path, memoryReserve: 40, admissionMaxWait: 100 * time.Millisecond, pollInterval: 10 * time.Millisecond, clock: clock}, path
 }
 
 func TestResolveSlicePathTable(t *testing.T) {
@@ -414,7 +362,6 @@ func TestDaemonAdmitFullFrameWinsWithoutFlock(t *testing.T) {
 	runner := &Runner{
 		memorySlice: path, memoryReserve: 40, admissionMaxWait: time.Millisecond,
 		pollInterval: time.Millisecond, clock: newInstantClock(),
-		sliceMemory: func(string) (int64, int64, bool, string) { return 0, 100, true, "" },
 		admitDialFn: func(context.Context, string) (net.Conn, error) { return conn, nil },
 	}
 	// S13: there is no flock fallback to probe — "never flocks" is now structural.
@@ -460,7 +407,6 @@ func TestAdmitTransportFailureReconnectsAndNeverFlocks(t *testing.T) {
 	runner := &Runner{
 		memorySlice: path, memoryReserve: 40, admissionMaxWait: time.Second,
 		pollInterval: time.Millisecond, clock: newInstantClock(), admitDialFn: dial,
-		sliceMemory: func(string) (int64, int64, bool, string) { return 0, 100, true, "" },
 	}
 	result, err := runner.admit(context.Background(), Request{})
 	if err != nil || result.state != "waited" {
@@ -494,7 +440,6 @@ func TestAdmitWellFormedRefusalIsTerminalNeverFlocks(t *testing.T) {
 			runner := &Runner{
 				memorySlice: path, memoryReserve: 40, admissionMaxWait: time.Second,
 				pollInterval: time.Millisecond, clock: newInstantClock(), admitDialFn: dial,
-				sliceMemory: func(string) (int64, int64, bool, string) { return 0, 100, true, "" },
 			}
 			result, err := runner.admit(context.Background(), Request{})
 			if err == nil {
@@ -523,7 +468,6 @@ func TestAdmitWedgedDaemonBlocksUntilContextCancel(t *testing.T) {
 	runner := &Runner{
 		memorySlice: path, memoryReserve: 40, admissionMaxWait: time.Second,
 		pollInterval: time.Millisecond, clock: systemClock{}, admitDialFn: dial,
-		sliceMemory: func(string) (int64, int64, bool, string) { return 0, 100, true, "" },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()

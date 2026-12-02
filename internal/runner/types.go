@@ -60,6 +60,7 @@ type Request struct {
 	Argv                  []string      `json:"argv"`
 	NoAdmit               bool          // bypass the configured memory-admission gate
 	ResourceSignature     string        `json:"resource_signature,omitempty"`
+	CommandKey            string        `json:"command_key,omitempty"`
 	MemoryReserveOverride *int64        `json:"memory_reserve_override,omitempty"`
 	MemoryReserveBasis    string        `json:"memory_reserve_basis,omitempty"`
 	MemoryReservePinned   bool          `json:"memory_reserve_pinned,omitempty"`
@@ -117,7 +118,6 @@ type Config struct {
 	AdmissionMaxWait time.Duration
 	PollInterval     time.Duration
 	Clock            Clock
-	sliceMemoryFn    func(path string) (cur, max int64, ok bool, reason string)
 	Diagnostics      io.Writer
 }
 

@@ -1253,7 +1253,7 @@ func TestConfineRejectedAdmissionCreatesNoScopeAndStartsNoChild(t *testing.T) {
 				start:            func(*confineCommand) error { started = true; return nil },
 			}
 			deps.admit = func(ctx context.Context, path string, request ConfineRequest, reserve int64) (admissionResult, error) {
-				r := &Runner{memorySlice: path, memoryReserve: reserve, admissionMaxWait: time.Second, pollInterval: time.Millisecond, clock: newInstantClock(), sliceMemory: func(string) (int64, int64, bool, string) { return 0, 64 << 30, true, "" }}
+				r := &Runner{memorySlice: path, memoryReserve: reserve, admissionMaxWait: time.Second, pollInterval: time.Millisecond, clock: newInstantClock()}
 				client, server := net.Pipe()
 				r.admitDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }
 				go func() {
@@ -1384,9 +1384,26 @@ func TestConfineDaemonLeaseHeldUntilScopeTeardown(t *testing.T) {
 		}
 		return cgroupUsage{}
 	}
-	deps.reportPeak = func(context.Context, ConfineRequest, ConfinePeakReport) error { return nil }
+	var peakCalled, runCalled bool
+	deps.reportPeak = func(context.Context, ConfineRequest, ConfinePeakReport) error {
+		peakCalled = true
+		if closer.count != 1 {
+			t.Fatalf("daemon lease closes=%d at reportPeak; want 1 (released before telemetry RPCs)", closer.count)
+		}
+		return nil
+	}
+	deps.reportRun = func(context.Context, ConfineRequest, ConfineRunReport) error {
+		runCalled = true
+		if closer.count != 1 {
+			t.Fatalf("daemon lease closes=%d at reportRun; want 1 (released before telemetry RPCs)", closer.count)
+		}
+		return nil
+	}
 	if _, err := confineWithDeps(context.Background(), ConfineRequest{Slice: "finite.slice", Argv: []string{"/bin/true"}, SelfPath: os.Args[0], Stderr: io.Discard}, deps); err != nil {
 		t.Fatal(err)
+	}
+	if !peakCalled || !runCalled {
+		t.Fatalf("telemetry hooks peakCalled=%v runCalled=%v, want both true", peakCalled, runCalled)
 	}
 	if closer.count != 1 {
 		t.Fatalf("lease closes=%d", closer.count)

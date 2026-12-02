@@ -22,7 +22,6 @@ type Runner struct {
 	admissionMaxWait time.Duration
 	pollInterval     time.Duration
 	clock            Clock
-	sliceMemory      func(path string) (cur, max int64, ok bool, reason string)
 	diagnostics      io.Writer
 	admitSocketPath  string
 	admitDialFn      func(context.Context, string) (net.Conn, error)
@@ -47,16 +46,12 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = systemClock{}
 	}
-	if cfg.sliceMemoryFn == nil {
-		cfg.sliceMemoryFn = readSliceMemory
-	}
 	return &Runner{
 		memorySlice:      strings.TrimSpace(cfg.MemorySlice),
 		memoryReserve:    cfg.MemoryReserve,
 		admissionMaxWait: cfg.AdmissionMaxWait,
 		pollInterval:     cfg.PollInterval,
 		clock:            cfg.Clock,
-		sliceMemory:      cfg.sliceMemoryFn,
 		diagnostics:      cfg.Diagnostics,
 	}, nil
 }

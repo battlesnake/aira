@@ -26,7 +26,6 @@ func TestAdmissionFailfastTrippedIsDistinctTerminalRefusal(t *testing.T) {
 		admissionMaxWait: time.Second,
 		pollInterval:     time.Millisecond,
 		clock:            newInstantClock(),
-		sliceMemory:      func(string) (int64, int64, bool, string) { return 0, 64 << 30, true, "" },
 	}
 	client, server := net.Pipe()
 	runner.admitDialFn = func(context.Context, string) (net.Conn, error) { return client, nil }
