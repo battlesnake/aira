@@ -149,8 +149,9 @@ type sliceCeilingSnapshot struct {
 	// TTL has not yet expired. Every operator surface must say so -- presenting a
 	// stale MemAvailable as the current one is a fabricated fact, which is the
 	// same class of dishonesty as a fabricated zero.
-	Held bool
-	At   time.Time
+	Held             bool
+	OutsideConsumers []runner.ConfineOutsideConsumer
+	At               time.Time
 }
 
 type sliceCeilingDeps struct {
@@ -158,6 +159,7 @@ type sliceCeilingDeps struct {
 	readSliceParts   func(string) (current, reclaimable, maximum int64, ok bool, reason string)
 	readSliceCurrent func(string) (int64, bool)
 	readMemAvailable func() (int64, bool, string)
+	scanOutside      func(slicePath string) []runner.ConfineOutsideConsumer
 	policy           sliceCeilingPolicy
 	samples          int
 	quantum          int64
@@ -184,11 +186,12 @@ type sliceCeilingState struct {
 	// sample failed would be exactly the fake-zero AIRA forbids, and deriving
 	// throttled/unthrottled from `published > 0` would call a full-ceiling hold
 	// "throttled" -- the published value equals the maximum in that case.
-	lastState        string
-	lastBasis        string
-	lastStaticMax    int64
-	lastMemAvailable int64
-	lastSliceAnon    int64
+	lastState            string
+	lastBasis            string
+	lastStaticMax        int64
+	lastMemAvailable     int64
+	lastSliceAnon        int64
+	lastOutsideConsumers []runner.ConfineOutsideConsumer
 
 	// path is the canonical slice every accumulated sample describes. A sample
 	// is a fact about a SLICE, not about the machine, so the window must not
@@ -543,9 +546,13 @@ func evaluateSliceCeiling(mode sliceCeilingMode, state *sliceCeilingState, deps 
 	if state.published < maximum {
 		snapshot.State, snapshot.Basis = sliceCeilingThrottled, basis
 	}
+	if snapshot.State == sliceCeilingThrottled && snapshot.Basis == sliceCeilingBasisPressure && deps.scanOutside != nil {
+		snapshot.OutsideConsumers = deps.scanOutside(path)
+	}
 	state.lastState, state.lastBasis = snapshot.State, snapshot.Basis
 	state.lastStaticMax, state.lastMemAvailable = maximum, available
 	state.lastSliceAnon = snapshot.SliceAnon
+	state.lastOutsideConsumers = snapshot.OutsideConsumers
 	// AIRA-33. A RAISE used to wake the RAM-aware governor, which was the only
 	// SIGNAL-driven consumer of this ceiling. With that scheduler deleted, every
 	// remaining consumer re-polls on its own timer and needs no kick: the slice
@@ -574,6 +581,7 @@ func sliceCeilingHold(mode sliceCeilingMode, state *sliceCeilingState, deps slic
 		state.published = 0
 		state.lastState, state.lastBasis = "", ""
 		state.lastStaticMax, state.lastMemAvailable, state.lastSliceAnon = 0, 0, 0
+		state.lastOutsideConsumers = nil
 		// Expiry hands admission back the RAW maximum, so it is an effective
 		// RAISE. It woke the governor for that reason until AIRA-33 deleted it;
 		// no remaining consumer is kick-driven (see evaluateSliceCeiling).
@@ -581,11 +589,17 @@ func sliceCeilingHold(mode sliceCeilingMode, state *sliceCeilingState, deps slic
 			Mode: mode, SlicePath: path, State: sliceCeilingUnevaluated, Reason: reason, At: now,
 		}
 	}
+	var outside []runner.ConfineOutsideConsumer
+	if state.lastState == sliceCeilingThrottled && state.lastBasis == sliceCeilingBasisPressure && len(state.lastOutsideConsumers) > 0 {
+		outside = make([]runner.ConfineOutsideConsumer, len(state.lastOutsideConsumers))
+		copy(outside, state.lastOutsideConsumers)
+	}
 	return sliceCeilingSnapshot{
 		Mode: mode, SlicePath: path, State: state.lastState, Basis: state.lastBasis,
 		Ceiling: state.published, StaticMax: state.lastStaticMax,
 		MemAvailable: state.lastMemAvailable, SliceAnon: state.lastSliceAnon,
-		Reason: reason, Held: true, At: now,
+		OutsideConsumers: outside,
+		Reason:           reason, Held: true, At: now,
 	}
 }
 
@@ -764,6 +778,19 @@ func sliceCeilingEffectiveMaximum(snapshot sliceCeilingSnapshot, maximum int64) 
 }
 
 func realSliceCeilingDeps(s *Server, policy sliceCeilingPolicy) sliceCeilingDeps {
+	var scanOutside func(string) []runner.ConfineOutsideConsumer
+	if s != nil && !s.shimMode() {
+		mount, mountErr := runner.UnifiedCgroupMount()
+		if mountErr == nil {
+			scanOutside = func(slicePath string) []runner.ConfineOutsideConsumer {
+				rel := sliceRelPathFromCgroupRoot(mount, slicePath)
+				if rel == "" {
+					return nil
+				}
+				return scanOutsideSliceRSS(defaultOutsideRSSProcRoot, rel, defaultOutsideRSSMinBytes, defaultOutsideRSSLimit)
+			}
+		}
+	}
 	return sliceCeilingDeps{
 		resolveSlice: func() (string, bool, string) {
 			return s.sliceResolver()(runner.DefaultConfineSlice)
@@ -771,6 +798,7 @@ func realSliceCeilingDeps(s *Server, policy sliceCeilingPolicy) sliceCeilingDeps
 		readSliceParts:   readSliceCeilingParts,
 		readSliceCurrent: readSliceCeilingCurrent,
 		readMemAvailable: readMemAvailable,
+		scanOutside:      scanOutside,
 		policy:           policy,
 		samples:          sliceCeilingSamples,
 		quantum:          sliceCeilingQuantum,

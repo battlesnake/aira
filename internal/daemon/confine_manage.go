@@ -354,6 +354,7 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 				CeilingHeld:        ceiling.Held,
 				CeilingStaticBytes: ceiling.StaticMax,
 				MemAvailableBytes:  ceiling.MemAvailable,
+				OutsideConsumers:   outsideConsumersForWire(ceiling, s.shimMode()),
 			}
 			// AIRA-127. The system-and-slice frame `aira top` draws its RAM bar
 			// in, from the SAME reading whose `ok` gates this whole struct plus
@@ -532,6 +533,15 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 	default:
 		return confineManagementError(errors.New("E_UNKNOWN_VERB: unknown confine management verb"))
 	}
+}
+
+func outsideConsumersForWire(ceiling sliceCeilingSnapshot, shim bool) []runner.ConfineOutsideConsumer {
+	if shim || ceiling.State != sliceCeilingThrottled || ceiling.Basis != sliceCeilingBasisPressure || len(ceiling.OutsideConsumers) == 0 {
+		return nil
+	}
+	out := make([]runner.ConfineOutsideConsumer, len(ceiling.OutsideConsumers))
+	copy(out, ceiling.OutsideConsumers)
+	return out
 }
 
 func stringArg(args map[string]any, name string) string {
