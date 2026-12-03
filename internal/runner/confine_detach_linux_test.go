@@ -34,16 +34,17 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	fakeSupervisorEnv        = "AIRA_CONFINE_FAKE_SUPERVISOR"
-	fakeSupervisorCmdlineEnv = "AIRA_CONFINE_FAKE_SUPERVISOR_CMDLINE"
-	detachStateDirEnv        = "AIRA_CONFINE_TEST_STATE_DIR"
-	detachLaunchArgvEnv      = "AIRA_CONFINE_TEST_ARGV"
-	detachLaunchSliceEnv     = "AIRA_CONFINE_TEST_SLICE"
-	detachLaunchNoAckEnv     = "AIRA_CONFINE_TEST_SKIP_ACK"
-	detachLaunchSummaryEnv   = "AIRA_CONFINE_TEST_SUMMARY_FILE"
-	detachSuperviseHoldEnv   = "AIRA_CONFINE_TEST_HOLD"
-	detachLaunchDoneMarker   = "AIRA_CONFINE_TEST_LAUNCH_MARKER"
-	detachSuperviseRealMode  = ""
+	fakeSupervisorEnv          = "AIRA_CONFINE_FAKE_SUPERVISOR"
+	fakeSupervisorCmdlineEnv   = "AIRA_CONFINE_FAKE_SUPERVISOR_CMDLINE"
+	fakeSupervisorExitStampEnv = "AIRA_CONFINE_FAKE_EXIT_STAMP"
+	detachStateDirEnv          = "AIRA_CONFINE_TEST_STATE_DIR"
+	detachLaunchArgvEnv        = "AIRA_CONFINE_TEST_ARGV"
+	detachLaunchSliceEnv       = "AIRA_CONFINE_TEST_SLICE"
+	detachLaunchNoAckEnv       = "AIRA_CONFINE_TEST_SKIP_ACK"
+	detachLaunchSummaryEnv     = "AIRA_CONFINE_TEST_SUMMARY_FILE"
+	detachSuperviseHoldEnv     = "AIRA_CONFINE_TEST_HOLD"
+	detachLaunchDoneMarker     = "AIRA_CONFINE_TEST_LAUNCH_MARKER"
+	detachSuperviseRealMode    = ""
 )
 
 func TestMain(m *testing.M) {
@@ -209,6 +210,7 @@ func runFakeConfineSupervisor(mode string, argv []string) int {
 	}
 	var acknowledgement [1]byte
 	if _, err := io.ReadFull(ack, acknowledgement[:]); err != nil {
+		record.Phase = ConfineDetachPhaseFinished
 		record.Terminal, record.EndedAt = true, nowString(nil)
 		record.ErrorCode = CodeConfineDetachCancelled
 		record.Error = "the launcher did not acknowledge the detached handle"
@@ -216,6 +218,31 @@ func runFakeConfineSupervisor(mode string, argv []string) int {
 		return 3
 	}
 	if mode == "cancel-probe" {
+		return 0
+	}
+	if strings.HasPrefix(mode, "exit-after:") {
+		delay, parseErr := time.ParseDuration(strings.TrimPrefix(mode, "exit-after:"))
+		if parseErr != nil {
+			return 3
+		}
+		record.Phase, record.RunningAt = ConfineDetachPhaseRunning, nowString(nil)
+		_ = job.write(record)
+		_, _ = job.stdout.WriteString("done\n")
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		record.Phase = ConfineDetachPhaseFinished
+		record.Terminal, record.EndedAt = true, nowString(nil)
+		zero := 0
+		record.Exit = &zero
+		_ = job.write(record)
+		job.close()
+		if stampFile := os.Getenv(fakeSupervisorExitStampEnv); stampFile != "" {
+			_ = os.WriteFile(stampFile, []byte(strconv.FormatInt(time.Now().UnixNano(), 10)), 0o600)
+		}
+		// Exit via exit_group directly so -race's ~1s TSan finalizer does not
+		// skew pidfd wakeup latency measurements or rapid-exit loops.
+		unix.Exit(0)
 		return 0
 	}
 	// "survive": keep working until something kills us. Each tick appends to the
@@ -228,6 +255,7 @@ func runFakeConfineSupervisor(mode string, argv []string) int {
 		_, _ = job.stdout.WriteString("tick\n")
 		time.Sleep(20 * time.Millisecond)
 	}
+	record.Phase = ConfineDetachPhaseFinished
 	record.Terminal, record.EndedAt = true, nowString(nil)
 	zero := 0
 	record.Exit = &zero
@@ -1197,6 +1225,9 @@ func TestSuperviseConfineDetachedWritesATerminalRecordWhenTheLaunchFails(t *test
 	if !record.Terminal {
 		t.Fatal("a failed launch left a non-terminal record, which reads as outcome-unknown forever")
 	}
+	if record.Phase != ConfineDetachPhaseFinished {
+		t.Fatalf("phase=%q, want %q on a terminal record", record.Phase, ConfineDetachPhaseFinished)
+	}
 	if record.Exit != nil {
 		t.Fatalf("a failed launch fabricated exit %d", *record.Exit)
 	}
@@ -1264,6 +1295,9 @@ func TestSuperviseConfineDetachedWritesATerminalRecordOnAPanic(t *testing.T) {
 	record := soleDetachRecord(t, state)
 	if !record.Terminal {
 		t.Fatal("a panicking supervisor left a non-terminal record, which reads as outcome-unknown forever")
+	}
+	if record.Phase != ConfineDetachPhaseFinished {
+		t.Fatalf("phase=%q, want %q on a terminal panic record", record.Phase, ConfineDetachPhaseFinished)
 	}
 	if record.Exit != nil {
 		t.Fatalf("a panicking supervisor fabricated exit %d", *record.Exit)
@@ -1379,8 +1413,11 @@ func TestRealSupervisorRefusesToRunAnUnacknowledgedJob(t *testing.T) {
 	if record.Exit != nil {
 		t.Fatalf("a cancelled launch fabricated exit %d", *record.Exit)
 	}
-	if record.Phase != ConfineDetachPhaseAdmitting {
-		t.Fatalf("phase=%q: the cancel must happen at the launch gate, before admission", record.Phase)
+	if record.Phase != ConfineDetachPhaseFinished {
+		t.Fatalf("phase=%q, want %q on a terminal cancelled record", record.Phase, ConfineDetachPhaseFinished)
+	}
+	if record.AdmittingAt == "" || record.RunningAt != "" {
+		t.Fatalf("admitting_at=%q running_at=%q: the cancel must happen at the launch gate, before admission", record.AdmittingAt, record.RunningAt)
 	}
 }
 
@@ -1575,6 +1612,9 @@ func TestConfineDetachEndToEndSurvivesTheLauncherAndCapturesTheOutcome(t *testin
 	if record.Exit == nil || *record.Exit != 7 {
 		t.Fatalf("exit = %v, want 7 (error %q %q)", record.Exit, record.ErrorCode, record.Error)
 	}
+	if record.Phase != ConfineDetachPhaseFinished {
+		t.Fatalf("phase=%q, want %q on a terminal record", record.Phase, ConfineDetachPhaseFinished)
+	}
 	stdout, err := os.ReadFile(record.StdoutPath)
 	if err != nil || !strings.Contains(string(stdout), "out") {
 		t.Fatalf("captured stdout = %q (%v)", stdout, err)
@@ -1688,5 +1728,377 @@ func TestDetachedSupervisorRunsTheControlFileArgvNotItsDisplayArgs(t *testing.T)
 	}
 	if record := soleDetachRecord(t, state); record.Exit == nil || *record.Exit != 0 {
 		t.Fatalf("record = %+v, want the control file's job to exit 0", record)
+	}
+}
+
+// TestConfineDetachStatusTOCTOUBarrier proves the linearizable re-read barrier:
+// when the initial read sees Terminal=false and the supervisor finishes and
+// atomically renames record.json (Terminal=true) before the liveness probe runs,
+// status queries MUST resolve as finished (never outcome-unknown). Conversely,
+// a genuinely dead supervisor whose record remains non-terminal MUST still
+// resolve as outcome-unknown without re-probing.
+func TestConfineDetachStatusTOCTOUBarrier(t *testing.T) {
+	writeFixture := func(t *testing.T, state, name, owner string) (*confineDetachJob, ConfineDetachRecord) {
+		t.Helper()
+		scopeID := confineScopeID(name, owner)
+		job, err := openConfineDetachJob(state, scopeID)
+		if err != nil {
+			t.Fatalf("open job: %v", err)
+		}
+		t.Cleanup(job.close)
+		stdoutPath, stderrPath, logPath := job.paths()
+		record := ConfineDetachRecord{
+			Schema: ConfineDetachSchema, ScopeID: scopeID, Name: name, Owner: owner,
+			Supervisor: PIDIdentity{PID: os.Getpid(), StartTick: 12345, BootID: "boot-test"},
+			Phase:      ConfineDetachPhaseRunning, StartedAt: nowString(nil),
+			StdoutPath: stdoutPath, StderrPath: stderrPath, SupervisorLogPath: logPath,
+		}
+		if err := job.write(record); err != nil {
+			t.Fatalf("write initial record: %v", err)
+		}
+		return job, record
+	}
+
+	t.Run("TOCTOU exit before !alive resolves finished via scope, name, and list", func(t *testing.T) {
+		for _, mode := range []string{"scope-id", "name", "list"} {
+			t.Run(mode, func(t *testing.T) {
+				state := t.TempDir()
+				job, record := writeFixture(t, state, "race-job", "session-a")
+				probeCalls := 0
+				prev := confineSupervisorProbe
+				confineSupervisorProbe = func(PIDIdentity) (bool, bool) {
+					probeCalls++
+					// Simulate supervisor finishing & atomically renaming record.json
+					// between first read (Terminal=false) and liveness probe (!alive).
+					exitZero := 0
+					terminal := record
+					terminal.Phase = ConfineDetachPhaseFinished
+					terminal.Terminal = true
+					terminal.EndedAt = nowString(nil)
+					terminal.Exit = &exitZero
+					if err := job.write(terminal); err != nil {
+						t.Errorf("write terminal record during probe: %v", err)
+					}
+					return false, true
+				}
+				t.Cleanup(func() { confineSupervisorProbe = prev })
+
+				var status ConfineDetachStatus
+				var err error
+				switch mode {
+				case "scope-id":
+					status, err = ConfineDetachStatusFor(state, record.ScopeID, "session-a")
+				case "name":
+					status, err = ConfineDetachStatusFor(state, "race-job", "session-a")
+				case "list":
+					var listed []ConfineDetachStatus
+					listed, err = ConfineDetachStatusList(state, "session-a")
+					if err == nil && len(listed) == 1 {
+						status = listed[0]
+					} else if err == nil {
+						t.Fatalf("listed %d statuses, want 1", len(listed))
+					}
+				}
+				if err != nil {
+					t.Fatalf("status (%s): %v", mode, err)
+				}
+				if status.State != ConfineDetachFinished {
+					t.Fatalf("mode=%s state=%q reason=%q, want finished", mode, status.State, status.Reason)
+				}
+				if status.Record.Exit == nil || *status.Record.Exit != 0 {
+					t.Fatalf("mode=%s exit=%v, want 0", mode, status.Record.Exit)
+				}
+				if status.Record.Phase != ConfineDetachPhaseFinished {
+					t.Fatalf("mode=%s phase=%q, want %q", mode, status.Record.Phase, ConfineDetachPhaseFinished)
+				}
+				if probeCalls != 1 {
+					t.Fatalf("probe called %d times, want 1", probeCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("TOCTOU exit before !evaluated resolves finished", func(t *testing.T) {
+		state := t.TempDir()
+		job, record := writeFixture(t, state, "uneval-race", "session-a")
+		prev := confineSupervisorProbe
+		confineSupervisorProbe = func(PIDIdentity) (bool, bool) {
+			exitTwo := 2
+			terminal := record
+			terminal.Phase = ConfineDetachPhaseFinished
+			terminal.Terminal = true
+			terminal.EndedAt = nowString(nil)
+			terminal.Exit = &exitTwo
+			_ = job.write(terminal)
+			return false, false
+		}
+		t.Cleanup(func() { confineSupervisorProbe = prev })
+
+		status, err := ConfineDetachStatusFor(state, record.ScopeID, "session-a")
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if status.State != ConfineDetachFinished || status.Record.Exit == nil || *status.Record.Exit != 2 {
+			t.Fatalf("state=%q exit=%v, want finished exit=2", status.State, status.Record.Exit)
+		}
+	})
+
+	t.Run("genuine dead supervisor remains outcome-unknown without re-probing", func(t *testing.T) {
+		state := t.TempDir()
+		_, record := writeFixture(t, state, "sigkilled", "session-a")
+		probeCalls := 0
+		prev := confineSupervisorProbe
+		confineSupervisorProbe = func(PIDIdentity) (bool, bool) {
+			probeCalls++
+			return false, true
+		}
+		t.Cleanup(func() { confineSupervisorProbe = prev })
+
+		status, err := ConfineDetachStatusFor(state, record.ScopeID, "session-a")
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if status.State != ConfineDetachOutcomeUnknown {
+			t.Fatalf("state=%q, want outcome-unknown", status.State)
+		}
+		if !strings.Contains(status.Reason, "wrote no terminal record") {
+			t.Fatalf("reason=%q, want 'wrote no terminal record'", status.Reason)
+		}
+		if probeCalls != 1 {
+			t.Fatalf("probe called %d times, want 1 (must not re-probe on re-read)", probeCalls)
+		}
+	})
+
+	t.Run("genuine unevaluated supervisor remains outcome-unknown", func(t *testing.T) {
+		state := t.TempDir()
+		_, record := writeFixture(t, state, "uneval", "session-a")
+		probeCalls := 0
+		prev := confineSupervisorProbe
+		confineSupervisorProbe = func(PIDIdentity) (bool, bool) {
+			probeCalls++
+			return false, false
+		}
+		t.Cleanup(func() { confineSupervisorProbe = prev })
+
+		status, err := ConfineDetachStatusFor(state, record.ScopeID, "session-a")
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if status.State != ConfineDetachOutcomeUnknown || !strings.Contains(status.Reason, "could not be evaluated") {
+			t.Fatalf("state=%q reason=%q", status.State, status.Reason)
+		}
+		if probeCalls != 1 {
+			t.Fatalf("probe called %d times, want 1", probeCalls)
+		}
+	})
+}
+
+// TestConfineDetachO1LookupAndFilteredListWith1000Siblings verifies that:
+// (1) canonical scope-ID lookup opens only that single scope directory (O(1)),
+// (2) name/PID lookup pre-filters basenames before opening any record.json and
+// preserves exact AIRA-313 foreign-owner wording, and
+// (3) ConfineDetachStatusList pre-filters by owner before opening record.json.
+func TestConfineDetachO1LookupAndFilteredListWith1000Siblings(t *testing.T) {
+	state := t.TempDir()
+	nowNano := time.Now().UnixNano()
+	// Seed 1000 unrelated sibling directories belonging to other owners.
+	// Deliberately populate them with invalid JSON / missing record.json so
+	// reading them would surface ReadError, and chmod 000 several of them so
+	// opening them would fail even at openat.
+	for i := 0; i < 1000; i++ {
+		sibID := fmt.Sprintf("CONFINE-sib%d-%d-%s@other-%d", i, 10000+i, strconv.FormatInt(nowNano-int64(i+1), 36), i%10)
+		sibDir := filepath.Join(state, sibID)
+		if err := os.Mkdir(sibDir, 0o700); err != nil {
+			t.Fatalf("mkdir sibling %d: %v", i, err)
+		}
+		if i < 5 {
+			if err := os.Chmod(sibDir, 0o000); err != nil {
+				t.Fatalf("chmod sibling %d: %v", i, err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(sibDir, 0o700) })
+		}
+	}
+	// Seed a foreign-owner sibling with the same name as a query we will test
+	// for AIRA-313 wording, with NO readable record.json inside (proving the
+	// foreign count comes purely from basenames).
+	foreignSameName := fmt.Sprintf("CONFINE-foreignonly-55555-%s@session-b", strconv.FormatInt(nowNano-2000, 36))
+	if err := os.Mkdir(filepath.Join(state, foreignSameName), 0o000); err != nil {
+		t.Fatalf("mkdir foreign sibling: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(state, foreignSameName), 0o700) })
+
+	// Create one valid target job owned by session-a.
+	scopeID := confineScopeID("target", "session-a")
+	job, err := openConfineDetachJob(state, scopeID)
+	if err != nil {
+		t.Fatalf("open target: %v", err)
+	}
+	defer job.close()
+	exitZero := 0
+	stdoutPath, stderrPath, logPath := job.paths()
+	target := ConfineDetachRecord{
+		Schema: ConfineDetachSchema, ScopeID: scopeID, Name: "target", Owner: "session-a",
+		Supervisor: PIDIdentity{PID: os.Getpid(), StartTick: processStartTick(os.Getpid()), BootID: bootIDOrEmpty()},
+		Phase:      ConfineDetachPhaseFinished, StartedAt: nowString(nil), EndedAt: nowString(nil),
+		Terminal: true, Exit: &exitZero,
+		StdoutPath: stdoutPath, StderrPath: stderrPath, SupervisorLogPath: logPath,
+	}
+	if err := job.write(target); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	// 1. Direct O(1) readConfineDetachScope + ConfineDetachStatusFor by scope ID.
+	rec, found, err := readConfineDetachScope(state, scopeID)
+	if err != nil || !found || rec.ReadError != "" || rec.ScopeID != scopeID {
+		t.Fatalf("readConfineDetachScope: found=%v err=%v rec=%+v", found, err, rec)
+	}
+	// Missing canonical scope ID is O(1) miss.
+	missingScope := fmt.Sprintf("CONFINE-absent-99999-%s@session-a", strconv.FormatInt(nowNano-5000, 36))
+	if _, found, err := readConfineDetachScope(state, missingScope); err != nil || found {
+		t.Fatalf("missing scope: found=%v err=%v", found, err)
+	}
+	// Symlink scope dir is ignored (found=false).
+	symlinkScope := fmt.Sprintf("CONFINE-sym-99998-%s@session-a", strconv.FormatInt(nowNano-5001, 36))
+	if err := os.Symlink(filepath.Join(state, scopeID), filepath.Join(state, symlinkScope)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, found, err := readConfineDetachScope(state, symlinkScope); err != nil || found {
+		t.Fatalf("symlink scope should not be followed: found=%v err=%v", found, err)
+	}
+
+	start := time.Now()
+	status, err := ConfineDetachStatusFor(state, scopeID, "session-b")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("status by scope ID: %v", err)
+	}
+	if status.State != ConfineDetachFinished || status.Record.ScopeID != scopeID {
+		t.Fatalf("status=%+v", status)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("O(1) scope-ID lookup took %s with 1000 siblings, expected <100ms", elapsed)
+	}
+
+	// 2. Filtered name and PID lookup.
+	for _, selector := range []string{"target", strconv.Itoa(os.Getpid())} {
+		got, err := ConfineDetachStatusFor(state, selector, "session-a")
+		if err != nil {
+			t.Fatalf("status by %q: %v", selector, err)
+		}
+		if got.Record.ScopeID != scopeID || got.State != ConfineDetachFinished {
+			t.Fatalf("selector %q resolved to %+v", selector, got)
+		}
+	}
+
+	// 3. Foreign-owner lookup preserves exact AIRA-313 wording without opening foreign dir.
+	_, err = ConfineDetachStatusFor(state, "foreignonly", "session-a")
+	if err == nil {
+		t.Fatal("foreign-owner selector succeeded, want E_CONFINE_NOT_FOUND")
+	}
+	if !strings.HasPrefix(err.Error(), CodeConfineNotFound+":") ||
+		!strings.Contains(err.Error(), "1 matched other owners") ||
+		strings.Contains(err.Error(), "--owner") {
+		t.Fatalf("foreign-owner error lost AIRA-313 wording: %v", err)
+	}
+
+	// 4. ConfineDetachStatusList filters by owner before opening any sibling record.
+	listed, err := ConfineDetachStatusList(state, "session-a")
+	if err != nil {
+		t.Fatalf("status list: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Record.ScopeID != scopeID || listed[0].State != ConfineDetachFinished {
+		t.Fatalf("listed=%+v, want only %s", listed, scopeID)
+	}
+}
+
+// TestPruneConfineDetachStore verifies safe opportunistic retention:
+// - old terminal records whose EndedAt is older than maxAge are removed,
+// - old-launch records whose EndedAt is recent (long-running jobs) are spared,
+// - old non-terminal records (live servers / crashed jobs) are spared,
+// - recent-launch records are skipped from basename without opening,
+// - symlinks are never followed or removed, and
+// - .last-prune rate-limits sweeps to at most once per interval.
+func TestPruneConfineDetachStore(t *testing.T) {
+	state := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	oldStamp := now.Add(-10 * 24 * time.Hour)
+	recentStamp := now.Add(-2 * 24 * time.Hour)
+
+	makeScope := func(name string, stamp time.Time, terminal bool, endedAt time.Time) string {
+		t.Helper()
+		scopeID := fmt.Sprintf("CONFINE-%s-%d-%s@session-a", name, os.Getpid(), strconv.FormatInt(stamp.UnixNano(), 36))
+		job, err := openConfineDetachJob(state, scopeID)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer job.close()
+		exitZero := 0
+		rec := ConfineDetachRecord{
+			Schema: ConfineDetachSchema, ScopeID: scopeID, Name: name, Owner: "session-a",
+			Supervisor: PIDIdentity{PID: os.Getpid(), StartTick: 1, BootID: "b"},
+			Phase:      ConfineDetachPhaseRunning, StartedAt: stamp.Format(time.RFC3339Nano),
+			Terminal: terminal,
+		}
+		if terminal {
+			rec.Phase = ConfineDetachPhaseFinished
+			rec.Exit = &exitZero
+			if !endedAt.IsZero() {
+				rec.EndedAt = endedAt.Format(time.RFC3339Nano)
+			}
+		}
+		if err := job.write(rec); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return scopeID
+	}
+
+	expired := makeScope("expired", oldStamp, true, now.Add(-8*24*time.Hour))
+	longJobRecentEnd := makeScope("longjob", oldStamp, true, now.Add(-1*time.Hour))
+	oldNonTerminal := makeScope("server", oldStamp, false, time.Time{})
+	recentUnopenable := makeScope("recent", recentStamp, true, now.Add(-1*24*time.Hour))
+	// Make recentUnopenable unreadable to prove basename pre-filter skips it without opening.
+	if err := os.Chmod(filepath.Join(state, recentUnopenable), 0o000); err != nil {
+		t.Fatalf("chmod recent: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(state, recentUnopenable), 0o700) })
+
+	// Symlink with old basename pointing to an external victim directory.
+	victim := t.TempDir()
+	victimFile := filepath.Join(victim, "keep.txt")
+	if err := os.WriteFile(victimFile, []byte("precious"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	symlinkOld := fmt.Sprintf("CONFINE-symold-%d-%s@session-a", os.Getpid(), strconv.FormatInt(oldStamp.UnixNano(), 36))
+	if err := os.Symlink(victim, filepath.Join(state, symlinkOld)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	pruneConfineDetachStore(state, now, 7*24*time.Hour, time.Hour)
+
+	if _, err := os.Stat(filepath.Join(state, expired)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired dir %s was not pruned (err=%v)", expired, err)
+	}
+	for _, keep := range []string{longJobRecentEnd, oldNonTerminal, recentUnopenable} {
+		if _, err := os.Lstat(filepath.Join(state, keep)); err != nil {
+			t.Fatalf("spared dir %s disappeared: %v", keep, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(state, symlinkOld)); err != nil {
+		t.Fatalf("symlink entry %s was removed: %v", symlinkOld, err)
+	}
+	if _, err := os.Stat(victimFile); err != nil {
+		t.Fatalf("symlink target was damaged: %v", err)
+	}
+
+	// Rate limiting: adding another expired dir 30m later must NOT be pruned yet.
+	expired2 := makeScope("expired2", oldStamp.Add(-time.Second), true, now.Add(-8*24*time.Hour))
+	pruneConfineDetachStore(state, now.Add(30*time.Minute), 7*24*time.Hour, time.Hour)
+	if _, err := os.Stat(filepath.Join(state, expired2)); err != nil {
+		t.Fatalf("rate-limited sweep pruned %s within 1h interval", expired2)
+	}
+	// Once 61m have elapsed, the next sweep prunes it.
+	pruneConfineDetachStore(state, now.Add(61*time.Minute), 7*24*time.Hour, time.Hour)
+	if _, err := os.Stat(filepath.Join(state, expired2)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sweep after interval did not prune %s (err=%v)", expired2, err)
 	}
 }

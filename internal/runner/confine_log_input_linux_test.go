@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"aira/internal/testdeadline"
+
+	"golang.org/x/sys/unix"
 )
 
 // ---------------------------------------------------------------------------
@@ -619,5 +622,185 @@ func TestDetachedConfineStdinConnectRefusesWithNoRuntimeDirectory(t *testing.T) 
 	}
 	if record.Exit != nil {
 		t.Fatalf("a refused launch fabricated exit %d", *record.Exit)
+	}
+}
+
+// TestReadConfineLogFollowRapidLoopNeverHitsOutcomeUnknown reproduces the exact
+// 00-prefix + sibling-directory TOCTOU race across 20 rapid detach+follow
+// iterations: every iteration must resolve as finished, complete=true, exit=0.
+func TestReadConfineLogFollowRapidLoopNeverHitsOutcomeUnknown(t *testing.T) {
+	state := t.TempDir()
+	nowNano := time.Now().UnixNano()
+	// Seed 500 sibling directories sorting after "00-*" (reproducing the
+	// alphabetical scan-position race from production).
+	for i := 0; i < 500; i++ {
+		sibID := fmt.Sprintf("CONFINE-mm-dummy-%d-%d-%s@other", i, 20000+i, strconv.FormatInt(nowNano-int64(i+1), 36))
+		if err := os.Mkdir(filepath.Join(state, sibID), 0o700); err != nil {
+			t.Fatalf("mkdir dummy %d: %v", i, err)
+		}
+	}
+	t.Setenv(fakeSupervisorEnv, "exit-after:10ms")
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("00-rapid-%02d", i)
+		launch, err := LaunchConfineDetached(context.Background(), ConfineRequest{
+			Name: name, Owner: "session-rapid", Argv: []string{"/bin/true"},
+			SelfPath: os.Args[0], DetachStateDir: state,
+		})
+		if err != nil {
+			t.Fatalf("iter %d launch: %v", i, err)
+		}
+		if err := launch.Acknowledge(true); err != nil {
+			t.Fatalf("iter %d ack: %v", i, err)
+		}
+		selector := launch.ScopeID
+		if i%2 == 1 {
+			selector = name
+		}
+		chunk, err := ReadConfineLog(context.Background(), state, ConfineLogRequest{
+			Selector: selector, Owner: "session-rapid", Follow: true,
+		})
+		if err != nil {
+			t.Fatalf("iter %d follow (%s): %v", i, selector, err)
+		}
+		if chunk.State != ConfineDetachFinished {
+			t.Fatalf("iter %d (%s): state=%q reason=%q, want finished", i, selector, chunk.State, chunk.Reason)
+		}
+		if !chunk.Complete {
+			t.Fatalf("iter %d (%s): complete=false, want true", i, selector)
+		}
+		if chunk.Exit == nil || *chunk.Exit != 0 {
+			t.Fatalf("iter %d (%s): exit=%v, want 0", i, selector, chunk.Exit)
+		}
+	}
+}
+
+func rusageCPUTime(ru unix.Rusage) time.Duration {
+	user := time.Duration(ru.Utime.Sec)*time.Second + time.Duration(ru.Utime.Usec)*time.Microsecond
+	sys := time.Duration(ru.Stime.Sec)*time.Second + time.Duration(ru.Stime.Usec)*time.Microsecond
+	return user + sys
+}
+
+// TestReadConfineLogFollowZeroCPUAndPromptWakeup verifies that --follow blocks
+// in pidfd poll with <20ms CPU time over a 2s job and wakes promptly (<50ms)
+// when the supervisor exits.
+func TestReadConfineLogFollowZeroCPUAndPromptWakeup(t *testing.T) {
+	state := t.TempDir()
+	stampFile := filepath.Join(t.TempDir(), "exit-stamp")
+	t.Setenv(fakeSupervisorEnv, "exit-after:2s")
+	t.Setenv(fakeSupervisorExitStampEnv, stampFile)
+
+	launch, err := LaunchConfineDetached(context.Background(), ConfineRequest{
+		Name: "00-cpu-test", Owner: "session-cpu", Argv: []string{"/bin/sleep", "2"},
+		SelfPath: os.Args[0], DetachStateDir: state,
+	})
+	if err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Kill(launch.SupervisorPID, unix.SIGKILL) })
+	if err := launch.Acknowledge(true); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+
+	var before, after unix.Rusage
+	if err := unix.Getrusage(unix.RUSAGE_SELF, &before); err != nil {
+		t.Fatalf("getrusage before: %v", err)
+	}
+	wallStart := time.Now()
+	chunk, err := ReadConfineLog(context.Background(), state, ConfineLogRequest{
+		Selector: launch.ScopeID, Owner: "session-cpu", Follow: true,
+	})
+	returnedAt := time.Now()
+	if err := unix.Getrusage(unix.RUSAGE_SELF, &after); err != nil {
+		t.Fatalf("getrusage after: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("follow: %v", err)
+	}
+	if chunk.State != ConfineDetachFinished || !chunk.Complete || chunk.Exit == nil || *chunk.Exit != 0 {
+		t.Fatalf("unexpected chunk: state=%q complete=%v exit=%v reason=%q", chunk.State, chunk.Complete, chunk.Exit, chunk.Reason)
+	}
+	wall := returnedAt.Sub(wallStart)
+	if wall < 1500*time.Millisecond {
+		t.Fatalf("wall=%s; supervisor did not sleep 2s as expected", wall)
+	}
+	cpuDelta := rusageCPUTime(after) - rusageCPUTime(before)
+	if cpuDelta >= 20*time.Millisecond {
+		t.Fatalf("follow burned %s CPU over a %s job (want <20ms)", cpuDelta, wall)
+	}
+	if rawStamp, readErr := os.ReadFile(stampFile); readErr == nil {
+		if exitNano, parseErr := strconv.ParseInt(strings.TrimSpace(string(rawStamp)), 10, 64); parseErr == nil {
+			wakeup := returnedAt.Sub(time.Unix(0, exitNano))
+			t.Logf("follow over %s job: cpu=%s wakeup=%s", wall, cpuDelta, wakeup)
+			if wakeup > 50*time.Millisecond {
+				t.Fatalf("follow wakeup latency after supervisor exit = %s (want <=50ms pidfd wakeup)", wakeup)
+			}
+		}
+	}
+}
+
+// TestReadConfineLogFollowCancelsPromptlyOnContextDone verifies that canceling
+// ctx unblocks unix.Poll via the cancel pipe immediately rather than waiting
+// for the poll fallback timeout.
+func TestReadConfineLogFollowCancelsPromptlyOnContextDone(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv(fakeSupervisorEnv, "survive")
+
+	launch, err := LaunchConfineDetached(context.Background(), ConfineRequest{
+		Name: "cancel-follow", Owner: "session-cancel", Argv: []string{"/bin/sleep", "60"},
+		SelfPath: os.Args[0], DetachStateDir: state,
+	})
+	if err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Kill(launch.SupervisorPID, unix.SIGKILL) })
+	if err := launch.Acknowledge(true); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = ReadConfineLog(ctx, state, ConfineLogRequest{
+		Selector: launch.ScopeID, Owner: "session-cancel", Follow: true,
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("follow took %s to cancel after 100ms deadline (want prompt cancel-pipe wakeup)", elapsed)
+	}
+}
+
+// TestReadConfineLogFollowFallsBackWhenPidfdUnavailable exercises the bounded
+// single-file fallback polling path when PidfdOpen returns ENOSYS.
+func TestReadConfineLogFollowFallsBackWhenPidfdUnavailable(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv(fakeSupervisorEnv, "exit-after:30ms")
+	prevOpen := confinePidfdOpen
+	confinePidfdOpen = func(int, int) (int, error) { return -1, unix.ENOSYS }
+	t.Cleanup(func() { confinePidfdOpen = prevOpen })
+	prevInterval := confineLogFollowInterval
+	confineLogFollowInterval = 5 * time.Millisecond
+	t.Cleanup(func() { confineLogFollowInterval = prevInterval })
+
+	launch, err := LaunchConfineDetached(context.Background(), ConfineRequest{
+		Name: "fallback-job", Owner: "session-fb", Argv: []string{"/bin/true"},
+		SelfPath: os.Args[0], DetachStateDir: state,
+	})
+	if err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	if err := launch.Acknowledge(true); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	chunk, err := ReadConfineLog(context.Background(), state, ConfineLogRequest{
+		Selector: launch.ScopeID, Owner: "session-fb", Follow: true,
+	})
+	if err != nil {
+		t.Fatalf("fallback follow: %v", err)
+	}
+	if chunk.State != ConfineDetachFinished || !chunk.Complete || chunk.Exit == nil || *chunk.Exit != 0 {
+		t.Fatalf("fallback follow returned state=%q complete=%v exit=%v", chunk.State, chunk.Complete, chunk.Exit)
 	}
 }
