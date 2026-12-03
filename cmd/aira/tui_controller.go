@@ -424,6 +424,9 @@ func requestPanelRefresh(state tuiState, view tuiView) (tuiState, []tuiCmd) {
 
 func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (tuiState, []tuiCmd) {
 	state = cloneTUIState(state)
+	if state.Active == viewTop && state.Top.FilterInputOpen && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+		return state, nil
+	}
 	if key != 'K' {
 		state.TopKill = topKillArm{}
 	}
@@ -439,14 +442,73 @@ func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (
 		state.ShuttingDown = true
 		return state, []tuiCmd{{Kind: cmdQuit}}
 	case 'r':
+		if state.Active == viewTop && state.Top.Paused {
+			state.Top.manualRefresh = true
+		}
 		return requestPanelRefresh(state, state.Active)
 	case ':':
 		state.PaletteOpen = true
 		return state, nil
 	case 'c':
-		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching {
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
 			state.Top.ShowCwd = !state.Top.ShowCwd
+			if state.Top.Paused && state.Top.PausedSnapshot != nil {
+				return rebuildTopFromSnapshot(state, *state.Top.PausedSnapshot), nil
+			}
 			return requestPanelRefresh(state, viewTop)
+		}
+	case 'w':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			state.Top.ExpandAllWorkers = !state.Top.ExpandAllWorkers
+			state.Top.ExpandedPools = nil
+			return refreshOrRebuildTop(state)
+		}
+	case '\r', '\n':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			panel := state.Panels[viewTop]
+			if row, ok := inlineSelectedRow(panel, panel.SelectedID); ok && row.IsPoolHeader && row.PoolParentID != "" {
+				return onTopTogglePool(state, row.PoolParentID), nil
+			}
+		}
+	case 's':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			state.Top.SortMode = nextTopSortMode(state.Top.SortMode)
+			return refreshOrRebuildTop(state)
+		}
+	case '/':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			state.Top.FilterInputOpen = true
+			return state, nil
+		}
+	case ' ':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			return onTopTogglePause(state)
+		}
+	case 'i':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			state.Top.InspectorOpen = !state.Top.InspectorOpen
+			if state.Top.InspectorOpen {
+				state.Top.LogTailOpen = false
+			}
+			return state, nil
+		}
+	case 'l':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			state.Top.LogTailOpen = !state.Top.LogTailOpen
+			if state.Top.LogTailOpen {
+				state.Top.InspectorOpen = false
+				state.Top.LogTailScopeID = state.Panels[viewTop].SelectedID
+				state.Top.LogTailText = ""
+			} else {
+				state.Top.LogTailScopeID = ""
+				state.Top.LogTailText = ""
+			}
+			return state, nil
+		}
+	case 'S':
+		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
+			state.Top.SessionRollup = !state.Top.SessionRollup
+			return refreshOrRebuildTop(state)
 		}
 	case 'x':
 		if !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteRunning {
@@ -468,9 +530,90 @@ func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (
 	return state, nil
 }
 
+func rebuildTopFromSnapshot(state tuiState, snapshot runner.ConfineListResult) tuiState {
+	panel := state.Panels[viewTop]
+	panel.Model, state.Top = topViewModel(state.Top, snapshot)
+	panel.Status, panel.ErrorCode = panelReady, ""
+	state.Panels[viewTop] = panel
+	return state
+}
+
+func refreshOrRebuildTop(state tuiState) (tuiState, []tuiCmd) {
+	if state.Top.Paused {
+		if state.Top.PausedSnapshot != nil {
+			return rebuildTopFromSnapshot(state, *state.Top.PausedSnapshot), nil
+		}
+		return state, nil
+	}
+	if state.Top.lastSnapshot != nil {
+		return rebuildTopFromSnapshot(state, *state.Top.lastSnapshot), nil
+	}
+	return requestPanelRefresh(state, viewTop)
+}
+
+func onTopTogglePool(state tuiState, parentScopeID string) tuiState {
+	state = cloneTUIState(state)
+	if parentScopeID == "" {
+		return state
+	}
+	if state.Top.ExpandedPools == nil {
+		state.Top.ExpandedPools = make(map[string]bool)
+	}
+	if state.Top.ExpandAllWorkers {
+		for _, row := range state.Panels[viewTop].Model.Rows {
+			if row.IsPoolHeader && row.PoolParentID != "" && row.PoolParentID != parentScopeID {
+				state.Top.ExpandedPools[row.PoolParentID] = true
+			}
+		}
+		state.Top.ExpandAllWorkers = false
+		state.Top.ExpandedPools[parentScopeID] = false
+	} else {
+		state.Top.ExpandedPools[parentScopeID] = !state.Top.ExpandedPools[parentScopeID]
+	}
+	state, _ = refreshOrRebuildTop(state)
+	return state
+}
+
+func onTopFilterSet(state tuiState, text string) tuiState {
+	state = cloneTUIState(state)
+	state.Top.FilterText = text
+	state.Top.FilterInputOpen = false
+	state, _ = refreshOrRebuildTop(state)
+	return state
+}
+
+func onTopFilterClear(state tuiState) tuiState {
+	return onTopFilterSet(state, "")
+}
+
+func onTopTogglePause(state tuiState) (tuiState, []tuiCmd) {
+	if !state.Top.Paused {
+		state.Top.Paused = true
+		state.Top.manualRefresh = false
+		if state.Top.PausedSnapshot == nil && state.Top.lastSnapshot != nil {
+			snap := *state.Top.lastSnapshot
+			state.Top.PausedSnapshot = &snap
+		}
+		if state.Top.PausedSnapshot != nil {
+			state = rebuildTopFromSnapshot(state, *state.Top.PausedSnapshot)
+		}
+		return state, nil
+	}
+	state.Top.Paused = false
+	state.Top.PausedSnapshot = nil
+	state.Top.manualRefresh = false
+	if state.Top.lastSnapshot != nil {
+		state = rebuildTopFromSnapshot(state, *state.Top.lastSnapshot)
+	}
+	if state.Panels[viewTop].InFlight || state.PendingRefresh[viewTop] {
+		return state, nil
+	}
+	return requestPanelRefresh(state, viewTop)
+}
+
 func onTUIActivate(state tuiState, view tuiView) (tuiState, []tuiCmd) {
 	state.Active = view
-	if view != viewTop || state.Panels[view].InFlight || state.PendingRefresh[view] {
+	if view != viewTop || state.Top.Paused || state.Panels[view].InFlight || state.PendingRefresh[view] {
 		return state, nil
 	}
 	return requestPanelRefresh(state, view)
@@ -569,6 +712,21 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 		return state, detailCmds
 	}
 
+	if result.View == viewTop && state.Top.Paused && !state.Top.manualRefresh {
+		if panel.Status == panelLoading && (state.Top.PausedSnapshot != nil || panel.Model.Bar != nil) {
+			panel.Status = panelReady
+		}
+		state.Panels[result.View] = panel
+		if dirty {
+			return requestPanelRefresh(state, result.View)
+		}
+		return state, nil
+	}
+	wasManual := false
+	if result.View == viewTop {
+		wasManual = state.Top.manualRefresh
+		state.Top.manualRefresh = false
+	}
 	if result.Code != "" {
 		panel.Status, panel.ErrorCode, panel.Model = panelError, result.Code, panelModel{}
 	} else {
@@ -578,6 +736,10 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 				panel.Status, panel.ErrorCode, panel.Model = panelError, tuiDecodeError, state.Panels[result.View].Model
 			} else {
 				panel.Model, state.Top = topViewModel(state.Top, *result.Top)
+				if wasManual && state.Top.Paused {
+					snap := *result.Top
+					state.Top.PausedSnapshot = &snap
+				}
 				if state.TopKill.ScopeID != "" {
 					state.TopKill.Ticks++
 					if _, listed := inlineSelectedRow(panel, state.TopKill.ScopeID); !listed || state.TopKill.Ticks >= topKillArmTicks {
@@ -594,7 +756,7 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 	if dirty {
 		return requestPanelRefresh(state, result.View)
 	}
-	if result.View == viewTop && state.Active == viewTop && !state.PendingRefresh[viewTop] {
+	if result.View == viewTop && state.Active == viewTop && !state.PendingRefresh[viewTop] && !state.Top.Paused {
 		state.PendingRefresh[viewTop] = true
 		return state, []tuiCmd{{Kind: cmdScheduleRefresh, View: viewTop, Backoff: topRefreshInterval}}
 	}
@@ -609,6 +771,10 @@ func onTopHighlight(state tuiState, tableRow int) tuiState {
 		panel.SelectedID = panel.Model.Rows[tableRow-1].ID
 	}
 	state.Panels[viewTop] = panel
+	if state.Top.LogTailOpen && panel.SelectedID != state.Top.LogTailScopeID {
+		state.Top.LogTailScopeID = panel.SelectedID
+		state.Top.LogTailText = ""
+	}
 	return state
 }
 
@@ -680,6 +846,9 @@ func onTUIWatchBatch(state tuiState, events []store.WatchEvent, cursor int64, de
 func onTUIRefreshDue(state tuiState, view tuiView) (tuiState, []tuiCmd) {
 	state = cloneTUIState(state)
 	delete(state.PendingRefresh, view)
+	if view == viewTop && state.Top.Paused {
+		return state, nil
+	}
 	return requestPanelRefresh(state, view)
 }
 

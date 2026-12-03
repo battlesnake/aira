@@ -268,3 +268,38 @@ func assertSingleFetch(t *testing.T, cmds []tuiCmd, view tuiView, generation int
 		t.Fatalf("commands=%#v, want fetch(%s,%d)", cmds, view, generation)
 	}
 }
+
+func TestControllerInspectorAndLogTailToggles(t *testing.T) {
+	state := newTUIStateForViews(8, topOnlyViews, nil)
+	state, _ = requestPanelRefresh(state, viewTop)
+	listing := topTestListing(topTestFrame(),
+		topTestRecord("CONFINE-alpha-101-aa@s", "alpha", 4*gib, 1*gib),
+		topTestRecord("CONFINE-bravo-102-bb@s", "bravo", 4*gib, 1*gib),
+	)
+	state, _ = onTUIFetchResult(state, fetchResult{View: viewTop, Generation: state.Panels[viewTop].InFlightGeneration, Top: &listing})
+
+	// Highlight row 1 and toggle Inspector ('i').
+	state = onTopHighlight(state, 1)
+	state, cmds := onTUIKey(state, 'i', nil)
+	if !state.Top.InspectorOpen || state.Top.LogTailOpen || len(cmds) != 0 {
+		t.Fatalf("after i: inspector=%v logTail=%v cmds=%v", state.Top.InspectorOpen, state.Top.LogTailOpen, cmds)
+	}
+
+	// Press 'l' -> opens LogTail for selected ID and closes Inspector.
+	state, cmds = onTUIKey(state, 'l', nil)
+	if !state.Top.LogTailOpen || state.Top.InspectorOpen || state.Top.LogTailScopeID != "CONFINE-alpha-101-aa@s" || len(cmds) != 0 {
+		t.Fatalf("after l: top=%+v cmds=%v", state.Top, cmds)
+	}
+
+	// Highlighting row 2 while LogTailOpen updates LogTailScopeID.
+	state = onTopHighlight(state, 2)
+	if state.Top.LogTailScopeID != "CONFINE-bravo-102-bb@s" {
+		t.Fatalf("highlight did not sync LogTailScopeID: got %q", state.Top.LogTailScopeID)
+	}
+
+	// Press 'l' again -> closes LogTail and clears LogTailScopeID.
+	state, _ = onTUIKey(state, 'l', nil)
+	if state.Top.LogTailOpen || state.Top.LogTailScopeID != "" {
+		t.Fatalf("second l did not close LogTail: top=%+v", state.Top)
+	}
+}
