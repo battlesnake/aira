@@ -75,7 +75,7 @@ func TestInstallCIArgumentShapeAndMutualExclusion(t *testing.T) {
 		// longer the right refusal — but an UNRECOGNISED value must still be
 		// refused, and refused by naming the two that are accepted rather than
 		// silently falling back to the bare flag's meaning.
-		{[]string{"--ci=yes"}, "--ci must be given bare, or as --ci=shim or --ci=auto"},
+		{[]string{"--ci=yes"}, "--ci must be given bare, or as --ci=shim, --ci=direct, or --ci=auto"},
 		{[]string{"--ci", "--ci"}, "may occur once"},
 		{[]string{"--status", "--ci"}, "--status cannot be combined with mutation options"},
 	} {

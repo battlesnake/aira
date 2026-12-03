@@ -1,6 +1,7 @@
 package install
 
 import (
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,13 +14,15 @@ import (
 // argued with later.
 type CapabilityReport struct {
 	// SystemdUserManager is "reachable" | "absent" | "unreachable: <reason>" |
-	// "unevaluated: <reason>". It is THE decisive field (see resolveInstallMode)
-	// and the only one that is.
-	SystemdUserManager string
-	CgroupV2Unified    string
-	OwnCgroupPath      string
-	OwnCgroupMemoryMax string
-	MemTotalBytes      int64
+	// "unevaluated: <reason>".
+	SystemdUserManager   string
+	CgroupV2Unified      string
+	OwnCgroupPath        string
+	OwnCgroupMemoryMax   string
+	DirectSlicePath      string
+	DirectSliceReady     string
+	DirectSliceMemoryMax string
+	MemTotalBytes        int64
 }
 
 // The four values SystemdUserManager can take, as prefixes.
@@ -28,13 +31,17 @@ const (
 	systemdAbsent      = "absent"
 	systemdUnreachable = "unreachable: "
 	systemdUnevaluated = "unevaluated: "
+
+	directSliceReady  = "ready"
+	directSliceAbsent = "absent"
+	directUnusable    = "unusable: "
 )
 
 // systemdRunningStates are the answers `systemctl --user is-system-running`
-// gives when a user manager ANSWERED. Every one of them means "reachable",
-// including the failing ones: `degraded` exits 1 and `starting` exits 1, and
-// both are a live manager. The decision is therefore made on the ANSWER, never
-// on the exit status.
+// gives when a user manager ANSWERED as live and accepting unit operations.
+// `degraded` exits 1 and `starting` exits 1, and both are a live manager; `offline`
+// (returned inside containers/chroots or without a D-Bus user session) and
+// `stopping` are NOT reachable managers and must resolve as unreachable.
 //
 // AIRA-121 gate condition C7: exit status cannot carry this distinction at all,
 // because timeoutArgv wraps the probe as `timeout 10s systemctl ...`. A missing
@@ -44,24 +51,23 @@ const (
 // result only ever distinguishes reachable from unreachable.
 var systemdRunningStates = map[string]bool{
 	"running": true, "degraded": true, "starting": true, "initializing": true,
-	"maintenance": true, "stopping": true, "offline": true,
+	"maintenance": true,
 }
 
 // ProbeCapability answers, without writing anything anywhere, whether this box
-// can run the real install.
+// can run the real install (via systemd or a pre-delegated direct cgroup v2
+// slice).
 //
 // Deliberately NOT probed: an actual cgroup mkdir. A write probe would be the
 // only conclusive test of delegation, but it is intrusive (it creates a
-// directory in someone else's cgroup tree), it is redundant behind the systemd
-// gate, and it would have to be undone on a path where the undo can fail. So
-// cgroup.controllers is READ and recorded; nothing is written. Accepted
-// limitation: a box with a working systemd user manager but broken delegation
-// still fails the REAL install, loudly, exactly as it does today -- the shim
-// does not exist to paper over that.
+// directory in someone else's cgroup tree), and it would have to be undone on a
+// path where the undo can fail. So cgroup.controllers, cgroup.subtree_control,
+// memory.max, and write access bits are checked read-only; nothing is written.
 func ProbeCapability(d installDeps) CapabilityReport {
 	report := CapabilityReport{}
 	report.SystemdUserManager = probeSystemdUserManager(d)
 	report.CgroupV2Unified, report.OwnCgroupPath, report.OwnCgroupMemoryMax = probeOwnCgroup(d)
+	report.DirectSlicePath, report.DirectSliceReady, report.DirectSliceMemoryMax = probeDirectSlice(d, report)
 	if meminfo, err := d.readFile("/proc/meminfo"); err == nil {
 		report.MemTotalBytes = parseMemTotalKB(meminfo) * 1024
 	}
@@ -167,4 +173,108 @@ func ownCgroupDir(root, relative string) string {
 		return root
 	}
 	return filepath.Join(root, strings.TrimPrefix(relative, "/"))
+}
+
+// probeDirectSlice checks read-only whether a writable, delegated cgroup v2
+// `aira.slice` already exists along this process's cgroup ancestry (e.g. inside
+// a container whose root entrypoint set up cgroup v2 delegation before dropping
+// to an unprivileged user).
+func probeDirectSlice(d installDeps, report CapabilityReport) (slicePath, ready, memMax string) {
+	if report.CgroupV2Unified != "present" || report.OwnCgroupPath == "" || strings.HasPrefix(report.OwnCgroupPath, systemdUnevaluated) {
+		return "", directSliceAbsent, ""
+	}
+	root := d.cgroupRoot
+	if root == "" {
+		root = cgroupRoot
+	}
+	rootClean := filepath.Clean(root)
+	ownDir := filepath.Clean(ownCgroupDir(rootClean, report.OwnCgroupPath))
+	if ownDir == "" || !pathWithinBase(rootClean, ownDir) {
+		return "", directSliceAbsent, ""
+	}
+	for cursor := ownDir; pathWithinBase(rootClean, cursor); cursor = filepath.Dir(cursor) {
+		var candidates []string
+		if filepath.Base(cursor) == defaultSliceUnit {
+			candidates = append(candidates, cursor)
+		}
+		candidates = append(candidates, filepath.Join(cursor, defaultSliceUnit))
+		for _, candidate := range candidates {
+			info, err := d.stat(candidate)
+			if err == nil && info.IsDir() {
+				slicePath = filepath.Clean(candidate)
+				break
+			}
+		}
+		if slicePath != "" || cursor == rootClean {
+			break
+		}
+	}
+	if slicePath == "" {
+		return "", directSliceAbsent, ""
+	}
+	subtreeData, err := d.readFile(filepath.Join(slicePath, "cgroup.subtree_control"))
+	if err != nil {
+		return slicePath, directUnusable + "read cgroup.subtree_control: " + err.Error(), ""
+	}
+	if !hasToken(subtreeData, "memory") {
+		return slicePath, directUnusable + "cgroup.subtree_control lacks +memory", ""
+	}
+	memData, err := d.readFile(filepath.Join(slicePath, "memory.max"))
+	if err != nil {
+		return slicePath, directUnusable + "read memory.max: " + err.Error(), ""
+	}
+	memMax = strings.TrimSpace(string(memData))
+	if memMax == "max" {
+		if err := d.accessWritable(filepath.Join(slicePath, "memory.max")); err != nil {
+			return slicePath, directUnusable + `memory.max is unbounded ("max") and not writable: ` + err.Error(), memMax
+		}
+	} else {
+		bytes, parseErr := strconv.ParseInt(memMax, 10, 64)
+		if parseErr != nil || bytes <= 0 {
+			return slicePath, directUnusable + "invalid memory.max " + strconv.Quote(memMax), memMax
+		}
+		if bytes < int64(minimumCeilingGiB)<<30 {
+			return slicePath, fmt.Sprintf("%smemory.max is %s, below %dG floor", directUnusable, formatCeilingBytes(bytes), minimumCeilingGiB), memMax
+		}
+	}
+	if err := d.accessWritable(slicePath); err != nil {
+		return slicePath, directUnusable + slicePath + " is not writable: " + err.Error(), memMax
+	}
+	sliceProcs := filepath.Join(slicePath, "cgroup.procs")
+	if err := d.accessWritable(sliceProcs); err != nil {
+		return slicePath, directUnusable + sliceProcs + " is not writable: " + err.Error(), memMax
+	}
+	if ownDir != slicePath {
+		common := commonAncestorDir(ownDir, slicePath, rootClean)
+		commonProcs := filepath.Join(common, "cgroup.procs")
+		if err := d.accessWritable(commonProcs); err != nil {
+			return slicePath, directUnusable + "common ancestor " + commonProcs + " is not writable: " + err.Error(), memMax
+		}
+	}
+	return slicePath, directSliceReady, memMax
+}
+
+func pathWithinBase(base, candidate string) bool {
+	base = filepath.Clean(base)
+	candidate = filepath.Clean(candidate)
+	if base == candidate {
+		return true
+	}
+	prefix := strings.TrimRight(base, string(filepath.Separator)) + string(filepath.Separator)
+	return strings.HasPrefix(candidate, prefix)
+}
+
+func commonAncestorDir(a, b, root string) string {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	root = filepath.Clean(root)
+	for cursor := a; pathWithinBase(root, cursor); cursor = filepath.Dir(cursor) {
+		if pathWithinBase(cursor, b) {
+			return cursor
+		}
+		if cursor == root {
+			break
+		}
+	}
+	return root
 }

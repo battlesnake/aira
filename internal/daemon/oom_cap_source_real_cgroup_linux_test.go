@@ -65,8 +65,10 @@ const (
 	// test needs only "the workload outgrows its cap"; it does not need the
 	// reported incident's magnitudes. Sized to stay well inside its own fixture
 	// slice while still being several times the cap that kills it.
-	capSourceSeedBytes   = int64(40 << 20)
-	capSourceTargetBytes = int64(120 << 20)
+	capSourceSeedBytes = int64(40 << 20)
+	// Exceeds AutoMemoryCap's 256 MiB floor even when cap-clamped to the
+	// seed's 128 MiB cap (120 MiB fit inside 128 MiB without OOMing).
+	capSourceTargetBytes = int64(200 << 20)
 )
 
 func TestOOMTrailerDistinguishesAnEstimatedCapFromAnOperatorSuppliedOne(t *testing.T) {

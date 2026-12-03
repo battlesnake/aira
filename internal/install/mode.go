@@ -57,23 +57,31 @@ const shimDaemonReadyTimeout = 10 * time.Second
 // memory delegation, and aira-daemon.service itself. The other probed facts are
 // recorded because an operator needs them to understand the decision, and
 // because two of them feed the budget resolution.
-func resolveInstallMode(d installDeps, opts installOpts) (string, CapabilityReport, string, error) {
+// The decision checks SystemdUserManager first, then DirectSliceReady (a
+// pre-delegated writable cgroup v2 aira.slice with +memory, e.g. inside a
+// container with --cgroupns=private), and falls back to ci-shim.
+func resolveInstallMode(d installDeps, opts installOpts) (mode string, direct bool, report CapabilityReport, resolvedBy string, err error) {
 	switch opts.ciValue {
 	case "shim":
-		return runner.ConfineModeShim, ProbeCapability(d), "--ci=shim", nil
+		return runner.ConfineModeShim, false, ProbeCapability(d), "--ci=shim", nil
+	case "direct":
+		return runner.ConfineModeReal, true, ProbeCapability(d), "--ci=direct", nil
 	case "auto":
 		report := ProbeCapability(d)
 		if report.SystemdUserManager == systemdReachable {
-			return runner.ConfineModeReal, report, "--ci=auto (probe: systemd user manager reachable)", nil
+			return runner.ConfineModeReal, false, report, "--ci=auto (probe: systemd user manager reachable)", nil
 		}
-		return runner.ConfineModeShim, report, "--ci=auto (probe: systemd user manager " + report.SystemdUserManager + ")", nil
+		if report.DirectSliceReady == directSliceReady {
+			return runner.ConfineModeReal, true, report, "--ci=auto (probe: direct cgroup v2 slice ready)", nil
+		}
+		return runner.ConfineModeShim, false, report, "--ci=auto (probe: systemd user manager " + report.SystemdUserManager + "; direct slice " + report.DirectSliceReady + ")", nil
 	case "":
 		if opts.ci {
-			return runner.ConfineModeReal, CapabilityReport{}, "--ci", nil
+			return runner.ConfineModeReal, false, CapabilityReport{}, "--ci", nil
 		}
-		return runner.ConfineModeReal, CapabilityReport{}, "default", nil
+		return runner.ConfineModeReal, false, CapabilityReport{}, "default", nil
 	}
-	return "", CapabilityReport{}, "", argumentInvalid("--ci must be given bare, or as --ci=shim or --ci=auto")
+	return "", false, CapabilityReport{}, "", argumentInvalid("--ci must be given bare, or as --ci=shim, --ci=direct, or --ci=auto")
 }
 
 // resolveShimBudget resolves the container's RAM budget for the advisory ledger
@@ -159,13 +167,20 @@ func resolveShimBudget(d installDeps, opts installOpts, report CapabilityReport)
 }
 
 func capabilityMap(report CapabilityReport) map[string]string {
-	return map[string]string{
+	m := map[string]string{
 		"systemd_user_manager":  report.SystemdUserManager,
 		"cgroup_v2_unified":     report.CgroupV2Unified,
 		"own_cgroup_path":       report.OwnCgroupPath,
 		"own_cgroup_memory_max": report.OwnCgroupMemoryMax,
 		"mem_total_bytes":       strconv.FormatInt(report.MemTotalBytes, 10),
 	}
+	if report.DirectSlicePath != "" {
+		m["direct_slice_path"] = report.DirectSlicePath
+	}
+	if report.DirectSliceReady != "" {
+		m["direct_slice_ready"] = report.DirectSliceReady
+	}
+	return m
 }
 
 // runShimInstall is the whole ci-shim install: two stages, neither of which ever
@@ -532,10 +547,273 @@ func reportInstallMode(d installDeps) {
 		return
 	}
 	if record.Mode != runner.ConfineModeShim {
+		if slicePath := record.Capability["direct_slice_path"]; slicePath != "" {
+			d.logf("install mode: real-slice (direct cgroup v2, resolved by %s, recorded %s)", record.ResolvedBy, record.RecordedAt)
+			d.logf("containment: enforced — per-job cgroup scope under %s", slicePath)
+			return
+		}
 		d.logf("install mode: real-slice (resolved by %s, recorded %s)", record.ResolvedBy, record.RecordedAt)
 		d.logf("containment: enforced — per-job cgroup scope under aira.slice")
 		return
 	}
 	reportShimMode(d, record)
 	d.logf("ci-shim residual: a daemon restart forgets the in-memory ledger and can over-admit until in-flight jobs finish; there are no cgroup scopes to reconstruct it from")
+}
+
+// runDirectInstall handles real-slice installs on a container or systemd-less
+// host where a writable, delegated cgroup v2 aira.slice with +memory is already
+// present. It supports --stage=build, --stage=start, or both, never invokes
+// systemctl/loginctl, and works identically as root or an unprivileged user.
+func runDirectInstall(d installDeps, opts installOpts, report CapabilityReport, resolvedBy string) error {
+	home, err := installHome(d)
+	if err != nil {
+		return err
+	}
+	uid := d.geteuid()
+	paths, err := d.daemonPaths()
+	if err != nil {
+		return unavailable(fmt.Errorf("resolve daemon paths: %w", err))
+	}
+	recordPath := runner.InstallModePathFor(paths.StateHome)
+
+	if opts.stage != installStageStart {
+		if report.DirectSliceReady != directSliceReady {
+			detail := report.DirectSliceReady
+			if report.DirectSlicePath != "" {
+				detail = report.DirectSlicePath + ": " + detail
+			}
+			return unavailable(fmt.Errorf("direct cgroup v2 install requires a writable delegated aira.slice with +memory (%s)", detail))
+		}
+		maxBytes, highBytes, writeLimits, limErr := resolveDirectLimits(d, opts, report)
+		if limErr != nil {
+			return limErr
+		}
+		record := runner.InstallModeRecord{
+			Schema: 1, Mode: runner.ConfineModeReal,
+			RecordedAt: d.now().UTC().Format(time.RFC3339), Home: home, UID: uid,
+			ResolvedBy: resolvedBy, Capability: capabilityMap(report),
+			CPUSlotsPerCore: installCPUSlotsPerCore(opts, recordPath),
+		}
+		reportDirectMode(d, record)
+		reportRecordedCPUSlotsPerCore(d, opts, record)
+		if opts.dryRun {
+			if writeLimits {
+				d.logf("planned: write memory.max=%d memory.high=%d to %s", maxBytes, highBytes, report.DirectSlicePath)
+			}
+			d.logf("planned: write %s (build stage: places bytes only)", recordPath)
+			d.logf("planned: start `aira daemon serve` detached in direct real-slice mode")
+			return nil
+		}
+		if writeLimits {
+			if err := applyDirectSliceLimits(d, report.DirectSlicePath, maxBytes, highBytes, opts.memoryHigh != ""); err != nil {
+				return unavailable(err)
+			}
+		}
+		if err := runner.WriteInstallModeRecord(recordPath, record); err != nil {
+			return unavailable(fmt.Errorf("record install mode: %w", err))
+		}
+		d.logf("%s: written", recordPath)
+		if opts.stage == installStageBuild {
+			d.logf("build stage complete: nothing was started, no systemd was contacted, no /etc file was written")
+			return nil
+		}
+	}
+
+	record, ok := runner.ReadInstallModeRecord(recordPath)
+	if !ok {
+		return unavailable(fmt.Errorf("no usable install plan at %s; run `aira install --ci=direct --stage=build` first", recordPath))
+	}
+	if record.Mode != runner.ConfineModeReal || record.Capability["direct_slice_path"] == "" {
+		return unavailable(fmt.Errorf("recorded install mode is %q (direct_slice_path=%q), not direct cgroup v2 real-slice",
+			record.Mode, record.Capability["direct_slice_path"]))
+	}
+	if record.Home != home || record.UID != uid {
+		return unavailable(fmt.Errorf("recorded install plan is for home=%s uid=%d, but this process has home=%s uid=%d",
+			record.Home, record.UID, home, uid))
+	}
+	resolvedOpts, err := resolveDaemonModes(opts, "")
+	if err != nil {
+		return argumentInvalid(err.Error())
+	}
+	if opts.dryRun {
+		d.logf("planned: start `aira daemon serve` detached for %s (uid %d, direct cgroup v2 %s)",
+			record.Home, record.UID, record.Capability["direct_slice_path"])
+		return nil
+	}
+	if opts.stage == installStageStart {
+		reportDirectMode(d, record)
+	}
+	executable, err := d.executable()
+	if err != nil {
+		return unavailable(fmt.Errorf("resolve running executable: %w", err))
+	}
+	if executable, err = d.abs(executable); err != nil {
+		return unavailable(fmt.Errorf("make executable path absolute: %w", err))
+	}
+	if status := d.daemonStatus(paths); status.Running {
+		d.logf("aira daemon: already running; leaving it alone")
+		if recorded, live, stale := liveCPUSlotsPerCoreStale(d, paths, record); stale {
+			d.logf("restart required: recorded R=%d, live R=%d -- the running daemon read its CPU slots per core at start; stop it and re-run `aira install --ci=direct --stage=start` to apply R=%d",
+				recorded, live, recorded)
+		}
+	} else if err := d.spawnShimDaemon(shimDaemonSpec{
+		executable: executable, stateHome: paths.StateHome, record: record,
+		environ: directDaemonEnvironment(d, record, resolvedOpts),
+	}); err != nil {
+		return unavailable(fmt.Errorf("start direct-cgroup daemon: %w", err))
+	}
+	if err := waitShimDaemonReachable(d, paths); err != nil {
+		return unavailable(err)
+	}
+	d.logf("aira daemon: running (direct real-slice); enforced cgroup confinement active under %s", record.Capability["direct_slice_path"])
+	return nil
+}
+
+func resolveDirectLimits(d installDeps, opts installOpts, report CapabilityReport) (maxBytes, highBytes int64, writeLimits bool, err error) {
+	if opts.memoryMax != "" {
+		bytes, sizeErr := sizeBytes(opts.memoryMax)
+		if sizeErr != nil {
+			return 0, 0, false, argumentInvalid(sizeErr.Error())
+		}
+		if bytes < int64(minimumCeilingGiB)<<30 {
+			return 0, 0, false, argumentInvalid(fmt.Sprintf("MemoryMax %s is below the %dG floor", opts.memoryMax, minimumCeilingGiB))
+		}
+		high, highErr := directMemoryHigh(bytes, opts.memoryHigh)
+		if highErr != nil {
+			return 0, 0, false, argumentInvalid(highErr.Error())
+		}
+		return bytes, high, true, nil
+	}
+	if report.DirectSliceMemoryMax == "max" {
+		if val := strings.TrimSpace(report.OwnCgroupMemoryMax); val != "" && val != "max" && !strings.HasPrefix(val, systemdUnevaluated) {
+			if parsed, parseErr := strconv.ParseInt(val, 10, 64); parseErr == nil && parsed >= int64(minimumCeilingGiB)<<30 {
+				maxBytes = parsed
+			}
+		}
+		if maxBytes == 0 {
+			ciStr, _, _, ciErr := resolveCIMemoryMax(d)
+			if ciErr != nil {
+				return 0, 0, false, ciErr
+			}
+			maxBytes, _ = sizeBytes(ciStr)
+		}
+		high, highErr := directMemoryHigh(maxBytes, opts.memoryHigh)
+		if highErr != nil {
+			return 0, 0, false, argumentInvalid(highErr.Error())
+		}
+		return maxBytes, high, true, nil
+	}
+	existingMax, parseErr := strconv.ParseInt(report.DirectSliceMemoryMax, 10, 64)
+	if parseErr != nil || existingMax <= 0 {
+		return 0, 0, false, unavailable(fmt.Errorf("unusable direct slice memory.max %q", report.DirectSliceMemoryMax))
+	}
+	if opts.memoryHigh != "" {
+		high, highErr := directMemoryHigh(existingMax, opts.memoryHigh)
+		if highErr != nil {
+			return 0, 0, false, argumentInvalid(highErr.Error())
+		}
+		return existingMax, high, true, nil
+	}
+	return existingMax, 0, false, nil
+}
+
+func directMemoryHigh(maxBytes int64, highArg string) (int64, error) {
+	if highArg != "" {
+		highBytes, err := sizeBytes(highArg)
+		if err != nil {
+			return 0, err
+		}
+		if highBytes > maxBytes {
+			return 0, fmt.Errorf("MemoryHigh %s exceeds MemoryMax %s", highArg, formatCeilingBytes(maxBytes))
+		}
+		return highBytes, nil
+	}
+	soft := maxBytes / 16
+	if soft > 4<<30 {
+		soft = 4 << 30
+	}
+	high := maxBytes - soft
+	if high < 1<<30 {
+		return maxBytes, nil
+	}
+	return high, nil
+}
+
+func applyDirectSliceLimits(d installDeps, slicePath string, maxBytes, highBytes int64, highExplicit bool) error {
+	maxPath := filepath.Join(slicePath, "memory.max")
+	if err := d.writeFile(maxPath, []byte(strconv.FormatInt(maxBytes, 10)), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", maxPath, err)
+	}
+	if highBytes > 0 {
+		highPath := filepath.Join(slicePath, "memory.high")
+		if err := d.writeFile(highPath, []byte(strconv.FormatInt(highBytes, 10)), 0o644); err != nil && highExplicit {
+			return fmt.Errorf("write %s: %w", highPath, err)
+		}
+	}
+	return nil
+}
+
+func directDaemonEnvironment(d installDeps, record runner.InstallModeRecord, opts installOpts) []string {
+	env := []string{
+		"HOME=" + record.Home,
+		"PATH=" + firstNonEmpty(d.getenv("PATH"), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+		"AIRA_DAEMON_MANAGED=1",
+		"AIRA_DAEMON_CONFINE_MODE=" + runner.ConfineModeReal,
+		"AIRA_DAEMON_WATCHDOG_MODE=" + opts.watchdog,
+		"AIRA_DAEMON_WATCHDOG_INTERVAL=" + opts.watchdogInterval.String(),
+		"AIRA_DAEMON_SLICE_CEILING_MODE=" + opts.sliceCeiling,
+		"AIRA_DAEMON_PIN_CHARGE_MODE=" + opts.pinCharge,
+		"AIRA_DAEMON_PIN_CHARGE_FACTOR=" + strings.TrimSpace(opts.pinChargeFactor),
+		"AIRA_DAEMON_SMALL_LANE=" + strings.TrimSpace(opts.smallLane),
+		"AIRA_DAEMON_SMALL_LANE_JOB_MAX=" + strings.TrimSpace(opts.smallLaneJobMax),
+	}
+	for _, name := range []string{"XDG_STATE_HOME", "XDG_RUNTIME_DIR", "AIRA_INSTALL_MODE_FILE"} {
+		if value := strings.TrimSpace(d.getenv(name)); value != "" {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
+}
+
+func reportDirectMode(d installDeps, record runner.InstallModeRecord) {
+	d.logf("install mode: real-slice (direct cgroup v2, resolved by %s)", record.ResolvedBy)
+	d.logf("containment: enforced — per-job cgroup scope under %s", record.Capability["direct_slice_path"])
+}
+
+func reportDirectStatus(d installDeps, paths daemon.Paths, record runner.InstallModeRecord) {
+	slicePath := record.Capability["direct_slice_path"]
+	d.logf("slice path: %s", slicePath)
+	for _, prop := range []struct {
+		label string
+		file  string
+	}{
+		{"live MemoryMax", "memory.max"},
+		{"live MemoryHigh", "memory.high"},
+	} {
+		data, err := d.readFile(filepath.Join(slicePath, prop.file))
+		if err != nil {
+			d.logf("%s: unevaluated (%v)", prop.label, err)
+		} else {
+			d.logf("%s: %s", prop.label, strings.TrimSpace(string(data)))
+		}
+	}
+	subtreeData, subtreeErr := d.readFile(filepath.Join(slicePath, "cgroup.subtree_control"))
+	switch {
+	case subtreeErr != nil:
+		d.logf("memory delegation: unevaluated (%v)", subtreeErr)
+	case hasToken(subtreeData, "memory"):
+		d.logf("memory delegation: active (+memory)")
+	default:
+		d.logf("memory delegation: inactive (cgroup.subtree_control=%q)", strings.TrimSpace(string(subtreeData)))
+	}
+	if status := d.daemonStatus(paths); status.Running && status.Ready {
+		d.logf("daemon: active+running (pid %d)", status.Lock.PID)
+		d.logf("daemon reachable: yes (socket ready)")
+	} else if status.Running {
+		d.logf("daemon: running (pid %d, socket not ready)", status.Lock.PID)
+		d.logf("daemon reachable: no")
+	} else {
+		d.logf("daemon: stopped")
+		d.logf("daemon reachable: no")
+	}
 }

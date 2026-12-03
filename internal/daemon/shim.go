@@ -131,10 +131,7 @@ func (s *Server) cpuCoreCounter() func() int {
 	if s.readCPUCores != nil {
 		return s.readCPUCores
 	}
-	if s.shimMode() {
-		return s.readShimCPUCores
-	}
-	return runtime.NumCPU
+	return s.readShimCPUCores
 }
 
 var shimCPUCoresCache struct {

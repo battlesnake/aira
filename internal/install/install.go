@@ -268,11 +268,12 @@ type installDeps struct {
 	// itself as well -- neither of which is distinguishable from a systemd that
 	// answered badly.
 	lookPath func(string) (string, error)
-	// spawnShimDaemon starts the ci-shim daemon detached (requirement 9). A seam
+	// spawnShimDaemon starts the ci-shim/direct-cgroup daemon detached. A seam
 	// so a test can observe the launch without one.
 	spawnShimDaemon func(shimDaemonSpec) error
 	lstat           func(string) (os.FileInfo, error)
 	readFile        func(string) ([]byte, error)
+	accessWritable  func(string) error
 	// sameFileContent reports whether two files hold the same bytes (AIRA-203):
 	// the running daemon's /proc/<pid>/exe against the installed binary.
 	sameFileContent func(a, b string) (bool, error)
@@ -348,7 +349,8 @@ func realInstallDeps() installDeps {
 			// privilege boundary; os/exec closes all other descriptors.
 			return cmd.Run()
 		},
-		stat: os.Stat, lstat: os.Lstat, readFile: os.ReadFile, sameFileContent: defaultSameFileContent, writeFile: os.WriteFile,
+		stat: os.Stat, lstat: os.Lstat, readFile: os.ReadFile, accessWritable: func(path string) error { return unix.Access(path, unix.W_OK) },
+		sameFileContent: defaultSameFileContent, writeFile: os.WriteFile,
 		lookPath: exec.LookPath, spawnShimDaemon: spawnShimDaemonProcess,
 		mkdirAll: os.MkdirAll, mkdirTemp: os.MkdirTemp, remove: os.Remove, rename: os.Rename,
 		openat: unix.Openat, fstat: unix.Fstat, close: unix.Close,
@@ -464,8 +466,8 @@ func parseInstallArgs(args []string) (installOpts, error) {
 			// not accept.
 			opts.ci = !hasValue
 			opts.ciValue = value
-			if hasValue && value != "shim" && value != "auto" {
-				return opts, argumentInvalid("--ci must be given bare, or as --ci=shim or --ci=auto")
+			if hasValue && value != "shim" && value != "direct" && value != "auto" {
+				return opts, argumentInvalid("--ci must be given bare, or as --ci=shim, --ci=direct, or --ci=auto")
 			}
 		case "stage":
 			// AIRA-121 requirement 9. Absent means build-then-start, i.e.
@@ -784,8 +786,8 @@ func resolveDaemonModes(opts installOpts, installedDaemonUnit string) (installOp
 }
 
 const sudoIdentityHint = "run 'sudo aira install' from an active login session as a non-root account; " +
-	"in a container or on a host without systemd, run 'aira install --ci=shim' instead " +
-	"(or --ci=auto, which chooses it when no systemd user manager is reachable)"
+	"in a container or on a host without systemd, run 'aira install --ci=direct' (with delegated cgroup v2) or 'aira install --ci=shim' instead " +
+	"(or --ci=auto, which probes and chooses)"
 
 func runRootInstall(d installDeps, opts installOpts) error {
 	target, err := validateSudoIdentity(d)
@@ -1001,12 +1003,18 @@ func runInstall(d installDeps, opts installOpts) error {
 	// SUDO_USER identity, an owned /run/user/<uid> session directory, /etc
 	// drop-ins and loginctl enable-linger -- none of which exists there. A shim
 	// install needs none of them and installs for the current user's own HOME.
-	mode, report, resolvedBy, err := resolveInstallMode(d, opts)
+	mode, direct, report, resolvedBy, err := resolveInstallMode(d, opts)
 	if err != nil {
 		return err
 	}
 	if mode == runner.ConfineModeShim {
 		if err := runShimInstall(d, opts, report, resolvedBy); err != nil {
+			return err
+		}
+		return installClaudeUsageMod(d, opts)
+	}
+	if direct {
+		if err := runDirectInstall(d, opts, report, resolvedBy); err != nil {
 			return err
 		}
 		return installClaudeUsageMod(d, opts)
@@ -2436,6 +2444,13 @@ func runStatus(d installDeps) error {
 	reportInstallMode(d)
 	reportCPUSlotsPerCoreStatus(d)
 	reportClaudeUsageModStatus(d)
+	if paths, pErr := d.daemonPaths(); pErr == nil {
+		if record, ok := runner.ReadInstallModeRecord(runner.InstallModePathFor(paths.StateHome)); ok &&
+			record.Mode != runner.ConfineModeShim && record.Capability["direct_slice_path"] != "" {
+			reportDirectStatus(d, paths, record)
+			return nil
+		}
+	}
 	unitDir := filepath.Join(home, ".config", "systemd", "user")
 	var content, anchorContent, daemonContent, whaleContent []byte
 	var unitErr, anchorErr, daemonErr, whaleErr error
