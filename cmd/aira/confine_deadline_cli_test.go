@@ -161,6 +161,9 @@ func TestAIRA138ConfineFaceParity(t *testing.T) {
 		if arg.Name == "summary_tree_hash" {
 			argv = append(argv, "--summary-file", "out.jsonl")
 		}
+		if arg.Name == "allow_services" {
+			argv = append(argv, "--exclusive")
+		}
 		argv = append(argv, "--", "true")
 		if _, _, err := parseArgs("confine", argv); err != nil {
 			t.Fatalf("the core table declares %q but the CLI refuses %s: %v", arg.Name, flag, err)

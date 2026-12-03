@@ -164,10 +164,10 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 			case <-ticker.C:
 				// The shim line prints `reserve` verbatim too, so the same
 				// AIRA-186 "already on the line" test applies here.
-				queueNote, queued := confineQueueNote(ctx, deps, request, ShimConfineSlice, reserve, admitWaitDone)
-				if trimmedNote := strings.TrimSpace(queueNote); trimmedNote != "" {
+				queueNote, queueWaitReason, queued := confineQueueNote(ctx, deps, request, ShimConfineSlice, reserve, admitWaitDone)
+				if queueWaitReason != "" {
 					lastWaitReasonMu.Lock()
-					lastWaitReason = trimmedNote
+					lastWaitReason = queueWaitReason
 					lastWaitReasonMu.Unlock()
 				}
 				waited := int64(time.Since(start).Seconds())
@@ -204,6 +204,9 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	result.Status.AdmissionState = admission.state
 	result.Status.AdmissionWaitedMS = admission.waitedMS
 	cpuReserved := DefaultConfineCPUCores
+	if request.Service && !request.CPUSet {
+		cpuReserved = 0
+	}
 	if request.CPUSet {
 		cpuReserved = request.CPUs
 	}

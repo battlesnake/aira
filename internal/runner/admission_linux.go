@@ -36,6 +36,7 @@ type admissionResult struct {
 	charge                     int64
 	cpu                        int64
 	learnedWorkerOverheadBytes int64
+	exclusiveExcludedServices  int
 }
 
 // errAdmitReconnect is an INTERNAL sentinel: admitExchangeOnce returns it when the
@@ -152,6 +153,7 @@ type runnerAdmitGrant struct {
 	// validRunnerAdmitCharge.
 	Charge                     int64 `json:"charge,omitempty"`
 	LearnedWorkerOverheadBytes int64 `json:"learned_worker_overhead_bytes,omitempty"`
+	ExclusiveExcludedServices  int   `json:"exclusive_excluded_services,omitempty"`
 }
 
 type runnerAdmitRejection struct {
@@ -391,6 +393,9 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 	// DaemonProtocolVersion and daemon.ProtocolVersion have since moved together to 12
 	// (S2a's worker-admit/confine wire change), in lockstep as this constant's doc requires.
 	cpuCores := DefaultConfineCPUCores
+	if req.Service && !req.CPUSet {
+		cpuCores = 0
+	}
 	if req.CPUSet {
 		cpuCores = req.CPUs
 	}
@@ -463,6 +468,12 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 	// to before; an older daemon's refusal of it is re-asked once without it.
 	if req.Discountable {
 		frame.Request.Args["discountable"] = true
+	}
+	if req.Service {
+		frame.Request.Args["service"] = true
+	}
+	if req.AllowServices {
+		frame.Request.Args["allow_services"] = true
 	}
 	if req.Repo != "" {
 		frame.Request.Args["repo"] = req.Repo
@@ -724,6 +735,7 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		charge:                     grant.Charge,
 		cpu:                        grant.Cpu,
 		learnedWorkerOverheadBytes: grant.LearnedWorkerOverheadBytes,
+		exclusiveExcludedServices:  grant.ExclusiveExcludedServices,
 	}, true, nil
 }
 

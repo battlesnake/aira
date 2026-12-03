@@ -494,6 +494,9 @@ func managedConfineUnitPresent(unit string) (bool, error) {
 	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		if unit == DefaultConfineSlice && directConfineSliceInstalled() {
+			return true, nil
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -515,6 +518,24 @@ func managedConfineUnitPresent(unit string) (bool, error) {
 		first = first[:index]
 	}
 	return string(first) == "# aira-managed: "+unit, nil
+}
+
+// directConfineSliceInstalled reports whether install-mode.json records an
+// intentional direct cgroup v2 real-slice install (no systemd --user unit).
+// Kept behind fs.ErrNotExist in managedConfineUnitPresent so symlink/uid errors
+// and overridden-HOME systemd hosts (AIRA-335) never fall through.
+func directConfineSliceInstalled() bool {
+	record, ok := ReadInstallModeRecord(InstallModeRecordPath())
+	if !ok || record.Mode != ConfineModeReal {
+		return false
+	}
+	if record.Capability["direct_slice_ready"] != "ready" {
+		return false
+	}
+	if strings.TrimSpace(record.Capability["direct_slice_path"]) == "" {
+		return false
+	}
+	return record.Capability["systemd_user_manager"] != "reachable" || strings.Contains(record.ResolvedBy, "direct")
 }
 
 func ensureConfineDelegation(parent string) (confineDelegation, error) {
@@ -604,6 +625,10 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	if len(request.Argv) == 0 || request.Argv[0] == "" {
 		result.Status.Slice = attemptedSlice
 		return result, errors.New("E_CONFINE_ARGUMENT_INVALID: target argv is empty")
+	}
+	if request.AllowServices && !request.Exclusive {
+		result.Status.Slice = attemptedSlice
+		return result, errors.New("E_CONFINE_ARGUMENT_INVALID: --allow-services requires --exclusive")
 	}
 	if err := validateScopeMemoryCap(request.ScopeMemoryMax, request.ScopeMemoryHigh); err != nil {
 		result.Status.Slice = attemptedSlice
@@ -793,6 +818,129 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// and transcribed onto the admit request by admitConfine.
 	request.discountable = confineReserveDiscountable(request, declaredReserve, declaredReserveBytes, reserve, pinned,
 		containerPlan.Detected() && !containerPlan.NestsInJobScope())
+
+	baseStatus := result.Status
+	attempt1, err := confineAttemptWithDeps(ctx, request, deps, baseStatus, maximum, delegation, sliceName, path, normalizedOwner, declaredReserve, declaredReserveBytes, reserve, pinned, signature, commandKey, containerPlan, containerReserveSkip, "", 0)
+	if err != nil {
+		return attempt1.result, err
+	}
+	remainingTimeout := request.Timeout - attempt1.wallElapsed
+	remainingCPUTimeout := request.CPUTimeout - attempt1.cpuConsumed
+	canRetry := request.RetryOnOOM &&
+		attempt1.result.Status.TerminatedBy == ConfineTerminatedOOM &&
+		attempt1.result.Status.ScopeMemoryCapSource == ConfineCapSourceDaemonReserve &&
+		request.presetScopeID == "" &&
+		attempt1.peakAcknowledged &&
+		ctx.Err() == nil &&
+		(request.Timeout <= 0 || remainingTimeout > 0) &&
+		(request.CPUTimeout <= 0 || !attempt1.cpuEstablished || remainingCPUTimeout > 0)
+	if !canRetry {
+		emitConfinePostRunDiagnostics(request, attempt1, declaredReserve, declaredReserveBytes)
+		return attempt1.result, nil
+	}
+	_, _ = fmt.Fprintf(attempt1.diagnostics, "\naira confine: attempt 1 OOM-killed under auto cap (%s); OOM recorded, retrying once with escalated cap...\n",
+		FormatConfineBytes(attempt1.result.Status.ScopeMemoryMax))
+	retryReq := request
+	retryReq.ScopeID = ""
+	if request.Timeout > 0 {
+		retryReq.Timeout = remainingTimeout
+	}
+	if request.CPUTimeout > 0 && attempt1.cpuEstablished {
+		retryReq.CPUTimeout = remainingCPUTimeout
+	}
+	attempt2, err := confineAttemptWithDeps(ctx, retryReq, deps, baseStatus, maximum, delegation, sliceName, path, normalizedOwner, declaredReserve, declaredReserveBytes, reserve, pinned, signature, commandKey, containerPlan, containerReserveSkip, attempt1.scopeID, 1)
+	attempt2.result.Status.RetryCount = 1
+	if err != nil {
+		return attempt2.result, err
+	}
+	emitConfinePostRunDiagnostics(retryReq, attempt2, declaredReserve, declaredReserveBytes)
+	return attempt2.result, nil
+}
+
+type confineAttemptOutcome struct {
+	result           ConfineResult
+	scopeID          string
+	peakAcknowledged bool
+	wallElapsed      time.Duration
+	cpuConsumed      time.Duration
+	cpuEstablished   bool
+	diagnostics      io.Writer
+	usage            cgroupUsage
+	oom              bool
+	oomAttribution   ConfineOOMAttribution
+	exitCode         int
+}
+
+func emitConfinePostRunDiagnostics(request ConfineRequest, outcome confineAttemptOutcome, declaredReserve bool, declaredReserveBytes int64) {
+	diagnostics := outcome.diagnostics
+	if diagnostics == nil {
+		diagnostics = os.Stderr
+	}
+	suppressQuiet := request.Quiet && ConfineQuietSuppressesTrailer(outcome.result.Status, outcome.exitCode, outcome.oom)
+	if !suppressQuiet {
+		_, _ = fmt.Fprintf(diagnostics, "\n%s\n", formatConfineTrailerLine(outcome.result.Status))
+	}
+	if advisory := formatConfineScopeEscapeAdvisory(outcome.result.Status.ScopeIntegrity, outcome.result.Status.DescendantEscape); advisory != "" {
+		_, _ = fmt.Fprintln(diagnostics, advisory)
+	}
+	if advisory := formatConfineReserveAdvisory(outcome.result.Status.ScopeMemoryMax, outcome.result.Status.PeakRSS, confineOwnCapAdviceWarranted(outcome.usage), outcome.result.Status.ScopeMemoryCapSource, outcome.result.Status.CapBytes, outcome.peakAcknowledged); advisory != "" {
+		_, _ = fmt.Fprintln(diagnostics, advisory)
+	}
+	if advisory := formatConfineOOMAttributionAdvisory(outcome.result.Status.TerminatedBy, outcome.oomAttribution, outcome.usage); advisory != "" {
+		_, _ = fmt.Fprintln(diagnostics, advisory)
+	}
+	if advisory := formatConfineTerminationAdvisory(outcome.result.Status.TerminatedBy, outcome.usage); advisory != "" {
+		_, _ = fmt.Fprintln(diagnostics, advisory)
+	}
+	if advisory := formatConfineOOMLimitAdvisory(outcome.result.Status.TerminatedBy, outcome.usage); advisory != "" {
+		_, _ = fmt.Fprintln(diagnostics, advisory)
+	}
+	if !suppressQuiet {
+		declaredHintBytes := int64(0)
+		if declaredReserve && !request.MemoryReserveFromEnv {
+			declaredHintBytes = declaredReserveBytes
+		}
+		if hint := formatConfineReserveHint(outcome.result.Status, outcome.exitCode, declaredHintBytes, os.Getenv(ConfineNoHintsEnv) == "1"); hint != "" {
+			_, _ = fmt.Fprintln(diagnostics, hint)
+		}
+	}
+}
+
+func formatConfineTrailerLine(status ConfineStatus) string {
+	line := FormatConfineStatus(status)
+	if status.Exclusive == ConfineExclusiveGranted && status.ExclusiveExcludedServices > 0 {
+		replacement := fmt.Sprintf(" exclusive=held(services-excluded=%d)", status.ExclusiveExcludedServices)
+		if strings.Contains(line, " exclusive=granted") {
+			line = strings.Replace(line, " exclusive=granted", replacement, 1)
+		} else {
+			line += replacement
+		}
+	}
+	if status.RetryCount > 0 {
+		line += " retried-after-oom=" + strconv.Itoa(status.RetryCount)
+	}
+	return line
+}
+
+func confineAttemptWithDeps(
+	ctx context.Context,
+	request ConfineRequest,
+	deps confineDeps,
+	baseStatus ConfineStatus,
+	maximum int64,
+	delegation confineDelegation,
+	sliceName, path, normalizedOwner string,
+	declaredReserve bool,
+	declaredReserveBytes, reserve int64,
+	pinned bool,
+	signature, commandKey string,
+	containerPlan ContainerPlan,
+	containerReserveSkip, prevScopeID string,
+	retryCount int,
+) (confineAttemptOutcome, error) {
+	result := ConfineResult{Status: baseStatus}
+	result.Status.RetryCount = retryCount
+	backend := deps.newBackend(path)
 	// AIRA-22: a DETACHED supervisor mints its own scope id before calling here,
 	// because the pid embedded in the cgroup directory name is what
 	// `confine --kill <pid>`, `--list`'s SupervisorPID column, and the orphan
@@ -805,9 +953,15 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// that would run the job in a scope the durable record does not name.
 	scopeID := request.presetScopeID
 	if scopeID == "" {
-		scopeID = confineScopeID(request.Name, request.Owner)
+		for {
+			scopeID = confineScopeID(request.Name, request.Owner)
+			if scopeID != prevScopeID {
+				break
+			}
+			time.Sleep(time.Microsecond)
+		}
 	} else if bindErr := bindConfineScopeID(scopeID, request.Name, request.Owner); bindErr != nil {
-		return result, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: %w", bindErr)
+		return confineAttemptOutcome{result: result}, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: %w", bindErr)
 	}
 	request.ScopeID = scopeID
 	// The launch gate (AIRA-22). Every precondition the foreground form reports
@@ -817,9 +971,9 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// detached supervisor announces readiness from here, so `--detach` cannot turn
 	// an exit-2/exit-4 launch failure into a premature exit 0. A non-nil return
 	// aborts before admission: nothing is charged, no scope exists, no child ran.
-	if request.BeforeAdmit != nil {
+	if retryCount == 0 && request.BeforeAdmit != nil {
 		if gateErr := request.BeforeAdmit(confineLaunchInfo(scopeID, sliceName, maximum)); gateErr != nil {
-			return result, gateErr
+			return confineAttemptOutcome{result: result}, gateErr
 		}
 	}
 	// Admission can legitimately block: a reserve-contended slice queues this job
@@ -886,10 +1040,10 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 				// AIRA-186's clause can tell "the daemon resolved a different
 				// number" from "it honoured the one you pinned". It is never
 				// used as a stand-in for the resolved reserve itself.
-				queueNote, queued := confineQueueNote(ctx, deps, request, path, reserve, admitWaitDone)
-				if trimmedNote := strings.TrimSpace(queueNote); trimmedNote != "" {
+				queueNote, queueWaitReason, queued := confineQueueNote(ctx, deps, request, path, reserve, admitWaitDone)
+				if queueWaitReason != "" {
 					lastWaitReasonMu.Lock()
-					lastWaitReason = trimmedNote
+					lastWaitReason = queueWaitReason
 					lastWaitReasonMu.Unlock()
 				}
 				// Sampled AFTER the probe, which can take up to its own
@@ -963,6 +1117,9 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	result.Status.AdmissionState = admission.state
 	result.Status.AdmissionWaitedMS = admission.waitedMS
 	cpuReserved := DefaultConfineCPUCores
+	if request.Service && !request.CPUSet {
+		cpuReserved = 0
+	}
 	if request.CPUSet {
 		cpuReserved = request.CPUs
 	}
@@ -1013,7 +1170,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	}
 	if err != nil {
 		reportNeverRan(err)
-		return result, err
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, err
 	}
 	var releaseAdmissionOnce sync.Once
 	// releaseAdmission closes the lease keeper (admission.release). The keeper's Close
@@ -1039,7 +1196,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// wait_too_long — never "timeout".
 	if refusal := requireAdmissionRefusal(request, sliceName, admission.state, admission.reason); refusal != nil {
 		reportNeverRan(refusal)
-		return result, refusal
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, refusal
 	}
 	// AIRA-101. Reaching here under --exclusive means a REAL grant: admit()
 	// refuses rather than degrades (see exclusiveRefusal), so there is no path on
@@ -1050,6 +1207,9 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	if request.Exclusive {
 		result.Status.Exclusive = ConfineExclusiveGranted
 		result.Status.ExclusiveDrainedMS = admission.waitedMS
+		if admission.exclusiveExcludedServices > 0 {
+			result.Status.ExclusiveExcludedServices = admission.exclusiveExcludedServices
+		}
 	}
 
 	// Resolved BEFORE the signal handler is installed below, not at the launch
@@ -1109,7 +1269,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 
 	scope, err := backend.Create(ctx, scopeID)
 	if err != nil {
-		return result, confineUnavailable(sliceName, fmt.Errorf("create scope: %w", err))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("create scope: %w", err))
 	}
 	var started atomic.Bool
 	var interrupted atomic.Bool
@@ -1209,10 +1369,10 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		stopSignalHandler()
 	}()
 	if interrupted.Load() {
-		return result, confineUnavailable(sliceName, errors.New("interrupted before confined target start"))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, errors.New("interrupted before confined target start"))
 	}
 	if err := deps.writeOOMGroup(scope); err != nil {
-		return result, confineUnavailable(sliceName, fmt.Errorf("set memory.oom.group: %w", err))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("set memory.oom.group: %w", err))
 	}
 	result.Status.OOMGroup = ConfineOOMGroupSet
 	// AIRA-121. Enforced containment is claimed HERE and nowhere earlier: the
@@ -1244,7 +1404,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	// mean the kernel has no swap control rather than no controller at all.
 	swapCap, err := deps.writeScopeSwapCap(scope)
 	if err != nil {
-		return result, confineUnavailable(sliceName, fmt.Errorf("set memory.swap.max: %w", err))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("set memory.swap.max: %w", err))
 	}
 	result.Status.ScopeSwapCap = swapCap
 	scopeMemoryMax := request.ScopeMemoryMax
@@ -1310,7 +1470,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	}
 	if scopeMemoryMax > 0 {
 		if err := deps.writeScopeMemoryCap(scope, scopeMemoryMax, request.ScopeMemoryHigh, false); err != nil {
-			return result, confineUnavailable(sliceName, fmt.Errorf("set scope memory cap: %w", err))
+			return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("set scope memory cap: %w", err))
 		}
 		result.Status.ScopeMemoryMax = floorMemoryPage(scopeMemoryMax)
 		result.Status.ScopeMemoryHigh = floorMemoryPage(request.ScopeMemoryHigh)
@@ -1330,18 +1490,18 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		}
 	}
 	if interrupted.Load() {
-		return result, confineUnavailable(sliceName, errors.New("interrupted before confined target start"))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, errors.New("interrupted before confined target start"))
 	}
 
 	handshakeRead, handshakeWrite, err := os.Pipe()
 	if err != nil {
-		return result, confineUnavailable(sliceName, fmt.Errorf("create setup handshake: %w", err))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("create setup handshake: %w", err))
 	}
 	defer handshakeRead.Close()
 	defer handshakeWrite.Close()
 	releaseRead, releaseWrite, err := os.Pipe()
 	if err != nil {
-		return result, confineUnavailable(sliceName, fmt.Errorf("create setup release gate: %w", err))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("create setup release gate: %w", err))
 	}
 	defer releaseRead.Close()
 	defer releaseWrite.Close()
@@ -1389,7 +1549,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	}
 	setupArgv, err := confineSetupArgv(containerInjection.Argv)
 	if err != nil {
-		return result, err
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, err
 	}
 	stdin, stdout := request.Stdin, request.Stdout
 	if stdin == nil {
@@ -1495,23 +1655,23 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	command = &confineCommand{cmd: cmd}
 	commandMu.Unlock()
 	if interrupted.Load() {
-		return result, confineUnavailable(sliceName, errors.New("interrupted before confined target start"))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, errors.New("interrupted before confined target start"))
 	}
 	if err := deps.start(command); err != nil {
-		return result, confineUnavailable(sliceName, fmt.Errorf("start in scope: %w", err))
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, fmt.Errorf("start in scope: %w", err))
 	}
 	started.Store(true)
 	_ = handshakeWrite.Close()
 	_ = releaseRead.Close()
 
-	abortStarted := func(cause error) (ConfineResult, error) {
+	abortStarted := func(cause error) (confineAttemptOutcome, error) {
 		_ = releaseWrite.Close()
 		_ = scope.Kill()
 		if child := command.Process(); child != nil {
 			_ = child.Kill()
 		}
 		_ = command.cmd.Wait()
-		return result, confineUnavailable(sliceName, cause)
+		return confineAttemptOutcome{result: result, scopeID: scopeID}, confineUnavailable(sliceName, cause)
 	}
 	if interrupted.Load() {
 		return abortStarted(errors.New("interrupted before confined target release"))
@@ -1664,6 +1824,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		deadlines.halt()
 	}
 	exitCode, termination := outcome.Exit, outcome.Termination
+	attemptWallElapsed := time.Since(releasedAt)
 	// AIRA-138 §5.4. The exit code stays a PASS-THROUGH of the job's own, on every
 	// arm. confine's exit code is a hard contract every Makefile on this box
 	// depends on, and confine reserves error returns for "the confinement could
@@ -1832,38 +1993,19 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 		})
 	}
 
-	suppressQuiet := request.Quiet && ConfineQuietSuppressesTrailer(result.Status, exitCode, oom)
-	if !suppressQuiet {
-		_, _ = fmt.Fprintf(diagnostics, "\n%s\n", FormatConfineStatus(result.Status))
-	}
-	if advisory := formatConfineScopeEscapeAdvisory(result.Status.ScopeIntegrity, result.Status.DescendantEscape); advisory != "" {
-		_, _ = fmt.Fprintln(diagnostics, advisory)
-	}
-	if advisory := formatConfineReserveAdvisory(result.Status.ScopeMemoryMax, result.Status.PeakRSS, confineOwnCapAdviceWarranted(usage), result.Status.ScopeMemoryCapSource, result.Status.CapBytes, peakAcknowledged); advisory != "" {
-		_, _ = fmt.Fprintln(diagnostics, advisory)
-	}
-	if advisory := formatConfineOOMAttributionAdvisory(result.Status.TerminatedBy, oomAttribution, usage); advisory != "" {
-		_, _ = fmt.Fprintln(diagnostics, advisory)
-	}
-	if advisory := formatConfineTerminationAdvisory(result.Status.TerminatedBy, usage); advisory != "" {
-		_, _ = fmt.Fprintln(diagnostics, advisory)
-	}
-	if advisory := formatConfineOOMLimitAdvisory(result.Status.TerminatedBy, usage); advisory != "" {
-		_, _ = fmt.Fprintln(diagnostics, advisory)
-	}
-	if !suppressQuiet {
-		declaredHintBytes := int64(0)
-		if declaredReserve && !request.MemoryReserveFromEnv {
-			declaredHintBytes = declaredReserveBytes
-		}
-		if hint := formatConfineReserveHint(result.Status, exitCode, declaredHintBytes, os.Getenv(ConfineNoHintsEnv) == "1"); hint != "" {
-			_, _ = fmt.Fprintln(diagnostics, hint)
-		}
-	}
-	// AIRA-247. The real-cgroup path does NOT send a fail-fast trip: fail-fast takes
-	// effect only in ci-shim mode (the daemon gates a real-mode trip to a no-op), so
-	// the trip is sent from confineShim alone. See maybeSendFailfastTrip.
-	return result, nil
+	return confineAttemptOutcome{
+		result:           result,
+		scopeID:          scopeID,
+		peakAcknowledged: peakAcknowledged,
+		wallElapsed:      attemptWallElapsed,
+		cpuConsumed:      finalConsumed,
+		cpuEstablished:   finalEstablished,
+		diagnostics:      diagnostics,
+		usage:            usage,
+		oom:              oom,
+		oomAttribution:   oomAttribution,
+		exitCode:         exitCode,
+	}, nil
 }
 
 // maybeSendFailfastTrip fires the AIRA-247 fail-fast trip to the daemon when a
@@ -2263,6 +2405,8 @@ func admitConfine(ctx context.Context, path string, request ConfineRequest, rese
 		HighPriority:         request.HighPriority, // AIRA-340
 		Discountable:         request.discountable, // AIRA-324
 		Exclusive:            request.Exclusive,
+		Service:              request.Service,
+		AllowServices:        request.AllowServices,
 		// AIRA-185. TRANSCRIBED, never resolved here: admitThroughDaemon puts it on
 		// the wire only alongside `exclusive`, which is the one place that guard
 		// belongs.

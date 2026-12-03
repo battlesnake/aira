@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // confineQueuePosition is one blocked launcher's own place in the daemon's
@@ -57,8 +59,9 @@ type confineQueuePosition struct {
 	// "system-pressure" or "machine-reserve". They are different facts about the
 	// world and a launcher told the wrong one goes looking for the wrong cause,
 	// so an unrecognised or absent basis names NEITHER.
-	ceilingBasis string
-	memAvailable int64
+	ceilingBasis     string
+	memAvailable     int64
+	outsideConsumers []ConfineOutsideConsumer
 
 	// AIRA-181. The OTHER population — the jobs that are already ADMITTED, and
 	// the reserve they hold. aheadBytes above counts only the queued waiters in
@@ -170,9 +173,9 @@ const confineQueueProbeTimeout = 2 * time.Second
 // for one purpose (AIRA-186): to keep the resolved reserve off the line when it is
 // the number already there, while an unpinned job -- whose printed figure is a
 // hint the daemon has already replaced -- is told the real one.
-func confineQueueNote(ctx context.Context, deps confineDeps, request ConfineRequest, slicePath string, clientReserve int64, waitDone <-chan struct{}) (string, bool) {
+func confineQueueNote(ctx context.Context, deps confineDeps, request ConfineRequest, slicePath string, clientReserve int64, waitDone <-chan struct{}) (string, string, bool) {
 	if deps.queuePosition == nil {
-		return "", false
+		return "", "", false
 	}
 	timeout := deps.admitQueueProbeTimeout
 	if timeout <= 0 {
@@ -192,8 +195,9 @@ func confineQueueNote(ctx context.Context, deps confineDeps, request ConfineRequ
 	cancelProbe()
 	<-watcherStopped
 	if !ok {
-		return "", false
+		return "", "", false
 	}
+	waitReason := formatConfineWaitReason(position)
 	// AIRA-101. The exclusivity clause stands on its own: a job blocked behind a
 	// drain often has NO queue position to report, and a position of "1 of 1"
 	// explains nothing, so tying this clause to a valid position would hide the one
@@ -216,7 +220,7 @@ func confineQueueNote(ctx context.Context, deps confineDeps, request ConfineRequ
 		pressure = confineCeilingCutNote(position)
 	}
 	if position.position <= 0 || position.queued < position.position {
-		return pressure + exclusiveNote, false
+		return pressure + exclusiveNote, waitReason, false
 	}
 	// "of N queued" is the daemon's evaluation order, not a promise of grant order:
 	// a pushed job (AIRA-309) goes first and a smaller waiter can pass a stuck head
@@ -242,9 +246,52 @@ func confineQueueNote(ctx context.Context, deps confineDeps, request ConfineRequ
 		case ConfineBlockedExclusive:
 			exclusive = exclusiveNote
 		}
-		return where + diagnosis + held + own + exclusive + boxCPU, pushable
+		return where + diagnosis + held + own + exclusive + boxCPU, waitReason, pushable
 	}
-	return where + confineLaneNote(position) + confineHeldNote(position) + pressure + own + exclusiveNote + boxCPU, pushable
+	return where + confineLaneNote(position) + confineHeldNote(position) + pressure + own + exclusiveNote + boxCPU, waitReason, pushable
+}
+
+func isKnownConfineBlockedToken(token string) bool {
+	switch token {
+	case ConfineBlockedRestartFreeze,
+		ConfineBlockedExclusive,
+		ConfineBlockedHead,
+		ConfineBlockedRAM,
+		ConfineBlockedCeilingCut,
+		ConfineBlockedCPU,
+		ConfineBlockedFastFloor,
+		ConfineBlockedVRAM:
+		return true
+	default:
+		return false
+	}
+}
+
+// formatConfineWaitReason maps the queue probe into canonical low-cardinality
+// comma-joined tokens for confine_runs.wait_reason, never human prose.
+func formatConfineWaitReason(pos confineQueuePosition) string {
+	var tokens []string
+	seen := make(map[string]bool, len(pos.blockedBy))
+	for _, token := range pos.blockedBy {
+		if !isKnownConfineBlockedToken(token) || seen[token] {
+			continue
+		}
+		seen[token] = true
+		tokens = append(tokens, token)
+	}
+	if len(tokens) > 0 {
+		return strings.Join(tokens, ",")
+	}
+	if pos.exclusiveState != "" {
+		return ConfineBlockedExclusive
+	}
+	if pos.ceilingThrottled {
+		return ConfineBlockedCeilingCut
+	}
+	if pos.queued > 0 {
+		return "queued"
+	}
+	return ""
 }
 
 // confineCeilingCutNote names WHY the RAM ceiling is cut, from the basis
@@ -257,11 +304,66 @@ func confineCeilingCutNote(position confineQueuePosition) string {
 		if position.memAvailable > 0 {
 			note += " (MemAvailable " + FormatConfineMegabytes(position.memAvailable) + ")"
 		}
+		if outside := formatOutsideConsumersNote(position.outsideConsumers); outside != "" {
+			note += " " + outside
+		}
 		return note
 	case "machine-reserve":
 		return ", ceiling cut to keep the machine-share reserve"
 	}
 	return ", ceiling cut below the configured ceiling"
+}
+
+func formatOutsideConsumersNote(consumers []ConfineOutsideConsumer) string {
+	if len(consumers) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(consumers))
+	for _, c := range consumers {
+		if c.RSSBytes <= 0 {
+			continue
+		}
+		comm := sanitizeOutsideConsumerComm(c.Comm)
+		if comm == "" {
+			continue
+		}
+		parts = append(parts, comm+" "+formatOutsideConsumerSize(c.RSSBytes))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "(outside aira.slice: " + strings.Join(parts, ", ") + ")"
+}
+
+func formatOutsideConsumerSize(rssBytes int64) string {
+	const gib = int64(1) << 30
+	if rssBytes >= gib {
+		return fmt.Sprintf("%.1fG", float64(rssBytes)/float64(gib))
+	}
+	return FormatConfineMegabytes(rssBytes)
+}
+
+func sanitizeOutsideConsumerComm(comm string) string {
+	const maxRunes = 32
+	trimmed := strings.TrimSpace(comm)
+	if trimmed == "" {
+		return ""
+	}
+	var builder strings.Builder
+	runes := 0
+	for _, r := range trimmed {
+		if runes >= maxRunes {
+			builder.WriteString("…")
+			break
+		}
+		if r == unicode.ReplacementChar || !unicode.IsPrint(r) {
+			builder.WriteString(strconv.QuoteRune(r))
+		} else {
+			builder.WriteRune(r)
+		}
+		runes++
+	}
+	return builder.String()
 }
 
 // confineDiagnosisNote renders the daemon's AIRA-370 wait diagnosis as one
@@ -586,6 +688,10 @@ func confineQueuePositionFromDaemon(ctx context.Context, request ConfineRequest,
 	if exclusive.ceilingThrottled && exclusive.ceilingBasis == "system-pressure" &&
 		!reserve.CeilingHeld && reserve.MemAvailableBytes > 0 {
 		exclusive.memAvailable = reserve.MemAvailableBytes
+	}
+	if exclusive.ceilingThrottled && exclusive.ceilingBasis == "system-pressure" &&
+		!reserve.CeilingHeld && len(reserve.OutsideConsumers) > 0 {
+		exclusive.outsideConsumers = append([]ConfineOutsideConsumer(nil), reserve.OutsideConsumers...)
 	}
 	// AIRA-181. The running set's held reserve, from the SAME reply. Both figures
 	// are refused as a PAIR when either is negative: a negative granted total or
