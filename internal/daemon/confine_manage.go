@@ -252,6 +252,9 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 		// scope's declared --vram (0 = "not a GPU job") onto its row, a scope the
 		// ledger holds no record for left unevaluated.
 		runner.ApplyConfineScopeVRAM(result.Scopes, snapshot.scopeVRAM)
+		// Stamp service class and AIRA-356 auto-resize state from the same snapshot.
+		runner.ApplyConfineScopeService(result.Scopes, snapshot.scopeService)
+		runner.ApplyConfineScopeAutoResized(result.Scopes, snapshot.scopeAutoResized)
 		// AIRA-308. The queued jobs as rows, from the same snapshot. A caller that
 		// names its own scope id is the blocked launcher's position probe, which
 		// reads SliceReserve and nothing else, so it is not made to pay for a

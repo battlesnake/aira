@@ -418,9 +418,25 @@ func ApplyConfineScopeReserves(scopes []ConfineRecord, reserves map[string]int64
 // ApplyConfineScopeSmall marks Small (AIRA-350) on the scopes the daemon's
 // locked snapshot classed as small leases, matched by scope id.
 func ApplyConfineScopeSmall(scopes []ConfineRecord, small map[string]bool) {
+	applyConfineScopeFlag(scopes, small, func(record *ConfineRecord) *bool { return &record.Small })
+}
+
+// ApplyConfineScopeService marks Service on the scopes the daemon's locked
+// snapshot classed as --service leases, matched by scope id.
+func ApplyConfineScopeService(scopes []ConfineRecord, service map[string]bool) {
+	applyConfineScopeFlag(scopes, service, func(record *ConfineRecord) *bool { return &record.Service })
+}
+
+// ApplyConfineScopeAutoResized marks AutoResized (AIRA-356) on the scopes whose
+// ledger booking was adjusted by daemon auto-resize, matched by scope id.
+func ApplyConfineScopeAutoResized(scopes []ConfineRecord, autoResized map[string]bool) {
+	applyConfineScopeFlag(scopes, autoResized, func(record *ConfineRecord) *bool { return &record.AutoResized })
+}
+
+func applyConfineScopeFlag(scopes []ConfineRecord, flags map[string]bool, field func(*ConfineRecord) *bool) {
 	for index := range scopes {
-		if scopes[index].ScopeID != "" && small[scopes[index].ScopeID] {
-			scopes[index].Small = true
+		if scopes[index].ScopeID != "" {
+			*field(&scopes[index]) = flags[scopes[index].ScopeID]
 		}
 	}
 }

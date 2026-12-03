@@ -713,14 +713,22 @@ func (d *topControlsDispatcher) Dispatch(_ context.Context, _ daemon.WorktreeSco
 		return core.Response{Code: "E_UNKNOWN_VERB", Error: "unexpected " + request.Verb}
 	}
 	d.calls.Add(1)
+	alphaPID := 1010
+	bravoPID := 2020
+	alpha := topTestRecord("CONFINE-alpha-101-aa@session-a", "alpha", 8*gib, gib)
+	alpha.SupervisorPID = &alphaPID
+	alphaWorker := topTestRecord("CONFINE-aitest-w1-101-aa@session-a", "aitest-w1", 256<<20, 128<<20)
+	alphaWorker.Worker = true
+	alphaWorker.SupervisorPID = &alphaPID
+	bravo := topTestRecord("CONFINE-bravo-102-bb@session-b", "bravo", 2*gib, gib)
+	bravo.SupervisorPID = &bravoPID
 	raw, _ := json.Marshal(topTestListing(&runner.ConfineSliceReserve{
 		SystemMemTotalBytes: 64 * gib, SystemMemAvailableBytes: 40 * gib,
 		SliceCurrentBytes: 16 * gib, SliceReclaimableBytes: 12 * gib,
 		SliceMaxBytes: 32 * gib, GrantedBytes: 10 * gib, CeilingBytes: 20 * gib,
-		Jobs: 2, ScopeJobs: 2, GrantedEstablished: true,
+		Jobs: 3, ScopeJobs: 3, GrantedEstablished: true,
 	},
-		topTestRecord("CONFINE-alpha-101-aa@session-a", "alpha", 8*gib, gib),
-		topTestRecord("CONFINE-bravo-102-bb@session-b", "bravo", 2*gib, gib),
+		alpha, alphaWorker, bravo,
 	))
 	return core.Response{OK: true, Code: "OK", RawData: raw}
 }
@@ -840,12 +848,10 @@ func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *t
 	eventuallyOnUI(t, runtime, time.Second, func() bool { return !runtime.state.Panels[viewTop].InFlight }, "manual r refresh never settled")
 
 	// 3. Enter on IsPoolHeader toggles ExpandedPools; Enter on non-pool row does not.
-	// Re-apply row flags and Paused after manual `r` (ws0-contracts topViewModel does not preserve them yet).
 	onUIDraw(t, runtime, func() struct{} {
 		runtime.state.Top.Paused = true
-		panel := runtime.state.Panels[viewTop]
-		panel.Model.Rows[0].IsPoolHeader = true
-		runtime.state.Panels[viewTop] = panel
+		runtime.state.Top.FilterText = ""
+		runtime.state.Top.SortMode = topSortSlot
 		runtime.tables[viewTop].Select(2, 0)
 		runtime.state = onTopHighlight(runtime.state, 2)
 		return struct{}{}
@@ -860,11 +866,13 @@ func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *t
 	if expanded := onUI(t, runtime, func() bool { return runtime.state.Top.ExpandedPools["CONFINE-alpha-101-aa@session-a"] }); !expanded {
 		t.Fatal("Enter on IsPoolHeader row did not expand pool")
 	}
+	eventuallyOnUI(t, runtime, time.Second, func() bool { return len(runtime.state.Panels[viewTop].Model.Rows) == 3 }, "expanding pool did not show worker child row")
 	keys.press(t, specialKey(tcell.KeyEnter))
 	keys.barrier(t)
 	if expanded := onUI(t, runtime, func() bool { return runtime.state.Top.ExpandedPools["CONFINE-alpha-101-aa@session-a"] }); expanded {
 		t.Fatal("second Enter on IsPoolHeader row did not collapse pool")
 	}
+	eventuallyOnUI(t, runtime, time.Second, func() bool { return len(runtime.state.Panels[viewTop].Model.Rows) == 2 }, "collapsing pool did not hide worker child row")
 
 	// 4. Inline `/` filter InputField captures runes (including 'q') instead of quitting/triggering onTUIKey.
 	onUIDraw(t, runtime, func() struct{} {

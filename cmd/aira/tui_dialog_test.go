@@ -41,6 +41,8 @@ type topDialogDispatcher struct {
 	// caller, when set, is the session the runtime runs as instead of the job's
 	// owner; queued is listed after the live job, still waiting (AIRA-271).
 	caller string
+	// rss, when > 0, overrides alpha's live RSS (default 1 GiB).
+	rss    int64
 	queued []runner.ConfineRecord
 }
 
@@ -59,7 +61,11 @@ func (d *topDialogDispatcher) Dispatch(ctx context.Context, _ daemon.WorktreeSco
 		return core.Response{Code: daemon.CodeUnavailable, Error: ctx.Err().Error()}
 	case "confine-list":
 		scope, name, owner := d.job()
-		record := topTestRecord(scope, name, 8*gib, gib)
+		rss := d.rss
+		if rss <= 0 {
+			rss = gib
+		}
+		record := topTestRecord(scope, name, 8*gib, rss)
 		record.Owner = owner
 		listing := topTestListing(topTestFrame(), record)
 		listing.Queued = d.queued
@@ -121,12 +127,14 @@ func startTopDialogRuntime(t *testing.T, dispatcher *topDialogDispatcher, width,
 	return runtime, screen, keys
 }
 
-// openResizeForm presses `e` on alpha, types size and presses Enter twice: the
-// first moves from the field to Continue, the second presses Continue.
+// openResizeForm presses `e` on alpha, clears any pre-filled suggestion,
+// types size and presses Enter twice: the first moves from the field to
+// Continue, the second presses Continue.
 func openResizeForm(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationScreen, keys *keyTracker, size string) {
 	t.Helper()
 	keys.press(t, runeKey('e'))
 	waitForSimulationText(t, runtime, screen, "New reserve")
+	keys.press(t, specialKey(tcell.KeyCtrlU))
 	keys.typeText(size)
 	keys.press(t, specialKey(tcell.KeyEnter), specialKey(tcell.KeyEnter))
 }

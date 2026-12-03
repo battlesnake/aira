@@ -487,3 +487,52 @@ func TestConfineListOutsideConsumersWireGating(t *testing.T) {
 		})
 	}
 }
+
+func TestConfineListStampsServiceAndAutoResizedFromSnapshot(t *testing.T) {
+	const gi = int64(1) << 30
+	slice := t.TempDir()
+	server := NewServer(Paths{})
+	server.admitResolveSlice = func(string) (string, bool, string) { return slice, true, "" }
+	server.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 4 * gi, 64 * gi, 0, true, "" }
+
+	svcID := "CONFINE-svc-101-aa@session-a"
+	autoID := "CONFINE-auto-102-bb@session-a"
+	plainID := "CONFINE-plain-103-cc@session-a"
+	for _, id := range []string{svcID, autoID, plainID} {
+		writeConfineDaemonScope(t, slice, id, "populated 1\n")
+	}
+
+	queue := &sliceQueue{path: slice, server: server, kick: make(chan struct{}, 1), stop: make(chan struct{})}
+	queue.waiters = []*admitWaiter{
+		{seq: 1, reserve: 2 * gi, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), enqueued: time.Now(), scopeID: svcID, name: "svc", owner: "session-a", service: true},
+		{seq: 2, reserve: 4 * gi, charge: bookingField(2*gi, 4*gi), state: admitGranted, accounted: true, grantedCh: make(chan struct{}), enqueued: time.Now(), scopeID: autoID, name: "auto", owner: "session-a", autoResized: true},
+		{seq: 3, reserve: 2 * gi, state: admitGranted, accounted: true, grantedCh: make(chan struct{}), enqueued: time.Now(), scopeID: plainID, name: "plain", owner: "session-a"},
+	}
+	queue.outstanding = 6 * gi
+	queue.outstandingJobs = 3
+	registerAdmitQueue(server, queue)
+
+	resp := server.confineManagement(context.Background(), core.Request{
+		Verb: "confine-list", Args: map[string]any{"slice": "test.slice", "owner": "session-a"},
+	})
+	res, ok := resp.Data.(runner.ConfineListResult)
+	if !resp.OK || !ok {
+		t.Fatalf("resp=%+v", resp)
+	}
+	byID := make(map[string]runner.ConfineRecord, len(res.Scopes))
+	for _, rec := range res.Scopes {
+		byID[rec.ScopeID] = rec
+	}
+	if len(byID) != 3 {
+		t.Fatalf("got %d scopes (%+v), want 3", len(byID), res.Scopes)
+	}
+	if rec := byID[svcID]; !rec.Service || rec.AutoResized {
+		t.Fatalf("svc scope=%+v, want Service=true AutoResized=false", rec)
+	}
+	if rec := byID[autoID]; rec.Service || !rec.AutoResized {
+		t.Fatalf("auto scope=%+v, want Service=false AutoResized=true", rec)
+	}
+	if rec := byID[plainID]; rec.Service || rec.AutoResized {
+		t.Fatalf("plain scope=%+v, want Service=false AutoResized=false", rec)
+	}
+}

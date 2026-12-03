@@ -1359,36 +1359,26 @@ func (r *tuiRuntime) handleTopPoolEnter() bool {
 	if poolID == "" {
 		poolID = selected.ID
 	}
-	if r.state.Top.ExpandedPools == nil {
-		r.state.Top.ExpandedPools = make(map[string]bool)
+	r.state = onTopTogglePool(r.state, poolID)
+	if !r.state.Top.Paused && r.state.Top.lastSnapshot == nil {
+		var commands []tuiCmd
+		r.state, commands = requestPanelRefresh(r.state, viewTop)
+		r.submitCommands(commands)
 	}
-	r.state.Top.ExpandedPools[poolID] = !r.state.Top.ExpandedPools[poolID]
-	r.recomputeOrRefreshTop()
+	r.render()
 	return true
 }
 
 func (r *tuiRuntime) applyTopFilter(filterText string) {
-	r.state.Top.FilterText = filterText
-	r.state.Top.FilterInputOpen = false
+	r.state = onTopFilterSet(r.state, filterText)
 	r.topFilterWasOpen = false
-	r.recomputeOrRefreshTop()
-	r.focusActivePanel()
-}
-
-func (r *tuiRuntime) recomputeOrRefreshTop() {
-	if r.state.Top.Paused {
-		if r.state.Top.PausedSnapshot != nil {
-			panel := r.state.Panels[viewTop]
-			panel.Model, r.state.Top = topViewModel(r.state.Top, *r.state.Top.PausedSnapshot)
-			r.state.Panels[viewTop] = panel
-		}
-		r.render()
-		return
+	if !r.state.Top.Paused && r.state.Top.lastSnapshot == nil {
+		var commands []tuiCmd
+		r.state, commands = requestPanelRefresh(r.state, viewTop)
+		r.submitCommands(commands)
 	}
-	var commands []tuiCmd
-	r.state, commands = requestPanelRefresh(r.state, viewTop)
-	r.submitCommands(commands)
 	r.render()
+	r.focusActivePanel()
 }
 
 func (r *tuiRuntime) renderTopControls() {

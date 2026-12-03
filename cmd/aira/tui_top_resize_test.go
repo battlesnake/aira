@@ -263,29 +263,26 @@ func TestTopResizeReachesTheDaemonThroughThePalette(t *testing.T) {
 }
 
 // verifies: AIRA-342 — showInlineMiniForm pre-fills the InputField with
-// pending.Values[name] when present and leaves it blank when absent.
+// pending.Values[name] when present (from SuggestedResize) and leaves it blank
+// when absent.
 func TestTopResizeMiniFormPrefillsSuggestedReserve(t *testing.T) {
+	// False-pass guard: when live RSS*1.5 >= reserve (6G vs 8G), no suggestion is
+	// computed and the input field starts blank.
+	noSuggestDispatcher := &topDialogDispatcher{rss: 6 * gib, reply: core.Response{OK: true, Code: "OK", RawData: json.RawMessage(`{}`)}}
+	runtimeNoSuggest, screenNoSuggest, keysNoSuggest := startTopDialogRuntime(t, noSuggestDispatcher, 100, 30)
+	keysNoSuggest.press(t, runeKey('e'))
+	text := waitForSimulationText(t, runtimeNoSuggest, screenNoSuggest, "New reserve")
+	if strings.Contains(text, "1536M") || strings.Contains(text, "9216M") {
+		t.Fatalf("no-suggestion prefill unexpectedly showed a suggested size:\n%s", text)
+	}
+	keysNoSuggest.press(t, specialKey(tcell.KeyEscape))
+	keysNoSuggest.barrier(t)
+
+	// False-fail: for alpha (8G reserve, 1G RSS -> SuggestedResize 1536M), pressing
+	// `e` pre-fills 1536M and pressing Enter twice carries 1536M to confirmation.
 	dispatcher := &topDialogDispatcher{reply: core.Response{OK: true, Code: "OK", RawData: json.RawMessage(`{}`)}}
 	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 100, 30)
-
-	// False-pass guard: with no pre-filled value, no suggested size appears.
 	keys.press(t, runeKey('e'))
-	text := waitForSimulationText(t, runtime, screen, "New reserve")
-	if strings.Contains(text, "1536M") {
-		t.Fatalf("empty prefill unexpectedly showed 1536M:\n%s", text)
-	}
-	keys.press(t, specialKey(tcell.KeyEscape))
-	keys.barrier(t)
-
-	// False-fail: when pending.Values[topResizeMemoryArg] carries a suggestion,
-	// showInlineMiniForm populates the InputField and Enter twice carries it to Confirm.
-	onUIDraw(t, runtime, func() struct{} {
-		runtime.state = onTopHighlight(runtime.state, 1)
-		runtime.state, _ = onTUIKey(runtime.state, 'e', runtime.descriptors)
-		runtime.state.InlineAction.Values[topResizeMemoryArg] = "1536M"
-		runtime.showInlineMiniForm()
-		return struct{}{}
-	})
 	prefilled := waitForSimulationText(t, runtime, screen, "1536M")
 	if !strings.Contains(prefilled, "New reserve:") || !strings.Contains(prefilled, "1536M") {
 		t.Fatalf("mini-form did not pre-fill 1536M:\n%s", prefilled)

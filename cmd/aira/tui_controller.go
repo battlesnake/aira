@@ -540,8 +540,12 @@ func rebuildTopFromSnapshot(state tuiState, snapshot runner.ConfineListResult) t
 
 func refreshOrRebuildTop(state tuiState) (tuiState, []tuiCmd) {
 	if state.Top.Paused {
-		if state.Top.PausedSnapshot != nil {
-			return rebuildTopFromSnapshot(state, *state.Top.PausedSnapshot), nil
+		snap := state.Top.PausedSnapshot
+		if snap == nil {
+			snap = state.Top.lastSnapshot
+		}
+		if snap != nil {
+			return rebuildTopFromSnapshot(state, *snap), nil
 		}
 		return state, nil
 	}
