@@ -390,8 +390,10 @@ type ConfineStatus struct {
 	// ExclusiveDrainedMS is how long the job waited for the slice to drain — the
 	// acquisition condition, carried with the result rather than left to the
 	// operator's memory.
-	Exclusive          string `json:"exclusive,omitempty"`
-	ExclusiveDrainedMS int64  `json:"exclusive_drained_ms,omitempty"`
+	Exclusive                 string `json:"exclusive,omitempty"`
+	ExclusiveDrainedMS        int64  `json:"exclusive_drained_ms,omitempty"`
+	ExclusiveExcludedServices int    `json:"exclusive_excluded_services,omitempty"`
+	RetryCount                int    `json:"retry_count,omitempty"`
 	// AIRA-138. The two job-deadline facets, one per bound, on the same
 	// absent-unless-requested discipline as Exclusive above: a bound nobody asked
 	// for has no outcome to hide, so omitting the field fabricates nothing and
@@ -655,6 +657,9 @@ type ConfineRequest struct {
 	// Request.ExclusiveReason for why forwarding it on a non-exclusive request
 	// would turn a harmless label into a refused launch.
 	ExclusiveReason string
+	Service         bool
+	AllowServices   bool
+	RetryOnOOM      bool
 	ScopeMemoryMax  int64
 	ScopeMemoryHigh int64
 	CPUs            int64
@@ -1163,6 +1168,8 @@ func FormatConfineMegabytes(value int64) string {
 const (
 	// ConfineNoHintsEnv set to exactly "1" silences the hint.
 	ConfineNoHintsEnv = "AIRA_CONFINE_NO_HINTS"
+	// ConfineRetryOnOOMEnv opts in to a single automatic retry on OOM under an auto daemon cap.
+	ConfineRetryOnOOMEnv = "AIRA_CONFINE_RETRY_ON_OOM"
 	// confineHintMinReserve: a declared reserve below this is too small for its
 	// slack to matter to anyone else in the slice.
 	confineHintMinReserve = int64(2) << 30

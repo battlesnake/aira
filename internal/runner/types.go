@@ -78,6 +78,8 @@ type Request struct {
 	ParentScopeID         string        `json:"parent_scope_id,omitempty"`
 	Discountable          bool          `json:"discountable,omitempty"`
 	ExclusiveReason       string        `json:"exclusive_reason,omitempty"`
+	Service               bool          `json:"service,omitempty"`
+	AllowServices         bool          `json:"allow_services,omitempty"`
 	Repo                  string        `json:"repo,omitempty"`
 	Cwd                   string        `json:"cwd,omitempty"`
 	CPUs                  int64         `json:"cpus,omitempty"`

@@ -132,20 +132,23 @@ const (
 )
 
 type topBar struct {
-	Kind          topBarKind
-	Evaluated     bool
-	Reason        string
-	Total         int64
-	Regions       []topBarRegion
-	Markers       []topBarMarker
-	Claimed       int64
-	Outside       int64
-	OutsideKnown  bool
-	TotalIsBudget bool
-	Free          int64
-	Overcommitted bool
-	Notes         []string
-	Lane          string
+	Kind            topBarKind
+	Evaluated       bool
+	Reason          string
+	Total           int64
+	Regions         []topBarRegion
+	Markers         []topBarMarker
+	Claimed         int64
+	Outside         int64
+	OutsideKnown    bool
+	SliceAnonBytes  int64
+	SliceCacheBytes int64
+	SliceUsageKnown bool
+	TotalIsBudget   bool
+	Free            int64
+	Overcommitted   bool
+	Notes           []string
+	Lane            string
 }
 
 func topFormatQuantity(kind topBarKind, value int64) string {
@@ -159,10 +162,50 @@ func topFormatCores(value int64) string {
 	return strconv.FormatFloat(float64(max(value, 0))/float64(topCPUMicroCores), 'f', 2, 64)
 }
 
+type topSortMode string
+
+const (
+	topSortSlot   topSortMode = "slot"
+	topSortRAM    topSortMode = "ram"
+	topSortBooked topSortMode = "booked"
+	topSortWaste  topSortMode = "waste"
+	topSortCPU    topSortMode = "cpu"
+	topSortAge    topSortMode = "age"
+)
+
+func nextTopSortMode(mode topSortMode) topSortMode {
+	switch mode {
+	case "", topSortSlot:
+		return topSortRAM
+	case topSortRAM:
+		return topSortBooked
+	case topSortBooked:
+		return topSortWaste
+	case topSortWaste:
+		return topSortCPU
+	case topSortCPU:
+		return topSortAge
+	default:
+		return topSortSlot
+	}
+}
+
 type topTick struct {
-	Slots   []string
-	CPU     topCPUSample
-	ShowCwd bool
+	Slots            []string
+	CPU              topCPUSample
+	ShowCwd          bool
+	SortMode         topSortMode
+	FilterText       string
+	FilterInputOpen  bool
+	Paused           bool
+	PausedSnapshot   *runner.ConfineListResult
+	ExpandAllWorkers bool
+	ExpandedPools    map[string]bool
+	InspectorOpen    bool
+	LogTailOpen      bool
+	LogTailScopeID   string
+	LogTailText      string
+	SessionRollup    bool
 }
 
 type topCPUSample struct {
@@ -175,8 +218,10 @@ type topCPUSample struct {
 }
 
 func cloneTopTick(tick topTick) topTick {
-	next := topTick{Slots: slices.Clone(tick.Slots), CPU: tick.CPU, ShowCwd: tick.ShowCwd}
+	next := tick
+	next.Slots = slices.Clone(tick.Slots)
 	next.CPU.Scopes = maps.Clone(tick.CPU.Scopes)
+	next.ExpandedPools = maps.Clone(tick.ExpandedPools)
 	return next
 }
 

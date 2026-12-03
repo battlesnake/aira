@@ -52,16 +52,24 @@ const (
 )
 
 type tableRow struct {
-	Cells        []string
-	ID           string
-	Style        string
-	Hold         bool
-	LeaseToken   string
-	LeaseVersion int64
-	Colour       string
-	Queued       bool
-	ConfirmText  string
-	KillText     string
+	Cells           []string
+	ID              string
+	Style           string
+	Hold            bool
+	LeaseToken      string
+	LeaseVersion    int64
+	Colour          string
+	Queued          bool
+	ConfirmText     string
+	KillText        string
+	PoolParentID    string
+	IsPoolHeader    bool
+	WorkerCount     int
+	SuggestedResize string
+	InspectorText   string
+	WasteHighlight  bool
+	Detached        bool
+	SessionOwner    string
 }
 
 type gaugeTile struct {

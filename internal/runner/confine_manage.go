@@ -346,6 +346,8 @@ type ConfineRecord struct {
 	// or the daemon predates the field: unevaluated, never "not blocked".
 	// Diagnosis only, lane on or off.
 	BlockedBy         []string `json:"blocked_by,omitempty"`
+	Service           bool     `json:"service,omitempty"`
+	AutoResized       bool     `json:"auto_resized,omitempty"`
 	UnevaluatedFields []string `json:"unevaluated_fields,omitempty"`
 }
 
@@ -843,14 +845,15 @@ type ConfineSliceReserve struct {
 	// opposite operator responses, and because the pre-AIRA-106 wording asserted
 	// the pressure cause unconditionally — which the static term makes false on an
 	// otherwise idle machine.
-	CeilingMode         string `json:"ceiling_mode,omitempty"`
-	CeilingState        string `json:"ceiling_state,omitempty"`
-	CeilingBasis        string `json:"ceiling_basis,omitempty"`
-	CeilingReason       string `json:"ceiling_reason,omitempty"`
-	CeilingHeld         bool   `json:"ceiling_held,omitempty"`
-	CeilingStaticBytes  int64  `json:"ceiling_static_bytes,omitempty"`
-	CeilingWouldBeBytes int64  `json:"ceiling_would_be_bytes,omitempty"`
-	MemAvailableBytes   int64  `json:"mem_available_bytes,omitempty"`
+	CeilingMode         string                   `json:"ceiling_mode,omitempty"`
+	CeilingState        string                   `json:"ceiling_state,omitempty"`
+	CeilingBasis        string                   `json:"ceiling_basis,omitempty"`
+	CeilingReason       string                   `json:"ceiling_reason,omitempty"`
+	CeilingHeld         bool                     `json:"ceiling_held,omitempty"`
+	CeilingStaticBytes  int64                    `json:"ceiling_static_bytes,omitempty"`
+	CeilingWouldBeBytes int64                    `json:"ceiling_would_be_bytes,omitempty"`
+	MemAvailableBytes   int64                    `json:"mem_available_bytes,omitempty"`
+	OutsideConsumers    []ConfineOutsideConsumer `json:"outside_consumers,omitempty"`
 
 	// ResidualJobs/ResidualBytes cross-check the derived split against the
 	// daemon's incremental counters. They are equal by construction, so a
@@ -1021,6 +1024,14 @@ type ConfineSliceReserve struct {
 	// name a verb it did not observe. This is the pre-existing shape of the
 	// aggregate above; the rows make it visible rather than change it.
 	Reservations []ConfineReservationHold `json:"reservations,omitempty"`
+}
+
+// ConfineOutsideConsumer describes a non-slice process consuming significant
+// RSS while the slice ceiling is throttled by system memory pressure.
+type ConfineOutsideConsumer struct {
+	PID      int    `json:"pid"`
+	Comm     string `json:"comm"`
+	RSSBytes int64  `json:"rss_bytes"`
 }
 
 // ConfineReservationHold is one scope-less admission the daemon is holding right
