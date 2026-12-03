@@ -418,3 +418,72 @@ func TestConfineListReserveUnevaluatedWhenLedgerAbsent(t *testing.T) {
 		t.Fatalf("CeilingBytes=%d: the ceiling is an independent read and must survive an absent ledger", result.SliceReserve.CeilingBytes)
 	}
 }
+
+func TestConfineListOutsideConsumersWireGating(t *testing.T) {
+	const maximum = int64(64 << 30)
+	const throttled = int64(20 << 30)
+	sample := []runner.ConfineOutsideConsumer{
+		{PID: 123, Comm: "rust-analyzer", RSSBytes: 14 << 30},
+		{PID: 456, Comm: "node", RSSBytes: 6 << 30},
+	}
+
+	runWithSnapshot := func(t *testing.T, snap sliceCeilingSnapshot) *runner.ConfineSliceReserve {
+		t.Helper()
+		path := t.TempDir()
+		server := NewServer(Paths{})
+		server.admitSliceHeadroomBase = 0
+		server.admitSliceHeadroomSupervisor = 0
+		server.admitResolveSlice = func(string) (string, bool, string) { return path, true, "" }
+		server.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 0, maximum, 0, true, "" }
+		snap.SlicePath = path
+		server.publishSliceCeilingSnapshot(snap)
+		resp := server.confineManagement(context.Background(), core.Request{
+			Verb: "confine-list", Args: map[string]any{"slice": "slice", "owner": "session-a"},
+		})
+		res, ok := resp.Data.(runner.ConfineListResult)
+		if !resp.OK || !ok || res.SliceReserve == nil {
+			t.Fatalf("resp=%+v", resp)
+		}
+		return res.SliceReserve
+	}
+
+	// Throttled under system-pressure carries OutsideConsumers.
+	got := runWithSnapshot(t, sliceCeilingSnapshot{
+		Mode: sliceCeilingEnforce, State: sliceCeilingThrottled, Basis: sliceCeilingBasisPressure,
+		Ceiling: throttled, StaticMax: maximum, MemAvailable: 6 << 30, OutsideConsumers: sample,
+	})
+	if !reflect.DeepEqual(got.OutsideConsumers, sample) {
+		t.Fatalf("OutsideConsumers=%+v, want %+v", got.OutsideConsumers, sample)
+	}
+
+	// Held throttled under system-pressure still carries OutsideConsumers.
+	gotHeld := runWithSnapshot(t, sliceCeilingSnapshot{
+		Mode: sliceCeilingEnforce, State: sliceCeilingThrottled, Basis: sliceCeilingBasisPressure,
+		Held: true, Reason: "memavailable:read-error",
+		Ceiling: throttled, StaticMax: maximum, MemAvailable: 6 << 30, OutsideConsumers: sample,
+	})
+	if !reflect.DeepEqual(gotHeld.OutsideConsumers, sample) {
+		t.Fatalf("held OutsideConsumers=%+v, want %+v", gotHeld.OutsideConsumers, sample)
+	}
+
+	// Machine-reserve or unthrottled omits OutsideConsumers even if present on snapshot.
+	for _, tc := range []struct {
+		name  string
+		state string
+		basis string
+	}{
+		{"machine-reserve", sliceCeilingThrottled, sliceCeilingBasisMachine},
+		{"unthrottled", sliceCeilingUnthrottled, ""},
+		{"unevaluated", sliceCeilingUnevaluated, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runWithSnapshot(t, sliceCeilingSnapshot{
+				Mode: sliceCeilingEnforce, State: tc.state, Basis: tc.basis,
+				Ceiling: throttled, StaticMax: maximum, MemAvailable: 6 << 30, OutsideConsumers: sample,
+			})
+			if len(got.OutsideConsumers) != 0 {
+				t.Fatalf("OutsideConsumers=%+v for %s, want empty", got.OutsideConsumers, tc.name)
+			}
+		})
+	}
+}

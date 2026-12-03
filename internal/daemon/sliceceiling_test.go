@@ -1402,3 +1402,100 @@ func TestSliceCeilingRaiseStillPublishesAfterTheGovernorWakeIsGone(t *testing.T)
 		t.Fatalf("published state=%q, want %q", last.State, sliceCeilingThrottled)
 	}
 }
+
+func TestSliceCeilingScanOutsideGatingAndHoldLifecycle(t *testing.T) {
+	f := newCeilingFixture()
+	f.memTotal, f.reserveMax = 78<<30, 48<<30 // machine term = 30 GiB
+	deps := f.deps(8 << 30)
+	scanCalls := 0
+	var gotSlicePath string
+	sampleConsumers := []runner.ConfineOutsideConsumer{
+		{PID: 4242, Comm: "rust-analyzer", RSSBytes: 14 << 30},
+		{PID: 5151, Comm: "node", RSSBytes: 6 << 30},
+	}
+	deps.scanOutside = func(slicePath string) []runner.ConfineOutsideConsumer {
+		scanCalls++
+		gotSlicePath = slicePath
+		return sampleConsumers
+	}
+	state := &sliceCeilingState{}
+
+	// 1. Warming up: must NOT scan.
+	for i := 0; i < sliceCeilingSamples-1; i++ {
+		snap := evaluateSliceCeiling(sliceCeilingEnforce, state, deps)
+		if snap.State != sliceCeilingUnevaluated || len(snap.OutsideConsumers) != 0 {
+			t.Fatalf("warming snapshot=%+v", snap)
+		}
+		f.now = f.now.Add(2 * time.Second)
+	}
+	if scanCalls != 0 {
+		t.Fatalf("scanCalls=%d during warmup, want 0", scanCalls)
+	}
+
+	// 2. Machine-reserve bound (machine 30G < pressure 42G): must NOT scan.
+	settled := evaluateSliceCeiling(sliceCeilingEnforce, state, deps)
+	if settled.State != sliceCeilingThrottled || settled.Basis != sliceCeilingBasisMachine {
+		t.Fatalf("settled=%+v, want throttled/machine-reserve", settled)
+	}
+	if scanCalls != 0 || len(settled.OutsideConsumers) != 0 {
+		t.Fatalf("machine-reserve called scanOutside (%d) or populated OutsideConsumers=%+v", scanCalls, settled.OutsideConsumers)
+	}
+
+	// 3. System-pressure bound (pressure 12G < machine 30G): MUST scan.
+	f.memAvailable = 10 << 30
+	var pressured sliceCeilingSnapshot
+	for i := 0; i < sliceCeilingSamples; i++ {
+		f.now = f.now.Add(2 * time.Second)
+		pressured = evaluateSliceCeiling(sliceCeilingEnforce, state, deps)
+	}
+	if pressured.State != sliceCeilingThrottled || pressured.Basis != sliceCeilingBasisPressure {
+		t.Fatalf("pressured=%+v, want throttled/system-pressure", pressured)
+	}
+	if scanCalls != 1 || gotSlicePath != "/slice" {
+		t.Fatalf("scanCalls=%d gotSlicePath=%q, want 1 /slice", scanCalls, gotSlicePath)
+	}
+	if len(pressured.OutsideConsumers) != 2 || pressured.OutsideConsumers[0].PID != 4242 {
+		t.Fatalf("pressured OutsideConsumers=%+v, want sampleConsumers", pressured.OutsideConsumers)
+	}
+
+	// 4. Held within TTL: must NOT re-scan, MUST carry OutsideConsumers.
+	f.memOK, f.memReason = false, "read-error"
+	f.now = f.now.Add(2 * time.Second)
+	held := evaluateSliceCeiling(sliceCeilingEnforce, state, deps)
+	if !held.Held || held.State != sliceCeilingThrottled || held.Basis != sliceCeilingBasisPressure {
+		t.Fatalf("held=%+v, want held throttled/system-pressure", held)
+	}
+	if scanCalls != 1 {
+		t.Fatalf("scanCalls=%d during hold, want 1 (no re-scan on hold)", scanCalls)
+	}
+	if len(held.OutsideConsumers) != 2 || held.OutsideConsumers[0].PID != 4242 {
+		t.Fatalf("held OutsideConsumers=%+v, want carried consumers", held.OutsideConsumers)
+	}
+
+	// 5. Hold TTL expires: must drop OutsideConsumers.
+	f.now = f.now.Add(defaultSliceCeilingTTL)
+	expired := evaluateSliceCeiling(sliceCeilingEnforce, state, deps)
+	if expired.State != sliceCeilingUnevaluated || len(expired.OutsideConsumers) != 0 {
+		t.Fatalf("expired=%+v, want unevaluated with nil OutsideConsumers", expired)
+	}
+
+	// 6. Recover to unthrottled: must NOT scan, OutsideConsumers stays empty.
+	f.memOK = true
+	f.memAvailable = 200 << 30
+	deps.policy.reserveMax = 0
+	unthrottled := settle(t, f, state, deps)
+	if unthrottled.State != sliceCeilingUnthrottled || len(unthrottled.OutsideConsumers) != 0 {
+		t.Fatalf("unthrottled=%+v, want unthrottled with nil OutsideConsumers", unthrottled)
+	}
+	if scanCalls != 1 {
+		t.Fatalf("scanCalls=%d after unthrottling, want 1", scanCalls)
+	}
+
+	// 7. ci-shim mode must never wire scanOutside.
+	shimServer := NewServer(Paths{})
+	shimServer.confineMode = runner.ConfineModeShim
+	shimDeps := realSliceCeilingDeps(shimServer, sliceCeilingPolicy{memTotal: 78 << 30, reserveMax: 16 << 30, freeMin: 8 << 30})
+	if shimDeps.scanOutside != nil {
+		t.Fatal("realSliceCeilingDeps wired scanOutside in ci-shim mode")
+	}
+}
