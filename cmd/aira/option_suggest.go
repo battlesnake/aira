@@ -38,7 +38,7 @@ var (
 		"timeout", "cpu-timeout",
 		"summary-file", "summary-tree-hash",
 	}
-	confineLaunchValuelessOptions = []string{"delegate-ram", "detach", "exclusive", "fail-fast", "no-cpu-env", "quiet", "require-admission", "stdin-connect"}
+	confineLaunchValuelessOptions = []string{"allow-services", "delegate-ram", "detach", "exclusive", "fail-fast", "no-cpu-env", "quiet", "require-admission", "retry-on-oom", "service", "stdin-connect"}
 )
 
 // confineLaunchOptionNames is the whole launch vocabulary, valued options first.

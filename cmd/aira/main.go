@@ -1020,6 +1020,12 @@ func parseConfineArgs(argv []string) ([]string, map[string]string, error) {
 	if options["stdin-connect"] == "true" && options["detach"] != "true" {
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --stdin-connect requires --detach; a foreground confine already reads the caller's own stdin")
 	}
+	if options["allow-services"] == "true" && options["exclusive"] != "true" {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --allow-services requires --exclusive")
+	}
+	if options["retry-on-oom"] == "true" && options["detach"] == "true" {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --retry-on-oom cannot be combined with --detach")
+	}
 	// AIRA-281. --summary-file takes a real path (an empty string would otherwise
 	// pass the generic "requires a value" check, which only rejects a following
 	// option), and --summary-tree-hash is meaningful only with a file to carry it,
@@ -1107,6 +1113,28 @@ func parseConfineCPUs(raw string) (int64, error) {
 		return 0, errors.New("must be a non-negative integer")
 	}
 	return value, nil
+}
+
+// resolveConfineRetryOnOOM resolves --retry-on-oom with AIRA_CONFINE_RETRY_ON_OOM
+// fallback (accepting 1/true/0/false; flag wins over env; invalid env values
+// fail with E_CONFINE_ARGUMENT_INVALID).
+func resolveConfineRetryOnOOM(flagSet bool, lookupEnv func(string) (string, bool)) (bool, error) {
+	if flagSet {
+		return true, nil
+	}
+	raw, set := lookupEnv(runner.ConfineRetryOnOOMEnv)
+	switch {
+	case !set:
+		return false, nil
+	case raw == "1" || raw == "true":
+		return true, nil
+	case raw == "0" || raw == "false":
+		return false, nil
+	case raw != "" && strings.TrimSpace(raw) == "":
+		return false, nil
+	}
+	return false, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: %s must be 1, true, 0, or false, not %q (unset it, or pass --retry-on-oom, which wins over it)",
+		runner.ConfineRetryOnOOMEnv, raw)
 }
 
 // drainWaitOperation is the ONE spelling of `aira drain`'s only public
@@ -1571,6 +1599,13 @@ func runConfineCommand(ctx context.Context, target []string, options map[string]
 	if err != nil {
 		return refuseConfineLaunch(stderr, err)
 	}
+	retryOnOOM, err := resolveConfineRetryOnOOM(options["retry-on-oom"] == "true", os.LookupEnv)
+	if err != nil {
+		return refuseConfineLaunch(stderr, err)
+	}
+	if options["detach"] == "true" {
+		retryOnOOM = false
+	}
 	reserveRaw, reservePinned := options["memory-reserve"]
 	reserveFromEnv := false
 	if !reservePinned {
@@ -1669,6 +1704,9 @@ func runConfineCommand(ctx context.Context, target []string, options map[string]
 		MemoryReserve: reserve, MemoryReservePinned: reservePinned, MemoryReserveFromEnv: reserveFromEnv,
 		DelegateRAM:      options["delegate-ram"] == "true",
 		Exclusive:        options["exclusive"] == "true",
+		Service:          options["service"] == "true",
+		AllowServices:    options["allow-services"] == "true",
+		RetryOnOOM:       retryOnOOM,
 		RequireAdmission: options["require-admission"] == "true",
 		FailFast:         options["fail-fast"] == "true",
 		// AIRA-196. Transcribed, never inferred: with the flag absent this stays
@@ -3485,11 +3523,16 @@ func renderConfineListResponse(response core.Response, stdout, stderr io.Writer)
 		name := record.Name
 		if record.Worker {
 			name += " (worker)"
+		} else if record.Service {
+			name += " (service)"
 		}
 		// AIRA-350: a small lease (lane on) is marked beside its reserve.
 		reserve := confineNum(record.ReserveBytes)
 		if record.Small {
 			reserve += " small"
+		}
+		if record.AutoResized {
+			reserve += " auto"
 		}
 		_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			name, record.Owner, confineNum(record.SupervisorPID), record.ScopeID,

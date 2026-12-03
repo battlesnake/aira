@@ -310,7 +310,7 @@ func TestConfineQueueNoteReportsAReducedCeilingOnlyWhenEnforced(t *testing.T) {
 			deps.queuePosition = confineQueuePositionFromDaemon
 			ctx, cancel := context.WithTimeout(context.Background(), testdeadline.Wait(5*time.Second))
 			defer cancel()
-			note, _ := confineQueueNote(ctx, deps, request, "/slice", 0, make(chan struct{}))
+			note, _, _ := confineQueueNote(ctx, deps, request, "/slice", 0, make(chan struct{}))
 			if !strings.Contains(note, "2 of 3 queued") {
 				t.Fatalf("note=%q, want the AIRA-24 position preserved", note)
 			}
@@ -344,7 +344,8 @@ func queueNoteAndPushable(t *testing.T, clientReserve int64, reserve *ConfineSli
 	deps.queuePosition = confineQueuePositionFromDaemon
 	ctx, cancel := context.WithTimeout(context.Background(), testdeadline.Wait(5*time.Second))
 	defer cancel()
-	return confineQueueNote(ctx, deps, request, "/slice", clientReserve, make(chan struct{}))
+	note, _, pushable := confineQueueNote(ctx, deps, request, "/slice", clientReserve, make(chan struct{}))
+	return note, pushable
 }
 
 // verifies: AIRA-311 -- the front command is offered for a job that is queued and
@@ -665,5 +666,77 @@ func TestConfineQueueNoteSpeaksWholeMebibytesThroughout(t *testing.T) {
 		if strings.Contains(note, forbidden) {
 			t.Fatalf("note=%q, still carries %q", note, forbidden)
 		}
+	}
+}
+
+func TestConfineQueueNoteRendersOutsideSliceConsumersUnderSystemPressure(t *testing.T) {
+	rustBytes := int64(142) * (1 << 30) / 10
+	nodeBytes := int64(61) * (1 << 30) / 10
+	note := queueNoteFor(t, 0, &ConfineSliceReserve{
+		Queued: 2, QueuePosition: 1,
+		CeilingMode: "enforce", CeilingState: "throttled", CeilingBasis: "system-pressure",
+		MemAvailableBytes: 6 << 30,
+		OutsideConsumers: []ConfineOutsideConsumer{
+			{PID: 101, Comm: "rust-analyzer", RSSBytes: rustBytes},
+			{PID: 102, Comm: "node", RSSBytes: nodeBytes},
+		},
+	})
+	want := "ceiling cut to keep system free memory (MemAvailable 6144M) (outside aira.slice: rust-analyzer 14.2G, node 6.1G)"
+	if !strings.Contains(note, want) {
+		t.Fatalf("note=%q, want %q", note, want)
+	}
+
+	// Sub-GiB consumer without MemAvailable renders M cleanly.
+	noMemNote := queueNoteFor(t, 0, &ConfineSliceReserve{
+		Queued: 1, QueuePosition: 1,
+		CeilingMode: "enforce", CeilingState: "throttled", CeilingBasis: "system-pressure",
+		OutsideConsumers: []ConfineOutsideConsumer{
+			{PID: 201, Comm: "cc1plus", RSSBytes: 512 << 20},
+		},
+	})
+	if !strings.Contains(noMemNote, "ceiling cut to keep system free memory (outside aira.slice: cc1plus 512M)") {
+		t.Fatalf("noMemNote=%q", noMemNote)
+	}
+}
+
+func TestConfineQueueNoteWithholdsOutsideConsumersWhenHeldObserveOrMachineReserve(t *testing.T) {
+	consumers := []ConfineOutsideConsumer{{PID: 101, Comm: "rust-analyzer", RSSBytes: 14 << 30}}
+	for _, tc := range []struct {
+		name  string
+		held  bool
+		mode  string
+		basis string
+	}{
+		{name: "ceiling-held", held: true, mode: "enforce", basis: "system-pressure"},
+		{name: "machine-reserve", mode: "enforce", basis: "machine-reserve"},
+		{name: "observe-mode", mode: "observe", basis: "system-pressure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			note := queueNoteFor(t, 0, &ConfineSliceReserve{
+				Queued: 2, QueuePosition: 1,
+				CeilingMode: tc.mode, CeilingState: "throttled", CeilingBasis: tc.basis,
+				CeilingHeld: tc.held, MemAvailableBytes: 6 << 30,
+				OutsideConsumers: consumers,
+			})
+			if strings.Contains(note, "outside aira.slice") || strings.Contains(note, "rust-analyzer") {
+				t.Fatalf("note=%q must not render outside consumers under %s", note, tc.name)
+			}
+		})
+	}
+}
+
+func TestConfineQueueNoteSanitizesOutsideConsumerControlCharacters(t *testing.T) {
+	note := queueNoteFor(t, 0, &ConfineSliceReserve{
+		Queued: 1, QueuePosition: 1,
+		CeilingMode: "enforce", CeilingState: "throttled", CeilingBasis: "system-pressure",
+		OutsideConsumers: []ConfineOutsideConsumer{
+			{PID: 301, Comm: "bad\x1b[2J\nproc", RSSBytes: 2 << 30},
+		},
+	})
+	if strings.ContainsRune(note, '\x1b') || strings.ContainsRune(note, '\n') {
+		t.Fatalf("note=%q contains unsanitized terminal control characters", note)
+	}
+	if !strings.Contains(note, "(outside aira.slice: ") || !strings.Contains(note, "2.0G)") {
+		t.Fatalf("note=%q missing sanitized outside consumer clause", note)
 	}
 }

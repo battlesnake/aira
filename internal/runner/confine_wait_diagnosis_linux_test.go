@@ -235,3 +235,26 @@ func TestConfineWaitRAMDiagnosisNamesRealUseAboveTheBookings(t *testing.T) {
 		t.Fatalf("note=%q", note)
 	}
 }
+
+func TestConfineWaitDiagnosisRendersOutsideConsumersOnCeilingCut(t *testing.T) {
+	rustBytes := int64(142) * (1 << 30) / 10
+	nodeBytes := int64(61) * (1 << 30) / 10
+	reserve := diagReserve(1, ConfineBlockedRAM, ConfineBlockedCeilingCut)
+	reserve.CPUPressureSomeAvg10 = nil
+	reserve.OutsideConsumers = []ConfineOutsideConsumer{
+		{PID: 11, Comm: "rust-analyzer", RSSBytes: rustBytes},
+		{PID: 12, Comm: "node", RSSBytes: nodeBytes},
+	}
+	want := ", 1 of 4 queued, waiting for RAM: 46592M of 46694M booked, ceiling cut to keep system free memory (MemAvailable 44544M) (outside aira.slice: rust-analyzer 14.2G, node 6.1G)"
+	if note := queueNoteFor(t, 0, reserve); note != want {
+		t.Fatalf("note\n got %q\nwant %q", note, want)
+	}
+
+	// False-pass: CPU-only block must not surface RAM ceiling cut or outside consumers.
+	cpuOnly := diagReserve(1, ConfineBlockedCPU)
+	cpuOnly.CPUPressureSomeAvg10 = nil
+	cpuOnly.OutsideConsumers = reserve.OutsideConsumers
+	if note := queueNoteFor(t, 0, cpuOnly); strings.Contains(note, "outside aira.slice") {
+		t.Fatalf("cpu-only diagnosis must not print outside consumers: %q", note)
+	}
+}
