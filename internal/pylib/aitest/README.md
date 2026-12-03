@@ -122,19 +122,21 @@ what the parent already flushed. A project wanting correct coverage across
 aitest workers owns its own parallel-mode-aware coverage config — as it already
 would for xdist.
 
-### Consecutive-chunk batching (AIRA-372, off by default)
+### Consecutive-chunk batching (AIRA-372, default cap 8)
 
-`AIRA_AITEST_BATCH_MAX_TESTS=c` (an integer, 2 or more) makes the supervisor cut
-the final collection order (after every `pytest_collection_modifyitems` hook)
-into chunks of up to `c` consecutive tests and hand each chunk to one worker,
-which runs member `i` with pytest's real `nextitem` (member `i+1`) and the last
-member with `None`. pytest's own `SetupState` then keeps alive exactly what
-serial pytest keeps alive for that range, so a module fixture is set up once
-per chunk instead of once per test. Unset or `1` is off, and the queue and the
-dispatch wire are byte-identical to an unbatched run; a non-integer or a value
-below 1 warns once and means 1. The cap is clamped to
-`AIRA_AITEST_WORKER_MAX_TESTS` (default 200). A batched run prints one line at
-the start: `aitest: batching: N tests in K chunks, cap c (AIRA_AITEST_BATCH_MAX_TESTS)`.
+`AIRA_AITEST_BATCH_MAX_TESTS=c` (an integer, 2 or more; default `8`, clamped to
+`max(1, len(items) // workers)` when unset and `--aitest-workers` > 1) makes the
+supervisor cut the final collection order (after every
+`pytest_collection_modifyitems` hook) into chunks of up to `c` consecutive tests
+and hand each chunk to one worker, which runs member `i` with pytest's real
+`nextitem` (member `i+1`) and the last member with `None`. pytest's own
+`SetupState` then keeps alive exactly what serial pytest keeps alive for that
+range, so a module fixture is set up once per chunk instead of once per test.
+Setting `1` turns batching off, and the queue and the dispatch wire are
+byte-identical to an unbatched run; a non-integer or a value below 1 warns once
+and means 1. The cap is clamped to `AIRA_AITEST_WORKER_MAX_TESTS` (default 200).
+A batched run prints one line at the start:
+`aitest: batching: N tests in K chunks, cap c (AIRA_AITEST_BATCH_MAX_TESTS)`.
 
 - **Cuts.** Chunks never reorder tests. A chunk holds tests with the same
   `aira_mem` / `aira_cpu` / `aira_time` values; a module's run of such tests is
@@ -197,11 +199,12 @@ Design and the A/B plan before the default changes:
   the same (now muted) terminalreporter, so a worker's live log lines go
   nowhere rather than to the shared terminal. Forwarding them properly is not
   done here.
-- **Shared fixtures are rebuilt per test unless batching is on.** With
-  `AIRA_AITEST_BATCH_MAX_TESTS` unset or `1` (the default) every test is
-  dispatched alone and `run_one` passes `nextitem=None`, so
-  session/module/class-scoped fixtures are torn down and rebuilt per test. See
-  "Consecutive-chunk batching" above.
+- **Shared fixtures are rebuilt across chunk boundaries (or per test when batching is off).**
+  By default `AIRA_AITEST_BATCH_MAX_TESTS` uses a cap of `8` (clamped by
+  `len(items) // workers`), keeping session/module/class-scoped fixtures alive
+  within each consecutive chunk; setting `AIRA_AITEST_BATCH_MAX_TESTS=1`
+  disables batching so every test is dispatched alone and `run_one` passes
+  `nextitem=None`. See "Consecutive-chunk batching" above.
 - **`record_xml_attribute`/`record_testsuite_property`** write into the
   child's own COW-forked `LogXML` plugin instance and are lost — same
   limitation as xdist workers, not a regression against the design target.

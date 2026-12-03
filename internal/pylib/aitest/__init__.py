@@ -5,6 +5,7 @@ import pytest
 
 _AIRA_FAILFAST_EXIT_CODE = 42
 _UNEVALUATED_COUNT_KEY, _FAILFAST_TRIGGERED_KEY = pytest.StashKey(), pytest.StashKey()
+_INITIAL_AIRA_ENV_KEY = pytest.StashKey()
 _ESTIMATED_BYTES_MIN, _ESTIMATED_BYTES_MAX = 1 << 20, 1 << 50
 
 _UNEVALUATED_SUMMARY_DETAIL = (
@@ -28,6 +29,13 @@ _SIZE_RE = re.compile(r"\A(\d+)(?:\.(\d+))?([A-Za-z]*)\Z")
 
 def pytest_addoption(parser):
     parser.getgroup("aitest").addoption("--aitest-workers", action="store", default=None, help="N or 'auto': run tests under aitest's admission-gated worker pool.")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests(early_config, parser, args):
+    early_config.stash[_INITIAL_AIRA_ENV_KEY] = {
+        k: v for k, v in os.environ.items() if k.startswith(("AIRA_AITEST_", "AIRA_CONFINE_"))
+    }
 
 
 def pytest_configure(config):
@@ -86,9 +94,10 @@ def pytest_runtestloop(session):
         return None
     collection_errors = session.testsfailed
     from aitest.supervisor import Supervisor
-    sup = Supervisor(config=session.config)
+    initial_env = session.config.stash.get(_INITIAL_AIRA_ENV_KEY, {})
+    sup = Supervisor(config=session.config, initial_env=initial_env)
     sup.collect(session.items)
-    results = sup.run(estimated_bytes=_resolve_estimated_bytes(), worker_count=_resolve_worker_count(workers_opt))
+    results = sup.run(estimated_bytes=_resolve_estimated_bytes(initial_env), worker_count=_resolve_worker_count(workers_opt))
     print("")
     counts = {"passed": 0, "failed": 0, "skipped": 0, "error": 0, "unevaluated": 0}
     for item in session.items:
@@ -127,9 +136,98 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         terminalreporter.write_line(line)
 
 
+def _parse_cpu_list(raw):
+    cpus = set()
+    for part in raw.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, _, hi_s = part.partition("-")
+            lo, hi = int(lo_s), int(hi_s)
+            if lo > hi:
+                raise ValueError("inverted cpu range %r" % part)
+            cpus.update(range(lo, hi + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _cgroup_cpu_max_cores(proc_cgroup="/proc/self/cgroup", cgroup_root="/sys/fs/cgroup"):
+    rel = None
+    try:
+        with open(proc_cgroup, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    rel = line[3:].strip()
+                    break
+    except OSError:
+        return None
+    if rel is None:
+        return None
+    root = os.path.normpath(cgroup_root)
+    rel_clean = rel.lstrip("/")
+    cur = os.path.normpath(os.path.join(root, rel_clean)) if rel_clean else root
+    if cur != root and not cur.startswith(root + os.sep):
+        return None
+    cap = None
+    while True:
+        try:
+            with open(os.path.join(cur, "cpu.max"), encoding="ascii", errors="replace") as f:
+                parts = f.read().split()
+            if len(parts) >= 2 and parts[0] != "max":
+                quota, period = int(parts[0]), int(parts[1])
+                if quota > 0 and period > 0:
+                    c = max(1, quota // period)
+                    cap = c if cap is None else min(cap, c)
+        except (OSError, ValueError):
+            pass
+        if cur == root:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cap
+
+
+def _physical_cpu_count(sysfs_cpu_root="/sys/devices/system/cpu", proc_cgroup="/proc/self/cgroup", cgroup_root="/sys/fs/cgroup"):
+    try:
+        cpus = set(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = set(range(os.cpu_count() or 1))
+    if not cpus:
+        cpus = set(range(os.cpu_count() or 1))
+    cores, covered = set(), set()
+    for c in sorted(cpus):
+        topo_dir = os.path.join(sysfs_cpu_root, "cpu%d" % c, "topology")
+        raw = None
+        for fname in ("core_cpus_list", "thread_siblings_list"):
+            try:
+                with open(os.path.join(topo_dir, fname), encoding="ascii", errors="replace") as f:
+                    raw = f.read().strip()
+                if raw:
+                    break
+            except OSError:
+                continue
+        if raw:
+            try:
+                sibs = frozenset(_parse_cpu_list(raw) & cpus)
+            except ValueError:
+                sibs = frozenset()
+            if sibs:
+                cores.add(sibs)
+                covered.update(sibs)
+    phys_cores = (len(cores) + len(cpus - covered)) if cores else len(cpus)
+    cgroup_cores = _cgroup_cpu_max_cores(proc_cgroup=proc_cgroup, cgroup_root=cgroup_root)
+    if cgroup_cores is not None:
+        return max(1, min(phys_cores, cgroup_cores))
+    return max(1, phys_cores)
+
+
 def _resolve_worker_count(workers_option):
     if workers_option == "auto":
-        return max(1, os.cpu_count() or 1)
+        return _physical_cpu_count()
     try:
         count = int(workers_option)
     except ValueError:
@@ -155,8 +253,10 @@ def _parse_estimated_bytes(raw):
     return val, True
 
 
-def _resolve_estimated_bytes():
-    raw = os.environ.get("AIRA_AITEST_ESTIMATED_BYTES", "")
+def _resolve_estimated_bytes(initial_env=None):
+    raw = os.environ.get("AIRA_AITEST_ESTIMATED_BYTES")
+    if raw is None:
+        raw = (initial_env or {}).get("AIRA_AITEST_ESTIMATED_BYTES", "")
     val, ok = _parse_estimated_bytes(raw)
     if not ok:
         sys.stderr.write("aira aitest: AIRA_AITEST_ESTIMATED_BYTES=%r is not a valid size; use a byte count or a 1024-based size like 4G / 512M / 1GiB (K/M/G/T are powers of 1024). Using the %d-byte default.\n" % (raw, 512 << 20))
