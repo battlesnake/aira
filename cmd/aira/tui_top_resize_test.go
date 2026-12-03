@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/runner"
+
+	"github.com/gdamore/tcell/v2"
 )
 
 // AIRA-312. `aira top`'s `e` key lowers a RUNNING job's admission reserve: the
@@ -257,4 +260,40 @@ func TestTopResizeReachesTheDaemonThroughThePalette(t *testing.T) {
 	if result.Outcome != paletteRejected || !strings.Contains(result.Text, runner.CodeConfineResizeBelowUsage) || strings.Contains(result.Text, "predate") {
 		t.Fatalf("refusal outcome=%v text=%q, want rejected with %s and no old-daemon hint", result.Outcome, result.Text, runner.CodeConfineResizeBelowUsage)
 	}
+}
+
+// verifies: AIRA-342 — showInlineMiniForm pre-fills the InputField with
+// pending.Values[name] when present and leaves it blank when absent.
+func TestTopResizeMiniFormPrefillsSuggestedReserve(t *testing.T) {
+	dispatcher := &topDialogDispatcher{reply: core.Response{OK: true, Code: "OK", RawData: json.RawMessage(`{}`)}}
+	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 100, 30)
+
+	// False-pass guard: with no pre-filled value, no suggested size appears.
+	keys.press(t, runeKey('e'))
+	text := waitForSimulationText(t, runtime, screen, "New reserve")
+	if strings.Contains(text, "1536M") {
+		t.Fatalf("empty prefill unexpectedly showed 1536M:\n%s", text)
+	}
+	keys.press(t, specialKey(tcell.KeyEscape))
+	keys.barrier(t)
+
+	// False-fail: when pending.Values[topResizeMemoryArg] carries a suggestion,
+	// showInlineMiniForm populates the InputField and Enter twice carries it to Confirm.
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.state = onTopHighlight(runtime.state, 1)
+		runtime.state, _ = onTUIKey(runtime.state, 'e', runtime.descriptors)
+		runtime.state.InlineAction.Values[topResizeMemoryArg] = "1536M"
+		runtime.showInlineMiniForm()
+		return struct{}{}
+	})
+	prefilled := waitForSimulationText(t, runtime, screen, "1536M")
+	if !strings.Contains(prefilled, "New reserve:") || !strings.Contains(prefilled, "1536M") {
+		t.Fatalf("mini-form did not pre-fill 1536M:\n%s", prefilled)
+	}
+	keys.press(t, specialKey(tcell.KeyEnter), specialKey(tcell.KeyEnter))
+	confirmText := waitForSimulationText(t, runtime, screen, "Confirm mutation")
+	if !strings.Contains(confirmText, "memory_reserve=1536M") {
+		t.Fatalf("submitting pre-filled form did not carry 1536M to confirmation:\n%s", confirmText)
+	}
+	eventuallyOnUI(t, runtime, time.Second, func() bool { return runtime.state.PaletteConfirm != nil }, "confirmation state missing")
 }

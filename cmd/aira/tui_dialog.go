@@ -163,6 +163,15 @@ type dialogFrame struct {
 
 func (f *dialogFrame) Draw(screen tcell.Screen) {
 	x, y, width, height := f.GetRect()
+	for row := y; row < y+height; row++ {
+		for col := x; col < x+width; col++ {
+			primary, combining, style, _ := screen.GetContent(col, row)
+			if primary == 0 {
+				continue
+			}
+			screen.SetContent(col, row, primary, combining, style.Dim(true))
+		}
+	}
 	maxWidth, maxHeight := max(width-2, 1), max(height-2, 1)
 	w, h := f.size(maxWidth, maxHeight)
 	w, h = max(min(w, maxWidth), 1), max(min(h, maxHeight), 1)
