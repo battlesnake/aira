@@ -144,13 +144,25 @@ func TestAdmitRepoIsolationNoCleanCapRatchetAndLearnedWorkerOverhead(t *testing.
 	server.stopping = make(chan struct{})
 	server.db = db
 
-	resA, basisA := server.resolveAdmitReserve(admitRequest{reserve: 1 << 30, signature: "pytest", repo: repoA}, 16<<30)
-	if resA != runner.GrowByAnonMargin(300<<20) {
-		t.Fatalf("repoA reserve=%d (%s), want %d (anon-sized, unaffected by repoB or page cache)", resA, basisA, runner.GrowByAnonMargin(300<<20))
+	reqA := admitRequest{reserve: 1 << 30, signature: "pytest", repo: repoA}
+	server.populateAdmitPeakStats(&reqA)
+	resA, basisA := server.resolveAdmitReserve(reqA, 16<<30)
+	wantCapA := runner.AutoMemoryCap(300<<20, 1<<30)
+	if resA != wantCapA {
+		t.Fatalf("repoA reserve=%d (%s), want %d (AutoMemoryCap, unaffected by repoB)", resA, basisA, wantCapA)
 	}
-	resB, basisB := server.resolveAdmitReserve(admitRequest{reserve: 1 << 30, signature: "pytest", repo: repoB}, 16<<30)
-	if resB != runner.GrowByAnonMargin(4<<30) {
-		t.Fatalf("repoB reserve=%d (%s), want %d", resB, basisB, runner.GrowByAnonMargin(4<<30))
+	if bookedA := server.admitBookingFor(reqA, resA); bookedA != 300<<20 {
+		t.Fatalf("repoA booking=%d, want %d (anon-sized, unaffected by page cache)", bookedA, int64(300<<20))
+	}
+	reqB := admitRequest{reserve: 1 << 30, signature: "pytest", repo: repoB}
+	server.populateAdmitPeakStats(&reqB)
+	resB, basisB := server.resolveAdmitReserve(reqB, 16<<30)
+	wantCapB := runner.AutoMemoryCap(4<<30, 5<<30)
+	if resB != wantCapB {
+		t.Fatalf("repoB reserve=%d (%s), want %d", resB, basisB, wantCapB)
+	}
+	if bookedB := server.admitBookingFor(reqB, resB); bookedB != 4<<30 {
+		t.Fatalf("repoB booking=%d, want %d", bookedB, int64(4<<30))
 	}
 
 	// AIRA-318: even with n=1 clean legacy row (anon_peak=nil) at cap=2 GiB, own floor clamps at 2 GiB (never 2.3 GiB).

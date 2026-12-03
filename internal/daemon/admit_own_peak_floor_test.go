@@ -193,10 +193,13 @@ func TestOwnPeakFloorTable(t *testing.T) {
 		"mixed": {
 			// n=1 mixed: the OOM row has no peak, so the OOM branch is not entered
 			// and the basis carries NO ,oom-on-record.
-			1:  {{h, "fallback:insufficient-samples"}, {3389617971, ownMax(ownFloorAbove, 1, false)}, {9261023232, ownMax(ownFloorOver, 1, false)}},
-			2:  {{h, "fallback:insufficient-samples:n=2,oom-on-record"}, {3389617971, ownMax(ownFloorAbove, 2, true)}, {9261023232, ownMax(ownFloorOver, 2, true)}},
-			3:  {{602931200, estMax(ownFloorBelow, 3, true)}, {3389617971, estMax(ownFloorAbove, 3, true)}, {9261023232, estMax(ownFloorOver, 3, true)}},
-			20: {{602931200, estMax(ownFloorBelow, 20, true)}, {3389617971, estMax(ownFloorAbove, 20, true)}, {9261023232, estMax(ownFloorOver, 20, true)}},
+			1: {{h, "fallback:insufficient-samples"}, {3389617971, ownMax(ownFloorAbove, 1, false)}, {9261023232, ownMax(ownFloorOver, 1, false)}},
+			2: {{h, "fallback:insufficient-samples:n=2,oom-on-record"}, {3389617971, ownMax(ownFloorAbove, 2, true)}, {9261023232, ownMax(ownFloorOver, 2, true)}},
+			3: {{602931200, estMax(ownFloorBelow, 3, true)}, {3389617971, estMax(ownFloorAbove, 3, true)}, {9261023232, estMax(ownFloorOver, 3, true)}},
+			// n=20 mixed: 1 oldest OOM followed by 19 consecutive clean runs;
+			// WP-4b (>=3 trailing clean runs) supersedes the stale OOM row while
+			// preserving all 19 clean samples and the own-peak floor.
+			20: {{602931200, estMax(ownFloorBelow, 19, false)}, {3389617971, estMax(ownFloorAbove, 19, false)}, {9261023232, estMax(ownFloorOver, 19, false)}},
 		},
 	}
 	for _, kind := range []string{"clean", "oom-only", "mixed"} {
