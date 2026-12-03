@@ -250,6 +250,10 @@ var ExitCodes = map[string]int{
 	// of the 4s. Raised ONLY by a ci-shim daemon (the box daemon never trips), so
 	// it never reaches an interactive operator on the shared slice.
 	"E_ADMIT_FAILFAST_TRIPPED": 1,
+	// Invalid admit arguments (e.g., allow_services=true without exclusive=true,
+	// or service=true with exclusive=true) — malformed request, exit 2 with the
+	// E_*_ARGUMENT_INVALID family.
+	"E_ADMIT_ARGUMENT_INVALID": 2,
 	// AIRA-328. A queued job an operator cancelled with `aira confine --kill`
 	// before it was admitted. U_ and 3, mirroring U_RUN_DETACH_CANCELLED and
 	// U_CONFINE_DETACH_CANCELLED, the other "deliberately not run" verdicts: the
