@@ -482,8 +482,147 @@ func TestAdmitWedgedDaemonBlocksUntilContextCancel(t *testing.T) {
 func TestWarnDaemonWaitNamesTheSocket(t *testing.T) {
 	var buffer bytes.Buffer
 	runner := &Runner{diagnostics: &buffer, admitSocketPath: "/run/user/1000/aira/0123abcd/daemon.sock"}
-	runner.warnDaemonWait(30 * time.Second)
+	runner.warnDaemonWait(30*time.Second, nil)
 	if !strings.Contains(buffer.String(), "reachable at /run/user/1000/aira/0123abcd/daemon.sock (waited 30s)") {
 		t.Fatalf("wait line %q does not name the socket", buffer.String())
 	}
+}
+
+// verifies: RANT-185, RANT-186 -- warnDaemonWait includes the underlying
+// transport error (ENOENT / ECONNREFUSED / dial timeout / EOF) so operators
+// immediately see why the daemon is unreachable.
+func TestWarnDaemonWaitIncludesTransportError(t *testing.T) {
+	socket := "/run/user/1000/aira/0123abcd/daemon.sock"
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{name: "enoent", cause: os.ErrNotExist, want: os.ErrNotExist.Error()},
+		{name: "econnrefused", cause: errors.New("connect: connection refused"), want: "connection refused"},
+		{name: "dial timeout", cause: errors.New("dial timeout: context deadline exceeded"), want: "dial timeout: context deadline exceeded"},
+		{name: "eof", cause: errors.New("read: EOF"), want: "read: EOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			runner := &Runner{diagnostics: &buffer, admitSocketPath: socket}
+			runner.warnDaemonWait(15*time.Second, tc.cause)
+			got := buffer.String()
+			if !strings.Contains(got, "reachable at "+socket+" (waited 15s)") {
+				t.Fatalf("wait line %q lost socket/duration header", got)
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("wait line %q missing cause %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("end-to-end admitThroughDaemon surfaces dial error", func(t *testing.T) {
+		var buffer bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts atomic.Int32
+		dial := func(context.Context, string) (net.Conn, error) {
+			if attempts.Add(1) >= 2 {
+				cancel()
+			}
+			return nil, errors.New("dial unix " + socket + ": connect: connection refused")
+		}
+		runner := &Runner{
+			diagnostics:     &buffer,
+			admitSocketPath: socket,
+			clock:           systemClock{},
+			admitDialFn:     dial,
+		}
+		_, _, err := runner.admitThroughDaemon(ctx, Request{}, DefaultConfineMemoryReserve)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want context.Canceled", err)
+		}
+		if !strings.Contains(buffer.String(), "connection refused") {
+			t.Fatalf("diagnostics %q missing underlying dial error", buffer.String())
+		}
+	})
+
+	t.Run("end-to-end admitThroughDaemon surfaces mid-wait EOF", func(t *testing.T) {
+		var buffer bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts atomic.Int32
+		dial := func(context.Context, string) (net.Conn, error) {
+			if attempts.Add(1) >= 2 {
+				cancel()
+			}
+			client, server := net.Pipe()
+			go func() {
+				// Read the full request frame and close immediately to trigger EOF on read.
+				var req map[string]any
+				_ = readRunnerAdmitFrame(server, &req)
+				_ = server.Close()
+			}()
+			return client, nil
+		}
+		runner := &Runner{
+			diagnostics:     &buffer,
+			admitSocketPath: socket,
+			clock:           systemClock{},
+			admitDialFn:     dial,
+		}
+		_, _, err := runner.admitThroughDaemon(ctx, Request{}, DefaultConfineMemoryReserve)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want context.Canceled", err)
+		}
+		if !strings.Contains(buffer.String(), "EOF") {
+			t.Fatalf("diagnostics %q missing EOF cause", buffer.String())
+		}
+	})
+}
+
+// verifies: RANT-143 -- E_ADMIT_SATURATED with exclusive="draining" renders
+// blocking_scopes so operators see which long-lived scopes held up the drain.
+func TestAdmitExclusiveDrainingIncludesBlockingScopes(t *testing.T) {
+	dial := func(blocking []string) func(context.Context, string) (net.Conn, error) {
+		return func(context.Context, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				var req map[string]any
+				_ = readRunnerAdmitFrame(server, &req)
+				payload, _ := json.Marshal(runnerAdmitRejection{
+					Required:       DefaultConfineMemoryReserve,
+					Ceiling:        8 << 30,
+					Basis:          "reject:saturated",
+					Exclusive:      "draining",
+					BlockingScopes: blocking,
+				})
+				_ = writeRunnerAdmitFrame(server, runnerAdmitResponseFrame{
+					OK:    false,
+					Code:  "E_ADMIT_SATURATED",
+					Data:  payload,
+					Error: "saturated",
+				})
+			}()
+			return client, nil
+		}
+	}
+
+	t.Run("non-empty blocking scopes", func(t *testing.T) {
+		r := &Runner{clock: systemClock{}, admitDialFn: dial([]string{"caddy-demo (102h)", "la-vite10 (48h)"})}
+		_, _, err := r.admitThroughDaemon(context.Background(), Request{Exclusive: true}, DefaultConfineMemoryReserve)
+		if err == nil {
+			t.Fatal("expected refusal error")
+		}
+		want := " — blocking scopes: caddy-demo (102h), la-vite10 (48h)"
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err=%q missing %q", err.Error(), want)
+		}
+	})
+
+	t.Run("empty blocking scopes omits suffix", func(t *testing.T) {
+		r := &Runner{clock: systemClock{}, admitDialFn: dial(nil)}
+		_, _, err := r.admitThroughDaemon(context.Background(), Request{Exclusive: true}, DefaultConfineMemoryReserve)
+		if err == nil {
+			t.Fatal("expected refusal error")
+		}
+		if strings.Contains(err.Error(), "blocking scopes") {
+			t.Fatalf("err=%q unexpectedly mentions blocking scopes", err.Error())
+		}
+	})
 }

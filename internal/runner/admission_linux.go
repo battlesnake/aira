@@ -46,6 +46,28 @@ type admissionResult struct {
 // class this slice closes). It never escapes admitThroughDaemon.
 var errAdmitReconnect = errors.New("aira: admission transport failed; reconnect")
 
+// admitReconnectError carries the underlying transport error (ENOENT,
+// ECONNREFUSED, dial timeout, write error, or mid-wait EOF) alongside
+// errAdmitReconnect so warnDaemonWait can show operators why the daemon is
+// unreachable (RANT-185, RANT-186).
+type admitReconnectError struct {
+	cause error
+}
+
+func (e admitReconnectError) Error() string {
+	if e.cause == nil {
+		return errAdmitReconnect.Error()
+	}
+	return fmt.Sprintf("%s: %v", errAdmitReconnect.Error(), e.cause)
+}
+
+func (e admitReconnectError) Unwrap() []error {
+	if e.cause == nil {
+		return []error{errAdmitReconnect}
+	}
+	return []error{errAdmitReconnect, e.cause}
+}
+
 func (result admissionResult) releaseAdmission() {
 	if result.release != nil {
 		_ = result.release.Close()
@@ -164,6 +186,9 @@ type runnerAdmitRejection struct {
 	// not know".
 	Contention string `json:"contention,omitempty"`
 	Grantable  *int64 `json:"grantable_bytes,omitempty"`
+	// RANT-143. Oldest running scopes that prevented an exclusive drain from
+	// completing before the drain deadline (e.g. "caddy-demo (102h)").
+	BlockingScopes []string `json:"blocking_scopes,omitempty"`
 }
 
 // ErrExclusiveUnavailable prefixes every refusal of an `--exclusive` request
@@ -276,12 +301,17 @@ func (r *Runner) admitThroughDaemon(ctx context.Context, req Request, effectiveR
 		if !errors.Is(err, errAdmitReconnect) {
 			return result, granted, err
 		}
+		var reconnectErr admitReconnectError
+		var transportErr error
+		if errors.As(err, &reconnectErr) {
+			transportErr = reconnectErr.cause
+		}
 		// Transport failure on a non-exclusive request. Retry 2/sec, indefinitely;
 		// only ctx cancellation exits. A periodic "waiting for daemon" line (AIRA-71
 		// shape) tells the operator why the launch is blocked.
 		now := r.clock.Now()
 		if lastNote.IsZero() || now.Sub(lastNote) >= 30*time.Second {
-			r.warnDaemonWait(now.Sub(reconnectStart))
+			r.warnDaemonWait(now.Sub(reconnectStart), transportErr)
 			lastNote = now
 		}
 		select {
@@ -316,7 +346,11 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 			return admissionResult{state: "exclusive_unavailable", basis: "reject:exclusive-unavailable"}, false,
 				exclusiveRefusal("", "the daemon was unreachable for an exclusive admission request")
 		}
-		return admissionResult{}, false, errAdmitReconnect
+		cause := err
+		if errors.Is(err, context.DeadlineExceeded) {
+			cause = fmt.Errorf("dial timeout: %w", err)
+		}
+		return admissionResult{}, false, admitReconnectError{cause: cause}
 	}
 	// fail closes the socket and classifies the failure (S13). A NON-exclusive
 	// TRANSPORT failure (write/read of the frame failed — the daemon EOF'd or was
@@ -324,7 +358,7 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 	// EXCLUSIVE one refuses (exclusivity is never silently re-tried into a contended
 	// launch); ctx cancellation is terminal. The flock fallback is never reached
 	// from here — the client fails CLOSED by waiting.
-	fail := func() (admissionResult, bool, error) {
+	fail := func(cause error) (admissionResult, bool, error) {
 		_ = conn.Close()
 		if err := ctx.Err(); err != nil {
 			return admissionResult{}, false, err
@@ -333,7 +367,7 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 			return admissionResult{state: "exclusive_unavailable", basis: "reject:exclusive-unavailable"}, false,
 				exclusiveRefusal("", "the exclusive admission exchange with the daemon did not complete")
 		}
-		return admissionResult{}, false, errAdmitReconnect
+		return admissionResult{}, false, admitReconnectError{cause: cause}
 	}
 
 	// Only caller cancellation closes the conn asynchronously: a full frame that
@@ -437,11 +471,11 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		frame.Request.Args["cwd"] = req.Cwd
 	}
 	if err := writeRunnerAdmitFrame(conn, frame); err != nil {
-		return fail()
+		return fail(fmt.Errorf("write: %w", err))
 	}
 	var response runnerAdmitResponseFrame
 	if err := readRunnerAdmitFrame(conn, &response); err != nil {
-		return fail()
+		return fail(fmt.Errorf("read: %w", err))
 	}
 	if !response.OK || response.Code != "OK" {
 		// AIRA-58: a wait-ceiling refusal is TERMINAL and must never reach fail(),
@@ -567,7 +601,17 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 						// Covers BOTH a bystander waiting behind somebody's drain and the
 						// exclusive requester's own drain failing to complete in its budget.
 						// Neither is a memory problem.
-						message = fmt.Sprintf("E_ADMIT_SATURATED: confine: admission rejected after %s — the slice was draining for an exclusive job and the drain did not complete within the wait (reserve %s/%s)", time.Since(admissionStarted).Round(time.Second), FormatConfineBytes(resolved), ceiling)
+						blockers := make([]string, 0, len(rejection.BlockingScopes))
+						for _, s := range rejection.BlockingScopes {
+							if trimmed := strings.TrimSpace(s); trimmed != "" {
+								blockers = append(blockers, trimmed)
+							}
+						}
+						blockerSuffix := ""
+						if len(blockers) > 0 {
+							blockerSuffix = " — blocking scopes: " + strings.Join(blockers, ", ")
+						}
+						message = fmt.Sprintf("E_ADMIT_SATURATED: confine: admission rejected after %s — the slice was draining for an exclusive job and the drain did not complete within the wait (reserve %s/%s)%s", time.Since(admissionStarted).Round(time.Second), FormatConfineBytes(resolved), ceiling, blockerSuffix)
 					default:
 						// AIRA-149. The daemon's LATCHED contention reading replaces a
 						// manufactured cause. "slice contended, no memory admission within
@@ -692,7 +736,7 @@ func validRunnerAdmitCharge(grant runnerAdmitGrant) bool {
 // warnDaemonWait emits the periodic "waiting for the daemon" line while the client
 // reconnects across a daemon restart (design §4, AIRA-71 UX shape). It never fails
 // open — the launch is simply blocked until the daemon returns or ctx is cancelled.
-func (r *Runner) warnDaemonWait(waited time.Duration) {
+func (r *Runner) warnDaemonWait(waited time.Duration, cause error) {
 	if r.diagnostics == nil {
 		return
 	}
@@ -701,6 +745,10 @@ func (r *Runner) warnDaemonWait(waited time.Duration) {
 	socket := r.admitSocketPath
 	if strings.TrimSpace(socket) == "" {
 		socket = "unevaluated"
+	}
+	if cause != nil {
+		_, _ = fmt.Fprintf(r.diagnostics, "aira: waiting for the memory-admission daemon to become reachable at %s (waited %s): %v; the launch is held, not run ungoverned\n", socket, waited.Round(time.Second), cause)
+		return
 	}
 	_, _ = fmt.Fprintf(r.diagnostics, "aira: waiting for the memory-admission daemon to become reachable at %s (waited %s); the launch is held, not run ungoverned\n", socket, waited.Round(time.Second))
 }

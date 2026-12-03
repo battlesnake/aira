@@ -1010,7 +1010,16 @@ func unreachableDaemonError(paths daemon.Paths, systemctl daemon.SystemctlRun, r
 				"(a gate command that calls aira needs it in env_allow)",
 				daemon.CodeUnavailable, paths.SocketPath, service.SocketPath, runtimeDir)
 		}
-		// The service serves this very socket and is starting or restarting: wait.
+		// The service serves this very socket. If no daemon holds the lock, kick
+		// systemd best-effort so a stopped/failed unit comes back up instead of
+		// leaving confine waiting indefinitely (RANT-186).
+		if !status.Running {
+			run := systemctl
+			if run == nil {
+				run = daemon.RunSystemctl
+			}
+			_, _ = run([]string{"systemctl", "--user", "start", daemon.DefaultServiceUnit})
+		}
 		return nil
 	}
 	// AIRA-335. No daemon answers for this state and none is established as running for it

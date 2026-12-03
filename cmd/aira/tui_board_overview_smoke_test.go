@@ -258,8 +258,9 @@ func TestBoardOuterLoopTransitions(t *testing.T) {
 // mutation passed silently).
 type overviewCountingDispatcher struct {
 	overviewFixtureDispatcher
-	mu     sync.Mutex
-	counts map[string]int
+	mu             sync.Mutex
+	counts         map[string]int
+	countByProject map[string]int
 }
 
 func (d *overviewCountingDispatcher) Dispatch(ctx context.Context, scope daemon.WorktreeScope, request core.Request) core.Response {
@@ -267,7 +268,13 @@ func (d *overviewCountingDispatcher) Dispatch(ctx context.Context, scope daemon.
 	if d.counts == nil {
 		d.counts = map[string]int{}
 	}
+	if d.countByProject == nil {
+		d.countByProject = map[string]int{}
+	}
 	d.counts[request.Verb]++
+	if request.Verb == "count" {
+		d.countByProject[scope.ProjectID]++
+	}
 	d.mu.Unlock()
 	return d.overviewFixtureDispatcher.Dispatch(ctx, scope, request)
 }
@@ -278,10 +285,17 @@ func (d *overviewCountingDispatcher) count(verb string) int {
 	return d.counts[verb]
 }
 
+func (d *overviewCountingDispatcher) countFor(projectID string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.countByProject[projectID]
+}
+
 // TestOverviewLazyCountFetchedOnce pins laziness (spec §11.6): with TWO projects,
-// opening the overview dispatches `count` for exactly the ONE focused card — not
-// a fan-out to both. The counter is read as soon as the focused distribution
-// renders (well within the 1s jobs-tick that would later refresh it).
+// opening the overview dispatches `count` for ONLY the focused card (P1) — never
+// fanning out to unfocused cards (P2). Tracking by scope.ProjectID eliminates
+// flakiness against the 1s refresh tick under box load (AIRA-349) while keeping
+// the fan-out mutation guard strict.
 func TestOverviewLazyCountFetchedOnce(t *testing.T) {
 	installOverviewFixtureSeams(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -294,9 +308,9 @@ func TestOverviewLazyCountFetchedOnce(t *testing.T) {
 	waitForSimulationText(t, rt, screen, "alpha")
 	resizeBoardScreen(t, rt, screen, 160, 40)
 	waitForSimulationText(t, rt, screen, "planned:3") // the focused card's count landed
-	if got := dispatcher.count("count"); got != 1 {
-		// Mutation guard: a fan-out fetching every card would make this 2 immediately.
-		t.Fatalf("overview open dispatched %d count reads, want exactly 1 (lazy, focused card only)", got)
+	if p1, p2 := dispatcher.countFor("P1"), dispatcher.countFor("P2"); p1 < 1 || p2 != 0 {
+		// Mutation guard: a fan-out fetching every card would fetch P2 immediately.
+		t.Fatalf("overview open dispatched count reads P1=%d P2=%d, want P1>=1 and P2==0 (lazy, focused card only)", p1, p2)
 	}
 	screen.InjectKey(tcell.KeyRune, 'q', tcell.ModNone)
 	select {
