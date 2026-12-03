@@ -62,7 +62,7 @@ const (
 	// (the live evaluator consulting one subject's recent samples while a caller
 	// is blocked waiting for a grant decision) and must stay tight for that
 	// reason alone.
-	admitHistoryTimeout = 250 * time.Millisecond
+	admitHistoryTimeout = time.Second
 	// dumpHistoryTimeout (AIRA-242) bounds the DIAGNOSTIC/BATCH history reads —
 	// confineDump and confineBudget — which both call the identical
 	// ResourceBudgetSubjects(ctx) as the hot path above, but read the WHOLE
@@ -103,9 +103,11 @@ const (
 	// admitExclusiveWaitCeilingDefault bounds how long an EXCLUSIVE request may
 	// drain the slice. It is deliberately far below the shared 24-hour
 	// AdmitWaitCeiling: an exclusive request holds up every other session on this
-	// machine while it drains, so a day-long drain is not a wait, it is an outage.
-	// Enforced by REFUSAL, never silent substitution (the AIRA-58 rule).
-	admitExclusiveWaitCeilingDefault = 30 * time.Minute
+	// machine while it drains, so an unbounded drain is an outage. Enforced as a
+	// real daemon-side drain deadline on blocking exclusive requests (and as the
+	// validation ceiling for explicit max_wait_ms), env-overridable via
+	// AIRA_ADMIT_EXCLUSIVE_WAIT_CEILING.
+	admitExclusiveWaitCeilingDefault = 5 * time.Minute
 )
 
 // admitExclusiveWaitCeiling is the effective exclusive ceiling. It can never
@@ -511,12 +513,35 @@ func fairShareOwner(w *admitWaiter) string {
 	return ""
 }
 
+// admitAgeStep is the monotonic anti-starvation aging quantum: every
+// admitAgeStep of wait time decays a waiter's fair-share round by 1, and every
+// 2 steps (20m default) promotes a non-pushed waiter upward by one tier (never
+// above `--front` pushed jobs). Var so tests can override or drive with a fake
+// clock.
+var admitAgeStep = 10 * time.Minute
+
+func admitAgeSteps(enqueued, now time.Time) int {
+	if admitAgeStep <= 0 || enqueued.IsZero() || enqueued.Equal(time.Unix(0, 0)) || now.IsZero() || !now.After(enqueued) {
+		return 0
+	}
+	return int(now.Sub(enqueued) / admitAgeStep)
+}
+
+func waiterAgedPast(waiter *admitWaiter, now time.Time, threshold time.Duration) bool {
+	if waiter == nil || threshold <= 0 || waiter.enqueued.IsZero() || waiter.enqueued.Equal(time.Unix(0, 0)) || now.IsZero() {
+		return false
+	}
+	return now.Sub(waiter.enqueued) > threshold
+}
+
 // admitOrderLocked computes the admission evaluation order:
 //  1. pushed waiters (`--front`), latest push first;
 //  2. session tier (HIGH > MEDIUM > LOW) x job priority (`--priority high` > normal),
-//     fair-share ordered by active owner weight (including worker sub-reservations
-//     and booked CPU cores) so incumbent sessions cannot starve newcomers.
-func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier) []*admitWaiter {
+//     with monotonic anti-starvation aging (1 tier promotion per 2*admitAgeStep,
+//     never above pushed jobs) and fair-share ordering by active owner weight
+//     decayed by ageSteps so older waiters cannot oscillate backwards behind
+//     newer arrivals.
+func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.Time) []*admitWaiter {
 	var pushed []*admitWaiter
 	var buckets [6][]*admitWaiter
 	activeWeight := map[string]int{}
@@ -545,11 +570,17 @@ func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier) []*admitW
 		if !waiter.high {
 			bucket++
 		}
+		if promote := 2 * (admitAgeSteps(waiter.enqueued, now) / 2); promote > 0 {
+			bucket -= promote
+			if bucket < 0 {
+				bucket = 0
+			}
+		}
 		buckets[bucket] = append(buckets[bucket], waiter)
 	}
 	sortPushedLatestFirst(pushed)
 	for _, bucket := range buckets {
-		sortBucketFairShare(bucket, activeWeight)
+		sortBucketFairShare(bucket, activeWeight, now)
 		pushed = append(pushed, bucket...)
 	}
 	return pushed
@@ -561,7 +592,7 @@ type fairShareKey struct {
 	firstOwnerSeq int64
 }
 
-func sortBucketFairShare(bucket []*admitWaiter, activeWeight map[string]int) {
+func sortBucketFairShare(bucket []*admitWaiter, activeWeight map[string]int, now time.Time) {
 	if len(bucket) <= 1 {
 		return
 	}
@@ -581,9 +612,13 @@ func sortBucketFairShare(bucket []*admitWaiter, activeWeight map[string]int) {
 		}
 		k := queuedByOwner[owner]
 		queuedByOwner[owner] = k + 1
+		effectiveRound := activeWeight[owner] + k - admitAgeSteps(waiter.enqueued, now)
+		if effectiveRound < 0 {
+			effectiveRound = 0
+		}
 		keys[i] = fairShareKey{
 			waiter:        waiter,
-			round:         activeWeight[owner] + k,
+			round:         effectiveRound,
 			firstOwnerSeq: firstSeq,
 		}
 	}
@@ -1064,11 +1099,10 @@ type admitRequest struct {
 	maxWait int64
 	// nonBlocking is set when max_wait_ms is present on the wire AND equals 0 (design
 	// §6 non-blocking mode): the request does not wait — a zero deadline returns the
-	// current snapshot at once. max_wait_ms ABSENT (the S13 client sends none) means an
-	// ordinary BLOCKING wait with NO timeout: only a grant, daemon stop, or the client
-	// closing its connection ends it (§4/§6). A positive max_wait_ms is accepted but no
-	// longer imposes a timeout (the request blocks); the wait ceilings still validate
-	// it (a §6 collision flagged for the owner — the ceilings are now vestigial).
+	// current snapshot at once. Ordinary blocking waits have no daemon-side timeout
+	// (only grant, daemon stop, or client disconnect ends them); `--exclusive`
+	// drains enforce admitExclusiveWaitCeiling() so long-lived scopes cannot wedge
+	// queued sessions indefinitely.
 	nonBlocking bool
 	signature   string
 	commandKey  string
@@ -1122,6 +1156,7 @@ type admitRequest struct {
 	statsAttempted bool
 	statsErr       error
 	stats          runner.PeakRSSStats
+	familyStats    runner.PeakRSSStats
 }
 
 type admitRejection struct {
@@ -1133,6 +1168,10 @@ type admitRejection struct {
 	// the slice" from ordinary saturation. Additive: Basis keeps its exact
 	// "reject:saturated" spelling, which validRunnerAdmitRejection pins.
 	Exclusive string `json:"exclusive,omitempty"`
+	// BlockingScopes names the oldest running leases that prevented an
+	// `--exclusive` drain from completing before its deadline (e.g.
+	// "caddy-demo (102h)"). Additive, set on exclusive drain timeout.
+	BlockingScopes []string `json:"blocking_scopes,omitempty"`
 
 	// AIRA-149. DIAGNOSIS ONLY: neither field is consulted by any admission or
 	// grant decision, and both are additive beside the pinned Basis spelling.
@@ -1540,7 +1579,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 	// AIRA-309. The QUEUED half is walked in EVALUATION order (admitOrderLocked),
 	// so the position, the queued-ahead total and the AIRA-308 rows describe the
 	// queue the evaluator actually runs — a pushed job is position 1.
-	for _, waiter := range admitOrderLocked(queue, tiers) {
+	for _, waiter := range admitOrderLocked(queue, tiers, now) {
 		snapshot.queued++
 		// AIRA-24. The position is an index among QUEUED waiters only, so it
 		// is taken here and nowhere else: counting granted or released
@@ -1706,29 +1745,38 @@ func (s *Server) admitCeiling(_ string, maximum int64) int64 {
 	return subtractFloor(maximum, s.admitSliceHeadroom(1))
 }
 
-func (s *Server) readAdmitPeakStats(request admitRequest) (runner.PeakRSSStats, bool, error) {
+func (s *Server) readAdmitPeakStats(request admitRequest) (runner.PeakRSSStats, runner.PeakRSSStats, bool, error) {
 	if request.signature == "" {
-		return runner.PeakRSSStats{}, false, nil
-	}
-	read := s.admitPeakHistory
-	if read == nil && s.db != nil {
-		read = func(readCtx context.Context, signature string) (runner.PeakRSSStats, error) {
-			stats, _, err := s.db.ConfinePeakHistoryWithFallback(readCtx, request.repo, signature, request.commandKey)
-			return stats, err
-		}
-	}
-	if read == nil {
-		return runner.PeakRSSStats{}, false, nil
+		return runner.PeakRSSStats{}, runner.PeakRSSStats{}, false, nil
 	}
 	readCtx, cancel := context.WithTimeout(context.Background(), admitHistoryTimeout)
 	defer cancel()
 	readStart := time.Now()
-	stats, err := read(readCtx, request.signature)
+	if s.admitPeakHistory != nil {
+		stats, err := s.admitPeakHistory(readCtx, request.signature)
+		if err != nil {
+			logAdmitHistoryReadFailure(request.signature, time.Since(readStart), readCtx.Err(), err)
+			return runner.PeakRSSStats{}, runner.PeakRSSStats{}, true, err
+		}
+		return stats, runner.PeakRSSStats{}, true, nil
+	}
+	if s.db == nil {
+		return runner.PeakRSSStats{}, runner.PeakRSSStats{}, false, nil
+	}
+	exact, err := s.db.ConfinePeakHistoryForRepo(readCtx, request.repo, request.signature)
 	if err != nil {
 		logAdmitHistoryReadFailure(request.signature, time.Since(readStart), readCtx.Err(), err)
-		return runner.PeakRSSStats{}, true, err
+		return runner.PeakRSSStats{}, runner.PeakRSSStats{}, true, err
 	}
-	return stats, true, nil
+	var family runner.PeakRSSStats
+	if exact.SampleCount < 3 && exact.OOMCount == 0 && request.commandKey != "" {
+		family, err = s.db.ConfinePeakHistoryForCommandKey(readCtx, request.repo, request.commandKey)
+		if err != nil {
+			logAdmitHistoryReadFailure(request.signature, time.Since(readStart), readCtx.Err(), err)
+			return runner.PeakRSSStats{}, runner.PeakRSSStats{}, true, err
+		}
+	}
+	return exact, family, true, nil
 }
 
 func (s *Server) populateAdmitPeakStats(request *admitRequest) {
@@ -1745,7 +1793,7 @@ func (s *Server) populateAdmitPeakStats(request *admitRequest) {
 	if !needRAM && !needCPU && !needFast {
 		return
 	}
-	request.stats, request.statsAttempted, request.statsErr = s.readAdmitPeakStats(*request)
+	request.stats, request.familyStats, request.statsAttempted, request.statsErr = s.readAdmitPeakStats(*request)
 }
 
 func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
@@ -1754,6 +1802,9 @@ func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats
 	}
 	if !request.hasCPU && request.signature == "" {
 		return 0
+	}
+	if stats.CPUSampleCount < 3 && stats.OOMCount == 0 && request.familyStats.CPUSampleCount >= 3 {
+		stats = request.familyStats
 	}
 	if request.hasCPU && request.cpu != runner.DefaultConfineCPUCores && stats.CPUSampleCount < 3 {
 		return request.cpu
@@ -1782,9 +1833,10 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 	if request.pinned {
 		return request.reserve, "pinned:client"
 	}
+	fit := runner.SliceFittedReserve(ceiling)
 	var own runner.PeakRSSStats
+	var usedStats runner.PeakRSSStats
 	reserve, basis := func() (int64, string) {
-		fit := runner.SliceFittedReserve(ceiling)
 		fitted := ""
 		if fit > 0 && request.reserve >= ceiling {
 			request.reserve, fitted = fit, ",ceiling-fitted"
@@ -1793,27 +1845,36 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 		insufficientSamples := false
 		if request.signature != "" {
 			var (
-				stats     runner.PeakRSSStats
-				attempted bool
-				err       error
+				stats       runner.PeakRSSStats
+				familyStats runner.PeakRSSStats
+				attempted   bool
+				err         error
 			)
 			if request.statsLoaded {
-				stats, attempted, err = request.stats, request.statsAttempted, request.statsErr
+				stats, familyStats, attempted, err = request.stats, request.familyStats, request.statsAttempted, request.statsErr
 			} else {
-				stats, attempted, err = s.readAdmitPeakStats(request)
+				stats, familyStats, attempted, err = s.readAdmitPeakStats(request)
 			}
 			if attempted {
 				if err != nil {
 					historyUnavailable = true
 				} else {
 					own = stats
+					usedStats = stats
 					reserve := request.reserve
 					ordinary := stats
 					ordinary.OOMCount = 0
-					estimated, estimateUsable, basis := runner.EstimateMemoryReserve(ordinary, 0)
+					var fallbackStats runner.PeakRSSStats
+					if stats.SampleCount < 3 && stats.OOMCount == 0 {
+						fallbackStats = familyStats
+					}
+					estimated, estimateUsable, basis := runner.EstimateMemoryReserveWithFallback(ordinary, fallbackStats, 0)
 					suffix := fitted
 					if estimateUsable {
 						reserve, suffix = estimated, ""
+						if strings.HasPrefix(basis, "estimate:family:") {
+							usedStats = fallbackStats
+						}
 					}
 					if stats.TotalCount > 0 {
 						insufficientSamples = true
@@ -1837,7 +1898,7 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 						}
 						return reserve, oomBasis + suffix
 					}
-					if stats.SampleCount >= 3 && reserve > 0 {
+					if (estimateUsable || stats.SampleCount >= 3) && reserve > 0 {
 						return reserve, basis + suffix
 					}
 				}
@@ -1856,10 +1917,25 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 		}
 		return request.reserve, "fallback:no-history" + fitted
 	}()
+	clampAnonCap := func(res int64, b string, st runner.PeakRSSStats) (int64, string) {
+		// WP-2: when EffectiveCleanReserve includes file-backed/page-cache headroom
+		// above GrowByAnonMargin(anonPeak), clamp the cap to SliceFittedReserve(ceiling)
+		// if the anon working set + margin still fits inside this slice's ceiling.
+		if fit > 0 && res > ceiling && strings.HasPrefix(b, "estimate:") &&
+			st.OOMCount == 0 && st.EffectiveCleanReserve > 0 &&
+			st.CleanAnonSampleCount > 0 && st.MaxCleanAnonPeak > 0 &&
+			runner.GrowByAnonMargin(st.MaxCleanAnonPeak) <= ceiling {
+			if !strings.Contains(b, ",ceiling-clamped") {
+				b += ",ceiling-clamped"
+			}
+			return fit, b
+		}
+		return res, b
+	}
 	if own.EffectiveCleanReserve > 0 && (own.CleanAnonSampleCount > 0 || own.CleanCapClamped || own.EffectiveCleanUsedAnon) {
 		floor := own.EffectiveCleanReserve
 		if floor <= reserve {
-			return reserve, basis
+			return clampAnonCap(reserve, basis, usedStats)
 		}
 		var floorBasis string
 		if own.EffectiveCleanUsedAnon {
@@ -1881,14 +1957,14 @@ func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64
 		if own.OOMCount > 0 && own.MaxOOMPeak > 0 {
 			floorBasis += ",oom-on-record"
 		}
-		return floor, floorBasis
+		return clampAnonCap(floor, floorBasis, own)
 	}
 	if own.MaxCleanPeak <= 0 {
-		return reserve, basis
+		return clampAnonCap(reserve, basis, usedStats)
 	}
 	floor := runner.GrowByEstimatorMargin(own.MaxCleanPeak)
 	if floor <= reserve {
-		return reserve, basis
+		return clampAnonCap(reserve, basis, usedStats)
 	}
 	floorBasis := fmt.Sprintf("estimate:own-max=%d,n=%d,f=115", own.MaxCleanPeak, own.SampleCount)
 	if own.OOMCount > 0 && own.MaxOOMPeak > 0 {
@@ -2184,12 +2260,11 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 	defer release()
 
 	if !alreadyGranted {
-		// S13: a BLOCKING wait has NO deadline (design §4/§6: no timeout — a wait ends
-		// only on a grant, daemon stop, or the client closing its connection). A nil
-		// deadline channel never fires, so a blocked request never self-expires. Only a
-		// NON-BLOCKING request (max_wait_ms==0) installs a ZERO deadline, returning the
-		// current snapshot at once via timeoutAdmitWaiter. The per-waiter admitAfter
-		// seam is retained so the non-blocking return stays test-drivable.
+		// Ordinary blocking waits have no daemon-side timeout (only a grant,
+		// daemon stop, or client disconnect ends them). Non-blocking requests
+		// (max_wait_ms==0) install a zero deadline, and `--exclusive` requests
+		// enforce admitExclusiveWaitCeiling() so long-lived running scopes
+		// cannot wedge queued sessions indefinitely.
 		var timer *time.Timer
 		var deadline <-chan time.Time
 		if request.nonBlocking {
@@ -2197,6 +2272,17 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 				deadline = s.admitAfter(0)
 			} else {
 				timer = time.NewTimer(0)
+				deadline = timer.C
+			}
+		} else if request.exclusive {
+			waitBudget := admitExclusiveWaitCeiling()
+			if request.maxWait > 0 && time.Duration(request.maxWait)*time.Millisecond < waitBudget {
+				waitBudget = time.Duration(request.maxWait) * time.Millisecond
+			}
+			if s.admitAfter != nil {
+				deadline = s.admitAfter(waitBudget)
+			} else {
+				timer = time.NewTimer(waitBudget)
 				deadline = timer.C
 			}
 		}
@@ -2244,7 +2330,9 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		if waiter.exclusive {
 			diagnosis := saturatedDiagnosisLocked(waiter, reserve, ceiling)
 			diagnosis.Exclusive = admitExclusiveDraining
+			diagnosis.BlockingScopes = blockingScopesSummaryLocked(queue, s.admitNowTime())
 			queue.mu.Unlock()
+			release()
 			s.writeAdmitRejection(conn, CodeAdmitSaturated, diagnosis)
 			return
 		}
@@ -2678,7 +2766,11 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
 	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, laneKind: laneKindOf(request.signature)}
-	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, request.stats)
+	fastStats := request.stats
+	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
+		fastStats = request.familyStats
+	}
+	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, fastStats)
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 	queue.waiters = append(queue.waiters, waiter)
 	queue.signal()
@@ -2806,7 +2898,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 
 	// Compute the evaluation order ONCE per pass and share it between the fast
 	// pre-pass and the main walk.
-	order := admitOrderLocked(queue, tiers)
+	order := admitOrderLocked(queue, tiers, now)
 	liveAnon := subtractFloor(current, reclaimable)
 	unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp := s.effectiveRampLocked(queue, now, liveAnon)
 	cpuCeiling := s.cpuCeiling()
@@ -2815,8 +2907,20 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 		inPassRAM, inPassVRAM = s.smallLanePassLocked(queue, order, gate, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, cpuCeiling, now)
 	}
 
+	var activeWorkersByParent map[string]int
+	for _, w := range queue.waiters {
+		if w != nil && w.state == admitGranted && w.accounted && w.isSubReservation() {
+			if activeWorkersByParent == nil {
+				activeWorkersByParent = map[string]int{}
+			}
+			activeWorkersByParent[w.parentScopeID]++
+		}
+	}
+
 	var head *admitWaiter
 	var headNeedsRAM, headNeedsCPU, headNeedsVRAM bool
+	yieldGrantedCount := 0
+	yieldGrantedBytes := int64(0)
 	queuedAhead := 0
 	for _, waiter := range order {
 		if waiter.state != admitQueued {
@@ -2844,13 +2948,19 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 		waiter.blocked = fit.refused(ceilingCut)
 
 		budgetWithheld := false
-		protected := head != nil && !waiter.isSubReservation() && waiterContendsWithHead(waiter, headNeedsRAM, headNeedsCPU, headNeedsVRAM)
+		headAgedRAM := head != nil && headNeedsRAM && waiterAgedPast(head, now, 2*defaultAdmitFreezeMaxHold)
+		subExempt := waiter.isSubReservation() && !(headAgedRAM && activeWorkersByParent[waiter.parentScopeID] >= 1)
+		protected := head != nil && !subExempt && waiterContendsWithHead(waiter, headNeedsRAM, headNeedsCPU, headNeedsVRAM)
 		if protected && fits {
 			switch {
 			case head.pushSeq > 0:
 				fits = false
 				waiter.heldByHead = true
 			case phase == admitFreezeYield:
+				if yieldGrantedCount > 0 && addClamp(yieldGrantedBytes, waiter.ledgerCharge()) > admitBypassBudget(head) {
+					fits = false
+					waiter.heldByHead = true
+				}
 			case addClamp(head.bypassed, waiter.ledgerCharge()) > admitBypassBudget(head):
 				fits = false
 				budgetWithheld = true
@@ -2863,8 +2973,18 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 			if waiter.vram > 0 {
 				inPassVRAM = addClamp(inPassVRAM, waiter.vram)
 			}
+			if waiter.isSubReservation() {
+				if activeWorkersByParent == nil {
+					activeWorkersByParent = map[string]int{}
+				}
+				activeWorkersByParent[waiter.parentScopeID]++
+			}
 			if protected {
 				head.bypassed = addClamp(head.bypassed, waiter.ledgerCharge())
+				if phase == admitFreezeYield {
+					yieldGrantedCount++
+					yieldGrantedBytes = addClamp(yieldGrantedBytes, waiter.ledgerCharge())
+				}
 			}
 			continue
 		}
@@ -3516,6 +3636,94 @@ func saturatedDiagnosisLocked(waiter *admitWaiter, reserve, ceiling int64) admit
 	return rejection
 }
 
+const maxExclusiveBlockingScopes = 5
+
+func formatExclusiveBlockerAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d >= time.Hour:
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	case d >= time.Minute:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	default:
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+}
+
+// blockingScopesSummaryLocked returns up to maxExclusiveBlockingScopes oldest
+// active leases blocking an `--exclusive` drain, formatted as "<name> (<age>)".
+// queue.mu must be held.
+func blockingScopesSummaryLocked(queue *sliceQueue, now time.Time) []string {
+	type blocker struct {
+		label   string
+		started time.Time
+		seq     int64
+	}
+	var running []blocker
+	for _, w := range queue.waiters {
+		if w == nil || w.state != admitGranted || !w.accounted {
+			continue
+		}
+		label := ""
+		if name, _, _, ok := w.scopeMeta(); ok && name != "" {
+			label = name
+		} else if w.name != "" {
+			label = w.name
+		} else if w.scopeID != "" {
+			label = w.scopeID
+		} else {
+			label = fmt.Sprintf("lease-%d", w.seq)
+		}
+		started := w.grantedAt
+		if started.IsZero() {
+			started = w.enqueued
+		}
+		running = append(running, blocker{label: label, started: started, seq: w.seq})
+	}
+	if len(running) == 0 {
+		return nil
+	}
+	slices.SortFunc(running, func(a, b blocker) int {
+		if !a.started.Equal(b.started) {
+			if a.started.IsZero() {
+				return 1
+			}
+			if b.started.IsZero() {
+				return -1
+			}
+			if a.started.Before(b.started) {
+				return -1
+			}
+			return 1
+		}
+		if a.seq < b.seq {
+			return -1
+		}
+		if a.seq > b.seq {
+			return 1
+		}
+		return 0
+	})
+	limit := len(running)
+	if limit > maxExclusiveBlockingScopes {
+		limit = maxExclusiveBlockingScopes
+	}
+	out := make([]string, 0, limit+1)
+	for _, item := range running[:limit] {
+		if !item.started.IsZero() && !now.IsZero() {
+			out = append(out, fmt.Sprintf("%s (%s)", item.label, formatExclusiveBlockerAge(now.Sub(item.started))))
+		} else {
+			out = append(out, item.label)
+		}
+	}
+	if len(running) > limit {
+		out = append(out, fmt.Sprintf("+%d more", len(running)-limit))
+	}
+	return out
+}
+
 // tooLargeRefusalAdvice is the case-specific half of the E_ADMIT_TOO_LARGE
 // message (AIRA-165, carried from AIRA-151 G3 / AIRA-153 G6). The numbers half
 // is unchanged and unconditional: `required`, `cap_minus_headroom` and `basis`
@@ -3622,6 +3830,9 @@ func (s *Server) writeAdmitRejection(conn net.Conn, code string, rejection admit
 	// that nothing ran.
 	if code == CodeAdmitCancelled {
 		message = fmt.Sprintf("%s: this job was cancelled by `aira confine --kill` while it was still waiting for admission; nothing ran (basis=%s)", code, rejection.Basis)
+	}
+	if code == CodeAdmitSaturated && rejection.Exclusive == admitExclusiveDraining && len(rejection.BlockingScopes) > 0 {
+		message = fmt.Sprintf("%s: %s -- exclusive drain timed out; blocking scopes: %s", code, rejection.Basis, strings.Join(rejection.BlockingScopes, ", "))
 	}
 	frame := errorFrame(code, message)
 	frame.Data, _ = json.Marshal(rejection)

@@ -211,7 +211,7 @@ func TestAdmitOrderLatestPushFirst(t *testing.T) {
 	queue := queueOf(server, a, b, c, d)
 	order := func() string {
 		names := []string{}
-		for _, waiter := range admitOrderLocked(queue, nil) {
+		for _, waiter := range admitOrderLocked(queue, nil, now) {
 			names = append(names, waiter.name)
 		}
 		return strings.Join(names, ",")
@@ -551,7 +551,7 @@ func TestConfineFrontHandlerLogsOnlyOnSuccessAndKicksTheQueue(t *testing.T) {
 			default:
 				t.Fatal("a successful push did not kick the evaluator")
 			}
-			if order := admitOrderLocked(queue, nil); order[0] != target {
+			if order := admitOrderLocked(queue, nil, now); order[0] != target {
 				t.Fatal("the pushed job is not first in the evaluation order")
 			}
 		})
@@ -587,7 +587,7 @@ func TestAdmitPushSurvivesReEvaluation(t *testing.T) {
 			now = now.Add(10 * time.Minute) // well past any hold
 		}
 	}
-	if order := admitOrderLocked(queue, nil); order[0] != head {
+	if order := admitOrderLocked(queue, nil, now); order[0] != head {
 		t.Fatal("the pushed head is no longer first")
 	}
 }

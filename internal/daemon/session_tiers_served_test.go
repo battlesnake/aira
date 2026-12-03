@@ -249,7 +249,7 @@ func TestSessionTiersT12bFailedLoadIsUnevaluated(t *testing.T) {
 			// Ordered as no marks: field's job is not ahead of an older one.
 			older, fieldJob := tierJob(1, "older", "me", qGiB, false), tierJob(2, "fieldjob", "field", qGiB, true)
 			queue := queueOf(server, older, fieldJob)
-			if got := namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()))); got != "fieldjob,older" {
+			if got := namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()), time.Time{})); got != "fieldjob,older" {
 				t.Fatalf("order %s, want today's (job-high first)", got)
 			}
 		})

@@ -57,7 +57,7 @@ func TestAIRA385FairShareIdleSessionBeatsBusySessionQueuedBacklog(t *testing.T) 
 	// sess-a has activeJobs=1 -> a2 round=1, a3 round=2 (firstOwnerSeq=2)
 	// sess-b has activeJobs=0 -> b1 round=0, b2 round=1 (firstOwnerSeq=4)
 	// Order: b1 (round 0), a2 (round 1, firstSeq 2), b2 (round 1, firstSeq 4), a3 (round 2).
-	if got := namesOf(admitOrderLocked(queue, nil)); got != "b1,a2,b2,a3" {
+	if got := namesOf(admitOrderLocked(queue, nil, now)); got != "b1,a2,b2,a3" {
 		t.Fatalf("order=%s, want b1,a2,b2,a3", got)
 	}
 }
@@ -79,7 +79,7 @@ func TestAIRA385FairShareMultiSessionRoundRobinWithinBuckets(t *testing.T) {
 
 	queue := queueOf(server, a1, a2, a3, b1, b2, hi1, hi2, hiB1)
 	tiers := map[string]sessionTier{"vip1": tierHigh, "vip2": tierHigh}
-	if got := namesOf(admitOrderLocked(queue, tiers)); got != "H1,HB1,H2,A1,B1,A2,B2,A3" {
+	if got := namesOf(admitOrderLocked(queue, tiers, now)); got != "H1,HB1,H2,A1,B1,A2,B2,A3" {
 		t.Fatalf("order=%s, want H1,HB1,H2,A1,B1,A2,B2,A3", got)
 	}
 }
@@ -110,7 +110,7 @@ func TestAIRA385FairShareIgnoresSpoofedUnattestedOwner(t *testing.T) {
 	spoofedQueued.owner = "fresh"
 
 	queue := queueOf(server, spoofedGranted, victim1, attacker1, spoofedQueued)
-	if got := namesOf(admitOrderLocked(queue, nil)); got != "victim1,attacker1,spoof-queued" {
+	if got := namesOf(admitOrderLocked(queue, nil, now)); got != "victim1,attacker1,spoof-queued" {
 		t.Fatalf("order=%s, want victim1,attacker1,spoof-queued", got)
 	}
 }
@@ -155,7 +155,7 @@ func TestFairShareCountsWorkerSubReservationsTowardOwnerWeight(t *testing.T) {
 	b1 := tierJob(6, "b1", "sess-b", 2*gib, false)
 
 	queue := queueOf(server, parent, w1, w2, aSub, a2, b1)
-	if got := namesOf(admitOrderLocked(queue, nil)); got != "b1,w3-sub,a2" {
+	if got := namesOf(admitOrderLocked(queue, nil, now)); got != "b1,w3-sub,a2" {
 		t.Fatalf("order=%s, want b1,w3-sub,a2 (newcomer beats incumbent aitest session)", got)
 	}
 }
