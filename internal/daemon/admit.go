@@ -183,6 +183,10 @@ const admitOutcomeFailfast = "failfast"
 // U_ADMIT_CANCELLED. Same field, same parallel shape as admitOutcomeFailfast.
 const admitOutcomeCancelled = "cancelled"
 
+// CodeAdmitArgumentInvalid refuses invalid admit argument combinations such as
+// allow_services=true without exclusive=true.
+const CodeAdmitArgumentInvalid = "E_ADMIT_ARGUMENT_INVALID"
+
 type admitWaiter struct {
 	seq int64
 	// reserve is the lease's GRANTED reserve: the figure the grant echoes, the
@@ -197,29 +201,35 @@ type admitWaiter struct {
 	// nor resized, and every hand-built test waiter). Two writers: the enqueue and
 	// the re-anchoring SET (pinChargeFor, the discount), and `confine --resize`
 	// (AIRA-312, a lowered booking). Read ONLY through ledgerCharge().
-	charge           int64
-	grantCharge      int64
-	discountable     bool
-	cpu              int64
-	vram             int64
-	ramGrantSet      bool
-	ramGrantFloor    int64
-	vramGrantSet     bool
-	vramGrantFloor   int64
-	vramConservative bool
-	state            admitWaiterState
-	grantedCh        chan struct{}
-	enqueued         time.Time
-	grantedAt        time.Time
-	waited           bool
-	accounted        bool
-	outcome          string
-	reason           string
-	waitedMS         int64
-	basis            string
-	scopeID          string
-	name             string
-	owner            string
+	charge                    int64
+	grantCharge               int64
+	discountable              bool
+	cpu                       int64
+	baseCPU                   int64
+	maxObservedAnon           int64
+	autoResized               bool
+	service                   bool
+	allowServices             bool
+	exclusiveExcludedServices int
+	vram                      int64
+	ramGrantSet               bool
+	ramGrantFloor             int64
+	vramGrantSet              bool
+	vramGrantFloor            int64
+	vramConservative          bool
+	state                     admitWaiterState
+	grantedCh                 chan struct{}
+	enqueued                  time.Time
+	grantedAt                 time.Time
+	waited                    bool
+	accounted                 bool
+	outcome                   string
+	reason                    string
+	waitedMS                  int64
+	basis                     string
+	scopeID                   string
+	name                      string
+	owner                     string
 
 	// AIRA-108. A BOUNDED copy of the client's own resource signature, retained
 	// purely so `confine --list` can NAME a scope-less reservation rather than
@@ -910,11 +920,33 @@ func (g exclusiveGate) blocks(queue *sliceQueue, waiter *admitWaiter) bool {
 		return !g.belongsToHolder(waiter)
 	}
 	// Draining. Only the drain head may proceed, and only onto a slice whose
-	// emptiness the daemon can positively establish.
+	// emptiness the daemon can positively establish (excluding service scopes
+	// when the drainer opted into allow_services).
 	if waiter != g.draining {
 		return true
 	}
-	return !sliceProvablyEmpty(queue)
+	ready, _ := exclusiveDrainCheckLocked(queue, waiter.allowServices)
+	return !ready
+}
+
+// exclusiveDrainCheckLocked reports whether the slice is drained for an
+// exclusive waiter (ignoring service scopes when allowServices is true) and how
+// many active service scopes were excluded. queue.mu must be held.
+func exclusiveDrainCheckLocked(queue *sliceQueue, allowServices bool) (ready bool, excludedServices int) {
+	if !allowServices {
+		return sliceProvablyEmpty(queue), 0
+	}
+	for _, w := range queue.waiters {
+		if w == nil || w.state != admitGranted || !w.accounted {
+			continue
+		}
+		if w.service {
+			excludedServices++
+			continue
+		}
+		return false, 0
+	}
+	return true, excludedServices
 }
 
 type sliceQueue struct {
@@ -1076,6 +1108,9 @@ type AdmitResponse struct {
 	// AIRA-384. LearnedWorkerOverheadBytes is clamp(1.25 * max_clean_anon_peak, 256 MiB, 2 GiB)
 	// from pytest-worker history for (repo, cwd) on --delegate-ram parent grants.
 	LearnedWorkerOverheadBytes int64 `json:"learned_worker_overhead_bytes,omitempty"`
+	// ExclusiveExcludedServices records how many active --service scopes were
+	// running on the slice when an --exclusive --allow-services drain was granted.
+	ExclusiveExcludedServices int `json:"exclusive_excluded_services,omitempty"`
 }
 
 type admitRequest struct {
@@ -1124,7 +1159,9 @@ type admitRequest struct {
 	// AIRA-324. discountable is the optional `discountable` admit field (see
 	// admitWaiter.discountable). The daemon never infers it from `pinned`, which
 	// is also true for `aira run`, confine-reserve and container-raised reserves.
-	discountable bool
+	discountable  bool
+	service       bool
+	allowServices bool
 
 	// S8 (anchor). conn / clientPID / processStartTick / peerSameUID are resolved by
 	// admitConnection from the connection BEFORE the enqueue lock and carried here so
@@ -1423,6 +1460,8 @@ type admitSnapshot struct {
 	laneUsed              int64
 	laneJobs              int
 	scopeSmall            map[string]bool
+	scopeService          map[string]bool
+	scopeAutoResized      map[string]bool
 	queuedLaneWait        string
 	queuedHeldByHead      bool
 	// AIRA-370. The matched queued waiter's last-pass wait diagnosis (lane on or
@@ -1562,11 +1601,13 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		outstanding: queue.outstanding, outstandingJobs: queue.outstandingJobs,
 		cpuOutstanding: queue.cpuOutstanding,
 		phase:          phase, present: true,
-		scopeReserves:   make(map[string]int64, len(queue.waiters)),
-		scopePins:       map[string]int64{},
-		vramOutstanding: queue.vramOutstanding,
-		scopeVRAM:       make(map[string]int64, len(queue.waiters)),
-		scopeSmall:      map[string]bool{},
+		scopeReserves:    make(map[string]int64, len(queue.waiters)),
+		scopePins:        map[string]int64{},
+		vramOutstanding:  queue.vramOutstanding,
+		scopeVRAM:        make(map[string]int64, len(queue.waiters)),
+		scopeSmall:       map[string]bool{},
+		scopeService:     map[string]bool{},
+		scopeAutoResized: map[string]bool{},
 	}
 	now := s.admitNowTime()
 	snapshot.restartFrozen = s.restartFrozenAt(now)
@@ -1686,6 +1727,12 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		if snapshot.laneOn && smallLease(waiter, s.smallLaneJobMax, now) {
 			snapshot.scopeSmall[waiter.scopeID] = true
 		}
+		if waiter.service {
+			snapshot.scopeService[waiter.scopeID] = true
+		}
+		if waiter.autoResized {
+			snapshot.scopeAutoResized[waiter.scopeID] = true
+		}
 	}
 	snapshot.phase = s.admitReportedPhaseLocked(queue, now)
 	// AIRA-101, in the same locked pass as the counts above.
@@ -1787,8 +1834,8 @@ func (s *Server) populateAdmitPeakStats(request *admitRequest) {
 	if request.signature == "" {
 		return
 	}
-	needRAM := !request.pinned
-	needCPU := !request.cpuPinned
+	needRAM := !request.pinned || (request.discountable && s.pinChargeMode == pinChargeEnforce && !s.shimMode())
+	needCPU := !request.cpuPinned && !request.service
 	needFast := s.smallLaneOn() && (request.timeoutMS == 0 || request.timeoutMS > fastDurationBoundMS)
 	if !needRAM && !needCPU && !needFast {
 		return
@@ -1799,6 +1846,9 @@ func (s *Server) populateAdmitPeakStats(request *admitRequest) {
 func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
 	if request.cpuPinned {
 		return request.cpu
+	}
+	if request.service {
+		return 0
 	}
 	if !request.hasCPU && request.signature == "" {
 		return 0
@@ -2330,7 +2380,7 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		if waiter.exclusive {
 			diagnosis := saturatedDiagnosisLocked(waiter, reserve, ceiling)
 			diagnosis.Exclusive = admitExclusiveDraining
-			diagnosis.BlockingScopes = blockingScopesSummaryLocked(queue, s.admitNowTime())
+			diagnosis.BlockingScopes = blockingScopesSummaryLocked(queue, s.admitNowTime(), waiter.allowServices)
 			queue.mu.Unlock()
 			release()
 			s.writeAdmitRejection(conn, CodeAdmitSaturated, diagnosis)
@@ -2351,7 +2401,15 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		queue.mu.Unlock()
 		return
 	}
-	grant := AdmitResponse{State: waiter.outcome, Reason: waiter.reason, WaitedMS: waiter.waitedMS, Reserve: waiter.reserve, Cpu: waiter.cpu, Basis: waiter.basis}
+	grant := AdmitResponse{
+		State:                     waiter.outcome,
+		Reason:                    waiter.reason,
+		WaitedMS:                  waiter.waitedMS,
+		Reserve:                   waiter.reserve,
+		Cpu:                       waiter.cpu,
+		Basis:                     waiter.basis,
+		ExclusiveExcludedServices: waiter.exclusiveExcludedServices,
+	}
 	grant.Charge = admitGrantCharge(waiter)
 	queue.mu.Unlock()
 
@@ -2447,6 +2505,7 @@ func newEstablishedWaiter(seq, reserve, cpu int64, basis string, request admitRe
 		scopeID: request.scopeID, name: request.name, owner: request.owner,
 		signature:     boundedAdmitSignature(request.signature),
 		parentScopeID: request.parentScopeID,
+		service:       request.service,
 		fastClass:     fastNone,
 	}
 }
@@ -2603,6 +2662,9 @@ func (s *Server) enqueueReDeclare(path string, reserve int64, basis string, requ
 }
 
 func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, maximum int64, enforceCeiling bool, request admitRequest) (*sliceQueue, *admitWaiter, string, error) {
+	if request.discountable && s.pinChargeMode == pinChargeEnforce && !s.shimMode() && !request.statsLoaded && request.signature != "" {
+		s.populateAdmitPeakStats(&request)
+	}
 	s.admitRegistryMu.Lock()
 	// AIRA-328. FIRST, before the idempotent SET and its duplicate-scope refusal:
 	// an operator cancelled this scope while it was queued, and the cancel is
@@ -2765,7 +2827,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, laneKind: laneKindOf(request.signature)}
+	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats
@@ -3143,11 +3205,11 @@ func (s *Server) recordVRAMGrantFloorLocked(queue *sliceQueue, waiter *admitWait
 }
 
 func (s *Server) reAnchorBooking(existing *admitWaiter, reserve int64) int64 {
-	if existing.discountable {
-		return bookingField(s.pinChargeFor(true, reserve), reserve)
-	}
 	if existing.grantCharge > 0 && existing.grantCharge < reserve {
 		return existing.grantCharge
+	}
+	if existing.discountable {
+		return bookingField(s.pinChargeFor(true, reserve), reserve)
 	}
 	return bookingField(s.pinChargeFor(false, reserve), reserve)
 }
@@ -3219,6 +3281,10 @@ func (s *Server) admitFitWithRampLocked(queue *sliceQueue, waiter *admitWaiter, 
 
 func (s *Server) grantWaiterLocked(queue *sliceQueue, waiter *admitWaiter, liveAnon int64) {
 	now := s.admitNowTime()
+	if waiter.exclusive && waiter.allowServices {
+		_, excluded := exclusiveDrainCheckLocked(queue, true)
+		waiter.exclusiveExcludedServices = excluded
+	}
 	if !s.shimMode() || waiter.vram > 0 {
 		unallocatedPrior, uncertainPrior, _, _ := s.effectiveRampLocked(queue, now, liveAnon)
 		if !s.shimMode() {
@@ -3653,17 +3719,25 @@ func formatExclusiveBlockerAge(d time.Duration) string {
 }
 
 // blockingScopesSummaryLocked returns up to maxExclusiveBlockingScopes oldest
-// active leases blocking an `--exclusive` drain, formatted as "<name> (<age>)".
+// active leases blocking an `--exclusive` drain, formatted as "<name> (<age>)"
+// (or "<name> (<age>, service)" for service scopes). When allowServices is
+// true, service scopes are excluded because they did not block the drain.
+// Any blocking service scopes beyond the top maxExclusiveBlockingScopes are
+// also appended so drain-timeout diagnostics always name them.
 // queue.mu must be held.
-func blockingScopesSummaryLocked(queue *sliceQueue, now time.Time) []string {
+func blockingScopesSummaryLocked(queue *sliceQueue, now time.Time, allowServices bool) []string {
 	type blocker struct {
 		label   string
 		started time.Time
 		seq     int64
+		service bool
 	}
 	var running []blocker
 	for _, w := range queue.waiters {
 		if w == nil || w.state != admitGranted || !w.accounted {
+			continue
+		}
+		if allowServices && w.service {
 			continue
 		}
 		label := ""
@@ -3680,7 +3754,7 @@ func blockingScopesSummaryLocked(queue *sliceQueue, now time.Time) []string {
 		if started.IsZero() {
 			started = w.enqueued
 		}
-		running = append(running, blocker{label: label, started: started, seq: w.seq})
+		running = append(running, blocker{label: label, started: started, seq: w.seq, service: w.service})
 	}
 	if len(running) == 0 {
 		return nil
@@ -3706,20 +3780,38 @@ func blockingScopesSummaryLocked(queue *sliceQueue, now time.Time) []string {
 		}
 		return 0
 	})
+	formatBlocker := func(item blocker) string {
+		hasAge := !item.started.IsZero() && !now.IsZero()
+		switch {
+		case hasAge && item.service:
+			return fmt.Sprintf("%s (%s, service)", item.label, formatExclusiveBlockerAge(now.Sub(item.started)))
+		case hasAge:
+			return fmt.Sprintf("%s (%s)", item.label, formatExclusiveBlockerAge(now.Sub(item.started)))
+		case item.service:
+			return fmt.Sprintf("%s (service)", item.label)
+		default:
+			return item.label
+		}
+	}
 	limit := len(running)
 	if limit > maxExclusiveBlockingScopes {
 		limit = maxExclusiveBlockingScopes
 	}
 	out := make([]string, 0, limit+1)
 	for _, item := range running[:limit] {
-		if !item.started.IsZero() && !now.IsZero() {
-			out = append(out, fmt.Sprintf("%s (%s)", item.label, formatExclusiveBlockerAge(now.Sub(item.started))))
-		} else {
-			out = append(out, item.label)
-		}
+		out = append(out, formatBlocker(item))
 	}
 	if len(running) > limit {
-		out = append(out, fmt.Sprintf("+%d more", len(running)-limit))
+		extraServices := 0
+		for _, item := range running[limit:] {
+			if item.service {
+				out = append(out, formatBlocker(item))
+				extraServices++
+			}
+		}
+		if remaining := len(running) - limit - extraServices; remaining > 0 {
+			out = append(out, fmt.Sprintf("+%d more", remaining))
+		}
 	}
 	return out
 }
@@ -3888,11 +3980,11 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 	// pattern: the client sends it only when true, and an older daemon's
 	// allow-list refusal of it is re-asked once without it (the job is then
 	// booked at its full pin, today's behaviour).
-	if len(args) < 3 || len(args) > 21 {
-		return admitRequest{}, fmt.Errorf("%s: admit requires slice, reserve, optional max_wait_ms/cpu/cpu_pinned/timeout_ms/vram/signature/command_key/repo/cwd/pinned/exclusive/exclusive_holder/parent_scope_id/reason/priority/discountable, and an optional complete scope_id/name/owner tuple", CodeProtocol)
+	if len(args) < 3 || len(args) > 23 {
+		return admitRequest{}, fmt.Errorf("%s: admit requires slice, reserve, optional max_wait_ms/cpu/cpu_pinned/timeout_ms/vram/signature/command_key/repo/cwd/pinned/exclusive/exclusive_holder/parent_scope_id/reason/priority/discountable/service/allow_services, and an optional complete scope_id/name/owner tuple", CodeProtocol)
 	}
 	for name := range args {
-		if name != "slice" && name != "reserve" && name != "cpu" && name != "cpu_pinned" && name != "timeout_ms" && name != "vram" && name != "max_wait_ms" && name != "signature" && name != "command_key" && name != "repo" && name != "cwd" && name != "pinned" && name != "scope_id" && name != "name" && name != "owner" && name != "exclusive" && name != "exclusive_holder" && name != "parent_scope_id" && name != "reason" && name != "priority" && name != "discountable" {
+		if name != "slice" && name != "reserve" && name != "cpu" && name != "cpu_pinned" && name != "timeout_ms" && name != "vram" && name != "max_wait_ms" && name != "signature" && name != "command_key" && name != "repo" && name != "cwd" && name != "pinned" && name != "scope_id" && name != "name" && name != "owner" && name != "exclusive" && name != "exclusive_holder" && name != "parent_scope_id" && name != "reason" && name != "priority" && name != "discountable" && name != "service" && name != "allow_services" {
 			return admitRequest{}, fmt.Errorf("%s: unexpected admit field %q", CodeProtocol, name)
 		}
 	}
@@ -4099,6 +4191,42 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		}
 		discountable = value
 	}
+	service := false
+	if raw, exists := args["service"]; exists {
+		value, valid := raw.(bool)
+		if !valid {
+			return admitRequest{}, fmt.Errorf("%s: admit service must be boolean", CodeProtocol)
+		}
+		service = value
+	}
+	allowServices := false
+	if raw, exists := args["allow_services"]; exists {
+		value, valid := raw.(bool)
+		if !valid {
+			return admitRequest{}, fmt.Errorf("%s: admit allow_services must be boolean", CodeProtocol)
+		}
+		allowServices = value
+	}
+	if allowServices && !exclusive {
+		return admitRequest{}, admitCodedError{
+			code: CodeAdmitArgumentInvalid,
+			err:  fmt.Errorf("%s: admit allow_services requires exclusive", CodeAdmitArgumentInvalid),
+		}
+	}
+	if service {
+		if exclusive {
+			return admitRequest{}, admitCodedError{
+				code: CodeAdmitArgumentInvalid,
+				err:  fmt.Errorf("%s: admit service cannot be combined with exclusive", CodeAdmitArgumentInvalid),
+			}
+		}
+		if parentScopeID != "" {
+			return admitRequest{}, admitCodedError{
+				code: CodeAdmitArgumentInvalid,
+				err:  fmt.Errorf("%s: admit service cannot be combined with parent_scope_id", CodeAdmitArgumentInvalid),
+			}
+		}
+	}
 	if discountable {
 		switch {
 		case !pinned:
@@ -4110,6 +4238,12 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		}
 		if _, hasScope := args["scope_id"]; !hasScope {
 			return admitRequest{}, fmt.Errorf("%s: admit discountable requires the scope_id, name and owner tuple: a scope-less reservation has no cap", CodeProtocol)
+		}
+	}
+	if service {
+		discountable = true
+		if !cpuPinned {
+			cpu = 0
 		}
 	}
 	// A sub-reservation (`confine-reserve`, an aitest claim) has no launch flag
@@ -4211,12 +4345,12 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		if embeddedOwner != "" && embeddedOwner != expectedOwner {
 			return admitRequest{}, fmt.Errorf("%s: admit owner does not match scope_id", CodeProtocol)
 		}
-		return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, commandKey: commandKey, repo: repo, cwd: cwd, pinned: pinned, scopeID: scopeText, name: nameText, owner: ownerText, exclusive: exclusive, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
+		return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, commandKey: commandKey, repo: repo, cwd: cwd, pinned: pinned, scopeID: scopeText, name: nameText, owner: ownerText, exclusive: exclusive, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable, service: service, allowServices: allowServices}, nil
 	}
 	if exclusive {
 		return admitRequest{}, fmt.Errorf("%s: admit exclusive requires the scope_id, name and owner tuple", CodeProtocol)
 	}
-	return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, commandKey: commandKey, repo: repo, cwd: cwd, pinned: pinned, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable}, nil
+	return admitRequest{slice: slice, reserve: reserve, cpu: cpu, hasCPU: hasCPU, cpuPinned: cpuPinned, timeoutMS: timeoutMS, vram: vram, maxWait: maxWait, nonBlocking: nonBlocking, signature: signature, commandKey: commandKey, repo: repo, cwd: cwd, pinned: pinned, exclusiveReason: exclusiveReason, exclusiveHolder: exclusiveHolder, parentScopeID: parentScopeID, high: high, discountable: discountable, service: service, allowServices: allowServices}, nil
 }
 
 func exactAdmitInt64(value any) (int64, bool) {

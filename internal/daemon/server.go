@@ -383,6 +383,10 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	if err != nil {
 		return err
 	}
+	autoResizeMode, err := autoResizeModeFromEnv()
+	if err != nil {
+		return err
+	}
 	// AIRA-121. THE mode decision for this daemon process, taken from the durable
 	// install-mode record (or the test/override environment) rather than inherited
 	// from whoever launched it -- see resolveDaemonConfineMode for why that
@@ -422,6 +426,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		watchdogMode = watchdogOff
 		sliceCeilingMode = sliceCeilingOff
 		steerMode = oomSteerOff
+		autoResizeMode = autoResizeOff
 		scopeReapInterval = 0
 		log.Printf("aira daemon: ci-shim mode: advisory RAM ledger only (budget %d bytes from %s); watchdog, slice ceiling, oom steering and the scope reaper are off -- there are no cgroup scopes to act on",
 			budget.Bytes, budget.Source)
@@ -651,6 +656,18 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		defer close(steerDone)
 		s.runOOMSteer(steerCtx, steerMode, steerInterval, steerRuntimeDeps)
 	}()
+	// AIRA-356. Conservative post-ramp RAM booking decay + idle-CPU slot release
+	// (30s tick, off-lock cgroup reads, ledger-only adjustments).
+	autoResizeCtx, cancelAutoResize := context.WithCancel(ctx)
+	autoResizeDone := make(chan struct{})
+	autoResizeRuntimeDeps := autoResizeDeps{}
+	if autoResizeMode != autoResizeOff {
+		autoResizeRuntimeDeps = realAutoResizeDeps(s)
+	}
+	go func() {
+		defer close(autoResizeDone)
+		s.runAutoResize(autoResizeCtx, autoResizeMode, defaultAutoResizeInterval, autoResizeRuntimeDeps)
+	}()
 	// S13 restart-recovery timer (design §4 gate P1-A). At freeze-end it wakes every
 	// queue so a waiter blocked PURELY by the restart freeze re-evaluates at once rather
 	// than at the next poll tick. Cancelled on shutdown. (S13 removed the second phase —
@@ -703,6 +720,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	cancelWatchdog()
 	cancelSliceCeiling()
 	cancelOOMSteer()
+	cancelAutoResize()
 	cancelRestartFreeze()
 	_ = listener.Close()
 	drained := make(chan struct{})
@@ -717,6 +735,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		<-watchdogDone
 		<-sliceCeilingDone
 		<-steerDone
+		<-autoResizeDone
 		<-restartFreezeDone
 		close(drained)
 	}()

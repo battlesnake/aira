@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 
@@ -83,7 +84,9 @@ func (s *Server) pinChargeFor(discountable bool, reserve int64) int64 {
 // admitBookingFor computes the unified ledger booking (expected working set)
 // decoupled from the hard containment cap (reserve):
 //   - ci-shim mode has no live anon signal and always books reserve.
-//   - discountable operator pins use pinChargeFor when enforce is enabled.
+//   - discountable operator pins (and --service jobs) use pinChargeEnforce:
+//     when clean anon peak history exists (>=3 clean samples, 0 OOMs), book
+//     clamp(ceil(1.25 * MaxCleanAnonPeak), pinChargeFloor, flat); else flat.
 //   - history-estimated jobs with clean anon peaks (and no OOM on record) book
 //     their observed anon working set (clamped to [pinChargeFloor, reserve]),
 //     keeping the 1.20x+ margin strictly in the hard cap (memory.max).
@@ -92,7 +95,28 @@ func (s *Server) admitBookingFor(request admitRequest, reserve int64) int64 {
 		return reserve
 	}
 	if request.discountable {
-		return s.pinChargeFor(true, reserve)
+		if s.pinChargeMode != pinChargeEnforce {
+			return reserve
+		}
+		flat := discountedPinCharge(reserve, s.pinChargePercent)
+		if !request.exclusive && request.parentScopeID == "" {
+			if peak, ok := cleanPinHistoryAnonPeak(request); ok {
+				var hist int64
+				if peak > (math.MaxInt64-99)/125 {
+					hist = flat
+				} else {
+					hist = (peak*125 + 99) / 100
+				}
+				if hist < pinChargeFloor {
+					hist = pinChargeFloor
+				}
+				if hist > flat {
+					hist = flat
+				}
+				return hist
+			}
+		}
+		return flat
 	}
 	if !request.pinned && !request.exclusive && request.parentScopeID == "" && request.stats.OOMCount == 0 {
 		booking := int64(0)
@@ -113,6 +137,25 @@ func (s *Server) admitBookingFor(request admitRequest, reserve int64) int64 {
 		}
 	}
 	return reserve
+}
+
+func cleanAnonPeakQualified(st runner.PeakRSSStats) (int64, bool) {
+	if st.SampleCount >= 3 && st.OOMCount == 0 && st.CleanAnonSampleCount > 0 && st.MaxCleanAnonPeak > 0 {
+		return st.MaxCleanAnonPeak, true
+	}
+	return 0, false
+}
+
+func cleanPinHistoryAnonPeak(request admitRequest) (int64, bool) {
+	if peak, ok := cleanAnonPeakQualified(request.stats); ok {
+		return peak, true
+	}
+	if request.stats.OOMCount == 0 {
+		if peak, ok := cleanAnonPeakQualified(request.familyStats); ok {
+			return peak, true
+		}
+	}
+	return 0, false
 }
 
 // admitGrantCharge echoes charge on the wire whenever the grant's ledger

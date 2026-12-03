@@ -35,6 +35,11 @@ var pinChargeReserveAllowList = map[string]struct {
 	"enqueueAdmitInternal existing.charge":      {1, "the SET re-derives the grant-time booking (pinChargeFor)"},
 	"resizeRunningConfineLocked target.charge":  {1, "--resize writes the booking"},
 	"resizeRunningConfineLocked target.reserve": {1, "--resize keeps the booking below the pin (bookingField)"},
+	// AIRA-356 auto-resize: snapshots the pin for off-lock headroom checks, and
+	// decays/rebounds the booking while keeping the pin (memory.max) untouched.
+	"snapshotAutoResizeCandidates waiter.reserve": {1, "auto-resize Phase 1 snapshots the pin beside the booking"},
+	"applyAutoResizeRAMLocked waiter.reserve":     {1, "auto-resize keeps the booking bounded by and below the pin (bookingField)"},
+	"applyAutoResizeRAMLocked waiter.charge":      {2, "auto-resize writes the decayed or rebounded booking"},
 	// Pin sites: the grant echo and head feasibility.
 	"admitConnection waiter.reserve":           {1, "the grant echoes the pin; the client writes it as memory.max"},
 	"admitCouldFitBesideLocked waiter.reserve": {1, "head eligibility and the AIRA-350 guard G: the full pin must fit beside the small leases' pins"},

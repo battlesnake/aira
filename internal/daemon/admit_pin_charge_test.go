@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -203,16 +204,16 @@ func TestValidateAdmitArgsDiscountable(t *testing.T) {
 			t.Fatalf("%s: err=%v, want an %s refusal", name, err, CodeProtocol)
 		}
 	}
-	// The count guard accepts all 21 known fields and rejects a 22nd.
+	// The count guard accepts all 23 known fields and rejects a 24th.
 	all := scoped(map[string]any{"discountable": true, "cpu": int64(1), "cpu_pinned": true, "timeout_ms": int64(1000), "vram": int64(0), "signature": "s",
 		"command_key": "pytest:s", "repo": "none", "cwd": "/tmp",
 		"exclusive_holder": "CONFINE-h-1-a", "priority": "high", "max_wait_ms": int64(10),
-		"exclusive": false, "reason": "", "parent_scope_id": ""})
-	if len(all) != 21 {
-		t.Fatalf("fixture has %d fields, want 21", len(all))
+		"exclusive": false, "reason": "", "parent_scope_id": "", "service": false, "allow_services": false})
+	if len(all) != 23 {
+		t.Fatalf("fixture has %d fields, want 23", len(all))
 	}
 	if request, err := validateAdmitArgs(all, admitWaitCeilingMs); err != nil || !request.discountable {
-		t.Fatalf("21 known fields: discountable=%v err=%v, want accepted", request.discountable, err)
+		t.Fatalf("23 known fields: discountable=%v err=%v, want accepted", request.discountable, err)
 	}
 	all["extra"] = true
 	if _, err := validateAdmitArgs(all, admitWaitCeilingMs); err == nil || !strings.Contains(err.Error(), "admit requires slice") {
@@ -767,4 +768,212 @@ func TestPinChargeDumpShowsBookingAndPin(t *testing.T) {
 	if plain.ReserveBytes != 3<<30 || plain.PinBytes != nil {
 		t.Fatalf("plain row reserve=%d pin=%v, want 3 GiB and no pin", plain.ReserveBytes, plain.PinBytes)
 	}
+}
+
+// verifies: AIRA-325 — history-backed --pin-charge discounting uses clean anon
+// peak (ceil(1.25 * MaxCleanAnonPeak), clamped to [pinChargeFloor, flat]) while
+// keeping waiter.reserve at the full operator pin.
+// False-pass / false-fail:
+//   - exact clean >= 3 -> uses 1.25 * MaxCleanAnonPeak when below flat
+//   - exact < 3 && OOM == 0 with clean family >= 3 -> falls back to familyStats
+//   - exact OOM > 0 -> refuses BOTH exact and family history, falls back to flat
+//   - exclusive or sub-reservation -> skips history, uses flat (or reserve)
+//   - hist > flat -> clamped at flat; hist < pinChargeFloor -> clamped at floor
+//   - pinned + discountable + cpu_pinned -> admitConnection & enqueueAdmitInternal
+//     still load peak stats when pinChargeMode == pinChargeEnforce.
+func TestAIRA325HistoryBackedPinChargeDiscount(t *testing.T) {
+	const mi = int64(1) << 20
+	const gi = int64(1) << 30
+	pin := 10 * gi
+	flat := discountedPinCharge(pin, pinChargeFactorDefault) // 8 GiB
+
+	t.Run("exact clean history below flat", func(t *testing.T) {
+		server := NewServer(Paths{})
+		server.pinChargeMode, server.pinChargePercent = pinChargeEnforce, pinChargeFactorDefault
+		req := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats: runner.PeakRSSStats{
+				SampleCount:          3,
+				OOMCount:             0,
+				CleanAnonSampleCount: 3,
+				MaxCleanAnonPeak:     2 * gi,
+			},
+		}
+		got := server.admitBookingFor(req, pin)
+		want := (2*gi*125 + 99) / 100 // 2.5 GiB
+		if got != want {
+			t.Fatalf("admitBookingFor = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("ceil arithmetic and clamping to [pinChargeFloor, flat]", func(t *testing.T) {
+		server := NewServer(Paths{})
+		server.pinChargeMode, server.pinChargePercent = pinChargeEnforce, pinChargeFactorDefault
+		// Odd peak rounds up.
+		oddPeak := 2*gi + 3
+		reqOdd := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats: runner.PeakRSSStats{
+				SampleCount: 3, CleanAnonSampleCount: 3, MaxCleanAnonPeak: oddPeak,
+			},
+		}
+		if got, want := server.admitBookingFor(reqOdd, pin), (oddPeak*125+99)/100; got != want {
+			t.Fatalf("odd ceil = %d, want %d", got, want)
+		}
+		// Peak whose 1.25x exceeds flat clamps to flat.
+		reqHigh := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats: runner.PeakRSSStats{
+				SampleCount: 4, CleanAnonSampleCount: 4, MaxCleanAnonPeak: 7 * gi,
+			},
+		}
+		if got := server.admitBookingFor(reqHigh, pin); got != flat {
+			t.Fatalf("high peak = %d, want flat %d", got, flat)
+		}
+		// Tiny peak clamps to pinChargeFloor.
+		reqTiny := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats: runner.PeakRSSStats{
+				SampleCount: 3, CleanAnonSampleCount: 3, MaxCleanAnonPeak: 100 << 10,
+			},
+		}
+		if got := server.admitBookingFor(reqTiny, pin); got != pinChargeFloor {
+			t.Fatalf("tiny peak = %d, want floor %d", got, pinChargeFloor)
+		}
+	})
+
+	t.Run("family fallback only when exact OOMCount == 0", func(t *testing.T) {
+		server := NewServer(Paths{})
+		server.pinChargeMode, server.pinChargePercent = pinChargeEnforce, pinChargeFactorDefault
+		cleanFamily := runner.PeakRSSStats{
+			SampleCount: 3, CleanAnonSampleCount: 3, MaxCleanAnonPeak: 1600 * mi,
+		}
+		// Exact has 1 clean sample, 0 OOM -> family qualifies.
+		reqClean := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats:        runner.PeakRSSStats{SampleCount: 1, OOMCount: 0},
+			familyStats:  cleanFamily,
+		}
+		if got, want := server.admitBookingFor(reqClean, pin), 2000*mi; got != want {
+			t.Fatalf("family fallback = %d, want %d", got, want)
+		}
+		// Exact has OOMCount > 0 -> family MUST NOT be used (false-pass guard).
+		reqOOM := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats:        runner.PeakRSSStats{SampleCount: 1, OOMCount: 1},
+			familyStats:  cleanFamily,
+		}
+		if got := server.admitBookingFor(reqOOM, pin); got != flat {
+			t.Fatalf("OOM exact blocked family = %d, want flat %d", got, flat)
+		}
+		// Exact has >=3 samples and OOMCount > 0 -> exact MUST NOT be used.
+		reqExactOOM := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats: runner.PeakRSSStats{
+				SampleCount: 5, OOMCount: 1, CleanAnonSampleCount: 4, MaxCleanAnonPeak: 1600 * mi,
+			},
+		}
+		if got := server.admitBookingFor(reqExactOOM, pin); got != flat {
+			t.Fatalf("OOM exact = %d, want flat %d", got, flat)
+		}
+		// SampleCount < 3 without family -> flat.
+		reqTooFew := admitRequest{
+			pinned:       true,
+			discountable: true,
+			stats:        runner.PeakRSSStats{SampleCount: 2, CleanAnonSampleCount: 2, MaxCleanAnonPeak: 1600 * mi},
+		}
+		if got := server.admitBookingFor(reqTooFew, pin); got != flat {
+			t.Fatalf("SampleCount<3 without family = %d, want flat %d", got, flat)
+		}
+	})
+
+	t.Run("exclusive and sub-reservation skip history; shim and observe unchanged", func(t *testing.T) {
+		cleanStats := runner.PeakRSSStats{SampleCount: 5, CleanAnonSampleCount: 5, MaxCleanAnonPeak: 1 * gi}
+		server := NewServer(Paths{})
+		server.pinChargeMode, server.pinChargePercent = pinChargeEnforce, pinChargeFactorDefault
+
+		if got := server.admitBookingFor(admitRequest{pinned: true, discountable: true, exclusive: true, stats: cleanStats}, pin); got != flat {
+			t.Fatalf("exclusive = %d, want flat %d", got, flat)
+		}
+		if got := server.admitBookingFor(admitRequest{pinned: true, discountable: true, parentScopeID: "CONFINE-p-1-a", stats: cleanStats}, pin); got != flat {
+			t.Fatalf("sub-reservation = %d, want flat %d", got, flat)
+		}
+
+		server.pinChargeMode = pinChargeObserve
+		if got := server.admitBookingFor(admitRequest{pinned: true, discountable: true, stats: cleanStats}, pin); got != pin {
+			t.Fatalf("observe = %d, want full pin %d", got, pin)
+		}
+		server.pinChargeMode = pinChargeEnforce
+		server.confineMode = runner.ConfineModeShim
+		if got := server.admitBookingFor(admitRequest{pinned: true, discountable: true, stats: cleanStats}, pin); got != pin {
+			t.Fatalf("ci-shim = %d, want full pin %d", got, pin)
+		}
+	})
+
+	t.Run("admitConnection and enqueueAdmitInternal load peak stats for pinned+cpuPinned+discountable", func(t *testing.T) {
+		now := time.Unix(98000, 0)
+		current := int64(0)
+		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
+		server.SetRestartFreezeForTest(0)
+		server.admitPollInterval = 5 * time.Millisecond
+		peakCalls := 0
+		server.admitPeakHistory = func(_ context.Context, sig string) (runner.PeakRSSStats, error) {
+			peakCalls++
+			return runner.PeakRSSStats{
+				SampleCount: 4, OOMCount: 0, CleanAnonSampleCount: 4, MaxCleanAnonPeak: 2 * gi,
+			}, nil
+		}
+
+		// Via admitConnection with pinned=true AND cpu_pinned=true (small lane off):
+		// populateAdmitPeakStats MUST NOT skip loading stats.
+		data, queue := pinGrantFrame(t, server, map[string]any{
+			"slice": "aira.slice", "reserve": pin, "pinned": true, "cpu": int64(2), "cpu_pinned": true,
+			"discountable": true, "signature": "sig-hist",
+			"scope_id": "CONFINE-hist-123-a", "name": "hist", "owner": runner.ConfineUnknownOwner,
+		})
+		if peakCalls == 0 {
+			t.Fatal("admitPeakHistory was not called for pinned+cpu_pinned+discountable request")
+		}
+		var grant AdmitResponse
+		if err := json.Unmarshal(data, &grant); err != nil {
+			t.Fatal(err)
+		}
+		wantHist := (2*gi*125 + 99) / 100 // 2.5 GiB
+		if grant.Reserve != pin {
+			t.Fatalf("grant.Reserve = %d, want full pin %d (memory.max untouched)", grant.Reserve, pin)
+		}
+		if grant.Charge != wantHist {
+			t.Fatalf("grant.Charge = %d, want history-backed %d", grant.Charge, wantHist)
+		}
+		queue.mu.Lock()
+		outstanding := queue.outstanding
+		queue.mu.Unlock()
+		if outstanding != wantHist {
+			t.Fatalf("queue.outstanding = %d, want %d", outstanding, wantHist)
+		}
+
+		// Also verify direct enqueueAdmitInternal loads stats when statsLoaded is false.
+		server.admitManualEvaluation = true
+		before := peakCalls
+		_, waiter2, _, err := server.enqueueResolvedConfineAdmit("/slice", pin, "pinned:client", 64*gi, admitRequest{
+			pinned: true, discountable: true, cpuPinned: true, signature: "sig-direct",
+			scopeID: "CONFINE-hist2-124-a", name: "hist2", owner: runner.ConfineUnknownOwner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if peakCalls != before+1 {
+			t.Fatalf("enqueueAdmitInternal did not load peak stats (calls=%d, before=%d)", peakCalls, before)
+		}
+		if waiter2.reserve != pin || waiter2.ledgerCharge() != wantHist {
+			t.Fatalf("waiter2 reserve=%d charge=%d, want pin=%d hist=%d", waiter2.reserve, waiter2.ledgerCharge(), pin, wantHist)
+		}
+	})
 }
