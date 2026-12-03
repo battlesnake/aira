@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"aira/internal/core"
 	"aira/internal/daemon"
+	"aira/internal/runner"
 	"aira/internal/testdeadline"
 
 	"github.com/gdamore/tcell/v2"
@@ -668,4 +671,283 @@ func TestTUILeaseAndReadyTablesPublishSelection(t *testing.T) {
 	}
 	cancel()
 	runtime.executor.wait()
+}
+
+func TestTopBarLegendShowsSliceAnonAndCacheWhenKnown(t *testing.T) {
+	ramBar := &topBar{
+		Kind:            topBarRAM,
+		Total:           64 * gib,
+		Claimed:         16 * gib,
+		Outside:         8 * gib,
+		OutsideKnown:    true,
+		Free:            40 * gib,
+		SliceAnonBytes:  4 * gib,
+		SliceCacheBytes: 12 * gib,
+		SliceUsageKnown: true,
+	}
+	legend := topBarLegend(ramBar)
+	want := "slice used 16384M (4096M anon + 12288M cache)"
+	if !strings.Contains(legend, want) {
+		t.Fatalf("RAM legend=%q, want %q", legend, want)
+	}
+
+	// False-pass guards: absent SliceUsageKnown or non-RAM bars must not render slice anon+cache.
+	ramUnknown := *ramBar
+	ramUnknown.SliceUsageKnown = false
+	if got := topBarLegend(&ramUnknown); strings.Contains(got, "slice used") || strings.Contains(got, "anon") || strings.Contains(got, "cache") {
+		t.Fatalf("SliceUsageKnown=false legend=%q unexpectedly included slice breakdown", got)
+	}
+	cpuBar := *ramBar
+	cpuBar.Kind = topBarCPU
+	if got := topBarLegend(&cpuBar); strings.Contains(got, "slice used") || strings.Contains(got, "anon") {
+		t.Fatalf("CPU legend=%q unexpectedly included RAM slice breakdown", got)
+	}
+}
+
+type topControlsDispatcher struct {
+	calls atomic.Int32
+}
+
+func (d *topControlsDispatcher) Dispatch(_ context.Context, _ daemon.WorktreeScope, request core.Request) core.Response {
+	if request.Verb != "confine-list" {
+		return core.Response{Code: "E_UNKNOWN_VERB", Error: "unexpected " + request.Verb}
+	}
+	d.calls.Add(1)
+	raw, _ := json.Marshal(topTestListing(&runner.ConfineSliceReserve{
+		SystemMemTotalBytes: 64 * gib, SystemMemAvailableBytes: 40 * gib,
+		SliceCurrentBytes: 16 * gib, SliceReclaimableBytes: 12 * gib,
+		SliceMaxBytes: 32 * gib, GrantedBytes: 10 * gib, CeilingBytes: 20 * gib,
+		Jobs: 2, ScopeJobs: 2, GrantedEstablished: true,
+	},
+		topTestRecord("CONFINE-alpha-101-aa@session-a", "alpha", 8*gib, gib),
+		topTestRecord("CONFINE-bravo-102-bb@session-b", "bravo", 2*gib, gib),
+	))
+	return core.Response{OK: true, Code: "OK", RawData: raw}
+}
+
+func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *testing.T) {
+	dispatcher := &topControlsDispatcher{}
+	ctx, cancel := context.WithCancel(context.Background())
+	screen := tcell.NewSimulationScreen("UTF-8")
+	screen.SetSize(120, 42)
+	runtime := newTopRuntime(ctx, dispatcher, nil, nil, nil, screen)
+	keys := trackKeys(runtime, screen)
+
+	logStarted := make(chan string, 1)
+	logRelease := make(chan struct{})
+	runtime.readConfineLog = func(_ context.Context, _ string, req runner.ConfineLogRequest) (*runner.ConfineLogChunk, error) {
+		select {
+		case logStarted <- req.Selector:
+		default:
+		}
+		<-logRelease
+		return &runner.ConfineLogChunk{
+			ScopeID: req.Selector,
+			Stream:  "out",
+			State:   runner.ConfineDetachRunning,
+			Bytes:   []byte("alpha log line 1\nalpha log line 2\n"),
+		}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- runtime.run() }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-testdeadline.After(5 * time.Second):
+			t.Error("top runtime did not exit after cancel")
+		}
+	})
+
+	resizeBoardScreen(t, runtime, screen, 120, 42)
+	eventuallyOnUI(t, runtime, testdeadline.Wait(10*time.Second), func() bool {
+		return len(runtime.state.Panels[viewTop].Model.Rows) == 2
+	}, "top rows never populated")
+	waitForSimulationText(t, runtime, screen, "alpha")
+	// Top key-legend footer is visible on screen.
+	if screenText := simulationTextOnUI(t, runtime, screen); !strings.Contains(screenText, topPanelKeyLegend) {
+		t.Fatalf("screen lacks top key-legend footer %q:\n%s", topPanelKeyLegend, screenText)
+	}
+
+	// 1. WasteHighlight colors ONLY RESERVATION cell yellow; non-waste keeps slot color.
+	// Also test InspectorOpen syncing immediately on selection change, and IsPoolHeader + Enter.
+	onUIDraw(t, runtime, func() struct{} {
+		panel := runtime.state.Panels[viewTop]
+		panel.Model.Rows[0].WasteHighlight = true
+		panel.Model.Rows[0].IsPoolHeader = true
+		panel.Model.Rows[0].InspectorText = "INSPECTOR-ALPHA: booked=8G rss=1G"
+		panel.Model.Rows[1].WasteHighlight = false
+		panel.Model.Rows[1].InspectorText = "INSPECTOR-BRAVO: booked=2G rss=1G"
+		runtime.state.Panels[viewTop] = panel
+		runtime.state.Top.InspectorOpen = true
+		runtime.tables[viewTop].Select(1, 0)
+		runtime.render()
+		return struct{}{}
+	})
+	resCol := onUI(t, runtime, func() int { return slices.Index(runtime.state.Panels[viewTop].Model.Headers, "RESERVATION") })
+	if resCol < 0 {
+		t.Fatal("RESERVATION header missing")
+	}
+	type rowColors struct {
+		wasteRes, normalRes, wasteName tcell.Color
+	}
+	cellFG := func(cell *tview.TableCell) tcell.Color {
+		fg, _, _ := cell.Style.Decompose()
+		return fg
+	}
+	colors := onUI(t, runtime, func() rowColors {
+		tbl := runtime.tables[viewTop]
+		return rowColors{
+			wasteRes:  cellFG(tbl.GetCell(1, resCol)),
+			normalRes: cellFG(tbl.GetCell(2, resCol)),
+			wasteName: cellFG(tbl.GetCell(1, 1)),
+		}
+	})
+	if colors.wasteRes != tcell.ColorYellow || colors.normalRes == tcell.ColorYellow || colors.wasteName == tcell.ColorYellow {
+		t.Fatalf("WasteHighlight colors: %+v, want only waste RESERVATION yellow", colors)
+	}
+	waitForSimulationText(t, runtime, screen, "INSPECTOR-ALPHA: booked=8G rss=1G")
+	// Selection change immediately updates inspector text.
+	keys.press(t, specialKey(tcell.KeyDown))
+	waitForSimulationText(t, runtime, screen, "INSPECTOR-BRAVO: booked=2G rss=1G")
+
+	// 2. Title badges ([PAUSED · Space to resume], [sort:ram], [filter:alpha]) + pause skips msgRefreshDue while `r` refreshes.
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.state.Top.Paused = true
+		runtime.state.Top.SortMode = topSortRAM
+		runtime.state.Top.FilterText = "alpha"
+		runtime.render()
+		return struct{}{}
+	})
+	screenText := simulationTextOnUI(t, runtime, screen)
+	for _, badge := range []string{"[PAUSED · Space to resume]", "[sort:ram]", "[filter:alpha]"} {
+		if !strings.Contains(screenText, badge) {
+			t.Fatalf("top panel title missing badge %q:\n%s", badge, screenText)
+		}
+	}
+	beforeCalls := dispatcher.calls.Load()
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.applyAsync(tuiMessage{Kind: msgRefreshDue, View: viewTop})
+		return struct{}{}
+	})
+	time.Sleep(25 * time.Millisecond) // negative wait: paused msgRefreshDue must not dispatch confine-list
+	if after := dispatcher.calls.Load(); after != beforeCalls {
+		t.Fatalf("paused msgRefreshDue dispatched confine-list (%d -> %d)", beforeCalls, after)
+	}
+	keys.press(t, runeKey('r'))
+	testdeadline.Eventually(t, time.Second, func() bool { return dispatcher.calls.Load() > beforeCalls }, "manual r while paused did not refresh")
+	eventuallyOnUI(t, runtime, time.Second, func() bool { return !runtime.state.Panels[viewTop].InFlight }, "manual r refresh never settled")
+
+	// 3. Enter on IsPoolHeader toggles ExpandedPools; Enter on non-pool row does not.
+	// Re-apply row flags and Paused after manual `r` (ws0-contracts topViewModel does not preserve them yet).
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.state.Top.Paused = true
+		panel := runtime.state.Panels[viewTop]
+		panel.Model.Rows[0].IsPoolHeader = true
+		runtime.state.Panels[viewTop] = panel
+		runtime.tables[viewTop].Select(2, 0)
+		runtime.state = onTopHighlight(runtime.state, 2)
+		return struct{}{}
+	})
+	keys.press(t, specialKey(tcell.KeyEnter))
+	keys.barrier(t)
+	if expanded := onUI(t, runtime, func() bool { return runtime.state.Top.ExpandedPools["CONFINE-bravo-102-bb@session-b"] }); expanded {
+		t.Fatal("Enter on non-pool row should not mark pool expanded")
+	}
+	keys.press(t, specialKey(tcell.KeyUp), specialKey(tcell.KeyEnter))
+	keys.barrier(t)
+	if expanded := onUI(t, runtime, func() bool { return runtime.state.Top.ExpandedPools["CONFINE-alpha-101-aa@session-a"] }); !expanded {
+		t.Fatal("Enter on IsPoolHeader row did not expand pool")
+	}
+	keys.press(t, specialKey(tcell.KeyEnter))
+	keys.barrier(t)
+	if expanded := onUI(t, runtime, func() bool { return runtime.state.Top.ExpandedPools["CONFINE-alpha-101-aa@session-a"] }); expanded {
+		t.Fatal("second Enter on IsPoolHeader row did not collapse pool")
+	}
+
+	// 4. Inline `/` filter InputField captures runes (including 'q') instead of quitting/triggering onTUIKey.
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.state.Top.FilterText = ""
+		runtime.state.Top.FilterInputOpen = true
+		runtime.render()
+		return struct{}{}
+	})
+	if !onUI(t, runtime, func() bool { return runtime.topFilterInput.HasFocus() }) {
+		t.Fatal("opening FilterInputOpen did not focus topFilterInput")
+	}
+	keys.typeText("alpq")
+	keys.press(t, specialKey(tcell.KeyEnter))
+	keys.barrier(t)
+	type filterResult struct {
+		filter       string
+		open         bool
+		shuttingDown bool
+		tableFocused bool
+	}
+	got := onUI(t, runtime, func() filterResult {
+		return filterResult{
+			filter:       runtime.state.Top.FilterText,
+			open:         runtime.state.Top.FilterInputOpen,
+			shuttingDown: runtime.state.ShuttingDown,
+			tableFocused: runtime.tables[viewTop].HasFocus(),
+		}
+	})
+	if got.filter != "alpq" || got.open || got.shuttingDown || !got.tableFocused {
+		t.Fatalf("after filter Enter: %+v", got)
+	}
+	// Esc clears filter and closes input.
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.state.Top.FilterInputOpen = true
+		runtime.render()
+		return struct{}{}
+	})
+	keys.press(t, specialKey(tcell.KeyEscape))
+	keys.barrier(t)
+	if gotFilter := onUI(t, runtime, func() string { return runtime.state.Top.FilterText }); gotFilter != "" {
+		t.Fatalf("after filter Esc: filter=%q, want empty", gotFilter)
+	}
+
+	// 5. Async log-tail mode never blocks UI goroutine, renders lines via QueueUpdateDraw,
+	// and reports honest message on E_CONFINE_NOT_FOUND.
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.tables[viewTop].Select(1, 0)
+		runtime.state = onTopHighlight(runtime.state, 1)
+		runtime.state.Top.InspectorOpen = false
+		runtime.state.Top.LogTailOpen = true
+		runtime.state.Top.LogTailScopeID = "CONFINE-alpha-101-aa@session-a"
+		runtime.render()
+		return struct{}{}
+	})
+	select {
+	case gotScope := <-logStarted:
+		if gotScope != "CONFINE-alpha-101-aa@session-a" {
+			t.Fatalf("readConfineLog selector=%q, want alpha", gotScope)
+		}
+	case <-testdeadline.After(time.Second):
+		t.Fatal("readConfineLog never started")
+	}
+	// While readConfineLog is blocked, UI goroutine must stay responsive and show loading state.
+	loadingText := waitForSimulationText(t, runtime, screen, "loading detached log")
+	if !strings.Contains(loadingText, "loading detached log") {
+		t.Fatalf("missing loading state while log read in flight:\n%s", loadingText)
+	}
+	close(logRelease)
+	tailText := waitForSimulationText(t, runtime, screen, "alpha log line 1")
+	if !strings.Contains(tailText, "alpha log line 2") {
+		t.Fatalf("log tail missing second line:\n%s", tailText)
+	}
+
+	// Real runner.ReadConfineLog against an empty detach dir -> honest E_CONFINE_NOT_FOUND message.
+	emptyDetachDir := t.TempDir()
+	onUIDraw(t, runtime, func() struct{} {
+		runtime.readConfineLog = nil
+		runtime.confineDetachDir = emptyDetachDir
+		runtime.topLogTailLoaded = ""
+		runtime.topLogTailFetching = ""
+		runtime.state.Top.LogTailScopeID = "CONFINE-bravo-102-bb@session-b"
+		runtime.render()
+		return struct{}{}
+	})
+	waitForSimulationText(t, runtime, screen, "no detached log for CONFINE-bravo-102-bb@session-b (job was not launched with --detach)")
 }

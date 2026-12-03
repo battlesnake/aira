@@ -9,13 +9,16 @@ import (
 	"os/signal"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"unicode"
 
 	"aira/internal/codes"
 	"aira/internal/core"
 	"aira/internal/daemon"
+	"aira/internal/runner"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -38,6 +41,8 @@ const (
 	topBarIdleGlyph    = "▒"
 	topBarUnknownGlyph = "?"
 	confirmArgLimit    = 80
+	topDetailPaneRows  = 10
+	topPanelKeyLegend  = "w pools · s sort · / filter · Space pause · i inspect · l logs · S sessions"
 )
 
 type tuiRuntime struct {
@@ -45,9 +50,19 @@ type tuiRuntime struct {
 	outerPages           *tview.Pages
 	panelPages           *tview.Pages
 	tabs                 *tview.TextView
+	topFlex              *tview.Flex
 	topBar               *tview.TextView
 	topCPUBar            *tview.TextView
 	topVRAMBar           *tview.TextView
+	topFilterInput       *tview.InputField
+	topDetailPane        *tview.TextView
+	topKeyLegend         *tview.TextView
+	topFilterWasOpen     bool
+	topLogTailSeq        uint64
+	topLogTailFetching   string
+	topLogTailLoaded     string
+	confineDetachDir     string
+	readConfineLog       func(context.Context, string, runner.ConfineLogRequest) (*runner.ConfineLogChunk, error)
 	views                []tuiView
 	projectless          bool
 	tabsWidth            int
@@ -225,12 +240,33 @@ func (r *tuiRuntime) buildWidgets() {
 			r.topCPUBar.SetBorder(true).SetTitle(" System CPU ")
 			r.topVRAMBar = tview.NewTextView().SetDynamicColors(true).SetWrap(false)
 			r.topVRAMBar.SetBorder(true).SetTitle(" System VRAM ")
-			content = tview.NewFlex().SetDirection(tview.FlexRow).
+			r.topFilterInput = tview.NewInputField().SetLabel("/ ")
+			r.topFilterInput.SetDoneFunc(func(key tcell.Key) {
+				switch key {
+				case tcell.KeyEnter:
+					r.applyTopFilter(r.topFilterInput.GetText())
+				case tcell.KeyEscape:
+					r.topFilterInput.SetText("")
+					r.applyTopFilter("")
+				}
+			})
+			r.topDetailPane = tview.NewTextView().SetDynamicColors(false).SetWrap(true).SetScrollable(true)
+			r.topDetailPane.SetBorder(true).SetTitle(" Inspector ")
+			r.topKeyLegend = tview.NewTextView().SetWrap(false).SetText(topPanelKeyLegend)
+			table.SetSelectionChangedFunc(func(row, _ int) {
+				r.state = onTopHighlight(r.state, row)
+				r.syncTopDetailOnSelection()
+			})
+			r.topFlex = tview.NewFlex().SetDirection(tview.FlexRow).
 				AddItem(r.topBar, topRAMBarHeight, 0, false).
 				AddItem(r.topCPUBar, topCPUBarHeight, 0, false).
 				AddItem(r.topVRAMBar, topVRAMBarHeight, 0, false).
 				AddItem(table, 0, 1, true).
-				AddItem(footer, 1, 0, false)
+				AddItem(r.topFilterInput, 0, 0, false).
+				AddItem(r.topDetailPane, 0, 0, false).
+				AddItem(footer, 1, 0, false).
+				AddItem(r.topKeyLegend, 1, 0, false)
+			content = r.topFlex
 		case viewTickets, viewFindings:
 			detail := tview.NewTextView().SetWrap(true).SetScrollable(true)
 			detail.SetBorder(true).SetTitle(" Detail ")
@@ -311,6 +347,14 @@ func (r *tuiRuntime) captureInput(event *tcell.EventKey) *tcell.EventKey {
 		}
 		return event
 	}
+	if r.state.Active == viewTop && r.state.Top.FilterInputOpen {
+		return event
+	}
+	if r.state.Active == viewTop && event.Key() == tcell.KeyEnter {
+		if r.handleTopPoolEnter() {
+			return nil
+		}
+	}
 	if r.state.TopKill.ScopeID != "" && event.Key() != tcell.KeyRune {
 		r.state = onTopKillDisarm(r.state)
 		r.render()
@@ -330,6 +374,9 @@ func (r *tuiRuntime) captureInput(event *tcell.EventKey) *tcell.EventKey {
 	}
 	var commands []tuiCmd
 	r.state, commands = onTUIKey(r.state, key, r.descriptors)
+	if key == 'r' && r.state.Active == viewTop && r.state.Top.LogTailOpen {
+		r.topLogTailLoaded = ""
+	}
 	r.render()
 	r.submitCommands(commands)
 	switch {
@@ -401,6 +448,10 @@ func (r *tuiRuntime) applyAsync(message tuiMessage) {
 	case msgFetchResult:
 		r.state, commands = onTUIFetchResult(r.state, message.Fetch)
 	case msgRefreshDue:
+		if message.View == viewTop && r.state.Top.Paused {
+			delete(r.state.PendingRefresh, viewTop)
+			return
+		}
 		r.state, commands = onTUIRefreshDue(r.state, message.View)
 	case msgWatchBatch:
 		r.state, commands = onTUIWatchBatch(r.state, message.Events, message.Cursor, r.descriptors)
@@ -486,6 +537,9 @@ func (r *tuiRuntime) render() {
 			r.renderTopBar(r.topVRAMBar, model.VRAMBar, panel)
 		}
 		r.renderTable(view, model, panel)
+		if view == viewTop {
+			r.renderTopControls()
+		}
 	}
 }
 
@@ -606,10 +660,19 @@ func topBarLegend(bar *topBar) string {
 	if bar.OutsideKnown {
 		outside = topFormatQuantity(bar.Kind, bar.Outside)
 	}
-	return fmt.Sprintf("%s %s | %s %s%s | rest of system %s | %s %s",
+	legend := fmt.Sprintf("%s %s | %s %s%s | rest of system %s | %s %s",
 		totalNoun, topFormatQuantity(bar.Kind, bar.Total),
 		claimNoun, topFormatQuantity(bar.Kind, bar.Claimed), topShadeLegend(bar),
 		outside, freeNoun, topFormatQuantity(bar.Kind, bar.Free))
+	if bar.Kind == topBarRAM && bar.SliceUsageKnown {
+		anon := max(bar.SliceAnonBytes, 0)
+		cache := max(bar.SliceCacheBytes, 0)
+		legend += fmt.Sprintf(" | slice used %s (%s anon + %s cache)",
+			topFormatQuantity(bar.Kind, anon+cache),
+			topFormatQuantity(bar.Kind, anon),
+			topFormatQuantity(bar.Kind, cache))
+	}
+	return legend
 }
 
 func topRAMPanelTitle(lane string) string {
@@ -695,6 +758,10 @@ func topShadeLegend(bar *topBar) string {
 func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelState) {
 	table := r.tables[view]
 	table.Clear()
+	reservationCol := -1
+	if view == viewTop {
+		reservationCol = slices.Index(model.Headers, "RESERVATION")
+	}
 	for column, header := range model.Headers {
 		table.SetCell(0, column, tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold))
 	}
@@ -711,6 +778,9 @@ func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelStat
 			}
 			if row.Colour != "" {
 				tableCell.SetTextColor(tcell.GetColor(row.Colour))
+			}
+			if view == viewTop && row.WasteHighlight && column == reservationCol {
+				tableCell.SetTextColor(tcell.ColorYellow)
 			}
 			table.SetCell(rowIndex+1, column, tableCell)
 		}
@@ -798,10 +868,29 @@ func (r *tuiRuntime) makePaletteList() *tview.List {
 	return list
 }
 
+func (r *tuiRuntime) showOverlayPage(page string, focus tview.Primitive) {
+	for _, other := range []string{palettePage, paletteConfirmPage, paletteResultPage, inlinePage, executePage, executeConfirmPage} {
+		if other != page {
+			r.outerPages.HidePage(other)
+		}
+	}
+	r.outerPages.ShowPage(dashboardPage).ShowPage(page).SendToFront(page)
+	if focus != nil {
+		r.app.SetFocus(focus)
+	}
+}
+
+func (r *tuiRuntime) hideOverlayPages() {
+	for _, page := range []string{palettePage, paletteConfirmPage, paletteResultPage, inlinePage, executePage, executeConfirmPage} {
+		r.outerPages.HidePage(page)
+	}
+	r.outerPages.ShowPage(dashboardPage).SendToFront(dashboardPage)
+	r.focusActivePanel()
+}
+
 func (r *tuiRuntime) showPaletteList() {
 	r.state.InlineAction, r.state.InlineError, r.state.PaletteOpen = nil, "", true
-	r.outerPages.HidePage(paletteConfirmPage).HidePage(paletteResultPage).ShowPage(palettePage).SwitchToPage(palettePage)
-	r.app.SetFocus(r.paletteList)
+	r.showOverlayPage(palettePage, r.paletteList)
 }
 
 func (r *tuiRuntime) openPaletteEntry(entry paletteEntry) {
@@ -851,7 +940,7 @@ func (r *tuiRuntime) openPaletteEntry(entry paletteEntry) {
 	form.SetCancelFunc(r.showPaletteList)
 	styleDialogButtons(form)
 	r.outerPages.RemovePage(palettePage).AddPage(palettePage, centeredPrimitive(form, 80, len(entry.Args)+6), true, true)
-	r.app.SetFocus(form)
+	r.showOverlayPage(palettePage, form)
 }
 
 func (r *tuiRuntime) submitPaletteEntry(entry paletteEntry, request core.Request) {
@@ -924,8 +1013,8 @@ func (r *tuiRuntime) showPaletteConfirmation() {
 		return previous(event)
 	})
 	form.SetFocus(form.GetFormItemCount() + 1)
-	r.outerPages.RemovePage(paletteConfirmPage).AddPage(paletteConfirmPage, d.page(), true, true).SwitchToPage(paletteConfirmPage)
-	r.app.SetFocus(form)
+	r.outerPages.RemovePage(paletteConfirmPage).AddPage(paletteConfirmPage, d.page(), true, true)
+	r.showOverlayPage(paletteConfirmPage, form)
 	r.app.SetFocus(form.GetButton(1))
 }
 
@@ -971,16 +1060,15 @@ func (r *tuiRuntime) showPaletteResult(text, details string) {
 		return event
 	})
 	r.state.PaletteOpen = true
-	r.outerPages.RemovePage(paletteResultPage).AddPage(paletteResultPage, d.page(), true, true).SwitchToPage(paletteResultPage)
-	r.app.SetFocus(d.body)
+	r.outerPages.RemovePage(paletteResultPage).AddPage(paletteResultPage, d.page(), true, true)
+	r.showOverlayPage(paletteResultPage, d.body)
 }
 
 func (r *tuiRuntime) closePalette() {
 	r.state, _ = onPaletteCancel(r.state)
 	r.state.PaletteOpen = false
 	r.resetPaletteWidgets()
-	r.outerPages.HidePage(palettePage).HidePage(paletteConfirmPage).HidePage(paletteResultPage).HidePage(inlinePage).SwitchToPage(dashboardPage)
-	r.focusActivePanel()
+	r.hideOverlayPages()
 }
 
 func (r *tuiRuntime) showInlinePicker() {
@@ -1013,8 +1101,8 @@ func (r *tuiRuntime) showInlinePicker() {
 		}
 		return event
 	})
-	r.outerPages.RemovePage(inlinePage).AddPage(inlinePage, centeredPrimitive(list, 72, len(pending.Options)+4), true, true).SwitchToPage(inlinePage)
-	r.app.SetFocus(list)
+	r.outerPages.RemovePage(inlinePage).AddPage(inlinePage, centeredPrimitive(list, 72, len(pending.Options)+4), true, true)
+	r.showOverlayPage(inlinePage, list)
 }
 
 func (r *tuiRuntime) showInlineMiniForm() {
@@ -1025,7 +1113,7 @@ func (r *tuiRuntime) showInlineMiniForm() {
 	form := tview.NewForm()
 	fields := make(map[string]*tview.InputField, len(pending.FormArgs))
 	for _, name := range pending.FormArgs {
-		field := tview.NewInputField().SetLabel(inlineMiniFormLabel(pending, name))
+		field := tview.NewInputField().SetLabel(inlineMiniFormLabel(pending, name)).SetText(pending.Values[name])
 		fields[name] = field
 		form.AddFormItem(field)
 	}
@@ -1056,17 +1144,14 @@ func (r *tuiRuntime) showInlineMiniForm() {
 			r.showPaletteConfirmation()
 		}
 	}
-	r.outerPages.RemovePage(inlinePage).AddPage(inlinePage, d.page(), true, true).SwitchToPage(inlinePage)
-	r.app.SetFocus(form)
+	r.outerPages.RemovePage(inlinePage).AddPage(inlinePage, d.page(), true, true)
+	r.showOverlayPage(inlinePage, form)
 }
 
 func (r *tuiRuntime) closeInline() {
 	r.state, _ = onInlineActionCancel(r.state)
 	r.resetPaletteWidgets()
-	r.outerPages.HidePage(inlinePage).HidePage(paletteConfirmPage).HidePage(paletteResultPage).SwitchToPage(dashboardPage)
-	if table := r.tables[r.state.Active]; table != nil {
-		r.app.SetFocus(table)
-	}
+	r.hideOverlayPages()
 }
 
 func (r *tuiRuntime) showExecuteList() {
@@ -1099,8 +1184,8 @@ func (r *tuiRuntime) showExecuteList() {
 		}
 		return event
 	})
-	r.outerPages.RemovePage(executePage).AddPage(executePage, centeredPrimitive(list, 84, 12), true, true).SwitchToPage(executePage)
-	r.app.SetFocus(list)
+	r.outerPages.RemovePage(executePage).AddPage(executePage, centeredPrimitive(list, 84, 12), true, true)
+	r.showOverlayPage(executePage, list)
 }
 
 func (r *tuiRuntime) showExecuteArgForm() {
@@ -1123,8 +1208,8 @@ func (r *tuiRuntime) showExecuteArgForm() {
 	form.AddButton("Continue", func() { r.executeSubmit() })
 	r.executeSubmitButton, r.executeCancelAction = form.GetButton(0), r.closeExecute
 	form.AddButton("Cancel", r.closeExecute).SetCancelFunc(r.closeExecute)
-	r.outerPages.RemovePage(executePage).AddPage(executePage, centeredPrimitive(form, 92, 8), true, true).SwitchToPage(executePage)
-	r.app.SetFocus(form)
+	r.outerPages.RemovePage(executePage).AddPage(executePage, centeredPrimitive(form, 92, 8), true, true)
+	r.showOverlayPage(executePage, form)
 }
 
 func (r *tuiRuntime) showExecuteConfirmation() {
@@ -1157,7 +1242,8 @@ func (r *tuiRuntime) showExecuteConfirmation() {
 	})
 	form.SetFocus(1)
 	content := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(details, 0, 1, false).AddItem(form, 5, 0, true)
-	r.outerPages.RemovePage(executeConfirmPage).AddPage(executeConfirmPage, centeredPrimitive(content, 94, 24), true, true).SwitchToPage(executeConfirmPage)
+	r.outerPages.RemovePage(executeConfirmPage).AddPage(executeConfirmPage, centeredPrimitive(content, 94, 24), true, true)
+	r.showOverlayPage(executeConfirmPage, form)
 	r.app.SetFocus(form.GetButton(1))
 }
 
@@ -1202,7 +1288,7 @@ func (r *tuiRuntime) executeLaunchOnUIGuarded(launch executeLaunch) {
 	defer func() {
 		r.state = onExecuteComplete(r.state)
 		r.resetExecuteWidgets()
-		r.outerPages.HidePage(executePage).HidePage(executeConfirmPage).SwitchToPage(dashboardPage)
+		r.hideOverlayPages()
 		r.render()
 		r.executeRunning.Store(false)
 	}()
@@ -1228,16 +1314,291 @@ func (r *tuiRuntime) executeLaunchOnUIGuarded(launch executeLaunch) {
 func (r *tuiRuntime) closeExecute() {
 	r.state = onExecuteCancel(r.state)
 	r.resetExecuteWidgets()
-	r.outerPages.HidePage(executePage).HidePage(executeConfirmPage).SwitchToPage(dashboardPage)
-	r.focusActivePanel()
+	r.hideOverlayPages()
 }
 
 func centeredPrimitive(primitive tview.Primitive, width, height int) tview.Primitive {
-	return tview.NewFlex().
-		AddItem(nil, 0, 1, false).
-		AddItem(tview.NewFlex().SetDirection(tview.FlexRow).
-			AddItem(nil, 0, 1, false).
-			AddItem(primitive, height, 1, true).
-			AddItem(nil, 0, 1, false), width, 1, true).
-		AddItem(nil, 0, 1, false)
+	return &dialogFrame{
+		Box:     tview.NewBox(),
+		content: primitive,
+		size: func(maxWidth, maxHeight int) (int, int) {
+			return min(width, maxWidth), min(height, maxHeight)
+		},
+	}
+}
+
+func topTableTitle(top topTick) string {
+	badges := make([]string, 0, 3)
+	if top.Paused {
+		badges = append(badges, tview.Escape("[PAUSED · Space to resume]"))
+	}
+	if top.SortMode != "" && top.SortMode != topSortSlot {
+		badges = append(badges, tview.Escape("[sort:"+string(top.SortMode)+"]"))
+	}
+	if top.FilterText != "" {
+		badges = append(badges, tview.Escape("[filter:"+topPrintable(top.FilterText)+"]"))
+	}
+	if len(badges) == 0 {
+		return " Top "
+	}
+	return " Top " + strings.Join(badges, " ") + " "
+}
+
+func (r *tuiRuntime) handleTopPoolEnter() bool {
+	table := r.tables[viewTop]
+	if table == nil {
+		return false
+	}
+	row, _ := table.GetSelection()
+	r.state = onTopHighlight(r.state, row)
+	selected, ok := inlineSelectedRow(r.state.Panels[viewTop], r.state.Panels[viewTop].SelectedID)
+	if !ok || !selected.IsPoolHeader {
+		return false
+	}
+	poolID := selected.PoolParentID
+	if poolID == "" {
+		poolID = selected.ID
+	}
+	if r.state.Top.ExpandedPools == nil {
+		r.state.Top.ExpandedPools = make(map[string]bool)
+	}
+	r.state.Top.ExpandedPools[poolID] = !r.state.Top.ExpandedPools[poolID]
+	r.recomputeOrRefreshTop()
+	return true
+}
+
+func (r *tuiRuntime) applyTopFilter(filterText string) {
+	r.state.Top.FilterText = filterText
+	r.state.Top.FilterInputOpen = false
+	r.topFilterWasOpen = false
+	r.recomputeOrRefreshTop()
+	r.focusActivePanel()
+}
+
+func (r *tuiRuntime) recomputeOrRefreshTop() {
+	if r.state.Top.Paused {
+		if r.state.Top.PausedSnapshot != nil {
+			panel := r.state.Panels[viewTop]
+			panel.Model, r.state.Top = topViewModel(r.state.Top, *r.state.Top.PausedSnapshot)
+			r.state.Panels[viewTop] = panel
+		}
+		r.render()
+		return
+	}
+	var commands []tuiCmd
+	r.state, commands = requestPanelRefresh(r.state, viewTop)
+	r.submitCommands(commands)
+	r.render()
+}
+
+func (r *tuiRuntime) renderTopControls() {
+	if r.topFlex == nil {
+		return
+	}
+	if table := r.tables[viewTop]; table != nil {
+		table.SetTitle(topTableTitle(r.state.Top))
+	}
+	if r.topFilterInput != nil {
+		if r.state.Top.FilterInputOpen {
+			r.topFlex.ResizeItem(r.topFilterInput, 1, 0)
+			if !r.topFilterWasOpen {
+				r.topFilterInput.SetText(r.state.Top.FilterText)
+				r.app.SetFocus(r.topFilterInput)
+			}
+			r.topFilterWasOpen = true
+		} else {
+			r.topFlex.ResizeItem(r.topFilterInput, 0, 0)
+			if r.topFilterWasOpen {
+				r.topFilterWasOpen = false
+				r.focusActivePanel()
+			}
+		}
+	}
+	if r.topDetailPane != nil {
+		if r.state.Top.InspectorOpen || r.state.Top.LogTailOpen {
+			r.topFlex.ResizeItem(r.topDetailPane, topDetailPaneRows, 0)
+			if r.state.Top.LogTailOpen {
+				r.maybeFetchTopLogTail()
+			}
+			r.renderTopDetailPane()
+		} else {
+			r.topFlex.ResizeItem(r.topDetailPane, 0, 0)
+			r.topLogTailFetching = ""
+			r.topLogTailLoaded = ""
+		}
+	}
+}
+
+func (r *tuiRuntime) syncTopDetailOnSelection() {
+	if r.state.Top.LogTailOpen {
+		r.state.Top.LogTailScopeID = r.state.Panels[viewTop].SelectedID
+		r.maybeFetchTopLogTail()
+		r.renderTopDetailPane()
+		return
+	}
+	if r.state.Top.InspectorOpen {
+		r.renderTopDetailPane()
+	}
+}
+
+func (r *tuiRuntime) renderTopDetailPane() {
+	if r.topDetailPane == nil {
+		return
+	}
+	if r.state.Top.LogTailOpen {
+		scopeID := r.topLogTailTargetScope()
+		if scopeID == "" {
+			r.topDetailPane.SetTitle(" Log tail ")
+			r.topDetailPane.SetText("no job selected")
+			return
+		}
+		r.topDetailPane.SetTitle(" Log tail · " + topPrintable(scopeID) + " ")
+		r.topDetailPane.SetText(r.state.Top.LogTailText)
+		return
+	}
+	if r.state.Top.InspectorOpen {
+		panel := r.state.Panels[viewTop]
+		selectedID := panel.SelectedID
+		if selectedID == "" {
+			if table := r.tables[viewTop]; table != nil {
+				if row, _ := table.GetSelection(); row >= 1 && row <= len(panel.Model.Rows) {
+					selectedID = panel.Model.Rows[row-1].ID
+				}
+			}
+		}
+		row, ok := inlineSelectedRow(panel, selectedID)
+		if !ok {
+			r.topDetailPane.SetTitle(" Inspector ")
+			r.topDetailPane.SetText("no job selected")
+			return
+		}
+		r.topDetailPane.SetTitle(" Inspector · " + topPrintable(row.ID) + " ")
+		text := row.InspectorText
+		if text == "" {
+			text = row.ConfirmText
+		}
+		if text == "" {
+			text = row.ID
+		}
+		r.topDetailPane.SetText(text)
+	}
+}
+
+func (r *tuiRuntime) topLogTailTargetScope() string {
+	if r.state.Top.LogTailScopeID != "" {
+		return r.state.Top.LogTailScopeID
+	}
+	panel := r.state.Panels[viewTop]
+	if panel.SelectedID != "" {
+		return panel.SelectedID
+	}
+	if table := r.tables[viewTop]; table != nil {
+		if row, _ := table.GetSelection(); row >= 1 && row <= len(panel.Model.Rows) {
+			return panel.Model.Rows[row-1].ID
+		}
+	}
+	return ""
+}
+
+func (r *tuiRuntime) resolveConfineDetachDir() string {
+	if r.confineDetachDir != "" {
+		return r.confineDetachDir
+	}
+	paths, err := daemon.PathsFromEnv()
+	if err != nil {
+		return ""
+	}
+	return paths.ConfineDetachDir
+}
+
+func (r *tuiRuntime) maybeFetchTopLogTail() {
+	if !r.state.Top.LogTailOpen {
+		return
+	}
+	scopeID := r.topLogTailTargetScope()
+	if scopeID == "" {
+		return
+	}
+	if r.topLogTailFetching == scopeID || r.topLogTailLoaded == scopeID {
+		return
+	}
+	r.topLogTailSeq++
+	seq := r.topLogTailSeq
+	r.topLogTailFetching = scopeID
+	r.state.Top.LogTailScopeID = scopeID
+	r.state.Top.LogTailText = "loading detached log for " + scopeID + "…"
+	ctx := r.ctx
+	owner := r.state.ConfineOwner
+	detachDir := r.resolveConfineDetachDir()
+	readFn := r.readConfineLog
+	if readFn == nil {
+		readFn = runner.ReadConfineLog
+	}
+	go func() {
+		text := fetchTopLogTailText(ctx, detachDir, scopeID, owner, readFn)
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-r.appRunDone:
+			return
+		default:
+		}
+		r.app.QueueUpdateDraw(func() {
+			if r.state.ShuttingDown || seq != r.topLogTailSeq || !r.state.Top.LogTailOpen {
+				return
+			}
+			r.topLogTailFetching = ""
+			r.topLogTailLoaded = scopeID
+			r.state.Top.LogTailText = text
+			r.renderTopDetailPane()
+		})
+	}()
+}
+
+func fetchTopLogTailText(ctx context.Context, detachDir, scopeID, owner string, readFn func(context.Context, string, runner.ConfineLogRequest) (*runner.ConfineLogChunk, error)) string {
+	if strings.TrimSpace(detachDir) == "" {
+		return fmt.Sprintf("no detached log for %s (job was not launched with --detach)", scopeID)
+	}
+	chunk, err := readFn(ctx, detachDir, runner.ConfineLogRequest{
+		Selector: scopeID,
+		Owner:    owner,
+		Stream:   "out",
+		Tail:     30,
+		MaxBytes: 64 * 1024,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), runner.CodeConfineNotFound) {
+			return fmt.Sprintf("no detached log for %s (job was not launched with --detach)", scopeID)
+		}
+		return err.Error()
+	}
+	if chunk != nil && len(chunk.Bytes) > 0 {
+		return topPrintableMultiline(string(chunk.Bytes))
+	}
+	if errChunk, errErr := readFn(ctx, detachDir, runner.ConfineLogRequest{
+		Selector: scopeID,
+		Owner:    owner,
+		Stream:   "err",
+		Tail:     30,
+		MaxBytes: 32 * 1024,
+	}); errErr == nil && errChunk != nil && len(errChunk.Bytes) > 0 {
+		return topPrintableMultiline(string(errChunk.Bytes))
+	}
+	if chunk != nil && chunk.State != "" {
+		return fmt.Sprintf("(no log output yet for %s; state=%s)", scopeID, chunk.State)
+	}
+	return fmt.Sprintf("(no log output yet for %s)", scopeID)
+}
+
+func topPrintableMultiline(text string) string {
+	var builder strings.Builder
+	for _, r := range text {
+		if r == '\n' || r == '\t' || (r != unicode.ReplacementChar && unicode.IsPrint(r)) {
+			builder.WriteRune(r)
+		} else {
+			builder.WriteString(strconv.QuoteRune(r))
+		}
+	}
+	return builder.String()
 }

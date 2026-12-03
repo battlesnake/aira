@@ -379,12 +379,22 @@ func TestDialogRefusalOfALongValueStaysInsideTheDialog(t *testing.T) {
 func dialogInterior(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationScreen, marker string) (string, int) {
 	t.Helper()
 	var inside strings.Builder
-	for _, line := range strings.Split(simulationTextOnUI(t, runtime, screen), "\n") {
-		// A focused box's border is double-lined, an unfocused one single.
-		line = strings.ReplaceAll(line, "║", "│")
-		left, right := strings.Index(line, "│"), strings.LastIndex(line, "│")
+	lines := strings.Split(simulationTextOnUI(t, runtime, screen), "\n")
+	hasDouble := false
+	for _, line := range lines {
+		if strings.Contains(line, "║") {
+			hasDouble = true
+			break
+		}
+	}
+	border := "│"
+	if hasDouble {
+		border = "║"
+	}
+	for _, line := range lines {
+		left, right := strings.Index(line, border), strings.LastIndex(line, border)
 		if left >= 0 && right > left {
-			inside.WriteString(strings.ReplaceAll(line[left+len("│"):right], " ", ""))
+			inside.WriteString(strings.ReplaceAll(line[left+len(border):right], " ", ""))
 		}
 	}
 	text := inside.String()
@@ -447,5 +457,101 @@ func TestPaletteResultKeepsVerdictsAndInventsNothing(t *testing.T) {
 	refusal := classifyPaletteDispatch(paletteDispatchAttempt{Response: core.Response{Code: "E_X", Error: "it broke", RawData: json.RawMessage(`{"hint":"pass --steal"}`)}})
 	if refusal.Text != "REJECTED: the daemon refused the request.\nE_X: it broke\nHint: pass --steal" {
 		t.Fatalf("refusal = %q", refusal.Text)
+	}
+}
+
+// cellAttrsAt finds the first occurrence of needle on screen and returns its
+// row, column, and first-rune tcell attributes.
+func cellAttrsAt(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationScreen, needle string) (bool, tcell.AttrMask) {
+	t.Helper()
+	type cellProbe struct {
+		found bool
+		attrs tcell.AttrMask
+	}
+	got := onUI(t, runtime, func() cellProbe {
+		cells, width, height := screen.GetContents()
+		for row := 0; row < height; row++ {
+			line := make([]rune, width)
+			for col := 0; col < width; col++ {
+				line[col] = ' '
+				if runes := cells[row*width+col].Runes; len(runes) > 0 {
+					line[col] = runes[0]
+				}
+			}
+			at := strings.Index(string(line), needle)
+			if at < 0 {
+				continue
+			}
+			col := len([]rune(string(line)[:at]))
+			_, _, a := cells[row*width+col].Style.Decompose()
+			return cellProbe{found: true, attrs: a}
+		}
+		return cellProbe{}
+	})
+	return got.found, got.attrs
+}
+
+// verifies: AIRA-342 — overlays use ShowPage+SendToFront and dialogFrame.Draw
+// dims existing screen cells instead of blanking the dashboard behind them,
+// and closing restores undimmed cells and table focus.
+func TestDialogOverlayPreservesAndDimsDashboardCells(t *testing.T) {
+	dispatcher := &topDialogDispatcher{reply: core.Response{OK: true, Code: "OK", RawData: json.RawMessage(`{}`)}}
+	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 100, 30)
+	waitForSimulationText(t, runtime, screen, "System RAM")
+	waitForSimulationText(t, runtime, screen, "total 65536M")
+
+	// Before opening any overlay, dashboard text is undimmed.
+	found, attrs := cellAttrsAt(t, runtime, screen, "System RAM")
+	if !found || attrs&tcell.AttrDim != 0 {
+		t.Fatalf("before overlay: System RAM found=%v attrs=%v, want undimmed", found, attrs)
+	}
+
+	// Open confirmation overlay over the top dashboard.
+	openResizeConfirmation(t, runtime, screen, keys)
+
+	// Underlying dashboard cells outside the centered dialog remain visible AND dimmed.
+	found, attrs = cellAttrsAt(t, runtime, screen, "System RAM")
+	if !found {
+		t.Fatalf("dashboard text 'System RAM' was blanked behind confirmation overlay:\n%s", simulationTextOnUI(t, runtime, screen))
+	}
+	if attrs&tcell.AttrDim == 0 {
+		t.Fatalf("dashboard text 'System RAM' behind confirmation overlay is not dimmed (attrs=%v)", attrs)
+	}
+	foundLegend, attrsLegend := cellAttrsAt(t, runtime, screen, "w pools")
+	if !foundLegend || attrsLegend&tcell.AttrDim == 0 {
+		t.Fatalf("bottom key legend behind confirmation overlay found=%v attrs=%v, want visible and dimmed", foundLegend, attrsLegend)
+	}
+
+	// Dialog's own title/body inside the centered box is NOT dimmed.
+	foundTitle, attrsTitle := cellAttrsAt(t, runtime, screen, "Confirm mutation")
+	if !foundTitle || attrsTitle&tcell.AttrDim != 0 {
+		t.Fatalf("dialog title found=%v attrs=%v, want visible and undimmed", foundTitle, attrsTitle)
+	}
+
+	// Closing with Esc returns front page to dashboard, restores table focus, and undims dashboard cells.
+	keys.press(t, specialKey(tcell.KeyEscape))
+	keys.barrier(t)
+	if front := frontPage(t, runtime); front != dashboardPage {
+		t.Fatalf("after Esc frontPage=%q, want %q", front, dashboardPage)
+	}
+	if !onUI(t, runtime, func() bool { return runtime.tables[viewTop].HasFocus() }) {
+		t.Fatal("after closing overlay, focus did not return to top table")
+	}
+	found, attrs = cellAttrsAt(t, runtime, screen, "System RAM")
+	if !found || attrs&tcell.AttrDim != 0 {
+		t.Fatalf("after Esc: System RAM found=%v attrs=%v, want undimmed", found, attrs)
+	}
+
+	// Command palette overlay (`:`) also keeps the dashboard visible and dimmed underneath.
+	keys.press(t, runeKey(':'))
+	waitForSimulationText(t, runtime, screen, "Command palette")
+	found, attrs = cellAttrsAt(t, runtime, screen, "System RAM")
+	if !found || attrs&tcell.AttrDim == 0 {
+		t.Fatalf("behind palette overlay: System RAM found=%v attrs=%v, want visible and dimmed", found, attrs)
+	}
+	keys.press(t, specialKey(tcell.KeyEscape))
+	keys.barrier(t)
+	if !onUI(t, runtime, func() bool { return runtime.tables[viewTop].HasFocus() }) {
+		t.Fatal("after closing palette, focus did not return to top table")
 	}
 }
