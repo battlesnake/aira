@@ -129,6 +129,19 @@ func TestResolveConfineDetachStatusNeverFabricatesAnOutcome(t *testing.T) {
 			wantReason: "unrecognised phase",
 		},
 		{
+			name:   "terminal record with phase finished is finished",
+			record: detachRecord(func(r *ConfineDetachRecord) { r.Phase = ConfineDetachPhaseFinished; r.Terminal = true; r.Exit = &exit7 }),
+			probe:  aliveProbe(false, true),
+			want:   ConfineDetachFinished,
+		},
+		{
+			name:       "non-terminal record claiming phase finished is outcome-unknown",
+			record:     detachRecord(func(r *ConfineDetachRecord) { r.Phase = ConfineDetachPhaseFinished; r.Terminal = false }),
+			probe:      aliveProbe(true, true),
+			want:       ConfineDetachOutcomeUnknown,
+			wantReason: "unrecognised phase",
+		},
+		{
 			name:       "empty phase is outcome-unknown",
 			record:     detachRecord(func(r *ConfineDetachRecord) { r.Phase = "" }),
 			probe:      aliveProbe(true, true),

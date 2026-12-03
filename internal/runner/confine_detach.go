@@ -70,12 +70,14 @@ const ConfineDetachSchema = 1
 // The observed lifecycle phases a detached supervisor writes into its record.
 // Each is written from a point where the fact is already established, never
 // inferred: `admitting` from the launch gate (every synchronous precondition has
-// passed), `running` from the proven-placement point. Nothing writes `running`
-// on the strength of the supervisor merely being alive.
+// passed), `running` from the proven-placement point, and `finished` when a
+// terminal outcome is recorded. Nothing writes `running` on the strength of the
+// supervisor merely being alive.
 const (
 	ConfineDetachPhaseStarting  = "starting"
 	ConfineDetachPhaseAdmitting = "admitting"
 	ConfineDetachPhaseRunning   = "running"
+	ConfineDetachPhaseFinished  = "finished"
 )
 
 // ConfineDetachRecord is the durable, session-independent answer to "what
@@ -183,6 +185,18 @@ type ConfineSupervisorProbe func(PIDIdentity) (alive bool, evaluated bool)
 //
 // covers: AIRA-22
 func classifyConfineDetachRecord(record ConfineDetachRecord, probe ConfineSupervisorProbe) ConfineDetachStatus {
+	return classifyConfineDetachRecordWithReread(record, probe, nil)
+}
+
+// classifyConfineDetachRecordWithReread applies the linearizable TOCTOU re-read
+// barrier when classifying a record from disk: because the supervisor atomically
+// renames record.json (with Terminal=true) and syncs its directory strictly
+// before exiting, a reader that observes !Terminal followed by !alive (or
+// !evaluated) re-reads that single scope's record.json ONCE and re-classifies
+// without re-probing. Every normal or panic-recovered exit therefore resolves
+// deterministically as finished, while a genuine SIGKILL/crash stays
+// outcome-unknown.
+func classifyConfineDetachRecordWithReread(record ConfineDetachRecord, probe ConfineSupervisorProbe, reread func() (ConfineDetachRecord, bool)) ConfineDetachStatus {
 	status := ConfineDetachStatus{Record: record}
 	if record.ReadError != "" {
 		status.State = ConfineDetachOutcomeUnknown
@@ -219,14 +233,21 @@ func classifyConfineDetachRecord(record ConfineDetachRecord, probe ConfineSuperv
 		return status
 	}
 	alive, evaluated := probe(record.Supervisor)
-	if !evaluated {
+	if !evaluated || !alive {
+		if reread != nil {
+			if fresh, ok := reread(); ok {
+				if fresh.ReadError != "" || fresh.Schema != ConfineDetachSchema || fresh.Terminal {
+					return classifyConfineDetachRecordWithReread(fresh, nil, nil)
+				}
+				status.Record = fresh
+			}
+		}
 		status.State = ConfineDetachOutcomeUnknown
-		status.Reason = fmt.Sprintf("the record is not terminal and supervisor pid %d could not be evaluated, so the job's outcome is unevaluated", record.Supervisor.PID)
-		return status
-	}
-	if !alive {
-		status.State = ConfineDetachOutcomeUnknown
-		status.Reason = fmt.Sprintf("the detached supervisor (pid %d) is gone and wrote no terminal record, so the job's outcome is unevaluated; see the captured output and supervisor log", record.Supervisor.PID)
+		if !evaluated {
+			status.Reason = fmt.Sprintf("the record is not terminal and supervisor pid %d could not be evaluated, so the job's outcome is unevaluated", status.Record.Supervisor.PID)
+		} else {
+			status.Reason = fmt.Sprintf("the detached supervisor (pid %d) is gone and wrote no terminal record, so the job's outcome is unevaluated; see the captured output and supervisor log", status.Record.Supervisor.PID)
+		}
 		return status
 	}
 	// Each live state names the LAST PHASE THE SUPERVISOR RECORDED, which is the
@@ -338,14 +359,7 @@ func ResolveConfineDetachStatus(records []ConfineDetachRecord, selector, callerO
 		matches = append(matches, record)
 	}
 	if len(matches) == 0 {
-		if foreign > 0 {
-			// Never suggest --owner here (AIRA-313): the remedy must not be "copy the
-			// other owner's identity", only "name the scope id" or "be the launcher".
-			return ConfineDetachStatus{}, fmt.Errorf(
-				"%s: selector %q matched no detached confine record for owner %q (%d matched other owners; name the scope id, or run this from the session, or with the AIRA_CONFINE_OWNER name, that launched it)",
-				CodeConfineNotFound, selector, callerOwner, foreign)
-		}
-		return ConfineDetachStatus{}, fmt.Errorf("%s: selector %q matched no detached confine record", CodeConfineNotFound, selector)
+		return ConfineDetachStatus{}, confineDetachNotFoundError(selector, callerOwner, foreign)
 	}
 	statuses := make([]ConfineDetachStatus, 0, len(matches))
 	for _, record := range matches {
@@ -353,14 +367,29 @@ func ResolveConfineDetachStatus(records []ConfineDetachRecord, selector, callerO
 	}
 	if len(statuses) > 1 {
 		sortConfineDetachStatuses(statuses)
-		described := make([]string, 0, len(statuses))
-		for _, status := range statuses {
-			described = append(described, fmt.Sprintf("%s (started %s, %s)", status.Record.ScopeID, status.Record.StartedAt, status.State))
-		}
-		return ConfineDetachStatus{}, fmt.Errorf("E_SELECTOR_AMBIGUOUS: selector %q matched %d detached confine records, newest first: %s",
-			selector, len(statuses), strings.Join(described, "; "))
+		return ConfineDetachStatus{}, confineDetachAmbiguousError(selector, statuses)
 	}
 	return statuses[0], nil
+}
+
+func confineDetachNotFoundError(selector, callerOwner string, foreign int) error {
+	if foreign > 0 {
+		// Never suggest --owner here (AIRA-313): the remedy must not be "copy the
+		// other owner's identity", only "name the scope id" or "be the launcher".
+		return fmt.Errorf(
+			"%s: selector %q matched no detached confine record for owner %q (%d matched other owners; name the scope id, or run this from the session, or with the AIRA_CONFINE_OWNER name, that launched it)",
+			CodeConfineNotFound, selector, callerOwner, foreign)
+	}
+	return fmt.Errorf("%s: selector %q matched no detached confine record", CodeConfineNotFound, selector)
+}
+
+func confineDetachAmbiguousError(selector string, statuses []ConfineDetachStatus) error {
+	described := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		described = append(described, fmt.Sprintf("%s (started %s, %s)", status.Record.ScopeID, status.Record.StartedAt, status.State))
+	}
+	return fmt.Errorf("E_SELECTOR_AMBIGUOUS: selector %q matched %d detached confine records, newest first: %s",
+		selector, len(statuses), strings.Join(described, "; "))
 }
 
 // FormatConfineDetachStatus is the single human projection. The captured-output

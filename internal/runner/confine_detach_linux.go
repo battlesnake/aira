@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -404,6 +405,92 @@ func ListConfineDetachRecords(root string) ([]ConfineDetachRecord, error) {
 	return records, nil
 }
 
+// confineSupervisorProbe is the liveness probe used by store-backed status
+// queries. A var so TOCTOU barrier tests can inject a probe without racing
+// real OS processes.
+var confineSupervisorProbe ConfineSupervisorProbe = confineSupervisorAlive
+
+const (
+	confineDetachPruneMarker   = ".last-prune"
+	confineDetachPruneInterval = time.Hour
+	confineDetachRetention     = 7 * 24 * time.Hour
+)
+
+type confineDetachCandidate struct {
+	scopeID string
+	name    string
+	owner   string
+	pid     int
+}
+
+func readConfineDetachScope(root, scopeID string) (ConfineDetachRecord, bool, error) {
+	name, pid, _, owner, ok := parseConfineScopeID(scopeID)
+	if !ok {
+		return ConfineDetachRecord{}, false, nil
+	}
+	if owner == "" {
+		owner = ConfineUnknownOwner
+	}
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ConfineDetachRecord{}, false, errors.New("no durable record directory is configured")
+	}
+	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return ConfineDetachRecord{}, false, nil
+		}
+		return ConfineDetachRecord{}, false, err
+	}
+	defer unix.Close(rootFD)
+	record, found := readConfineDetachScopeAt(rootFD, scopeID, name, owner, pid)
+	return record, found, nil
+}
+
+func readAndClassifyConfineDetachScope(root, scopeID string) (ConfineDetachStatus, bool, error) {
+	name, pid, _, owner, ok := parseConfineScopeID(scopeID)
+	if !ok {
+		return ConfineDetachStatus{}, false, nil
+	}
+	if owner == "" {
+		owner = ConfineUnknownOwner
+	}
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ConfineDetachStatus{}, false, errors.New("no durable record directory is configured")
+	}
+	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return ConfineDetachStatus{}, false, nil
+		}
+		return ConfineDetachStatus{}, false, err
+	}
+	defer unix.Close(rootFD)
+	record, found := readConfineDetachScopeAt(rootFD, scopeID, name, owner, pid)
+	if !found {
+		return ConfineDetachStatus{}, false, nil
+	}
+	return classifyConfineDetachRecordAt(rootFD, record, confineSupervisorProbe), true, nil
+}
+
+func readConfineDetachScopeAt(rootFD int, scopeID, name, owner string, pid int) (ConfineDetachRecord, bool) {
+	fallback := ConfineDetachRecord{
+		ScopeID: scopeID, Name: name, Owner: owner,
+		Supervisor: PIDIdentity{PID: pid},
+	}
+	dirFD, err := unix.Openat(rootFD, scopeID, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+			return ConfineDetachRecord{}, false
+		}
+		fallback.ReadError = err.Error()
+		return fallback, true
+	}
+	defer unix.Close(dirFD)
+	return readConfineDetachRecordFromDir(dirFD, fallback, scopeID, name, owner, pid), true
+}
+
 func readConfineDetachRecord(rootFD int, scopeID, name, owner string, pid int) ConfineDetachRecord {
 	// Identity comes from the DIRECTORY NAME, which is authoritative, so a
 	// record's selector fields stay usable even when its contents are not.
@@ -421,6 +508,10 @@ func readConfineDetachRecord(rootFD int, scopeID, name, owner string, pid int) C
 		return fallback
 	}
 	defer unix.Close(dirFD)
+	return readConfineDetachRecordFromDir(dirFD, fallback, scopeID, name, owner, pid)
+}
+
+func readConfineDetachRecordFromDir(dirFD int, fallback ConfineDetachRecord, scopeID, name, owner string, pid int) ConfineDetachRecord {
 	// O_NONBLOCK so a planted FIFO cannot block a status query forever; the
 	// regular-file check below then refuses it outright.
 	fd, err := unix.Openat(dirFD, confineDetachRecordName, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
@@ -469,6 +560,12 @@ func readConfineDetachRecord(rootFD int, scopeID, name, owner string, pid int) C
 	return record
 }
 
+func classifyConfineDetachRecordAt(rootFD int, record ConfineDetachRecord, probe ConfineSupervisorProbe) ConfineDetachStatus {
+	return classifyConfineDetachRecordWithReread(record, probe, func() (ConfineDetachRecord, bool) {
+		return readConfineDetachScopeAt(rootFD, record.ScopeID, record.Name, record.Owner, record.Supervisor.PID)
+	})
+}
+
 func confineDetachIdentityMismatch(record ConfineDetachRecord, scopeID, name, owner string, pid int) string {
 	switch {
 	case record.ScopeID != scopeID:
@@ -511,24 +608,205 @@ func confineSupervisorAlive(identity PIDIdentity) (bool, bool) {
 // ConfineDetachStatusFor answers `aira confine --status <selector>` against the
 // real store, with the real liveness probe.
 //
+// Exact canonical scope-ID selectors resolve in O(1) without scanning sibling
+// directories. Name/PID selectors pre-filter directory basenames via
+// parseConfineScopeID and only open record.json for matching candidates.
+//
 // covers: AIRA-22
 func ConfineDetachStatusFor(root, selector, callerOwner string) (ConfineDetachStatus, error) {
-	records, err := ListConfineDetachRecords(root)
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ConfineDetachStatus{}, fmt.Errorf("%s: no durable record directory is configured", CodeConfineOutcomeUnknown)
+	}
+	selector = strings.TrimSpace(selector)
+	if selector == "" {
+		return ConfineDetachStatus{}, fmt.Errorf("%s: a confine status selector is required", CodeConfineNotFound)
+	}
+	if validConfineScopeID(selector) {
+		status, found, err := readAndClassifyConfineDetachScope(root, selector)
+		if err != nil {
+			return ConfineDetachStatus{}, fmt.Errorf("%s: %w", CodeConfineOutcomeUnknown, err)
+		}
+		if found {
+			return status, nil
+		}
+		return ConfineDetachStatus{}, confineDetachNotFoundError(selector, callerOwner, 0)
+	}
+	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return ConfineDetachStatus{}, confineDetachNotFoundError(selector, callerOwner, 0)
+		}
+		return ConfineDetachStatus{}, fmt.Errorf("%s: %w", CodeConfineOutcomeUnknown, err)
+	}
+	rootDir := os.NewFile(uintptr(rootFD), root)
+	if rootDir == nil {
+		_ = unix.Close(rootFD)
+		return ConfineDetachStatus{}, fmt.Errorf("%s: open record directory", CodeConfineOutcomeUnknown)
+	}
+	defer rootDir.Close()
+	entries, err := rootDir.ReadDir(-1)
 	if err != nil {
 		return ConfineDetachStatus{}, fmt.Errorf("%s: %w", CodeConfineOutcomeUnknown, err)
 	}
-	return ResolveConfineDetachStatus(records, selector, callerOwner, confineSupervisorAlive)
+	trimmedCaller := strings.TrimSpace(callerOwner)
+	var candidates []confineDetachCandidate
+	foreign := 0
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		scopeID := entry.Name()
+		name, pid, _, owner, ok := parseConfineScopeID(scopeID)
+		if !ok {
+			continue
+		}
+		if owner == "" {
+			owner = ConfineUnknownOwner
+		}
+		if selector != name && !(pid > 0 && selector == strconv.Itoa(pid)) {
+			continue
+		}
+		if strings.TrimSpace(owner) != trimmedCaller {
+			foreign++
+			continue
+		}
+		candidates = append(candidates, confineDetachCandidate{scopeID: scopeID, name: name, owner: owner, pid: pid})
+	}
+	if len(candidates) == 0 {
+		return ConfineDetachStatus{}, confineDetachNotFoundError(selector, callerOwner, foreign)
+	}
+	fd := int(rootDir.Fd())
+	statuses := make([]ConfineDetachStatus, 0, len(candidates))
+	for _, c := range candidates {
+		record := readConfineDetachRecord(fd, c.scopeID, c.name, c.owner, c.pid)
+		statuses = append(statuses, classifyConfineDetachRecordAt(fd, record, confineSupervisorProbe))
+	}
+	if len(statuses) > 1 {
+		sortConfineDetachStatuses(statuses)
+		return ConfineDetachStatus{}, confineDetachAmbiguousError(selector, statuses)
+	}
+	return statuses[0], nil
 }
 
-// ConfineDetachStatusList answers `aira confine --status` with no selector.
+// ConfineDetachStatusList answers `aira confine --status` with no selector,
+// pre-filtering directory basenames by owner before opening any record.json.
 //
 // covers: AIRA-22
 func ConfineDetachStatusList(root, callerOwner string) ([]ConfineDetachStatus, error) {
-	records, err := ListConfineDetachRecords(root)
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return nil, fmt.Errorf("%s: no durable record directory is configured", CodeConfineOutcomeUnknown)
+	}
+	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return []ConfineDetachStatus{}, nil
+		}
+		return nil, fmt.Errorf("%s: %w", CodeConfineOutcomeUnknown, err)
+	}
+	rootDir := os.NewFile(uintptr(rootFD), root)
+	if rootDir == nil {
+		_ = unix.Close(rootFD)
+		return nil, fmt.Errorf("%s: open record directory", CodeConfineOutcomeUnknown)
+	}
+	defer rootDir.Close()
+	entries, err := rootDir.ReadDir(-1)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", CodeConfineOutcomeUnknown, err)
 	}
-	return ListConfineDetachStatuses(records, callerOwner, confineSupervisorAlive), nil
+	trimmedCaller := strings.TrimSpace(callerOwner)
+	fd := int(rootDir.Fd())
+	out := make([]ConfineDetachStatus, 0)
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		scopeID := entry.Name()
+		name, pid, _, owner, ok := parseConfineScopeID(scopeID)
+		if !ok {
+			continue
+		}
+		if owner == "" {
+			owner = ConfineUnknownOwner
+		}
+		if strings.TrimSpace(owner) != trimmedCaller {
+			continue
+		}
+		record := readConfineDetachRecord(fd, scopeID, name, owner, pid)
+		out = append(out, classifyConfineDetachRecordAt(fd, record, confineSupervisorProbe))
+	}
+	sortConfineDetachStatuses(out)
+	return out, nil
+}
+
+// pruneConfineDetachStore performs a best-effort, rate-limited retention sweep
+// over root, removing only terminal record directories whose EndedAt is older
+// than maxAge. Entries whose basename launch stamp is newer than maxAge are
+// skipped without opening any file, and non-terminal or recently finished jobs
+// are never deleted.
+func pruneConfineDetachStore(root string, now time.Time, maxAge, interval time.Duration) {
+	root = strings.TrimSpace(root)
+	if root == "" || maxAge <= 0 {
+		return
+	}
+	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return
+	}
+	rootDir := os.NewFile(uintptr(rootFD), root)
+	if rootDir == nil {
+		_ = unix.Close(rootFD)
+		return
+	}
+	defer rootDir.Close()
+	fd := int(rootDir.Fd())
+	if interval > 0 {
+		var st unix.Stat_t
+		if err := unix.Fstatat(fd, confineDetachPruneMarker, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+			lastPrune := time.Unix(st.Mtim.Sec, st.Mtim.Nsec)
+			if !lastPrune.After(now) && now.Sub(lastPrune) < interval {
+				return
+			}
+		} else if !errors.Is(err, unix.ENOENT) {
+			return
+		}
+	}
+	markerFD, err := unix.Openat(fd, confineDetachPruneMarker, unix.O_WRONLY|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return
+	}
+	_ = unix.Close(markerFD)
+	ts := unix.NsecToTimespec(now.UnixNano())
+	_ = unix.UtimesNanoAt(fd, confineDetachPruneMarker, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
+
+	entries, err := rootDir.ReadDir(-1)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-maxAge)
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		scopeID := entry.Name()
+		name, pid, stamp, owner, ok := parseConfineScopeID(scopeID)
+		if !ok || !time.Unix(0, stamp).Before(cutoff) {
+			continue
+		}
+		if owner == "" {
+			owner = ConfineUnknownOwner
+		}
+		record, found := readConfineDetachScopeAt(fd, scopeID, name, owner, pid)
+		if !found || record.ReadError != "" || !record.Terminal {
+			continue
+		}
+		endedAt, parseErr := time.Parse(time.RFC3339Nano, record.EndedAt)
+		if parseErr != nil || !endedAt.Before(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(root, scopeID))
+	}
 }
 
 // SuperviseConfineDetached is the body of the hidden `__confine-supervise` verb:
@@ -616,6 +894,7 @@ func SuperviseConfineDetached(ctx context.Context, controlPath string, readyFD, 
 		if terminalWritten {
 			return
 		}
+		record.Phase = ConfineDetachPhaseFinished
 		record.Terminal, record.EndedAt = true, nowString(nil)
 		if code != "" {
 			record.ErrorCode = code
@@ -775,6 +1054,9 @@ func SuperviseConfineDetached(ctx context.Context, controlPath string, readyFD, 
 			cause = errors.New("the confined job ended before the launch gate was reached")
 		}
 		_ = announce.send(confineDetachReady{Code: code, Error: cause.Error()})
+	}
+	if terminalWritten {
+		pruneConfineDetachStore(request.DetachStateDir, time.Now(), confineDetachRetention, confineDetachPruneInterval)
 	}
 	if confineErr != nil {
 		return confineErr
