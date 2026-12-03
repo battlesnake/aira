@@ -12,7 +12,14 @@ import pytest
 import aitest.protocol as protocol_module
 import aitest.supervisor as supervisor_module
 import aitest.worker as worker_module
-from aitest.admit import BrokerLease, WorkerAdmitBroker, WorkerAdmitDenied, WorkerAdmitUnavailable
+from aitest.admit import (
+    BrokerLease,
+    WorkerAdmitBroker,
+    WorkerAdmitContractViolation,
+    WorkerAdmitDenied,
+    WorkerAdmitUnavailable,
+    spawn_legacy_admit_relay,
+)
 from aitest.queue import _DEFAULT_BATCH_MAX_TESTS, _resolve_batch_cap
 from aitest.supervisor import Supervisor
 from aitest.test_supervisor import _write_stub
@@ -401,3 +408,228 @@ def test_await_placement_ack_emfile_cleans_up_pid_fds_and_lease(monkeypatch):
     with pytest.raises(OSError):
         sup._await_placement_ack(4242, {"scope": "/slice/.aira-w1"}, lease, {}, 10, 11)
     assert cleaned == [(4242, (10, 11), lease, "/slice/.aira-w1", True)]
+
+
+def test_parent_scope_id_shim_sentinel_snapshot_and_outer_scope_fallback(monkeypatch):
+    """WP-3: _parent_scope_id checks shim sentinel first, then live/snapshotted
+    AIRA_CONFINE_SCOPE_ID, then .aira-CONFINE-* outer_scope basename fallback."""
+    # 1. Shim sentinel wins even if ambient AIRA_CONFINE_SCOPE_ID is set in env or snapshot.
+    monkeypatch.setenv("AIRA_CONFINE_SCOPE_ID", "CONFINE-ambient-live-1")
+    sup_shim = Supervisor(initial_env={"AIRA_CONFINE_SCOPE_ID": "CONFINE-ambient-snap-1"})
+    sup_shim.outer_scope = "ci-shim"
+    assert sup_shim._parent_scope_id() == "ci-shim"
+
+    # 2. Live os.environ wins over snapshot when non-shim.
+    sup_live = Supervisor(initial_env={"AIRA_CONFINE_SCOPE_ID": "CONFINE-snap-1"})
+    sup_live.outer_scope = "/sys/fs/cgroup/user.slice/.aira-CONFINE-outer-1"
+    assert sup_live._parent_scope_id() == "CONFINE-ambient-live-1"
+
+    # 3. When live os.environ is scrubbed, falls back to initial_env snapshot.
+    monkeypatch.delenv("AIRA_CONFINE_SCOPE_ID", raising=False)
+    assert sup_live._parent_scope_id() == "CONFINE-snap-1"
+
+    # 4. When both live env and snapshot lack AIRA_CONFINE_SCOPE_ID, parses .aira-CONFINE-* basename.
+    sup_fb = Supervisor()
+    sup_fb.outer_scope = "/sys/fs/cgroup/user.slice/.aira-CONFINE-suite-42-1/"
+    assert sup_fb._parent_scope_id() == "CONFINE-suite-42-1"
+
+    # 5. Non-.aira-CONFINE-* outer_scope (e.g. unit-test mock dir) returns empty string.
+    sup_mock = Supervisor()
+    sup_mock.outer_scope = "/tmp/pytest-unit/outer"
+    assert sup_mock._parent_scope_id() == ""
+
+
+def test_conftest_scrubbing_aira_env_preserves_broker_and_telemetry_via_snapshot(tmp_path, monkeypatch, pytester):
+    """WP-3 (RANT-208..217): when a repo's conftest.py deletes AIRA_CONFINE_SCOPE_ID
+    and AIRA_AITEST_* at import time (like fastest-ee scrub_product_env), aitest's
+    pre-conftest snapshot preserves every launch coordinate for broker, telemetry,
+    and measurement output."""
+    outer = tmp_path / ".aira-CONFINE-suite-999-1"
+    outer.mkdir()
+    measure_dir = tmp_path / "measure"
+    broker_log = tmp_path / "broker.jsonl"
+    report_log = tmp_path / "report.jsonl"
+
+    fake_aira = _write_stub(tmp_path / "fake-aira-scrub", f"""
+import json, os, sys
+broker_log = {str(broker_log)!r}
+report_log = {str(report_log)!r}
+outer = {str(outer)!r}
+if len(sys.argv) >= 2 and sys.argv[1] == "confine-report":
+    with open(report_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(sys.argv[1:]) + "\\n")
+    sys.exit(0)
+if len(sys.argv) < 2 or sys.argv[1] != "worker-admit-broker":
+    sys.exit(2)
+sys.stdout.write(json.dumps({{"op": "ready", "version": 1}}) + "\\n")
+sys.stdout.flush()
+seq = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    with open(broker_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(req) + "\\n")
+    op, rid = req.get("op"), req.get("id", "")
+    if op in ("probe", "claim") and not req.get("parent_scope_id"):
+        resp = {{"id": rid, "op": op, "state": "argument-invalid", "class": "request-invalid",
+                 "reason": "arguments-invalid", "detail": "job_id, outer_scope, and parent_scope_id are required"}}
+    elif op == "probe":
+        resp = {{"id": rid, "op": "probe", "state": "denied", "class": "contended", "reason": "snapshot",
+                 "available_bytes": 2 * (1 << 30), "available_cpu": 4}}
+    elif op == "claim":
+        seq += 1
+        scope = os.path.join(outer, "worker-scope-%d" % seq)
+        os.makedirs(scope, exist_ok=True)
+        resp = {{"id": rid, "op": "claim", "lease_id": "lease-%d" % seq, "state": "granted", "class": "granted",
+                 "containment": "enforced", "worker_id": str(seq), "scope_path": scope,
+                 "memory_max": int(req.get("estimated_bytes", 1 << 20))}}
+    elif op == "release":
+        resp = {{"id": rid, "op": "release", "ok": True, "released": True}}
+    elif op == "shutdown":
+        resp = {{"id": rid, "op": "shutdown", "ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+        break
+    else:
+        resp = {{"id": rid, "op": op, "ok": True}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""")
+
+    env_vars = {
+        "AIRA_CONFINE_SCOPE_ID": "CONFINE-suite-999-1",
+        "AIRA_AITEST_OUTER_SCOPE": str(outer),
+        "AIRA_AITEST_ADMISSION": "cgroup-sub-scope",
+        "AIRA_AITEST_WORKER_ADMIT_CMD": fake_aira,
+        "AIRA_AITEST_WORKER_ADMIT_BROKER": "1",
+        "AIRA_AITEST_WORKER_OVERHEAD_BYTES": "128M",
+        "AIRA_AITEST_ESTIMATED_BYTES": "128M",
+        "AIRA_AITEST_REPO": "scrub-test-repo",
+        "AIRA_AITEST_MEASURE_DIR": str(measure_dir),
+        "AIRA_AITEST_BATCH_MAX_TESTS": "1",
+    }
+    for k, v in env_vars.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(worker_module, "place_self", lambda _scope: None)
+
+    pytester.makeconftest("""
+import os
+for k in list(os.environ):
+    if k.startswith(("AIRA_CONFINE_", "AIRA_AITEST_")):
+        os.environ.pop(k, None)
+""")
+    pytester.makepyfile("""
+def test_alpha():
+    assert True
+
+def test_beta():
+    assert True
+""")
+
+    result = pytester.runpytest("-p", "aitest", "--aitest-workers=2")
+    assert result.ret == 0, result.stdout.str() + "\n" + result.stderr.str()
+
+    # Broker received the snapshotted parent_scope_id and outer_scope despite scrubbing.
+    ops = [json.loads(line) for line in broker_log.read_text().splitlines()]
+    admit_ops = [o for o in ops if o["op"] in ("probe", "claim")]
+    assert admit_ops, "expected probe/claim requests through broker"
+    for op in admit_ops:
+        assert op["parent_scope_id"] == "CONFINE-suite-999-1"
+        assert op["outer_scope"] == str(outer)
+
+    # Telemetry confine-report still ran with snapshotted command & repo.
+    reports = [json.loads(line) for line in report_log.read_text().splitlines()]
+    assert reports, "expected confine-report invocation via snapshotted command"
+    assert "--repo" in reports[0] and "scrub-test-repo" in reports[0]
+
+    # Measurement report and trace still emitted to snapshotted measure_dir.
+    assert list(measure_dir.glob("pool-report-*.json")), "expected pool-report json in snapshotted measure_dir"
+    assert list(measure_dir.glob("aitest-trace-*.json")), "expected aitest-trace json in snapshotted measure_dir"
+
+
+def test_conftest_scrubbing_aira_env_preserves_legacy_relay_via_snapshot(tmp_path, monkeypatch, pytester):
+    """WP-3: legacy worker-admit relay path also receives snapshotted command and
+    parent_scope_id when conftest.py deletes AIRA_* env vars."""
+    outer = tmp_path / "outer-legacy"
+    outer.mkdir()
+    seen_log = tmp_path / "legacy-seen.jsonl"
+
+    legacy_cmd = _write_stub(tmp_path / "fake-legacy-aira", f"""
+import json, os, sys
+if len(sys.argv) >= 2 and sys.argv[1] == "confine-report":
+    sys.exit(0)
+outer = {str(outer)!r}
+argv = sys.argv
+parent = argv[argv.index("--parent-scope-id") + 1] if "--parent-scope-id" in argv else ""
+with open({str(seen_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"parent": parent, "probe": "--max-wait" in argv}}) + "\\n")
+if "--max-wait" in argv:
+    print("aira-worker-admit state=denied class=contended reason=snapshot available_bytes=2147483648 available_cpu=2")
+    sys.stdout.flush()
+    sys.exit(0)
+scope = os.path.join(outer, "worker-legacy-%d" % os.getpid())
+os.makedirs(scope, exist_ok=True)
+print("aira-worker-admit state=granted class=granted containment=enforced scope=%s worker_id=%d memory_max=134217728" % (scope, os.getpid()))
+sys.stdout.flush()
+sys.stdin.buffer.read()
+""")
+
+    monkeypatch.setenv("AIRA_CONFINE_SCOPE_ID", "CONFINE-legacy-777-1")
+    monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
+    monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
+    monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", legacy_cmd)
+    monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_BROKER", "0")
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
+    monkeypatch.setattr(worker_module, "place_self", lambda _scope: None)
+
+    pytester.makeconftest("""
+import os
+for k in list(os.environ):
+    if k.startswith(("AIRA_CONFINE_", "AIRA_AITEST_")):
+        os.environ.pop(k, None)
+""")
+    pytester.makepyfile("def test_legacy_ok(): assert True\n")
+
+    result = pytester.runpytest("-p", "aitest", "--aitest-workers=1")
+    assert result.ret == 0, result.stdout.str() + "\n" + result.stderr.str()
+    seen = [json.loads(line) for line in seen_log.read_text().splitlines()]
+    assert seen and all(entry["parent"] == "CONFINE-legacy-777-1" for entry in seen), seen
+
+
+@pytest.mark.parametrize("broker_flag", ["1", "0"])
+def test_proc_self_exe_admit_cmd_fails_closed_instead_of_running_unconfined(tmp_path, monkeypatch, pytester, capsys, broker_flag):
+    """WP-5 (RANT-147/149/185): AIRA_AITEST_WORKER_ADMIT_CMD=/proc/self/exe must
+    raise WorkerAdmitContractViolation and mark all tests unevaluated rather than
+    exec'ing Python or silently falling open to unconfined execution."""
+    # Direct unit guards on both broker and legacy relay entrypoints.
+    with pytest.raises(WorkerAdmitContractViolation, match="/proc/self/exe"):
+        WorkerAdmitBroker("/proc/self/exe").ensure_started()
+    with pytest.raises(WorkerAdmitContractViolation, match="/proc/self/exe"):
+        WorkerAdmitBroker("  /proc/self/exe  ").ensure_started()
+    with pytest.raises(WorkerAdmitContractViolation, match="/proc/self/exe"):
+        spawn_legacy_admit_relay("/outer", "CONFINE-1", 1 << 20, 1, False, command="/proc/self/exe")
+
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    monkeypatch.setenv("AIRA_AITEST_OUTER_SCOPE", str(outer))
+    monkeypatch.setenv("AIRA_AITEST_ADMISSION", "cgroup-sub-scope")
+    monkeypatch.setenv("AIRA_CONFINE_SCOPE_ID", "CONFINE-proc-self-1")
+    monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_CMD", "/proc/self/exe")
+    monkeypatch.setenv("AIRA_AITEST_WORKER_ADMIT_BROKER", broker_flag)
+    monkeypatch.setenv("AIRA_AITEST_BATCH_MAX_TESTS", "1")
+
+    items = pytester.getitems("""
+        def test_one(): assert True
+        def test_two(): assert True
+    """)
+    sup = Supervisor()
+    sup.collect(items)
+    results = sup.run(estimated_bytes=128 << 20, worker_count=2)
+
+    assert results == {item.nodeid: "unevaluated" for item in items}, results
+    assert sup.daemon_available is True, "must fail closed (unevaluated), never fall open to unconfined"
+    err = capsys.readouterr().err
+    assert "/proc/self/exe" in err
+    assert "unevaluated" in err

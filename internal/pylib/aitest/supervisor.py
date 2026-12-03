@@ -20,14 +20,14 @@ from aitest.protocol import (
     _now_wall_us, _read_scope_stats, _reap_child, _scope_oom_group_killed, _split_dispatch_wait,
     _terminate_process, drain_available_lines as _drain_available_lines, read_line_fd,
 )
-from aitest.queue import _BATCH_ENV, _ReadyQueue, _cut_chunks, _resolve_batch_cap
+from aitest.queue import _BATCH_ENV, _DEFAULT_BATCH_MAX_TESTS, _ReadyQueue, _cut_chunks, _resolve_batch_cap
 from aitest.telemetry import (
     build_worker_trace_events, emit_measurement_report, emit_worker_trace,
     format_pool_summary, observe_worker_retirement, pool_summary_fields, report_pool_usage,
 )
 from aitest.worker import (
-    _CHUNK_LINE_PREFIX, _EVENT_LINE_PREFIX, _RECYCLE_SUFFIX,
-    _ensure_measure_dir, _exit_child, _untag_tuples, fork_worker, run_worker_loop,
+    _CHUNK_LINE_PREFIX, _DEFAULT_MAX_TESTS, _EVENT_LINE_PREFIX, _RECYCLE_SUFFIX,
+    _ensure_measure_dir, _exit_child, _untag_tuples, _warn_invalid_env, fork_worker, run_worker_loop,
 )
 
 
@@ -44,12 +44,13 @@ class Supervisor:
 
     _PLACED_LINE = "__placed__"
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, initial_env=None):
         self.config = config
+        self._initial_env = dict(initial_env) if initial_env else {}
         self._replayed_nodeids, self._unevaluated_reasons = set(), {}
         self.queue, self.attempts, self.results = [], {}, {}
         self.outer_scope, self.admission_mode, self.daemon_available = None, _ADMISSION_SUB_SCOPE, True
-        self.max_workers_fallback = max(1, int(os.environ.get("AIRA_AITEST_MAX_WORKERS_FALLBACK", "1")))
+        self.max_workers_fallback = max(1, int(self._env("AIRA_AITEST_MAX_WORKERS_FALLBACK", "1")))
         self._fallback_warned = self._admission_terminal_warned = self._cpu_slots_warned = self._swap_cap_warned = False
         self._pidfd_warned, self.items_by_nodeid, self.aira_mem_bytes = set(), {}, {}
         self._worker_overhead_origin = "default"
@@ -71,18 +72,78 @@ class Supervisor:
         self._run_start_wall_us = self._run_end_wall_us = self._run_cpu_s = None
         self._last_growth_probe, self._broker = 0.0, None
 
+    def _env(self, key, default=""):
+        val = os.environ.get(key)
+        return val if val is not None else self._initial_env.get(key, default)
+
+    def _env_bytes(self, name, default):
+        if name in os.environ:
+            return _env_bytes(name, default)
+        raw = self._initial_env.get(name, "")
+        if not raw.strip():
+            return default
+        from aitest import _parse_estimated_bytes
+        val, ok = _parse_estimated_bytes(raw)
+        if not ok:
+            sys.stderr.write("aira aitest: %s=%r is not a valid size; using the %d-byte default (K/M/G/T are powers of 1024)\n" % (name, raw, default))
+            return default
+        return val
+
+    def _env_seconds(self, name, default):
+        if name in os.environ:
+            return _env_seconds(name, default)
+        raw = self._initial_env.get(name, "")
+        if not raw:
+            return default
+        try:
+            val = float(raw)
+        except ValueError:
+            sys.stderr.write("aira aitest: %s has invalid value %r; using default %r\n" % (name, raw, default))
+            return default
+        if val <= 0:
+            sys.stderr.write("aira aitest: %s must be positive (got %r); using default %r\n" % (name, raw, default))
+            return default
+        return val
+
+    def _resolve_batch_cap(self):
+        raw = self._env(_BATCH_ENV, None)
+        if raw is None and "AIRA_AITEST_WORKER_MAX_TESTS" not in self._initial_env:
+            return _resolve_batch_cap()
+        if raw is None:
+            cap = _DEFAULT_BATCH_MAX_TESTS
+        else:
+            try:
+                cap = int(raw)
+            except ValueError:
+                cap = 0
+            if cap < 1:
+                _warn_invalid_env(_BATCH_ENV, raw, 1)
+                return 1
+        if cap == 1:
+            return 1
+        max_raw = self._env("AIRA_AITEST_WORKER_MAX_TESTS", None)
+        if max_raw is None:
+            max_tests = _DEFAULT_MAX_TESTS
+        else:
+            try:
+                max_tests = int(max_raw)
+            except ValueError:
+                _warn_invalid_env("AIRA_AITEST_WORKER_MAX_TESTS", max_raw, _DEFAULT_MAX_TESTS)
+                max_tests = _DEFAULT_MAX_TESTS
+        return min(cap, max(1, max_tests))
+
     def _resolve_worker_overhead_bytes(self):
-        raw = os.environ.get("AIRA_AITEST_WORKER_OVERHEAD_BYTES", "")
+        raw = self._env("AIRA_AITEST_WORKER_OVERHEAD_BYTES", "")
         if raw.strip():
-            val = _env_bytes("AIRA_AITEST_WORKER_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
+            val = self._env_bytes("AIRA_AITEST_WORKER_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
             if val <= 0:
                 sys.stderr.write("aira aitest: AIRA_AITEST_WORKER_OVERHEAD_BYTES=%r is not a positive size; using the %d-byte default\n" % (raw, _DEFAULT_WORKER_OVERHEAD_BYTES))
                 self._worker_overhead_origin = "default"
                 return _DEFAULT_WORKER_OVERHEAD_BYTES
             self._worker_overhead_origin = "set"
             return val
-        if os.environ.get("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", "").strip():
-            learned = _env_bytes("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
+        if self._env("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", "").strip():
+            learned = self._env_bytes("AIRA_AITEST_LEARNED_OVERHEAD_BYTES", _DEFAULT_WORKER_OVERHEAD_BYTES)
             if learned > 0:
                 self._worker_overhead_origin = "learned"
                 return learned
@@ -114,9 +175,9 @@ class Supervisor:
         return (None, 0, _DEFAULT_CPU_CORES) if best is None else (best, best_need, self._cpu_need_for(best))
 
     def bootstrap(self):
-        self.outer_scope = os.environ.get("AIRA_AITEST_OUTER_SCOPE", "").strip()
+        self.outer_scope = self._env("AIRA_AITEST_OUTER_SCOPE", "").strip()
         if not self.outer_scope: return self._disable_daemon("AIRA_AITEST_OUTER_SCOPE is unset")
-        admission = os.environ.get("AIRA_AITEST_ADMISSION", "").strip()
+        admission = self._env("AIRA_AITEST_ADMISSION", "").strip()
         if admission not in _ADMISSION_GRADES:
             return self._disable_daemon("AIRA_AITEST_ADMISSION is %r, which is not in this supervisor's catalogue (launcher and supervisor are out of lockstep)" % (admission,))
         self.admission_mode = admission
@@ -140,8 +201,8 @@ class Supervisor:
 
     def collect(self, items):
         self.items_by_nodeid = {item.nodeid: item for item in items}
-        from aitest import _aira_cpu_cores_for_item, _aira_failfast_for_item, _aira_mem_bytes_for_item, _aira_time_for_item
-        default_bytes = _env_bytes("AIRA_AITEST_DEFAULT_BYTES", _DEFAULT_ANNOTATION_BYTES)
+        from aitest import _aira_cpu_cores_for_item, _aira_failfast_for_item, _aira_mem_bytes_for_item, _aira_time_for_item, _resolve_worker_count
+        default_bytes = self._env_bytes("AIRA_AITEST_DEFAULT_BYTES", _DEFAULT_ANNOTATION_BYTES)
         mem_map, annotated, res_need, cpu_need, time_cost, failfast = {}, set(), {}, {}, {}, set()
         for item in items:
             nid = item.nodeid
@@ -155,13 +216,18 @@ class Supervisor:
             mem_map[nid], res_need[nid], cpu_need[nid], time_cost[nid] = val, self._worker_overhead_bytes + (val if is_ann else 0), cval, tval
             if _aira_failfast_for_item(item): failfast.add(nid)
         self.aira_mem_bytes, self._annotated = mem_map, annotated
-        cap = _resolve_batch_cap()
-        if _BATCH_ENV not in os.environ and cap > 1 and self.config is not None and items:
+        cap = self._resolve_batch_cap()
+        if self._env(_BATCH_ENV, None) is None and cap > 1 and self.config is not None and items:
             try:
                 wopt = self.config.getoption("aitest_workers", default=None)
             except Exception:
                 wopt = None
-            workers = (os.cpu_count() or 1) if wopt == "auto" else (int(wopt) if isinstance(wopt, (int, str)) and str(wopt).isdigit() else 0)
+            workers = 0
+            if wopt is not None:
+                try:
+                    workers = _resolve_worker_count(str(wopt))
+                except Exception:
+                    workers = 0
             if workers > 1:
                 cap = min(cap, max(1, len(items) // workers))
         self._batch_cap, self._chunks, self._chunk_lengths_cut = cap, {}, collections.Counter()
@@ -195,24 +261,31 @@ class Supervisor:
         return True
 
     def _parent_scope_id(self):
-        sid = os.environ.get("AIRA_CONFINE_SCOPE_ID", "").strip()
-        return _OUTER_SCOPE_SHIM_SENTINEL if (not sid and self.outer_scope == _OUTER_SCOPE_SHIM_SENTINEL) else sid
+        if self.outer_scope == _OUTER_SCOPE_SHIM_SENTINEL:
+            return _OUTER_SCOPE_SHIM_SENTINEL
+        sid = self._env("AIRA_CONFINE_SCOPE_ID", "").strip()
+        if sid:
+            return sid
+        base = os.path.basename((self.outer_scope or "").rstrip("/"))
+        if base.startswith(".aira-CONFINE-"):
+            return base[len(".aira-"):]
+        return ""
 
     def _get_broker(self):
-        if os.environ.get("AIRA_AITEST_WORKER_ADMIT_BROKER", "").strip() != "1": return None
+        if self._env("AIRA_AITEST_WORKER_ADMIT_BROKER", "").strip() != "1": return None
         if type(self)._spawn_admit_relay is not Supervisor._spawn_admit_relay or "_spawn_admit_relay" in self.__dict__: return None
-        cmd = os.environ.get("AIRA_AITEST_WORKER_ADMIT_CMD", "")
+        cmd = self._env("AIRA_AITEST_WORKER_ADMIT_CMD", "")
         if not cmd: return None
-        if self._broker is None: self._broker = WorkerAdmitBroker(cmd)
+        if self._broker is None: self._broker = WorkerAdmitBroker(cmd, env_getter=self._env)
         return self._broker if self._broker.ensure_started() else None
 
     def _spawn_admit_relay(self, estimated_bytes, estimated_cpu, probe):
-        return spawn_legacy_admit_relay(self.outer_scope, self._parent_scope_id(), estimated_bytes, estimated_cpu, probe)
+        return spawn_legacy_admit_relay(self.outer_scope, self._parent_scope_id(), estimated_bytes, estimated_cpu, probe, command=self._env("AIRA_AITEST_WORKER_ADMIT_CMD", ""))
 
     def _read_admit_outcome(self, process, blocking):
         fd = process.stdout.fileno()
-        if blocking: return read_line_fd(fd, warn_every=_env_seconds("AIRA_AITEST_ADMIT_WARN_EVERY", _ADMIT_BLOCKING_WARN_SECONDS))
-        return read_line_fd(fd, timeout=_env_seconds("AIRA_AITEST_ADMIT_READ_GRACE", _ADMIT_READ_GRACE_SECONDS))
+        if blocking: return read_line_fd(fd, warn_every=self._env_seconds("AIRA_AITEST_ADMIT_WARN_EVERY", _ADMIT_BLOCKING_WARN_SECONDS))
+        return read_line_fd(fd, timeout=self._env_seconds("AIRA_AITEST_ADMIT_READ_GRACE", _ADMIT_READ_GRACE_SECONDS))
 
     def acquire_worker(self, estimated_bytes, estimated_cpu=_DEFAULT_CPU_CORES, blocking=True):
         """Acquire one worker admission lease via broker when available, else legacy relay."""
@@ -376,7 +449,7 @@ class Supervisor:
 
     def _await_placement_ack(self, pid, grant, admit_handle, state, result_read, dispatch_write):
         try:
-            ack, timed_out = read_line_fd(result_read, state=state, timeout=_env_seconds("AIRA_AITEST_PLACEMENT_ACK_TIMEOUT", _PLACEMENT_ACK_TIMEOUT_SECONDS))
+            ack, timed_out = read_line_fd(result_read, state=state, timeout=self._env_seconds("AIRA_AITEST_PLACEMENT_ACK_TIMEOUT", _PLACEMENT_ACK_TIMEOUT_SECONDS))
         except BaseException:
             self._cleanup_failed_fork(pid, (result_read, dispatch_write), admit_handle, grant["scope"], kill=True)
             raise
@@ -470,14 +543,14 @@ class Supervisor:
                 state["pidfd"] = None
                 _close_fd(pidfd)
                 return self._finalize_retired_worker(pid, state, rusage)
-            self._retiring[pid] = {"pidfd": pidfd, "killed": False, "state": state, "deadline": time.monotonic() + _env_seconds("AIRA_AITEST_REAP_TIMEOUT", _REAP_TIMEOUT_SECONDS)}
+            self._retiring[pid] = {"pidfd": pidfd, "killed": False, "state": state, "deadline": time.monotonic() + self._env_seconds("AIRA_AITEST_REAP_TIMEOUT", _REAP_TIMEOUT_SECONDS)}
             return
         state["pidfd"] = None
         _close_fd(pidfd)
         self._finalize_retired_worker(pid, state, _reap_child(pid))
 
     def _service_retiring(self, ready_pids=None):
-        now, timeout = time.monotonic(), _env_seconds("AIRA_AITEST_REAP_TIMEOUT", _REAP_TIMEOUT_SECONDS)
+        now, timeout = time.monotonic(), self._env_seconds("AIRA_AITEST_REAP_TIMEOUT", _REAP_TIMEOUT_SECONDS)
         for pid, entry in list(self._retiring.items()):
             if ready_pids is not None and pid not in ready_pids and now < entry["deadline"]: continue
             done, rusage = _try_wait4_now(pid)
@@ -510,7 +583,7 @@ class Supervisor:
     def _observe_worker_usage(self, grant): observe_worker_retirement(self, 0, {"grant": grant}, None)
     def _record_worker_trace(self, grant, state, pid, rusage): observe_worker_retirement(self, pid, {**state, "grant": grant}, rusage)
     def _emit_worker_trace(self): emit_worker_trace(self)
-    def _report_pool_usage(self): report_pool_usage(self)
+    def _report_pool_usage(self): report_pool_usage(self, command=self._env("AIRA_AITEST_WORKER_ADMIT_CMD", ""))
     def _emit_measurement_report(self): emit_measurement_report(self)
     def _pool_summary_fields(self, honest): return pool_summary_fields(self, honest)
 
@@ -560,7 +633,7 @@ class Supervisor:
                 if getattr(exc, "reason", None) == "dial-failed":
                     now = time.monotonic()
                     if connect_deadline is None:
-                        connect_deadline = now + _env_seconds("AIRA_AITEST_BOOTSTRAP_RETRY_SECONDS", _BOOTSTRAP_CONNECT_RETRY_SECONDS)
+                        connect_deadline = now + self._env_seconds("AIRA_AITEST_BOOTSTRAP_RETRY_SECONDS", _BOOTSTRAP_CONNECT_RETRY_SECONDS)
                     if now < connect_deadline:
                         self._sweep_unremoved_scopes()
                         time.sleep(min(0.25, max(0.01, connect_deadline - now)))
@@ -837,6 +910,10 @@ class Supervisor:
     def run(self, estimated_bytes, worker_count=1):
         self._run_start_wall_us, cpu_start = _now_wall_us(), time.process_time()
         _ensure_measure_dir()
+        mdir = self._env("AIRA_AITEST_MEASURE_DIR", "").strip()
+        if mdir:
+            try: os.makedirs(mdir, exist_ok=True)
+            except OSError: pass
         self.bootstrap()
         import gc; gc.freeze()
         self._run_estimated_bytes, self._run_worker_count, self._in_run_loop = estimated_bytes, worker_count, True

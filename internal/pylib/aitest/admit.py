@@ -1,6 +1,6 @@
 """Worker admission outcome vocabulary, grant validation, and broker/legacy clients."""
 
-import errno, json, os, subprocess, urllib.parse
+import errno, json, os, subprocess, sys, urllib.parse
 from aitest.protocol import (
     _ADMIT_BLOCKING_WARN_SECONDS, _ADMIT_READ_GRACE_SECONDS, _DEFAULT_CPU_CORES,
     _close_proc_streams, _close_stream, _env_seconds, _terminate_process, read_line_fd,
@@ -125,17 +125,43 @@ class BrokerLease:
             self._broker.release(self.lease_id)
 
 
+def _reject_proc_self_exe(command):
+    if (command or "").strip() == "/proc/self/exe":
+        raise WorkerAdmitContractViolation(
+            "AIRA_AITEST_WORKER_ADMIT_CMD is '/proc/self/exe', which resolves to the Python "
+            "interpreter instead of aira (launcher binary was likely replaced while queued)"
+        )
+
+
+def _env_seconds_with(name, default, env_getter=None):
+    if env_getter is None or name in os.environ:
+        return _env_seconds(name, default)
+    raw = env_getter(name, "")
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        sys.stderr.write("aira aitest: %s has invalid value %r; using default %r\n" % (name, raw, default))
+        return default
+    if val <= 0:
+        sys.stderr.write("aira aitest: %s must be positive (got %r); using default %r\n" % (name, raw, default))
+        return default
+    return val
+
+
 class WorkerAdmitBroker:
     """Multiplexed NDJSON client for `aira worker-admit-broker`."""
 
-    def __init__(self, command):
-        self._command, self._process = command, None
+    def __init__(self, command, env_getter=None):
+        self._command, self._process, self._env_getter = command, None, env_getter
         self._read_state, self._buffered, self._seq, self._disabled = {"read_buffer": b"", "result_eof": False}, {}, 0, False
 
     @property
     def alive(self): return self._process is not None and self._process.poll() is None
 
     def ensure_started(self):
+        _reject_proc_self_exe(self._command)
         if self._disabled: return False
         if self.alive: return True
         self._reset_process()
@@ -193,7 +219,7 @@ class WorkerAdmitBroker:
         return req_id
 
     def probe(self, outer_scope, parent_scope_id, estimated_bytes, estimated_cpu=_DEFAULT_CPU_CORES):
-        grace = _env_seconds("AIRA_AITEST_ADMIT_READ_GRACE", _ADMIT_READ_GRACE_SECONDS)
+        grace = _env_seconds_with("AIRA_AITEST_ADMIT_READ_GRACE", _ADMIT_READ_GRACE_SECONDS, self._env_getter)
         req_id = self._admit_req("probe", outer_scope, parent_scope_id, estimated_bytes, estimated_cpu)
         resp, timed_out = self._read_response(req_id, timeout=grace)
         if timed_out:
@@ -202,10 +228,10 @@ class WorkerAdmitBroker:
         return outcome_from_broker_json(resp)
 
     def claim(self, outer_scope, parent_scope_id, estimated_bytes, estimated_cpu, blocking):
-        grace = _env_seconds("AIRA_AITEST_ADMIT_READ_GRACE", _ADMIT_READ_GRACE_SECONDS)
+        grace = _env_seconds_with("AIRA_AITEST_ADMIT_READ_GRACE", _ADMIT_READ_GRACE_SECONDS, self._env_getter)
         req_id = self._admit_req("claim", outer_scope, parent_scope_id, estimated_bytes, estimated_cpu, **({} if blocking else {"max_wait_ms": max(1, int(grace * 1000))}))
         if blocking:
-            resp, _ = self._read_response(req_id, warn_every=_env_seconds("AIRA_AITEST_ADMIT_WARN_EVERY", _ADMIT_BLOCKING_WARN_SECONDS))
+            resp, _ = self._read_response(req_id, warn_every=_env_seconds_with("AIRA_AITEST_ADMIT_WARN_EVERY", _ADMIT_BLOCKING_WARN_SECONDS, self._env_getter))
         else:
             resp, timed_out = self._read_response(req_id, timeout=grace + 0.5)
             if timed_out:
@@ -243,9 +269,11 @@ class WorkerAdmitBroker:
             _terminate_process(proc)
 
 
-def spawn_legacy_admit_relay(outer_scope, parent_scope_id, estimated_bytes, estimated_cpu, probe):
-    command = os.environ.get("AIRA_AITEST_WORKER_ADMIT_CMD", "")
+def spawn_legacy_admit_relay(outer_scope, parent_scope_id, estimated_bytes, estimated_cpu, probe, command=None):
+    if command is None:
+        command = os.environ.get("AIRA_AITEST_WORKER_ADMIT_CMD", "")
     if not command: raise WorkerAdmitUnavailable("AIRA_AITEST_WORKER_ADMIT_CMD is unset")
+    _reject_proc_self_exe(command)
     argv = [command, "worker-admit", "--job-id", str(os.getpid()), "--outer-scope", outer_scope, "--estimated-bytes", str(estimated_bytes), "--estimated-cpu", str(estimated_cpu), "--parent-scope-id", parent_scope_id] + (["--max-wait", _SPECULATIVE_MAX_WAIT] if probe else [])
     try:
         return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if probe else subprocess.PIPE, close_fds=True)

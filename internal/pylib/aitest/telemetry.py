@@ -5,6 +5,13 @@ from aitest.admit import _OUTER_SCOPE_SHIM_SENTINEL
 from aitest.protocol import _POOL_REPORT_TIMEOUT_SECONDS, _cap_bytes, _now_wall_us, _read_cgroup_int, _read_scope_stats
 
 
+def _sup_env(sup, key, default=""):
+    getter = getattr(sup, "_env", None)
+    if callable(getter):
+        return getter(key, default)
+    return os.environ.get(key, default)
+
+
 def _histogram(counter): return {str(k): counter[k] for k in sorted(counter)}
 
 
@@ -71,7 +78,7 @@ def observe_worker_retirement(sup, pid, state, rusage, pre_read_stats=None):
         sup._worker_spans.append((ready_us, end_wall_us))
     grant = state.get("grant")
     scope = grant.get("scope") if grant else None
-    measure_enabled = bool(os.environ.get("AIRA_AITEST_MEASURE_DIR", "").strip())
+    measure_enabled = bool(_sup_env(sup, "AIRA_AITEST_MEASURE_DIR", "").strip())
     if scope:
         peak, scope_oom = pre_read_stats if pre_read_stats is not None else _read_scope_stats(scope)
         sup._pool_scoped_workers += 1
@@ -128,19 +135,20 @@ def _run_confine_report(argv):
         pass
 
 
-def report_pool_usage(sup):
+def report_pool_usage(sup, command=None):
     anon_peak = sup._pool_unannotated_anon_peak
     has_anon = anon_peak is not None and anon_peak > 0
-    command = os.environ.get("AIRA_AITEST_WORKER_ADMIT_CMD", "")
-    if not command or (sup._pool_scoped_workers == 0 and not has_anon):
+    if command is None:
+        command = _sup_env(sup, "AIRA_AITEST_WORKER_ADMIT_CMD", "")
+    if not command or command.strip() == "/proc/self/exe" or (sup._pool_scoped_workers == 0 and not has_anon):
         return
     sig, root_key = sup._pool_subject_key(), sup._pool_rootdir_key()
-    repo = os.environ.get("AIRA_AITEST_REPO", "").strip()
+    repo = _sup_env(sup, "AIRA_AITEST_REPO", "").strip()
     base = [command, "confine-report", "--kind", "pytest-worker"]
     repo_args = ["--repo", repo] if repo else []
     budget_args = []
     if sup._pool_budget is not None:
-        origin = getattr(sup, "_worker_overhead_origin", None) or ("set" if os.environ.get("AIRA_AITEST_WORKER_OVERHEAD_BYTES") else "default")
+        origin = getattr(sup, "_worker_overhead_origin", None) or ("set" if _sup_env(sup, "AIRA_AITEST_WORKER_OVERHEAD_BYTES") else "default")
         budget_args = ["--budget", str(sup._pool_budget), "--budget-basis", "cap:aitest:overhead-env:" + origin]
     if sup._pool_scoped_workers > 0 and sig:
         argv = base + ["--signature", sig] + repo_args
@@ -153,8 +161,9 @@ def report_pool_usage(sup):
         _run_confine_report(base + ["--signature", root_key] + repo_args + ["--anon-peak", str(anon_peak)] + budget_args)
 
 
-def _write_measure_json(filename, payload, label):
-    measure_dir = os.environ.get("AIRA_AITEST_MEASURE_DIR", "").strip()
+def _write_measure_json(filename, payload, label, measure_dir=None):
+    if measure_dir is None:
+        measure_dir = os.environ.get("AIRA_AITEST_MEASURE_DIR", "").strip()
     if not measure_dir:
         return
     try:
@@ -167,7 +176,8 @@ def _write_measure_json(filename, payload, label):
 
 
 def emit_measurement_report(sup):
-    if not os.environ.get("AIRA_AITEST_MEASURE_DIR", "").strip():
+    measure_dir = _sup_env(sup, "AIRA_AITEST_MEASURE_DIR", "").strip()
+    if not measure_dir:
         return
     honest = lambda v: v if v is not None else "unevaluated"
     sup_peak = _read_cgroup_int(os.path.join(sup.outer_scope, "memory.peak")) if (sup.outer_scope and sup.outer_scope != _OUTER_SCOPE_SHIM_SENTINEL) else None
@@ -178,12 +188,13 @@ def emit_measurement_report(sup):
         "worker_budget": honest(sup._pool_budget), "oom_group_killed": sup._pool_peak_oom,
         **pool_summary_fields(sup, honest),
     }
-    _write_measure_json("pool-report-%d.json" % os.getpid(), report, "measurement report")
+    _write_measure_json("pool-report-%d.json" % os.getpid(), report, "measurement report", measure_dir=measure_dir)
 
 
 def emit_worker_trace(sup):
-    if not os.environ.get("AIRA_AITEST_MEASURE_DIR", "").strip():
+    measure_dir = _sup_env(sup, "AIRA_AITEST_MEASURE_DIR", "").strip()
+    if not measure_dir:
         return
     suffix = ", %s" % os.path.basename(sup.outer_scope.rstrip("/")) if (sup.outer_scope and sup.outer_scope != _OUTER_SCOPE_SHIM_SENTINEL) else ""
     events = build_worker_trace_events(sup._worker_trace_records, os.getpid(), "aitest pool (pid %d%s)" % (os.getpid(), suffix))
-    _write_measure_json("aitest-trace-%d.json" % os.getpid(), {"traceEvents": events, "displayTimeUnit": "ms"}, "worker trace")
+    _write_measure_json("aitest-trace-%d.json" % os.getpid(), {"traceEvents": events, "displayTimeUnit": "ms"}, "worker trace", measure_dir=measure_dir)

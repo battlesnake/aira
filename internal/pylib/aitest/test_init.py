@@ -7,6 +7,8 @@ from aitest import (
     _ESTIMATED_BYTES_MAX,
     _ESTIMATED_BYTES_MIN,
     _UNEVALUATED_COUNT_KEY,
+    _parse_cpu_list,
+    _physical_cpu_count,
     _resolve_estimated_bytes,
     _resolve_worker_count,
     pytest_terminal_summary,
@@ -14,7 +16,8 @@ from aitest import (
 
 
 def test_resolve_worker_count_accepts_auto_and_positive_integer():
-    assert _resolve_worker_count("auto") == max(1, os.cpu_count() or 1)
+    assert _resolve_worker_count("auto") == _physical_cpu_count()
+    assert 1 <= _resolve_worker_count("auto") <= max(1, os.cpu_count() or 1)
     assert _resolve_worker_count("4") == 4
 
 
@@ -379,3 +382,139 @@ def test_continue_on_collection_errors_runs_the_pool_and_keeps_the_error_in_the_
     pool = [i for i, line in enumerate(lines) if line.startswith("aitest: pool: ")]
     count = [i for i, line in enumerate(lines) if line.startswith("aitest: 1 passed, ")]
     assert len(pool) == 1 and len(count) == 1 and pool[0] == count[0] + 1, result.stdout.str()
+
+
+def _write_cpu_topology(root, mapping, filename="core_cpus_list"):
+    for cpu, text in mapping.items():
+        topo = root / ("cpu%d" % cpu) / "topology"
+        topo.mkdir(parents=True, exist_ok=True)
+        (topo / filename).write_text(text + "\n", encoding="ascii")
+
+
+def test_parse_cpu_list_handles_single_comma_and_ranges():
+    assert _parse_cpu_list("0") == {0}
+    assert _parse_cpu_list("0,8") == {0, 8}
+    assert _parse_cpu_list("0-3,8-11") == {0, 1, 2, 3, 8, 9, 10, 11}
+    assert _parse_cpu_list(" 0-1, 4 , 6-7 \n") == {0, 1, 4, 6, 7}
+    with pytest.raises(ValueError):
+        _parse_cpu_list("5-2")
+
+
+def test_physical_cpu_count_ht_topology_and_range_syntax(tmp_path, monkeypatch):
+    # 8 physical cores, 16 logical HTs via comma syntax (0,8 .. 7,15).
+    sysfs = tmp_path / "sysfs_comma"
+    comma_map = {}
+    for core in range(8):
+        comma_map[core] = "%d,%d" % (core, core + 8)
+        comma_map[core + 8] = "%d,%d" % (core, core + 8)
+    _write_cpu_topology(sysfs, comma_map, "core_cpus_list")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(16)))
+    no_cg = str(tmp_path / "no-cgroup")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=no_cg, cgroup_root=no_cg) == 8
+
+    # Range syntax (0-1, 2-3, ..., 14-15) and multi-range (0-3,8-11).
+    sysfs_range = tmp_path / "sysfs_range"
+    range_map = {}
+    for core in range(8):
+        s = "%d-%d" % (2 * core, 2 * core + 1)
+        range_map[2 * core] = s
+        range_map[2 * core + 1] = s
+    _write_cpu_topology(sysfs_range, range_map, "core_cpus_list")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs_range), proc_cgroup=no_cg, cgroup_root=no_cg) == 8
+
+    # Multi-range 4-way SMT groups + fallback to thread_siblings_list.
+    sysfs_sib = tmp_path / "sysfs_sib"
+    sib_map = {}
+    for cpu in (0, 1, 2, 3, 8, 9, 10, 11):
+        sib_map[cpu] = "0-3,8-11"
+    for cpu in (4, 5, 6, 7, 12, 13, 14, 15):
+        sib_map[cpu] = "4-7,12-15"
+    _write_cpu_topology(sysfs_sib, sib_map, "thread_siblings_list")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs_sib), proc_cgroup=no_cg, cgroup_root=no_cg) == 2
+
+
+def test_physical_cpu_count_respects_partial_affinity(tmp_path, monkeypatch):
+    sysfs = tmp_path / "sysfs"
+    topo = {}
+    for core in range(8):
+        topo[core] = "%d,%d" % (core, core + 8)
+        topo[core + 8] = "%d,%d" % (core, core + 8)
+    _write_cpu_topology(sysfs, topo, "core_cpus_list")
+    no_cg = str(tmp_path / "no-cgroup")
+
+    # Both HTs of 1 physical core -> 1.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 8})
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=no_cg, cgroup_root=no_cg) == 1
+
+    # One HT each from 2 physical cores -> 2.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1})
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=no_cg, cgroup_root=no_cg) == 2
+
+    # Two HTs of core 0 + one HT of core 1 -> 2.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 8})
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=no_cg, cgroup_root=no_cg) == 2
+
+
+def test_physical_cpu_count_caps_by_cgroup_v2_cpu_max(tmp_path, monkeypatch):
+    sysfs = tmp_path / "sysfs"
+    topo = {}
+    for core in range(8):
+        topo[core] = "%d,%d" % (core, core + 8)
+        topo[core + 8] = "%d,%d" % (core, core + 8)
+    _write_cpu_topology(sysfs, topo, "core_cpus_list")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(16)))
+
+    cg_root = tmp_path / "cgroup"
+    leaf = cg_root / "user.slice" / "job.scope"
+    leaf.mkdir(parents=True)
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/user.slice/job.scope\n", encoding="utf-8")
+
+    # Leaf sets 4 cores, ancestor unlimited -> 4.
+    (cg_root / "user.slice" / "cpu.max").write_text("max 100000\n", encoding="ascii")
+    (leaf / "cpu.max").write_text("400000 100000\n", encoding="ascii")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=str(proc_cg), cgroup_root=str(cg_root)) == 4
+
+    # Ancestor tighter (2 cores) than leaf (4 cores) -> 2.
+    (cg_root / "user.slice" / "cpu.max").write_text("200000 100000\n", encoding="ascii")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=str(proc_cg), cgroup_root=str(cg_root)) == 2
+
+    # Sub-core quota (0.5 cores) -> floors to 1.
+    (leaf / "cpu.max").write_text("50000 100000\n", encoding="ascii")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=str(proc_cg), cgroup_root=str(cg_root)) == 1
+
+    # Quota higher than physical cores (16 cores on 8-core box) -> capped at 8 physical cores.
+    (cg_root / "user.slice" / "cpu.max").write_text("max 100000\n", encoding="ascii")
+    (leaf / "cpu.max").write_text("1600000 100000\n", encoding="ascii")
+    assert _physical_cpu_count(sysfs_cpu_root=str(sysfs), proc_cgroup=str(proc_cg), cgroup_root=str(cg_root)) == 8
+
+
+def test_physical_cpu_count_falls_back_when_sysfs_unavailable(tmp_path, monkeypatch):
+    missing_sysfs = str(tmp_path / "no-sysfs")
+    no_cg = str(tmp_path / "no-cg")
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3})
+    assert _physical_cpu_count(sysfs_cpu_root=missing_sysfs, proc_cgroup=no_cg, cgroup_root=no_cg) == 4
+
+    # When sched_getaffinity also fails, falls back to os.cpu_count().
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: (_ for _ in ()).throw(OSError("unsupported")))
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    assert _physical_cpu_count(sysfs_cpu_root=missing_sysfs, proc_cgroup=no_cg, cgroup_root=no_cg) == 6
+
+
+def test_supervisor_collect_auto_batch_clamp_uses_physical_cpu_count(pytester, monkeypatch):
+    """RANT-206: supervisor.collect() must use _resolve_worker_count('auto')
+    (physical cores) instead of duplicating os.cpu_count() (logical HTs)."""
+    import aitest
+    from aitest.supervisor import Supervisor
+
+    monkeypatch.delenv("AIRA_AITEST_BATCH_MAX_TESTS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(aitest, "_physical_cpu_count", lambda: 4)
+
+    items = pytester.getitems("\n".join("def test_t%d(): assert True" % i for i in range(16)))
+    cfg = types.SimpleNamespace(getoption=lambda name, default=None: "auto" if name == "aitest_workers" else default)
+    sup = Supervisor(config=cfg)
+    sup.collect(items)
+    # 16 items / 4 physical cores = 4 (would have been 16 // 16 = 1 with os.cpu_count()).
+    assert sup._batch_cap == 4
