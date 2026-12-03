@@ -21,6 +21,38 @@ var commandFamilies = map[string]bool{
 	"just": true, "bazel": true, "docker": true, "kubectl": true, "aira": true,
 }
 
+// genericShellsAndInterpreters names bare shell/interpreter binaries that must
+// never produce a shared repo-wide command_key fallback when invoked without a
+// specific subcommand/module/script (e.g. `sh -c`, `bash -c`, `python3 -c`), so
+// unrelated inline scripts never pool sizing history together.
+var genericShellsAndInterpreters = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true,
+	"python": true, "python3": true,
+}
+
+func isPythonProgram(program string) bool {
+	if program == "python" || program == "python3" {
+		return true
+	}
+	if !strings.HasPrefix(program, "python3.") {
+		return false
+	}
+	ver := program[len("python3."):]
+	if ver == "" {
+		return false
+	}
+	for i := 0; i < len(ver); i++ {
+		if ver[i] < '0' || ver[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isGenericShellOrInterpreter(program string) bool {
+	return genericShellsAndInterpreters[program] || isPythonProgram(program)
+}
+
 var valueConsumingWrapperFlags = map[string]map[string]bool{
 	"git":     {"-C": true, "-c": true, "--git-dir": true, "--work-tree": true},
 	"go":      {"-C": true},
@@ -50,7 +82,7 @@ func NormaliseCommandKey(argv []string, explicitLabel string) (string, CommandKe
 	if label := strings.TrimSpace(explicitLabel); label != "" {
 		return label, CommandKeyLabel
 	}
-	if commandFamilies[program] {
+	if commandFamilies[program] || isPythonProgram(program) {
 		if sub := findSubcommand(program, tokens[1:]); sub != "" {
 			return program + " " + sub, CommandKeyProgramSubcommand
 		}
@@ -119,8 +151,11 @@ func isEnvAssignment(token string) bool {
 }
 
 func findSubcommand(program string, rest []string) string {
+	isPython := isPythonProgram(program)
 	consuming := valueConsumingWrapperFlags[program]
-	isPython := program == "python" || program == "python3"
+	if isPython && consuming == nil {
+		consuming = valueConsumingWrapperFlags["python3"]
+	}
 	for i := 0; i < len(rest); i++ {
 		token := rest[i]
 		if token == "--" || token == "-" {
@@ -148,6 +183,10 @@ func findSubcommand(program string, rest []string) string {
 			continue
 		}
 		if isPython {
+			base := filepath.Base(token)
+			if len(base) > len(".py") && strings.HasSuffix(base, ".py") && isCommandToken(base) {
+				return base
+			}
 			return ""
 		}
 		if isCommandToken(token) {

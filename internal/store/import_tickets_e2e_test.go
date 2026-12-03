@@ -278,3 +278,89 @@ func TestE2EAllocatedMaxUnownedPrefixIsZeroWrite(t *testing.T) {
 		t.Fatalf("a bad --allocated-max must be zero-write; FEE-BL-1 exists: %v", gerr)
 	}
 }
+
+// TestE2EAllocatedMaxSeedsOwnedRequirementPrefix verifies RANT-177 / WP-9:
+// --allocated-max accepts any owned prefix (both ticket and requirement kinds),
+// while still rejecting unowned prefixes and invalid values (< 1) before any write.
+func TestE2EAllocatedMaxSeedsOwnedRequirementPrefix(t *testing.T) {
+	ctx := context.Background()
+
+	openWithReq := func(t *testing.T, idPrefix string) *Store {
+		t.Helper()
+		base := t.TempDir()
+		root := filepath.Join(base, "wt")
+		common := filepath.Join(base, "common")
+		state := filepath.Join(base, "state")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(common, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(ctx, Options{
+			Root: root, CommonDir: common,
+			DBPath:              filepath.Join(state, "state.db"),
+			RegistryPath:        filepath.Join(state, "registry.jsonl"),
+			ProjectID:           "proj-req-seed",
+			WorktreeID:          "wt-req-seed",
+			ProjectSlug:         "reqseed",
+			Prefixes:            []string{"BL"},
+			RequirementPrefixes: []string{"CO"},
+			IDPrefix:            idPrefix,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+
+	t.Run("namespaced requirement prefix CO=163 mints FEE-CO-164", func(t *testing.T) {
+		s := openWithReq(t, "FEE")
+		if _, err := s.ImportTicketsBytes(ctx, []byte(``), true, map[string]int64{"CO": 163}); err != nil {
+			t.Fatalf("import --allocated-max CO=163: %v", err)
+		}
+		next, err := s.AllocateID(ctx, "CO")
+		if err != nil {
+			t.Fatalf("AllocateID(CO): %v", err)
+		}
+		if next != "FEE-CO-164" {
+			t.Fatalf("first mint after --allocated-max CO=163 = %q, want FEE-CO-164", next)
+		}
+	})
+
+	t.Run("bare requirement prefix CO=163 alongside ticket batch", func(t *testing.T) {
+		s := openWithReq(t, "")
+		if _, err := s.ImportTicketsBytes(ctx,
+			[]byte(`{"id":"BL-1","title":"one","status":"planned","kind":"chore","severity":"P2","body":"b"}`),
+			true, map[string]int64{"CO": 163, "BL": 40}); err != nil {
+			t.Fatalf("import --allocated-max CO=163,BL=40: %v", err)
+		}
+		nextCO, err := s.AllocateID(ctx, "CO")
+		if err != nil || nextCO != "CO-164" {
+			t.Fatalf("AllocateID(CO) = (%q, %v), want CO-164", nextCO, err)
+		}
+		nextBL, err := s.AllocateID(ctx, "BL")
+		if err != nil || nextBL != "BL-41" {
+			t.Fatalf("AllocateID(BL) = (%q, %v), want BL-41", nextBL, err)
+		}
+	})
+
+	t.Run("invalid value or unowned prefix still fails zero-write", func(t *testing.T) {
+		s := openWithReq(t, "FEE")
+		for name, bad := range map[string]map[string]int64{
+			"zero value":     {"CO": 0},
+			"negative value": {"CO": -5},
+			"unowned prefix": {"ZZ": 10},
+		} {
+			if _, err := s.ImportTicketsBytes(ctx,
+				[]byte(`{"id":"BL-1","title":"one","status":"planned","kind":"chore","severity":"P2","body":"b"}`),
+				true, bad); err == nil || !strings.Contains(err.Error(), "E_IMPORT_INVALID") {
+				t.Fatalf("%s: expected E_IMPORT_INVALID, got %v", name, err)
+			}
+			if _, gerr := s.Get("FEE-BL-1"); ErrorCode(gerr) != "E_NOT_FOUND" {
+				t.Fatalf("%s: bad --allocated-max wrote ticket FEE-BL-1: %v", name, gerr)
+			}
+		}
+	})
+}

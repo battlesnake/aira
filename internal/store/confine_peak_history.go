@@ -11,7 +11,19 @@ import (
 	"aira/internal/runner"
 )
 
-const confinePeakHistoryLimit = 20
+const (
+	confinePeakHistoryLimit = 20
+	// oomDecayCleanRuns matches runner's memoryEstimateMinSamples (3): once a
+	// subject completes this many consecutive clean measured runs after an OOM,
+	// older OOM rows in the 20-row window are superseded (RANT-197, RANT-210).
+	oomDecayCleanRuns = 3
+)
+
+const confinePeakHistoryForCommandKeyQuery = `SELECT peak_rss, anon_peak, oom, budget, budget_basis, wall_ms, cpu_us
+FROM confine_peak_history
+WHERE kind=? AND COALESCE(repo, '')=? AND command_key=? AND command_key <> ''
+ORDER BY at DESC, rowid DESC
+LIMIT ?`
 
 // ResourcePeakKind namespaces one subject family inside confine_peak_history.
 //
@@ -221,18 +233,15 @@ func scalePctFloor(b, p int64) int64 {
 // ConfinePeakHistoryForCommandKey returns aggregate confine observations for
 // one normalized (repo, commandKey) cold-start fallback subject.
 func (db *DB) ConfinePeakHistoryForCommandKey(ctx context.Context, repo, commandKey string) (runner.PeakRSSStats, error) {
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return runner.PeakRSSStats{}, translateDBError(err)
 	}
 	if commandKey == "" {
 		return runner.PeakRSSStats{}, nil
 	}
-	rows, err := conn.QueryContext(ctx, `SELECT peak_rss, anon_peak, oom, budget, budget_basis, wall_ms, cpu_us
-FROM confine_peak_history
-WHERE kind=? AND COALESCE(repo, '')=? AND command_key=?
-ORDER BY at DESC, rowid DESC
-LIMIT ?`, string(ResourcePeakKindConfine), repo, commandKey, confinePeakHistoryLimit)
+	rows, err := conn.QueryContext(ctx, confinePeakHistoryForCommandKeyQuery,
+		string(ResourcePeakKindConfine), repo, commandKey, confinePeakHistoryLimit)
 	if err != nil {
 		return runner.PeakRSSStats{}, translateDBError(err)
 	}
@@ -258,7 +267,7 @@ func (db *DB) ConfinePeakHistoryWithFallback(ctx context.Context, repo, signatur
 // and computes anon-aware effective clean demand, per-row cap-ratchet clamping
 // (AIRA-318), and nearest-rank P80 wall_ms / avg CPU cores.
 func (db *DB) ResourcePeakHistoryForRepo(ctx context.Context, kind ResourcePeakKind, repo, signature string) (runner.PeakRSSStats, error) {
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return runner.PeakRSSStats{}, translateDBError(err)
 	}
@@ -278,6 +287,8 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 	var stats runner.PeakRSSStats
 	var cleanWalls []int64
 	var cleanAvgCores []float64
+	leadingCleanRuns := 0
+	seenOOM := false
 	for rows.Next() {
 		var peakRSS, anonPeak, budget, wallMS, cpuUS sql.NullInt64
 		var basis sql.NullString
@@ -285,7 +296,6 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 		if err := rows.Scan(&peakRSS, &anonPeak, &oom, &budget, &basis, &wallMS, &cpuUS); err != nil {
 			return runner.PeakRSSStats{}, translateDBError(err)
 		}
-		stats.TotalCount++
 		hasPeak := peakRSS.Valid && peakRSS.Int64 > 0
 		hasAnon := anonPeak.Valid && anonPeak.Int64 > 0
 		var rowPeak int64
@@ -294,18 +304,36 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 		} else if hasAnon {
 			rowPeak = anonPeak.Int64
 		}
-		if rowPeak > 0 {
-			stats.SampleCount++
-			if rowPeak > stats.PeakMax {
-				stats.PeakMax = rowPeak
-			}
-		}
 		if oom == 1 {
+			seenOOM = true
+			if leadingCleanRuns >= oomDecayCleanRuns {
+				// Older OOM superseded by >= 3 consecutive leading clean runs
+				// (RANT-197, RANT-210): ignore for OOM escalation and PeakMax
+				// while preserving all clean peaks in the 20-row window (AIRA-273).
+				continue
+			}
+			stats.TotalCount++
+			if rowPeak > 0 {
+				stats.SampleCount++
+				if rowPeak > stats.PeakMax {
+					stats.PeakMax = rowPeak
+				}
+			}
 			stats.OOMCount++
 			if rowPeak > stats.MaxOOMPeak {
 				stats.MaxOOMPeak = rowPeak
 			}
 			continue
+		}
+		stats.TotalCount++
+		if rowPeak > 0 {
+			if !seenOOM {
+				leadingCleanRuns++
+			}
+			stats.SampleCount++
+			if rowPeak > stats.PeakMax {
+				stats.PeakMax = rowPeak
+			}
 		}
 		if rowPeak > stats.MaxCleanPeak {
 			stats.MaxCleanPeak = rowPeak
@@ -316,9 +344,14 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 			if anonPeak.Int64 > stats.MaxCleanAnonPeak {
 				stats.MaxCleanAnonPeak = anonPeak.Int64
 			}
-			rowEst := runner.GrowByAnonMargin(anonPeak.Int64)
+			var rowPeakForCap int64
+			if hasPeak {
+				rowPeakForCap = peakRSS.Int64
+			}
+			rowEst := runner.AutoMemoryCap(anonPeak.Int64, rowPeakForCap)
 			rowClamped := false
-			if isCapBudget && anonPeak.Int64 <= scalePctFloor(budget.Int64, 80) && rowEst > budget.Int64 {
+			if isCapBudget && anonPeak.Int64 <= scalePctFloor(budget.Int64, 80) &&
+				(!hasPeak || peakRSS.Int64 < scalePctFloor(budget.Int64, 95)) && rowEst > budget.Int64 {
 				rowEst = budget.Int64
 				rowClamped = true
 			}
@@ -555,7 +588,7 @@ func reverseEqualAtSamples(samples []ResourceBudgetSample) {
 //
 // AIRA-280 / AIRA-384. This is the reader behind the paged confine dump and budget.
 func (db *DB) StreamResourceBudgetSubjects(ctx context.Context, afterKind, afterRepo, afterSignature string, take func(ResourceBudgetSubjectRows) bool) (bool, error) {
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return false, translateDBError(err)
 	}
@@ -598,7 +631,7 @@ func (db *DB) StreamResourceBudgetSubjects(ctx context.Context, afterKind, after
 // ResourceBudgetSubjects returns every retained subject with its window, newest
 // sample first within each subject. Read-only.
 func (db *DB) ResourceBudgetSubjects(ctx context.Context) ([]ResourceBudgetSubjectRows, error) {
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -613,7 +646,7 @@ func (db *DB) ResourceBudgetSubjects(ctx context.Context) ([]ResourceBudgetSubje
 // ResourceBudgetSubjectsForRepo returns every retained subject scoped to repo
 // (`COALESCE(repo, ”) = ?`), newest sample first within each subject (AIRA-321).
 func (db *DB) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) ([]ResourceBudgetSubjectRows, error) {
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -625,20 +658,20 @@ func (db *DB) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) ([
 	return scanResourceBudgetRowsUnordered(rows)
 }
 
-// ResourceBudgetSubjects returns every retained subject via s.getConfineDB directly
+// ResourceBudgetSubjects returns every retained subject via s.getConfineReadDB directly
 // (safe on daemon scopes where s.owner == nil).
 func (s *Store) ResourceBudgetSubjects(ctx context.Context) ([]ResourceBudgetSubjectRows, error) {
-	conn, err := s.getConfineDB(ctx)
+	conn, err := s.getConfineReadDB(ctx)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
 	return (&DB{confineDB: conn}).ResourceBudgetSubjects(ctx)
 }
 
-// ResourceBudgetSubjectsForRepo returns retained subjects for repo via s.getConfineDB directly
+// ResourceBudgetSubjectsForRepo returns retained subjects for repo via s.getConfineReadDB directly
 // (safe on daemon scopes where s.owner == nil).
 func (s *Store) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) ([]ResourceBudgetSubjectRows, error) {
-	conn, err := s.getConfineDB(ctx)
+	conn, err := s.getConfineReadDB(ctx)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -650,7 +683,7 @@ func (s *Store) ResourceBudgetSubjectsForRepo(ctx context.Context, repo string) 
 // than an error: "never observed" is an answer, not a failure.
 func (db *DB) ResourceBudgetSubject(ctx context.Context, kind ResourcePeakKind, signature string) (ResourceBudgetSubjectRows, error) {
 	empty := ResourceBudgetSubjectRows{Kind: kind, Signature: signature}
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return empty, translateDBError(err)
 	}

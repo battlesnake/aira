@@ -120,19 +120,24 @@ func ConfineDBPathFor(stateDBPath string) string {
 	return filepath.Join(filepath.Dir(stateDBPath), "confine.db")
 }
 
+const confineReadMaxOpenConns = 4
+
 // DB owns the machine-wide coordination SQLite connection (`state.db`) and a
 // lazily opened separate admission/telemetry SQLite connection (`confine.db`)
 // so coordination and confine telemetry never contend on MaxOpenConns(1) or
-// share secure_delete / synchronous settings. Many Store scopes may share it;
-// only DB.Close closes the connections.
+// share secure_delete / synchronous settings. Read queries on confine.db use a
+// separate mode=ro WAL pool (confineReadDB) so admission reads never serialize
+// behind writers. Many Store scopes may share it; only DB.Close closes the
+// connections.
 type DB struct {
 	db           *sql.DB
 	dbPath       string
 	confinePath  string
 	registryPath string
 
-	confineMu sync.Mutex
-	confineDB *sql.DB
+	confineMu     sync.Mutex
+	confineDB     *sql.DB
+	confineReadDB *sql.DB
 }
 
 // ConfineDBPath returns the path to the dedicated confine.db owned by db.
@@ -176,8 +181,67 @@ func (db *DB) getConfineDB(ctx context.Context) (*sql.DB, error) {
 		_ = conn.Close()
 		return nil, err
 	}
+	var readConn *sql.DB
+	if confinePath != ":memory:" && !strings.HasPrefix(confinePath, "file::memory:") {
+		readPath := confinePath
+		if absPath, absErr := filepath.Abs(confinePath); absErr == nil {
+			readPath = absPath
+		}
+		readDSN := (&url.URL{
+			Scheme:   "file",
+			Path:     readPath,
+			RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)",
+		}).String()
+		rc, openErr := sql.Open("sqlite", readDSN)
+		if openErr != nil {
+			_ = conn.Close()
+			return nil, openErr
+		}
+		rc.SetMaxOpenConns(confineReadMaxOpenConns)
+		rc.SetMaxIdleConns(confineReadMaxOpenConns)
+		if pingErr := rc.PingContext(ctx); pingErr != nil {
+			_ = rc.Close()
+			_ = conn.Close()
+			return nil, pingErr
+		}
+		readConn = rc
+	}
 	db.confineDB = conn
+	db.confineReadDB = readConn
 	db.confinePath = confinePath
+	return conn, nil
+}
+
+// getConfineReadDB returns the read-only WAL connection pool for confine.db
+// (MaxOpenConns=4) so concurrent admission and stats queries never serialize
+// behind writers on MaxOpenConns(1). Falls back to confineDB for in-memory or
+// pre-wired handles.
+func (db *DB) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
+	if db == nil {
+		return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+	}
+	db.confineMu.Lock()
+	if db.confineReadDB != nil {
+		conn := db.confineReadDB
+		db.confineMu.Unlock()
+		return conn, nil
+	}
+	if db.confineDB != nil {
+		conn := db.confineDB
+		db.confineMu.Unlock()
+		return conn, nil
+	}
+	db.confineMu.Unlock()
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		return nil, err
+	}
+	db.confineMu.Lock()
+	readConn := db.confineReadDB
+	db.confineMu.Unlock()
+	if readConn != nil {
+		return readConn, nil
+	}
 	return conn, nil
 }
 
@@ -189,8 +253,15 @@ func (db *DB) Close() error {
 	var errs []error
 	db.confineMu.Lock()
 	confineConn := db.confineDB
+	confineReadConn := db.confineReadDB
 	db.confineDB = nil
+	db.confineReadDB = nil
 	db.confineMu.Unlock()
+	if confineReadConn != nil && confineReadConn != confineConn {
+		if err := confineReadConn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if confineConn != nil {
 		if err := confineConn.Close(); err != nil {
 			errs = append(errs, err)
@@ -458,8 +529,8 @@ func OpenReadOnly(dbPath string, opts ScopeOptions) (*Store, error) {
 	if _, statErr := os.Stat(confinePath); statErr == nil {
 		confineDSN := (&url.URL{Scheme: "file", Path: confinePath, RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)"}).String()
 		if cc, openErr := sql.Open("sqlite", confineDSN); openErr == nil {
-			cc.SetMaxOpenConns(1)
-			cc.SetMaxIdleConns(1)
+			cc.SetMaxOpenConns(confineReadMaxOpenConns)
+			cc.SetMaxIdleConns(confineReadMaxOpenConns)
 			if pingErr := cc.PingContext(context.Background()); pingErr == nil {
 				confineConn = cc
 			} else {
@@ -467,7 +538,7 @@ func OpenReadOnly(dbPath string, opts ScopeOptions) (*Store, error) {
 			}
 		}
 	}
-	owner := &DB{db: conn, confineDB: confineConn, dbPath: dbPath, confinePath: confinePath, registryPath: filepath.Join(filepath.Dir(dbPath), "registry.jsonl")}
+	owner := &DB{db: conn, confineDB: confineConn, confineReadDB: confineConn, dbPath: dbPath, confinePath: confinePath, registryPath: filepath.Join(filepath.Dir(dbPath), "registry.jsonl")}
 	s := &Store{
 		db: conn, confineDB: confineConn, owner: owner, root: root, commonDir: common,
 		auditDir: filepath.Join(common, "aira"), dbPath: dbPath, registryPath: owner.registryPath,
@@ -810,6 +881,19 @@ func (s *Store) getConfineDB(ctx context.Context) (*sql.DB, error) {
 	}
 	if s.sharedDB != nil {
 		return s.sharedDB.getConfineDB(ctx)
+	}
+	return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+}
+
+func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
+	if s == nil {
+		return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
+	}
+	if s.confineDB != nil {
+		return s.confineDB, nil
+	}
+	if s.sharedDB != nil {
+		return s.sharedDB.getConfineReadDB(ctx)
 	}
 	return nil, errors.New("E_DAEMON_UNAVAILABLE: confine database is unavailable")
 }

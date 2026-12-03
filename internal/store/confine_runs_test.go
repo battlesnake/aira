@@ -240,19 +240,22 @@ func TestConfinePeakHistoryRepoKeyingCapClampAndP80(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantEstA := runner.GrowByAnonMargin(500 << 20)
-	if statsA.EffectiveCleanReserve != wantEstA || statsA.P80WallMS != 4000 || statsA.P80AvgCores != 2.0 {
-		t.Fatalf("repoA stats=%+v, want EffectiveCleanReserve=%d P80WallMS=4000 P80AvgCores=2.0", statsA, wantEstA)
+	// WP-2 (RANT-207): cap incorporates 1.00x clean peak bounded by max(2*anon, anon+512M)
+	// = min(1 GiB, 1012 MiB) = 1012 MiB, while MaxCleanAnonPeak stays 500 MiB for booking.
+	wantEstA := runner.AutoMemoryCap(500<<20, 1<<30)
+	if statsA.EffectiveCleanReserve != wantEstA || statsA.MaxCleanAnonPeak != 500<<20 || statsA.P80WallMS != 4000 || statsA.P80AvgCores != 2.0 {
+		t.Fatalf("repoA stats=%+v, want EffectiveCleanReserve=%d MaxCleanAnonPeak=%d P80WallMS=4000 P80AvgCores=2.0", statsA, wantEstA, int64(500<<20))
 	}
 
 	statsB, err := db.ConfinePeakHistoryForRepo(ctx, repoB, sig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// In repoB, 3 GiB <= 80% of 4 GiB (3.2 GiB) and 1.20 * 3 GiB = 3.6 GiB <= 4 GiB, so unclamped 3.6 GiB.
-	wantEstB := runner.GrowByAnonMargin(3 << 30)
-	if statsB.EffectiveCleanReserve != wantEstB {
-		t.Fatalf("repoB stats=%+v, want EffectiveCleanReserve=%d", statsB, wantEstB)
+	// In repoB, 3 GiB anon with 4 GiB peak -> AutoMemoryCap(3G, 4G) = 4 GiB (strict fixed point, zero ratchet),
+	// while MaxCleanAnonPeak stays 3 GiB for booking.
+	wantEstB := runner.AutoMemoryCap(3<<30, 4<<30)
+	if statsB.EffectiveCleanReserve != wantEstB || statsB.MaxCleanAnonPeak != 3<<30 {
+		t.Fatalf("repoB stats=%+v, want EffectiveCleanReserve=%d MaxCleanAnonPeak=%d", statsB, wantEstB, int64(3<<30))
 	}
 
 	// AIRA-318 cap-ratchet clamp:

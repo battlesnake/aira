@@ -13,6 +13,8 @@ const (
 	memoryEstimateSafetyPct     = int64(15)
 	memoryEstimateAnonSafetyPct = int64(20)
 	minAnonEstimateReserve      = int64(64 << 20)
+	minAutoScopeCap             = int64(256 << 20)
+	autoScopeCapFileSlack       = int64(512 << 20)
 )
 
 // SliceFittedReserve is the largest reserve a slice whose admission ceiling is
@@ -95,9 +97,12 @@ func ResourceSignature(_, _, argv []string) (string, error) {
 // delegateRAM is true, the key is namespaced with AitestParentSignaturePrefix
 // so a --delegate-ram parent scope never inherits whole-job peak history.
 func NormalizedResourceCommandKey(argv []string, explicitLabel string, delegateRAM bool) string {
-	key, _ := NormaliseCommandKey(argv, explicitLabel)
+	key, source := NormaliseCommandKey(argv, explicitLabel)
 	key = strings.TrimSpace(key)
 	if key == "" || key == "unknown" {
+		return ""
+	}
+	if source == CommandKeyProgram && isGenericShellOrInterpreter(key) {
 		return ""
 	}
 	if delegateRAM && !strings.HasPrefix(key, AitestParentSignaturePrefix) {
@@ -169,6 +174,47 @@ func GrowByAnonMargin(anon int64) int64 {
 		return minAnonEstimateReserve
 	}
 	return grown
+}
+
+// AutoMemoryCap computes the hard cgroup memory.max cap for an anon-measured
+// clean sample without ratcheting page cache (RANT-207):
+//
+//	autoCap = max(256 MiB, GrowByAnonMargin(anon), min(cleanPeak, max(2*anon, anon + 512 MiB)))
+//
+// Because cleanPeak enters at 1.00x (no growth multiplier), autoCap is a strict
+// fixed point for file-backed/page-cache working sets (preserving AIRA-318)
+// while bounding runaway streaming-I/O page cache to max(2*anon, anon+512 MiB).
+// Admission booking stays derived separately from MaxCleanAnonPeak. Returns 0
+// for non-positive anon and clamps to MaxMemoryEstimateReserve.
+func AutoMemoryCap(anon, cleanPeak int64) int64 {
+	if anon <= 0 {
+		return 0
+	}
+	if anon >= MaxMemoryEstimateReserve {
+		return MaxMemoryEstimateReserve
+	}
+	capBytes := GrowByAnonMargin(anon)
+	if capBytes < minAutoScopeCap {
+		capBytes = minAutoScopeCap
+	}
+	if cleanPeak > 0 {
+		// Overflow-free because anon < MaxMemoryEstimateReserve (1<<50) << math.MaxInt64/2.
+		fileBound := anon + autoScopeCapFileSlack
+		if doubled := 2 * anon; doubled > fileBound {
+			fileBound = doubled
+		}
+		boundedPeak := cleanPeak
+		if boundedPeak > fileBound {
+			boundedPeak = fileBound
+		}
+		if boundedPeak > capBytes {
+			capBytes = boundedPeak
+		}
+	}
+	if capBytes > MaxMemoryEstimateReserve {
+		return MaxMemoryEstimateReserve
+	}
+	return capBytes
 }
 
 // EstimateMemoryReserve is the #50 conservative peak-RSS estimator. override

@@ -159,10 +159,10 @@ func (db *DB) pruneConfineRunsMaxRows(ctx context.Context, maxRows int) error {
 	return nil
 }
 
-// QueryConfineRunsStats queries confine_runs via s.getConfineDB directly so both
+// QueryConfineRunsStats queries confine_runs via s.getConfineReadDB directly so both
 // project-scoped and project-less callers share one implementation.
 func (s *Store) QueryConfineRunsStats(ctx context.Context, filter runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
-	conn, err := s.getConfineDB(ctx)
+	conn, err := s.getConfineReadDB(ctx)
 	if err != nil {
 		return runner.ConfineStatsResult{}, translateDBError(err)
 	}
@@ -171,7 +171,7 @@ func (s *Store) QueryConfineRunsStats(ctx context.Context, filter runner.Confine
 
 // QueryConfineRunsStats queries confine_runs on the machine-wide confine DB.
 func (db *DB) QueryConfineRunsStats(ctx context.Context, filter runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
-	conn, err := db.getConfineDB(ctx)
+	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
 		return runner.ConfineStatsResult{}, translateDBError(err)
 	}

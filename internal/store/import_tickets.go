@@ -687,10 +687,11 @@ func (s *Store) absentImportedTickets(batch map[string]bool) ([]string, error) {
 }
 
 // composeAllocatedMax validates every --allocated-max entry and re-keys it by
-// the COMPOSED prefix (the bare BL typed at the cutover is composed with the
-// project id_prefix exactly like every other prefix, AIRA-237 Task 1). An
-// unowned/non-ticket prefix or a value < 1 is a hard error (an operator
-// misconfiguration, never a per-row skip), returned before any write.
+// the COMPOSED prefix (the bare BL or CO typed at the cutover is composed with
+// the project id_prefix exactly like every other prefix, AIRA-237 Task 1 /
+// RANT-177). Any owned prefix (ticket or requirement) is accepted; an unowned
+// prefix or a value < 1 is a hard error (an operator misconfiguration, never a
+// per-row skip), returned before any write.
 func (s *Store) composeAllocatedMax(raw map[string]int64) (map[string]int64, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -701,8 +702,8 @@ func (s *Store) composeAllocatedMax(raw map[string]int64) (map[string]int64, err
 			return nil, fmt.Errorf("E_IMPORT_INVALID: --allocated-max value for %q must be >= 1 (got %d)", prefix, last)
 		}
 		composed := strings.ToUpper(s.canonicalID(strings.TrimSpace(prefix)))
-		if kind, owned := s.prefixes[composed]; !owned || kind != kindTicket {
-			return nil, fmt.Errorf("E_IMPORT_INVALID: --allocated-max unowned or non-ticket prefix %q", prefix)
+		if _, owned := s.prefixes[composed]; !owned {
+			return nil, fmt.Errorf("E_IMPORT_INVALID: --allocated-max unowned prefix %q", prefix)
 		}
 		out[composed] = last
 	}

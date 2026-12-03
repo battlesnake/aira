@@ -18,8 +18,17 @@ func TestNormaliseCommandKey(t *testing.T) {
 		{[]string{"python3", "-m", "pytest", "-q"}, "", "python3 -m pytest", CommandKeyProgramSubcommand},
 		{[]string{"python", "-W", "ignore", "-X", "dev", "--check-hash-based-pycs", "always", "-m", "unittest"}, "", "python -m unittest", CommandKeyProgramSubcommand},
 		{[]string{"python3", "-c", "pass"}, "", "python3", CommandKeyProgram},
-		{[]string{"python3", "-W", "ignore", "script.py"}, "", "python3", CommandKeyProgram},
-		{[]string{"python", "script.py", "sub"}, "", "python", CommandKeyProgram},
+		{[]string{"python3", "-I", "-c", "import sys"}, "", "python3", CommandKeyProgram},
+		{[]string{"python3", "-W", "ignore", "script.py"}, "", "python3 script.py", CommandKeyProgramSubcommand},
+		{[]string{"python", "script.py", "sub"}, "", "python script.py", CommandKeyProgramSubcommand},
+		{[]string{"python3", "/home/mark/wt-a/tools/wall_golden.py", "--fast"}, "", "python3 wall_golden.py", CommandKeyProgramSubcommand},
+		{[]string{"python3.12", "-m", "pytest", "-q"}, "", "python3.12 -m pytest", CommandKeyProgramSubcommand},
+		{[]string{"python3.12", "/tmp/work/check.py"}, "", "python3.12 check.py", CommandKeyProgramSubcommand},
+		{[]string{"python3.12", "-c", "pass"}, "", "python3.12", CommandKeyProgram},
+		{[]string{"bash", "-lc", "echo hi"}, "", "bash", CommandKeyProgram},
+		{[]string{"sh", "-c", "echo hi"}, "", "sh", CommandKeyProgram},
+		{[]string{"codex", "exec", "-o", "/tmp/out.txt"}, "", "codex", CommandKeyProgram},
+		{[]string{"make", "doc-readers"}, "", "make doc-readers", CommandKeyProgramSubcommand},
 		{[]string{"pytest", "-q", "tests/unit"}, "", "pytest", CommandKeyProgram},
 		{[]string{"pytest", "-k", "test_auth"}, "", "pytest", CommandKeyProgram},
 		{[]string{"pytest", "test_foo.py"}, "", "pytest", CommandKeyProgram},
@@ -109,6 +118,52 @@ func TestNormalizedResourceCommandKey(t *testing.T) {
 	}
 	if empty := NormalizedResourceCommandKey(nil, "", false); empty != "" {
 		t.Fatalf("empty argv key = %q, want empty", empty)
+	}
+
+	// WP-4c: bare generic shells and interpreters must not produce a shared
+	// repo-wide command_key fallback that pools unrelated inline scripts.
+	for _, argv := range [][]string{
+		{"sh", "-c", "echo a"},
+		{"/bin/bash", "-lc", "make foo"},
+		{"zsh", "-c", "pytest"},
+		{"dash", "-c", "true"},
+		{"python", "-c", "print(1)"},
+		{"python3", "-I", "-c", "import os"},
+		{"/usr/bin/python3.12", "-c", "pass"},
+		{"python3"},
+		{"python3", "-"},
+		{"env", "FOO=1", "bash", "-c", "echo hi"},
+	} {
+		if got := NormalizedResourceCommandKey(argv, "", false); got != "" {
+			t.Fatalf("NormalizedResourceCommandKey(%q) = %q, want empty (bare generic shell/interpreter)", argv, got)
+		}
+		if got := NormalizedResourceCommandKey(argv, "", true); got != "" {
+			t.Fatalf("NormalizedResourceCommandKey(%q, delegate=true) = %q, want empty", argv, got)
+		}
+	}
+
+	// Explicit --label always opts in cleanly even for generic shells/interpreters.
+	if got := NormalizedResourceCommandKey([]string{"bash", "-c", "run"}, "my-bash-job", false); got != "my-bash-job" {
+		t.Fatalf("labeled bash key = %q, want %q", got, "my-bash-job")
+	}
+
+	// Specific python3 -m <mod>, python3 <script.py>, make/cargo/go/codex keep working.
+	pyScriptA := NormalizedResourceCommandKey([]string{"/wt/a/.venv/bin/python3", "-u", "/wt/a/tools/wall_golden.py", "--out", "1"}, "", false)
+	pyScriptB := NormalizedResourceCommandKey([]string{"python3", "tools/wall_golden.py", "--out", "2"}, "", false)
+	if pyScriptA != "python3 wall_golden.py" || pyScriptA != pyScriptB {
+		t.Fatalf("python3 script keys = (%q, %q), want %q", pyScriptA, pyScriptB, "python3 wall_golden.py")
+	}
+	if got := NormalizedResourceCommandKey([]string{"python3", "-m", "pytest", "-q"}, "", false); got != "python3 -m pytest" {
+		t.Fatalf("python3 -m pytest key = %q, want %q", got, "python3 -m pytest")
+	}
+	if got := NormalizedResourceCommandKey([]string{"make", "-j4", "doc-readers"}, "", false); got != "make doc-readers" {
+		t.Fatalf("make target key = %q, want %q", got, "make doc-readers")
+	}
+	if got := NormalizedResourceCommandKey([]string{"cargo", "test", "--lib"}, "", false); got != "cargo test" {
+		t.Fatalf("cargo test key = %q, want %q", got, "cargo test")
+	}
+	if got := NormalizedResourceCommandKey([]string{"codex", "exec", "-o", "/tmp/rand.txt"}, "", false); got != "codex" {
+		t.Fatalf("codex key = %q, want %q", got, "codex")
 	}
 }
 
