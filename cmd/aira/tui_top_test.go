@@ -1984,3 +1984,151 @@ func TestTopSessionCellClaudeSessionOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestTopBarSliceAnonCacheAndOutsideConsumers(t *testing.T) {
+	frame := topTestFrame()
+	frame.SliceCurrentBytes = 16 * gib
+	frame.SliceReclaimableBytes = 11 * gib
+	frame.CeilingBasis = "system-pressure"
+	frame.OutsideConsumers = []runner.ConfineOutsideConsumer{
+		{PID: 123, Comm: "rust-analyzer", RSSBytes: 14 * gib},
+		{PID: 456, Comm: "node[red]", RSSBytes: 6 * gib},
+	}
+
+	bar := topBarFor(frame, nil, 0, nil)
+	if !bar.SliceUsageKnown || bar.SliceAnonBytes != 5*gib || bar.SliceCacheBytes != 11*gib {
+		t.Fatalf("bar slice split=%+v, want SliceUsageKnown=true anon=5G cache=11G", bar)
+	}
+	joined := strings.Join(bar.Notes, "\n")
+	if !strings.Contains(joined, "outside aira.slice: rust-analyzer 14336M, node[red[] 6144M") {
+		t.Fatalf("bar notes=%v, want outside aira.slice with escaped comm", bar.Notes)
+	}
+
+	// False-pass guard: machine-reserve basis MUST NOT emit outside aira.slice note.
+	frame.CeilingBasis = "machine-reserve"
+	noNoteBar := topBarFor(frame, nil, 0, nil)
+	if strings.Contains(strings.Join(noNoteBar.Notes, "\n"), "outside aira.slice") {
+		t.Fatalf("machine-reserve basis unexpectedly emitted outside consumer note: %v", noNoteBar.Notes)
+	}
+
+	// False-pass guard: zero SliceCurrentBytes must leave SliceUsageKnown=false.
+	frame.SliceCurrentBytes = 0
+	frame.SliceReclaimableBytes = 0
+	unknownUsageBar := topBarFor(frame, nil, 0, nil)
+	if unknownUsageBar.SliceUsageKnown {
+		t.Fatalf("zero SliceCurrentBytes fabricated SliceUsageKnown=true")
+	}
+}
+
+func TestTopWasteHighlightBoundaries(t *testing.T) {
+	makeRec := func(id string, pid int, age, reserve, rss int64, worker bool) runner.ConfineRecord {
+		r := topTestRecord(id, id, reserve, rss)
+		r.SupervisorPID = &pid
+		r.AgeSeconds = &age
+		r.Worker = worker
+		return r
+	}
+	// WasteHighlight requires: !Worker, AgeSeconds >= 120, ReserveBytes >= 512M, RSSBytes < ReserveBytes/4.
+	recs := []runner.ConfineRecord{
+		makeRec("CONFINE-hit-101-aa", 4101, 120, 512<<20, (512<<20)/4-1, false), // hit: exact min age & reserve, rss < 1/4
+		makeRec("CONFINE-young-102-bb", 4102, 119, 512<<20, 1<<20, false),       // miss: age 119 < 120
+		makeRec("CONFINE-small-103-cc", 4103, 300, (512<<20)-1, 1<<20, false),   // miss: reserve < 512M
+		makeRec("CONFINE-busy-104-dd", 4104, 300, 512<<20, (512<<20)/4, false),  // miss: rss == 1/4 (not strictly less)
+		makeRec("CONFINE-worker-105-ee", 4105, 300, 1*gib, 10<<20, true),        // miss: orphan worker
+	}
+	queued := topQueuedTestRecord("CONFINE-queued-201-ff", "queued", 4*gib)
+	qAge := int64(500)
+	queued.AgeSeconds = &qAge
+
+	listing := topTestListing(topTestFrame(), recs...)
+	listing.Queued = []runner.ConfineRecord{queued}
+	model, _ := topViewModel(topTick{}, listing)
+
+	want := map[string]bool{
+		"CONFINE-hit-101-aa":    true,
+		"CONFINE-young-102-bb":  false,
+		"CONFINE-small-103-cc":  false,
+		"CONFINE-busy-104-dd":   false,
+		"CONFINE-worker-105-ee": false,
+		"CONFINE-queued-201-ff": false,
+	}
+	if len(model.Rows) != len(want) {
+		t.Fatalf("rows=%d, want %d", len(model.Rows), len(want))
+	}
+	for _, row := range model.Rows {
+		if row.WasteHighlight != want[row.ID] {
+			t.Errorf("row %s WasteHighlight=%v, want %v", row.ID, row.WasteHighlight, want[row.ID])
+		}
+	}
+}
+
+func TestTopInspectorTextContainsFullMetadata(t *testing.T) {
+	pin := 8 * gib
+	peak := 3 * gib
+	age := int64(245)
+	longCmd := "pytest -v " + strings.Repeat("/some/very/long/test/path/test_mod.py ", 25)
+	cwd := "/home/mark/worktree/project"
+	rec := topTestRecord("CONFINE-insp-101-aa@session-a", "insp", 4*gib, 1536<<20)
+	rec.PinBytes = &pin
+	rec.PeakRSS = &peak
+	rec.AgeSeconds = &age
+	rec.Service = true
+	rec.Small = true
+	rec.AutoResized = true
+	rec.BlockedBy = []string{"ram", "cpu"}
+	rec.LaneWait = "kept"
+	rec.Command = &longCmd
+	rec.Cwd = &cwd
+
+	tiers := []runner.ConfineSessionTier{{Owner: "session-a", Tier: "high"}}
+	listing := topTestListing(topTestFrame(), rec)
+	listing.SessionTiers = &tiers
+	model, _ := topViewModel(topTick{}, listing)
+
+	text := model.Rows[0].InspectorText
+	for _, want := range []string{
+		"scope_id: CONFINE-insp-101-aa@session-a",
+		"owner: session-a",
+		"tier: high",
+		"booked: 4096M",
+		"pin: 8192M",
+		"cap: 4096M",
+		"rss: 1536M",
+		"peak: 3072M",
+		"pid: 4242",
+		"age: 4m5s",
+		"service=true",
+		"small=true",
+		"auto_resized=true",
+		"blocked_by=ram,cpu",
+		"lane_wait=kept",
+		"cwd: " + cwd,
+		"command: " + longCmd,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("InspectorText missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestTopSuggestedResizeCalculation(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	for _, tc := range []struct {
+		name    string
+		rss     *int64
+		reserve *int64
+		want    string
+	}{
+		{"floors at 256M", i64(50 << 20), i64(1024 << 20), "256M"},
+		{"rounds up to 64M boundary", i64(200 << 20), i64(1024 << 20), "320M"},
+		{"1.5x RSS when above 256M", i64(1024 << 20), i64(8192 << 20), "1536M"},
+		{"empty when equal to reserve", i64(256 << 20), i64(384 << 20), ""},
+		{"empty when above reserve", i64(900 << 20), i64(1024 << 20), ""},
+		{"empty when rss nil", nil, i64(1024 << 20), ""},
+		{"empty when reserve nil", i64(100 << 20), nil, ""},
+	} {
+		if got := topSuggestedResize(tc.rss, tc.reserve); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

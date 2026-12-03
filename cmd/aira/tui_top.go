@@ -193,12 +193,15 @@ func nextTopSortMode(mode topSortMode) topSortMode {
 type topTick struct {
 	Slots            []string
 	CPU              topCPUSample
+	prevCPU          topCPUSample
 	ShowCwd          bool
 	SortMode         topSortMode
 	FilterText       string
 	FilterInputOpen  bool
 	Paused           bool
 	PausedSnapshot   *runner.ConfineListResult
+	lastSnapshot     *runner.ConfineListResult
+	manualRefresh    bool
 	ExpandAllWorkers bool
 	ExpandedPools    map[string]bool
 	InspectorOpen    bool
@@ -221,6 +224,7 @@ func cloneTopTick(tick topTick) topTick {
 	next := tick
 	next.Slots = slices.Clone(tick.Slots)
 	next.CPU.Scopes = maps.Clone(tick.CPU.Scopes)
+	next.prevCPU.Scopes = maps.Clone(tick.prevCPU.Scopes)
 	next.ExpandedPools = maps.Clone(tick.ExpandedPools)
 	return next
 }
@@ -329,11 +333,17 @@ func formatConfineAgeShort(seconds int64) string {
 }
 
 func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel, topTick) {
-	lastHeader := "COMMAND"
-	if previous.ShowCwd {
-		lastHeader = "DIRECTORY"
+	var headers []string
+	if previous.SessionRollup {
+		headers = []string{"SESSION", "TIER", "RUNNING", "QUEUED", "BOOKED", "RSS", "WASTE", "CPU CORES"}
+	} else {
+		lastHeader := "COMMAND"
+		if previous.ShowCwd {
+			lastHeader = "DIRECTORY"
+		}
+		headers = []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}
 	}
-	model := panelModel{Headers: []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}}
+	model := panelModel{Headers: headers}
 	if result.Verdict == "unevaluated" {
 		reason := strings.TrimSpace(result.Reason)
 		if reason == "" {
@@ -347,15 +357,47 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 	}
 	marks := topSessionTierMarks(result.SessionTiers)
 	byID := make(map[string]runner.ConfineRecord, len(result.Scopes))
-	live := make([]string, 0, len(result.Scopes))
+	parentByPID := make(map[int]string, len(result.Scopes))
 	for _, record := range result.Scopes {
-		if record.ScopeID != "" {
-			byID[record.ScopeID] = record
-			live = append(live, record.ScopeID)
+		if record.ScopeID == "" {
+			continue
+		}
+		byID[record.ScopeID] = record
+		if !record.Worker && record.SupervisorPID != nil {
+			if _, exists := parentByPID[*record.SupervisorPID]; !exists {
+				parentByPID[*record.SupervisorPID] = record.ScopeID
+			}
 		}
 	}
-	next := topTick{Slots: assignTopSlots(previous.Slots, live), CPU: topCPUSampleFrom(result), ShowCwd: previous.ShowCwd}
-	delta := topCPUDeltaBetween(previous.CPU, next.CPU)
+	workersByParent := make(map[string][]runner.ConfineRecord)
+	live := make([]string, 0, len(result.Scopes))
+	for _, record := range result.Scopes {
+		if record.ScopeID == "" {
+			continue
+		}
+		if record.Worker && record.SupervisorPID != nil {
+			if parentID, ok := parentByPID[*record.SupervisorPID]; ok {
+				workersByParent[parentID] = append(workersByParent[parentID], record)
+				continue
+			}
+		}
+		live = append(live, record.ScopeID)
+	}
+
+	next := cloneTopTick(previous)
+	next.Slots = assignTopSlots(previous.Slots, live)
+	currentCPU := topCPUSampleFrom(result)
+	prevCPU := previous.CPU
+	if currentCPU.UnixNano > 0 && currentCPU.UnixNano == previous.CPU.UnixNano && previous.prevCPU.UnixNano > 0 {
+		prevCPU = previous.prevCPU
+	} else {
+		next.prevCPU = previous.CPU
+	}
+	next.CPU = currentCPU
+	snap := result
+	next.lastSnapshot = &snap
+
+	delta := topCPUDeltaBetween(prevCPU, next.CPU)
 	drawn := make([]topBarRegion, 0, len(next.Slots))
 	cpuDrawn := make([]topBarRegion, 0, len(next.Slots))
 	vramDrawn := make([]topBarRegion, 0, len(next.Slots))
@@ -363,69 +405,229 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 	var unevaluated, cpuUnevaluated int
 	var cpuClaimed, offset, vramOffset int64
 
+	type topPoolEntry struct {
+		slot            int
+		parent          runner.ConfineRecord
+		workers         []runner.ConfineRecord
+		expanded        bool
+		colour          string
+		reserve         topReserve
+		rss             *int64
+		rate            int64
+		rateKnown       bool
+		waste           int64
+		wasteKnown      bool
+		headerRow       tableRow
+		childRows       []tableRow
+		matchingWorkers []runner.ConfineRecord
+	}
+
+	entries := make([]topPoolEntry, 0, len(next.Slots))
 	for slot, scopeID := range next.Slots {
 		record, ok := byID[scopeID]
 		if scopeID == topSlotFree || !ok {
 			continue
 		}
-		reserve := topReserveFor(record)
 		colour := topSlotColour(slot)
-		rate, rateKnown := topScopeCPURate(previous.CPU, next.CPU, delta, scopeID)
-		lastText := record.Command
-		if previous.ShowCwd {
-			lastText = record.Cwd
-		}
-		owner := record.Owner
-		if owner == "" {
-			owner = runner.ConfineUnknownOwner
-		}
-		model.Rows = append(model.Rows, tableRow{
-			ID: scopeID, Colour: colour,
-			ConfirmText: fmt.Sprintf("%s (owner %s, current reserve %s, live usage %s)", record.Name, owner, reserve.String(), topRAMCell(record.RSSBytes)),
-			KillText:    topKillText(record),
-			Cells: []string{
-				fmt.Sprint(slot), record.Name, confineNum(record.SupervisorPID),
-				topLiveCell(record), topAgeCell(record.AgeSeconds), topReservationCell(record, reserve),
-				topRAMCell(record.RSSBytes), topCPUCell(rate, rateKnown), topVRAMCell(record.VRAMBytes),
-				topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
-			},
-		})
-		if reserve.State == topReserveSet {
-			region := topBarRegion{Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: offset, Size: reserve.Bytes}
-			region.Used, region.UsedKnown = topUsedWithin(record.RSSBytes, reserve.Bytes)
-			region.Peak, region.PeakKnown = topPeakWithin(record.PeakRSS, region.Used, reserve.Bytes)
-			drawn = append(drawn, region)
-			offset += reserve.Bytes
-		} else {
-			unevaluated++
-		}
-		if record.VRAMBytes != nil && *record.VRAMBytes > 0 {
-			vramDrawn = append(vramDrawn, topBarRegion{
-				Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: vramOffset, Size: *record.VRAMBytes,
+		workers := workersByParent[scopeID]
+		if len(workers) == 0 {
+			reserve := topReserveFor(record)
+			rate, rateKnown := topScopeCPURate(prevCPU, next.CPU, delta, scopeID)
+			row := topLiveRow(slot, colour, record, reserve, rate, rateKnown, previous.ShowCwd, marks)
+			if reserve.State == topReserveSet {
+				region := topBarRegion{Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: offset, Size: reserve.Bytes}
+				region.Used, region.UsedKnown = topUsedWithin(record.RSSBytes, reserve.Bytes)
+				region.Peak, region.PeakKnown = topPeakWithin(record.PeakRSS, region.Used, reserve.Bytes)
+				drawn = append(drawn, region)
+				offset += reserve.Bytes
+			} else {
+				unevaluated++
+			}
+			if record.VRAMBytes != nil && *record.VRAMBytes > 0 {
+				vramDrawn = append(vramDrawn, topBarRegion{
+					Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: vramOffset, Size: *record.VRAMBytes,
+				})
+				vramOffset += *record.VRAMBytes
+			}
+			if !rateKnown {
+				cpuUnevaluated++
+			} else {
+				cpuDrawn = append(cpuDrawn, topBarRegion{
+					Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: cpuClaimed, Size: rate,
+				})
+				cpuClaimed += rate
+			}
+			var waste int64
+			var wasteKnown bool
+			if reserve.State == topReserveSet && record.RSSBytes != nil && *record.RSSBytes >= 0 {
+				waste = max(reserve.Bytes-*record.RSSBytes, 0)
+				wasteKnown = true
+			}
+			entries = append(entries, topPoolEntry{
+				slot: slot, parent: record, colour: colour, reserve: reserve,
+				rss: record.RSSBytes, rate: rate, rateKnown: rateKnown,
+				waste: waste, wasteKnown: wasteKnown, headerRow: row,
 			})
-			vramOffset += *record.VRAMBytes
-		}
-		if !rateKnown {
-			cpuUnevaluated++
 			continue
 		}
-		cpuDrawn = append(cpuDrawn, topBarRegion{
-			Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: cpuClaimed, Size: rate,
+
+		members := make([]runner.ConfineRecord, 0, 1+len(workers))
+		members = append(members, record)
+		members = append(members, workers...)
+
+		poolReserve, poolPin, poolUneval := topSumPoolReserve(members)
+		unevaluated += poolUneval
+		poolRSS := topSumPoolMemory(members, func(r runner.ConfineRecord) *int64 { return r.RSSBytes })
+		poolPeak := topSumPoolMemory(members, func(r runner.ConfineRecord) *int64 { return r.PeakRSS })
+		poolVRAM := topSumPoolVRAM(members)
+		poolRate, poolRateKnown := topSumPoolCPU(members, prevCPU, next.CPU, delta)
+
+		if poolReserve.State == topReserveSet {
+			region := topBarRegion{Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: offset, Size: poolReserve.Bytes}
+			region.Used, region.UsedKnown = topUsedWithin(poolRSS, poolReserve.Bytes)
+			region.Peak, region.PeakKnown = topPeakWithin(poolPeak, region.Used, poolReserve.Bytes)
+			drawn = append(drawn, region)
+			offset += poolReserve.Bytes
+		}
+		if poolVRAM != nil && *poolVRAM > 0 {
+			vramDrawn = append(vramDrawn, topBarRegion{
+				Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: vramOffset, Size: *poolVRAM,
+			})
+			vramOffset += *poolVRAM
+		}
+		if !poolRateKnown {
+			cpuUnevaluated += len(members)
+		} else {
+			cpuDrawn = append(cpuDrawn, topBarRegion{
+				Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: cpuClaimed, Size: poolRate,
+			})
+			cpuClaimed += poolRate
+		}
+
+		expanded := previous.ExpandAllWorkers || previous.ExpandedPools[record.ScopeID]
+		headerRow := topPoolHeaderRow(slot, colour, record, workers, expanded, poolReserve, poolPin, poolRSS, poolPeak, poolVRAM, poolRate, poolRateKnown, previous.ShowCwd, marks)
+		childRows := make([]tableRow, 0, len(workers))
+		if expanded {
+			for _, worker := range workers {
+				wRate, wRateKnown := topScopeCPURate(prevCPU, next.CPU, delta, worker.ScopeID)
+				childRows = append(childRows, topWorkerChildRow(record.ScopeID, colour, worker, wRate, wRateKnown, previous.ShowCwd, marks))
+			}
+		}
+		var waste int64
+		var wasteKnown bool
+		if poolReserve.State == topReserveSet && poolRSS != nil && *poolRSS >= 0 {
+			waste = max(poolReserve.Bytes-*poolRSS, 0)
+			wasteKnown = true
+		}
+		entries = append(entries, topPoolEntry{
+			slot: slot, parent: record, workers: workers, expanded: expanded,
+			colour: colour, reserve: poolReserve, rss: poolRSS, rate: poolRate, rateKnown: poolRateKnown,
+			waste: waste, wasteKnown: wasteKnown, headerRow: headerRow, childRows: childRows,
 		})
-		cpuClaimed += rate
 	}
-	for index, record := range result.Queued {
-		model.Rows = append(model.Rows, topQueuedRow(record, previous.ShowCwd, index+1, marks))
-	}
+
 	if unevaluated > 0 {
 		notes = append(notes, fmt.Sprintf("%d %s with an unevaluated reservation not drawn (the daemon holds no admission record for %s)",
 			unevaluated, confinePlural(unevaluated, "scope", "scopes"), confinePlural(unevaluated, "it", "them")))
 	}
 	model.Bar = topBarFor(result.SliceReserve, drawn, offset, notes)
 	model.Bar.Lane = topLaneLine(result.SliceReserve)
-	model.CPUBar = topCPUBarFor(result.SliceReserve, previous.CPU, next.CPU, delta, cpuDrawn, cpuClaimed, cpuUnevaluated)
+	model.CPUBar = topCPUBarFor(result.SliceReserve, prevCPU, next.CPU, delta, cpuDrawn, cpuClaimed, cpuUnevaluated)
 	model.VRAMBar = topVRAMBarFor(result.SliceReserve, vramDrawn, vramOffset)
-	model.Footer = topFooter(result)
+
+	needle := strings.ToLower(previous.FilterText)
+	var totalBeforeFilter int
+	if previous.SessionRollup {
+		allRollup := topSessionRollupRows(result, prevCPU, next.CPU, delta, marks)
+		totalBeforeFilter = len(allRollup)
+		if needle != "" {
+			for _, item := range allRollup {
+				if item.matches(needle) {
+					model.Rows = append(model.Rows, item.row)
+				}
+			}
+		} else {
+			for _, item := range allRollup {
+				model.Rows = append(model.Rows, item.row)
+			}
+		}
+	} else {
+		if previous.SortMode != "" && previous.SortMode != topSortSlot {
+			slices.SortStableFunc(entries, func(a, b topPoolEntry) int {
+				switch previous.SortMode {
+				case topSortRAM:
+					if cmp := topCompareOptionalInt64Desc(a.rss, b.rss); cmp != 0 {
+						return cmp
+					}
+				case topSortBooked:
+					if cmp := topCompareReserveDesc(a.reserve, b.reserve); cmp != 0 {
+						return cmp
+					}
+				case topSortWaste:
+					if cmp := topCompareFlagInt64Desc(a.wasteKnown, a.waste, b.wasteKnown, b.waste); cmp != 0 {
+						return cmp
+					}
+				case topSortCPU:
+					if cmp := topCompareFlagInt64Desc(a.rateKnown, a.rate, b.rateKnown, b.rate); cmp != 0 {
+						return cmp
+					}
+				case topSortAge:
+					if cmp := topCompareOptionalInt64Desc(a.parent.AgeSeconds, b.parent.AgeSeconds); cmp != 0 {
+						return cmp
+					}
+				}
+				return a.slot - b.slot
+			})
+		}
+		for _, entry := range entries {
+			totalBeforeFilter += 1 + len(entry.childRows)
+		}
+		totalBeforeFilter += len(result.Queued)
+
+		if needle == "" {
+			for _, entry := range entries {
+				model.Rows = append(model.Rows, entry.headerRow)
+				model.Rows = append(model.Rows, entry.childRows...)
+			}
+			for index, record := range result.Queued {
+				model.Rows = append(model.Rows, topQueuedRow(record, previous.ShowCwd, index+1, marks))
+			}
+		} else {
+			for _, entry := range entries {
+				parentMatches := topRecordMatchesFilter(entry.parent, needle)
+				if len(entry.workers) == 0 {
+					if parentMatches {
+						model.Rows = append(model.Rows, entry.headerRow)
+					}
+					continue
+				}
+				if parentMatches {
+					model.Rows = append(model.Rows, entry.headerRow)
+					model.Rows = append(model.Rows, entry.childRows...)
+					continue
+				}
+				anyWorkerMatches := false
+				for i, worker := range entry.workers {
+					if topRecordMatchesFilter(worker, needle) {
+						if !anyWorkerMatches {
+							model.Rows = append(model.Rows, entry.headerRow)
+							anyWorkerMatches = true
+						}
+						if entry.expanded && i < len(entry.childRows) {
+							model.Rows = append(model.Rows, entry.childRows[i])
+						}
+					}
+				}
+			}
+			for index, record := range result.Queued {
+				if topRecordMatchesFilter(record, needle) {
+					model.Rows = append(model.Rows, topQueuedRow(record, previous.ShowCwd, index+1, marks))
+				}
+			}
+		}
+	}
+
+	model.Footer = topFooterWithState(result, previous, len(model.Rows), totalBeforeFilter)
 	return model, next
 }
 
@@ -438,7 +640,8 @@ func topQueuedRow(record runner.ConfineRecord, showCwd bool, position int, marks
 		ID: record.ScopeID, Queued: true, KillText: topKillText(record),
 		ConfirmText: fmt.Sprintf("push %s (owner %s, requested %s, listed queue position %d) to the front of the admission queue",
 			record.Name, record.Owner, topQueuedBytesCell(record.ReserveBytes, "0M req"), position),
-		Colour: topColourQueued,
+		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0),
+		Colour:        topColourQueued,
 		Cells: []string{
 			"-", record.Name, confineNum(record.SupervisorPID),
 			topQueuedState(record), topAgeCell(record.AgeSeconds), topQueuedBytesCell(record.ReserveBytes, "0M req"),
@@ -745,6 +948,11 @@ func topBarFor(reserve *runner.ConfineSliceReserve, scopes []topBarRegion, claim
 		return bar
 	}
 	bar.Evaluated, bar.Total = true, reserve.SystemMemTotalBytes
+	if reserve.SliceCurrentBytes > 0 && reserve.SliceReclaimableBytes >= 0 {
+		bar.SliceAnonBytes = max(reserve.SliceCurrentBytes-reserve.SliceReclaimableBytes, 0)
+		bar.SliceCacheBytes = max(reserve.SliceCurrentBytes-bar.SliceAnonBytes, 0)
+		bar.SliceUsageKnown = true
+	}
 	if reserve.ReservationBytes > 0 {
 		bar.Regions = append(bar.Regions, topBarRegion{
 			Kind: topRegionScopeless, Slot: topScopelessSlot, Colour: topColourScopeless,
@@ -759,6 +967,17 @@ func topBarFor(reserve *runner.ConfineSliceReserve, scopes []topBarRegion, claim
 		bar.Outside, bar.OutsideKnown = max(systemUsed-sliceUsed, 0), true
 	} else {
 		bar.Notes = append(bar.Notes, "system MemAvailable is unevaluated, so out-of-slice usage is not drawn")
+	}
+	if len(reserve.OutsideConsumers) > 0 && reserve.CeilingBasis == "system-pressure" {
+		items := make([]string, 0, len(reserve.OutsideConsumers))
+		for _, consumer := range reserve.OutsideConsumers {
+			name := tview.Escape(topPrintable(consumer.Comm))
+			if name == "" {
+				name = "pid " + strconv.Itoa(consumer.PID)
+			}
+			items = append(items, fmt.Sprintf("%s %s", name, runner.FormatConfineMegabytes(consumer.RSSBytes)))
+		}
+		bar.Notes = append(bar.Notes, "outside aira.slice: "+strings.Join(items, ", "))
 	}
 	bar.closeStack("free", "rest of system")
 	bar.Markers = topMarkersFor(reserve)
@@ -984,4 +1203,493 @@ func topFooter(result runner.ConfineListResult) string {
 		parts = append(parts, exclusive)
 	}
 	return strings.Join(parts, " | ")
+}
+
+func topLiveRow(slot int, colour string, record runner.ConfineRecord, reserve topReserve, rate int64, rateKnown, showCwd bool, marks map[string]string) tableRow {
+	return topBuildLiveRow(
+		fmt.Sprint(slot), record.Name, "", false, 0, colour,
+		record, reserve, record.PinBytes, record.RSSBytes, record.PeakRSS, record.VRAMBytes,
+		rate, rateKnown, showCwd, marks,
+	)
+}
+
+func topPoolHeaderRow(slot int, colour string, parent runner.ConfineRecord, workers []runner.ConfineRecord, expanded bool,
+	poolReserve topReserve, poolPin, poolRSS, poolPeak, poolVRAM *int64, poolRate int64, poolRateKnown, showCwd bool, marks map[string]string) tableRow {
+	prefix := "▸ "
+	if expanded {
+		prefix = "▾ "
+	}
+	nameCell := fmt.Sprintf("%s%s [%dw]", prefix, parent.Name, len(workers))
+	return topBuildLiveRow(
+		fmt.Sprint(slot), nameCell, parent.ScopeID, true, len(workers), colour,
+		parent, poolReserve, poolPin, poolRSS, poolPeak, poolVRAM,
+		poolRate, poolRateKnown, showCwd, marks,
+	)
+}
+
+func topWorkerChildRow(parentScopeID, colour string, worker runner.ConfineRecord, rate int64, rateKnown, showCwd bool, marks map[string]string) tableRow {
+	return topBuildLiveRow(
+		"", "  └ "+worker.Name, parentScopeID, false, 0, colour,
+		worker, topReserveFor(worker), worker.PinBytes, worker.RSSBytes, worker.PeakRSS, worker.VRAMBytes,
+		rate, rateKnown, showCwd, marks,
+	)
+}
+
+func topBuildLiveRow(slotCell, nameCell, poolParentID string, isPoolHeader bool, workerCount int, colour string,
+	record runner.ConfineRecord, reserve topReserve, pinBytes, rssBytes, peakBytes, vramBytes *int64,
+	rate int64, rateKnown, showCwd bool, marks map[string]string) tableRow {
+	lastText := record.Command
+	if showCwd {
+		lastText = record.Cwd
+	}
+	owner := record.Owner
+	if owner == "" {
+		owner = runner.ConfineUnknownOwner
+	}
+	resRecord := record
+	resRecord.PinBytes = pinBytes
+	confirmReserve := reserve
+	confirmRSS := rssBytes
+	if isPoolHeader {
+		confirmReserve = topReserveFor(record)
+		confirmRSS = record.RSSBytes
+	}
+	inspRecord := record
+	inspRecord.PinBytes = pinBytes
+	inspRecord.RSSBytes = rssBytes
+	inspRecord.PeakRSS = peakBytes
+	return tableRow{
+		ID:              record.ScopeID,
+		Colour:          colour,
+		PoolParentID:    poolParentID,
+		IsPoolHeader:    isPoolHeader,
+		WorkerCount:     workerCount,
+		SuggestedResize: topSuggestedResize(record.RSSBytes, record.ReserveBytes),
+		InspectorText:   topInspectorText(inspRecord, reserve, marks, workerCount),
+		WasteHighlight:  topWasteHighlight(record, reserve, rssBytes),
+		ConfirmText:     fmt.Sprintf("%s (owner %s, current reserve %s, live usage %s)", record.Name, owner, confirmReserve.String(), topRAMCell(confirmRSS)),
+		KillText:        topKillText(record),
+		Cells: []string{
+			slotCell, nameCell, confineNum(record.SupervisorPID),
+			topLiveCell(record), topAgeCell(record.AgeSeconds), topReservationCell(resRecord, reserve),
+			topRAMCell(rssBytes), topCPUCell(rate, rateKnown), topVRAMCell(vramBytes),
+			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
+		},
+	}
+}
+
+func topSumPoolReserve(members []runner.ConfineRecord) (topReserve, *int64, int) {
+	parentReserve := topReserveFor(members[0])
+	if parentReserve.State != topReserveSet {
+		return topReserve{State: topReserveUnevaluated}, nil, 1
+	}
+	var sumReserve, sumPin int64
+	var anyPin bool
+	var uneval int
+	for _, member := range members {
+		res := topReserveFor(member)
+		if res.State != topReserveSet {
+			uneval++
+			continue
+		}
+		sumReserve += res.Bytes
+		if member.PinBytes != nil {
+			anyPin = true
+			sumPin += *member.PinBytes
+		} else {
+			sumPin += res.Bytes
+		}
+	}
+	var pinPtr *int64
+	if anyPin && sumPin > sumReserve {
+		pinPtr = &sumPin
+	}
+	return topReserve{Bytes: sumReserve, State: topReserveSet}, pinPtr, uneval
+}
+
+func topSumPoolMemory(members []runner.ConfineRecord, pick func(runner.ConfineRecord) *int64) *int64 {
+	var total int64
+	var anyValue bool
+	for _, member := range members {
+		value := pick(member)
+		if value == nil {
+			if !member.Pending {
+				return nil
+			}
+			continue
+		}
+		if *value < 0 {
+			return nil
+		}
+		total += *value
+		anyValue = true
+	}
+	if !anyValue {
+		return nil
+	}
+	return &total
+}
+
+func topSumPoolVRAM(members []runner.ConfineRecord) *int64 {
+	if members[0].VRAMBytes == nil {
+		return nil
+	}
+	var total int64
+	for _, member := range members {
+		if member.VRAMBytes == nil {
+			if !member.Pending {
+				return nil
+			}
+			continue
+		}
+		total += *member.VRAMBytes
+	}
+	return &total
+}
+
+func topSumPoolCPU(members []runner.ConfineRecord, previous, current topCPUSample, delta topCPUDelta) (int64, bool) {
+	if !delta.OK {
+		return 0, false
+	}
+	var total int64
+	for _, member := range members {
+		rate, ok := topScopeCPURate(previous, current, delta, member.ScopeID)
+		if !ok {
+			return 0, false
+		}
+		total += rate
+	}
+	return total, true
+}
+
+func topSuggestedResize(rssBytes, reserveBytes *int64) string {
+	if rssBytes == nil || *rssBytes < 0 || reserveBytes == nil || *reserveBytes <= 0 {
+		return ""
+	}
+	const mib64 = int64(64) << 20
+	const floor256M = int64(256) << 20
+	raw := max(*rssBytes*3/2, floor256M)
+	suggested := ((raw + mib64 - 1) / mib64) * mib64
+	if suggested >= *reserveBytes {
+		return ""
+	}
+	return runner.FormatConfineMegabytes(suggested)
+}
+
+func topWasteHighlight(record runner.ConfineRecord, reserve topReserve, rss *int64) bool {
+	if record.Worker || reserve.State != topReserveSet || reserve.Bytes < 512<<20 {
+		return false
+	}
+	if record.AgeSeconds == nil || *record.AgeSeconds < 120 {
+		return false
+	}
+	if rss == nil || *rss < 0 {
+		return false
+	}
+	return *rss < reserve.Bytes/4
+}
+
+func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map[string]string, workerCount int) string {
+	owner := strings.TrimSpace(record.Owner)
+	if owner == "" {
+		owner = runner.ConfineUnknownOwner
+	}
+	tier := "unevaluated"
+	if marks != nil {
+		tier = "medium"
+		if _, _, _, parsedOwner, ok := runner.ParseConfineScopeID(record.ScopeID); ok && parsedOwner != "" {
+			if marked := marks[parsedOwner]; marked != "" {
+				tier = marked
+			}
+		} else if marked := marks[owner]; marked != "" {
+			tier = marked
+		}
+	}
+	pinText := "same"
+	if record.PinBytes != nil {
+		pinText = runner.FormatConfineMegabytes(*record.PinBytes)
+	}
+	capText := "unevaluated"
+	if record.Cap != nil {
+		if capBytes, err := strconv.ParseInt(strings.TrimSpace(*record.Cap), 10, 64); err == nil && capBytes >= 0 {
+			capText = runner.FormatConfineMegabytes(capBytes)
+		} else {
+			capText = topPrintable(*record.Cap)
+		}
+	}
+	blocked := "none"
+	if len(record.BlockedBy) > 0 {
+		blocked = strings.Join(record.BlockedBy, ",")
+	}
+	laneWait := "none"
+	if record.LaneWait != "" {
+		laneWait = record.LaneWait
+	}
+	cwdText := "unevaluated"
+	if record.Cwd != nil {
+		cwdText = topPrintable(*record.Cwd)
+	}
+	cmdText := "unevaluated"
+	if record.Command != nil {
+		cmdText = topPrintable(*record.Command)
+	}
+	flags := fmt.Sprintf("service=%t small=%t auto_resized=%t", record.Service, record.Small, record.AutoResized)
+	if workerCount > 0 {
+		flags += fmt.Sprintf(" workers=%d", workerCount)
+	}
+	queueLine := fmt.Sprintf("blocked_by=%s lane_wait=%s", blocked, laneWait)
+	if record.HeldByHead {
+		queueLine += " held_by_head=true"
+	}
+	return strings.Join([]string{
+		"scope_id: " + topPrintable(record.ScopeID),
+		fmt.Sprintf("owner: %s  tier: %s  pid: %s  age: %s", topPrintable(owner), tier, confineNum(record.SupervisorPID), topAgeCell(record.AgeSeconds)),
+		fmt.Sprintf("booked: %s  pin: %s  cap: %s  rss: %s  peak: %s", reserve.String(), pinText, capText, topRAMCell(record.RSSBytes), topRAMCell(record.PeakRSS)),
+		"flags: " + flags,
+		"queue: " + queueLine,
+		"cwd: " + cwdText,
+		"command: " + cmdText,
+	}, "\n")
+}
+
+func topRecordMatchesFilter(record runner.ConfineRecord, needleLower string) bool {
+	if needleLower == "" {
+		return true
+	}
+	for _, field := range []string{record.Name, record.Owner, record.ScopeID} {
+		if strings.Contains(strings.ToLower(field), needleLower) {
+			return true
+		}
+	}
+	if record.Command != nil && strings.Contains(strings.ToLower(*record.Command), needleLower) {
+		return true
+	}
+	if record.Cwd != nil && strings.Contains(strings.ToLower(*record.Cwd), needleLower) {
+		return true
+	}
+	return false
+}
+
+func topCompareOptionalInt64Desc(a, b *int64) int {
+	aOK := a != nil && *a >= 0
+	bOK := b != nil && *b >= 0
+	var av, bv int64
+	if aOK {
+		av = *a
+	}
+	if bOK {
+		bv = *b
+	}
+	return topCompareFlagInt64Desc(aOK, av, bOK, bv)
+}
+
+func topCompareReserveDesc(a, b topReserve) int {
+	return topCompareFlagInt64Desc(a.State == topReserveSet, a.Bytes, b.State == topReserveSet, b.Bytes)
+}
+
+func topCompareFlagInt64Desc(aOK bool, a int64, bOK bool, b int64) int {
+	if aOK != bOK {
+		if aOK {
+			return -1
+		}
+		return 1
+	}
+	if !aOK {
+		return 0
+	}
+	if a > b {
+		return -1
+	}
+	if a < b {
+		return 1
+	}
+	return 0
+}
+
+type topSessionRollupItem struct {
+	row     tableRow
+	records []runner.ConfineRecord
+}
+
+func (item topSessionRollupItem) matches(needleLower string) bool {
+	if strings.Contains(strings.ToLower(item.row.SessionOwner), needleLower) ||
+		strings.Contains(strings.ToLower(item.row.Cells[0]), needleLower) {
+		return true
+	}
+	for _, record := range item.records {
+		if topRecordMatchesFilter(record, needleLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func topSessionOwnerKey(record runner.ConfineRecord) string {
+	if _, _, _, parsed, ok := runner.ParseConfineScopeID(record.ScopeID); ok && parsed != "" && parsed != runner.ConfineUnknownOwner {
+		return parsed
+	}
+	owner := strings.TrimSpace(record.Owner)
+	if owner != "" && owner != runner.ConfineUnknownOwner {
+		return owner
+	}
+	return ""
+}
+
+func topSessionOwnerDisplay(owner string) string {
+	switch {
+	case owner == "":
+		return "unknown"
+	case isWorktreeHash(owner):
+		return owner[:8]
+	case runner.IsConfineSessionOwner(owner):
+		return owner[:len(runner.ConfineSessionOwnerPrefix)+8]
+	default:
+		return owner
+	}
+}
+
+func topSessionRollupRows(result runner.ConfineListResult, previous, current topCPUSample, delta topCPUDelta, marks map[string]string) []topSessionRollupItem {
+	type acc struct {
+		owner       string
+		running     int
+		queued      int
+		booked      int64
+		bookedKnown bool
+		rss         int64
+		rssKnown    bool
+		waste       int64
+		wasteKnown  bool
+		cpu         int64
+		cpuKnown    bool
+		records     []runner.ConfineRecord
+	}
+	byOwner := make(map[string]*acc)
+	ensure := func(owner string) *acc {
+		entry, ok := byOwner[owner]
+		if !ok {
+			entry = &acc{owner: owner}
+			byOwner[owner] = entry
+		}
+		return entry
+	}
+	for _, record := range result.Scopes {
+		entry := ensure(topSessionOwnerKey(record))
+		entry.running++
+		entry.records = append(entry.records, record)
+		if record.ReserveBytes != nil && *record.ReserveBytes >= 0 {
+			entry.booked += *record.ReserveBytes
+			entry.bookedKnown = true
+		}
+		if record.RSSBytes != nil && *record.RSSBytes >= 0 {
+			entry.rss += *record.RSSBytes
+			entry.rssKnown = true
+		}
+		if record.ReserveBytes != nil && *record.ReserveBytes >= 0 && record.RSSBytes != nil && *record.RSSBytes >= 0 {
+			entry.waste += max(*record.ReserveBytes-*record.RSSBytes, 0)
+			entry.wasteKnown = true
+		}
+		if rate, ok := topScopeCPURate(previous, current, delta, record.ScopeID); ok {
+			entry.cpu += rate
+			entry.cpuKnown = true
+		}
+	}
+	for _, record := range result.Queued {
+		entry := ensure(topSessionOwnerKey(record))
+		entry.queued++
+		entry.records = append(entry.records, record)
+	}
+
+	entries := make([]*acc, 0, len(byOwner))
+	for _, entry := range byOwner {
+		entries = append(entries, entry)
+	}
+	slices.SortFunc(entries, func(a, b *acc) int {
+		if cmp := topCompareFlagInt64Desc(a.bookedKnown || a.running == 0, a.booked, b.bookedKnown || b.running == 0, b.booked); cmp != 0 {
+			return cmp
+		}
+		if a.running != b.running {
+			return b.running - a.running
+		}
+		if a.queued != b.queued {
+			return b.queued - a.queued
+		}
+		return strings.Compare(topSessionOwnerDisplay(a.owner), topSessionOwnerDisplay(b.owner))
+	})
+
+	items := make([]topSessionRollupItem, 0, len(entries))
+	for _, entry := range entries {
+		display := topSessionOwnerDisplay(entry.owner)
+		tier := "unevaluated"
+		if result.SessionTiers != nil {
+			if entry.owner == "" {
+				tier = "—"
+			} else if t := marks[entry.owner]; t != "" {
+				tier = t
+			} else {
+				tier = "medium"
+			}
+		}
+		bookedCell := "unevaluated"
+		if entry.bookedKnown || entry.running == 0 {
+			bookedCell = runner.FormatConfineMegabytes(entry.booked)
+		}
+		rssCell := "unevaluated"
+		if entry.rssKnown || entry.running == 0 {
+			rssCell = runner.FormatConfineMegabytes(entry.rss)
+		}
+		wasteCell := "unevaluated"
+		if entry.wasteKnown || entry.running == 0 {
+			wasteCell = runner.FormatConfineMegabytes(entry.waste)
+		}
+		cpuCell := "unevaluated"
+		if delta.OK && (entry.cpuKnown || entry.running == 0) {
+			cpuCell = topFormatCores(entry.cpu)
+		}
+		id := "session:unknown"
+		if entry.owner != "" {
+			id = "session:" + entry.owner
+		}
+		inspector := strings.Join([]string{
+			"session: " + display,
+			"owner: " + entry.owner + "  tier: " + tier,
+			fmt.Sprintf("running: %d  queued: %d", entry.running, entry.queued),
+			fmt.Sprintf("booked: %s  rss: %s  waste: %s  cpu: %s", bookedCell, rssCell, wasteCell, cpuCell),
+		}, "\n")
+		items = append(items, topSessionRollupItem{
+			records: entry.records,
+			row: tableRow{
+				ID:            id,
+				SessionOwner:  entry.owner,
+				InspectorText: inspector,
+				Cells: []string{
+					display, tier, strconv.Itoa(entry.running), strconv.Itoa(entry.queued),
+					bookedCell, rssCell, wasteCell, cpuCell,
+				},
+			},
+		})
+	}
+	return items
+}
+
+func topFooterWithState(result runner.ConfineListResult, tick topTick, shown, total int) string {
+	var badges []string
+	if tick.Paused {
+		badges = append(badges, "[PAUSED]")
+	}
+	if tick.SessionRollup {
+		badges = append(badges, "sessions")
+	} else if tick.SortMode != "" && tick.SortMode != topSortSlot {
+		badges = append(badges, "sort:"+string(tick.SortMode))
+	}
+	if tick.FilterText != "" {
+		badges = append(badges, fmt.Sprintf("filter:%q showing %d of %d", tick.FilterText, shown, total))
+	}
+	base := topFooter(result)
+	if len(badges) == 0 {
+		return base
+	}
+	if base == "" {
+		return strings.Join(badges, " | ")
+	}
+	return strings.Join(badges, " | ") + " | " + base
 }

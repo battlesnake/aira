@@ -325,3 +325,27 @@ func TestInlineActionBindingsAndEmptySelectionGate(t *testing.T) {
 		t.Fatalf("empty selection opened inline action: state=%#v commands=%#v", state, commands)
 	}
 }
+
+func TestInlineConfineResizePreFillsSuggestedResize(t *testing.T) {
+	descriptors := core.New(nil).DispatchDescriptors()
+	state := inlineReadyState(viewTop, "CONFINE-alpha-101-aa",
+		tableRow{ID: "CONFINE-alpha-101-aa", SuggestedResize: "1536M", ConfirmText: "alpha"},
+		tableRow{ID: "CONFINE-bravo-102-bb", SuggestedResize: "", ConfirmText: "bravo"},
+	)
+
+	// Row with SuggestedResize -> pre-fills memory_reserve while keeping selector.
+	s1, cmds := onTUIKey(state, 'e', descriptors)
+	if len(cmds) != 0 || s1.InlineAction == nil || s1.InlineAction.Stage != inlineStageMiniForm {
+		t.Fatalf("e failed: inline=%+v err=%q cmds=%v", s1.InlineAction, s1.InlineError, cmds)
+	}
+	if s1.InlineAction.Values["selector"] != "CONFINE-alpha-101-aa" || s1.InlineAction.Values[topResizeMemoryArg] != "1536M" {
+		t.Fatalf("values=%v, want selector and memory_reserve=1536M", s1.InlineAction.Values)
+	}
+
+	// Row with empty SuggestedResize -> memory_reserve is empty string, selector intact.
+	state = onTopHighlight(state, 2)
+	s2, _ := onTUIKey(state, 'e', descriptors)
+	if s2.InlineAction == nil || s2.InlineAction.Values["selector"] != "CONFINE-bravo-102-bb" || s2.InlineAction.Values[topResizeMemoryArg] != "" {
+		t.Fatalf("values=%v, want selector and empty memory_reserve", s2.InlineAction.Values)
+	}
+}
