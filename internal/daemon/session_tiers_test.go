@@ -75,8 +75,8 @@ func preTierOrder(queue *sliceQueue) []*admitWaiter {
 			pushed[j], pushed[j-1] = pushed[j-1], pushed[j]
 		}
 	}
-	sortBucketFairShare(high, activeJobs)
-	sortBucketFairShare(rest, activeJobs)
+	sortBucketFairShare(high, activeJobs, time.Time{})
+	sortBucketFairShare(rest, activeJobs, time.Time{})
 	return append(append(pushed, high...), rest...)
 }
 
@@ -133,7 +133,7 @@ func TestSessionTiersT1EmptyTableIsTodaysOrder(t *testing.T) {
 		queue := randomTierQueue(server, rng, owners, 1+rng.Intn(14))
 		want := namesOf(preTierOrder(queue))
 		for _, tiers := range []map[string]sessionTier{nil, {}, {"absent-a": tierHigh, "absent-b": tierLow}} {
-			if got := namesOf(admitOrderLocked(queue, tiers)); got != want {
+			if got := namesOf(admitOrderLocked(queue, tiers, now)); got != want {
 				t.Fatalf("trial %d tiers %v: order %s, want today's %s", trial, tiers, got, want)
 			}
 		}
@@ -167,7 +167,7 @@ func TestSessionTiersT2UntieredWaitersAreMedium(t *testing.T) {
 		{tierHigh, "pushed,bh,an,bn,scopeless,sub,ownerless"},
 		{tierLow, "pushed,scopeless,sub,ownerless,bh,an,bn"},
 	} {
-		if got := namesOf(admitOrderLocked(queue, map[string]sessionTier{"a": test.tier, "b": test.tier})); got != test.want {
+		if got := namesOf(admitOrderLocked(queue, map[string]sessionTier{"a": test.tier, "b": test.tier}, now)); got != test.want {
 			t.Fatalf("every owner %s: order %s, want %s", test.tier, got, test.want)
 		}
 	}
@@ -199,7 +199,7 @@ func TestSessionTiersT3TierIsPrimaryJobPriorityTheSubLevel(t *testing.T) {
 	mustPush(t, queue, waiters[8].scopeID) // men2
 	tiers := map[string]sessionTier{"hi": tierHigh, "lo": tierLow}
 	want := "men2,hiH1,lon1," + "hiH2," + "hin1,hin2," + "meH1,meH2," + "men1," + "loH1,loH2," + "lon2"
-	if got := namesOf(admitOrderLocked(queue, tiers)); got != want {
+	if got := namesOf(admitOrderLocked(queue, tiers, now)); got != want {
 		t.Fatalf("order %s\nwant  %s", got, want)
 	}
 }
@@ -293,7 +293,7 @@ func TestSessionTiersT8MarkReordersQueuedWaiters(t *testing.T) {
 	server.replaceSessionTiersFn = func(context.Context, map[string]string) error { return nil }
 	x, y := tierJob(2, "x", "sx", 4*qGiB, false), tierJob(3, "y", "sy", 4*qGiB, false)
 	queue := queueOf(server, heldLease(1, 60*qGiB), x, y)
-	order := func() string { return namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()))) }
+	order := func() string { return namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()), now)) }
 	if got := order(); got != "x,y" {
 		t.Fatalf("unmarked order %s", got)
 	}
@@ -349,7 +349,7 @@ func TestSessionTiersT24KeyIsTheScopeIDOwner(t *testing.T) {
 	claimed.owner = "field"
 	queue := queueOf(server, heldLease(1, 60*qGiB), older, claimed)
 	publishTiers(server, map[string]sessionTier{"field": tierHigh})
-	if got := namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()))); got != "older,claimed" {
+	if got := namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()), now)); got != "older,claimed" {
 		t.Fatalf("order %s, want older,claimed (the claim is not the key)", got)
 	}
 	server.evaluateAdmitQueue(queue)
@@ -471,7 +471,7 @@ func TestSessionTiersT29OrderOnlyAgainstProduction(t *testing.T) {
 		registerAdmitQueue(serverA, queueA)
 		registerAdmitQueue(serverB, queueB)
 		for pass := 0; pass < 6; pass++ {
-			orderedQueued := admitOrderLocked(queueA, marks)
+			orderedQueued := admitOrderLocked(queueA, marks, now)
 			rebuiltB := make([]*admitWaiter, 0, len(queueB.waiters))
 			for _, a := range queueA.waiters {
 				if b := pairs[a]; b != nil && b.state != admitQueued {

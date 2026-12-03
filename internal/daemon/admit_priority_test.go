@@ -20,7 +20,7 @@ func highWaiter(seq int64, name, owner string) *admitWaiter {
 
 func orderNames(queue *sliceQueue) string {
 	names := []string{}
-	for _, waiter := range admitOrderLocked(queue, nil) {
+	for _, waiter := range admitOrderLocked(queue, nil, time.Time{}) {
 		names = append(names, waiter.name)
 	}
 	return strings.Join(names, ",")
@@ -255,7 +255,7 @@ func TestAdmitHighHeadEndingWithoutAGrantLeavesNoGhost(t *testing.T) {
 					t.Fatalf("timed-out head state=%v", head.state)
 				}
 			}
-			for _, waiter := range admitOrderLocked(queue, nil) {
+			for _, waiter := range admitOrderLocked(queue, nil, time.Time{}) {
 				if waiter == head {
 					t.Fatal("the ended high waiter is still in the evaluation order")
 				}

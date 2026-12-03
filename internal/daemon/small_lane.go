@@ -161,6 +161,14 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 		return len(order)
 	}
 	reference := nextRef(0)
+	if reference < len(order) {
+		if ref := order[reference]; ref.pushSeq == 0 && waiterAgedPast(ref, now, 2*defaultAdmitFreezeMaxHold) {
+			refFit := s.admitFitWithRampLocked(queue, ref, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, 0, 0, cpuCeiling)
+			if !refFit.ramFits || refFit.all() {
+				return 0, 0
+			}
+		}
+	}
 	occ := smallLeasesLocked(queue, s.smallLaneJobMax, now)
 	for index, waiter := range order {
 		if !s.laneEligibleLocked(waiter) || gate.blocks(queue, waiter) {

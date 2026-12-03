@@ -94,14 +94,22 @@ func (s *Server) admitBookingFor(request admitRequest, reserve int64) int64 {
 	if request.discountable {
 		return s.pinChargeFor(true, reserve)
 	}
-	if !request.pinned && !request.exclusive && request.parentScopeID == "" &&
-		request.stats.CleanAnonSampleCount > 0 && request.stats.MaxCleanAnonPeak > 0 && request.stats.OOMCount == 0 {
-		booking := request.stats.MaxCleanAnonPeak
-		if booking < pinChargeFloor {
-			booking = pinChargeFloor
+	if !request.pinned && !request.exclusive && request.parentScopeID == "" && request.stats.OOMCount == 0 {
+		booking := int64(0)
+		if request.stats.CleanAnonSampleCount > 0 && request.stats.MaxCleanAnonPeak > 0 {
+			booking = request.stats.MaxCleanAnonPeak
 		}
-		if booking < reserve {
-			return booking
+		if request.stats.SampleCount < 3 && request.familyStats.SampleCount >= 3 && request.familyStats.OOMCount == 0 &&
+			request.familyStats.CleanAnonSampleCount > 0 && request.familyStats.MaxCleanAnonPeak > booking {
+			booking = request.familyStats.MaxCleanAnonPeak
+		}
+		if booking > 0 {
+			if booking < pinChargeFloor {
+				booking = pinChargeFloor
+			}
+			if booking < reserve {
+				return booking
+			}
 		}
 	}
 	return reserve

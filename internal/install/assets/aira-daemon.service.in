@@ -17,7 +17,7 @@ Environment=XDG_STATE_HOME=@STATEHOME@
 @RUNTIME_ENV@MemoryAccounting=yes
 MemoryMax=1G
 MemoryHigh=768M
-TasksMax=512
+TasksMax=2048
 Restart=always
 RestartSec=2
 

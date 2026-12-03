@@ -292,7 +292,7 @@ func TestRenderDaemonUnitIsManagedBoundedAndIndependent(t *testing.T) {
 		"Environment=AIRA_DAEMON_WATCHDOG_INTERVAL=2s",
 		"Environment=AIRA_DAEMON_SLICE_CEILING_MODE=observe", `Environment=XDG_STATE_HOME="/var/lib/aira state"`,
 		"Environment=AIRA_DAEMON_PIN_CHARGE_MODE=observe", "Environment=AIRA_DAEMON_PIN_CHARGE_FACTOR=0.8",
-		"MemoryAccounting=yes", "MemoryMax=1G", "MemoryHigh=768M", "TasksMax=512",
+		"MemoryAccounting=yes", "MemoryMax=1G", "MemoryHigh=768M", "TasksMax=2048",
 		"StartLimitIntervalSec=0", "Restart=always", "WantedBy=default.target",
 	} {
 		if !strings.Contains(unit, want) {
