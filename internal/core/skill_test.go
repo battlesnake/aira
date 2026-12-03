@@ -1253,6 +1253,11 @@ func TestSkillTeachesV034Rules(t *testing.T) {
 			"a child that leaves and exits between two checks is not seen",
 			"snap",
 			"`aira confine -- terraform version`",
+			"Playwright",
+			"Chromium",
+			"DBUS_SESSION_BUS_ADDRESS=",
+			"`scope-integrity=contained`",
+			"standalone stderr warning",
 			"AIRA-225",
 		}},
 	} {

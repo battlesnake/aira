@@ -513,3 +513,38 @@ func waitForFile(t *testing.T, path string, budget time.Duration) bool {
 	}
 	return false
 }
+
+// verifies: RANT-147, RANT-149, RANT-185 -- ci-shim --delegate-ram resolves
+// /proc/self/exe through resolveAitestCommand and never exports /proc/self/exe
+// as AIRA_AITEST_WORKER_ADMIT_CMD.
+func TestConfineShimDelegateRAMNeverExportsProcSelfExe(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	outPath := filepath.Join(t.TempDir(), "cmd.txt")
+	var stderr bytes.Buffer
+	deps := shimUnitDeps()
+	res, err := confineWithDeps(context.Background(), ConfineRequest{
+		DelegateRAM: true,
+		RuntimeDir:  t.TempDir(),
+		SelfPath:    "/proc/self/exe",
+		Argv:        []string{"/bin/sh", "-c", "printf '%s' \"$AIRA_AITEST_WORKER_ADMIT_CMD\" > " + outPath},
+		Stderr:      &stderr,
+		Stdout:      io.Discard,
+	}, deps)
+	if err != nil {
+		t.Fatalf("confineWithDeps: %v (stderr=%q)", err, stderr.String())
+	}
+	if res.Exit != 0 {
+		t.Fatalf("exit=%d stderr=%q", res.Exit, stderr.String())
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(string(raw))
+	if got == "" {
+		t.Fatalf("AIRA_AITEST_WORKER_ADMIT_CMD was empty (stderr=%q)", stderr.String())
+	}
+	if got == "/proc/self/exe" {
+		t.Fatalf("AIRA_AITEST_WORKER_ADMIT_CMD exported poison path /proc/self/exe")
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -399,9 +398,9 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// sub-reservations correctly do not attach to a scope that does not exist.
 	shimAitestBackend, shimAitestBackendOK := AitestBackendCanFunction(ConfineModeShim)
 	if request.DelegateRAM && shimAitestBackendOK {
-		aitestCommand := self
-		if executable, executableErr := filepath.EvalSymlinks(self); executableErr == nil {
-			aitestCommand = executable
+		aitestCommand := resolveAitestCommand(self)
+		if aitestCommand == "" && diagnostics != nil {
+			_, _ = fmt.Fprintln(diagnostics, "confine: aitest disabled: could not resolve aira executable path without /proc/self/exe")
 		}
 		// parentCapFinite=false: ci-shim has no cgroup and no scope memory.max, so
 		// there is no parent cap for a fallback pool to over-run; keep the NumCPU
@@ -413,7 +412,9 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 		// governance mechanism, "invisible until something OOMs" -- is closed by
 		// the grant-line containment token plus this one line at launch, and it
 		// costs one line per delegate-ram job.
-		_, _ = fmt.Fprintf(diagnostics, "confine: aitest per-worker admission is %s (ci-shim): workers are admitted against the container RAM budget, but there is no cgroup sub-scope, no memory.max and no kill backstop\n", shimAitestBackend)
+		if aitestCommand != "" {
+			_, _ = fmt.Fprintf(diagnostics, "confine: aitest per-worker admission is %s (ci-shim): workers are admitted against the container RAM budget, but there is no cgroup sub-scope, no memory.max and no kill backstop\n", shimAitestBackend)
+		}
 	} else {
 		cmd.Env = pylib.StripAitestEnvironment(cmd.Env)
 	}

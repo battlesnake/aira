@@ -1631,3 +1631,102 @@ func TestConfineKillSameClaudeSessionFromAnotherWorktree(t *testing.T) {
 		}
 	})
 }
+
+// verifies: RANT-186 -- unreachableDaemonError issues a best-effort
+// `systemctl --user start aira-daemon.service` when the socket dial failed,
+// no daemon holds the lock, and the enabled unit matches this state and socket.
+func TestUnreachableDaemonErrorAutoStartsMatchingManagedService(t *testing.T) {
+	makeUnit := func(stateHome, runtimeDir string) (daemon.SystemctlRun, func(string) ([]byte, error), *[]string) {
+		var starts []string
+		unitPath := "/stub/aira-daemon.service"
+		systemctl := func(argv []string) ([]byte, error) {
+			joined := strings.Join(argv, " ")
+			switch joined {
+			case "systemctl --user is-enabled " + daemon.DefaultServiceUnit:
+				return []byte("enabled\n"), nil
+			case "systemctl --user show -p FragmentPath " + daemon.DefaultServiceUnit:
+				return []byte("FragmentPath=" + unitPath + "\n"), nil
+			case "systemctl --user show-environment":
+				return []byte("XDG_RUNTIME_DIR=" + runtimeDir + "\n"), nil
+			case "systemctl --user start " + daemon.DefaultServiceUnit:
+				starts = append(starts, joined)
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unexpected systemctl call: %s", joined)
+		}
+		readFile := func(path string) ([]byte, error) {
+			if path != unitPath {
+				return nil, os.ErrNotExist
+			}
+			return []byte(fmt.Sprintf("# aira-managed: %s\n[Service]\nEnvironment=XDG_STATE_HOME=%s\nExecStart=/usr/bin/aira daemon\n", daemon.DefaultServiceUnit, stateHome)), nil
+		}
+		return systemctl, readFile, &starts
+	}
+
+	t.Run("stopped matching service triggers best-effort start", func(t *testing.T) {
+		stateHome := filepath.Join(t.TempDir(), "state")
+		runtimeDir := shortRuntimeDir(t)
+		paths, err := daemon.PathsFromEnvironment(stateHome, runtimeDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		systemctl, readFile, starts := makeUnit(paths.StateHome, runtimeDir)
+		if err := unreachableDaemonError(paths, systemctl, readFile, func(string) string { return "" }); err != nil {
+			t.Fatalf("unreachableDaemonError = %v, want nil", err)
+		}
+		if len(*starts) != 1 || (*starts)[0] != "systemctl --user start "+daemon.DefaultServiceUnit {
+			t.Fatalf("systemctl start calls = %v, want 1 start of %s", *starts, daemon.DefaultServiceUnit)
+		}
+	})
+
+	t.Run("reachable socket fast-path does not call start", func(t *testing.T) {
+		stateHome := filepath.Join(t.TempDir(), "state")
+		runtimeDir := shortRuntimeDir(t)
+		paths, err := daemon.PathsFromEnvironment(stateHome, runtimeDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		startCommandDaemon(t, daemon.NewServer(paths))
+		systemctl, readFile, starts := makeUnit(paths.StateHome, runtimeDir)
+		if err := unreachableDaemonError(paths, systemctl, readFile, func(string) string { return "" }); err != nil {
+			t.Fatalf("unreachableDaemonError = %v, want nil", err)
+		}
+		if len(*starts) != 0 {
+			t.Fatalf("expected 0 start calls on reachable daemon, got %v", *starts)
+		}
+	})
+
+	t.Run("socket mismatch refuses without calling start", func(t *testing.T) {
+		stateHome := filepath.Join(t.TempDir(), "state")
+		runtimeA := shortRuntimeDir(t)
+		runtimeB := shortRuntimeDir(t)
+		paths, err := daemon.PathsFromEnvironment(stateHome, runtimeA, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		systemctl, readFile, starts := makeUnit(paths.StateHome, runtimeB)
+		if err := unreachableDaemonError(paths, systemctl, readFile, func(string) string { return runtimeA }); err == nil {
+			t.Fatal("expected mismatch refusal")
+		}
+		if len(*starts) != 0 {
+			t.Fatalf("expected 0 start calls on socket mismatch, got %v", *starts)
+		}
+	})
+
+	t.Run("different state refuses without calling start", func(t *testing.T) {
+		stateHome := filepath.Join(t.TempDir(), "state")
+		otherState := filepath.Join(t.TempDir(), "other-state")
+		runtimeDir := shortRuntimeDir(t)
+		paths, err := daemon.PathsFromEnvironment(stateHome, runtimeDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		systemctl, readFile, starts := makeUnit(otherState, runtimeDir)
+		if err := unreachableDaemonError(paths, systemctl, readFile, func(string) string { return "" }); err == nil {
+			t.Fatal("expected foreign-state refusal")
+		}
+		if len(*starts) != 0 {
+			t.Fatalf("expected 0 start calls on foreign state, got %v", *starts)
+		}
+	})
+}

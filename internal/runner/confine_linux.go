@@ -1400,12 +1400,13 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	}
 	cmd := exec.CommandContext(ctx, self, setupArgv...)
 	// The one resolved self binary the child's AIRA verbs are invoked through:
-	// worker-admit (and confine-reserve) are verbs on it.
+	// worker-admit (and confine-reserve) are verbs on it. Never export
+	// /proc/self/exe to a child process (RANT-147/149/185).
 	reserveCommand := ""
 	if request.DelegateRAM {
-		reserveCommand = self
-		if executable, executableErr := filepath.EvalSymlinks(self); executableErr == nil {
-			reserveCommand = executable
+		reserveCommand = resolveAitestCommand(self)
+		if reserveCommand == "" && diagnostics != nil {
+			_, _ = fmt.Fprintln(diagnostics, "confine: aitest disabled: could not resolve aira executable path without /proc/self/exe")
 		}
 	}
 	// AIRA-115. `path`, not `sliceName`: it is the RESOLVED slice cgroup path this
@@ -1768,7 +1769,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	}
 
 	peakAcknowledged := false
-	if signature != "" && shouldRecordConfinePeak(oom, termination, terminatedBySignal, exitCode, integrity) {
+	if signature != "" && shouldRecordConfinePeak(oom, termination, terminatedBySignal, exitCode, integrity, usage.PeakRSS) {
 		reportCtx, cancelReport := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		budget, budgetBasis := ConfineBudgetTerm(result.Status)
 		peakAcknowledged = deps.reportPeak(reportCtx, request, ConfinePeakReport{
@@ -1834,6 +1835,9 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	suppressQuiet := request.Quiet && ConfineQuietSuppressesTrailer(result.Status, exitCode, oom)
 	if !suppressQuiet {
 		_, _ = fmt.Fprintf(diagnostics, "\n%s\n", FormatConfineStatus(result.Status))
+	}
+	if advisory := formatConfineScopeEscapeAdvisory(result.Status.ScopeIntegrity, result.Status.DescendantEscape); advisory != "" {
+		_, _ = fmt.Fprintln(diagnostics, advisory)
 	}
 	if advisory := formatConfineReserveAdvisory(result.Status.ScopeMemoryMax, result.Status.PeakRSS, confineOwnCapAdviceWarranted(usage), result.Status.ScopeMemoryCapSource, result.Status.CapBytes, peakAcknowledged); advisory != "" {
 		_, _ = fmt.Fprintln(diagnostics, advisory)
@@ -3222,6 +3226,11 @@ func classifyConfineTermination(term confineTermination, usage cgroupUsage, supe
 //     (AIRA-264: "keep OOM, exclude the rest").
 //   - a CLEAN success: decoded, exited by itself (not signalled), not ended by a
 //     supervisor signal, and exit code 0.
+//   - a NORMAL non-signaled non-zero exit (e.g. `cargo test` exit 101) whose
+//     observed peak exceeds DefaultConfineMemoryReserve (1 GiB): such a run can
+//     never shrink an estimate below the 1 GiB cold-start default (preserving
+//     AIRA-264's anti-shrinkage invariant) while preventing heavy failing tests
+//     from being dropped from peak history (RANT-151, RANT-200).
 //
 // The clean arm is EXACTLY classifyConfineTermination(...) ==
 // ConfineTerminatedNormal AND exitCode == 0. When a job is not signalled,
@@ -3231,14 +3240,130 @@ func classifyConfineTermination(term confineTermination, usage cgroupUsage, supe
 // at the report site (whereas the deadline classification is computed later).
 // TestShouldRecordConfinePeakTracksTheClassifier pins this to the classifier as
 // an oracle so the two cannot drift.
-func shouldRecordConfinePeak(oom bool, term confineTermination, supervisorSignal os.Signal, exitCode int, integrity ScopeIntegrity) bool {
+func shouldRecordConfinePeak(oom bool, term confineTermination, supervisorSignal os.Signal, exitCode int, integrity ScopeIntegrity, peak ...*int64) bool {
 	if integrity.EscapedOrUnplaced() {
 		return false
 	}
 	if oom {
 		return true
 	}
-	return term.Decoded && !term.Signaled && supervisorSignal == nil && exitCode == 0
+	if !term.Decoded || term.Signaled || supervisorSignal != nil {
+		return false
+	}
+	if exitCode == 0 {
+		return true
+	}
+	return len(peak) > 0 && peak[0] != nil && *peak[0] > DefaultConfineMemoryReserve
+}
+
+// resolveAitestCommand resolves the aira executable path exported to children
+// via AIRA_AITEST_WORKER_ADMIT_CMD (RANT-147, RANT-149, RANT-185).
+//
+// Re-execing `/proc/self/exe` inside Go is fine, but exporting `/proc/self/exe`
+// to a child (Python/pytest) makes the child exec ITSELF instead of aira. When
+// the running aira binary has been replaced on disk, `filepath.EvalSymlinks`
+// returns ENOENT because the kernel symlink target ends in ` (deleted)`. We
+// resolve through `os.Readlink`, trim ` (deleted)`, verify the replacement path
+// exists on disk, and fall back to `exec.LookPath(os.Args[0])`. This helper
+// NEVER returns `/proc/self/exe`; returning `""` cleanly disables aitest
+// coordinates rather than poisoning the child.
+func resolveAitestCommand(self string) string {
+	return resolveAitestCommandWith(self, filepath.EvalSymlinks, os.Readlink, os.Stat, exec.LookPath, func() string {
+		if len(os.Args) > 0 {
+			return os.Args[0]
+		}
+		return ""
+	})
+}
+
+func resolveAitestCommandWith(
+	self string,
+	evalSymlinks func(string) (string, error),
+	readlink func(string) (string, error),
+	stat func(string) (os.FileInfo, error),
+	lookPath func(string) (string, error),
+	arg0 func() string,
+) string {
+	trimmed := strings.TrimSpace(self)
+	if trimmed == "" {
+		return ""
+	}
+	isProcSelfExe := func(p string) bool {
+		return filepath.Clean(p) == "/proc/self/exe"
+	}
+	verifyRegularFile := func(candidate string) string {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || isProcSelfExe(candidate) {
+			return ""
+		}
+		if resolved, err := evalSymlinks(candidate); err == nil {
+			candidate = strings.TrimSpace(resolved)
+		}
+		if candidate == "" || isProcSelfExe(candidate) {
+			return ""
+		}
+		if !filepath.IsAbs(candidate) {
+			if abs, err := filepath.Abs(candidate); err == nil {
+				candidate = abs
+			}
+		}
+		if isProcSelfExe(candidate) {
+			return ""
+		}
+		info, err := stat(candidate)
+		if err != nil || info.IsDir() {
+			return ""
+		}
+		return candidate
+	}
+	if !isProcSelfExe(trimmed) {
+		if resolved, err := evalSymlinks(trimmed); err == nil {
+			resolved = strings.TrimSpace(resolved)
+			if resolved != "" && !isProcSelfExe(resolved) {
+				return resolved
+			}
+		}
+		return trimmed
+	}
+	if resolved, err := evalSymlinks(trimmed); err == nil {
+		resolved = strings.TrimSpace(resolved)
+		if resolved != "" && !isProcSelfExe(resolved) {
+			return resolved
+		}
+	}
+	if target, err := readlink(trimmed); err == nil {
+		cleaned := strings.TrimSuffix(strings.TrimSpace(target), " (deleted)")
+		if valid := verifyRegularFile(cleaned); valid != "" {
+			return valid
+		}
+	}
+	if argv0 := strings.TrimSpace(arg0()); argv0 != "" && !isProcSelfExe(argv0) {
+		if found, err := lookPath(argv0); err == nil {
+			if valid := verifyRegularFile(found); valid != "" {
+				return valid
+			}
+		}
+	}
+	return ""
+}
+
+// formatConfineScopeEscapeAdvisory is AIRA-225 part (a): emits one prominent
+// standalone stderr warning line whenever a confined process escaped or
+// migrated out of its scope (or initial placement could not be verified), so
+// the caller is told plainly that memory caps and cgroup.kill did not bind the
+// escaped process.
+func formatConfineScopeEscapeAdvisory(integrity ScopeIntegrity, escape *DescendantEscapeEvidence) string {
+	if !integrity.EscapedOrUnplaced() {
+		return ""
+	}
+	detail := ""
+	if escape != nil && escape.PIDIdentity.PID > 0 && strings.TrimSpace(escape.Cgroup) != "" {
+		detail = fmt.Sprintf(" (pid %d seen in %s)", escape.PIDIdentity.PID, strings.TrimSpace(escape.Cgroup))
+	}
+	if integrity == ScopeHandoffUnverified {
+		return fmt.Sprintf("confine: WARNING: scope-integrity=%s — initial cgroup scope placement could not be verified; memory caps and cgroup.kill may not have bound the job, and peak-rss was not recorded", integrity)
+	}
+	return fmt.Sprintf("confine: WARNING: scope-integrity=%s%s — a process left this confine scope; memory caps and cgroup.kill did not bind the escaped process, and peak-rss was not recorded", integrity, detail)
 }
 
 func anonSampleInterval(elapsed time.Duration) time.Duration {

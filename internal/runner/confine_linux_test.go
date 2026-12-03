@@ -3260,3 +3260,244 @@ func TestUnitAbsentRefusalNamesTheFileCheckedAndHome(t *testing.T) {
 		}
 	}
 }
+
+// verifies: RANT-151, RANT-200 -- normal non-signaled non-zero exits (e.g.
+// failing `cargo test` exit 101) record their peak when peak > 1 GiB
+// (DefaultConfineMemoryReserve), while keeping AIRA-264's anti-shrinkage
+// invariant for small non-zero exits, signals, and escaped scopes.
+func TestShouldRecordConfinePeakNormalNonZeroAboveDefaultReserve(t *testing.T) {
+	exited := confineTermination{Decoded: true}
+	signalled := confineTermination{Decoded: true, Signaled: true, Signal: syscall.SIGSEGV}
+	i64 := func(v int64) *int64 { return &v }
+
+	for _, tc := range []struct {
+		name       string
+		oom        bool
+		term       confineTermination
+		supervisor os.Signal
+		exitCode   int
+		integrity  ScopeIntegrity
+		peak       *int64
+		want       bool
+	}{
+		{name: "exit 101 above 1G records", term: exited, exitCode: 101, integrity: ScopeContained, peak: i64(2 << 30), want: true},
+		{name: "exit 101 just above 1G records", term: exited, exitCode: 101, integrity: ScopeContained, peak: i64(DefaultConfineMemoryReserve + 1), want: true},
+		{name: "exit 101 equal to 1G skipped", term: exited, exitCode: 101, integrity: ScopeContained, peak: i64(DefaultConfineMemoryReserve), want: false},
+		{name: "exit 101 below 1G skipped", term: exited, exitCode: 101, integrity: ScopeContained, peak: i64(512 << 20), want: false},
+		{name: "exit 101 nil peak skipped", term: exited, exitCode: 101, integrity: ScopeContained, peak: nil, want: false},
+		{name: "signaled above 1G still skipped", term: signalled, exitCode: 139, integrity: ScopeContained, peak: i64(4 << 30), want: false},
+		{name: "supervisor signal above 1G still skipped", term: exited, supervisor: syscall.SIGINT, exitCode: 101, integrity: ScopeContained, peak: i64(4 << 30), want: false},
+		{name: "undecoded above 1G still skipped", term: confineTermination{}, exitCode: 101, integrity: ScopeContained, peak: i64(4 << 30), want: false},
+		{name: "escaped scope above 1G still skipped", term: exited, exitCode: 101, integrity: ScopeDescendantEscaped, peak: i64(4 << 30), want: false},
+		{name: "migrated scope above 1G still skipped", term: exited, exitCode: 101, integrity: ScopeMigrated, peak: i64(4 << 30), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shouldRecordConfinePeak(tc.oom, tc.term, tc.supervisor, tc.exitCode, tc.integrity, tc.peak)
+			if got != tc.want {
+				t.Fatalf("shouldRecordConfinePeak = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfinePeakReportNormalNonZeroAbove1GCallSite(t *testing.T) {
+	above := DefaultConfineMemoryReserve + (512 << 20)
+	equal := DefaultConfineMemoryReserve
+	below := int64(512 << 20)
+	for _, tc := range []struct {
+		name       string
+		peak       *int64
+		wantCalled bool
+	}{
+		{name: "exit 101 with peak > 1G is reported", peak: &above, wantCalled: true},
+		{name: "exit 101 with peak == 1G is withheld", peak: &equal, wantCalled: false},
+		{name: "exit 101 with peak < 1G is withheld", peak: &below, wantCalled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := &confineFakeScope{}
+			deps := confineUnitDeps(scope)
+			usage := cgroupUsage{PeakRSS: tc.peak}
+			deps.readUsage = func(string) cgroupUsage { return usage }
+			called := false
+			deps.reportPeak = func(context.Context, ConfineRequest, ConfinePeakReport) error {
+				called = true
+				return nil
+			}
+			result, err := confineWithDeps(context.Background(), ConfineRequest{
+				Slice: "finite.slice", Argv: []string{"/bin/sh", "-c", "exit 101"}, SelfPath: os.Args[0], Stderr: io.Discard,
+			}, deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Exit != 101 {
+				t.Fatalf("exit=%d, want 101", result.Exit)
+			}
+			if called != tc.wantCalled {
+				t.Fatalf("reportPeak called=%v, want %v", called, tc.wantCalled)
+			}
+		})
+	}
+}
+
+// verifies: RANT-147, RANT-149, RANT-185 -- resolveAitestCommand strips
+// " (deleted)" from /proc/self/exe readlink targets after binary replacement,
+// falls back to LookPath(os.Args[0]), and NEVER returns "/proc/self/exe".
+func TestResolveAitestCommand(t *testing.T) {
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "aira")
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkBin := filepath.Join(dir, "aira-link")
+	if err := os.Symlink(realBin, linkBin); err != nil {
+		t.Fatal(err)
+	}
+	enoent := os.ErrNotExist
+
+	t.Run("proc self exe eval succeeds", func(t *testing.T) {
+		got := resolveAitestCommandWith("/proc/self/exe",
+			func(string) (string, error) { return realBin, nil },
+			func(string) (string, error) { return "", enoent },
+			os.Stat,
+			func(string) (string, error) { return "", enoent },
+			func() string { return "aira" },
+		)
+		if got != realBin {
+			t.Fatalf("got %q, want %q", got, realBin)
+		}
+	})
+
+	t.Run("proc self exe deleted suffix stripped and verified", func(t *testing.T) {
+		got := resolveAitestCommandWith("/proc/self/exe",
+			func(p string) (string, error) {
+				if p == "/proc/self/exe" {
+					return "", enoent
+				}
+				return filepath.EvalSymlinks(p)
+			},
+			func(string) (string, error) { return linkBin + " (deleted)", nil },
+			os.Stat,
+			func(string) (string, error) { return "", enoent },
+			func() string { return "aira" },
+		)
+		if got != realBin {
+			t.Fatalf("got %q, want %q", got, realBin)
+		}
+	})
+
+	t.Run("proc self exe deleted missing falls back to LookPath(arg0)", func(t *testing.T) {
+		got := resolveAitestCommandWith("/proc/self/exe",
+			func(p string) (string, error) {
+				if p == "/proc/self/exe" {
+					return "", enoent
+				}
+				return filepath.EvalSymlinks(p)
+			},
+			func(string) (string, error) { return filepath.Join(dir, "gone") + " (deleted)", nil },
+			os.Stat,
+			func(name string) (string, error) {
+				if name != "aira" {
+					return "", enoent
+				}
+				return realBin, nil
+			},
+			func() string { return "aira" },
+		)
+		if got != realBin {
+			t.Fatalf("got %q, want %q", got, realBin)
+		}
+	})
+
+	t.Run("proc self exe never returned when all resolution fails", func(t *testing.T) {
+		for _, self := range []string{"/proc/self/exe", "/proc/self//exe"} {
+			got := resolveAitestCommandWith(self,
+				func(string) (string, error) { return "", enoent },
+				func(string) (string, error) { return "", enoent },
+				func(string) (os.FileInfo, error) { return nil, enoent },
+				func(string) (string, error) { return "", enoent },
+				func() string { return "/proc/self/exe" },
+			)
+			if got != "" {
+				t.Fatalf("self=%q: got %q, want empty string (never /proc/self/exe)", self, got)
+			}
+		}
+	})
+
+	t.Run("proc self exe rejected even if stubs echo it back", func(t *testing.T) {
+		got := resolveAitestCommandWith("/proc/self/exe",
+			func(string) (string, error) { return "/proc/self/exe", nil },
+			func(string) (string, error) { return "/proc/self/exe (deleted)", nil },
+			os.Stat,
+			func(string) (string, error) { return "/proc/self/exe", nil },
+			func() string { return "aira" },
+		)
+		if got != "" {
+			t.Fatalf("got %q, want empty string", got)
+		}
+	})
+
+	t.Run("explicit non-proc path resolved and preserved", func(t *testing.T) {
+		got := resolveAitestCommandWith(linkBin, filepath.EvalSymlinks, os.Readlink, os.Stat, exec.LookPath, func() string { return "" })
+		if got != realBin {
+			t.Fatalf("got %q, want %q", got, realBin)
+		}
+		custom := "/custom/nonexistent/aira"
+		got = resolveAitestCommandWith(custom, filepath.EvalSymlinks, os.Readlink, os.Stat, exec.LookPath, func() string { return "" })
+		if got != custom {
+			t.Fatalf("got %q, want %q", got, custom)
+		}
+	})
+}
+
+// verifies: RANT-142 / AIRA-225 part (a) -- a prominent standalone stderr
+// warning is formatted whenever scope integrity is escaped, migrated, or
+// handoff-unverified, and silent for contained/unverified/descendant-killed.
+func TestFormatConfineScopeEscapeAdvisory(t *testing.T) {
+	ev := &DescendantEscapeEvidence{
+		PIDIdentity: PIDIdentity{PID: 4242},
+		Cgroup:      "/sys/fs/cgroup/user.slice/snap.chromium.123.scope",
+	}
+	for _, tc := range []struct {
+		name      string
+		integrity ScopeIntegrity
+		escape    *DescendantEscapeEvidence
+		wants     []string
+		wantEmpty bool
+	}{
+		{
+			name:      "descendant-escaped with evidence",
+			integrity: ScopeDescendantEscaped,
+			escape:    ev,
+			wants:     []string{"WARNING:", "scope-integrity=descendant-escaped", "pid 4242", "snap.chromium.123.scope", "memory caps", "cgroup.kill"},
+		},
+		{
+			name:      "migrated without evidence",
+			integrity: ScopeMigrated,
+			wants:     []string{"WARNING:", "scope-integrity=migrated", "memory caps", "cgroup.kill"},
+		},
+		{
+			name:      "handoff-unverified",
+			integrity: ScopeHandoffUnverified,
+			wants:     []string{"WARNING:", "scope-integrity=handoff-unverified", "memory caps", "cgroup.kill"},
+		},
+		{name: "contained silent", integrity: ScopeContained, wantEmpty: true},
+		{name: "descendant-killed silent", integrity: ScopeDescendantKilled, wantEmpty: true},
+		{name: "unverified silent", integrity: ScopeUnverified, wantEmpty: true},
+		{name: "empty silent", integrity: "", wantEmpty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatConfineScopeEscapeAdvisory(tc.integrity, tc.escape)
+			if tc.wantEmpty {
+				if got != "" {
+					t.Fatalf("got %q, want empty", got)
+				}
+				return
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(got, want) {
+					t.Fatalf("advisory %q missing %q", got, want)
+				}
+			}
+		})
+	}
+}
