@@ -1,227 +1,229 @@
-# MCP instructions carry only the critical rules; the rest is `aira help <topic>` (AIRA-387)
+# MCP instructions carry only the critical rules; the rest is `aira skill guide <topic>` (AIRA-387)
 
-Status: plan, round 0, for plan review (Codex) and the Fable plan gate. AIRA-387, milestone
-v0.51, unheld (it unblocks another project: fastest-ee's prose-reduction programme, package P11).
-Class: agent-workflow and user-facing text; not admission, ID or lease work. Code references:
-master `b40326c3` (= tag v0.50).
+Status: plan, round 1 fixed (Codex Astra plan review: FIX, 1 blocker, 5 majors; Fable plan gate:
+FIX, no blocker, simpler design adopted). AIRA-387, milestone v0.51, unheld (it unblocks another
+project: fastest-ee's prose-reduction programme, package P11). Class: agent-workflow and
+user-facing text; not admission, ID or lease work. Code references: master `b40326c3` (= tag
+v0.50).
 
 ## Summary for the owner
 
 The text aira's MCP server sends at connect time lands in every Claude Code agent on this box,
-including agent types that have no aira tool. Today it is 3,377 bytes and two thirds of it is
-ticket, hold, milestone and `--priority` detail most agents never use. After this change it is
-about 1,460 bytes (a test caps it at 1,536): five numbered rules that protect other sessions
-(confine heavy commands, how to stop a job, never touch the slice, read the trailer and its
-hint, ticket readiness and holds, `unevaluated` is not a pass), then one line naming
-`aira help <topic>` for everything else. Each topic prints one section of the existing agent
-guide, so the guide, the skill, `aira help <topic>` and the MCP text come from one table and
-cannot drift. Nothing is deleted from the guide; paragraphs are regrouped under topic headings.
+including agent types that have no aira tool. Today it is 3,377 bytes, mostly ticket, hold,
+milestone and `--priority` detail. After this change it is about 1,510 bytes, and a test fails
+above 1,536: five numbered rules that protect other sessions (1 confine heavy commands, and
+docker is never contained; 2 how to stop a job and never touch the slice; 3 read the `confine:`
+lines and do what an advisory says; 4 ticket readiness and holds; 5 `unevaluated` is not a pass),
+then one line naming `aira skill guide <topic>` for everything else. A topic is one `## ` section
+of the existing agent guide; six new headings split its long confine section. No paragraph is
+deleted or reworded.
 
-## Owner decision and premise
+## Owner decisions and premise
 
-Owner, 2026-12-12 (fastest-ee `review/OWNER.md` item 6, P11 refinement): the MCP instructions
-carry only critical, commonly needed rules and name `--help-<topic>`-style commands for the rest.
-This reverses the "same text on every face, MCP included" parts of AIRA-249 and AIRA-340 for the
-MCP face only; the confine verb help, skill and guide keep the full text.
+| Decision | Source |
+|---|---|
+| MCP text carries only critical, commonly needed rules and names `--help-<topic>`-style commands for the rest. Reverses the "same text on every face" MCP rows of AIRA-249, AIRA-340 and AIRA-348 for the MCP face only. | Owner 2026-12-12, fastest-ee `review/OWNER.md` item 6 |
+| Command form `aira skill guide <topic>`, raw Markdown; no second spelling. | Owner answer 3, 2026-12-12 |
+| Hard budget 1,536 bytes; a raise needs a written reason in this spec or the PR. | Owner answer 4 |
+| Rule 4 (tickets) stays in every session, with the owner exception for clearing a hold. | Owner answer 2 |
+| D-C11 (cutting the 39 MCP tool names) deferred. | Owner answer 1 |
+| Do NOT disable the aira MCP server per project in fastest-ee: it is the only standing channel reaching sub-agents without a brief. Revisit after the after-measurement. | Owner answer 6 |
+| Harness files (Codex, Gemini CLI, agy, opencode) are edited by the owner or the fastest-ee programme, never by aira and not in this change. | Owner answer 5 |
 
 Decision rule, written before measuring: build if the bytes `aira mcp` returns in `initialize`
-exceed 1.5 KiB; stop if they are already at or under it. Measured 3,377 bytes, so build.
-The fastest-ee review's alternative (critic of D-C1: add `aira` to fastest-ee's
-`disabledMcpServers`, no aira change) was not chosen by the owner; it remains available and is
-independent of this spec.
+exceed 1.5 KiB; stop if at or under. Measured 3,377 bytes, so build.
 
 ## 1. Inventory (measured 2026-12-12)
 
-Measured by building `cmd/aira` at `b40326c3` and by running the installed
-`~/.local/bin/aira`, sending `initialize` and `tools/list` over stdio (script
-`~/tmp/aira-help-p11/measure.py`, not committed). Both binaries return the identical text.
+Measured by building `cmd/aira` at `b40326c3` and by running the installed `~/.local/bin/aira`,
+sending `initialize` and `tools/list` over stdio (scratch script, not committed). Both binaries
+return the identical text.
 
 | Text | Bytes | Source | Reaches |
 |---|---|---|---|
-| MCP `instructions` | 3,377 (3,367 chars) | `cmd/aira/mcp.go:27-31` const `mcpServerInstructions`, which embeds `core.ConfinePrioritySummary` (`internal/core/skill.go:320`) and `core.ConfineSmallLaneSummary` (`skill.go:329`); sent at `mcp.go:477` | Every Claude Code session and sub-agent whose user config registers the server (`claude mcp add aira --scope user`), including types with a `tools:` allowlist and `mcpServers: []`. Reported by the fastest-ee review (out/D.md section 3, probes A1, A8): 3,268 of 3,291 sub-agents in 15 days. Not re-run here (no model calls in this dispatch). |
-| MCP tool names | 39 tools, 504 B of names (972 chars with the `mcp__aira__` prefix, as reported) | `newMCPServer`, `mcp.go:111-135`, from dispatch descriptors | Only agents with ToolSearch (deferred list, names only): 973 of 3,291 in the window (reported). |
-| MCP tool descriptions | 1,976 B; full `tools/list` 36,081 B (schemas 29,080 B) | `makeToolBinding`, `mcp.go:137-273` | Only when an agent selects the tool. |
-| Skill listing line | 161 B generated, 169 B installed (stale) | SKILL.md frontmatter, `skill.go:338` | Agents with the Skill tool (opus55, workflow-subagent, general-purpose, main sessions). |
-| Skill body / agent guide | SKILL.md 118,295 B; guide 118,078 B (91,215 B prose + 26,619 B Actions) | `renderMarkdownBody`, `skill.go:347-442`; installed by `aira skill install <dir>` (`cmd/aira/skill.go:47`) | Only on Skill invocation. The installed copy (`~/.claude/skills/aira/SKILL.md`, 135,285 B, 2026-08-24) is stale. |
-| `aira confine --help` | 4,055 B | help table, `verb_help.go:99-129`, `main.go:1578` | On demand. |
+| MCP `instructions` | 3,377 (3,367 chars) | `cmd/aira/mcp.go:27-31` const `mcpServerInstructions`, embedding `core.ConfinePrioritySummary` (`internal/core/skill.go:320`) and `core.ConfineSmallLaneSummary` (`skill.go:329`); sent at `mcp.go:477` | Every Claude Code session and sub-agent whose user config registers the server, including types with a `tools:` allowlist or `mcpServers: []`. Reported by the fastest-ee review (out/D.md section 3, probes A1, A8): 3,268 of 3,291 sub-agents in 15 days; not re-run here. |
+| MCP tool names | 39 tools, 504 B of names (972 chars with the `mcp__aira__` prefix, reported) | `newMCPServer`, `mcp.go:111-135` | Only agents with ToolSearch (names only): 973 of 3,291 (reported). |
+| MCP tool descriptions | 1,976 B; `tools/list` 36,081 B | `makeToolBinding`, `mcp.go:137-273` | Only when a tool is selected. |
+| Skill listing line | 161 B generated, 169 B installed | SKILL.md frontmatter, `skill.go:338` | Agents with the Skill tool. |
+| Skill body / guide | SKILL.md 118,295 B; guide 118,078 B (91,215 B prose + 26,619 B Actions) | `renderMarkdownBody`, `skill.go:347-442`; `aira skill install <dir>` writes SKILL.md and aira.skill.json (`cmd/aira/skill.go:47-70`) | On Skill invocation. Installed copy (135,285 B, 2026-08-24) is stale. |
 
-`aira install` itself writes no skill and no MCP registration (verified: no reference in
-`internal/install/`). Codex (`~/.codex/config.toml`), Gemini CLI (`~/.gemini/settings.json`),
-agy (`~/.gemini/antigravity-cli/mcp/`: codex, kichad) and opencode (`opencode.json`) register no
-aira MCP server: they never receive this text.
+`aira install` writes no skill and no MCP registration (no reference in `internal/install/`).
+Codex, Gemini CLI, agy and opencode register no aira MCP server (their config files checked by
+key name): they never receive this text.
 
-## 2. The critical set (stays in every agent's context)
+## 2. The critical set
 
-Proposed text, 1,458 bytes (measured with `wc -c`; final wording may move a few bytes):
+Measured draft, 1,511 bytes (`wc -c`, real topic list); the build records the wire figure:
 
 ```text
-AIRA coordinates memory and jobs for every agent on this machine. These rules protect all sessions; the rest is on demand.
+AIRA coordinates memory and jobs on this machine. These rules protect every session.
 
-1. Run memory-heavy shell commands (builds, test suites, data loads, dev servers, long jobs) as `aira confine -- <cmd>`, so a runaway dies in its own capped scope instead of OOM-killing the machine. Launching is shell-only; the aira_confine_* MCP tools list, inspect, resize and kill jobs.
-2. A confined job has no graceful shutdown: Ctrl-C or SIGTERM kills its whole tree. Stop only your own job: start it with `--name <unique>`, stop it with `aira confine --kill <unique>`. Never stop or restart `aira.slice`, and never pkill or killall: both kill other sessions' jobs.
-3. After each run read the stderr trailer: `terminated-by=oom` is a memory kill, not a test result; a `hint:` line gives the `--memory-reserve` to use next time. Omit `--memory-reserve` for a command aira has run before; leave `--priority` unset.
-4. In an `aira init` project, start only tickets `aira ready` reports as `ready:true`. To backlog an idea, `aira create <title> --hold` and stop; never clear a hold yourself.
-5. `unevaluated` means AIRA could not establish a fact: not a pass, not zero.
+1. Run memory-heavy shell commands (builds, test suites, data loads, long jobs) as `aira confine -- <cmd>`, so a runaway dies in its own capped scope, not the machine. This MCP server has no tool that launches a confined job. `docker run` containers are never contained (outside aira.slice; `sh -c`, compose, sudo and global-flag forms get no warning): use `podman run`.
+2. No graceful shutdown: Ctrl-C or SIGTERM kills the whole tree. Stop only your own job: launch with `--name <unique>`, stop with `aira confine --kill <unique>`. Never stop or restart `aira.slice`; never pkill or killall: both kill other sessions' jobs.
+3. Read the `confine:` stderr lines after each run: `terminated-by=oom` is a memory kill, not a test result. Do what a `confine:` advisory says (re-run the identical command, or use the `--memory-reserve` named by `ACTION REQUIRED: over-reserved`). Omit `--memory-reserve` for a command aira has run before; leave `--priority` unset.
+4. In an `aira init` project, start only tickets `aira ready` reports as `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner names that ticket.
+5. `unevaluated` means AIRA could not establish it: not a pass, not zero.
 
-More: `aira help <verb>` or `aira help <topic>` prints one. Topics: <generated list>.
+More: `aira skill guide <topic>` or `aira help <verb>`. Topics: <generated from the topic slice>.
 ```
 
-| Clause | Why it must be in context, not behind a command |
+| Clause | Why it stays in context |
 |---|---|
-| 1, confine | The reason the slice exists: an unconfined runaway OOM-kills the desktop and every session (AIRA-249). |
-| 1, launch is shell-only | Stops agents hunting for an MCP launch tool among the `aira_confine_*` tools. |
-| 2, no graceful shutdown | An agent that expects SIGTERM cleanup loses work or leaves state half-written. |
-| 2, `--name` + `--kill` | The only ownership-checked stop; `pkill -f` matched other sessions' loops (owner incident, global CLAUDE.md). |
-| 2, never stop `aira.slice` | Stopping it SIGKILLs every session's jobs. |
-| 3, trailer `terminated-by=oom` | An OOM kill read as a test failure produces a wrong fix. |
-| 3, `hint:` and omit `--memory-reserve` | Oversized pins queue every other session (owner 2026-10-23: 50.7G granted against 8.8G used). |
-| 3, leave `--priority` unset | The safe default of AIRA-340's rule; the full rule is topic `priority`. |
-| 4, `ready:true`, `--hold`, never clear a hold | Building a held or blocked ticket is the one irreversible owner-intent violation AIRA-249 guards. |
-| 5, `unevaluated` | Reading it as pass or zero is the false-pass AIRA's honesty contract exists to stop. |
+| 1, confine | An unconfined runaway OOM-kills the desktop and every session (AIRA-249). |
+| 1, no launch tool | Stops agents hunting for an MCP launcher; pinned by AIRA-348's tools/list check. |
+| 1, docker | `aira confine -- docker run` is never contained, and the `sh -c`, compose, sudo and global-flag forms get no warning at all (`skill.go:383`), so no run-time output protects an agent that misses it. |
+| 2, shutdown, `--name`/`--kill`, slice, pkill | Stopping the slice or `pkill -f` kills other sessions' jobs (owner incidents). |
+| 3, `confine:` lines | `terminated-by=oom` read as a test failure produces a wrong fix. The runner's advisories say what to do: an OOM under an automatic cap self-heals on an identical re-run (`internal/runner/confine.go:303`, `confine_linux.go:2264`); an oversized pin draws `confine: ACTION REQUIRED: over-reserved` naming the next `--memory-reserve` (`confine.go:1256-1273`). The old `hint:` wording no longer exists. |
+| 3, omit `--memory-reserve`, leave `--priority` unset | Oversized pins queue every other session; unset priority is AIRA-340's safe default. |
+| 4, tickets | Building a held or blocked ticket, or clearing a hold unasked, is the owner-intent violation AIRA-249 guards; the owner exception is kept from `mcp.go:30`. |
+| 5, `unevaluated` | Reading it as pass or zero is the false pass the honesty contract stops. |
 
-Dropped from the MCP face (kept in the guide): the small-job lane summary, the priority long
-summary, milestone, the "not a cloud executor" paragraph, `aira_transition` spelling of `set`,
-`E_NOT_PROJECT`/`E_CONFIG_MISSING` (the refusal itself says it).
+Dropped from the MCP face, still in the guide and the confine help: the small-job lane summary,
+the `--priority` summary and its environment variable, milestone, "not a cloud executor", the
+`aira_transition` spelling of `set`, `E_NOT_PROJECT`/`E_CONFIG_MISSING`.
 
-## 3. Topics, command form and one source
+## 3. Topics: headings in the existing guide
 
-**Command form: `aira help <topic>`.** It extends AIRA-211's `aira help <verb>` (`main.go:169-185`)
-instead of adding a `--help-<topic>` flag: one command for verbs and topics, no new parser path,
-and the existing token-position help rules are untouched. Lookup order: verb (as today), then
-topic, then `E_UNKNOWN_VERB` whose message now lists the topics. Topic names are disjoint from
-every dispatched verb, alias and `verbsWithoutHelpEntry` (`verb_help.go:64`), enforced by test.
+A topic is the rendered guide split at a `## ` heading. One ordered `[]GuideTopic{Name, Heading}`
+slice in `internal/core` names the topics; nothing else changes shape.
 
-**Output:** the topic's markdown section (`## Heading` + paragraphs) as plain text on stdout,
-piped or not, exit 0; `--json` gives `{topic, heading, text}` in the usual envelope. Plain text
-when piped departs from the help pipe default (AIRA-214) on purpose: agents always run piped, and
-escaping 5-14 KB of prose into a JSON string costs bytes and readability; `aira skill guide`
-already prints raw markdown. Plan reviewers: confirm or overrule.
+- `aira skill guide <topic>` prints that section as raw Markdown (heading line through the line
+  before the next `## `), exit 0. `aira skill guide` alone prints the whole guide as today. An
+  unknown topic is refused with exit 2 and `E_SELECTOR_INVALID` naming the topics. `runSkill`
+  (`cmd/aira/skill.go:18-25`) is reached before JSON handling (`main.go:98`), so no JSON shape.
+- The MCP constant becomes the critical text plus a `Topics:` line generated from the slice.
+- Guide edits in `renderMarkdownBody`, all plain line edits; no paragraph text changes except
+  the split noted for `top`:
+  - six new `## ` headings inside the confine section (before `skill.go` lines 357, 360, 362,
+    367 and 374, and one for the RAM panel);
+  - the RAM panel: line 354's string is split before its last two sentences ("`aira top` lists
+    the jobs still WAITING ..."), which open the new `top` section and run on into the one
+    paragraph that lines 355-356 write;
+  - line 414 (live input) moves to the end of the confine section, out of the honesty section;
+  - line 413 (rant) moves to the end of `projects` as a "**Friction checkpoint.**" paragraph; its
+    heading is dropped so the wire list stays short;
+  - the Claude usage-telemetry paragraph (line 366) stays in place, inside `limits`.
 
-**One source.** A new ordered table in `internal/core` (`guideTopics`, one entry per topic:
-name, heading, paragraphs) replaces the hand-ordered `WriteString` sequence in
-`renderMarkdownBody`; the paragraph strings are moved, not rewritten. Then:
-- guide and SKILL.md body = title + every topic section in table order + Actions (as now);
-- `aira help <topic>` = that topic's section;
-- the critical text becomes `core.AgentRules()` (moved from `cmd/aira/mcp.go`), its last line
-  generated from the table's names; it is also topic `rules`, the guide's first section, and the
-  MCP `instructions` string. MCP, CLI, guide and skill therefore print the same bytes.
-
-Topic table (paragraphs by today's `skill.go` line; bytes measured on the generated guide, sum
-91,195 of 91,215 prose bytes, the remainder the title):
-
-| Topic | Heading (new where marked) | skill.go lines | Bytes |
+| Topic | Heading | `skill.go` lines | Bytes (approx.) |
 |---|---|---|---|
-| rules | Rules every agent follows (new) | `AgentRules()` | ~1,460 |
-| about | What AIRA is, and is not | 350-352 | 1,488 |
-| confining | Confining heavy commands (mandatory) | 353-354, 414 (live input, now mis-filed under Friction) | 7,037 |
-| reserves | Sizing a reserve (new) | 360-361, 374-375 | 12,621 |
-| trailer | Reading a confined job's outcome | 368-371 | 4,738 |
-| priority | Queue priority, session tiers, small-job lane (new) | 357-359 | 3,975 |
-| limits | Draining, deadlines and CPU slots (new) | 362-363, 365, 377 | 7,215 |
-| ci | CI hosts and summary files (new) | 367, 372-373 | 7,701 |
-| waiting | Waiting for a job to finish | 378-381 | 3,194 |
-| containers | Containers under confine | 382-383 | 3,251 |
-| aitest | Running pytest suites with aitest | 384-385 | 7,375 |
-| top-panel | The `aira top` RAM panel (new) | 355-356 | 13,821 |
-| telemetry | Claude usage telemetry (new) | 366 | 1,195 |
-| projects | Coordination is opt-in per project | 386-388 | 1,448 |
-| tickets | Backlog and release discipline | 394-400 | 5,106 |
-| worktrees | Worktrees: register when you start, audit before you remove | 406-410 | 1,958 |
-| friction | Friction checkpoint (`aira rant`) | 413 | 572 |
-| codes | Honesty contract, stable codes and exit codes | 411-412, 415-420 | 8,500 |
+| about | What AIRA is, and is not | 351-352 | 1,500 |
+| confine | Confining heavy commands (mandatory) | 353-354 (first part), 414 | 5,500 |
+| top | The `aira top` RAM panel (new) | 354 (last two sentences)-356 | 15,500 |
+| priority | Queue priority, session tiers and the small-job lane (new) | 357-359 | 4,000 |
+| reserve | Sizing a reserve (new) | 360-361 | 4,700 |
+| limits | Draining, deadlines, CPU slots and usage telemetry (new) | 362-366 | 7,400 |
+| ci | Container and CI hosts without systemd (new) | 367 | 4,600 |
+| outcome | Reading a confined job's outcome (an OOM kill is not a test result) | 368-373 | 8,000 |
+| first-run | First runs, prior caps and the cpu-weight facet (new) | 374-377 | 9,100 |
+| waiting | Waiting for a job to finish (never poll `pgrep`) | 378-381 | 3,200 |
+| containers | Containers under confine | 382-383 | 3,250 |
+| aitest | Running pytest suites with aitest | 384-385 | 7,400 |
+| projects | Coordination is opt-in per project | 386-388, 413 | 2,000 |
+| tickets | Backlog and release discipline: build only `ready:true` tickets | 394-400 | 5,100 |
+| worktrees | Worktrees: register when you start, audit before you remove | 406-410 | 1,950 |
+| honesty | Honesty contract | 411-412, 415-420 | 7,900 |
 
-The brief's "tickets and readiness" and "hold and milestone" are one topic (`tickets`) because
-they are one section today. "Gates and review emission" and "lifecycle" get no prose topic: no
-guide prose exists for them, and `aira help check|review|test-report|init|eject` already answers
-per verb; writing new prose is out of scope.
+Paragraphs formatted at run time render correctly inside their topic because the topic is cut
+from the already rendered guide, never from source strings: lines 355-356 (one paragraph across
+two writes, with `runner.ConfineBoxCPUBusyPercent`) land whole in `top`; lines 412 and 415-419
+(verdicts, stable codes and exit codes from `contract`) land in `honesty`. Tested below.
 
-## 4. Keeping the critical text short
+## 4. Tests
 
-Tests in `cmd/aira` (each mutation-checked; "red" = the test fails):
-- **Byte budget.** `len(wire instructions) <= 1536`. Mutation: append a paragraph, red. Raising
-  the constant needs a written reason in the PR, like any ratchet.
-- **Every named topic resolves.** Parse the `Topics:` line and every backticked `aira help X` out
-  of the wire text (not out of the table), run `runWithInput([]string{"help", X})` for each: exit
-  0, at least 200 bytes, starts with `## `. Reverse: every table topic except `rules` is named.
-  Mutation: hand-edit a name in the generated line, red.
-- **Critical content pinned** (replaces `TestMCPInitializeCarriesBuildDisciplineInstructions`,
-  `mcp_test.go:249`): `aira confine -- `, `--name`, `aira confine --kill`, `aira.slice`, `pkill`,
-  `terminated-by=oom`, `hint:`, `--memory-reserve`, `--priority`, `ready:true`, `--hold`,
-  `never clear a hold`, `unevaluated`. Mutation: drop each clause, red.
-- **One source.** `aira help rules` stdout == `## <heading>` + MCP `instructions` == the guide's
-  first section; guide prose == the topic sections joined in order.
-- **Disjoint names**: topics vs verbs, aliases and `verbsWithoutHelpEntry`.
-- **Face tests move, not weaken:** `TestConfinePriorityGuidanceIsOnEveryFace`
-  (`confine_priority_test.go:100`) and `TestConfineSmallLaneGuidanceIsOnEveryFace`
-  (`small_lane_test.go:21`) replace their `mcp` face with topic `priority`, keeping every keyword;
-  the MCP face instead asserts "leave `--priority` unset".
+New, in `cmd/aira` and `internal/core`, each checked by a mutation that must turn it red:
+- **Byte budget:** the wire `instructions` is at most 1,536 bytes. Mutation: append a sentence.
+- **Critical clauses pinned** (replaces the keyword list of
+  `TestMCPInitializeCarriesBuildDisciplineInstructions`, `mcp_test.go:249`): `aira confine -- `,
+  `no tool that launches a confined job`, `docker run`, `podman run`, `sh -c`, `--name`,
+  `aira confine --kill`, `aira.slice`, `pkill`, `"terminated-by=" + runner.ConfineTerminatedOOM`,
+  the over-reserved advisory label (a new exported runner constant used by the runner's own
+  `Sprintf`, so the two cannot drift), `--memory-reserve`, `leave `--priority` unset`,
+  `ready:true`, `--hold`, `only when the owner names that ticket`, `unevaluated`.
+- **Every named topic resolves:** parse the `Topics:` line from the wire text, run
+  `aira skill guide <topic>` through `Run` for each: exit 0, non-empty, first line is the slice's
+  `## ` heading. The reverse is not required.
+- **Topic slice sound:** each heading occurs exactly once as a heading line in the rendered
+  guide; every guide heading other than `Actions` is in the slice; names are unique.
+- **Runtime-formatted text:** `top` contains the rendered `box CPU busy N%` sentence with the
+  constant's value and no `%!` or `%d`; `honesty` contains every `contract.StableCodes` entry and
+  every exit-code line.
+- **Refusal:** `aira skill guide nosuch` exits 2 with `E_SELECTOR_INVALID` and lists the topics.
 
-## 5. Agents without aira MCP (Codex, Gemini CLI, agy, opencode)
+Migrated deliberately (the MCP-face rows are deleted by owner decision; the long forms stay
+pinned on the skill and guide faces):
+- `TestConfinePriorityGuidanceIsOnEveryFace` (`confine_priority_test.go:100`): drop the `mcp`
+  face; confine help, skill and guide keep every keyword.
+- `TestConfinePriorityEnvironmentIsDocumented` (AIRA-348, `confine_priority_test.go:368-393`):
+  drop the four environment-variable phrases from the MCP face, KEEP its
+  `no tool that launches a confined job` assertion and the live tools/list checks.
+- `TestConfineSmallLaneGuidanceIsOnEveryFace` (`small_lane_test.go:53`): drop the `mcp` row.
+- Every `internal/core/skill_test.go` "skill teaches X" test passes unchanged.
 
-They register no aira server (section 1), so they read only their instruction files
-(`~/.codex/AGENTS.md` line 15 carries a one-line confine rule; fastest-ee's `AGENTS.md` points to
-its `CLAUDE.md`). aira does not write those files. The pointer they get: topic `rules` prints the
-exact MCP text, so a harness file needs one owner-maintained line, for example "On this machine
-follow `aira help rules`; `aira help <topic>` has the details." The one-line confine rule stays in
-those files so an agent that never runs the command is still covered. Editing them is the
-fastest-ee programme's step after release, not part of this aira change.
+## 5. Agents without the aira MCP server
+
+Codex, Gemini CLI, agy and opencode register no aira MCP server, so the safety claim in section
+8 holds for MCP sessions only. A pointer alone cannot deliver rules to an agent that never
+follows it: those harnesses get the rules INLINE in their own instruction files, written by the
+owner or the fastest-ee programme after this release. aira writes none of those files.
 
 ## 6. Rollout and rollback
 
-- **Version:** v0.51 (git tag; no version constant). Client-only: `ProtocolVersion` stays 15
-  (`internal/daemon/protocol.go:228`), no daemon code changes, so it is a drop-in.
-- **Install:** build the tagged binary, `cp` then `mv` over `~/.local/bin/aira`; `aira install`
-  (it restarts the daemon when the running binary differs: follow the usual restart care,
-  `aira confine --list` first); `aira version` client == daemon;
-  `aira skill install ~/.claude/skills/aira --force` (the installed skill dates from 2026-08-24).
-- **Running sessions:** each Claude Code session spawned its own `aira mcp` at start and holds the
-  old 3,377-byte text until it restarts or reconnects (`/mcp`). No action needed: the old text
-  does not contradict the new one (old "kill your own `aira confine` process" and new
-  `--kill <name>` are both valid), and with no protocol change the old MCP processes keep working.
-- **Notify:** per the release duty, tell the deploy/speed sessions (client-only; no CI image
-  re-pin needed, CI does not read MCP text) and the fastest-ee programme lead, who measures.
-- **Rollback:** reinstall the v0.50 binary the same way; sessions started afterwards get the old
-  text, and no state or file format changed.
+- **Version:** v0.51 (git tag). Client-only: `ProtocolVersion` stays 15
+  (`internal/daemon/protocol.go:228`) and no daemon code changes, so it is a drop-in.
+- **Install:** tagged binary `cp` then `mv` to `~/.local/bin/aira`; `aira confine --list`, then
+  `aira install` (restarts the daemon because the binary differs); `aira version` client ==
+  daemon; `aira skill install ~/.claude/skills/aira --force`, which regenerates BOTH SKILL.md and
+  aira.skill.json (`cmd/aira/skill.go:47-70`). Verify both installed files are byte-equal to what
+  the tagged binary generates.
+- **Running sessions** keep the old 3,377-byte text until they restart or reconnect (`/mcp`). No
+  conflict: the old text is consistent with the new, and the old MCP processes keep working.
+- **Notify:** deploy/speed (client-only; no CI image re-pin) and the fastest-ee programme lead.
+- **Rollback:** reinstall the v0.50 binary the same way and rerun
+  `aira skill install ~/.claude/skills/aira --force` with it, which regenerates both files;
+  verify both against the v0.50 generator. No state or file format changed.
 
-## 7. Before and after (bytes the model receives)
+## 7. Before and after
 
 | Text | Before | After |
 |---|---|---|
-| MCP `instructions` | 3,377 | ~1,460 (budget 1,536) |
-| Tool names / descriptions | 504 / 1,976 | unchanged (D-C11 deferred) |
-| Skill listing line | 161 | unchanged |
-| Guide / SKILL.md | 118,078 / 118,295 | about +1.5 KB (topic `rules`, new headings); no paragraph removed |
+| MCP `instructions` | 3,377 B | 1,511 B draft (budget 1,536); the build records the wire figure |
+| Tool names / descriptions | 504 / 1,976 B | unchanged (D-C11 deferred) |
+| Guide / SKILL.md | 118,078 / 118,295 B | plus six headings and one sentence break; paragraphs unchanged |
 
-Saving: about 1,917 bytes, about 480 tokens, per session start; at the reported 3,268 sub-agents
-per 15 days that is about 1.46 M tokens per 14 days plus main sessions. The fastest-ee review's
-2.27 M assumed a 400-byte residue; the owner's critical set keeps more. The build records the
-exact after-bytes from the built binary with the same script.
+Saving about 1,866 bytes (about 470 tokens) per session start; on the reported 3,268 sub-agents
+per 15 days, about 1.4 M tokens per 14 days, plus main sessions.
 
-## 8. Test plan and the never-wrong cases
+## 8. Test plan and never-wrong cases
 
-TDD in `cmd/aira` and `internal/core`, smallest never-wrong cases first: the critical-content
-pin and the budget, then topic lookup, then the one-source equalities, then the face-test moves.
-Every existing "skill teaches X" test in `internal/core/skill_test.go` must pass unchanged (the
-paragraphs are moved, not edited); a diff of `aira skill guide` before and after is attached to
-the PR to show only headings and order changed. `make ci` green.
+TDD, smallest never-wrong cases first: critical clauses and the budget on the wire, then topic
+lookup and refusal, then the slice soundness and runtime-text checks, then the face-test
+migrations. `make ci` from a clean worktree. The PR carries the `aira skill guide` diff stat.
 
-An agent that never runs `aira help` is still safe because:
-- the five rules above are in its context, and
-- everything else it could get wrong is either a safe default (no `--priority`, no pin, no
-  drain, no deadline, no `aira init`) or is told at run time: the trailer (`terminated-by=oom`,
-  `ran=no`), the `hint:` and over-reserved `ACTION REQUIRED` lines, `container=docker:not-contained`
-  on every docker launch, and the coded refusals (`E_NOT_PROJECT`, `E_TRANSITION_INVALID`).
-What it loses is efficiency, not safety: a `pgrep` waiter that hangs its own turn (topic
-`waiting`), a sub-optimal reserve, an xdist run instead of aitest.
+An MCP-connected agent that never runs `aira skill guide` is still safe: the five rules are in
+its context, and everything else is a safe default (no `--priority`, no pin, no drain, no
+deadline, no `aira init`) or is told at run time by the `confine:` lines (`terminated-by=oom`
+and its re-run advisory, `ACTION REQUIRED: over-reserved`, `ran=no`) and coded refusals. The
+docker case is the exception that run-time output does not cover (no warning for the `sh -c`,
+compose, sudo and global-flag forms), which is why rule 1 carries it. What such an agent loses
+is efficiency: a `pgrep` waiter that hangs its own turn, a sub-optimal reserve, xdist instead of
+aitest.
 
-## 9. Deliberately deferred
+## 9. Deferred
 
-- **D-C11, MCP tool surface** (39 names, 972 chars reported, for the 973 ToolSearch agents;
-  about 0.16 M tokens per 14 days): cutting ticket tools breaks CLI/MCP parity (AIRA-82) for a
-  small saving. Owner question below.
-- Emitting rule 4 only when the MCP server starts inside an `aira init` project (about 200 bytes;
-  adds a branch on the session's start directory).
-- `aira install` writing pointers into Codex, Gemini, agy or opencode instruction files.
-- An `aira_help` MCP tool or MCP resources for topics (every MCP agent here also has a shell).
-- Shortening the topic prose itself, `aira help` listing topics, a topic footer on
-  `aira confine --help`, argument descriptions in `aira help <verb>`.
+- D-C11, the MCP tool surface (owner answer 1).
+- Rule 4 only inside `aira init` projects (owner answer 2: keep it everywhere).
+- aira writing into other harnesses' instruction files (owner answer 5).
+- An `aira_help` MCP tool or MCP resources for topics; `aira help` listing topics; shortening
+  topic prose; splitting the 26.6 KB Actions section.
+
+## Round 1 review record
+
+| Finding | Resolution |
+|---|---|
+| Fable: 18-topic table, `AgentRules()` on four faces and `aira help <topic>` are more than needed | Replaced by headings in place and `aira skill guide <topic>` (section 3). |
+| Rule 1 lacks docker; section 8 claimed `container=docker:not-contained` on every docker launch | Docker clause added; section 8 corrected. |
+| Rule 3 cited a `hint:` line that no longer exists | Rewritten around the `confine:` advisories; label pinned from a runner constant. |
+| Rule 4 dropped the owner exception for clearing a hold | Restored. |
+| Byte figures inconsistent ("five rules" listed six) | Re-measured with the real topic list; summary fixed. |
+| AIRA-348 MCP-face phrases and the small-lane MCP row not addressed | Migrated explicitly (section 4). |
+| Rollback ignored aira.skill.json; non-MCP harnesses only got a pointer | Section 6 and section 5. |
