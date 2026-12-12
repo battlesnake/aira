@@ -26,12 +26,12 @@ import (
 // (AIRA-249, cut to these by owner decision 2026-12-12, AIRA-387), then names
 // the guide topics that print everything else on demand. A test caps it at
 // 1,536 bytes.
-var mcpServerInstructions = "AIRA rules for every agent on this box:\n\n" +
-	"1. Run heavy shell commands (builds, tests, data loads) as `aira confine -- <cmd>`, so a runaway cannot OOM the machine. This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `podman run`.\n" +
-	"2. No graceful shutdown: Ctrl-C or SIGTERM kills the whole tree. Name every job (`aira confine --name <unique> -- <cmd>`); stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.\n" +
-	"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what an advisory says (re-run the identical command, or the `--memory-reserve` that `" + runner.ConfineOverReservedAdvisory + "` names). Omit `--memory-reserve` for a command aira has run before; leave `--priority` unset.\n" +
-	"4. In an `aira init` project, start only tickets `aira ready` reports as `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner names that ticket.\n" +
-	"5. `unevaluated` means AIRA could not establish it: not a pass, not zero.\n\n" +
+var mcpServerInstructions = "AIRA rules for every agent here:\n\n" +
+	"1. Run heavy shell commands (builds, tests) as `aira confine -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `podman run`.\n" +
+	"2. A signal to a job's supervisor kills its whole tree (no graceful shutdown). Name every job (`aira confine --name <unique> -- <cmd>`); stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.\n" +
+	"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; its advisory line says what to do (re-run, raise your pin, or `aira confine --budget`): do it. By default omit `--memory-reserve`; leave `--priority` unset.\n" +
+	"4. In an `aira init` project, start only tickets `aira ready` reports as `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner says that specific ticket should start.\n" +
+	"5. `unevaluated` (AIRA could not establish it) is not a pass, not zero.\n\n" +
 	"More: `aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
 
 type mcpProvider func(context.Context, core.Request) (*core.Core, func(), error)

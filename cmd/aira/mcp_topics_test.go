@@ -29,32 +29,41 @@ func TestMCPInstructionsFitTheByteBudget(t *testing.T) {
 func TestMCPInstructionsCarryTheCriticalRules(t *testing.T) {
 	flat := strings.Join(strings.Fields(mcpWireInstructions(t)), " ")
 	for _, want := range []string{
-		"`aira confine -- <cmd>`",
+		"`aira confine -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`)",
 		"no tool that launches a confined job",
 		"`docker run` containers are never contained",
 		"`sh -c`, compose, sudo and global-flag forms get no warning",
 		"`podman run`",
-		"No graceful shutdown",
+		"A signal to a job's supervisor kills its whole tree (no graceful shutdown)",
 		// Owner 2026-12-12: aira's ownership-checked kill, named, before any
 		// POSIX kill; plain kill only for what aira did not launch.
 		"Name every job (`aira confine --name <unique> -- <cmd>`)",
 		"stop it with `aira confine --kill <name>` or the `" + mcpConfineKillTool + "` tool",
-		"ownership-checked, kills only that job's scope), not kill, pkill or killall",
+		"tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall",
 		"Plain kill only for a process not run under aira confine",
 		"Never stop or restart `aira.slice`",
 		"`terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result",
-		"re-run the identical command",
-		"`" + runner.ConfineOverReservedAdvisory + "`",
-		"Omit `--memory-reserve` for a command aira has run before",
+		// The runner's advisory line is authoritative: it alone knows whether a
+		// re-run, a raised pin or a budget check is right (confine_linux.go).
+		"its advisory line says what to do (re-run, raise your pin, or `aira confine --budget`): do it",
+		"By default omit `--memory-reserve`",
 		"leave `--priority` unset",
 		"start only tickets `aira ready` reports as `ready:true`",
 		"`aira create <title> --hold` and stop",
-		"clear a hold only when the owner names that ticket",
-		"`unevaluated` means AIRA could not establish it: not a pass, not zero",
+		// The original AIRA-249 authorization condition: inspecting a held ticket
+		// is not an instruction to start it.
+		"clear a hold only when the owner says that specific ticket should start",
+		"`unevaluated` (AIRA could not establish it) is not a pass, not zero",
 		"`aira skill guide <topic>`",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("MCP instructions lack %q:\n%s", want, flat)
+		}
+	}
+	lower := strings.ToLower(flat)
+	for _, banned := range []string{"never re-run", "do not re-run", "don't re-run", "always omit", "never pin"} {
+		if strings.Contains(lower, banned) {
+			t.Errorf("MCP instructions contradict the runner's advisories: %q", banned)
 		}
 	}
 }
@@ -144,8 +153,10 @@ func TestSkillGuideRefusesAnUnknownTopic(t *testing.T) {
 	if exit := Run([]string{"skill", "guide", "no-such-topic"}, &stdout, &stderr); exit != 2 {
 		t.Fatalf("exit=%d, want 2", exit)
 	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "E_SELECTOR_INVALID") || !strings.Contains(stderr.String(), "tickets") {
-		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
+	// The refusal lists exactly the topics the MCP instructions advertise.
+	advertised := strings.Join(mcpInstructionTopics(t, mcpWireInstructions(t)), ", ")
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "E_SELECTOR_INVALID") || !strings.HasSuffix(strings.TrimSpace(stderr.String()), "topics: "+advertised) {
+		t.Fatalf("stdout=%q stderr=%q, want the topic list %q", stdout.String(), stderr.String(), advertised)
 	}
 	stdout.Reset()
 	stderr.Reset()

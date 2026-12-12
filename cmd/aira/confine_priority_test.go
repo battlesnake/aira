@@ -97,8 +97,9 @@ func TestConfinePriorityReachesTheRequest(t *testing.T) {
 // hooks/Makefiles for short steps, is avoided by agents in direct calls unless
 // strongly justified (rare), and is never for long jobs. The MCP instructions
 // carry only the safe default, "leave `--priority` unset" (owner 2026-12-12,
-// AIRA-387 deleted the MCP row). Mutation: delete the guidance sentence from
-// any face (or the spec description), or the MCP default -> red.
+// AIRA-387 deleted the MCP row; TestMCPInstructionsCarryTheCriticalRules pins
+// the default). Mutation: delete the guidance sentence from any face (or the
+// spec description) -> red.
 func TestConfinePriorityGuidanceIsOnEveryFace(t *testing.T) {
 	var help bytes.Buffer
 	if exit := runConfineHelpCommand(false, &help, io.Discard); exit != 0 {
@@ -112,9 +113,6 @@ func TestConfinePriorityGuidanceIsOnEveryFace(t *testing.T) {
 		"confine help": help.String(),
 		"skill":        string(artifacts.SkillMD),
 		"guide":        string(artifacts.Guide),
-	}
-	if !strings.Contains(strings.Join(strings.Fields(mcpWireInstructions(t)), " "), "leave `--priority` unset") {
-		t.Error("MCP instructions do not tell agents to leave --priority unset")
 	}
 	for face, text := range faces {
 		flat := strings.Join(strings.Fields(text), " ")

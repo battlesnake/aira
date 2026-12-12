@@ -87,9 +87,13 @@ time, aira's own `aira ready` shows only the current release's committed work.
 - No cgo. The release target is one static Go binary.
 - Prefix heavy commands, including Go builds/tests and real-data loads, with
   `aira confine -- <cmd>` (confining the job to a cgroup scope under `aira.slice`).
-  If a job must be stopped, `kill <PID>` the `aira confine` process you started
-  (it cgroup-kills its own scope); never `systemctl --user stop aira.slice` —
-  that hits every session. A confined job has no graceful shutdown (Ctrl-C hard-kills the tree).
+  Name every job (`aira confine --name <unique> -- <cmd>`) and stop it with
+  `aira confine --kill <unique>` or the `aira_confine_kill` MCP tool: both check
+  ownership and kill only that job's scope, so prefer them to `kill`, `pkill`
+  and `killall` for anything launched through `aira confine`; a plain `kill` is
+  only for a process not run under `aira confine` (capture its PID at start).
+  Never `systemctl --user stop aira.slice` — that hits every session. A confined
+  job has no graceful shutdown (a signal to its supervisor kills the whole tree).
 - Do not claim a command is green from truncated output. Record its exact exit
   code and distinguish `pass`, `fail`, and `unevaluated`.
 - Phase 0 uses `covers:` in Go doc comments and `verifies:` in tests as a
