@@ -5445,8 +5445,10 @@ def test_worker_loop_ran_annotated_stops_sampling_unannotated_anon_peak(monkeypa
     monkeypatch.setattr(worker_module, "_private_memory_bytes", lambda: 42 * (1 << 20))
     monkeypatch.setattr(worker_module, "_init_forked_child", lambda cfg: None)
 
-    # In-memory streams, not os.pipe(): nothing reads the result pipe while the worker writes, so
-    # a pipe the kernel has shrunk to one page (fs.pipe-user-pages-soft) blocks the worker forever.
+    # In-memory streams, not os.pipe(): nothing reads the result pipe while the worker writes.
+    # The kernel shrinks new pipes to 1-2 pages past fs.pipe-user-pages-soft; this test's output
+    # was measured at 5.5-8.8 KB (varies with paths), more than a 1-page pipe and, on some runs,
+    # more than a 2-page one, so the hang risk is real but marginal.
     result_out = io.StringIO()
     worker_module.run_worker_loop(
         None, {item.nodeid: item for item in items},

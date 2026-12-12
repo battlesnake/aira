@@ -3,7 +3,6 @@
 import errno
 import io
 import json
-import mmap
 import os
 import subprocess
 import sys
@@ -327,15 +326,17 @@ def test_bootstrap_retries_transient_dial_failed_before_disabling(monkeypatch):
 
 
 def _run_worker_loop_in_memory(items, dispatch_text):
-    """Run the worker loop over in-memory streams and return what it wrote.
+    """Run the worker loop over in-memory streams and return the result stream (an io.StringIO).
 
-    A real os.pipe() as the result stream deadlocks once the worker has written more than the
-    kernel pipe buffer (64 KiB) with nobody reading, and the 16 events-carrying results of a
-    pytester run can exceed that: the worker blocks in write() forever.
+    Must stay in-memory: with an os.pipe() as the result stream nobody reads, the worker blocks in
+    write() once the pipe is full. The default pipe holds 64 KiB, which these runs do not reach
+    (about 28-41 KB of events for 16 tests, measured), but the kernel shrinks new pipes to 1-2 pages
+    once the user's pipe pages pass fs.pipe-user-pages-soft (F_GETPIPE_SZ was 8192 on a busy box),
+    and then the worker hangs forever.
     """
     pout = io.StringIO()
     worker_module.run_worker_loop(None, {it.nodeid: it for it in items}, io.StringIO(dispatch_text), pout)
-    return pout.getvalue()
+    return pout
 
 
 def test_smaps_rollup_sampled_periodically_not_every_test(monkeypatch, pytester):
@@ -355,13 +356,15 @@ def test_smaps_rollup_sampled_periodically_not_every_test(monkeypatch, pytester)
     assert len(samples) == 2, "expected 1 smaps_rollup read per 8-test chunk, got %d" % len(samples)
 
 
-def test_in_memory_worker_loop_carries_more_output_than_the_smallest_kernel_pipe(pytester):
-    """The kernel shrinks a new pipe to one page once the user's pipe pages pass
-    fs.pipe-user-pages-soft; 16 results here are several pages, so any unread-pipe
-    harness would block in write() on a busy machine, while the in-memory one cannot."""
+def test_in_memory_worker_loop_stays_in_memory_and_exceeds_a_one_page_pipe(monkeypatch, pytester):
+    """The result stream must stay an in-memory io.StringIO (no fd, so no pipe to fill), and the
+    16 results are larger than a one-page pipe, the size the kernel can shrink new pipes to."""
     items = pytester.getitems("\n".join("def test_t%d(): assert True" % i for i in range(16)))
-    out = _run_worker_loop_in_memory(items, "".join(item.nodeid + "\n" for item in items))
-    assert len(out.encode("utf-8")) > 4 * mmap.PAGESIZE
+    monkeypatch.setattr(worker_module, "_init_forked_child", lambda cfg: None)
+    pout = _run_worker_loop_in_memory(items, "".join(item.nodeid + "\n" for item in items))
+    assert isinstance(pout, io.StringIO), "the result stream must stay in-memory"
+    out = pout.getvalue()
+    assert len(out.encode("utf-8")) > os.sysconf("SC_PAGE_SIZE")
     assert [line.split(" ")[1] for line in out.splitlines() if not line.startswith("\x01")] == ["passed"] * 16
 
 
