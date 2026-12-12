@@ -24,46 +24,36 @@ func TestMCPInstructionsFitTheByteBudget(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-387, AIRA-249 — the critical rules every connected agent must
-// hold without running a help command. Mutation: drop any clause -> red.
-func TestMCPInstructionsCarryTheCriticalRules(t *testing.T) {
-	flat := strings.Join(strings.Fields(mcpWireInstructions(t)), " ")
-	for _, want := range []string{
-		"`aira confine -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`)",
-		"no tool that launches a confined job",
-		"`docker run` containers are never contained",
-		"`sh -c`, compose, sudo and global-flag forms get no warning",
-		"`podman run`",
-		"A signal to a job's supervisor kills its whole tree (no graceful shutdown)",
-		// Owner 2026-12-12: aira's ownership-checked kill, named, before any
-		// POSIX kill; plain kill only for what aira did not launch.
-		"Name every job (`aira confine --name <unique> -- <cmd>`)",
-		"stop it with `aira confine --kill <name>` or the `" + mcpConfineKillTool + "` tool",
-		"tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall",
-		"Plain kill only for a process not run under aira confine",
-		"Never stop or restart `aira.slice`",
-		"`terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result",
-		// The runner's advisory line is authoritative: it alone knows whether a
-		// re-run, a raised pin or a budget check is right (confine_linux.go).
-		"its advisory line says what to do (re-run, raise your pin, or `aira confine --budget`): do it",
-		"By default omit `--memory-reserve`",
-		"leave `--priority` unset",
-		"start only tickets `aira ready` reports as `ready:true`",
-		"`aira create <title> --hold` and stop",
-		// The original AIRA-249 authorization condition: inspecting a held ticket
-		// is not an instruction to start it.
-		"clear a hold only when the owner says that specific ticket should start",
-		"`unevaluated` (AIRA could not establish it) is not a pass, not zero",
-		"`aira skill guide <topic>`",
-	} {
-		if !strings.Contains(flat, want) {
-			t.Errorf("MCP instructions lack %q:\n%s", want, flat)
-		}
+// verifies: AIRA-387, AIRA-249 — every line of the wire instructions,
+// verbatim: the five rules every connected agent must hold without a help
+// lookup (constants interpolated where the runner owns the text), and a Topics
+// line naming every guide topic in guide order, read from GuideTopics itself
+// rather than the helper the server uses. A verbatim pin replaces clause
+// fragments, which let rewordings through. Mutation: any edit to a rule, or a
+// topic dropped from the line -> red.
+func TestMCPInstructionsAreTheCriticalRulesVerbatim(t *testing.T) {
+	var topics []string
+	for _, topic := range core.GuideTopics() {
+		topics = append(topics, topic.Name)
 	}
-	lower := strings.ToLower(flat)
-	for _, banned := range []string{"never re-run", "do not re-run", "don't re-run", "always omit", "never pin"} {
-		if strings.Contains(lower, banned) {
-			t.Errorf("MCP instructions contradict the runner's advisories: %q", banned)
+	want := []string{
+		"AIRA rules for every agent here:",
+		"",
+		"1. Run memory-heavy commands (builds, tests, data loads) as `aira confine --name <unique> -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `aira confine -- podman run`.",
+		"2. SIGINT or SIGTERM to a job's supervisor kills its whole tree (no graceful shutdown). Name every job and stop it with `aira confine --kill <name>` or the `" + mcpConfineKillTool + "` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.",
+		"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.",
+		"4. In an `aira init` project, start only tickets `aira ready` reports `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner says that specific ticket should start.",
+		"5. `unevaluated` (not established) is not a pass, not zero.",
+		"",
+		"More: `aira skill guide <topic>`. Topics: " + strings.Join(topics, ", ") + ".",
+	}
+	got := strings.Split(mcpWireInstructions(t), "\n")
+	if len(got) != len(want) {
+		t.Fatalf("MCP instructions have %d lines, want %d:\n%s", len(got), len(want), strings.Join(got, "\n"))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("MCP instructions line %d:\n got: %s\nwant: %s", i+1, got[i], want[i])
 		}
 	}
 }

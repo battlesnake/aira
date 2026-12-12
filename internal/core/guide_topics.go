@@ -17,7 +17,8 @@ type GuideTopic struct {
 var guideTopics = []GuideTopic{
 	{"about", "What AIRA is, and is not"},
 	{"confine", "Confining heavy commands (mandatory)"},
-	{"top", "The `aira top` RAM panel"},
+	{"top", "The `aira top` RAM panel, --kill, --front and --resize"},
+	{"detach", "Detached jobs, status, logs and exclusive runs"},
 	{"priority", "Queue priority, session tiers and the small-job lane"},
 	{"reserve", "Sizing a reserve"},
 	{"limits", "Draining, deadlines, CPU slots and usage telemetry"},

@@ -10,14 +10,15 @@ v0.50).
 
 The text aira's MCP server sends at connect time lands in every Claude Code agent on this box,
 including agent types that have no aira tool. Today it is 3,377 bytes, mostly ticket, hold,
-milestone and `--priority` detail. After this change it is 1,526 bytes, and a test fails
+milestone and `--priority` detail. After this change it is 1,524 bytes, and a test fails
 above 1,536: five numbered rules that protect other sessions (1 confine heavy commands, an
-escaped process is not capped, and docker is never contained; 2 name every job and stop it with
+escaped process is not capped, and docker is never contained; 2 SIGINT/SIGTERM kills the tree,
+name every job and stop it with
 aira's ownership-checked kill, never the slice; 3 read the `confine:` lines and do what the
 advisory line says, omitting `--memory-reserve` by default; 4 ticket readiness, and clear a hold
 only when the owner says that ticket should start; 5 `unevaluated` is not a pass),
 then one line naming `aira skill guide <topic>` for everything else. A topic is one `## ` section
-of the existing agent guide; six new headings split its long confine section. No paragraph is
+of the existing agent guide; seven new headings split its long confine section. No paragraph is
 deleted or reworded.
 
 ## Owner decisions and premise
@@ -56,28 +57,28 @@ key name): they never receive this text.
 
 ## 2. The critical set
 
-Shipped text (`cmd/aira/mcp.go`), 1,526 bytes on the wire (measured from the built binary's
+Shipped text (`cmd/aira/mcp.go`), 1,524 bytes on the wire (measured from the built binary's
 `initialize` reply; the topic list is generated from the topic slice):
 
 ```text
 AIRA rules for every agent here:
 
-1. Run heavy shell commands (builds, tests) as `aira confine -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `confine: WARNING`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `podman run`.
-2. A signal to a job's supervisor kills its whole tree (no graceful shutdown). Name every job (`aira confine --name <unique> -- <cmd>`); stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.
-3. Read `confine:` stderr lines: `terminated-by=oom` is a memory kill, not a test result; its advisory line says what to do (re-run, raise your pin, or `aira confine --budget`): do it. By default omit `--memory-reserve`; leave `--priority` unset.
-4. In an `aira init` project, start only tickets `aira ready` reports as `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner says that specific ticket should start.
-5. `unevaluated` (AIRA could not establish it) is not a pass, not zero.
+1. Run memory-heavy commands (builds, tests, data loads) as `aira confine --name <unique> -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `confine: WARNING`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `aira confine -- podman run`.
+2. SIGINT or SIGTERM to a job's supervisor kills its whole tree (no graceful shutdown). Name every job and stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.
+3. Read `confine:` stderr lines: `terminated-by=oom` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.
+4. In an `aira init` project, start only tickets `aira ready` reports `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner says that specific ticket should start.
+5. `unevaluated` (not established) is not a pass, not zero.
 
-More: `aira skill guide <topic>`. Topics: about, confine, top, priority, reserve, limits, ci, outcome, first-run, waiting, containers, aitest, projects, tickets, worktrees, honesty.
+More: `aira skill guide <topic>`. Topics: about, confine, top, detach, priority, reserve, limits, ci, outcome, first-run, waiting, containers, aitest, projects, tickets, worktrees, honesty.
 ```
 
 | Clause | Why it stays in context |
 |---|---|
-| 1, confine | An unconfined runaway OOM-kills the desktop and every session (AIRA-249). |
+| 1, confine | An unconfined runaway OOM-kills the desktop and every session (AIRA-249). "memory-heavy" and the data-load example stop an agent reading "heavy" as "slow". The `--name <unique>` form appears here once, so rule 2 can say "name every job" without repeating it. |
 | 1, escaped process | The cap and `cgroup.kill` bind only processes still in the scope; one that leaves it (e.g. a snap-packaged app moving to a sibling scope) is not capped, and the runner says so with `confine: WARNING: scope-integrity=...` (`internal/runner/confine_linux.go:3494-3511`). The prefix is the runner constant `ConfineWarningPrefix`, used by both. |
 | 1, no launch tool | Stops agents hunting for an MCP launcher; pinned by AIRA-348's tools/list check. |
-| 1, docker | `aira confine -- docker run` is never contained, and the `sh -c`, compose, sudo and global-flag forms get no warning at all (`skill.go:383`), so no run-time output protects an agent that misses it. |
-| 2, shutdown | A signal to the supervisor kills the whole tree; an agent that expects SIGTERM cleanup loses work. Worded around the supervisor because a detached job's supervisor runs in its own session and survives Ctrl-C in the launching terminal (`confine_detach_linux.go:59`). |
+| 1, docker | `aira confine -- podman run` names the one detected form (podman as the confined command itself; `sh -c "podman run"` and `sudo podman run` are not detected either). `aira confine -- docker run` is never contained, and the `sh -c`, compose, sudo and global-flag forms get no warning at all (`skill.go:383`), so no run-time output protects an agent that misses it. |
+| 2, shutdown | SIGINT or SIGTERM to the supervisor kills the whole tree; an agent that expects cleanup loses work. Not "a signal": SIGKILL to the supervisor orphans the child in its still-capped scope (guide topic `top`), and a detached supervisor runs in its own session, so Ctrl-C in the launching terminal does not reach it (`confine_detach_linux.go:59`). |
 | 2, name, `--kill` / `aira_confine_kill`, not kill/pkill/killall | The owner's rule: aira's kill is ownership-checked and `cgroup.kill`s only that job's scope; `pkill -f` matched other sessions' loops (owner incident). Plain kill stays for processes aira did not launch. Tool name and arguments verified against the live `tools/list` (`aira_confine_kill`, required `selector`: name, supervisor PID or scope id) and pinned by a test. |
 | 2, never stop `aira.slice` | Stopping it SIGKILLs every session's jobs. |
 | 3, `confine:` lines, advisory authoritative | `terminated-by=oom` read as a test failure produces a wrong fix. Only the runner knows the right next step, and its advisory line names it: an OOM under a recorded automatic cap self-heals on an identical re-run (`confine_linux.go:2264`); an OOM under the agent's own `--memory-max`/`--memory-reserve` needs that flag RAISED or the work split (`:2183-2196`); an unrecorded automatic-cap OOM needs `aira confine --budget` checked first (`:2260`); an oversized pin draws `confine: ACTION REQUIRED: over-reserved` (`confine.go:1256-1273`). So the rule says "do what the advisory line says" and gives the three shapes only as examples. |
@@ -101,7 +102,7 @@ slice in `internal/core` names the topics; nothing else changes shape.
 - The MCP constant becomes the critical text plus a `Topics:` line generated from the slice.
 - Guide edits in `renderMarkdownBody`, all plain line edits; no paragraph text changes except
   the split noted for `top`:
-  - six new `## ` headings inside the confine section (before `skill.go` lines 357, 360, 362,
+  - seven new `## ` headings inside the confine section (the seventh, `detach`, added in the final review) (before `skill.go` lines 357, 360, 362,
     367 and 374, and one for the RAM panel);
   - the RAM panel: line 354's string is split before its last sentence ("`aira top` lists the
     jobs still WAITING ..."), which opens the new `top` section and runs on into the one
@@ -119,7 +120,8 @@ slice in `internal/core` names the topics; nothing else changes shape.
 |---|---|---|---|
 | about | What AIRA is, and is not | 351-352 | 1,386 |
 | confine | Confining heavy commands (mandatory) | 353-354 (first part), 414, new stopping paragraph | 7,473 |
-| top | The `aira top` RAM panel (new) | 354 (last sentence)-356 | 14,051 |
+| top | The `aira top` RAM panel, --kill, --front and --resize (new) | 354 (last sentence), 355, 356 up to "`aira confine --detach -- <cmd>` runs" | 8,416 |
+| detach | Detached jobs, status, logs and exclusive runs (new) | 356 from "`aira confine --detach -- <cmd>` runs" | 5,717 |
 | priority | Queue priority, session tiers and the small-job lane (new) | 357-359 | 4,032 |
 | reserve | Sizing a reserve (new) | 360-361 | 4,692 |
 | limits | Draining, deadlines, CPU slots and usage telemetry (new) | 362-366 | 7,392 |
@@ -143,17 +145,12 @@ two writes, with `runner.ConfineBoxCPUBusyPercent`) land whole in `top`; lines 4
 
 New, in `cmd/aira` and `internal/core`, each checked by a mutation that must turn it red:
 - **Byte budget:** the wire `instructions` is at most 1,536 bytes. Mutation: append a sentence.
-- **Critical clauses pinned** (replaces the keyword list of
-  `TestMCPInitializeCarriesBuildDisciplineInstructions`, `mcp_test.go:249`): `aira confine -- `,
-  the escaped-process qualifier with `runner.ConfineWarningPrefix`, `no tool that launches a
-  confined job`, `docker run`, `podman run`, `sh -c`, the supervisor-signal sentence, every part
-  of rule 2 (name every job; `aira confine --kill <name>` or `aira_confine_kill`; the selector
-  forms name, supervisor PID or scope id; ownership-checked; not kill, pkill or killall; plain
-  kill only outside aira confine; never stop `aira.slice`), `"terminated-by=" +
-  runner.ConfineTerminatedOOM`, the whole advisory-is-authoritative sentence, `By default omit
-  `--memory-reserve``, `leave `--priority` unset`, `ready:true`, `--hold`, the exact hold
-  condition, `unevaluated`. Negative: none of "never re-run", "do not re-run", "always omit",
-  "never pin".
+- **Every line verbatim** (replaces the keyword list of
+  `TestMCPInitializeCarriesBuildDisciplineInstructions`, `mcp_test.go:249`, and the clause
+  fragments of the first build): the header, each of the five rules and the `More:` line are
+  compared whole, with `runner.ConfineWarningPrefix`, `runner.ConfineTerminatedOOM` and the kill
+  tool name interpolated; the Topics line must equal every `GuideTopics()` name in guide order,
+  read from the slice itself rather than from `GuideTopicNames()`, which the server uses.
 - **Every named topic resolves:** parse the `Topics:` line from the wire text, run
   `aira skill guide <topic>` through `Run` for each: exit 0, non-empty, first line is the slice's
   `## ` heading. The reverse is not required.
@@ -202,19 +199,23 @@ owner or the fastest-ee programme after this release. aira writes none of those 
   new kill preference, and the owner's restart of long sessions ends the overlap, no other action
   is taken; the release notice tells session owners to restart or `/mcp` reconnect.
 - **Notify:** deploy/speed (client-only; no CI image re-pin) and the fastest-ee programme lead.
+- **Install check:** besides the skill files, the installed binary's MCP `initialize` reply
+  carries exactly the measured instructions (1,524 bytes) and `aira skill guide detach` exits 0.
 - **Rollback:** reinstall the v0.50 binary the same way and rerun
   `aira skill install ~/.claude/skills/aira --force` with it, which regenerates both files;
-  verify both against the v0.50 generator. No state or file format changed.
+  verify both against the v0.50 generator. No state or file format changed. Sessions started on
+  v0.51 keep advertising `aira skill guide <topic>`, which v0.50 refuses as a usage error (exit
+  2), so a rollback goes out with a notice to restart or `/mcp` reconnect.
 
 ## 7. Before and after
 
 | Text | Before | After |
 |---|---|---|
-| MCP `instructions` | 3,377 B | 1,526 B (budget 1,536) |
+| MCP `instructions` | 3,377 B | 1,524 B (budget 1,536) |
 | Tool names / descriptions | 504 / 1,976 B | unchanged (D-C11 deferred) |
-| Guide | 118,078 B | 118,998 B (`git diff --no-index --numstat`: 22 lines added, 8 removed: six headings, one sentence break, two moved paragraphs, the friction heading made a bold lead-in, the new stopping paragraph, the confine-kill summary) |
+| Guide | 118,078 B | 119,080 B (`git diff --no-index --numstat` against the installed v0.50 binary's output: 26 lines added, 8 removed: seven headings, two sentence breaks, two moved paragraphs, the friction heading made a bold lead-in, the new stopping paragraph, the confine-kill summary) |
 
-Saving 1,851 bytes (about 463 tokens) per session start; on the reported 3,268
+Saving 1,853 bytes (about 463 tokens) per session start; on the reported 3,268
 sub-agents per 15 days, about 1.4 M tokens per 14 days, plus main sessions.
 
 ## 8. Test plan and never-wrong cases
@@ -263,3 +264,13 @@ aitest.
 | Rule 4's hold condition was looser than master's | Master's exact condition restored. |
 | Ctrl-C claim wrong for detached jobs; aira `CLAUDE.md` still prescribed a plain kill; spec claimed old and new texts agree | Rule 2 says a signal to the supervisor kills the tree; `CLAUDE.md` prefers `--kill` / `aira_confine_kill`; section 6 corrected. |
 | Three surviving mutants (selector forms, reversed re-run advice, a refusal listing one topic); duplicated MCP priority check | Each pinned (full selector parenthesis, the whole advisory sentence plus a negative list, the refusal's full topic list); the duplicate removed. |
+
+## Build review record (Fable, final round on `d7a3e8a0`: FIX, no blocker)
+
+| Finding | Resolution |
+|---|---|
+| 5 of 13 mutants survived the clause fragments (confine made optional, "Read `confine:` stderr lines" deleted, "In an `aira init` project" changed, "(save its PID at start)" deleted, a topic dropped from `GuideTopicNames()`) | One verbatim test per line, Topics line checked against `GuideTopics()`; fragments and negative list deleted. |
+| Rule 1 never said memory | "memory-heavy commands (builds, tests, data loads)", paid for by moving the `--name` form into rule 1. |
+| Topic `top` hid --detach, --status, logs and --exclusive | Split at "`aira confine --detach -- <cmd>` runs" into topic `detach`; `top`'s heading now names --kill, --front and --resize. |
+| Rollback and install checks incomplete; ticket state | Section 6; AIRA-387 moved to in-review. |
+| "a signal" is false for SIGKILL; podman form loose | "SIGINT or SIGTERM"; "use `aira confine -- podman run`". Un-exporting `GuideTopics()` not done: the cmd/aira tests need it. |
