@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/runner"
 	"aira/internal/testdeadline"
 )
 
@@ -53,6 +54,12 @@ func TestSmallPinnedReservationsAreNotStalledByALargeNeighbourHead(t *testing.T)
 	server.admitSliceHeadroomSupervisor = 0
 	server.admitFreezeMaxHold = time.Minute
 	server.admitPollInterval = time.Hour // passes are driven explicitly below
+
+	// Each reservation books one CPU slot (the confine-reserve wire default), so
+	// the CPU ceiling (slots-per-core x cores) must not bind before the head's RAM
+	// budget does. Pinned: the host's core count must not decide what this proves.
+	const perTestCount = 20
+	server.readCPUCores = func() int { return perTestCount }
 
 	var clockMu sync.Mutex
 	now := time.Unix(30000, 0)
@@ -138,12 +145,12 @@ func TestSmallPinnedReservationsAreNotStalledByALargeNeighbourHead(t *testing.T)
 	// The small pinned reservations arrive behind it. Each would fit comfortably
 	// in the ~30G of real headroom; 20 of them is 4 more than the budget.
 	const withinBudget = 16
-	perTest := make([]*call, 0, 20)
-	for index := 0; index < 20; index++ {
+	perTest := make([]*call, 0, perTestCount)
+	for index := 0; index < perTestCount; index++ {
 		perTest = append(perTest, start(
 			fmt.Sprintf("pytest-reserve-%d", index),
 			map[string]any{
-				"slice": "slice", "reserve": gib, "pinned": true,
+				"slice": "slice", "reserve": gib, "pinned": true, "cpu": runner.DefaultConfineCPUCores,
 				"signature":   fmt.Sprintf("pytest:test_module.py::test_case_%d", index),
 				"max_wait_ms": int64(300 * time.Second / time.Millisecond),
 			}))
@@ -216,8 +223,12 @@ func TestSmallPinnedReservationsAreNotStalledByALargeNeighbourHead(t *testing.T)
 		t.Fatal("admission queue disappeared")
 	}
 	queue.mu.Lock()
-	outstanding, jobs := queue.outstanding, queue.outstandingJobs
+	outstanding, jobs, cpuOutstanding := queue.outstanding, queue.outstandingJobs, queue.cpuOutstanding
 	queue.mu.Unlock()
+
+	if want := int64(len(perTest)) * runner.DefaultConfineCPUCores; cpuOutstanding != want {
+		t.Fatalf("cpuOutstanding=%d, want one slot per granted per-test reserve (%d)", cpuOutstanding, want)
+	}
 
 	if want := int64(len(perTest)) * gib; outstanding != want {
 		t.Fatalf("outstanding=%d, want exactly the %d granted per-test reserves (%d)", outstanding, len(perTest), want)
