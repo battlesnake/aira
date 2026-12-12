@@ -11,17 +11,27 @@ import (
 	"aira/internal/core"
 )
 
-const skillUsage = "usage: aira skill guide | install <dir> [--force]"
+const skillUsage = "usage: aira skill guide [<topic>] | install <dir> [--force]"
 
 const skillInstallUsage = "usage: aira skill install <dir> [--force] (<dir> is required; a directory really named like a flag can be written ./-name)"
 
 func runSkill(argv []string, stdout, stderr io.Writer) int {
-	if len(argv) == 1 && strings.ToLower(argv[0]) == "guide" {
+	if (len(argv) == 1 || len(argv) == 2) && strings.ToLower(argv[0]) == "guide" {
 		artifacts, err := core.GenerateSkillArtifacts(core.DispatchDescriptors())
 		if err != nil {
 			return skillError(stderr, err)
 		}
-		_, _ = stdout.Write(artifacts.Guide)
+		if len(argv) == 1 {
+			_, _ = stdout.Write(artifacts.Guide)
+			return 0
+		}
+		// AIRA-387. One guide section, raw Markdown like the whole guide: the
+		// MCP instructions name these topics instead of carrying their text.
+		section, found := core.GuideTopicSection(artifacts.Guide, strings.ToLower(argv[1]))
+		if !found {
+			return skillError(stderr, fmt.Errorf("E_SELECTOR_INVALID: no guide topic %q; topics: %s", argv[1], strings.Join(core.GuideTopicNames(), ", ")))
+		}
+		_, _ = io.WriteString(stdout, section)
 		return 0
 	}
 	if len(argv) >= 1 && strings.ToLower(argv[0]) == "install" {

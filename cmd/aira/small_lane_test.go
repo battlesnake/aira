@@ -13,8 +13,9 @@ import (
 )
 
 // verifies: AIRA-350 §2.7 — the small-job lane reads the same on every face.
-// The short keywords are on every face (confine help, install help, MCP
-// instructions, skill, guide, the install option's description); the long-only
+// The short keywords are on every face (confine help, install help, skill,
+// guide, the install option's description; the MCP instructions row was
+// deleted by owner decision 2026-12-12, AIRA-387); the long-only
 // keywords on the long faces (skill, guide, the install option's description).
 // Mutation: drop either constant from any face, or a keyword from either text
 // -> red.
@@ -50,7 +51,6 @@ func TestConfineSmallLaneGuidanceIsOnEveryFace(t *testing.T) {
 	}{
 		{"confine help", confineHelp.String(), short},
 		{"install help", installHelp.String(), short},
-		{"mcp", mcpWireInstructions(t), short},
 		{"skill", string(artifacts.SkillMD), long},
 		{"guide", string(artifacts.Guide), long},
 		{"install option", installOption, long},

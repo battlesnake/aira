@@ -10,10 +10,11 @@ v0.50).
 
 The text aira's MCP server sends at connect time lands in every Claude Code agent on this box,
 including agent types that have no aira tool. Today it is 3,377 bytes, mostly ticket, hold,
-milestone and `--priority` detail. After this change it is about 1,510 bytes, and a test fails
+milestone and `--priority` detail. After this change it is 1,521 bytes, and a test fails
 above 1,536: five numbered rules that protect other sessions (1 confine heavy commands, and
-docker is never contained; 2 how to stop a job and never touch the slice; 3 read the `confine:`
-lines and do what an advisory says; 4 ticket readiness and holds; 5 `unevaluated` is not a pass),
+docker is never contained; 2 name every job and stop it with aira's ownership-checked kill, never
+the slice; 3 read the `confine:` lines and do what an advisory says; 4 ticket readiness and
+holds; 5 `unevaluated` is not a pass),
 then one line naming `aira skill guide <topic>` for everything else. A topic is one `## ` section
 of the existing agent guide; six new headings split its long confine section. No paragraph is
 deleted or reworded.
@@ -29,6 +30,7 @@ deleted or reworded.
 | D-C11 (cutting the 39 MCP tool names) deferred. | Owner answer 1 |
 | Do NOT disable the aira MCP server per project in fastest-ee: it is the only standing channel reaching sub-agents without a brief. Revisit after the after-measurement. | Owner answer 6 |
 | Harness files (Codex, Gemini CLI, agy, opencode) are edited by the owner or the fastest-ee programme, never by aira and not in this change. | Owner answer 5 |
+| Rule 2 says, in order: name every job; stop it with `aira confine --kill <name>` or the `aira_confine_kill` MCP tool (ownership-checked, kills only that job's scope); prefer these to kill, pkill and killall for anything aira launched, plain kill only for a process not run under aira confine; never stop or restart `aira.slice`. The same preference is in `aira confine --help` and the `confine` topic. If the budget is tight, cut elsewhere, not this rule. | Owner via coordinator, 2026-12-12 |
 
 Decision rule, written before measuring: build if the bytes `aira mcp` returns in `initialize`
 exceed 1.5 KiB; stop if at or under. Measured 3,377 bytes, so build.
@@ -53,18 +55,19 @@ key name): they never receive this text.
 
 ## 2. The critical set
 
-Measured draft, 1,511 bytes (`wc -c`, real topic list); the build records the wire figure:
+Shipped text (`cmd/aira/mcp.go`), 1,521 bytes on the wire (measured from the built binary's
+`initialize` reply; the topic list is generated from the topic slice):
 
 ```text
-AIRA coordinates memory and jobs on this machine. These rules protect every session.
+AIRA rules for every agent on this box:
 
-1. Run memory-heavy shell commands (builds, test suites, data loads, long jobs) as `aira confine -- <cmd>`, so a runaway dies in its own capped scope, not the machine. This MCP server has no tool that launches a confined job. `docker run` containers are never contained (outside aira.slice; `sh -c`, compose, sudo and global-flag forms get no warning): use `podman run`.
-2. No graceful shutdown: Ctrl-C or SIGTERM kills the whole tree. Stop only your own job: launch with `--name <unique>`, stop with `aira confine --kill <unique>`. Never stop or restart `aira.slice`; never pkill or killall: both kill other sessions' jobs.
-3. Read the `confine:` stderr lines after each run: `terminated-by=oom` is a memory kill, not a test result. Do what a `confine:` advisory says (re-run the identical command, or use the `--memory-reserve` named by `ACTION REQUIRED: over-reserved`). Omit `--memory-reserve` for a command aira has run before; leave `--priority` unset.
+1. Run heavy shell commands (builds, tests, data loads) as `aira confine -- <cmd>`, so a runaway cannot OOM the machine. This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `podman run`.
+2. No graceful shutdown: Ctrl-C or SIGTERM kills the whole tree. Name every job (`aira confine --name <unique> -- <cmd>`); stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.
+3. Read `confine:` stderr lines: `terminated-by=oom` is a memory kill, not a test result; do what an advisory says (re-run the identical command, or the `--memory-reserve` that `ACTION REQUIRED: over-reserved` names). Omit `--memory-reserve` for a command aira has run before; leave `--priority` unset.
 4. In an `aira init` project, start only tickets `aira ready` reports as `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner names that ticket.
 5. `unevaluated` means AIRA could not establish it: not a pass, not zero.
 
-More: `aira skill guide <topic>` or `aira help <verb>`. Topics: <generated from the topic slice>.
+More: `aira skill guide <topic>`. Topics: about, confine, top, priority, reserve, limits, ci, outcome, first-run, waiting, containers, aitest, projects, tickets, worktrees, honesty.
 ```
 
 | Clause | Why it stays in context |
@@ -72,7 +75,9 @@ More: `aira skill guide <topic>` or `aira help <verb>`. Topics: <generated from 
 | 1, confine | An unconfined runaway OOM-kills the desktop and every session (AIRA-249). |
 | 1, no launch tool | Stops agents hunting for an MCP launcher; pinned by AIRA-348's tools/list check. |
 | 1, docker | `aira confine -- docker run` is never contained, and the `sh -c`, compose, sudo and global-flag forms get no warning at all (`skill.go:383`), so no run-time output protects an agent that misses it. |
-| 2, shutdown, `--name`/`--kill`, slice, pkill | Stopping the slice or `pkill -f` kills other sessions' jobs (owner incidents). |
+| 2, shutdown | An agent that expects SIGTERM cleanup loses work. |
+| 2, name, `--kill` / `aira_confine_kill`, not kill/pkill/killall | The owner's rule: aira's kill is ownership-checked and `cgroup.kill`s only that job's scope; `pkill -f` matched other sessions' loops (owner incident). Plain kill stays for processes aira did not launch. Tool name and arguments verified against the live `tools/list` (`aira_confine_kill`, required `selector`: name, supervisor PID or scope id) and pinned by a test. |
+| 2, never stop `aira.slice` | Stopping it SIGKILLs every session's jobs. |
 | 3, `confine:` lines | `terminated-by=oom` read as a test failure produces a wrong fix. The runner's advisories say what to do: an OOM under an automatic cap self-heals on an identical re-run (`internal/runner/confine.go:303`, `confine_linux.go:2264`); an oversized pin draws `confine: ACTION REQUIRED: over-reserved` naming the next `--memory-reserve` (`confine.go:1256-1273`). The old `hint:` wording no longer exists. |
 | 3, omit `--memory-reserve`, leave `--priority` unset | Oversized pins queue every other session; unset priority is AIRA-340's safe default. |
 | 4, tickets | Building a held or blocked ticket, or clearing a hold unasked, is the owner-intent violation AIRA-249 guards; the owner exception is kept from `mcp.go:30`. |
@@ -96,32 +101,36 @@ slice in `internal/core` names the topics; nothing else changes shape.
   the split noted for `top`:
   - six new `## ` headings inside the confine section (before `skill.go` lines 357, 360, 362,
     367 and 374, and one for the RAM panel);
-  - the RAM panel: line 354's string is split before its last two sentences ("`aira top` lists
-    the jobs still WAITING ..."), which open the new `top` section and run on into the one
+  - the RAM panel: line 354's string is split before its last sentence ("`aira top` lists the
+    jobs still WAITING ..."), which opens the new `top` section and runs on into the one
     paragraph that lines 355-356 write;
+  - a new "**Stopping a job.**" paragraph ends the `confine` section with the owner's kill
+    preference (the longer `--kill` detail stays in `top`), and the `confine-kill` verb summary
+    (`internal/core/core.go`, shown by `aira confine --help`) gains "prefer it to kill, pkill and
+    killall for anything launched through aira confine";
   - line 414 (live input) moves to the end of the confine section, out of the honesty section;
   - line 413 (rant) moves to the end of `projects` as a "**Friction checkpoint.**" paragraph; its
     heading is dropped so the wire list stays short;
   - the Claude usage-telemetry paragraph (line 366) stays in place, inside `limits`.
 
-| Topic | Heading | `skill.go` lines | Bytes (approx.) |
+| Topic | Heading | `skill.go` lines (b40326c3) | Bytes printed |
 |---|---|---|---|
-| about | What AIRA is, and is not | 351-352 | 1,500 |
-| confine | Confining heavy commands (mandatory) | 353-354 (first part), 414 | 5,500 |
-| top | The `aira top` RAM panel (new) | 354 (last two sentences)-356 | 15,500 |
-| priority | Queue priority, session tiers and the small-job lane (new) | 357-359 | 4,000 |
-| reserve | Sizing a reserve (new) | 360-361 | 4,700 |
-| limits | Draining, deadlines, CPU slots and usage telemetry (new) | 362-366 | 7,400 |
-| ci | Container and CI hosts without systemd (new) | 367 | 4,600 |
-| outcome | Reading a confined job's outcome (an OOM kill is not a test result) | 368-373 | 8,000 |
-| first-run | First runs, prior caps and the cpu-weight facet (new) | 374-377 | 9,100 |
-| waiting | Waiting for a job to finish (never poll `pgrep`) | 378-381 | 3,200 |
-| containers | Containers under confine | 382-383 | 3,250 |
-| aitest | Running pytest suites with aitest | 384-385 | 7,400 |
-| projects | Coordination is opt-in per project | 386-388, 413 | 2,000 |
-| tickets | Backlog and release discipline: build only `ready:true` tickets | 394-400 | 5,100 |
-| worktrees | Worktrees: register when you start, audit before you remove | 406-410 | 1,950 |
-| honesty | Honesty contract | 411-412, 415-420 | 7,900 |
+| about | What AIRA is, and is not | 351-352 | 1,386 |
+| confine | Confining heavy commands (mandatory) | 353-354 (first part), 414, new stopping paragraph | 7,473 |
+| top | The `aira top` RAM panel (new) | 354 (last sentence)-356 | 14,051 |
+| priority | Queue priority, session tiers and the small-job lane (new) | 357-359 | 4,032 |
+| reserve | Sizing a reserve (new) | 360-361 | 4,692 |
+| limits | Draining, deadlines, CPU slots and usage telemetry (new) | 362-366 | 7,392 |
+| ci | Container and CI hosts without systemd (new) | 367 | 4,619 |
+| outcome | Reading a confined job's outcome (an OOM kill is not a test result) | 368-373 | 7,895 |
+| first-run | First runs, prior caps and the cpu-weight facet (new) | 374-377 | 9,135 |
+| waiting | Waiting for a job to finish (never poll `pgrep`) | 378-381 | 3,212 |
+| containers | Containers under confine | 382-383 | 3,257 |
+| aitest | Running pytest suites with aitest | 384-385 | 7,409 |
+| projects | Coordination is opt-in per project | 386-388, 413 | 2,029 |
+| tickets | Backlog and release discipline: build only `ready:true` tickets | 394-400 | 5,118 |
+| worktrees | Worktrees: register when you start, audit before you remove | 406-410 | 1,970 |
+| honesty | Honesty contract | 411-412, 415-420 | 8,500 |
 
 Paragraphs formatted at run time render correctly inside their topic because the topic is cut
 from the already rendered guide, never from source strings: lines 355-356 (one paragraph across
@@ -134,8 +143,9 @@ New, in `cmd/aira` and `internal/core`, each checked by a mutation that must tur
 - **Byte budget:** the wire `instructions` is at most 1,536 bytes. Mutation: append a sentence.
 - **Critical clauses pinned** (replaces the keyword list of
   `TestMCPInitializeCarriesBuildDisciplineInstructions`, `mcp_test.go:249`): `aira confine -- `,
-  `no tool that launches a confined job`, `docker run`, `podman run`, `sh -c`, `--name`,
-  `aira confine --kill`, `aira.slice`, `pkill`, `"terminated-by=" + runner.ConfineTerminatedOOM`,
+  `no tool that launches a confined job`, `docker run`, `podman run`, `sh -c`, the four parts
+  of rule 2 (name every job; `aira confine --kill <name>` or `aira_confine_kill`; not kill,
+  pkill or killall; plain kill only outside aira confine; never stop `aira.slice`), `"terminated-by=" + runner.ConfineTerminatedOOM`,
   the over-reserved advisory label (a new exported runner constant used by the runner's own
   `Sprintf`, so the two cannot drift), `--memory-reserve`, `leave `--priority` unset`,
   `ready:true`, `--hold`, `only when the owner names that ticket`, `unevaluated`.
@@ -148,6 +158,9 @@ New, in `cmd/aira` and `internal/core`, each checked by a mutation that must tur
   constant's value and no `%!` or `%d`; `honesty` contains every `contract.StableCodes` entry and
   every exit-code line.
 - **Refusal:** `aira skill guide nosuch` exits 2 with `E_SELECTOR_INVALID` and lists the topics.
+- **Kill tool is real:** `tools/list` has `aira_confine_kill` with a required `selector`.
+- **Kill preference on the long faces:** `aira confine --help` and `aira skill guide confine`
+  carry the preference sentence.
 
 Migrated deliberately (the MCP-face rows are deleted by owner decision; the long forms stay
 pinned on the skill and guide faces):
@@ -186,12 +199,12 @@ owner or the fastest-ee programme after this release. aira writes none of those 
 
 | Text | Before | After |
 |---|---|---|
-| MCP `instructions` | 3,377 B | 1,511 B draft (budget 1,536); the build records the wire figure |
+| MCP `instructions` | 3,377 B | 1,521 B (budget 1,536) |
 | Tool names / descriptions | 504 / 1,976 B | unchanged (D-C11 deferred) |
-| Guide / SKILL.md | 118,078 / 118,295 B | plus six headings and one sentence break; paragraphs unchanged |
+| Guide | 118,078 B | 118,998 B (`git diff --no-index --numstat`: 22 lines added, 8 removed: six headings, one sentence break, two moved paragraphs, the friction heading made a bold lead-in, the new stopping paragraph, the confine-kill summary) |
 
-Saving about 1,866 bytes (about 470 tokens) per session start; on the reported 3,268 sub-agents
-per 15 days, about 1.4 M tokens per 14 days, plus main sessions.
+Saving 1,856 bytes (about 464 tokens) per session start; on the reported 3,268
+sub-agents per 15 days, about 1.4 M tokens per 14 days, plus main sessions.
 
 ## 8. Test plan and never-wrong cases
 
@@ -224,6 +237,7 @@ aitest.
 | Rule 1 lacks docker; section 8 claimed `container=docker:not-contained` on every docker launch | Docker clause added; section 8 corrected. |
 | Rule 3 cited a `hint:` line that no longer exists | Rewritten around the `confine:` advisories; label pinned from a runner constant. |
 | Rule 4 dropped the owner exception for clearing a hold | Restored. |
-| Byte figures inconsistent ("five rules" listed six) | Re-measured with the real topic list; summary fixed. |
+| Byte figures inconsistent ("five rules" listed six) | Re-measured on the wire with the real topic list; summary fixed. |
+| Owner (after round 1): rule 2 must prefer aira's ownership-checked kill | Rule 2 rewritten; other rules cut to stay under 1,536 (header, rule 1's list, `aira help <verb>` pointer); same preference added to `aira confine --help` and the `confine` topic. |
 | AIRA-348 MCP-face phrases and the small-lane MCP row not addressed | Migrated explicitly (section 4). |
 | Rollback ignored aira.skill.json; non-MCP harnesses only got a pointer | Section 6 and section 5. |

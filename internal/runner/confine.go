@@ -1270,10 +1270,14 @@ func formatConfineReserveHint(status ConfineStatus, exitCode int, declaredBytes 
 	// AIRA-334. The number comes from this ONE run's peak, so the line says so: a
 	// warm build peaking at 1148M was told 1792M and its cold rebuild was
 	// OOM-killed.
-	return fmt.Sprintf("confine: ACTION REQUIRED: over-reserved -- this run peaked at %s, only %d%% of the %s you pinned; an unused reserve like that can delay other jobs on the shared slice. "+
+	return fmt.Sprintf("confine: "+ConfineOverReservedAdvisory+" -- this run peaked at %s, only %d%% of the %s you pinned; an unused reserve like that can delay other jobs on the shared slice. "+
 		"Next run use --memory-reserve %s (sized from this run alone; a command whose peak depends on a warm build cache needs its cold-run peak), or drop --memory-reserve and let aira estimate it from this command's history; also fix the script, Makefile or agent brief that pins %s",
 		FormatConfineMegabytes(peak), percent, FormatConfineMegabytes(reserve), FormatConfineMegabytes(suggestion), FormatConfineMegabytes(reserve))
 }
+
+// ConfineOverReservedAdvisory labels formatConfineReserveHint's line; the MCP
+// instructions name it so agents know which line to act on (AIRA-387).
+const ConfineOverReservedAdvisory = "ACTION REQUIRED: over-reserved"
 
 // FormatConfineStatus is the single operator-facing honesty projection.
 func FormatConfineStatus(status ConfineStatus) string {
