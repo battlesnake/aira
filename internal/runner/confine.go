@@ -1275,6 +1275,11 @@ func formatConfineReserveHint(status ConfineStatus, exitCode int, declaredBytes 
 		FormatConfineMegabytes(peak), percent, FormatConfineMegabytes(reserve), FormatConfineMegabytes(suggestion), FormatConfineMegabytes(reserve))
 }
 
+// ConfineWarningPrefix opens the scope-escape warning line (AIRA-225): caps and
+// cgroup.kill did not bind an escaped process. The MCP instructions tell agents
+// to heed it (AIRA-387).
+const ConfineWarningPrefix = "confine: WARNING"
+
 // FormatConfineStatus is the single operator-facing honesty projection.
 func FormatConfineStatus(status ConfineStatus) string {
 	capFacet := status.Cap

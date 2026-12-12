@@ -1,0 +1,4 @@
+---
+{"schema":1,"id":"AIRA-387","project":"aira","title":"MCP server instructions carry only the critical confine/kill/trailer/ticket rules; everything else moves to aira help <topic>, generated from the agent guide (owner 2026-12-12, fastest-ee prose-reduction P11)","status":"in-review","kind":"feature","severity":"P2","assignee":null,"milestone":"v0.51","labels":[],"hold":false,"relations":[]}
+---
+Owner decision 2026-12-12 (fastest-ee harness review P11, candidates D-C1 and D-C11): the aira MCP server instructions reach every Claude Code agent on this machine (about 2.8M tokens per 14 days). Keep only the critical, commonly needed rules there; name help topics that print the rest on demand. Spec: docs/superpowers/specs/2026-12-12-mcp-help-topics-design.md. Unblocks another project (fastest-ee) so it rides the next release, unheld.

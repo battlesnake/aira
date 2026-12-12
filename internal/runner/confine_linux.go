@@ -3505,9 +3505,9 @@ func formatConfineScopeEscapeAdvisory(integrity ScopeIntegrity, escape *Descenda
 		detail = fmt.Sprintf(" (pid %d seen in %s)", escape.PIDIdentity.PID, strings.TrimSpace(escape.Cgroup))
 	}
 	if integrity == ScopeHandoffUnverified {
-		return fmt.Sprintf("confine: WARNING: scope-integrity=%s — initial cgroup scope placement could not be verified; memory caps and cgroup.kill may not have bound the job, and peak-rss was not recorded", integrity)
+		return fmt.Sprintf(ConfineWarningPrefix+": scope-integrity=%s — initial cgroup scope placement could not be verified; memory caps and cgroup.kill may not have bound the job, and peak-rss was not recorded", integrity)
 	}
-	return fmt.Sprintf("confine: WARNING: scope-integrity=%s%s — a process left this confine scope; memory caps and cgroup.kill did not bind the escaped process, and peak-rss was not recorded", integrity, detail)
+	return fmt.Sprintf(ConfineWarningPrefix+": scope-integrity=%s%s — a process left this confine scope; memory caps and cgroup.kill did not bind the escaped process, and peak-rss was not recorded", integrity, detail)
 }
 
 func anonSampleInterval(elapsed time.Duration) time.Duration {

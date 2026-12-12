@@ -91,12 +91,15 @@ func TestConfinePriorityReachesTheRequest(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-340 — the owner's rule reads the same on every face: the
-// `aira confine` help (from the dispatch table), the generated skill, and the
-// MCP server instructions all say priority is queue order only, belongs in
+// verifies: AIRA-340, AIRA-387 — the owner's rule reads the same on every
+// long face: the `aira confine` help (from the dispatch table), the generated
+// skill and the guide all say priority is queue order only, belongs in
 // hooks/Makefiles for short steps, is avoided by agents in direct calls unless
-// strongly justified (rare), and is never for long jobs. Mutation: delete the
-// guidance sentence from any face (or the spec description) -> red.
+// strongly justified (rare), and is never for long jobs. The MCP instructions
+// carry only the safe default, "leave `--priority` unset" (owner 2026-12-12,
+// AIRA-387 deleted the MCP row; TestMCPInstructionsCarryTheCriticalRules pins
+// the default). Mutation: delete the guidance sentence from any face (or the
+// spec description) -> red.
 func TestConfinePriorityGuidanceIsOnEveryFace(t *testing.T) {
 	var help bytes.Buffer
 	if exit := runConfineHelpCommand(false, &help, io.Discard); exit != 0 {
@@ -109,7 +112,7 @@ func TestConfinePriorityGuidanceIsOnEveryFace(t *testing.T) {
 	faces := map[string]string{
 		"confine help": help.String(),
 		"skill":        string(artifacts.SkillMD),
-		"mcp":          mcpWireInstructions(t),
+		"guide":        string(artifacts.Guide),
 	}
 	for face, text := range faces {
 		flat := strings.Join(strings.Fields(text), " ")
@@ -356,9 +359,8 @@ func mcpWireInstructions(t *testing.T) string {
 
 // verifies: AIRA-348 — every generated face names the variable, the precedence,
 // the refusal and the strip, read from what each face actually emits: the
-// confine help (text and --json carry the verb summary, ConfinePrioritySummary),
-// the MCP initialize reply's instructions as serialized on the wire (the same
-// summary) and the generated skill (the long ConfinePriorityGuidance, which also
+// confine help (text and --json carry the verb summary, ConfinePrioritySummary)
+// and the generated skill (the long ConfinePriorityGuidance, which also
 // carries the hook override example). And MCP's tools/list, the other half of
 // the MCP face, has NO confine launch tool and no `priority` input anywhere, as
 // the instructions say: a launch over MCP would be a second, undocumented
@@ -390,7 +392,10 @@ func TestConfinePriorityEnvironmentIsDocumented(t *testing.T) {
 	}{
 		{"confine help", help.String(), short},
 		{"confine help json", helpJSON.String(), short},
-		{"mcp initialize", mcpWireInstructions(t), append([]string{"no tool that launches a confined job"}, short...)},
+		// AIRA-387: the MCP face keeps only the shell-only launch statement; the
+		// environment-variable phrases were deleted from it by owner decision
+		// (2026-12-12) and stay pinned on the help and skill faces.
+		{"mcp initialize", mcpWireInstructions(t), []string{"no tool that launches a confined job"}},
 		{"skill", string(artifacts.SkillMD), []string{
 			"`" + runner.ConfinePriorityEnv + "` environment variable",
 			"the flag wins",

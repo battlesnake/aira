@@ -2042,7 +2042,7 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 		// exclusion list below): the target file belongs to the invoking
 		// process's own filesystem.
 		"confine-dump":  {summary: "Write the daemon's admission/utilisation records as JSONL for CI archival", safety: SafetyRead, example: []string{}},
-		"confine-kill":  {summary: "Kill one ownership-checked confine job: a running job's scope is cgroup.kill'ed after populated-to-empty proof (phase running, status killed); a job still waiting for admission is cancelled before it runs (phase queued, status cancelled; its launcher exits ran=no code=U_ADMIT_CANCELLED)", safety: SafetyExecute, destructive: true, example: []string{"job"}},
+		"confine-kill":  {summary: "Kill one ownership-checked confine job: a running job's scope is cgroup.kill'ed after populated-to-empty proof (phase running, status killed); a job still waiting for admission is cancelled before it runs (phase queued, status cancelled; its launcher exits ran=no code=U_ADMIT_CANCELLED); prefer it to kill, pkill and killall for anything launched through aira confine", safety: SafetyExecute, destructive: true, example: []string{"job"}},
 		"confine-front": {summary: "Push one ownership-checked queued confine job to the front of the admission queue", safety: SafetyExecute, example: []string{"job"}},
 		// AIRA-381. CLI-only (the exclusion list below): the owner sets tiers.
 		"confine-session-tier": {summary: "Set a session's admission order tier (queue order only). Set by the owner from `aira top`; agents do not set tiers", safety: SafetyExecute, example: []string{"field", "high"}},
