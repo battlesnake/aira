@@ -5445,27 +5445,20 @@ def test_worker_loop_ran_annotated_stops_sampling_unannotated_anon_peak(monkeypa
     monkeypatch.setattr(worker_module, "_private_memory_bytes", lambda: 42 * (1 << 20))
     monkeypatch.setattr(worker_module, "_init_forked_child", lambda cfg: None)
 
-    d_read, d_write = os.pipe()
-    r_read, r_write = os.pipe()
-    try:
-        with os.fdopen(d_write, "w", encoding="utf-8", buffering=1) as dispatch_out:
-            for item in items:
-                dispatch_out.write(item.nodeid + "\n")
-        with os.fdopen(d_read, "r", encoding="utf-8") as dispatch_in, os.fdopen(r_write, "w", encoding="utf-8", buffering=1) as result_out:
-            worker_module.run_worker_loop(None, {item.nodeid: item for item in items}, dispatch_in, result_out)
-        with os.fdopen(r_read, "r", encoding="utf-8") as result_in:
-            batches = [
-                json.loads(line[len(_EVENT_LINE_PREFIX):])
-                for line in result_in
-                if line.startswith(_EVENT_LINE_PREFIX)
-            ]
-    except Exception:
-        for fd in (d_read, d_write, r_read, r_write):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        raise
+    # In-memory streams, not os.pipe(): nothing reads the result pipe while the worker writes.
+    # The kernel shrinks new pipes to 1-2 pages past fs.pipe-user-pages-soft; this test's output
+    # was measured at 5.5-8.8 KB (varies with paths), more than a 1-page pipe and, on some runs,
+    # more than a 2-page one, so the hang risk is real but marginal.
+    result_out = io.StringIO()
+    worker_module.run_worker_loop(
+        None, {item.nodeid: item for item in items},
+        io.StringIO("".join(item.nodeid + "\n" for item in items)), result_out,
+    )
+    batches = [
+        json.loads(line[len(_EVENT_LINE_PREFIX):])
+        for line in result_out.getvalue().splitlines()
+        if line.startswith(_EVENT_LINE_PREFIX)
+    ]
 
     by_node = {b["nodeid"]: b for b in batches if "nodeid" in b}
     assert by_node[items[0].nodeid].get("unannotated_anon_peak") == 42 * (1 << 20)

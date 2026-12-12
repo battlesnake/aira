@@ -1,6 +1,7 @@
 """Tests for ws5 multi-session throughput, broker protocol, and crash/robustness fixes."""
 
 import errno
+import io
 import json
 import os
 import subprocess
@@ -324,6 +325,20 @@ def test_bootstrap_retries_transient_dial_failed_before_disabling(monkeypatch):
     assert clock[0] >= 0.5
 
 
+def _run_worker_loop_in_memory(items, dispatch_text):
+    """Run the worker loop over in-memory streams and return the result stream (an io.StringIO).
+
+    Must stay in-memory: with an os.pipe() as the result stream nobody reads, the worker blocks in
+    write() once the pipe is full. The default pipe holds 64 KiB, which these runs do not reach
+    (about 28-41 KB of events for 16 tests, measured), but the kernel shrinks new pipes to 1-2 pages
+    once the user's pipe pages pass fs.pipe-user-pages-soft (F_GETPIPE_SZ was 8192 on a busy box),
+    and then the worker hangs forever.
+    """
+    pout = io.StringIO()
+    worker_module.run_worker_loop(None, {it.nodeid: it for it in items}, io.StringIO(dispatch_text), pout)
+    return pout
+
+
 def test_smaps_rollup_sampled_periodically_not_every_test(monkeypatch, pytester):
     items = pytester.getitems("\n".join("def test_t%d(): assert True" % i for i in range(16)))
     samples = []
@@ -331,27 +346,26 @@ def test_smaps_rollup_sampled_periodically_not_every_test(monkeypatch, pytester)
     monkeypatch.setattr(worker_module, "_init_forked_child", lambda cfg: None)
 
     # Single-item mode (16 tests): sampled on test 1, 8, 16 -> 3 reads instead of 16.
-    d_r, d_w = os.pipe()
-    r_r, r_w = os.pipe()
-    with os.fdopen(d_w, "w") as out:
-        for item in items:
-            out.write(item.nodeid + "\n")
-    with os.fdopen(d_r, "r") as pin, os.fdopen(r_w, "w") as pout:
-        worker_module.run_worker_loop(None, {it.nodeid: it for it in items}, pin, pout)
-    os.close(r_r)
+    _run_worker_loop_in_memory(items, "".join(item.nodeid + "\n" for item in items))
     assert len(samples) == 3, "expected periodic sampling (1, 8, 16), got %d reads" % len(samples)
 
     # Batched mode (2 chunks of 8): sampled once per chunk -> 2 reads instead of 16.
     samples.clear()
-    d_r, d_w = os.pipe()
-    r_r, r_w = os.pipe()
-    with os.fdopen(d_w, "w") as out:
-        out.write("\x01" + json.dumps([it.nodeid for it in items[:8]]) + "\n")
-        out.write("\x01" + json.dumps([it.nodeid for it in items[8:]]) + "\n")
-    with os.fdopen(d_r, "r") as pin, os.fdopen(r_w, "w") as pout:
-        worker_module.run_worker_loop(None, {it.nodeid: it for it in items}, pin, pout)
-    os.close(r_r)
+    chunks = (items[:8], items[8:])
+    _run_worker_loop_in_memory(items, "".join("\x01" + json.dumps([it.nodeid for it in chunk]) + "\n" for chunk in chunks))
     assert len(samples) == 2, "expected 1 smaps_rollup read per 8-test chunk, got %d" % len(samples)
+
+
+def test_in_memory_worker_loop_stays_in_memory_and_exceeds_a_one_page_pipe(monkeypatch, pytester):
+    """The result stream must stay an in-memory io.StringIO (no fd, so no pipe to fill), and the
+    16 results are larger than a one-page pipe, the size the kernel can shrink new pipes to."""
+    items = pytester.getitems("\n".join("def test_t%d(): assert True" % i for i in range(16)))
+    monkeypatch.setattr(worker_module, "_init_forked_child", lambda cfg: None)
+    pout = _run_worker_loop_in_memory(items, "".join(item.nodeid + "\n" for item in items))
+    assert isinstance(pout, io.StringIO), "the result stream must stay in-memory"
+    out = pout.getvalue()
+    assert len(out.encode("utf-8")) > os.sysconf("SC_PAGE_SIZE")
+    assert [line.split(" ")[1] for line in out.splitlines() if not line.startswith("\x01")] == ["passed"] * 16
 
 
 def test_crash_retirement_reads_cgroup_files_once(tmp_path, monkeypatch):
