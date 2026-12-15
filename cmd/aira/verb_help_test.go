@@ -70,11 +70,11 @@ func TestVerbHelpIsAnsweredForEveryVerbBeforeDispatch(t *testing.T) {
 		"git":          {"git"},
 		"install":      {"install"},
 		"drain":        {"drain"},
-		"list":         {"list"},
+		"list":         {"list", "list"},
 		"create":       {"create"},
-		"ls":           {"list"},
+		"ls":           {"list", "list"},
 		"new":          {"create"},
-		"get":          {"show"},
+		"get":          {"show", "show"},
 		"confine":      {"confine", "confine-budget", "confine-dump", "confine-front", "confine-kill", "confine-list", "confine-resize", "confine-session-tier", "confine-stats", "confine-status"},
 		"worktree":     {"worktree-audit", "worktree-register"},
 		"confine-list": {"confine-list"},
@@ -88,10 +88,10 @@ func TestVerbHelpIsAnsweredForEveryVerbBeforeDispatch(t *testing.T) {
 		}
 	}
 	// Global options before/after the verb do not hide the request.
-	if got := helpVerbs(t, []string{"--json", "list", "--help"}); !reflect.DeepEqual(got, []string{"list"}) {
+	if got := helpVerbs(t, []string{"--json", "list", "--help"}); !reflect.DeepEqual(got, []string{"list", "list"}) {
 		t.Fatalf("--json list --help = %v", got)
 	}
-	if got := helpVerbs(t, []string{"list", "--scope-dir", t.TempDir(), "--help"}); got != nil && !reflect.DeepEqual(got, []string{"list"}) {
+	if got := helpVerbs(t, []string{"list", "--scope-dir", t.TempDir(), "--help"}); got != nil && !reflect.DeepEqual(got, []string{"list", "list"}) {
 		t.Fatalf("list --scope-dir X --help = %v", got)
 	}
 }
@@ -146,7 +146,7 @@ func TestGenericParserHelpSentinelNeverReadsValues(t *testing.T) {
 	}
 	// Through Run: no dispatch, the verb's own entry is shown, but the exit is 2
 	// (the request carried other arguments, so it is a refusal, not a clean help).
-	if got := helpShownButRefused(t, []string{"list", "--by", "status", "--help"}); !reflect.DeepEqual(got, []string{"list"}) {
+	if got := helpShownButRefused(t, []string{"list", "--by", "status", "--help"}); !reflect.DeepEqual(got, []string{"list", "list"}) {
 		t.Fatalf("list --by status --help = %v", got)
 	}
 	if got := helpShownButRefused(t, []string{"create", "Fix", "it", "-h"}); !reflect.DeepEqual(got, []string{"create"}) {
@@ -264,9 +264,9 @@ func TestHelpForAVerbWithoutAnEntryIsNotUnknown(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-211. `aira help <verb>` prints exactly that verb's entries.
+// verifies: AIRA-211, AIRA-394. `aira help <verb>` prints exactly that verb's entries.
 func TestHelpVerbSubcommand(t *testing.T) {
-	if got := helpVerbs(t, []string{"help", "list"}); !reflect.DeepEqual(got, []string{"list"}) {
+	if got := helpVerbs(t, []string{"help", "list"}); !reflect.DeepEqual(got, []string{"list", "list"}) {
 		t.Fatalf("help list = %v", got)
 	}
 	if got := helpVerbs(t, []string{"-h"}); len(got) < 40 {

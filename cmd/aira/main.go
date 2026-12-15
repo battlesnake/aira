@@ -26,6 +26,7 @@ import (
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/domain"
+	"aira/internal/entry"
 	installcmd "aira/internal/install"
 	"aira/internal/runner"
 	"aira/internal/store"
@@ -185,6 +186,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		response := core.HelpResponse()
+		if entries, ok := response.Data.([]map[string]string); ok {
+			response.Data = append(entries, entry.HelpRows()...)
+		}
 		if !renderJSON && response.OK {
 			return renderHelp(response, stdout, stderr)
 		}
@@ -204,6 +208,33 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		}
 		args = rewritten
 		verb = args[0]
+	}
+	// AIRA-394 (W3): Schema-2 entry-v1 client switch. Runs after the worktree
+	// rewrite and before parseArgs so entry verbs never meet schema-1 option
+	// tables, buildRequest's grammar, canonicalEnumArgs, or the daemon.
+	if entry.HasVerb(verb, args[1:]) {
+		project, discoverErr := app.DiscoverConfig(context.Background(), scopeDir)
+		if discoverErr != nil {
+			if app.IsSchema2ConfigError(discoverErr) {
+				code := store.ErrorCode(discoverErr)
+				return render(core.Response{Code: code, Error: discoverErr.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)
+			}
+		} else if project.Config.Schema == 2 && project.Config.Store != nil {
+			res := entry.Run(context.Background(), entry.Project{
+				Root:      project.Root,
+				CommonDir: project.CommonDir,
+				IDPrefix:  project.Config.Project.IDPrefix,
+				Store:     *project.Config.Store,
+			}, verb, args[1:], stdin)
+			return render(core.Response{
+				OK:       res.OK,
+				Code:     res.Code,
+				Data:     res.Data,
+				Error:    res.Error,
+				Warnings: res.Warnings,
+				Exit:     res.Exit,
+			}, renderJSON, stdout, stderr)
+		}
 	}
 	positional, options, err := parseArgs(verb, args[1:])
 	if err != nil {
@@ -3396,12 +3427,36 @@ func renderHelp(response core.Response, stdout, stderr io.Writer) int {
 		// fabricating a listing.
 		return render(response, false, stdout, stderr)
 	}
-	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	for _, entry := range entries {
-		_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", entry["verb"], entry["usage"], entry["summary"])
+	var standardRows, entryRows []map[string]string
+	for _, row := range entries {
+		if row["store"] == domain.EntryFormatV1 {
+			entryRows = append(entryRows, row)
+		} else {
+			standardRows = append(standardRows, row)
+		}
 	}
-	if err := table.Flush(); err != nil {
-		return codes.ExitForCode("E_INTERNAL")
+	if len(standardRows) > 0 {
+		table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		for _, row := range standardRows {
+			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", row["verb"], row["usage"], row["summary"])
+		}
+		if err := table.Flush(); err != nil {
+			return codes.ExitForCode("E_INTERNAL")
+		}
+	}
+	if len(entryRows) > 0 {
+		if len(standardRows) > 0 {
+			_, _ = fmt.Fprintln(stdout)
+		}
+		_, _ = fmt.Fprintln(stdout, "Entry store verbs (schema 2)")
+		table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		for _, row := range entryRows {
+			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", row["verb"], row["usage"], row["summary"])
+		}
+		if err := table.Flush(); err != nil {
+			return codes.ExitForCode("E_INTERNAL")
+		}
+		_, _ = fmt.Fprintln(stdout, entry.ExitRuleLine())
 	}
 	// Face-level globals belong to this adapter, not to the core dispatch table
 	// the listing above is generated from, so they are named here (AIRA-82).

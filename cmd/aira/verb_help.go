@@ -9,6 +9,7 @@ import (
 
 	"aira/internal/codes"
 	"aira/internal/core"
+	"aira/internal/entry"
 	"aira/internal/runner"
 	"aira/internal/store"
 )
@@ -113,12 +114,17 @@ func verbHelpResponse(verb string) (core.Response, bool) {
 		wanted = []string{core.CanonicalVerb(verb)}
 	}
 	filtered := make([]map[string]string, 0, len(wanted))
-	for _, entry := range all {
+	for _, row := range all {
 		for _, name := range wanted {
-			if entry["verb"] == name {
-				filtered = append(filtered, entry)
+			if row["verb"] == name {
+				filtered = append(filtered, row)
 				break
 			}
+		}
+	}
+	if len(wanted) == 1 {
+		if entryRow, ok := entry.HelpRowForVerb(wanted[0]); ok {
+			filtered = append(filtered, entryRow)
 		}
 	}
 	if len(filtered) == 0 {

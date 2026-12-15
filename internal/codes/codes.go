@@ -387,6 +387,13 @@ var ExitCodes = map[string]int{
 	// state lets the request through as written, so it takes 2 by the rule in
 	// the package comment.
 	"E_ENTRY_UNSUPPORTED": 2,
+	// AIRA-394 (W3): store.dir does not exist in the current worktree.
+	// Well-formed request refused by durable state (create/restore the store
+	// directory and the identical request succeeds), so 1 by the package rule.
+	"E_STORE_MISSING": 1,
+	// AIRA-396 (W4) / AIRA-399 (W5): row-returning entry verb cut output at
+	// --limit; warning only, leaves exit at 0.
+	"W_TRUNCATED": 0,
 }
 
 // ExitForCode maps a stable code to its documented process exit status. A code

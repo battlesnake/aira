@@ -1,0 +1,284 @@
+package entry
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path"
+	"strings"
+	"unicode/utf8"
+
+	"aira/internal/domain"
+	"aira/internal/gitcontext"
+)
+
+// covers: AIRA-399, AIRA-398, AIRA-396
+
+// RefsCommits summarizes commit-message references to an entry ID (W5).
+type RefsCommits struct {
+	Count  int      `json:"count"`
+	Newest []string `json:"newest"`
+}
+
+// RefsTotals carries the untruncated lengths of each paged array group in RefsData.
+type RefsTotals struct {
+	Entries        int `json:"entries"`
+	Files          int `json:"files"`
+	SupersededFrom int `json:"superseded_from"`
+}
+
+// RefsData is the `data` payload of `aira refs` (entry-v1 contract, W5).
+type RefsData struct {
+	Definition     *string     `json:"definition"`
+	SupersededBy   *string     `json:"superseded_by"`
+	SupersededFrom []string    `json:"superseded_from"`
+	Entries        []string    `json:"entries"`
+	Files          []string    `json:"files"`
+	Commits        RefsCommits `json:"commits"`
+	Totals         RefsTotals  `json:"totals"`
+	Truncated      bool        `json:"truncated"`
+}
+
+// runRefs executes `aira refs <ID> [--limit N | --all]`.
+func runRefs(ctx context.Context, project Project, args []string) Result {
+	var rawIDs []string
+	limit := DefaultRefsLimit
+	seenLimit := false
+	all := false
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "-") {
+			name, val, hasVal := splitOption(arg)
+			switch name {
+			case "--limit":
+				if seenLimit {
+					return selectorError("refs", "option --limit may occur once")
+				}
+				seenLimit = true
+				if !hasVal {
+					if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+						return selectorError("refs", "option --limit requires a positive integer")
+					}
+					i++
+					val = args[i]
+				}
+				n, ok := parsePositiveInt(val)
+				if !ok {
+					return selectorError("refs", fmt.Sprintf("option --limit requires a positive integer (got %q)", sanitizeImpliedPrefix(val, project.IDPrefix)))
+				}
+				limit = n
+			case "--all":
+				if hasVal {
+					return selectorError("refs", "option --all takes no value")
+				}
+				if all {
+					return selectorError("refs", "option --all may occur once")
+				}
+				all = true
+			default:
+				return selectorError("refs", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+			}
+			continue
+		}
+		rawIDs = append(rawIDs, arg)
+	}
+
+	if seenLimit && all {
+		return selectorError("refs", "--limit and --all are mutually exclusive")
+	}
+	if len(rawIDs) != 1 {
+		return selectorError("refs", "refs requires exactly one entry ID")
+	}
+
+	id, ok := canonicalizeInputID(rawIDs[0], project.IDPrefix)
+	if !ok {
+		return invalidIDError("refs", rawIDs[0], project.IDPrefix)
+	}
+
+	files, failRes := readStoreFiles(ctx, project)
+	if failRes != nil {
+		return *failRes
+	}
+	validated := domain.ValidateEntryStore(project.Store, files)
+
+	rawByName := make(map[string][]byte, len(files))
+	for _, f := range files {
+		if f.IsRegular {
+			rawByName[f.Name] = f.Data
+		}
+	}
+
+	var definition *string
+	var supersededBy *string
+	supersededFrom := make([]string, 0)
+	entryMentions := make([]string, 0)
+
+	for _, e := range validated.Entries {
+		if e.ID == id {
+			p := path.Join(project.Store.Dir, e.FileName)
+			definition = &p
+			if e.Stage12OK {
+				if sb, ok := e.FieldValue("superseded_by"); ok {
+					sbCopy := sb
+					supersededBy = &sbCopy
+				}
+			}
+			continue
+		}
+
+		if e.Stage12OK {
+			if sb, ok := e.FieldValue("superseded_by"); ok && sb == id {
+				supersededFrom = append(supersededFrom, e.ID)
+			}
+		}
+
+		if raw, ok := rawByName[e.FileName]; ok && utf8.Valid(raw) {
+			relPath := path.Join(project.Store.Dir, e.FileName)
+			entryMentions = append(entryMentions, scanEntryMentions(relPath, string(raw), id)...)
+		}
+	}
+
+	fileMentions, err := gitGrepMentions(ctx, project, id)
+	if err != nil {
+		return errorResult("E_GIT_SCAN", fmt.Sprintf("E_GIT_SCAN: git grep failed: %v", err))
+	}
+
+	commits, err := gitLogMentions(ctx, project, id)
+	if err != nil {
+		return errorResult("E_GIT_SCAN", fmt.Sprintf("E_GIT_SCAN: git log failed: %v", err))
+	}
+
+	totals := RefsTotals{
+		Entries:        len(entryMentions),
+		Files:          len(fileMentions),
+		SupersededFrom: len(supersededFrom),
+	}
+
+	var cutGroups []string
+	if !all && len(entryMentions) > limit {
+		omitted := len(entryMentions) - limit
+		entryMentions = entryMentions[:limit]
+		cutGroups = append(cutGroups, fmt.Sprintf("entries (%d omitted)", omitted))
+	}
+	if !all && len(fileMentions) > limit {
+		omitted := len(fileMentions) - limit
+		fileMentions = fileMentions[:limit]
+		cutGroups = append(cutGroups, fmt.Sprintf("files (%d omitted)", omitted))
+	}
+	if !all && len(supersededFrom) > limit {
+		omitted := len(supersededFrom) - limit
+		supersededFrom = supersededFrom[:limit]
+		cutGroups = append(cutGroups, fmt.Sprintf("superseded_from (%d omitted)", omitted))
+	}
+
+	truncated := len(cutGroups) > 0
+	var warnings []string
+	if truncated {
+		warnings = []string{fmt.Sprintf("%s: truncated %s; pass --all or a larger --limit to return all rows", CodeTruncated, strings.Join(cutGroups, ", "))}
+	}
+
+	return Result{
+		OK:   true,
+		Code: "OK",
+		Data: RefsData{
+			Definition:     definition,
+			SupersededBy:   supersededBy,
+			SupersededFrom: supersededFrom,
+			Entries:        entryMentions,
+			Files:          fileMentions,
+			Commits:        commits,
+			Totals:         totals,
+			Truncated:      truncated,
+		},
+		Warnings: warnings,
+		Exit:     0,
+	}
+}
+
+func scanEntryMentions(relPath, text, id string) []string {
+	trimmed := strings.TrimSuffix(text, "\n")
+	if trimmed == "" {
+		return nil
+	}
+	lines := strings.Split(trimmed, "\n")
+	var hits []string
+	for idx, line := range lines {
+		if domain.ContainsIDMention(line, id) {
+			hits = append(hits, fmt.Sprintf("%s:%d: %s", relPath, idx+1, line))
+		}
+	}
+	return hits
+}
+
+func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, exitCode int, err error) {
+	fullArgs := append([]string{"-C", root}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = append(gitcontext.ScrubbedEnvironment(), "GIT_NO_LAZY_FETCH=1")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	if runErr == nil {
+		return outBuf.String(), errBuf.String(), 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		return outBuf.String(), errBuf.String(), exitErr.ExitCode(), runErr
+	}
+	return outBuf.String(), errBuf.String(), -1, runErr
+}
+
+func gitGrepMentions(ctx context.Context, project Project, id string) ([]string, error) {
+	excludeSpec := ":(exclude)" + project.Store.Dir
+	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "grep", "-I", "-n", "-w", "-F", "-e", id, "--", ".", excludeSpec)
+	if err != nil {
+		if exitCode == 1 && strings.TrimSpace(stderr) == "" {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
+	}
+	lines := splitNonEmptyLines(stdout)
+	if lines == nil {
+		return []string{}, nil
+	}
+	return lines, nil
+}
+
+func gitLogMentions(ctx context.Context, project Project, id string) (RefsCommits, error) {
+	pattern := fmt.Sprintf(`(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)`, id)
+	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "log", "-E", "--grep", pattern, "--format=%h %s")
+	if err != nil {
+		if exitCode == 128 && strings.Contains(stderr, "does not have any commits yet") {
+			return RefsCommits{Count: 0, Newest: []string{}}, nil
+		}
+		return RefsCommits{}, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
+	}
+	lines := splitNonEmptyLines(stdout)
+	newest := make([]string, 0, RefsCommitsNewestLimit)
+	for i := 0; i < len(lines) && i < RefsCommitsNewestLimit; i++ {
+		newest = append(newest, lines[i])
+	}
+	return RefsCommits{
+		Count:  len(lines),
+		Newest: newest,
+	}, nil
+}
+
+func splitNonEmptyLines(s string) []string {
+	s = strings.TrimRight(s, "\r\n")
+	if s == "" {
+		return nil
+	}
+	raw := strings.Split(s, "\n")
+	out := make([]string, 0, len(raw))
+	for _, line := range raw {
+		line = strings.TrimSuffix(line, "\r")
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
