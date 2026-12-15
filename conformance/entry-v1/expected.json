@@ -1,0 +1,933 @@
+{
+  "format": "entry-v1",
+  "suite": 1,
+  "config": "config.json",
+  "files": [
+    {
+      "case": "frame-blank-line-before-body",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\n\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-body-starts-with-space",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\n  X.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-closing-at-eof-no-newline",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-empty-body",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-no-closing",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n----\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-no-final-newline",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\nX.",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-no-opening",
+      "name": "BL-1.md",
+      "text": "status: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "frame-trailing-blank-lines",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\nX.\n\n\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "key-duplicate",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\nstatus: done\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_KEY"
+      ]
+    },
+    {
+      "case": "key-implemented-by-on-backlog",
+      "name": "BL-1.md",
+      "text": "---\nstatus: done\nimplemented_by: a.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_KEY"
+      ]
+    },
+    {
+      "case": "key-out-of-order",
+      "name": "BL-1.md",
+      "text": "---\nsev: P2\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_KEY"
+      ]
+    },
+    {
+      "case": "key-sev-on-requirement",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nsev: P1\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_KEY"
+      ]
+    },
+    {
+      "case": "key-unknown",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\ntitle: X\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_KEY"
+      ]
+    },
+    {
+      "case": "line-blank-in-front-matter",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n\nsev: P2\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "line-closing-with-trailing-space",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n--- \nX.\n\n---\n\nY.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_FRAME"
+      ]
+    },
+    {
+      "case": "line-comment",
+      "name": "BL-1.md",
+      "text": "---\n# note\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "line-empty-value",
+      "name": "BL-1.md",
+      "text": "---\nstatus: \n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "line-malformed-skipped-for-key-checks",
+      "name": "BL-1.md",
+      "text": "---\nstatus: \nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "line-space-before-colon",
+      "name": "BL-1.md",
+      "text": "---\nstatus : queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "line-tab-after-colon",
+      "name": "BL-1.md",
+      "text": "---\nstatus:\tqueued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "line-upper-case-key",
+      "name": "BL-1.md",
+      "text": "---\nStatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
+      "case": "name-implied-prefix",
+      "name": "FEE-BL-1.md",
+      "text": "---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_NAME"
+      ]
+    },
+    {
+      "case": "name-leading-zero",
+      "name": "BL-01.md",
+      "text": "---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_NAME"
+      ]
+    },
+    {
+      "case": "name-lower-case",
+      "name": "bl-1.md",
+      "text": "---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_NAME"
+      ]
+    },
+    {
+      "case": "name-upper-suffix",
+      "name": "BL-1A.md",
+      "text": "---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_NAME"
+      ]
+    },
+    {
+      "case": "name-zero",
+      "name": "BL-0.md",
+      "text": "---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_NAME"
+      ]
+    },
+    {
+      "case": "ok-blocked-by-line-is-body-text",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\nX.\n\nBlocked by: BL-2\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "queued"
+        ]
+      ],
+      "body": "X.\n\nBlocked by: BL-2",
+      "title": "X."
+    },
+    {
+      "case": "ok-body-with-rule-and-fence",
+      "name": "BL-4.md",
+      "text": "---\nstatus: done\nsev: P1\n---\n**Only the first block is front matter.** Then:\n\n---\n\n```\n---\nstatus: queued\n---\n```\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "done"
+        ],
+        [
+          "sev",
+          "P1"
+        ]
+      ],
+      "body": "**Only the first block is front matter.** Then:\n\n---\n\n```\n---\nstatus: queued\n---\n```",
+      "title": "Only the first block is front matter."
+    },
+    {
+      "case": "ok-list-token-with-space-and-hash",
+      "name": "VR-2.md",
+      "text": "---\nstatus: partial\nimplemented_by: dir/a b.py, a.py#L3\n---\nX.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "partial"
+        ],
+        [
+          "implemented_by",
+          "dir/a b.py, a.py#L3"
+        ]
+      ],
+      "body": "X.",
+      "title": "X."
+    },
+    {
+      "case": "ok-minimal-backlog",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\nsev: P2\n---\nBody.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "queued"
+        ],
+        [
+          "sev",
+          "P2"
+        ]
+      ],
+      "body": "Body.",
+      "title": "Body."
+    },
+    {
+      "case": "ok-requirement-implemented-by",
+      "name": "VR-208.md",
+      "text": "---\nstatus: built\nimplemented_by: a/rail_check.py, a/test_rail_check.py\n---\n**Every rail is decoupled.** Text.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "built"
+        ],
+        [
+          "implemented_by",
+          "a/rail_check.py, a/test_rail_check.py"
+        ]
+      ],
+      "body": "**Every rail is decoupled.** Text.",
+      "title": "Every rail is decoupled."
+    },
+    {
+      "case": "ok-suffix-file-name",
+      "name": "IN-4b.md",
+      "text": "---\nstatus: designed\n---\n**Second dialect.** Split from IN-4.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "designed"
+        ]
+      ],
+      "body": "**Second dialect.** Split from IN-4.",
+      "title": "Second dialect."
+    },
+    {
+      "case": "ok-superseded-suffix-target",
+      "name": "BL-3.md",
+      "text": "---\nstatus: superseded\nsuperseded_by: IN-4b\n---\nX.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "superseded"
+        ],
+        [
+          "superseded_by",
+          "IN-4b"
+        ]
+      ],
+      "body": "X.",
+      "title": "X."
+    },
+    {
+      "case": "ok-title-bold-not-across-newline",
+      "name": "BL-8.md",
+      "text": "---\nstatus: queued\n---\n**a\nb** c. d.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "queued"
+        ]
+      ],
+      "body": "**a\nb** c. d.",
+      "title": "**a\nb** c."
+    },
+    {
+      "case": "ok-title-capped",
+      "name": "BL-6.md",
+      "text": "---\nstatus: queued\n---\n\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "queued"
+        ]
+      ],
+      "body": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "title": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u2026"
+    },
+    {
+      "case": "ok-title-sentence",
+      "name": "BL-5.md",
+      "text": "---\nstatus: queued\n---\nNo bold here! Next sentence.\n",
+      "ok": true,
+      "fields": [
+        [
+          "status",
+          "queued"
+        ]
+      ],
+      "body": "No bold here! Next sentence.",
+      "title": "No bold here!"
+    },
+    {
+      "case": "prefix-undeclared",
+      "name": "ZZ-1.md",
+      "text": "---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_PREFIX"
+      ]
+    },
+    {
+      "case": "status-missing",
+      "name": "BL-1.md",
+      "text": "---\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_STATUS"
+      ]
+    },
+    {
+      "case": "status-not-in-class",
+      "name": "BL-1.md",
+      "text": "---\nstatus: retired\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_STATUS"
+      ]
+    },
+    {
+      "case": "successor-without-superseded",
+      "name": "BL-1.md",
+      "text": "---\nstatus: done\nsuperseded_by: BL-2\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_SUPERSEDED"
+      ]
+    },
+    {
+      "case": "superseded-without-successor",
+      "name": "BL-1.md",
+      "text": "---\nstatus: superseded\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_SUPERSEDED"
+      ]
+    },
+    {
+      "case": "text-bom",
+      "name": "BL-1.md",
+      "text": "\ufeff---\nstatus: queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "text-cr-in-body",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\nLine one.\r\nLine two.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "text-cr-in-front-matter",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\r\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "text-crlf-everywhere",
+      "name": "BL-1.md",
+      "text": "---\r\nstatus: queued\r\n---\r\nX.\r\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "text-invalid-utf8",
+      "name": "BL-1.md",
+      "base64": "LS0tCnN0YXR1czogcXVldWVkCi0tLQpY/y4K",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "text-nul-in-body",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\n---\nA\u0000B.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "text-u2028-in-front-matter",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\u2028sev: P2\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_TEXT"
+      ]
+    },
+    {
+      "case": "value-colon-space",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\nsev: P2: high\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-id-implied-prefix",
+      "name": "BL-1.md",
+      "text": "---\nstatus: superseded\nsuperseded_by: FEE-BL-2\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-id-leading-zero",
+      "name": "BL-1.md",
+      "text": "---\nstatus: superseded\nsuperseded_by: BL-02\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-inline-comment",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued # x\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-backtick",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: `a.py`\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-double-comma",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a.py,,b.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-empty-token",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a.py, , b.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-no-space-after-comma",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a.py,b.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-repeated-token",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a.py, b.py, a.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-token-indicator",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a.py, -b.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-list-trailing-comma",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a.py,\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-quoted",
+      "name": "BL-1.md",
+      "text": "---\nstatus: \"queued\"\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-sev-p5",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\nsev: P5\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-tab-in-list",
+      "name": "VR-1.md",
+      "text": "---\nstatus: built\nimplemented_by: a\tb.py\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-trailing-nbsp",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued\u00a0\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-trailing-space",
+      "name": "BL-1.md",
+      "text": "---\nstatus: queued \n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    },
+    {
+      "case": "value-two-spaces",
+      "name": "BL-1.md",
+      "text": "---\nstatus:  queued\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_VALUE"
+      ]
+    }
+  ],
+  "stores": [
+    {
+      "case": "clean",
+      "entries": {
+        ".editor-swap": "ignored\n",
+        ".#BL-1.md": "lock\n",
+        "BL-1.md": "---\nstatus: superseded\nsuperseded_by: VR-2\n---\nX.\n",
+        "IN-4b.md": "---\nstatus: designed\n---\nZ.\n",
+        "VR-2.md": "---\nstatus: built\nimplemented_by: a.py\n---\nY.\n"
+      },
+      "dirs": [],
+      "problems": []
+    },
+    {
+      "case": "stray-files",
+      "entries": {
+        "BL-1.md": "---\nstatus: queued\n---\nX.\n",
+        "BL-2.MD": "---\nstatus: queued\n---\nX.\n",
+        "README.md": "# not an entry\n",
+        "notes.txt": "x\n"
+      },
+      "dirs": [
+        "sub"
+      ],
+      "problems": [
+        [
+          "BL-2.MD",
+          "E_ENTRY_NAME"
+        ],
+        [
+          "README.md",
+          "E_ENTRY_NAME"
+        ],
+        [
+          "notes.txt",
+          "E_ENTRY_NAME"
+        ],
+        [
+          "sub",
+          "E_ENTRY_NAME"
+        ]
+      ]
+    },
+    {
+      "case": "superseded-self",
+      "entries": {
+        "BL-1.md": "---\nstatus: superseded\nsuperseded_by: BL-1\n---\nX.\n"
+      },
+      "dirs": [],
+      "problems": [
+        [
+          "BL-1.md",
+          "E_ENTRY_SUPERSEDED"
+        ]
+      ]
+    },
+    {
+      "case": "superseded-target-class-key",
+      "entries": {
+        "BL-1.md": "---\nstatus: superseded\nsuperseded_by: VR-2\n---\nX.\n",
+        "VR-2.md": "---\nstatus: built\nsev: P1\n---\nY.\n"
+      },
+      "dirs": [],
+      "problems": [
+        [
+          "BL-1.md",
+          "E_ENTRY_SUPERSEDED"
+        ],
+        [
+          "VR-2.md",
+          "E_ENTRY_KEY"
+        ]
+      ]
+    },
+    {
+      "case": "superseded-target-dead",
+      "entries": {
+        "BL-1.md": "---\nstatus: superseded\nsuperseded_by: BL-2\n---\nX.\n",
+        "BL-2.md": "---\nstatus: dropped\n---\nY.\n",
+        "VR-3.md": "---\nstatus: superseded\nsuperseded_by: VR-4\n---\nZ.\n",
+        "VR-4.md": "---\nstatus: retired\n---\nW.\n"
+      },
+      "dirs": [],
+      "problems": [
+        [
+          "BL-1.md",
+          "E_ENTRY_SUPERSEDED"
+        ],
+        [
+          "VR-3.md",
+          "E_ENTRY_SUPERSEDED"
+        ]
+      ]
+    },
+    {
+      "case": "superseded-target-missing",
+      "entries": {
+        "BL-1.md": "---\nstatus: superseded\nsuperseded_by: BL-9\n---\nX.\n"
+      },
+      "dirs": [],
+      "problems": [
+        [
+          "BL-1.md",
+          "E_ENTRY_SUPERSEDED"
+        ]
+      ]
+    },
+    {
+      "case": "superseded-target-only-value-invalid",
+      "entries": {
+        "BL-1.md": "---\nstatus: superseded\nsuperseded_by: BL-2\n---\nX.\n",
+        "BL-2.md": "---\nstatus: queued\nsev: P9\n---\nY.\n"
+      },
+      "dirs": [],
+      "problems": [
+        [
+          "BL-2.md",
+          "E_ENTRY_VALUE"
+        ]
+      ]
+    }
+  ],
+  "edits": [
+    {
+      "case": "set-status",
+      "name": "BL-4657.md",
+      "before": "---\nstatus: queued\nsev: P2\n---\n**Delete the hard shard-size cap.** The cap test fails any backlog shard over its row limit. With one file per ID there are no shards, so the test and its baseline key go.\n\n## Notes\n\nRaised while reviewing the ledger plan. Reported 2026-12-14.\n",
+      "op": {
+        "set": [
+          [
+            "status",
+            "done"
+          ]
+        ]
+      },
+      "after": "---\nstatus: done\nsev: P2\n---\n**Delete the hard shard-size cap.** The cap test fails any backlog shard over its row limit. With one file per ID there are no shards, so the test and its baseline key go.\n\n## Notes\n\nRaised while reviewing the ledger plan. Reported 2026-12-14.\n"
+    },
+    {
+      "case": "set-insert-in-order",
+      "name": "BL-683.md",
+      "before": "---\nstatus: queued\nsev: P1\n---\n**Rewrite the report renderer.**\n",
+      "op": {
+        "set": [
+          [
+            "status",
+            "superseded"
+          ],
+          [
+            "superseded_by",
+            "BL-700"
+          ]
+        ]
+      },
+      "after": "---\nstatus: superseded\nsev: P1\nsuperseded_by: BL-700\n---\n**Rewrite the report renderer.**\n"
+    },
+    {
+      "case": "unset",
+      "name": "BL-683.md",
+      "before": "---\nstatus: queued\nsev: P1\n---\n**Rewrite the report renderer.**\n",
+      "op": {
+        "unset": [
+          "sev"
+        ]
+      },
+      "after": "---\nstatus: queued\n---\n**Rewrite the report renderer.**\n"
+    },
+    {
+      "case": "unset-status",
+      "name": "BL-683.md",
+      "before": "---\nstatus: queued\nsev: P1\n---\n**Rewrite the report renderer.**\n",
+      "op": {
+        "unset": [
+          "status"
+        ]
+      },
+      "error": "E_ENTRY_STATUS"
+    },
+    {
+      "case": "list-append",
+      "name": "VR-208.md",
+      "before": "---\nstatus: built\nimplemented_by: fastest_ee/libs/engine/rail_check.py, fastest_ee/libs/engine/test_rail_check.py\n---\n**Every supply rail has a decoupling capacitor within the stated distance.** The check reads the placement and the net list.\n\n## Source\n\nDesign review checklist, item 4.\n\n## VR-208\n\nThe distance is measured pad to pad along the copper. See [the design note](../dev/rail-check.md).\n",
+      "op": {
+        "append": [
+          [
+            "implemented_by",
+            "fastest_ee/libs/engine/rail_report.py"
+          ]
+        ]
+      },
+      "after": "---\nstatus: built\nimplemented_by: fastest_ee/libs/engine/rail_check.py, fastest_ee/libs/engine/test_rail_check.py, fastest_ee/libs/engine/rail_report.py\n---\n**Every supply rail has a decoupling capacitor within the stated distance.** The check reads the placement and the net list.\n\n## Source\n\nDesign review checklist, item 4.\n\n## VR-208\n\nThe distance is measured pad to pad along the copper. See [the design note](../dev/rail-check.md).\n"
+    },
+    {
+      "case": "list-append-present",
+      "name": "VR-208.md",
+      "before": "---\nstatus: built\nimplemented_by: fastest_ee/libs/engine/rail_check.py, fastest_ee/libs/engine/test_rail_check.py\n---\n**Every supply rail has a decoupling capacitor within the stated distance.** The check reads the placement and the net list.\n\n## Source\n\nDesign review checklist, item 4.\n\n## VR-208\n\nThe distance is measured pad to pad along the copper. See [the design note](../dev/rail-check.md).\n",
+      "op": {
+        "append": [
+          [
+            "implemented_by",
+            "fastest_ee/libs/engine/rail_check.py"
+          ]
+        ]
+      },
+      "error": "E_ENTRY_VALUE"
+    },
+    {
+      "case": "list-append-new-key",
+      "name": "UX-112.md",
+      "before": "---\nstatus: planned\n---\n**The viewer shows every copper layer.**\n",
+      "op": {
+        "append": [
+          [
+            "implemented_by",
+            "fastest_ee/gateways/site/static/layers.js"
+          ]
+        ]
+      },
+      "after": "---\nstatus: planned\nimplemented_by: fastest_ee/gateways/site/static/layers.js\n---\n**The viewer shows every copper layer.**\n"
+    },
+    {
+      "case": "list-remove",
+      "name": "VR-208.md",
+      "before": "---\nstatus: built\nimplemented_by: fastest_ee/libs/engine/rail_check.py, fastest_ee/libs/engine/test_rail_check.py\n---\n**Every supply rail has a decoupling capacitor within the stated distance.** The check reads the placement and the net list.\n\n## Source\n\nDesign review checklist, item 4.\n\n## VR-208\n\nThe distance is measured pad to pad along the copper. See [the design note](../dev/rail-check.md).\n",
+      "op": {
+        "remove": [
+          [
+            "implemented_by",
+            "fastest_ee/libs/engine/rail_check.py"
+          ]
+        ]
+      },
+      "after": "---\nstatus: built\nimplemented_by: fastest_ee/libs/engine/test_rail_check.py\n---\n**Every supply rail has a decoupling capacitor within the stated distance.** The check reads the placement and the net list.\n\n## Source\n\nDesign review checklist, item 4.\n\n## VR-208\n\nThe distance is measured pad to pad along the copper. See [the design note](../dev/rail-check.md).\n"
+    },
+    {
+      "case": "list-remove-last",
+      "name": "UX-112.md",
+      "before": "---\nstatus: planned\nimplemented_by: fastest_ee/gateways/site/static/layers.js\n---\n**The viewer shows every copper layer.**\n",
+      "op": {
+        "remove": [
+          [
+            "implemented_by",
+            "fastest_ee/gateways/site/static/layers.js"
+          ]
+        ]
+      },
+      "after": "---\nstatus: planned\n---\n**The viewer shows every copper layer.**\n"
+    },
+    {
+      "case": "list-remove-absent",
+      "name": "VR-208.md",
+      "before": "---\nstatus: built\nimplemented_by: fastest_ee/libs/engine/rail_check.py, fastest_ee/libs/engine/test_rail_check.py\n---\n**Every supply rail has a decoupling capacitor within the stated distance.** The check reads the placement and the net list.\n\n## Source\n\nDesign review checklist, item 4.\n\n## VR-208\n\nThe distance is measured pad to pad along the copper. See [the design note](../dev/rail-check.md).\n",
+      "op": {
+        "remove": [
+          [
+            "implemented_by",
+            "a.py"
+          ]
+        ]
+      },
+      "error": "E_NOT_FOUND"
+    },
+    {
+      "case": "note",
+      "name": "BL-683.md",
+      "before": "---\nstatus: queued\nsev: P1\n---\n**Rewrite the report renderer.**\n",
+      "op": {
+        "note": "Measured 2026-12-15: 40 ms per page.\n"
+      },
+      "after": "---\nstatus: queued\nsev: P1\n---\n**Rewrite the report renderer.**\n\nMeasured 2026-12-15: 40 ms per page.\n"
+    }
+  ]
+}

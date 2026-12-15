@@ -1,0 +1,40 @@
+{
+  "schema": 2,
+  "project": {
+    "slug": "conformance",
+    "id_prefix": "FEE",
+    "test_reports": {},
+    "compute": {},
+    "commands": {}
+  },
+  "store": {
+    "format": "entry-v1",
+    "dir": "docs/ledger",
+    "classes": [
+      {
+        "name": "backlog",
+        "prefixes": ["BL", "FEESPEND"],
+        "statuses": ["queued", "in-progress", "blocked", "deferred", "built", "partial", "done", "superseded", "dropped"],
+        "dead": ["superseded", "dropped"],
+        "default_status": "queued",
+        "keys": [
+          {"name": "sev", "type": "enum", "values": ["P0", "P1", "P2", "P3", "P4"]},
+          {"name": "superseded_by", "type": "id"}
+        ]
+      },
+      {
+        "name": "requirement",
+        "prefixes": ["IN", "UX", "VR"],
+        "statuses": ["built", "partial", "designed", "planned", "boundary", "retired", "superseded"],
+        "dead": ["superseded", "retired"],
+        "keys": [
+          {"name": "superseded_by", "type": "id"},
+          {"name": "implemented_by", "type": "list"}
+        ]
+      }
+    ]
+  },
+  "lease": {"ttl_seconds": 900, "heartbeat_seconds": 30},
+  "run": {},
+  "git": {}
+}

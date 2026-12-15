@@ -368,6 +368,19 @@ var ExitCodes = map[string]int{
 	"E_TRACE_DANGLING":           1,
 	"W_TRACE_UNCOVERED":          0, "W_TRACE_UNVERIFIED": 0,
 	"U_TRACE_UNSCANNED": 3, "U_TRACE_EMPTY": 3,
+	// AIRA-392: Entry-v1 codec problem codes (section 2.11, W1).
+	// E_ENTRY_NAME only travels as a store-check finding (writes always use
+	// canonical names), so by the finding-only rule it exits at the FAIL verdict (1).
+	// The remaining eight are refused writes caused by supplied text or edits, so 2.
+	"E_ENTRY_NAME":       1,
+	"E_ENTRY_PREFIX":     2,
+	"E_ENTRY_TEXT":       2,
+	"E_ENTRY_FRAME":      2,
+	"E_ENTRY_LINE":       2,
+	"E_ENTRY_KEY":        2,
+	"E_ENTRY_VALUE":      2,
+	"E_ENTRY_STATUS":     2,
+	"E_ENTRY_SUPERSEDED": 2,
 }
 
 // ExitForCode maps a stable code to its documented process exit status. A code
