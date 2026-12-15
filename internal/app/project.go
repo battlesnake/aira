@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,11 +23,37 @@ import (
 )
 
 type Config struct {
-	Schema  int             `json:"schema"`
-	Project ProjectConfig   `json:"project"`
-	Lease   LeaseConfig     `json:"lease"`
-	Run     json.RawMessage `json:"run,omitempty"`
-	Git     GitConfig       `json:"git,omitempty"`
+	Schema  int                      `json:"schema"`
+	Project ProjectConfig            `json:"project"`
+	Store   *domain.EntryStoreConfig `json:"store,omitempty"` // covers: AIRA-393
+	Lease   LeaseConfig              `json:"lease"`
+	Run     json.RawMessage          `json:"run,omitempty"`
+	Git     GitConfig                `json:"git,omitempty"`
+}
+
+// schema2ConfigError tags any config read or validation error originating from
+// a config file that declared "schema": 2.
+// covers: AIRA-393
+type schema2ConfigError struct {
+	err error
+}
+
+func (e schema2ConfigError) Error() string { return e.err.Error() }
+func (e schema2ConfigError) Unwrap() error { return e.err }
+
+func wrapSchema2ConfigError(err error) error {
+	if err == nil || IsSchema2ConfigError(err) {
+		return err
+	}
+	return schema2ConfigError{err: err}
+}
+
+// IsSchema2ConfigError reports whether err came from reading or validating a
+// .aira/config file that declared "schema": 2.
+// covers: AIRA-393
+func IsSchema2ConfigError(err error) bool {
+	var target schema2ConfigError
+	return errors.As(err, &target)
 }
 
 type GitConfig struct {
@@ -67,7 +94,7 @@ func (c *GitConfig) UnmarshalJSON(data []byte) error {
 type ProjectConfig struct {
 	Slug                string            `json:"slug"`
 	IDPrefix            string            `json:"id_prefix,omitempty"`
-	Prefixes            []string          `json:"prefixes"`
+	Prefixes            []string          `json:"prefixes,omitempty"`
 	RequirementPrefixes []string          `json:"requirement_prefixes,omitempty"`
 	Review              json.RawMessage   `json:"review,omitempty"`
 	TestReports         TestReportsConfig `json:"test_reports,omitempty"`
@@ -128,7 +155,8 @@ func discoverGitRoot(ctx context.Context, cwd, notProject string) (string, error
 	return filepath.Abs(strings.TrimSpace(root))
 }
 
-func buildGitProject(root, common, gitDir string) (Project, error) {
+// covers: AIRA-393
+func buildGitProjectWithoutState(root, common, gitDir string) Project {
 	canonicalCommon, err := filepath.EvalSymlinks(common)
 	if err != nil {
 		canonicalCommon = common
@@ -137,18 +165,24 @@ func buildGitProject(root, common, gitDir string) (Project, error) {
 	if err != nil {
 		canonicalGitDir = gitDir
 	}
+	return Project{
+		Root: root, CommonDir: common, GitDir: gitDir,
+		ProjectID: hashID(canonicalCommon), WorktreeID: hashID(canonicalGitDir),
+	}
+}
+
+func buildGitProject(root, common, gitDir string) (Project, error) {
+	project := buildGitProjectWithoutState(root, common, gitDir)
 	state, err := store.DefaultStateDir()
 	if err != nil {
 		return Project{}, err
 	}
-	return Project{
-		Root: root, CommonDir: common, GitDir: gitDir,
-		ProjectID: hashID(canonicalCommon), WorktreeID: hashID(canonicalGitDir),
-		StateDir: state,
-	}, nil
+	project.StateDir = state
+	return project, nil
 }
 
-func discoverGitIdentity(ctx context.Context, cwd, notProject string) (Project, error) {
+// covers: AIRA-393
+func discoverGitIdentityWithoutState(ctx context.Context, cwd, notProject string) (Project, error) {
 	out, err := gitValue(ctx, cwd, "--show-toplevel", "--git-common-dir", "--git-dir")
 	if err != nil {
 		return Project{}, errors.New("E_NOT_PROJECT: " + notProject)
@@ -167,7 +201,20 @@ func discoverGitIdentity(ctx context.Context, cwd, notProject string) (Project, 
 	}
 	common := absoluteGitPath(cwdAbs, strings.TrimSpace(lines[1]))
 	gitDir := absoluteGitPath(cwdAbs, strings.TrimSpace(lines[2]))
-	return buildGitProject(root, common, gitDir)
+	return buildGitProjectWithoutState(root, common, gitDir), nil
+}
+
+func discoverGitIdentity(ctx context.Context, cwd, notProject string) (Project, error) {
+	project, err := discoverGitIdentityWithoutState(ctx, cwd, notProject)
+	if err != nil {
+		return Project{}, err
+	}
+	state, err := store.DefaultStateDir()
+	if err != nil {
+		return Project{}, err
+	}
+	project.StateDir = state
+	return project, nil
 }
 
 func gitIdentity(ctx context.Context, root string) (Project, error) {
@@ -184,8 +231,12 @@ func gitIdentity(ctx context.Context, root string) (Project, error) {
 	return buildGitProject(root, common, gitDir)
 }
 
-func Discover(ctx context.Context, cwd string) (Project, error) {
-	project, err := discoverGitIdentity(ctx, cwd, "current directory is not a git worktree")
+// DiscoverConfig resolves git identity and reads .aira/config without calling
+// store.DefaultStateDir, so stateless entry-v1 verbs work even when both HOME
+// and XDG_STATE_HOME are unset.
+// covers: AIRA-393
+func DiscoverConfig(ctx context.Context, cwd string) (Project, error) {
+	project, err := discoverGitIdentityWithoutState(ctx, cwd, "current directory is not a git worktree")
 	if err != nil {
 		return Project{}, err
 	}
@@ -198,6 +249,19 @@ func Discover(ctx context.Context, cwd string) (Project, error) {
 		return Project{}, err
 	}
 	project.ConfigPath, project.Config = configPath, config
+	return project, nil
+}
+
+func Discover(ctx context.Context, cwd string) (Project, error) {
+	project, err := DiscoverConfig(ctx, cwd)
+	if err != nil {
+		return Project{}, err
+	}
+	state, err := store.DefaultStateDir()
+	if err != nil {
+		return Project{}, err
+	}
+	project.StateDir = state
 	return project, nil
 }
 
@@ -385,6 +449,10 @@ func PrepareInit(ctx context.Context, cwd string, args map[string]any) (InitPlan
 			return InitPlan{}, fmt.Errorf("E_CONFIG_INVALID: committed project slug mismatch: config=%s requested=%s", config.Project.Slug, requested)
 		}
 		if requested := stringSlice(args, "prefixes"); len(requested) > 0 {
+			// covers: AIRA-393
+			if config.Schema == 2 {
+				return InitPlan{}, errors.New("E_CONFIG_INVALID: --prefixes is not supported when adopting a schema 2 config (prefixes are declared in store.classes)")
+			}
 			for i := range requested {
 				requested[i] = strings.ToUpper(requested[i])
 			}
@@ -484,34 +552,379 @@ func findConfig(root string) (string, error) {
 	}
 }
 
+// configSchema1Wire omits Store so schema-1 decoding continues to refuse any
+// "store" key via DisallowUnknownFields.
+// covers: AIRA-393
+type configSchema1Wire struct {
+	Schema  int             `json:"schema"`
+	Project ProjectConfig   `json:"project"`
+	Lease   LeaseConfig     `json:"lease"`
+	Run     json.RawMessage `json:"run,omitempty"`
+	Git     GitConfig       `json:"git,omitempty"`
+}
+
+// probeDeclaredSchema reads top-level "schema" from raw JSON before strict
+// decode so callers know whether the file declared schema 2 even when strict
+// decoding fails.
+// covers: AIRA-393
+func probeDeclaredSchema(data []byte) (int, bool) {
+	var top map[string]json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&top); err == nil {
+		if raw, ok := top["schema"]; ok {
+			var schema int
+			if json.Unmarshal(raw, &schema) == nil {
+				return schema, true
+			}
+		}
+		return 0, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return 0, false
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return 0, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return 0, false
+		}
+		if key == "schema" {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return 0, false
+			}
+			var schema int
+			if json.Unmarshal(raw, &schema) == nil {
+				return schema, true
+			}
+			return 0, false
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// covers: AIRA-393
 func readConfig(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
 	}
+	declaredSchema, hasSchema := probeDeclaredSchema(data)
+	isSchema2 := hasSchema && declaredSchema == 2
+	wrapErr := func(err error) error {
+		if isSchema2 {
+			return wrapSchema2ConfigError(err)
+		}
+		return err
+	}
+
+	if isSchema2 {
+		if err := validateSchema2RawJSON(data); err != nil {
+			return Config{}, wrapErr(err)
+		}
+	}
+
 	var config Config
-	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&config); err != nil {
-		return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
+	if hasSchema && declaredSchema == 1 {
+		var wire configSchema1Wire
+		if err := dec.Decode(&wire); err != nil {
+			return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
+		}
+		config = Config{
+			Schema:  wire.Schema,
+			Project: wire.Project,
+			Lease:   wire.Lease,
+			Run:     wire.Run,
+			Git:     wire.Git,
+		}
+	} else {
+		if err := dec.Decode(&config); err != nil {
+			return Config{}, wrapErr(fmt.Errorf("E_CONFIG_INVALID: %w", err))
+		}
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return Config{}, errors.New("E_CONFIG_INVALID: config contains multiple JSON values")
+			return Config{}, wrapErr(errors.New("E_CONFIG_INVALID: config contains multiple JSON values"))
 		}
-		return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
+		return Config{}, wrapErr(fmt.Errorf("E_CONFIG_INVALID: %w", err))
 	}
 	if err := validateConfig(config); err != nil {
-		return Config{}, err
+		return Config{}, wrapErr(err)
 	}
 	return config, nil
 }
 
-func validateConfig(config Config) error {
-	if config.Schema != 1 {
-		return errors.New("E_CONFIG_INVALID: unsupported config schema")
+// validateSchema2RawJSON checks schema-2 structural constraints and rejects
+// unknown fields with their exact JSON path (e.g. store.classes[0].keys[0].extra)
+// before strict struct decoding runs.
+// covers: AIRA-393
+func validateSchema2RawJSON(data []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&top); err != nil {
+		return fmt.Errorf("E_CONFIG_INVALID: %w", err)
 	}
+	if err := rejectUnknownJSONFields(top, "", map[string]bool{
+		"schema":  true,
+		"project": true,
+		"store":   true,
+		"lease":   true,
+		"run":     true,
+		"git":     true,
+	}); err != nil {
+		return err
+	}
+
+	if projRaw, ok := top["project"]; ok {
+		if isJSONNull(projRaw) {
+			return errors.New("E_CONFIG_INVALID: project must be a JSON object")
+		}
+		var projMap map[string]json.RawMessage
+		if err := json.Unmarshal(projRaw, &projMap); err != nil {
+			return errors.New("E_CONFIG_INVALID: project must be a JSON object")
+		}
+		if _, has := projMap["prefixes"]; has {
+			return errors.New("E_CONFIG_INVALID: project.prefixes is not allowed in schema 2 (use store.classes[].prefixes)")
+		}
+		if _, has := projMap["requirement_prefixes"]; has {
+			return errors.New("E_CONFIG_INVALID: project.requirement_prefixes is not allowed in schema 2 (use store.classes[].prefixes)")
+		}
+		if err := rejectUnknownJSONFields(projMap, "project", map[string]bool{
+			"slug":         true,
+			"id_prefix":    true,
+			"review":       true,
+			"test_reports": true,
+			"compute":      true,
+			"commands":     true,
+		}); err != nil {
+			return err
+		}
+		if v, has := projMap["slug"]; has {
+			if err := checkJSONString(v, "project.slug"); err != nil {
+				return err
+			}
+		}
+		if v, has := projMap["id_prefix"]; has {
+			if err := checkJSONString(v, "project.id_prefix"); err != nil {
+				return err
+			}
+		}
+	}
+
+	storeRaw, hasStore := top["store"]
+	if !hasStore || isJSONNull(storeRaw) {
+		return errors.New("E_CONFIG_INVALID: store is required for schema 2")
+	}
+	var storeMap map[string]json.RawMessage
+	if err := json.Unmarshal(storeRaw, &storeMap); err != nil {
+		return errors.New("E_CONFIG_INVALID: store must be a JSON object")
+	}
+	if err := rejectUnknownJSONFields(storeMap, "store", map[string]bool{
+		"format":  true,
+		"dir":     true,
+		"floors":  true,
+		"classes": true,
+	}); err != nil {
+		return err
+	}
+	if v, has := storeMap["format"]; has {
+		if err := checkJSONString(v, "store.format"); err != nil {
+			return err
+		}
+	}
+	if v, has := storeMap["dir"]; has {
+		if err := checkJSONString(v, "store.dir"); err != nil {
+			return err
+		}
+	}
+	if floorsRaw, has := storeMap["floors"]; has && !isJSONNull(floorsRaw) {
+		var floorsMap map[string]json.RawMessage
+		if err := json.Unmarshal(floorsRaw, &floorsMap); err != nil {
+			return errors.New("E_CONFIG_INVALID: store.floors must be a JSON object")
+		}
+		floorKeys := sortedKeys(floorsMap)
+		for _, k := range floorKeys {
+			var n int
+			if isJSONNull(floorsMap[k]) || json.Unmarshal(floorsMap[k], &n) != nil {
+				return fmt.Errorf("E_CONFIG_INVALID: store.floors.%s must be an integer", k)
+			}
+		}
+	}
+	if classesRaw, has := storeMap["classes"]; has && !isJSONNull(classesRaw) {
+		var classes []json.RawMessage
+		if err := json.Unmarshal(classesRaw, &classes); err != nil {
+			return errors.New("E_CONFIG_INVALID: store.classes must be an array")
+		}
+		for i, clsRaw := range classes {
+			clsPath := fmt.Sprintf("store.classes[%d]", i)
+			if isJSONNull(clsRaw) {
+				return fmt.Errorf("E_CONFIG_INVALID: %s must be a JSON object", clsPath)
+			}
+			var clsMap map[string]json.RawMessage
+			if err := json.Unmarshal(clsRaw, &clsMap); err != nil {
+				return fmt.Errorf("E_CONFIG_INVALID: %s must be a JSON object", clsPath)
+			}
+			if err := rejectUnknownJSONFields(clsMap, clsPath, map[string]bool{
+				"name":           true,
+				"prefixes":       true,
+				"statuses":       true,
+				"dead":           true,
+				"default_status": true,
+				"keys":           true,
+			}); err != nil {
+				return err
+			}
+			if v, ok := clsMap["name"]; ok {
+				if err := checkJSONString(v, clsPath+".name"); err != nil {
+					return err
+				}
+			}
+			if v, ok := clsMap["default_status"]; ok {
+				if err := checkJSONString(v, clsPath+".default_status"); err != nil {
+					return err
+				}
+			}
+			if v, ok := clsMap["prefixes"]; ok {
+				if err := checkJSONStringSlice(v, clsPath+".prefixes"); err != nil {
+					return err
+				}
+			}
+			if v, ok := clsMap["statuses"]; ok {
+				if err := checkJSONStringSlice(v, clsPath+".statuses"); err != nil {
+					return err
+				}
+			}
+			if v, ok := clsMap["dead"]; ok {
+				if err := checkJSONStringSlice(v, clsPath+".dead"); err != nil {
+					return err
+				}
+			}
+			if keysRaw, ok := clsMap["keys"]; ok && !isJSONNull(keysRaw) {
+				var keys []json.RawMessage
+				if err := json.Unmarshal(keysRaw, &keys); err != nil {
+					return fmt.Errorf("E_CONFIG_INVALID: %s.keys must be an array", clsPath)
+				}
+				for j, keyRaw := range keys {
+					keyPath := fmt.Sprintf("%s.keys[%d]", clsPath, j)
+					if isJSONNull(keyRaw) {
+						return fmt.Errorf("E_CONFIG_INVALID: %s must be a JSON object", keyPath)
+					}
+					var keyMap map[string]json.RawMessage
+					if err := json.Unmarshal(keyRaw, &keyMap); err != nil {
+						return fmt.Errorf("E_CONFIG_INVALID: %s must be a JSON object", keyPath)
+					}
+					if err := rejectUnknownJSONFields(keyMap, keyPath, map[string]bool{
+						"name":   true,
+						"type":   true,
+						"values": true,
+					}); err != nil {
+						return err
+					}
+					if v, ok := keyMap["name"]; ok {
+						if err := checkJSONString(v, keyPath+".name"); err != nil {
+							return err
+						}
+					}
+					if v, ok := keyMap["type"]; ok {
+						if err := checkJSONString(v, keyPath+".type"); err != nil {
+							return err
+						}
+					}
+					if v, ok := keyMap["values"]; ok {
+						if err := checkJSONStringSlice(v, keyPath+".values"); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func sortedKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func rejectUnknownJSONFields(m map[string]json.RawMessage, prefix string, allowed map[string]bool) error {
+	for _, k := range sortedKeys(m) {
+		if !allowed[k] {
+			path := k
+			if prefix != "" {
+				path = prefix + "." + k
+			}
+			return fmt.Errorf("E_CONFIG_INVALID: %s: unknown field %q", path, k)
+		}
+	}
+	return nil
+}
+
+func checkJSONString(raw json.RawMessage, path string) error {
+	if isJSONNull(raw) {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return fmt.Errorf("E_CONFIG_INVALID: %s must be a string", path)
+	}
+	return nil
+}
+
+func checkJSONStringSlice(raw json.RawMessage, path string) error {
+	if isJSONNull(raw) {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return fmt.Errorf("E_CONFIG_INVALID: %s must be an array of strings", path)
+	}
+	for i, item := range items {
+		var s string
+		if isJSONNull(item) || json.Unmarshal(item, &s) != nil {
+			return fmt.Errorf("E_CONFIG_INVALID: %s[%d] must be a string", path, i)
+		}
+	}
+	return nil
+}
+
+// covers: AIRA-393
+func validateConfig(config Config) error {
+	switch config.Schema {
+	case 1:
+		if config.Store != nil {
+			return errors.New("E_CONFIG_INVALID: store is not allowed in schema 1")
+		}
+		return validateSchema1Config(config)
+	case 2:
+		return wrapSchema2ConfigError(validateSchema2Config(config))
+	default:
+		return errors.New("E_CONFIG_INVALID: schema: unsupported config schema")
+	}
+}
+
+func validateSchema1Config(config Config) error {
 	if err := domain.ValidateProjectSlug(config.Project.Slug); err != nil {
 		return err
 	}
@@ -554,22 +967,81 @@ func validateConfig(config Config) error {
 			}
 		}
 	}
+	return validateLeaseAndGitConfig(config)
+}
+
+// covers: AIRA-393
+func validateSchema2Config(config Config) error {
+	if err := domain.ValidateProjectSlug(config.Project.Slug); err != nil {
+		return fmt.Errorf("E_CONFIG_INVALID: project.slug %q is invalid", config.Project.Slug)
+	}
+	if _, err := store.LoadReviewPolicy(config.Project.Review); err != nil {
+		detail := strings.TrimPrefix(err.Error(), "E_CONFIG_INVALID: ")
+		return fmt.Errorf("E_CONFIG_INVALID: project.review: %s", detail)
+	}
+	if len(config.Project.Prefixes) > 0 {
+		return errors.New("E_CONFIG_INVALID: project.prefixes is not allowed in schema 2 (use store.classes[].prefixes)")
+	}
+	if len(config.Project.RequirementPrefixes) > 0 {
+		return errors.New("E_CONFIG_INVALID: project.requirement_prefixes is not allowed in schema 2 (use store.classes[].prefixes)")
+	}
+	if config.Project.TestReports.MaxReports < 0 {
+		return errors.New("E_CONFIG_INVALID: project.test_reports.max_reports must be non-negative")
+	}
+	if config.Project.TestReports.MaxAgeDays < 0 {
+		return errors.New("E_CONFIG_INVALID: project.test_reports.max_age_days must be non-negative")
+	}
+	if config.Project.Compute.MaxEvents < 0 {
+		return errors.New("E_CONFIG_INVALID: project.compute.max_events must be non-negative")
+	}
+	if config.Project.Compute.MaxAgeDays < 0 {
+		return errors.New("E_CONFIG_INVALID: project.compute.max_age_days must be non-negative")
+	}
+	if config.Project.Compute.MaxQuotaSnapshots < 0 {
+		return errors.New("E_CONFIG_INVALID: project.compute.max_quota_snapshots must be non-negative")
+	}
+	if config.Store == nil {
+		return errors.New("E_CONFIG_INVALID: store is required for schema 2")
+	}
+	if err := domain.ValidateEntryStoreConfig(*config.Store); err != nil {
+		return err
+	}
+	if config.Project.IDPrefix != "" {
+		idp := config.Project.IDPrefix
+		if len(idp) < 2 || idp != strings.ToUpper(idp) {
+			return fmt.Errorf("E_CONFIG_INVALID: project.id_prefix %q must match ^[A-Z]{2,}$", idp)
+		}
+		for _, r := range idp {
+			if r < 'A' || r > 'Z' {
+				return fmt.Errorf("E_CONFIG_INVALID: project.id_prefix %q must match ^[A-Z]{2,}$", idp)
+			}
+		}
+		for _, prefix := range config.Store.AllPrefixes() {
+			if prefix == idp {
+				return fmt.Errorf("E_CONFIG_INVALID: project.id_prefix %q must not equal declared store prefix %q", idp, prefix)
+			}
+		}
+	}
+	return validateLeaseAndGitConfig(config)
+}
+
+func validateLeaseAndGitConfig(config Config) error {
 	ttlSeconds := config.Lease.TTLSeconds
 	if ttlSeconds == 0 {
 		ttlSeconds = 900
 	}
 	if ttlSeconds <= 0 || ttlSeconds < 60 || ttlSeconds > 86400 {
-		return errors.New("E_CONFIG_INVALID: lease ttl is outside the permitted range")
+		return errors.New("E_CONFIG_INVALID: lease.ttl_seconds is outside the permitted range")
 	}
 	heartbeatSeconds := config.Lease.HeartbeatSeconds
 	if heartbeatSeconds == 0 {
 		heartbeatSeconds = 30
 	}
 	if heartbeatSeconds <= 0 {
-		return errors.New("E_CONFIG_INVALID: heartbeat must be positive")
+		return errors.New("E_CONFIG_INVALID: lease.heartbeat_seconds must be positive")
 	}
 	if heartbeatSeconds >= ttlSeconds {
-		return errors.New("E_CONFIG_INVALID: heartbeat must be shorter than ttl")
+		return errors.New("E_CONFIG_INVALID: lease.heartbeat_seconds must be shorter than lease.ttl_seconds")
 	}
 	if (config.Git.sshTimeoutPresent && config.Git.SSHConnectTimeoutSeconds <= 0) || (!config.Git.sshTimeoutPresent && config.Git.SSHConnectTimeoutSeconds < 0) {
 		return errors.New("E_CONFIG_INVALID: git.ssh_connect_timeout_seconds must be positive when configured")
