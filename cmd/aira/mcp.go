@@ -23,14 +23,16 @@ import (
 // top-level `instructions` string, so it reaches every connected agent's
 // context, including agent types that never call an aira tool. It carries only
 // the rules that protect other sessions and must hold without a help lookup
-// (AIRA-249, cut to these by owner decision 2026-12-12, AIRA-387), then names
+// (AIRA-249, cut to these by owner decision 2026-12-12, AIRA-387; rule 4
+// scoped to schema 1 vs schema 2 in AIRA-397), then names
 // the guide topics that print everything else on demand. A test caps it at
 // 1,536 bytes.
+// covers: AIRA-397
 var mcpServerInstructions = "AIRA rules for every agent here:\n\n" +
 	"1. Run memory-heavy commands (builds, tests, data loads) as `aira confine --name <unique> -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `aira confine -- podman run`.\n" +
 	"2. SIGINT or SIGTERM to a job's supervisor kills its whole tree (no graceful shutdown). Name every job and stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.\n" +
 	"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.\n" +
-	"4. In an `aira init` project, start only tickets `aira ready` reports `ready:true`. To backlog, `aira create <title> --hold` and stop; clear a hold only when the owner says that specific ticket should start.\n" +
+	"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow the project's rules.\n" +
 	"5. `unevaluated` (not established) is not a pass, not zero.\n\n" +
 	"More: `aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
 
