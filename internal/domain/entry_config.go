@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// covers: AIRA-392
+// covers: AIRA-392, AIRA-403
 
 // EntryFormatV1 is the normative format identifier for entry-v1 stores.
 const EntryFormatV1 = "entry-v1"
@@ -101,17 +101,6 @@ func (c EntryClassConfig) KeyByName(name string) (EntryKeyConfig, int, bool) {
 	return EntryKeyConfig{}, -1, false
 }
 
-// OrderedKeyNames returns the class's allowed front-matter keys in canonical
-// order, always starting with "status".
-func (c EntryClassConfig) OrderedKeyNames() []string {
-	names := make([]string, 0, 1+len(c.Keys))
-	names = append(names, "status")
-	for _, k := range c.Keys {
-		names = append(names, k.Name)
-	}
-	return names
-}
-
 // ValidateEntryStoreConfig validates a schema-2 store config per section 3 of
 // the entry-v1 specification. Every refusal returns an E_CONFIG_INVALID error
 // naming the offending field's JSON path (e.g. store.classes[0].keys[0].type).
@@ -185,7 +174,7 @@ func ValidateEntryStoreConfig(cfg EntryStoreConfig) error {
 		hasSupersededBy := false
 		for j, key := range cls.Keys {
 			keyPath := fmt.Sprintf("%s.keys[%d]", clsPath, j)
-			if !isValidEntryKeyName(key.Name) {
+			if !IsValidEntryKeyName(key.Name) {
 				return fmt.Errorf("E_CONFIG_INVALID: %s.name %q must match ^[a-z][a-z0-9_]*$", keyPath, key.Name)
 			}
 			if key.Name == "status" {
@@ -280,6 +269,11 @@ func validateEntryStoreDir(dir string) error {
 	if dir == "." || dir == ".." || strings.HasPrefix(dir, "../") {
 		return fmt.Errorf("E_CONFIG_INVALID: store.dir %q must be a subdirectory inside the repository", dir)
 	}
+	for _, seg := range strings.Split(dir, "/") {
+		if !isValidStoreDirSegment(seg) {
+			return fmt.Errorf("E_CONFIG_INVALID: store.dir %q segment %q must match ^[A-Za-z0-9._-]+$", dir, seg)
+		}
+	}
 	if dir == ".git" || strings.HasPrefix(dir, ".git/") {
 		return fmt.Errorf("E_CONFIG_INVALID: store.dir %q must not be under .git", dir)
 	}
@@ -321,7 +315,9 @@ func isValidEntryPrefix(s string) bool {
 	return true
 }
 
-func isValidEntryKeyName(s string) bool {
+// IsValidEntryKeyName reports whether s matches ^[a-z][a-z0-9_]*$.
+// covers: AIRA-403
+func IsValidEntryKeyName(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
@@ -331,6 +327,19 @@ func isValidEntryKeyName(s string) bool {
 	for i := 1; i < len(s); i++ {
 		b := s[i]
 		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidStoreDirSegment(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
 			return false
 		}
 	}

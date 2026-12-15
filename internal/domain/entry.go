@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 )
 
-// covers: AIRA-392
+// covers: AIRA-392, AIRA-403
 
 // Entry-v1 problem codes (section 2.11).
 const (
@@ -71,11 +71,6 @@ func (e Entry) FieldMap() map[string]string {
 		m[f.Key] = f.Value
 	}
 	return m
-}
-
-// Render returns the canonical byte representation of e under cls (2.12).
-func (e Entry) Render(cls EntryClassConfig) []byte {
-	return RenderEntry(cls, e.FieldMap(), e.Body)
 }
 
 // EntryStoreFile is one directory entry in a store listing handed to
@@ -477,7 +472,7 @@ func ParseEntry(cfg EntryStoreConfig, fileName string, data []byte) Entry {
 	for idx, line := range fmLines {
 		lineNo := idx + 2 // line 1 is opening "---"
 		key, val, hasSep := strings.Cut(line, ": ")
-		if !hasSep || !isValidEntryKeyName(key) || val == "" {
+		if !hasSep || !IsValidEntryKeyName(key) || val == "" {
 			stage2Problems = append(stage2Problems, EntryProblem{
 				Path:    relPath,
 				ID:      idPtr,
@@ -655,22 +650,6 @@ func RenderEntry(cls EntryClassConfig, fields map[string]string, body string) []
 	return buf.Bytes()
 }
 
-// RenderEntryOrdered renders front-matter fields in the exact slice order given.
-func RenderEntryOrdered(fields []EntryField, body string) []byte {
-	var buf bytes.Buffer
-	buf.WriteString("---\n")
-	for _, f := range fields {
-		buf.WriteString(f.Key)
-		buf.WriteString(": ")
-		buf.WriteString(f.Value)
-		buf.WriteByte('\n')
-	}
-	buf.WriteString("---\n")
-	buf.WriteString(body)
-	buf.WriteByte('\n')
-	return buf.Bytes()
-}
-
 // ApplyEntryEdit applies an EntryEditOp to before bytes and validates the
 // resulting entry through stages 1-3 (section 2.12).
 func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op EntryEditOp) EntryEditResult {
@@ -702,7 +681,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 
 	for _, kv := range op.Set {
 		key, val := kv[0], kv[1]
-		if !isValidEntryKeyName(key) || val == "" {
+		if !IsValidEntryKeyName(key) || val == "" {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid set %q=%q: key must match ^[a-z][a-z0-9_]*$ and value must be non-empty", key, val))
 		}
 		if key != "status" {
@@ -720,7 +699,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 	}
 
 	for _, key := range op.Unset {
-		if !isValidEntryKeyName(key) {
+		if !IsValidEntryKeyName(key) {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid key name %q", key))
 		}
 		if key != "status" {
@@ -733,7 +712,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 
 	for _, kv := range op.Append {
 		key, tok := kv[0], kv[1]
-		if !isValidEntryKeyName(key) {
+		if !IsValidEntryKeyName(key) {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid key name %q", key))
 		}
 		if key == "status" {
@@ -768,7 +747,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 
 	for _, kv := range op.Remove {
 		key, tok := kv[0], kv[1]
-		if !isValidEntryKeyName(key) {
+		if !IsValidEntryKeyName(key) {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid key name %q", key))
 		}
 		if key == "status" {
