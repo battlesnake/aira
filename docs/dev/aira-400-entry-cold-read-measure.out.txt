@@ -1,0 +1,15 @@
+# AIRA-400 (W10) entry-v1 cold-read benchmark
+entries: 5644
+body_bytes: 13589732 (13.59 MB)
+total_bytes: 13809268 (13.81 MB)
+seed: 400
+runs_per_command: 5
+
+| Command | Median | First run | Target | Runs (s) |
+|---|---|---|---|---|
+| `aira show BL-123` | 0.052 s | 0.055 s | 0.3 s | 0.055, 0.055, 0.052, 0.048, 0.031 |
+| `aira list prefix:BL --all` | 0.284 s | 0.494 s | 2 s | 0.494, 0.284, 0.321, 0.259, 0.228 |
+| `aira check --store` | 0.238 s | 0.179 s | 2 s | 0.179, 0.224, 0.238, 0.246, 0.271 |
+| `aira list --all --fields class,path,fields,title,body,problems` | 0.584 s | 0.584 s | 2 s | 0.584, 0.551, 0.606, 0.625, 0.510 |
+
+state_and_daemon_artifacts: none (verified after every run)
