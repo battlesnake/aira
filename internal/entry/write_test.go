@@ -19,13 +19,7 @@ import (
 	"aira/internal/gitcontext"
 )
 
-// verifies: AIRA-401
-
-type fakeTTYReader struct {
-	*strings.Reader
-}
-
-func (fakeTTYReader) IsTerminal() bool { return true }
+// verifies: AIRA-401, AIRA-403
 
 func assertNoTempFiles(t *testing.T, dir string) {
 	t.Helper()
@@ -40,26 +34,115 @@ func assertNoTempFiles(t *testing.T, dir string) {
 	}
 }
 
-func TestSanitizeImpliedPrefixRepeatedAndUnicode(t *testing.T) {
-	cases := []struct {
-		raw  string
-		want string
+// verifies: AIRA-403
+func TestContainsImpliedPrefixTokenAndA4NoRewrite(t *testing.T) {
+	tokenCases := []struct {
+		text string
+		want bool
 	}{
-		{"FEE-BL-1", "BL-1"},
-		{"FEE-FEE-BL-1", "BL-1"},
-		{"fee-FEE-BL-1", "BL-1"},
-		{"foo=FEE-BL-1 bar=fee-VR-2", "foo=BL-1 bar=VR-2"},
-		{"ßFEE-BL-1", "ßBL-1"},
-		{"İ-FEE-BL-1", "İ-BL-1"},
+		{"FEE-BL-1", true},
+		{"FEE-FEE-BL-1", true},
+		{"fee-bl-1", true},
+		{"foo=FEE-BL-1 bar=fee-VR-2", true},
+		{"/tmp/FEE-missing.md", true},
+		{"ßFEE-BL-1", true},
+		{"İ-FEE-BL-1", true},
+		{"COFFEE-x", false},
+		{"COFFEE-x:y", false},
+		{"/nonexistent/coffee-notes.md", false},
+		{"BL-683", false},
+		{"FEESPEND-40", false},
 	}
-	for _, tc := range cases {
-		got := sanitizeImpliedPrefix(tc.raw, "FEE")
-		if got != tc.want {
-			t.Errorf("sanitizeImpliedPrefix(%q, FEE) = %q, want %q", tc.raw, got, tc.want)
+	for _, tc := range tokenCases {
+		if got := containsImpliedPrefixToken(tc.text, "FEE"); got != tc.want {
+			t.Errorf("containsImpliedPrefixToken(%q, FEE) = %v, want %v", tc.text, got, tc.want)
 		}
-		if strings.Contains(strings.ToUpper(got), "FEE-") {
-			t.Errorf("sanitizeImpliedPrefix(%q, FEE) still contains FEE-: %q", tc.raw, got)
+	}
+
+	proj := conformanceProject(t)
+	ctx := context.Background()
+
+	// 1. show --fields FEE-BL-1 refuses without leaking FEE-.
+	badFields := Run(ctx, proj, "show", []string{"BL-683", "--fields", "FEE-BL-1"}, nil)
+	if badFields.OK || badFields.Code != "E_SELECTOR_INVALID" || badFields.Exit != 2 {
+		t.Fatalf("show --fields FEE-BL-1: %#v", badFields)
+	}
+	assertNoImpliedPrefixLeak(t, "show --fields FEE-BL-1", badFields)
+
+	// 2. show FEE-FEE-BL-1 refuses without leaking FEE- and without falsely claiming `"BL-1" is not`.
+	dblFee := Run(ctx, proj, "show", []string{"FEE-FEE-BL-1"}, nil)
+	if dblFee.OK || dblFee.Code != "E_ID_INVALID" || dblFee.Exit != 2 {
+		t.Fatalf("show FEE-FEE-BL-1: %#v", dblFee)
+	}
+	assertNoImpliedPrefixLeak(t, "show FEE-FEE-BL-1", dblFee)
+	if strings.Contains(dblFee.Error, `"BL-1" is not`) {
+		t.Fatalf("show FEE-FEE-BL-1 falsely rewrote quoted text: %q", dblFee.Error)
+	}
+
+	// 3. list COFFEE-x:y quotes COFFEE-x truthfully (never rewrites to COFx).
+	coffee := Run(ctx, proj, "list", []string{"COFFEE-x:y"}, nil)
+	if coffee.OK || coffee.Code != "E_SELECTOR_INVALID" || coffee.Exit != 2 {
+		t.Fatalf("list COFFEE-x:y: %#v", coffee)
+	}
+	if strings.Contains(coffee.Error, "COFx") || !strings.Contains(coffee.Error, "COFFEE-x") {
+		t.Fatalf("list COFFEE-x:y error = %q, want truthful COFFEE-x without COFx", coffee.Error)
+	}
+
+	// 4. list prefix:bl and prefix:FEE-BL canonicalise at input edge -> total 4.
+	for _, term := range []string{"prefix:bl", "prefix:FEE-BL", "prefix:fee-bl"} {
+		lr := Run(ctx, proj, "list", []string{term, "--all"}, nil)
+		if !lr.OK || lr.Exit != 0 || lr.Data.(ListData).Total != 4 {
+			t.Fatalf("list %s --all: %#v (want total 4)", term, lr)
 		}
+		assertNoImpliedPrefixLeak(t, "list "+term, lr)
+	}
+
+	// 5. note --body-file /nonexistent/coffee-notes.md preserves coffee-notes.md intact.
+	coffeeNote := Run(ctx, proj, "note", []string{"BL-683", "--body-file", "/nonexistent/coffee-notes.md"}, nil)
+	if coffeeNote.OK || coffeeNote.Code != "E_NOT_FOUND" || coffeeNote.Exit != 2 {
+		t.Fatalf("note coffee-notes.md: %#v", coffeeNote)
+	}
+	if !strings.Contains(coffeeNote.Error, "coffee-notes.md") {
+		t.Fatalf("note coffee-notes.md rewrote filename: %q", coffeeNote.Error)
+	}
+
+	// 6. create FEE-BL canonicalises prefix -> allocates BL-*, zero FEE- leak.
+	crFee := Run(ctx, proj, "create", []string{"FEE-BL", "--body-file", "-"}, strings.NewReader("**Y.**\n"))
+	if !crFee.OK || crFee.Exit != 0 {
+		t.Fatalf("create FEE-BL: %#v", crFee)
+	}
+	assertNoImpliedPrefixLeak(t, "create FEE-BL", crFee)
+	if !strings.HasPrefix(crFee.Data.(EntryWriteData).ID, "BL-") {
+		t.Fatalf("create FEE-BL ID = %q, want BL-*", crFee.Data.(EntryWriteData).ID)
+	}
+
+	// 7. set BL-4657 status=superseded superseded_by=FEE-BL-683 writes bare BL-683, zero FEE- leak.
+	setFee := Run(ctx, proj, "set", []string{"BL-4657", "status=superseded", "superseded_by=FEE-BL-683"}, nil)
+	if !setFee.OK || setFee.Exit != 0 {
+		t.Fatalf("set superseded_by=FEE-BL-683: %#v", setFee)
+	}
+	assertNoImpliedPrefixLeak(t, "set superseded_by=FEE-BL-683", setFee)
+	raw4657, err := os.ReadFile(filepath.Join(proj.Root, "docs", "ledger", "BL-4657.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw4657), "\nsuperseded_by: BL-683\n") {
+		t.Fatalf("BL-4657.md did not canonicalise superseded_by:\n%s", string(raw4657))
+	}
+
+	// 8. create BL status=superseded superseded_by=FEE-BL-683 writes bare BL-683, zero FEE- leak.
+	crFeeSup := Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=FEE-BL-683", "--body-file", "-"}, strings.NewReader("**Fee sup.**\n"))
+	if !crFeeSup.OK || crFeeSup.Exit != 0 {
+		t.Fatalf("create superseded_by=FEE-BL-683: %#v", crFeeSup)
+	}
+	assertNoImpliedPrefixLeak(t, "create superseded_by=FEE-BL-683", crFeeSup)
+	crSupPath := filepath.Join(proj.Root, filepath.FromSlash(crFeeSup.Data.(EntryWriteData).Path))
+	rawCrSup, err := os.ReadFile(crSupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawCrSup), "\nsuperseded_by: BL-683\n") {
+		t.Fatalf("created entry did not canonicalise superseded_by:\n%s", string(rawCrSup))
 	}
 }
 
@@ -119,13 +202,28 @@ func TestCreateBasicCanonicalBytesDefaultsAndValidation(t *testing.T) {
 	}
 	assertNoImpliedPrefixLeak(t, "create missing body file", missingBody)
 
-	// Undeclared prefix (including implied prefix form) -> E_ENTRY_PREFIX (exit 2), no FEE- leak.
-	for _, rawPrefix := range []string{"ZZ", "FEE-BL"} {
+	// Undeclared prefix (including double implied prefix) -> E_ENTRY_PREFIX (exit 2), no FEE- leak.
+	for _, rawPrefix := range []string{"ZZ", "FEE-ZZ", "FEE-FEE-BL"} {
 		badPref := Run(ctx, proj, "create", []string{rawPrefix, "--body-file", "-"}, strings.NewReader("**X.**\n"))
 		if badPref.OK || badPref.Code != domain.CodeEntryPrefix || badPref.Exit != 2 {
 			t.Fatalf("create %s: %#v", rawPrefix, badPref)
 		}
 		assertNoImpliedPrefixLeak(t, "create "+rawPrefix, badPref)
+	}
+
+	// A7: Refused create names store.dir with id=nil (never placeholder <PREFIX>-1.md).
+	badSev := Run(ctx, proj, "create", []string{"BL", "sev=P9", "--body-file", "-"}, strings.NewReader("**X.**\n"))
+	if badSev.OK || badSev.Code != domain.CodeEntryValue || badSev.Exit != 2 {
+		t.Fatalf("create BL sev=P9: %#v", badSev)
+	}
+	badSevProbs := badSev.Data.(EntryProblemsData).Problems
+	if len(badSevProbs) == 0 {
+		t.Fatal("create BL sev=P9 expected non-empty problems")
+	}
+	for _, p := range badSevProbs {
+		if p.ID != nil || p.Path != "docs/ledger" {
+			t.Fatalf("A7 violation on create BL sev=P9: problem=%#v, want id=nil path=docs/ledger", p)
+		}
 	}
 
 	// Invalid body text -> E_ENTRY_TEXT / E_ENTRY_FRAME, writes nothing.
@@ -148,26 +246,36 @@ func TestCreateBasicCanonicalBytesDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("create newline injection: %#v", injectRes)
 	}
 
-	// Stage-4 checks on create: missing target and self-supersession both refused.
+	// Stage-4 checks on create: missing target and self-supersession both refused with id=nil, path=store.dir (A7).
 	badSup := Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=BL-9999", "--body-file", "-"}, strings.NewReader("**Dangling.**\n"))
 	if badSup.OK || badSup.Code != domain.CodeEntrySuperseded || badSup.Exit != 2 {
 		t.Fatalf("create dangling superseded_by: %#v", badSup)
+	}
+	for _, p := range badSup.Data.(EntryProblemsData).Problems {
+		if p.ID != nil || p.Path != "docs/ledger" {
+			t.Fatalf("A7 violation on stage-4 create refusal: %#v", p)
+		}
 	}
 	// Next BL would be BL-4660: self-superseding it must fail stage 4 and write nothing.
 	selfSup := Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=BL-4660", "--body-file", "-"}, strings.NewReader("**Self.**\n"))
 	if selfSup.OK || selfSup.Code != domain.CodeEntrySuperseded || selfSup.Exit != 2 {
 		t.Fatalf("create self superseded_by: %#v", selfSup)
 	}
+	for _, p := range selfSup.Data.(EntryProblemsData).Problems {
+		if p.ID != nil || p.Path != "docs/ledger" {
+			t.Fatalf("A7 violation on self-superseded create refusal: %#v", p)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4660.md")); !os.IsNotExist(err) {
 		t.Fatal("failed create wrote BL-4660.md")
 	}
 
-	// Implied prefix inside superseded_by value must be refused as E_ENTRY_VALUE without leaking FEE-.
-	feeSup := Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=FEE-BL-683", "--body-file", "-"}, strings.NewReader("**Fee sup.**\n"))
-	if feeSup.OK || feeSup.Code != domain.CodeEntryValue || feeSup.Exit != 2 {
-		t.Fatalf("create FEE-BL-683 superseded_by: %#v", feeSup)
+	// Invalid ID carrying implied prefix in superseded_by refused as E_ENTRY_VALUE without leaking FEE-.
+	badFeeSup := Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=FEE-0", "--body-file", "-"}, strings.NewReader("**Fee sup.**\n"))
+	if badFeeSup.OK || badFeeSup.Code != domain.CodeEntryValue || badFeeSup.Exit != 2 {
+		t.Fatalf("create FEE-0 superseded_by: %#v", badFeeSup)
 	}
-	assertNoImpliedPrefixLeak(t, "create FEE-BL-683", feeSup)
+	assertNoImpliedPrefixLeak(t, "create FEE-0", badFeeSup)
 
 	// Missing store.dir -> E_STORE_MISSING (exit 1).
 	missingProj := proj
@@ -754,7 +862,7 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 	}
 	assertNoTempFiles(t, ledger)
 
-	// 3. E_LOCK_TIMEOUT for both entry-alloc.lock and entry-<ID>.lock.
+	// 3. E_LOCK_TIMEOUT on the single store-wide entry-write.lock for all four write verbs (A1).
 	origTimeout := entryLockTimeout
 	entryLockTimeout = 80 * time.Millisecond
 	defer func() { entryLockTimeout = origTimeout }()
@@ -779,37 +887,34 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 		}
 	}
 
-	releaseAlloc := holdFlock("entry-alloc.lock")
-	allocTimeout := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Blocked.**\n"))
-	releaseAlloc()
-	if allocTimeout.OK || allocTimeout.Code != CodeLockTimeout || allocTimeout.Exit != 1 {
-		t.Fatalf("create lock timeout: %#v", allocTimeout)
-	}
-	if _, err := os.Stat(filepath.Join(ledger, "BL-4659.md")); !os.IsNotExist(err) {
-		t.Fatal("create wrote file despite lock timeout")
-	}
-
-	releaseEntry := holdFlock("entry-BL-683.lock")
+	releaseWrite := holdFlock(entryWriteLockName)
+	createTimeout := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Blocked.**\n"))
 	setTimeout := Run(ctx, proj, "set", []string{"BL-683", "sev=P0"}, nil)
 	mvTimeout := Run(ctx, proj, "mv", []string{"BL-683", "done"}, nil)
 	noteTimeout := Run(ctx, proj, "note", []string{"BL-683", "--body-file", "-"}, strings.NewReader("Blocked note.\n"))
-	releaseEntry()
-	for name, r := range map[string]Result{"set": setTimeout, "mv": mvTimeout, "note": noteTimeout} {
+	releaseWrite()
+	for name, r := range map[string]Result{
+		"create": createTimeout,
+		"set":    setTimeout,
+		"mv":     mvTimeout,
+		"note":   noteTimeout,
+	} {
 		if r.OK || r.Code != CodeLockTimeout || r.Exit != 1 {
 			t.Fatalf("%s lock timeout: %#v", name, r)
 		}
 	}
+	if _, err := os.Stat(filepath.Join(ledger, "BL-4659.md")); !os.IsNotExist(err) {
+		t.Fatal("create wrote file despite lock timeout")
+	}
+	lockEntries, err := os.ReadDir(lockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lockEntries) != 1 || lockEntries[0].Name() != entryWriteLockName {
+		t.Fatalf("expected sole lock file %s, got %v", entryWriteLockName, lockEntries)
+	}
 
-	// 4. TTY stdin refusal for both create and note (via fakeTTYReader + /dev/null sanity check).
-	ttyCreate := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, fakeTTYReader{strings.NewReader("**TTY.**\n")})
-	if ttyCreate.OK || ttyCreate.Code != "E_ARGUMENT_INVALID" || ttyCreate.Exit != 2 {
-		t.Fatalf("create TTY stdin: %#v", ttyCreate)
-	}
-	ttyNote := Run(ctx, proj, "note", []string{"BL-683", "--body-file", "-"}, fakeTTYReader{strings.NewReader("TTY note.\n")})
-	if ttyNote.OK || ttyNote.Code != "E_ARGUMENT_INVALID" || ttyNote.Exit != 2 {
-		t.Fatalf("note TTY stdin: %#v", ttyNote)
-	}
-	// /dev/null is a char device but NOT a terminal: should NOT trigger TTY refusal (instead empty -> E_ENTRY_FRAME).
+	// 4. TTY stdin refusal for both create and note (real PTY via /dev/ptmx + /dev/null & pipe sanity checks).
 	if devNull, err := os.Open(os.DevNull); err == nil {
 		defer devNull.Close()
 		if readerIsTerminal(devNull) {
@@ -820,7 +925,14 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 			t.Fatalf("create /dev/null stdin: %#v, want E_ENTRY_FRAME", nullCreate)
 		}
 	}
-	// Real PTY check via /dev/ptmx when available on Linux.
+	if pr, pw, err := os.Pipe(); err == nil {
+		_, _ = pw.WriteString("**Piped body.**\n")
+		_ = pw.Close()
+		defer pr.Close()
+		if readerIsTerminal(pr) {
+			t.Fatal("pipe must not be detected as a terminal")
+		}
+	}
 	if ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0); err == nil {
 		defer ptmx.Close()
 		if !readerIsTerminal(ptmx) {
@@ -830,5 +942,320 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 		if ptyCreate.OK || ptyCreate.Code != "E_ARGUMENT_INVALID" || ptyCreate.Exit != 2 {
 			t.Fatalf("create real PTY stdin: %#v", ptyCreate)
 		}
+		ptyNote := Run(ctx, proj, "note", []string{"BL-683", "--body-file", "-"}, ptmx)
+		if ptyNote.OK || ptyNote.Code != "E_ARGUMENT_INVALID" || ptyNote.Exit != 2 {
+			t.Fatalf("note real PTY stdin: %#v", ptyNote)
+		}
 	}
+}
+
+// verifies: AIRA-403
+func TestConcurrentWritesAddNoStage4Problem(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+
+	const rounds = 25
+	for i := 0; i < rounds; i++ {
+		// Race 1: `set BL-4657 status=superseded superseded_by=FEESPEND-40` vs `mv FEESPEND-40 dropped`.
+		runGitTest(t, proj.Root, "checkout", "-q", "--", "docs/ledger")
+		runGitTest(t, proj.Root, "clean", "-qfd", "docs/ledger")
+
+		var wg sync.WaitGroup
+		var r1, r2 Result
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			r1 = Run(ctx, proj, "set", []string{"BL-4657", "status=superseded", "superseded_by=FEESPEND-40"}, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			r2 = Run(ctx, proj, "mv", []string{"FEESPEND-40", "dropped"}, nil)
+		}()
+		close(start)
+		wg.Wait()
+
+		if r1.OK && r2.OK {
+			t.Fatalf("round %d (set vs mv): both succeeded, breaking stage-4 invariant", i)
+		}
+		if !r1.OK && !r2.OK {
+			t.Fatalf("round %d (set vs mv): both failed: r1=%#v r2=%#v", i, r1, r2)
+		}
+		chk1 := Run(ctx, proj, "check", []string{"--store"}, nil)
+		if !chk1.OK || chk1.Exit != 0 || chk1.Code != "PASS" {
+			t.Fatalf("round %d (set vs mv): check --store failed: %#v", i, chk1)
+		}
+
+		// Race 2: `create BL status=superseded superseded_by=BL-4657` vs `mv BL-4657 dropped`.
+		runGitTest(t, proj.Root, "checkout", "-q", "--", "docs/ledger")
+		runGitTest(t, proj.Root, "clean", "-qfd", "docs/ledger")
+
+		var c1, m1 Result
+		start2 := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start2
+			c1 = Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=BL-4657", "--body-file", "-"}, strings.NewReader("**X.**\n"))
+		}()
+		go func() {
+			defer wg.Done()
+			<-start2
+			m1 = Run(ctx, proj, "mv", []string{"BL-4657", "dropped"}, nil)
+		}()
+		close(start2)
+		wg.Wait()
+
+		if c1.OK && m1.OK {
+			t.Fatalf("round %d (create vs mv): both succeeded, breaking stage-4 invariant", i)
+		}
+		if !c1.OK && !m1.OK {
+			t.Fatalf("round %d (create vs mv): both failed: c1=%#v m1=%#v", i, c1, m1)
+		}
+		chk2 := Run(ctx, proj, "check", []string{"--store"}, nil)
+		if !chk2.OK || chk2.Exit != 0 || chk2.Code != "PASS" {
+			t.Fatalf("round %d (create vs mv): check --store failed: %#v", i, chk2)
+		}
+	}
+
+	// Verify entry-write.lock is the sole lock file created.
+	runGitTest(t, proj.Root, "checkout", "-q", "--", "docs/ledger")
+	runGitTest(t, proj.Root, "clean", "-qfd", "docs/ledger")
+	_ = Run(ctx, proj, "set", []string{"BL-99999", "status=done"}, nil)
+	lockDir := filepath.Join(proj.CommonDir, "aira", "locks")
+	entries, err := os.ReadDir(lockDir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", lockDir, err)
+	}
+	if len(entries) != 1 || entries[0].Name() != entryWriteLockName {
+		names := make([]string, len(entries))
+		for i, de := range entries {
+			names[i] = de.Name()
+		}
+		t.Fatalf("lock files = %v, want [%s]", names, entryWriteLockName)
+	}
+}
+
+// verifies: AIRA-403
+func TestSetRepeatedKeysAndUnsetAbsentKey(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+	bl683Path := filepath.Join(proj.Root, "docs", "ledger", "BL-683.md")
+	orig, err := os.ReadFile(bl683Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeated key=val -> E_ENTRY_KEY (exit 2), file untouched.
+	rep := Run(ctx, proj, "set", []string{"BL-683", "sev=P2", "sev=P3"}, nil)
+	if rep.OK || rep.Code != domain.CodeEntryKey || rep.Exit != 2 {
+		t.Fatalf("set repeated sev: %#v", rep)
+	}
+	got, _ := os.ReadFile(bl683Path)
+	if !bytes.Equal(orig, got) {
+		t.Fatal("refused repeated set modified file")
+	}
+
+	// Repeated --unset and mixed set+--unset -> E_ENTRY_KEY (exit 2).
+	repUnset := Run(ctx, proj, "set", []string{"BL-683", "--unset", "sev", "--unset", "sev"}, nil)
+	if repUnset.OK || repUnset.Code != domain.CodeEntryKey || repUnset.Exit != 2 {
+		t.Fatalf("set repeated --unset: %#v", repUnset)
+	}
+	mixed := Run(ctx, proj, "set", []string{"BL-683", "sev=P2", "--unset", "sev"}, nil)
+	if mixed.OK || mixed.Code != domain.CodeEntryKey || mixed.Exit != 2 {
+		t.Fatalf("set mixed sev and --unset sev: %#v", mixed)
+	}
+
+	// Unset present key succeeds; second unset of now-absent key -> E_NOT_FOUND (exit 2).
+	firstUnset := Run(ctx, proj, "set", []string{"BL-683", "--unset", "sev"}, nil)
+	if !firstUnset.OK || firstUnset.Exit != 0 {
+		t.Fatalf("first --unset sev: %#v", firstUnset)
+	}
+	absentUnset := Run(ctx, proj, "set", []string{"BL-683", "--unset", "sev"}, nil)
+	if absentUnset.OK || absentUnset.Code != "E_NOT_FOUND" || absentUnset.Exit != 2 {
+		t.Fatalf("second --unset sev (absent): %#v, want E_NOT_FOUND exit 2", absentUnset)
+	}
+
+	// Unset of an undeclared key stays E_ENTRY_KEY (not E_NOT_FOUND).
+	badUnset := Run(ctx, proj, "set", []string{"BL-683", "--unset", "unknown_key"}, nil)
+	if badUnset.OK || badUnset.Code != domain.CodeEntryKey || badUnset.Exit != 2 {
+		t.Fatalf("--unset unknown_key: %#v, want E_ENTRY_KEY exit 2", badUnset)
+	}
+
+	// Multiple list appends on the same key remain allowed.
+	multiAppend := Run(ctx, proj, "set", []string{"UX-112", "implemented_by+=a.py", "implemented_by+=b.py"}, nil)
+	if !multiAppend.OK || multiAppend.Exit != 0 {
+		t.Fatalf("multiple list appends: %#v", multiAppend)
+	}
+}
+
+// verifies: AIRA-403
+func TestEnsureStoreDirRefusesSymlinkComponents(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: final component docs/ledger is a symlink to docs/ledger-real.
+	proj1 := conformanceProject(t)
+	ledger1 := filepath.Join(proj1.Root, "docs", "ledger")
+	real1 := filepath.Join(proj1.Root, "docs", "ledger-real")
+	if err := os.Rename(ledger1, real1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("ledger-real", ledger1); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		verb string
+		args []string
+	}{
+		{"check", []string{"--store"}},
+		{"show", []string{"BL-683"}},
+		{"list", []string{"--all"}},
+		{"refs", []string{"BL-683"}},
+		{"create", []string{"BL", "--body-file", "-"}},
+		{"set", []string{"BL-683", "sev=P2"}},
+		{"mv", []string{"BL-683", "done"}},
+		{"note", []string{"BL-683", "--body-file", "-"}},
+	} {
+		r := Run(ctx, proj1, tc.verb, tc.args, strings.NewReader("**X.**\n"))
+		if r.OK || r.Code != CodeStoreMissing || r.Exit != 1 {
+			t.Fatalf("symlink leaf %s: %#v, want E_STORE_MISSING exit 1", tc.verb, r)
+		}
+		if !strings.Contains(r.Error, "docs/ledger") {
+			t.Fatalf("symlink leaf %s error %q should name docs/ledger", tc.verb, r.Error)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(real1, "BL-4658.md")); !os.IsNotExist(err) {
+		t.Fatal("create wrote through symlinked store.dir into ledger-real")
+	}
+
+	// Case 2: intermediate component docs is a symlink to docs-real.
+	proj2 := conformanceProject(t)
+	docs2 := filepath.Join(proj2.Root, "docs")
+	docsReal2 := filepath.Join(proj2.Root, "docs-real")
+	if err := os.Rename(docs2, docsReal2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("docs-real", docs2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := Run(ctx, proj2, "check", []string{"--store"}, nil)
+	if r2.OK || r2.Code != CodeStoreMissing || r2.Exit != 1 || !strings.Contains(r2.Error, `"docs"`) {
+		t.Fatalf("symlink parent check: %#v, want E_STORE_MISSING naming docs", r2)
+	}
+	cr2 := Run(ctx, proj2, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**X.**\n"))
+	if cr2.OK || cr2.Code != CodeStoreMissing || cr2.Exit != 1 || !strings.Contains(cr2.Error, `"docs"`) {
+		t.Fatalf("symlink parent create: %#v, want E_STORE_MISSING naming docs", cr2)
+	}
+	if _, err := os.Stat(filepath.Join(docsReal2, "ledger", "BL-4658.md")); !os.IsNotExist(err) {
+		t.Fatal("create wrote through symlinked parent component")
+	}
+}
+
+// verifies: AIRA-403
+func TestGitTimeoutAndNoLazyFetchShim(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("lookpath git: %v", err)
+	}
+
+	t.Run("O6_assert_GIT_NO_LAZY_FETCH_on_every_git_call", func(t *testing.T) {
+		proj := conformanceProject(t)
+		ctx := context.Background()
+
+		shimDir := t.TempDir()
+		logPath := filepath.Join(t.TempDir(), "git-calls.log")
+		script := fmt.Sprintf(`#!/bin/sh
+printf 'GIT_NO_LAZY_FETCH=%%s ARGS=%%s\n' "${GIT_NO_LAZY_FETCH:-<unset>}" "$*" >> %q
+if [ "${GIT_NO_LAZY_FETCH:-}" != "1" ]; then
+  echo "missing GIT_NO_LAZY_FETCH=1" >&2
+  exit 99
+fi
+exec %q "$@"
+`, logPath, realGit)
+		shimPath := filepath.Join(shimDir, "git")
+		if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		refsRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+		if !refsRes.OK || refsRes.Exit != 0 {
+			t.Fatalf("refs under git shim: %#v", refsRes)
+		}
+		createRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Shim.**\n"))
+		if !createRes.OK || createRes.Exit != 0 {
+			t.Fatalf("create under git shim: %#v", createRes)
+		}
+
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read shim log: %v", err)
+		}
+		lines := splitNonEmptyLines(string(logBytes))
+		if len(lines) < 5 {
+			t.Fatalf("expected at least 5 git calls (grep, log, rev-parse, worktree, history log), got %d:\n%s", len(lines), string(logBytes))
+		}
+		wantSubcmds := []string{"grep", "log", "rev-parse", "worktree", "--full-history"}
+		for _, want := range wantSubcmds {
+			if !strings.Contains(string(logBytes), want) {
+				t.Errorf("shim log missing expected git invocation %q:\n%s", want, string(logBytes))
+			}
+		}
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "GIT_NO_LAZY_FETCH=1 ") {
+				t.Errorf("git call missing GIT_NO_LAZY_FETCH=1: %s", line)
+			}
+		}
+	})
+
+	t.Run("O5_hanging_git_refused_within_timeout", func(t *testing.T) {
+		proj := conformanceProject(t)
+		ctx := context.Background()
+
+		origTimeout := gitCallTimeout
+		gitCallTimeout = 150 * time.Millisecond
+		defer func() { gitCallTimeout = origTimeout }()
+
+		shimDir := t.TempDir()
+		script := "#!/bin/sh\nsleep 30\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		start := time.Now()
+		refsRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+		elapsedRefs := time.Since(start)
+		if refsRes.OK || refsRes.Code != "E_GIT_SCAN" || refsRes.Exit != 4 {
+			t.Fatalf("refs on hung git: %#v, want E_GIT_SCAN exit 4", refsRes)
+		}
+		if elapsedRefs > 3*time.Second {
+			t.Fatalf("refs hung for %s, expected fast timeout near 150ms", elapsedRefs)
+		}
+
+		start2 := time.Now()
+		createRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Hung.**\n"))
+		elapsedCreate := time.Since(start2)
+		if createRes.OK || createRes.Code != CodeAllocationUnsafe || createRes.Exit != 1 {
+			t.Fatalf("create on hung git: %#v, want E_ALLOCATION_UNSAFE exit 1", createRes)
+		}
+		if elapsedCreate > 3*time.Second {
+			t.Fatalf("create hung for %s, expected fast timeout near 150ms", elapsedCreate)
+		}
+
+		// Verify entry-write.lock was released after timeout so another write can acquire it immediately.
+		lockPath := filepath.Join(proj.CommonDir, "aira", "locks", entryWriteLockName)
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatalf("entry-write.lock still held after hung git timeout: %v", err)
+		}
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	})
 }

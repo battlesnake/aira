@@ -11,20 +11,20 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf8"
 	"unsafe"
 
 	"aira/internal/codes"
 	"aira/internal/domain"
 )
 
-// covers: AIRA-401
+// covers: AIRA-401, AIRA-403
+
+const entryWriteLockName = "entry-write.lock"
 
 const (
 	// CodeEntryInvalid is returned (exit 1) when an edit targets an existing
@@ -144,9 +144,6 @@ func readerIsTerminal(r io.Reader) bool {
 	if r == nil {
 		return false
 	}
-	if known, ok := r.(interface{ IsTerminal() bool }); ok {
-		return known.IsTerminal()
-	}
 	file, ok := r.(*os.File)
 	if !ok {
 		return false
@@ -180,28 +177,26 @@ func readBodyFile(bodyFile string, stdin io.Reader, idPrefix string) (string, *R
 	}
 	raw, err := os.ReadFile(bodyFile)
 	if err != nil {
-		cleanPath := sanitizeImpliedPrefix(bodyFile, idPrefix)
 		if errors.Is(err, os.ErrNotExist) {
-			res := errorResult("E_NOT_FOUND", fmt.Sprintf("E_NOT_FOUND: body file %q does not exist", cleanPath))
+			if containsImpliedPrefixToken(bodyFile, idPrefix) {
+				res := errorResult("E_NOT_FOUND", "E_NOT_FOUND: --body-file path does not exist")
+				return "", &res
+			}
+			res := errorResult("E_NOT_FOUND", fmt.Sprintf("E_NOT_FOUND: body file %q does not exist", bodyFile))
 			return "", &res
 		}
-		res := errorResult("E_ARGUMENT_INVALID", fmt.Sprintf("E_ARGUMENT_INVALID: cannot read body file %q: %v", cleanPath, sanitizeImpliedPrefix(err.Error(), idPrefix)))
+		if containsImpliedPrefixToken(bodyFile, idPrefix) || containsImpliedPrefixToken(err.Error(), idPrefix) {
+			res := errorResult("E_ARGUMENT_INVALID", "E_ARGUMENT_INVALID: cannot read --body-file")
+			return "", &res
+		}
+		res := errorResult("E_ARGUMENT_INVALID", fmt.Sprintf("E_ARGUMENT_INVALID: cannot read body file %q: %v", bodyFile, err))
 		return "", &res
 	}
 	return string(raw), nil
 }
 
-func sanitizeProblems(problems []domain.EntryProblem, idPrefix string) []domain.EntryProblem {
-	out := make([]domain.EntryProblem, len(problems))
-	for i, p := range problems {
-		p.Message = sanitizeImpliedPrefix(p.Message, idPrefix)
-		out[i] = p
-	}
-	return out
-}
-
 func problemsErrorResult(code string, problems []domain.EntryProblem, idPrefix string) Result {
-	clean := sanitizeProblems(problems, idPrefix)
+	clean := redactImpliedPrefixProblems(problems, idPrefix)
 	if code == "" && len(clean) > 0 {
 		code = clean[0].Code
 	}
@@ -218,40 +213,16 @@ func problemsErrorResult(code string, problems []domain.EntryProblem, idPrefix s
 	}
 }
 
-func isValidKeyName(s string) bool {
-	if len(s) == 0 || s[0] < 'a' || s[0] > 'z' {
-		return false
+// createProblemsResult normalises every problem in a refused create so it names
+// store.dir with id=nil and never leaks a placeholder or unrelated entry path (A7).
+func createProblemsResult(storeDir, code string, problems []domain.EntryProblem, idPrefix string) Result {
+	normalized := make([]domain.EntryProblem, len(problems))
+	for i, p := range problems {
+		p.Path = storeDir
+		p.ID = nil
+		normalized[i] = p
 	}
-	for i := 1; i < len(s); i++ {
-		b := s[i]
-		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
-			return false
-		}
-	}
-	return true
-}
-
-func validateCreateFieldValueText(val string) (code, msg string) {
-	if !utf8.ValidString(val) {
-		return domain.CodeEntryText, "value is not valid UTF-8"
-	}
-	for _, r := range val {
-		switch r {
-		case 0x0000:
-			return domain.CodeEntryText, "value must not contain NUL (U+0000)"
-		case '\r':
-			return domain.CodeEntryText, "value must not contain carriage return (U+000D)"
-		case 0x0085:
-			return domain.CodeEntryText, "value must not contain NEL (U+0085)"
-		case 0x2028:
-			return domain.CodeEntryText, "value must not contain LINE SEPARATOR (U+2028)"
-		case 0x2029:
-			return domain.CodeEntryText, "value must not contain PARAGRAPH SEPARATOR (U+2029)"
-		case '\n':
-			return domain.CodeEntryValue, "value must not contain newline"
-		}
-	}
-	return "", ""
+	return problemsErrorResult(code, normalized, idPrefix)
 }
 
 func syncDir(dir string) {
@@ -274,7 +245,10 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 		if strings.HasPrefix(arg, "-") {
 			name, val, hasVal := splitOption(arg)
 			if name != "--body-file" {
-				return selectorError("create", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("create", "unknown option")
+				}
+				return selectorError("create", fmt.Sprintf("unknown option %q", name))
 			}
 			if seenBodyFile {
 				return selectorError("create", "option --body-file may occur once")
@@ -304,62 +278,45 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 	}
 
 	rawPrefix := strings.TrimSpace(positionals[0])
-	cls, ok := project.Store.ClassForPrefix(rawPrefix)
-	if !ok {
-		cleanPrefix := sanitizeImpliedPrefix(rawPrefix, project.IDPrefix)
-		return errorResult(domain.CodeEntryPrefix, fmt.Sprintf("%s: prefix %q is not declared in any class", domain.CodeEntryPrefix, cleanPrefix))
+	prefix, canonOK := canonicalizeInputPrefix(rawPrefix, project.IDPrefix)
+	cls, ok := project.Store.ClassForPrefix(prefix)
+	if !canonOK || !ok {
+		if containsImpliedPrefixToken(rawPrefix, project.IDPrefix) {
+			return errorResult(domain.CodeEntryPrefix, fmt.Sprintf("%s: prefix argument is not declared in any class", domain.CodeEntryPrefix))
+		}
+		return errorResult(domain.CodeEntryPrefix, fmt.Sprintf("%s: prefix %q is not declared in any class", domain.CodeEntryPrefix, rawPrefix))
 	}
-	prefix := rawPrefix
 
 	// Parse key=value arguments before reading stdin or acquiring any lock.
-	fields := make(map[string]string, len(positionals))
+	seenKeys := make(map[string]bool, len(positionals))
+	setPairs := make([][2]string, 0, len(positionals))
 	for _, arg := range positionals[1:] {
 		key, val, hasEq := strings.Cut(arg, "=")
 		if !hasEq || key == "" || strings.HasSuffix(key, "+") || strings.HasSuffix(key, "-") {
-			return selectorError("create", fmt.Sprintf("malformed field argument %q (expected key=value)", sanitizeImpliedPrefix(arg, project.IDPrefix)))
-		}
-		if !isValidKeyName(key) || val == "" {
-			prob := domain.EntryProblem{
-				Path:    project.Store.Dir,
-				ID:      nil,
-				Code:    domain.CodeEntryLine,
-				Message: fmt.Sprintf("invalid field %q=%q: key must match ^[a-z][a-z0-9_]*$ and value must be non-empty", key, val),
+			if containsImpliedPrefixToken(arg, project.IDPrefix) {
+				return selectorError("create", "malformed field argument (expected key=value)")
 			}
-			return problemsErrorResult(domain.CodeEntryLine, []domain.EntryProblem{prob}, project.IDPrefix)
+			return selectorError("create", fmt.Sprintf("malformed field argument %q (expected key=value)", arg))
 		}
-		if key != "status" {
-			if _, _, allowed := cls.KeyByName(key); !allowed {
-				prob := domain.EntryProblem{
-					Path:    project.Store.Dir,
-					ID:      nil,
-					Code:    domain.CodeEntryKey,
-					Message: fmt.Sprintf("key %q is not allowed for class %q", key, cls.Name),
-				}
-				return problemsErrorResult(domain.CodeEntryKey, []domain.EntryProblem{prob}, project.IDPrefix)
-			}
-		}
-		if _, dup := fields[key]; dup {
+		if seenKeys[key] {
 			prob := domain.EntryProblem{
 				Path:    project.Store.Dir,
 				ID:      nil,
 				Code:    domain.CodeEntryKey,
 				Message: fmt.Sprintf("duplicate key %q", key),
 			}
-			return problemsErrorResult(domain.CodeEntryKey, []domain.EntryProblem{prob}, project.IDPrefix)
+			return createProblemsResult(project.Store.Dir, domain.CodeEntryKey, []domain.EntryProblem{prob}, project.IDPrefix)
 		}
-		if errCode, errMsg := validateCreateFieldValueText(val); errCode != "" {
-			prob := domain.EntryProblem{
-				Path:    project.Store.Dir,
-				ID:      nil,
-				Code:    errCode,
-				Message: fmt.Sprintf("key %q: %s", key, errMsg),
+		seenKeys[key] = true
+		if keyCfg, _, allowed := cls.KeyByName(key); allowed && keyCfg.Type == "id" {
+			if canon, ok := canonicalizeInputID(val, project.IDPrefix); ok {
+				val = canon
 			}
-			return problemsErrorResult(errCode, []domain.EntryProblem{prob}, project.IDPrefix)
 		}
-		fields[key] = val
+		setPairs = append(setPairs, [2]string{key, val})
 	}
 
-	if _, hasStatus := fields["status"]; !hasStatus {
+	if !seenKeys["status"] {
 		if cls.DefaultStatus == "" {
 			prob := domain.EntryProblem{
 				Path:    project.Store.Dir,
@@ -367,13 +324,30 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 				Code:    domain.CodeEntryStatus,
 				Message: fmt.Sprintf("missing required key \"status\" for class %q (no default_status configured); allowed statuses: %s", cls.Name, strings.Join(cls.Statuses, ", ")),
 			}
-			return problemsErrorResult(domain.CodeEntryStatus, []domain.EntryProblem{prob}, project.IDPrefix)
+			return createProblemsResult(project.Store.Dir, domain.CodeEntryStatus, []domain.EntryProblem{prob}, project.IDPrefix)
 		}
-		fields["status"] = cls.DefaultStatus
+		setPairs = append(setPairs, [2]string{"status", cls.DefaultStatus})
 	}
 
-	// Read and normalise body text BEFORE acquiring entry-alloc.lock so a slow
-	// stdin pipe never holds the repository-wide allocation lock.
+	// Pre-validate fields through domain.ApplyEntryEdit BEFORE reading stdin
+	// or acquiring entry-write.lock so bad keys/values fail fast without
+	// duplicating key-syntax or text-validation rules.
+	seedStatus := "queued"
+	if len(cls.Statuses) > 0 {
+		seedStatus = cls.Statuses[0]
+	}
+	preCheck := domain.ApplyEntryEdit(
+		project.Store,
+		prefix+"-1.md",
+		[]byte("---\nstatus: "+seedStatus+"\n---\nX.\n"),
+		domain.EntryEditOp{Set: setPairs},
+	)
+	if preCheck.ErrorCode != "" {
+		return createProblemsResult(project.Store.Dir, preCheck.ErrorCode, preCheck.Problems, project.IDPrefix)
+	}
+
+	// Read and normalise body text BEFORE acquiring entry-write.lock so a slow
+	// stdin pipe never holds the store-wide write lock.
 	rawBody, failRes := readBodyFile(bodyFile, stdin, project.IDPrefix)
 	if failRes != nil {
 		return *failRes
@@ -386,32 +360,36 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 			Code:    normCode,
 			Message: normMsg,
 		}
-		return problemsErrorResult(normCode, []domain.EntryProblem{prob}, project.IDPrefix)
+		return createProblemsResult(project.Store.Dir, normCode, []domain.EntryProblem{prob}, project.IDPrefix)
 	}
 
-	// Pre-check stages 1-3 with a placeholder canonical filename so bad values
-	// fail fast without taking the allocation lock.
-	content := domain.RenderEntry(cls, fields, body)
-	preCheck := domain.ParseEntry(project.Store, prefix+"-1.md", content)
-	if len(preCheck.Problems) > 0 {
-		return problemsErrorResult(preCheck.Problems[0].Code, preCheck.Problems, project.IDPrefix)
+	// Render canonical bytes and verify stages 1-3 with the real body.
+	rendered := domain.ApplyEntryEdit(
+		project.Store,
+		prefix+"-1.md",
+		[]byte("---\nstatus: "+seedStatus+"\n---\n"+body+"\n"),
+		domain.EntryEditOp{Set: setPairs},
+	)
+	if rendered.ErrorCode != "" {
+		return createProblemsResult(project.Store.Dir, rendered.ErrorCode, rendered.Problems, project.IDPrefix)
 	}
+	content := rendered.After
 
-	// Acquire exclusive repository-wide allocation lock.
-	release, lockErr := acquireEntryLock(ctx, project.CommonDir, "entry-alloc.lock")
+	// Acquire the single store-wide exclusive write lock (A1).
+	release, lockErr := acquireEntryLock(ctx, project.CommonDir, entryWriteLockName)
 	if lockErr != nil {
 		return *lockErr
 	}
 	defer release()
 
-	// Step 1: refuse shallow repositories (fail closed).
-	if failRes := checkNotShallowRepo(ctx, project.Root); failRes != nil {
+	// Verify current worktree's store.dir exists and has no symlink component (A3).
+	storeDir, failRes := ensureStoreDir(project)
+	if failRes != nil {
 		return *failRes
 	}
 
-	// Verify current worktree's store.dir exists.
-	storeDir, failRes := ensureStoreDir(project)
-	if failRes != nil {
+	// Step 1: refuse shallow repositories (fail closed).
+	if failRes := checkNotShallowRepo(ctx, project.Root); failRes != nil {
 		return *failRes
 	}
 
@@ -431,16 +409,15 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 	relPath := path.Join(project.Store.Dir, fileName)
 	targetPath := filepath.Join(storeDir, fileName)
 
-	// Re-parse with the real allocated ID and evaluate stage 4 against the live
-	// store before writing anything.
-	parsed := domain.ParseEntry(project.Store, fileName, content)
-	if len(parsed.Problems) > 0 {
-		return problemsErrorResult(parsed.Problems[0].Code, parsed.Problems, project.IDPrefix)
+	// Under entry-write.lock, read the store listing once and compute stage-4
+	// problems before vs after adding the new entry via the single store
+	// validator (A1). Refuse with store.dir / id=nil on any new problem (A7).
+	storeFiles, failRes := readStoreFiles(ctx, project)
+	if failRes != nil {
+		return *failRes
 	}
-	if targetID, hasTarget := parsed.FieldValue("superseded_by"); hasTarget {
-		if prob, failed := checkStage4Target(project, storeDir, parsed, targetID); failed {
-			return problemsErrorResult(prob.Code, []domain.EntryProblem{prob}, project.IDPrefix)
-		}
+	if newProbs := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, nil, content, true, false); len(newProbs) > 0 {
+		return createProblemsResult(project.Store.Dir, newProbs[0].Code, newProbs, project.IDPrefix)
 	}
 
 	// Step 3: write to a dot-temp file in store.dir, fsync, link(2) to target,
@@ -797,7 +774,10 @@ func runSet(ctx context.Context, project Project, args []string) Result {
 		if strings.HasPrefix(arg, "-") {
 			name, val, hasVal := splitOption(arg)
 			if name != "--unset" {
-				return selectorError("set", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("set", "unknown option")
+				}
+				return selectorError("set", fmt.Sprintf("unknown option %q", name))
 			}
 			if !hasVal {
 				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
@@ -829,26 +809,71 @@ func runSet(ctx context.Context, project Project, args []string) Result {
 		return selectorError("set", "set requires at least one edit (key=value, key+=token, key-=token) or --unset <key>")
 	}
 
-	op := domain.EntryEditOp{Unset: unsets}
+	prefix, _, _, _ := domain.ParseEntryID(id)
+	cls, hasCls := project.Store.ClassForPrefix(prefix)
+	relPath := path.Join(project.Store.Dir, id+".md")
+
+	op := domain.EntryEditOp{}
+	seenSet := make(map[string]bool, len(editArgs))
+	seenUnset := make(map[string]bool, len(unsets))
+	for _, key := range unsets {
+		if seenUnset[key] {
+			prob := domain.EntryProblem{
+				Path:    relPath,
+				ID:      &id,
+				Code:    domain.CodeEntryKey,
+				Message: fmt.Sprintf("duplicate key %q", key),
+			}
+			return problemsErrorResult(domain.CodeEntryKey, []domain.EntryProblem{prob}, project.IDPrefix)
+		}
+		seenUnset[key] = true
+		op.Unset = append(op.Unset, key)
+	}
 	for _, raw := range editArgs {
 		lhs, rhs, hasEq := strings.Cut(raw, "=")
 		if !hasEq || lhs == "" {
-			return selectorError("set", fmt.Sprintf("malformed edit %q (expected key=value, key+=token, or key-=token)", sanitizeImpliedPrefix(raw, project.IDPrefix)))
+			if containsImpliedPrefixToken(raw, project.IDPrefix) {
+				return selectorError("set", "malformed edit (expected key=value, key+=token, or key-=token)")
+			}
+			return selectorError("set", fmt.Sprintf("malformed edit %q (expected key=value, key+=token, or key-=token)", raw))
 		}
 		switch {
 		case strings.HasSuffix(lhs, "+"):
 			key := lhs[:len(lhs)-1]
 			if key == "" {
-				return selectorError("set", fmt.Sprintf("malformed edit %q (missing key name)", sanitizeImpliedPrefix(raw, project.IDPrefix)))
+				if containsImpliedPrefixToken(raw, project.IDPrefix) {
+					return selectorError("set", "malformed edit (missing key name)")
+				}
+				return selectorError("set", fmt.Sprintf("malformed edit %q (missing key name)", raw))
 			}
 			op.Append = append(op.Append, [2]string{key, rhs})
 		case strings.HasSuffix(lhs, "-"):
 			key := lhs[:len(lhs)-1]
 			if key == "" {
-				return selectorError("set", fmt.Sprintf("malformed edit %q (missing key name)", sanitizeImpliedPrefix(raw, project.IDPrefix)))
+				if containsImpliedPrefixToken(raw, project.IDPrefix) {
+					return selectorError("set", "malformed edit (missing key name)")
+				}
+				return selectorError("set", fmt.Sprintf("malformed edit %q (missing key name)", raw))
 			}
 			op.Remove = append(op.Remove, [2]string{key, rhs})
 		default:
+			if seenSet[lhs] || seenUnset[lhs] {
+				prob := domain.EntryProblem{
+					Path:    relPath,
+					ID:      &id,
+					Code:    domain.CodeEntryKey,
+					Message: fmt.Sprintf("duplicate key %q", lhs),
+				}
+				return problemsErrorResult(domain.CodeEntryKey, []domain.EntryProblem{prob}, project.IDPrefix)
+			}
+			seenSet[lhs] = true
+			if hasCls {
+				if keyCfg, _, ok := cls.KeyByName(lhs); ok && keyCfg.Type == "id" {
+					if canon, ok := canonicalizeInputID(rhs, project.IDPrefix); ok {
+						rhs = canon
+					}
+				}
+			}
 			op.Set = append(op.Set, [2]string{lhs, rhs})
 		}
 	}
@@ -863,7 +888,10 @@ func runMv(ctx context.Context, project Project, args []string) Result {
 	for _, arg := range args {
 		if strings.HasPrefix(arg, "-") {
 			name, _, _ := splitOption(arg)
-			return selectorError("mv", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+			if containsImpliedPrefixToken(name, project.IDPrefix) {
+				return selectorError("mv", "unknown option")
+			}
+			return selectorError("mv", fmt.Sprintf("unknown option %q", name))
 		}
 		positionals = append(positionals, arg)
 	}
@@ -893,7 +921,10 @@ func runNote(ctx context.Context, project Project, args []string, stdin io.Reade
 		if strings.HasPrefix(arg, "-") {
 			name, val, hasVal := splitOption(arg)
 			if name != "--body-file" {
-				return selectorError("note", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("note", "unknown option")
+				}
+				return selectorError("note", fmt.Sprintf("unknown option %q", name))
 			}
 			if seenBodyFile {
 				return selectorError("note", "option --body-file may occur once")
@@ -927,7 +958,7 @@ func runNote(ctx context.Context, project Project, args []string, stdin io.Reade
 		return invalidIDError("note", positionals[0], project.IDPrefix)
 	}
 
-	// Read note body BEFORE acquiring entry-<ID>.lock.
+	// Read note body BEFORE acquiring entry-write.lock.
 	rawNote, failRes := readBodyFile(bodyFile, stdin, project.IDPrefix)
 	if failRes != nil {
 		return *failRes
@@ -937,25 +968,28 @@ func runNote(ctx context.Context, project Project, args []string, stdin io.Reade
 	return applyAtomicEntryEdit(ctx, project, id, op)
 }
 
-// applyAtomicEntryEdit runs the shared edit write path under
-// <git-common-dir>/aira/locks/entry-<ID>.lock:
-//  1. read target file and record SHA-256 digest;
-//  2. verify stages 1-2 (else E_ENTRY_INVALID, exit 1);
-//  3. apply op and verify stages 1-3 and no new stage-4 problem across the store;
-//  4. write dot-temp file in store.dir and fsync;
-//  5. re-read original and compare SHA-256 digest (else E_WRITE_CONFLICT, exit 1);
-//  6. rename temp file atomically over the original.
+// applyAtomicEntryEdit runs the shared edit write path under the single
+// store-wide <git-common-dir>/aira/locks/entry-write.lock (A1):
+//  1. acquire entry-write.lock and verify store.dir (no symlink components);
+//  2. read target file and record SHA-256 digest;
+//  3. verify stages 1-2 (else E_ENTRY_INVALID, exit 1), apply op, verify
+//     --unset targets exist (O4), and verify stages 1-3;
+//  4. read the store listing once and compare stage-4 problems before/after
+//     via domain.ValidateEntryStore (A1);
+//  5. write dot-temp file in store.dir and fsync;
+//  6. re-read original and compare SHA-256 digest (else E_WRITE_CONFLICT, exit 1);
+//  7. rename temp file atomically over the original.
 func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op domain.EntryEditOp) Result {
-	storeDir, failRes := ensureStoreDir(project)
-	if failRes != nil {
-		return *failRes
-	}
-
-	release, lockErr := acquireEntryLock(ctx, project.CommonDir, "entry-"+id+".lock")
+	release, lockErr := acquireEntryLock(ctx, project.CommonDir, entryWriteLockName)
 	if lockErr != nil {
 		return *lockErr
 	}
 	defer release()
+
+	storeDir, failRes := ensureStoreDir(project)
+	if failRes != nil {
+		return *failRes
+	}
 
 	fileName := id + ".md"
 	relPath := path.Join(project.Store.Dir, fileName)
@@ -989,7 +1023,7 @@ func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op do
 
 	editRes := domain.ApplyEntryEdit(project.Store, fileName, beforeBytes, op)
 	if editRes.BeforeInvalid {
-		clean := sanitizeProblems(editRes.Problems, project.IDPrefix)
+		clean := redactImpliedPrefixProblems(editRes.Problems, project.IDPrefix)
 		detail := "failed stage 1-2 validation"
 		if len(clean) > 0 && clean[0].Message != "" {
 			detail = clean[0].Message
@@ -1006,14 +1040,27 @@ func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op do
 		return problemsErrorResult(editRes.ErrorCode, editRes.Problems, project.IDPrefix)
 	}
 
-	// Stage-4 check: ensure the edit introduces no new stage-4 problem anywhere
-	// in the store (both outgoing from id and incoming to id if its status
-	// transitioned into a dead status).
-	newStage4, stage4Fail := findNewStage4Problems(ctx, project, storeDir, fileName, beforeBytes, editRes.After)
-	if stage4Fail != nil {
-		return *stage4Fail
+	beforeParsed := domain.ParseEntry(project.Store, fileName, beforeBytes)
+	// O4: unsetting an absent (but valid & allowed) key returns E_NOT_FOUND.
+	for _, key := range op.Unset {
+		if _, present := beforeParsed.FieldValue(key); !present {
+			prob := domain.EntryProblem{
+				Path:    relPath,
+				ID:      &id,
+				Code:    "E_NOT_FOUND",
+				Message: fmt.Sprintf("key %q is not present on %s", key, id),
+			}
+			return problemsErrorResult("E_NOT_FOUND", []domain.EntryProblem{prob}, project.IDPrefix)
+		}
 	}
-	if len(newStage4) > 0 {
+
+	// Stage-4 check under entry-write.lock: read the store listing once and
+	// refuse if the after set holds any (path, code) pair absent before (A1).
+	storeFiles, failRes := readStoreFiles(ctx, project)
+	if failRes != nil {
+		return *failRes
+	}
+	if newStage4 := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, beforeBytes, editRes.After, false, len(beforeParsed.Problems) > 0); len(newStage4) > 0 {
 		return problemsErrorResult(newStage4[0].Code, newStage4, project.IDPrefix)
 	}
 
@@ -1084,68 +1131,68 @@ func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op do
 	}
 }
 
-// findNewStage4Problems returns any stage-4 superseded_by problems that exist
-// after replacing fileName's bytes with afterBytes that did not already exist
-// with beforeBytes (section 2.12).
-func findNewStage4Problems(ctx context.Context, project Project, storeDir, fileName string, beforeBytes, afterBytes []byte) ([]domain.EntryProblem, *Result) {
-	beforeEntry := domain.ParseEntry(project.Store, fileName, beforeBytes)
-	afterEntry := domain.ParseEntry(project.Store, fileName, afterBytes)
+type problemKey struct {
+	path string
+	code string
+}
 
-	var newProblems []domain.EntryProblem
+// newStoreProblemsAfterEdit evaluates the store before and after replacing (or
+// adding) fileName with afterBytes using the single store validator
+// (domain.ValidateEntryStore), and returns every problem in the after set whose
+// (path, code) pair was not present in the before set (A1).
+func newStoreProblemsAfterEdit(
+	cfg domain.EntryStoreConfig,
+	files []domain.EntryStoreFile,
+	fileName string,
+	beforeBytes []byte,
+	afterBytes []byte,
+	isCreate bool,
+	beforeHadStage13 bool,
+) []domain.EntryProblem {
+	relPath := path.Join(cfg.Dir, fileName)
 
-	// Direction 1: outgoing superseded_by from the edited entry itself.
-	if targetAfter, hasAfter := afterEntry.FieldValue("superseded_by"); hasAfter {
-		if probAfter, failedAfter := checkStage4Target(project, storeDir, afterEntry, targetAfter); failedAfter {
-			alreadyExisted := false
-			if len(beforeEntry.Problems) == 0 {
-				if targetBefore, hasBefore := beforeEntry.FieldValue("superseded_by"); hasBefore && targetBefore == targetAfter {
-					if probBefore, failedBefore := checkStage4Target(project, storeDir, beforeEntry, targetBefore); failedBefore &&
-						probBefore.Code == probAfter.Code && probBefore.Message == probAfter.Message {
-						alreadyExisted = true
-					}
-				}
-			}
-			if !alreadyExisted {
-				newProblems = append(newProblems, probAfter)
+	beforeFiles := make([]domain.EntryStoreFile, len(files))
+	copy(beforeFiles, files)
+	targetIdx := -1
+	if !isCreate {
+		for i := range beforeFiles {
+			if beforeFiles[i].Name == fileName {
+				targetIdx = i
+				beforeFiles[i].Data = beforeBytes
+				beforeFiles[i].IsRegular = true
+				break
 			}
 		}
 	}
 
-	// Direction 2: incoming superseded_by from other entries if this entry's
-	// status transitioned into a dead status for its class.
-	cls, hasCls := project.Store.ClassForPrefix(afterEntry.Prefix)
-	afterStatus, _ := afterEntry.FieldValue("status")
-	beforeStatus, hasBeforeStatus := beforeEntry.FieldValue("status")
-	beforeWasDead := hasCls && beforeEntry.Stage12OK && hasBeforeStatus && cls.IsDeadStatus(beforeStatus)
-	if hasCls && cls.IsDeadStatus(afterStatus) && !beforeWasDead {
-		files, failRes := readStoreFiles(ctx, project)
-		if failRes != nil {
-			return nil, failRes
-		}
-		var incoming []domain.EntryProblem
-		for _, f := range files {
-			if !f.IsRegular || f.Name == fileName || !domain.IsValidEntryFileName(f.Name) {
-				continue
-			}
-			other := domain.ParseEntry(project.Store, f.Name, f.Data)
-			if len(other.Problems) > 0 {
-				continue
-			}
-			if sb, ok := other.FieldValue("superseded_by"); ok && sb == afterEntry.ID {
-				otherID := other.ID
-				incoming = append(incoming, domain.EntryProblem{
-					Path:    path.Join(project.Store.Dir, other.FileName),
-					ID:      &otherID,
-					Code:    domain.CodeEntrySuperseded,
-					Message: fmt.Sprintf("superseded_by target %q has dead status %q", afterEntry.ID, afterStatus),
-				})
-			}
-		}
-		sort.Slice(incoming, func(i, j int) bool {
-			return incoming[i].Path < incoming[j].Path
+	afterFiles := make([]domain.EntryStoreFile, len(beforeFiles), len(beforeFiles)+1)
+	copy(afterFiles, beforeFiles)
+	if targetIdx >= 0 {
+		afterFiles[targetIdx].Data = afterBytes
+	} else {
+		afterFiles = append(afterFiles, domain.EntryStoreFile{
+			Name:      fileName,
+			IsRegular: true,
+			Data:      afterBytes,
 		})
-		newProblems = append(newProblems, incoming...)
 	}
 
-	return newProblems, nil
+	beforeRes := domain.ValidateEntryStore(cfg, beforeFiles)
+	afterRes := domain.ValidateEntryStore(cfg, afterFiles)
+
+	beforeSet := make(map[problemKey]bool, len(beforeRes.Problems))
+	for _, p := range beforeRes.Problems {
+		if !isCreate && beforeHadStage13 && p.Path == relPath {
+			continue
+		}
+		beforeSet[problemKey{path: p.Path, code: p.Code}] = true
+	}
+
+	var added []domain.EntryProblem
+	for _, p := range afterRes.Problems {
+		if !beforeSet[problemKey{path: p.Path, code: p.Code}] {
+			added = append(added, p)
+		}
+	}
+	return added
 }

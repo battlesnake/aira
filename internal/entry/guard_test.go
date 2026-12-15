@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// verifies: AIRA-395
+// verifies: AIRA-395, AIRA-403
 func TestSchema2TicketArgumentsRefused(t *testing.T) {
 	t.Run("grep", func(t *testing.T) {
 		refusedCases := []struct {
@@ -29,6 +29,13 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 				}
 				if !strings.Contains(msg, "aira refs <ID>") {
 					t.Fatalf("grep refusal %q missing aira refs guidance", msg)
+				}
+				msgWithDir, refusedWithDir := Guard("grep", tc.args, "docs/ledger")
+				if !refusedWithDir {
+					t.Fatalf("Guard(grep, %v, docs/ledger) refused=false, want true", tc.args)
+				}
+				if !strings.Contains(msgWithDir, "git grep -n -F -e <text> -- docs/ledger") {
+					t.Fatalf("grep refusal with storeDir %q missing '-- docs/ledger'", msgWithDir)
 				}
 			})
 		}
@@ -194,7 +201,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 	})
 }
 
-// verifies: AIRA-395
+// verifies: AIRA-395, AIRA-403
 func TestSchema2GuardMessagesAndPassthrough(t *testing.T) {
 	checks := []struct {
 		verb        string

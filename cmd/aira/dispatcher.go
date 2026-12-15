@@ -151,10 +151,10 @@ func (d *daemonDispatcher) environment() func(string) string {
 func (d *daemonDispatcher) Dispatch(ctx context.Context, scope daemon.WorktreeScope, request core.Request) core.Response {
 	canonical, route := core.ClassifyRequest(request)
 	request.Verb = canonical
-	// covers: AIRA-395 — refuse unsupported schema-2 verbs/args before any state
-	// directory creation, prepareClientProject, or daemon exchange.
+	// covers: AIRA-395, AIRA-403 — refuse unsupported schema-2 verbs/args before
+	// any state directory creation, prepareClientProject, or daemon exchange.
 	if scope.EntryStore {
-		if message, refused := entry.Guard(canonical, request.Args); refused {
+		if message, refused := entry.Guard(canonical, request.Args, scope.EntryStoreDir); refused {
 			return core.Response{
 				Code:  entry.CodeUnsupported,
 				Error: entry.CodeUnsupported + ": " + message,
@@ -554,10 +554,10 @@ func (d *daemonDispatcher) TUILeaseToken(scope daemon.WorktreeScope, ticketID st
 func (d *daemonDispatcher) DispatchPalette(ctx context.Context, scope daemon.WorktreeScope, request core.Request) paletteDispatchAttempt {
 	canonical, route := core.ClassifyRequest(request)
 	request.Verb = canonical
-	// covers: AIRA-395 — refuse unsupported schema-2 verbs/args before any state
-	// directory creation or daemon exchange, preserving pre-send evidence.
+	// covers: AIRA-395, AIRA-403 — refuse unsupported schema-2 verbs/args before
+	// any state directory creation or daemon exchange, preserving pre-send evidence.
 	if scope.EntryStore {
-		if message, refused := entry.Guard(canonical, request.Args); refused {
+		if message, refused := entry.Guard(canonical, request.Args, scope.EntryStoreDir); refused {
 			errText := entry.CodeUnsupported + ": " + message
 			return paletteDispatchAttempt{
 				Response: core.Response{

@@ -8,13 +8,20 @@ import (
 	"os/exec"
 	"path"
 	"strings"
+	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
 )
 
-// covers: AIRA-399, AIRA-398, AIRA-396
+// covers: AIRA-399, AIRA-398, AIRA-396, AIRA-403
+
+// gitCallTimeout bounds every git subprocess launched by internal/entry so a
+// hung git invocation cannot stall a read or hold entry-write.lock indefinitely
+// (O5). Tests may shorten it.
+var gitCallTimeout = 60 * time.Second
 
 // RefsCommits summarizes commit-message references to an entry ID (W5).
 type RefsCommits struct {
@@ -67,7 +74,10 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 				}
 				n, ok := parsePositiveInt(val)
 				if !ok {
-					return selectorError("refs", fmt.Sprintf("option --limit requires a positive integer (got %q)", sanitizeImpliedPrefix(val, project.IDPrefix)))
+					if containsImpliedPrefixToken(val, project.IDPrefix) {
+						return selectorError("refs", "option --limit requires a positive integer")
+					}
+					return selectorError("refs", fmt.Sprintf("option --limit requires a positive integer (got %q)", val))
 				}
 				limit = n
 			case "--all":
@@ -79,7 +89,10 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 				}
 				all = true
 			default:
-				return selectorError("refs", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("refs", "unknown option")
+				}
+				return selectorError("refs", fmt.Sprintf("unknown option %q", name))
 			}
 			continue
 		}
@@ -214,15 +227,33 @@ func scanEntryMentions(relPath, text, id string) []string {
 }
 
 func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, exitCode int, err error) {
+	timeout := gitCallTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	fullArgs := append([]string{"-C", root}, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd := exec.CommandContext(callCtx, "git", fullArgs...)
 	cmd.Env = append(gitcontext.ScrubbedEnvironment(), "GIT_NO_LAZY_FETCH=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 200 * time.Millisecond
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	runErr := cmd.Run()
 	if runErr == nil {
 		return outBuf.String(), errBuf.String(), 0, nil
+	}
+	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("git timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	var exitErr *exec.ExitError
 	if errors.As(runErr, &exitErr) {
@@ -233,18 +264,36 @@ func runGit(ctx context.Context, root string, args ...string) (stdout, stderr st
 
 func gitGrepMentions(ctx context.Context, project Project, id string) ([]string, error) {
 	excludeSpec := ":(exclude)" + project.Store.Dir
-	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "grep", "-I", "-n", "-w", "-F", "-e", id, "--", ".", excludeSpec)
+	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "grep", "--no-color", "-z", "-n", "--no-column", "-I", "-w", "-F", "-e", id, "--", ".", excludeSpec)
 	if err != nil {
 		if exitCode == 1 && strings.TrimSpace(stderr) == "" {
 			return []string{}, nil
 		}
 		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
 	}
+	return parseGitGrepNUL(stdout), nil
+}
+
+// parseGitGrepNUL parses NUL-framed `git grep -z -n --no-column` records
+// (`path\x00line\x00text\n`) and formats each hit as `path:line: text` (A2).
+func parseGitGrepNUL(stdout string) []string {
 	lines := splitNonEmptyLines(stdout)
-	if lines == nil {
-		return []string{}, nil
+	if len(lines) == 0 {
+		return []string{}
 	}
-	return lines, nil
+	hits := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		filePath, rest, ok1 := strings.Cut(raw, "\x00")
+		if !ok1 {
+			continue
+		}
+		lineNo, text, ok2 := strings.Cut(rest, "\x00")
+		if !ok2 {
+			continue
+		}
+		hits = append(hits, fmt.Sprintf("%s:%s: %s", filePath, lineNo, text))
+	}
+	return hits
 }
 
 func gitLogMentions(ctx context.Context, project Project, id string) (RefsCommits, error) {

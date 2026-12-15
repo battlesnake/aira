@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# AIRA-400 (W10) + AIRA-401 (W6): entry-v1 cold-read and create benchmark
-# (5,644 entries, ~13 MB bodies; create timed with 125 linked worktrees & 4,173 refs).
+# AIRA-400 (W10) + AIRA-401 (W6) + AIRA-403 (A1): entry-v1 cold-read, edit,
+# and create benchmark (5,644 entries, ~13 MB bodies; create timed with 125
+# linked worktrees & 4,173 refs).
 #
-# covers: AIRA-400, AIRA-401
-# verifies: AIRA-400, AIRA-401
+# covers: AIRA-400, AIRA-401, AIRA-403
+# verifies: AIRA-400, AIRA-401, AIRA-403
 #
 # Usage:
 #   bash docs/dev/aira-400-entry-cold-read-measure.sh <aira-binary>
@@ -398,6 +399,7 @@ bench_cmd "aira show BL-123" "0.3 s" -- show BL-123
 bench_cmd "aira list prefix:BL --all" "2 s" -- list prefix:BL --all
 bench_cmd "aira check --store" "2 s" -- check --store
 bench_cmd "aira list --all --fields class,path,fields,title,body,problems" "2 s" -- list --all --fields class,path,fields,title,body,problems
+bench_cmd "aira set BL-123 sev=P3" "—" -- set BL-123 sev=P3
 
 # W6 (AIRA-401): before timing the create row, add 125 linked worktrees
 # (git worktree add --detach) and 4,173 refs (git update-ref --stdin on branches

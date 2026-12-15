@@ -13,7 +13,7 @@ import (
 	"aira/internal/domain"
 )
 
-// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399
+// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-403
 
 func assertNoImpliedPrefixLeak(t *testing.T, label string, res Result) {
 	t.Helper()
@@ -395,8 +395,8 @@ func TestRefsMentionsCommitsTruncationAndGitEnvScrubbing(t *testing.T) {
 	if !reflect.DeepEqual(rd.SupersededFrom, []string{"BL-322"}) {
 		t.Fatalf("superseded_from=%v, want [BL-322]", rd.SupersededFrom)
 	}
-	if len(rd.Files) != 1 || !strings.Contains(rd.Files[0], "notes.md:1:see BL-683 and BL-6830") {
-		t.Fatalf("files=%v", rd.Files)
+	if len(rd.Files) != 1 || rd.Files[0] != "notes.md:1: see BL-683 and BL-6830" {
+		t.Fatalf("files=%v, want [notes.md:1: see BL-683 and BL-6830]", rd.Files)
 	}
 	// BL-322 mentions BL-683 in both front matter and body.
 	if len(rd.Entries) != 2 {
@@ -512,5 +512,47 @@ func TestRefsOnUnbornHeadRepo(t *testing.T) {
 	rd := res.Data.(RefsData)
 	if rd.Commits.Count != 0 || len(rd.Commits.Newest) != 0 || len(rd.Files) != 0 {
 		t.Fatalf("refs unborn HEAD data: %#v", rd)
+	}
+}
+
+// verifies: AIRA-403
+func TestRefsFilesNULFramedNonASCIIAndHostileGitConfig(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+
+	naiveDir := filepath.Join(proj.Root, "docs", "naïve")
+	if err := os.MkdirAll(naiveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(naiveDir, "notes.md"), []byte("see BL-683 here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, proj.Root, "add", "-A")
+	runGitTest(t, proj.Root, "commit", "-q", "-m", "naive")
+
+	want := []string{"docs/naïve/notes.md:1: see BL-683 here"}
+	res := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+	if !res.OK || res.Exit != 0 {
+		t.Fatalf("refs BL-683: %#v", res)
+	}
+	if got := res.Data.(RefsData).Files; !reflect.DeepEqual(got, want) {
+		t.Fatalf("refs files = %#v, want %#v", got, want)
+	}
+
+	// Hostile global .gitconfig enabling column numbers, disabling line numbers,
+	// forcing C-quoting of non-ASCII paths, and forcing color output.
+	fakeHome := t.TempDir()
+	gitconfig := "[grep]\n\tcolumn = true\n\tlineNumber = false\n[core]\n\tquotePath = true\n[color]\n\tgrep = always\n"
+	if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte(gitconfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	resHostile := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+	if !resHostile.OK || resHostile.Exit != 0 {
+		t.Fatalf("refs BL-683 under hostile gitconfig: %#v", resHostile)
+	}
+	if got := resHostile.Data.(RefsData).Files; !reflect.DeepEqual(got, want) {
+		t.Fatalf("refs files under hostile gitconfig = %#v, want %#v", got, want)
 	}
 }

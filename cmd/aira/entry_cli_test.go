@@ -14,7 +14,7 @@ import (
 	"aira/internal/gitcontext"
 )
 
-// verifies: AIRA-394, AIRA-399, AIRA-401
+// verifies: AIRA-394, AIRA-399, AIRA-401, AIRA-403
 
 func initSchema1Repo(t *testing.T) string {
 	t.Helper()
@@ -307,6 +307,16 @@ func TestEntryCLIEndToEndW3W4W9W5(t *testing.T) {
 			if rc != 0 {
 				t.Fatalf("bare container %v exit=%d out=%s err=%s", argv, rc, o, e)
 			}
+		}
+		// O1: guarded verbs with HOME and XDG_STATE_HOME unset exit 2 E_ENTRY_UNSUPPORTED (not exit 4 E_DAEMON_UNAVAILABLE).
+		rcReady, outReady, errReady := runCLI("--scope-dir", repo, "ready")
+		if rcReady != 2 || !strings.Contains(outReady, `"E_ENTRY_UNSUPPORTED"`) {
+			t.Fatalf("bare container ready exit=%d out=%s err=%s, want exit 2 E_ENTRY_UNSUPPORTED", rcReady, outReady, errReady)
+		}
+		// O3: grep refusal prints configured store.dir (-- docs/ledger) even with HOME/XDG unset.
+		rcGrep, outGrep, errGrep := runCLI("--scope-dir", repo, "grep", "BL-683")
+		if rcGrep != 2 || !strings.Contains(outGrep, `"E_ENTRY_UNSUPPORTED"`) || !strings.Contains(outGrep, "-- docs/ledger") {
+			t.Fatalf("bare container grep exit=%d out=%s err=%s, want exit 2 E_ENTRY_UNSUPPORTED with -- docs/ledger", rcGrep, outGrep, errGrep)
 		}
 	})
 

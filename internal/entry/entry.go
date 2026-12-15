@@ -18,7 +18,7 @@ import (
 	"aira/internal/domain"
 )
 
-// covers: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-401
+// covers: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-401, AIRA-403
 
 const (
 	// CodeStoreMissing is returned (exit 1) when store.dir does not exist.
@@ -204,7 +204,10 @@ func Run(ctx context.Context, project Project, verb string, args []string, stdin
 	case "note":
 		return runNote(ctx, project, args, stdin)
 	default:
-		msg := fmt.Sprintf("E_UNKNOWN_VERB: unknown entry verb %q", sanitizeImpliedPrefix(verb, project.IDPrefix))
+		if containsImpliedPrefixToken(verb, project.IDPrefix) {
+			return errorResult("E_UNKNOWN_VERB", "E_UNKNOWN_VERB: unknown entry verb")
+		}
+		msg := fmt.Sprintf("E_UNKNOWN_VERB: unknown entry verb %q", verb)
 		return errorResult("E_UNKNOWN_VERB", msg)
 	}
 }
@@ -225,44 +228,113 @@ func selectorError(verb, detail string) Result {
 }
 
 func invalidIDError(verb, raw, idPrefix string) Result {
-	cleaned := sanitizeImpliedPrefix(strings.TrimSpace(raw), idPrefix)
+	trimmed := strings.TrimSpace(raw)
 	usage := usageForVerb(verb)
-	msg := fmt.Sprintf("E_ID_INVALID: %q is not a valid entry ID; %s", cleaned, usage)
+	if containsImpliedPrefixToken(trimmed, idPrefix) {
+		msg := fmt.Sprintf("E_ID_INVALID: entry ID argument is not a valid entry ID; %s", usage)
+		return errorResult("E_ID_INVALID", msg)
+	}
+	msg := fmt.Sprintf("E_ID_INVALID: %q is not a valid entry ID; %s", trimmed, usage)
 	return errorResult("E_ID_INVALID", msg)
 }
 
-// sanitizeImpliedPrefix removes every occurrence of "<IDPrefix>-"
-// (ASCII case-insensitive) from user-supplied text before including it in an
-// error message so the project's implied prefix can never leak into schema-2
-// output (W9).
-func sanitizeImpliedPrefix(raw, idPrefix string) string {
-	if idPrefix == "" || raw == "" {
-		return raw
+// containsImpliedPrefixToken reports whether text contains "<idPrefix>-"
+// (compared ASCII case-insensitively) at a token start: index 0 or immediately
+// after a byte outside [A-Za-z0-9] (A4).
+func containsImpliedPrefixToken(text, idPrefix string) bool {
+	if idPrefix == "" || text == "" {
+		return false
 	}
-	needle := asciiUpperEntry(idPrefix) + "-"
-	out := raw
-	for {
-		idx := strings.Index(asciiUpperEntry(out), needle)
-		if idx < 0 {
-			return out
+	n := len(idPrefix) + 1
+	if len(text) < n {
+		return false
+	}
+	for i := 0; i <= len(text)-n; i++ {
+		if i > 0 && isASCIIAlnum(text[i-1]) {
+			continue
 		}
-		out = out[:idx] + out[idx+len(needle):]
+		if text[i+len(idPrefix)] == '-' && asciiEqualFold(text[i:i+len(idPrefix)], idPrefix) {
+			return true
+		}
 	}
+	return false
 }
 
-func asciiUpperEntry(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'a' && c <= 'z' {
-			b[i] = c - ('a' - 'A')
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'a' && ca <= 'z' {
+			ca -= 'a' - 'A'
+		}
+		if cb >= 'a' && cb <= 'z' {
+			cb -= 'a' - 'A'
+		}
+		if ca != cb {
+			return false
 		}
 	}
-	return string(b)
+	return true
+}
+
+// redactImpliedPrefixProblem returns p unchanged unless its message contains
+// "<idPrefix>-" at a token start. When it does, raw text is not quoted and no
+// characters are deleted from quoted text; instead the message names the field
+// or code without quoting the offending text (A4).
+func redactImpliedPrefixProblem(p domain.EntryProblem, idPrefix string) domain.EntryProblem {
+	if !containsImpliedPrefixToken(p.Message, idPrefix) {
+		return p
+	}
+	if strings.HasPrefix(p.Message, "key \"") {
+		rest := p.Message[len("key \""):]
+		if end := strings.IndexByte(rest, '"'); end > 0 {
+			key := rest[:end]
+			if !containsImpliedPrefixToken(key, idPrefix) {
+				p.Message = fmt.Sprintf("key %q failed validation (%s)", key, p.Code)
+				return p
+			}
+		}
+	}
+	p.Message = fmt.Sprintf("entry validation failed (%s)", p.Code)
+	return p
+}
+
+func redactImpliedPrefixProblems(problems []domain.EntryProblem, idPrefix string) []domain.EntryProblem {
+	if len(problems) == 0 {
+		return problems
+	}
+	out := make([]domain.EntryProblem, len(problems))
+	for i, p := range problems {
+		out[i] = redactImpliedPrefixProblem(p, idPrefix)
+	}
+	return out
 }
 
 // canonicalizeInputID normalises a user-supplied entry ID per section 2.2 / W9.
 func canonicalizeInputID(raw, idPrefix string) (string, bool) {
 	return domain.CanonicalizeEntryID(raw, idPrefix)
+}
+
+// canonicalizeInputPrefix normalises a user-supplied entry prefix per section
+// 2.2 / A4: trims surrounding space, strips an optional leading "<idPrefix>-",
+// and upper-cases the bare prefix.
+func canonicalizeInputPrefix(raw, idPrefix string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	canonID, ok := domain.CanonicalizeEntryID(trimmed+"-1", idPrefix)
+	if !ok {
+		return "", false
+	}
+	prefix, _, _, ok := domain.ParseEntryID(canonID)
+	return prefix, ok
 }
 
 // parsePositiveInt parses a strictly positive decimal integer for --limit.

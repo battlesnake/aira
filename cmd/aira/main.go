@@ -584,6 +584,23 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		code := store.ErrorCode(err)
 		return render(core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)
 	}
+	// covers: AIRA-403 (O1, O3) — on a schema-2 project, refuse guarded verbs
+	// before daemon.PathsFromEnv so unset HOME/XDG_STATE_HOME still returns
+	// E_ENTRY_UNSUPPORTED (exit 2) instead of E_DAEMON_UNAVAILABLE (exit 4), and
+	// pass store.dir so grep refusals print the configured store directory.
+	if project, discoverErr := app.DiscoverConfig(context.Background(), scopeDir); discoverErr == nil && project.Config.Schema == 2 {
+		storeDir := ""
+		if project.Config.Store != nil {
+			storeDir = project.Config.Store.Dir
+		}
+		if message, refused := entry.Guard(core.CanonicalVerb(request.Verb), request.Args, storeDir); refused {
+			return render(core.Response{
+				Code:  entry.CodeUnsupported,
+				Error: entry.CodeUnsupported + ": " + message,
+				Exit:  codes.ExitForCode(entry.CodeUnsupported),
+			}, renderJSON, stdout, stderr)
+		}
+	}
 	paths, err := daemon.PathsFromEnv()
 	if err != nil {
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
