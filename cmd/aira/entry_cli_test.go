@@ -23,7 +23,7 @@ func initSchema1Repo(t *testing.T) string {
 	if err := os.MkdirAll(airaDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfg := `{"schema":1,"project":{"slug":"s1","prefixes":["S1"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`
+	cfg := `{"schema":1,"project":{"slug":"s1","prefixes":["SA"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`
 	if err := os.WriteFile(filepath.Join(airaDir, "config"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -376,6 +376,19 @@ func TestEntryCLIEndToEndW3W4W9W5(t *testing.T) {
 	exit, out, _ = runCLI("--scope-dir", repo, "check", "--store")
 	if exit != 1 || !strings.Contains(out, `"E_STORE_MISSING"`) {
 		t.Fatalf("missing store.dir exit=%d out=%s", exit, out)
+	}
+	restoreCfg()
+
+	// A5 regression: invalid schema-1 config with `list --all` must return
+	// E_CONFIG_INVALID (exit 2), never fall through to schema-1 parseArgs
+	// (`E_SELECTOR_INVALID: option --all requires a value`).
+	invalidS1Cfg := `{"schema":1,"project":{"slug":"x","prefixes":["BL"]},"store":null}` + "\n"
+	if err := os.WriteFile(cfgPath, []byte(invalidS1Cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exit, out, _ = runCLI("--scope-dir", repo, "list", "--all")
+	if exit != 2 || !strings.Contains(out, `"E_CONFIG_INVALID"`) {
+		t.Fatalf("invalid schema-1 config with list --all: exit=%d out=%s, want exit 2 E_CONFIG_INVALID", exit, out)
 	}
 	restoreCfg()
 

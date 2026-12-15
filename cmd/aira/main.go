@@ -209,13 +209,16 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		args = rewritten
 		verb = args[0]
 	}
-	// AIRA-394 (W3): Schema-2 entry-v1 client switch. Runs after the worktree
-	// rewrite and before parseArgs so entry verbs never meet schema-1 option
-	// tables, buildRequest's grammar, canonicalEnumArgs, or the daemon.
+	// AIRA-394 (W3) / AIRA-403 (A5): Schema-2 entry-v1 client switch. Runs after
+	// the worktree rewrite and before parseArgs so entry verbs never meet
+	// schema-1 option tables, buildRequest's grammar, canonicalEnumArgs, or the
+	// daemon. Any E_CONFIG_INVALID (including an invalid schema-1 config such as
+	// `{"Schema":1,...,"store":null}` under `list --all`) must surface here
+	// instead of falling through to schema-1 parseArgs.
 	if entry.HasVerb(verb, args[1:]) {
 		project, discoverErr := app.DiscoverConfig(context.Background(), scopeDir)
 		if discoverErr != nil {
-			if app.IsSchema2ConfigError(discoverErr) {
+			if app.IsSchema2ConfigError(discoverErr) || store.ErrorCode(discoverErr) == "E_CONFIG_INVALID" {
 				code := store.ErrorCode(discoverErr)
 				return render(core.Response{Code: code, Error: discoverErr.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)
 			}
