@@ -394,6 +394,15 @@ var ExitCodes = map[string]int{
 	// AIRA-396 (W4) / AIRA-399 (W5): row-returning entry verb cut output at
 	// --limit; warning only, leaves exit at 0.
 	"W_TRUNCATED": 0,
+	// AIRA-401 (W6): entry-v1 write verbs (create, set, mv, note).
+	// All four refuse a well-formed request because durable state refuses it now
+	// (existing file fails stages 1-2, shallow/incomplete repo makes allocation
+	// unsafe, lock timed out, or allocated ID file already exists), so all four
+	// take exit 1 by the rule in the package comment.
+	"E_ENTRY_INVALID":     1,
+	"E_ALLOCATION_UNSAFE": 1,
+	"E_LOCK_TIMEOUT":      1,
+	"E_ID_EXISTS":         1,
 }
 
 // ExitForCode maps a stable code to its documented process exit status. A code

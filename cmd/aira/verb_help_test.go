@@ -71,9 +71,9 @@ func TestVerbHelpIsAnsweredForEveryVerbBeforeDispatch(t *testing.T) {
 		"install":      {"install"},
 		"drain":        {"drain"},
 		"list":         {"list", "list"},
-		"create":       {"create"},
+		"create":       {"create", "create"},
 		"ls":           {"list", "list"},
-		"new":          {"create"},
+		"new":          {"create", "create"},
 		"get":          {"show", "show"},
 		"confine":      {"confine", "confine-budget", "confine-dump", "confine-front", "confine-kill", "confine-list", "confine-resize", "confine-session-tier", "confine-stats", "confine-status"},
 		"worktree":     {"worktree-audit", "worktree-register"},
@@ -149,7 +149,7 @@ func TestGenericParserHelpSentinelNeverReadsValues(t *testing.T) {
 	if got := helpShownButRefused(t, []string{"list", "--by", "status", "--help"}); !reflect.DeepEqual(got, []string{"list", "list"}) {
 		t.Fatalf("list --by status --help = %v", got)
 	}
-	if got := helpShownButRefused(t, []string{"create", "Fix", "it", "-h"}); !reflect.DeepEqual(got, []string{"create"}) {
+	if got := helpShownButRefused(t, []string{"create", "Fix", "it", "-h"}); !reflect.DeepEqual(got, []string{"create", "create"}) {
 		t.Fatalf("create Fix it -h = %v", got)
 	}
 }

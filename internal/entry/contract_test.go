@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"aira/internal/codes"
@@ -15,7 +16,7 @@ import (
 	"aira/internal/gitcontext"
 )
 
-// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399
+// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-401
 
 func jsonRoundTrip(t *testing.T, v any) any {
 	t.Helper()
@@ -298,11 +299,67 @@ func TestEntryOutputContract(t *testing.T) {
 		mustBool(t, "refs.data.truncated", data["truncated"])
 	})
 
-	// 5. HelpRows contract.
+	// 5. create, set, mv, note contracts (W6).
+	t.Run("create_set_mv_note", func(t *testing.T) {
+		createRes := Run(ctx, proj, "create", []string{"BL", "sev=P2", "--body-file", "-"}, strings.NewReader("**Contract entry.**\n"))
+		if !createRes.OK || createRes.Code != "OK" || createRes.Exit != 0 {
+			t.Fatalf("create: %#v", createRes)
+		}
+		cdata := mustMap(t, "create.data", jsonRoundTrip(t, createRes.Data))
+		assertExactKeys(t, "create.data", cdata, "id", "path")
+		createdID := mustString(t, "create.data.id", cdata["id"])
+		createdPath := mustString(t, "create.data.path", cdata["path"])
+		if createdID != "BL-4658" || createdPath != "docs/ledger/BL-4658.md" {
+			t.Fatalf("create data = %#v", cdata)
+		}
+
+		setRes := Run(ctx, proj, "set", []string{createdID, "status=done"}, nil)
+		if !setRes.OK || setRes.Code != "OK" || setRes.Exit != 0 {
+			t.Fatalf("set: %#v", setRes)
+		}
+		sdata := mustMap(t, "set.data", jsonRoundTrip(t, setRes.Data))
+		assertExactKeys(t, "set.data", sdata, "id", "path")
+		mustString(t, "set.data.id", sdata["id"])
+		mustString(t, "set.data.path", sdata["path"])
+
+		mvRes := Run(ctx, proj, "mv", []string{createdID, "blocked"}, nil)
+		if !mvRes.OK || mvRes.Code != "OK" || mvRes.Exit != 0 {
+			t.Fatalf("mv: %#v", mvRes)
+		}
+		mdata := mustMap(t, "mv.data", jsonRoundTrip(t, mvRes.Data))
+		assertExactKeys(t, "mv.data", mdata, "id", "path")
+		mustString(t, "mv.data.id", mdata["id"])
+		mustString(t, "mv.data.path", mdata["path"])
+
+		noteRes := Run(ctx, proj, "note", []string{createdID, "--body-file", "-"}, strings.NewReader("Contract note.\n"))
+		if !noteRes.OK || noteRes.Code != "OK" || noteRes.Exit != 0 {
+			t.Fatalf("note: %#v", noteRes)
+		}
+		ndata := mustMap(t, "note.data", jsonRoundTrip(t, noteRes.Data))
+		assertExactKeys(t, "note.data", ndata, "id", "path")
+		mustString(t, "note.data.id", ndata["id"])
+		mustString(t, "note.data.path", ndata["path"])
+
+		// Validation refusal carries problems array in data.
+		badSet := Run(ctx, proj, "set", []string{createdID, "status=retired"}, nil)
+		if badSet.OK || badSet.Code != domain.CodeEntryStatus || badSet.Exit != 2 {
+			t.Fatalf("bad set: %#v", badSet)
+		}
+		bdata := mustMap(t, "badset.data", jsonRoundTrip(t, badSet.Data))
+		assertExactKeys(t, "badset.data", bdata, "problems")
+		bprobs := mustSlice(t, "badset.data.problems", bdata["problems"])
+		if len(bprobs) != 1 {
+			t.Fatalf("badset problems len=%d, want 1", len(bprobs))
+		}
+		bp := mustMap(t, "badset.problem", bprobs[0])
+		assertExactKeys(t, "badset.problem", bp, "path", "id", "code", "message")
+	})
+
+	// 6. HelpRows contract.
 	t.Run("help_rows", func(t *testing.T) {
 		rows := HelpRows()
-		if len(rows) != 4 {
-			t.Fatalf("HelpRows len=%d, want 4", len(rows))
+		if len(rows) != 8 {
+			t.Fatalf("HelpRows len=%d, want 8", len(rows))
 		}
 		gotVerbs := make([]string, 0, len(rows))
 		for _, row := range rows {
@@ -318,26 +375,31 @@ func TestEntryOutputContract(t *testing.T) {
 			}
 			gotVerbs = append(gotVerbs, v)
 		}
-		wantVerbs := []string{"show", "list", "check", "refs"}
+		wantVerbs := []string{"show", "list", "check", "refs", "create", "set", "mv", "note"}
 		if !reflect.DeepEqual(gotVerbs, wantVerbs) {
 			t.Fatalf("HelpRows verbs=%v, want %v", gotVerbs, wantVerbs)
 		}
 	})
 
-	// 6. Published entry-v1 exit codes contract (section 4).
+	// 7. Published entry-v1 exit codes contract (section 4).
 	t.Run("exit_codes", func(t *testing.T) {
 		wantExits := map[string]int{
-			"E_ENTRY_NAME":       1,
-			"E_ENTRY_PREFIX":     2,
-			"E_ENTRY_TEXT":       2,
-			"E_ENTRY_FRAME":      2,
-			"E_ENTRY_LINE":       2,
-			"E_ENTRY_KEY":        2,
-			"E_ENTRY_VALUE":      2,
-			"E_ENTRY_STATUS":     2,
-			"E_ENTRY_SUPERSEDED": 2,
-			"E_STORE_MISSING":    1,
-			"W_TRUNCATED":        0,
+			"E_ENTRY_NAME":        1,
+			"E_ENTRY_PREFIX":      2,
+			"E_ENTRY_TEXT":        2,
+			"E_ENTRY_FRAME":       2,
+			"E_ENTRY_LINE":        2,
+			"E_ENTRY_KEY":         2,
+			"E_ENTRY_VALUE":       2,
+			"E_ENTRY_STATUS":      2,
+			"E_ENTRY_SUPERSEDED":  2,
+			"E_STORE_MISSING":     1,
+			"E_ENTRY_INVALID":     1,
+			"E_ALLOCATION_UNSAFE": 1,
+			"E_LOCK_TIMEOUT":      1,
+			"E_ID_EXISTS":         1,
+			"E_WRITE_CONFLICT":    1,
+			"W_TRUNCATED":         0,
 		}
 		for code, want := range wantExits {
 			got, ok := codes.ExitCodes[code]

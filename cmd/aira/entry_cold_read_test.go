@@ -13,8 +13,8 @@ import (
 	"aira/internal/entry"
 )
 
-// covers: AIRA-400
-// verifies: AIRA-400
+// covers: AIRA-400, AIRA-401
+// verifies: AIRA-400, AIRA-401
 
 // entryNeverDispatcher fails the test immediately if any entry verb ever falls
 // through to the daemon/store dispatcher.
@@ -72,6 +72,54 @@ func entryVerbDispatchCases() []entryVerbDispatchCase {
 			name:     "refs",
 			verb:     "refs",
 			argv:     func(_ *testing.T, _ string) []string { return []string{"refs", "BL-683"} },
+			wantExit: 0,
+		},
+		{
+			name: "create",
+			verb: "create",
+			argv: func(t *testing.T, _ string) []string {
+				bodyPath := filepath.Join(t.TempDir(), "create-body.md")
+				if err := os.WriteFile(bodyPath, []byte("**Created without dispatch.**\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"create", "BL", "sev=P2", "--body-file", bodyPath}
+			},
+			wantExit: 0,
+		},
+		{
+			name: "new_alias",
+			verb: "create",
+			argv: func(t *testing.T, _ string) []string {
+				bodyPath := filepath.Join(t.TempDir(), "new-body.md")
+				if err := os.WriteFile(bodyPath, []byte("**Created via alias without dispatch.**\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"new", "BL", "--body-file", bodyPath}
+			},
+			wantExit: 0,
+		},
+		{
+			name:     "set",
+			verb:     "set",
+			argv:     func(_ *testing.T, _ string) []string { return []string{"set", "BL-683", "status=done"} },
+			wantExit: 0,
+		},
+		{
+			name:     "mv",
+			verb:     "mv",
+			argv:     func(_ *testing.T, _ string) []string { return []string{"mv", "BL-683", "blocked"} },
+			wantExit: 0,
+		},
+		{
+			name: "note",
+			verb: "note",
+			argv: func(t *testing.T, _ string) []string {
+				notePath := filepath.Join(t.TempDir(), "note-body.md")
+				if err := os.WriteFile(notePath, []byte("Noted without dispatch.\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"note", "BL-683", "--body-file", notePath}
+			},
 			wantExit: 0,
 		},
 	}

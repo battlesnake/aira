@@ -1,5 +1,5 @@
 // Package entry implements the stateless entry-v1 store engine for schema-2
-// AIRA projects (W3, W4, W9, W5).
+// AIRA projects (W3, W4, W9, W5, W6).
 //
 // It intentionally depends only on the Go standard library, internal/domain,
 // internal/codes, and internal/gitcontext: it holds no SQLite store, no daemon
@@ -18,7 +18,7 @@ import (
 	"aira/internal/domain"
 )
 
-// covers: AIRA-394, AIRA-396, AIRA-398, AIRA-399
+// covers: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-401
 
 const (
 	// CodeStoreMissing is returned (exit 1) when store.dir does not exist.
@@ -82,6 +82,26 @@ var entryVerbs = []verbMeta{
 		usage:   "refs <ID> [--limit N | --all]",
 		summary: "Report definition, supersession, and mentions of an ID",
 	},
+	{
+		verb:    "create",
+		usage:   "create <PREFIX> [key=value ...] --body-file <path|->",
+		summary: "Allocate the next ID and create a new entry",
+	},
+	{
+		verb:    "set",
+		usage:   "set <ID> <arg>... [--unset <key>]",
+		summary: "Edit front-matter fields on an entry",
+	},
+	{
+		verb:    "mv",
+		usage:   "mv <ID> <status>",
+		summary: "Change an entry's status",
+	},
+	{
+		verb:    "note",
+		usage:   "note <ID> --body-file <path|->",
+		summary: "Append a paragraph to an entry's body",
+	},
 }
 
 // canonicalVerb normalises entry verb names and aliases.
@@ -91,16 +111,18 @@ func canonicalVerb(verb string) string {
 		return "show"
 	case "ls":
 		return "list"
+	case "new":
+		return "create"
 	default:
 		return strings.ToLower(verb)
 	}
 }
 
 // HasVerb reports whether the CLI verb+args pair belongs to the entry table
-// and should be routed through the schema-2 client switch (W3, W5).
+// and should be routed through the schema-2 client switch (W3, W5, W6).
 func HasVerb(verb string, args []string) bool {
 	switch canonicalVerb(verb) {
-	case "show", "list", "refs":
+	case "show", "list", "refs", "create", "set", "mv", "note":
 		return true
 	case "check":
 		for _, arg := range args {
@@ -164,7 +186,6 @@ func usageForVerb(verb string) string {
 
 // Run executes an entry-v1 verb directly against project.Root and project.Store.
 func Run(ctx context.Context, project Project, verb string, args []string, stdin io.Reader) Result {
-	_ = stdin
 	switch canonicalVerb(verb) {
 	case "show":
 		return runShow(ctx, project, args)
@@ -174,6 +195,14 @@ func Run(ctx context.Context, project Project, verb string, args []string, stdin
 		return runCheck(ctx, project, args)
 	case "refs":
 		return runRefs(ctx, project, args)
+	case "create":
+		return runCreate(ctx, project, args, stdin)
+	case "set":
+		return runSet(ctx, project, args)
+	case "mv":
+		return runMv(ctx, project, args)
+	case "note":
+		return runNote(ctx, project, args, stdin)
 	default:
 		msg := fmt.Sprintf("E_UNKNOWN_VERB: unknown entry verb %q", sanitizeImpliedPrefix(verb, project.IDPrefix))
 		return errorResult("E_UNKNOWN_VERB", msg)
@@ -202,28 +231,33 @@ func invalidIDError(verb, raw, idPrefix string) Result {
 	return errorResult("E_ID_INVALID", msg)
 }
 
-// sanitizeImpliedPrefix removes any leading "<IDPrefix>-" (case-insensitive)
-// from user-supplied text before including it in an error message so the
-// project's implied prefix can never leak into schema-2 output (W9).
+// sanitizeImpliedPrefix removes every occurrence of "<IDPrefix>-"
+// (ASCII case-insensitive) from user-supplied text before including it in an
+// error message so the project's implied prefix can never leak into schema-2
+// output (W9).
 func sanitizeImpliedPrefix(raw, idPrefix string) string {
 	if idPrefix == "" || raw == "" {
 		return raw
 	}
-	needle := strings.ToUpper(idPrefix) + "-"
-	if len(raw) >= len(needle) && strings.EqualFold(raw[:len(needle)], needle) {
-		return raw[len(needle):]
-	}
-	// Also strip any interior occurrence of "<IDPrefix>-" so raw arguments such
-	// as "foo=FEE-BL-1" never echo the implied prefix back.
+	needle := asciiUpperEntry(idPrefix) + "-"
 	out := raw
 	for {
-		upper := strings.ToUpper(out)
-		idx := strings.Index(upper, needle)
+		idx := strings.Index(asciiUpperEntry(out), needle)
 		if idx < 0 {
 			return out
 		}
 		out = out[:idx] + out[idx+len(needle):]
 	}
+}
+
+func asciiUpperEntry(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' {
+			b[i] = c - ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 // canonicalizeInputID normalises a user-supplied entry ID per section 2.2 / W9.

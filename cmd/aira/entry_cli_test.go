@@ -14,7 +14,7 @@ import (
 	"aira/internal/gitcontext"
 )
 
-// verifies: AIRA-394, AIRA-399
+// verifies: AIRA-394, AIRA-399, AIRA-401
 
 func initSchema1Repo(t *testing.T) string {
 	t.Helper()
@@ -105,7 +105,7 @@ func TestHelpListsEntryVerbs(t *testing.T) {
 			foundEntry[row["verb"]] = row
 		}
 	}
-	for _, verb := range []string{"show", "list", "check", "refs"} {
+	for _, verb := range []string{"show", "list", "check", "refs", "create", "set", "mv", "note"} {
 		row, ok := foundEntry[verb]
 		if !ok {
 			t.Fatalf("aira help JSON missing entry-v1 row for %q", verb)
@@ -128,14 +128,14 @@ func TestHelpListsEntryVerbs(t *testing.T) {
 	if strings.Count(out, entry.ExitRuleLine()) != 1 {
 		t.Fatalf("terminal help should contain ExitRuleLine exactly once (got %d):\n%s", strings.Count(out, entry.ExitRuleLine()), out)
 	}
-	for _, needle := range []string{"show <ID>...", "list [query...]", "check --store", "refs <ID>"} {
+	for _, needle := range []string{"show <ID>...", "list [query...]", "check --store", "refs <ID>", "create <PREFIX>", "set <ID>", "mv <ID>", "note <ID>"} {
 		if !strings.Contains(out, needle) {
 			t.Fatalf("terminal help missing %q:\n%s", needle, out)
 		}
 	}
 
-	// 3. verbHelpResponse for show, list, check (both schema-1 and entry-v1) and refs (entry-v1 alone).
-	for _, verb := range []string{"show", "list", "check"} {
+	// 3. verbHelpResponse for show, list, check, create, set, mv (both schema-1 and entry-v1) and refs, note (entry-v1 alone).
+	for _, verb := range []string{"show", "list", "check", "create", "set", "mv"} {
 		resp, ok := verbHelpResponse(verb)
 		if !ok {
 			t.Fatalf("verbHelpResponse(%q) not found", verb)
@@ -149,13 +149,15 @@ func TestHelpListsEntryVerbs(t *testing.T) {
 			t.Fatalf("verbHelpResponse(%q) last row = %#v", verb, last)
 		}
 	}
-	refsResp, ok := verbHelpResponse("refs")
-	if !ok {
-		t.Fatal("verbHelpResponse(refs) not found")
-	}
-	refsRows := refsResp.Data.([]map[string]string)
-	if len(refsRows) != 1 || refsRows[0]["verb"] != "refs" || refsRows[0]["store"] != domain.EntryFormatV1 {
-		t.Fatalf("verbHelpResponse(refs) = %#v", refsRows)
+	for _, verb := range []string{"refs", "note"} {
+		vResp, ok := verbHelpResponse(verb)
+		if !ok {
+			t.Fatalf("verbHelpResponse(%s) not found", verb)
+		}
+		vRows := vResp.Data.([]map[string]string)
+		if len(vRows) != 1 || vRows[0]["verb"] != verb || vRows[0]["store"] != domain.EntryFormatV1 {
+			t.Fatalf("verbHelpResponse(%s) = %#v", verb, vRows)
+		}
 	}
 }
 

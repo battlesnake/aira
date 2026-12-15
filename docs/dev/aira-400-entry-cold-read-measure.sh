@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# AIRA-400 (W10): entry-v1 cold-read benchmark (5,644 entries, ~13 MB bodies).
+# AIRA-400 (W10) + AIRA-401 (W6): entry-v1 cold-read and create benchmark
+# (5,644 entries, ~13 MB bodies; create timed with 125 linked worktrees & 4,173 refs).
 #
-# covers: AIRA-400
-# verifies: AIRA-400
+# covers: AIRA-400, AIRA-401
+# verifies: AIRA-400, AIRA-401
 #
 # Usage:
 #   bash docs/dev/aira-400-entry-cold-read-measure.sh <aira-binary>
@@ -398,5 +399,24 @@ bench_cmd "aira list prefix:BL --all" "2 s" -- list prefix:BL --all
 bench_cmd "aira check --store" "2 s" -- check --store
 bench_cmd "aira list --all --fields class,path,fields,title,body,problems" "2 s" -- list --all --fields class,path,fields,title,body,problems
 
+# W6 (AIRA-401): before timing the create row, add 125 linked worktrees
+# (git worktree add --detach) and 4,173 refs (git update-ref --stdin on branches
+# pointing at the seed commit), matching fastest.ee's clone shape.
+WT_ROOT="$SCRATCH/worktrees"
+mkdir -p "$WT_ROOT"
+SEED_SHA="$(git -C "$CLONE_DIR" rev-parse HEAD)"
+for ((r = 1; r <= 4173; r++)); do
+  printf 'create refs/heads/bench-ref-%04d %s\n' "$r" "$SEED_SHA"
+done | git -C "$CLONE_DIR" update-ref --stdin
+for ((w = 1; w <= 125; w++)); do
+  git -C "$CLONE_DIR" worktree add -q --detach "$WT_ROOT/wt-$w" HEAD
+done
+
+CREATE_BODY="$SCRATCH/create-body.md"
+printf '**Benchmark entry created under 125 linked worktrees and 4173 refs.**\n' > "$CREATE_BODY"
+
+bench_cmd "aira create BL (125 worktrees, 4173 refs)" "5 s" -- create BL sev=P2 --body-file "$CREATE_BODY"
+
 echo ""
+echo "create_setup: 125 linked worktrees, 4173 refs"
 echo "state_and_daemon_artifacts: none (verified after every run)"

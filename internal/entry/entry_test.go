@@ -42,9 +42,14 @@ func TestHasVerbAndHelpRowForVerb(t *testing.T) {
 	if !HasVerb("check", []string{"--store"}) || !HasVerb("check", []string{"--extra", "--store"}) {
 		t.Fatal("check with --store should match HasVerb")
 	}
-	for _, nonEntry := range []string{"create", "new", "set", "mv", "note", "ready", "claim", "count"} {
+	for _, writeVerb := range []string{"create", "new", "set", "mv", "note"} {
+		if !HasVerb(writeVerb, nil) {
+			t.Fatalf("%q should match HasVerb in M2", writeVerb)
+		}
+	}
+	for _, nonEntry := range []string{"ready", "claim", "count", "id", "grep"} {
 		if HasVerb(nonEntry, nil) {
-			t.Fatalf("%q should not match HasVerb in M1", nonEntry)
+			t.Fatalf("%q should not match HasVerb", nonEntry)
 		}
 	}
 
@@ -57,8 +62,16 @@ func TestHasVerbAndHelpRowForVerb(t *testing.T) {
 	if row, ok := HelpRowForVerb("refs"); !ok || row["verb"] != "refs" {
 		t.Fatalf("HelpRowForVerb(refs) = %v, %v", row, ok)
 	}
-	if _, ok := HelpRowForVerb("note"); ok {
-		t.Fatal("HelpRowForVerb(note) should be false in M1")
+	if row, ok := HelpRowForVerb("new"); !ok || row["verb"] != "create" || row["store"] != domain.EntryFormatV1 {
+		t.Fatalf("HelpRowForVerb(new) = %v, %v", row, ok)
+	}
+	for _, v := range []string{"create", "set", "mv", "note"} {
+		if row, ok := HelpRowForVerb(v); !ok || row["verb"] != v || row["store"] != domain.EntryFormatV1 {
+			t.Fatalf("HelpRowForVerb(%s) = %v, %v", v, row, ok)
+		}
+	}
+	if _, ok := HelpRowForVerb("ready"); ok {
+		t.Fatal("HelpRowForVerb(ready) should be false")
 	}
 }
 
