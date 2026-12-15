@@ -120,6 +120,7 @@ type tuiState struct {
 	PaletteConfirm        *paletteConfirm
 	PaletteDispatching    bool
 	PaletteDispatchedVerb string
+	PaletteDirect         bool
 	InlineAction          *inlineActionState
 	InlineError           string
 	CanExecute            bool
@@ -375,6 +376,7 @@ func onPaletteConfirm(state tuiState) (tuiState, []tuiCmd) {
 	request := clonePaletteRequest(state.PaletteConfirm.Request)
 	state.PaletteDispatching = true
 	state.PaletteDispatchedVerb = state.PaletteConfirm.Verb
+	state.PaletteDirect = false
 	state.PaletteConfirm = nil
 	return state, []tuiCmd{{Kind: cmdPalette, Palette: &request}}
 }
@@ -382,24 +384,35 @@ func onPaletteConfirm(state tuiState) (tuiState, []tuiCmd) {
 func onPaletteCancel(state tuiState) (tuiState, []tuiCmd) {
 	state = cloneTUIState(state)
 	if !state.PaletteDispatching {
-		state.PaletteConfirm, state.InlineAction, state.InlineError = nil, nil, ""
+		state.PaletteConfirm, state.InlineAction, state.InlineError, state.PaletteDirect = nil, nil, "", false
 	}
 	return state, nil
 }
 
+// onPaletteResult clears dispatch state after a palette or direct top action
+// completes and refreshes affected views (including viewTop when active).
+//
+// covers: AIRA-402
 func onPaletteResult(state tuiState, outcome paletteOutcome, descriptors []core.DispatchDescriptor) (tuiState, []tuiCmd) {
 	state = cloneTUIState(state)
 	if !state.PaletteDispatching {
 		return state, nil
 	}
 	verb := state.PaletteDispatchedVerb
-	state.PaletteDispatching, state.PaletteDispatchedVerb = false, ""
+	state.PaletteDispatching, state.PaletteDispatchedVerb, state.PaletteDirect = false, "", false
 	state.InlineAction, state.InlineError = nil, ""
 	if outcome == paletteRejected {
 		return state, nil
 	}
 	var commands []tuiCmd
-	for _, view := range invalidatedViews(state, verb, descriptors) {
+	views := invalidatedViews(state, verb, descriptors)
+	if state.Active == viewTop && !slices.Contains(views, viewTop) && slices.Contains(tuiViews(state), viewTop) {
+		if state.Top.Paused {
+			state.Top.manualRefresh = true
+		}
+		views = append(views, viewTop)
+	}
+	for _, view := range views {
 		var refresh []tuiCmd
 		state, refresh = requestPanelRefresh(state, view)
 		commands = append(commands, refresh...)

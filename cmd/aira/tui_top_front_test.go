@@ -2,20 +2,23 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 
 	"aira/internal/core"
 	"aira/internal/runner"
+	"aira/internal/testdeadline"
 )
 
-// AIRA-309. `aira top`'s `f` key pushes a QUEUED job to the front of the
-// admission queue, behind a confirmation that names the caller's identity and
-// states whose owner check confirming overrides.
+// AIRA-309 / AIRA-402. `aira top`'s `f` key pushes a QUEUED job directly to
+// the front of the admission queue without a confirmation modal, carrying the
+// caller's identity and setting steal=!own.
 //
-// verifies: AIRA-309
+// verifies: AIRA-309, AIRA-402
 
 func topFrontState(t *testing.T, pushed bool) (tuiState, runner.ConfineRecord) {
 	t.Helper()
@@ -31,10 +34,10 @@ func topFrontState(t *testing.T, pushed bool) (tuiState, runner.ConfineRecord) {
 	return state, queued
 }
 
-// verifies: AIRA-309 test 16 — a queued row is selectable at the keypress (the
-// highlighted table row), `f` opens the confirmation, and confirming dispatches
-// confine-front with the row's scope id.
-func TestTopFrontKeyOnAQueuedRowConfirmsThenDispatches(t *testing.T) {
+// verifies: AIRA-309 test 16, AIRA-402 — a queued row is selectable at the
+// keypress (the highlighted table row) and `f` dispatches confine-front
+// immediately without opening a confirmation modal.
+func TestTopFrontKeyOnAQueuedRowDispatchesDirectly(t *testing.T) {
 	descriptors := core.New(nil).DispatchDescriptors()
 	state, queued := topFrontState(t, false)
 	// Rows: two live, then the queued one at table row 3 (row 0 is the header).
@@ -43,44 +46,79 @@ func TestTopFrontKeyOnAQueuedRowConfirmsThenDispatches(t *testing.T) {
 		t.Fatalf("highlighted queued row selected %q, want %q", got, queued.ScopeID)
 	}
 	state, commands := onTUIKey(state, 'f', descriptors)
-	if len(commands) != 0 || state.InlineError != "" {
-		t.Fatalf("f produced commands=%v error=%q before any confirmation", commands, state.InlineError)
+	if state.InlineError != "" || state.InlineAction != nil || state.PaletteConfirm != nil || state.PaletteOpen {
+		t.Fatalf("f left modal/inline state: confirm=%+v inline=%+v open=%v error=%q", state.PaletteConfirm, state.InlineAction, state.PaletteOpen, state.InlineError)
 	}
-	confirm := state.PaletteConfirm
-	if confirm == nil || confirm.Verb != "confine-front" || !state.PaletteOpen {
-		t.Fatalf("confirm=%+v open=%v, want the confine-front confirmation", confirm, state.PaletteOpen)
+	if !state.PaletteDispatching || state.PaletteDispatchedVerb != "confine-front" || !state.PaletteDirect {
+		t.Fatalf("f did not mark direct dispatch in flight: dispatching=%v verb=%q direct=%v", state.PaletteDispatching, state.PaletteDispatchedVerb, state.PaletteDirect)
 	}
-	args := confirm.Request.Args
-	if confirm.Request.Verb != "confine-front" || args["selector"] != queued.ScopeID || args["steal"] != true || args["owner"] != runner.ConfineUnknownOwner {
-		t.Fatalf("request=%+v, want confine-front of %s with steal=true as the unknown owner", confirm.Request, queued.ScopeID)
+	if len(commands) != 1 || commands[0].Kind != cmdPalette || commands[0].Palette == nil {
+		t.Fatalf("f commands=%+v, want one immediate confine-front dispatch", commands)
 	}
-	if !paletteConfirmEnabled(confirm) {
-		t.Fatal("the push confirmation cannot be confirmed")
+	req := *commands[0].Palette
+	args := req.Args
+	if req.Verb != "confine-front" || args["selector"] != queued.ScopeID || args["steal"] != true || args["owner"] != runner.ConfineUnknownOwner || args["slice"] != runner.ResolveConfineSlice("") {
+		t.Fatalf("request=%+v, want confine-front of %s with steal=true as the unknown owner", req, queued.ScopeID)
 	}
-	state, commands = onPaletteConfirm(state)
-	if len(commands) != 1 || commands[0].Kind != cmdPalette || commands[0].Palette == nil || commands[0].Palette.Verb != "confine-front" || commands[0].Palette.Args["selector"] != queued.ScopeID {
-		t.Fatalf("confirm commands=%+v, want one confine-front dispatch", commands)
+	// A successful direct result refreshes viewTop immediately and clears dispatch state.
+	state, refresh := onPaletteResult(state, paletteApplied, descriptors)
+	if state.PaletteDispatching || state.PaletteDispatchedVerb != "" || state.PaletteDirect {
+		t.Fatalf("after result, dispatch state remained: %+v", state)
 	}
-	if !state.PaletteDispatching {
-		t.Fatal("confirming did not mark the dispatch in flight")
+	hasTopFetch := false
+	for _, cmd := range refresh {
+		if cmd.Kind == cmdFetch && cmd.View == viewTop {
+			hasTopFetch = true
+		}
+	}
+	if !hasTopFetch {
+		t.Fatalf("after applied direct front, refresh=%+v, want immediate viewTop fetch", refresh)
+	}
+	// On standalone `aira top` (topOnlyViews, no data views), refresh is solely viewTop.
+	topOnly := newTUIStateForViews(8, topOnlyViews, nil)
+	topOnly.PaletteDispatching, topOnly.PaletteDispatchedVerb, topOnly.PaletteDirect = true, "confine-front", true
+	topOnly, topOnlyRefresh := onPaletteResult(topOnly, paletteApplied, descriptors)
+	if len(topOnlyRefresh) != 1 || topOnlyRefresh[0].Kind != cmdFetch || topOnlyRefresh[0].View != viewTop {
+		t.Fatalf("standalone top refresh=%+v, want single viewTop fetch", topOnlyRefresh)
 	}
 }
 
-// verifies: AIRA-309 test 19 — the confirmation states that `top` has no owner
-// identity and that confirming overrides the owner check for the job's owner,
-// and names the job, its request and its listed position.
-func TestTopFrontConfirmationStatesTheSteal(t *testing.T) {
-	state, _ := topFrontState(t, false)
-	state = onTopHighlight(state, 3)
-	state, _ = onTUIKey(state, 'f', core.New(nil).DispatchDescriptors())
-	if state.PaletteConfirm == nil {
-		t.Fatal("no confirmation")
+// verifies: AIRA-402 — on a live `aira top` runtime, pressing `f` on a queued
+// row dispatches confine-front immediately with no confirmation modal, stays on
+// the dashboard on success, and surfaces daemon refusals cleanly on failure.
+func TestTopFrontRuntimeDispatchesDirectlyAndSurfacesErrors(t *testing.T) {
+	queued := topQueuedTestRecord("CONFINE-zulu-201-cc@session-q", "zulu", 4*gib)
+	data, _ := json.Marshal(runner.ConfineFrontResult{Status: "pushed", ScopeID: queued.ScopeID})
+	dispatcher := &topDialogDispatcher{
+		caller: "session-a",
+		queued: []runner.ConfineRecord{queued},
+		reply:  core.Response{OK: true, Code: "OK", RawData: data},
 	}
-	summary := state.PaletteConfirm.Summary
-	for _, want := range []string{"zulu", "owner session-q", "4096M req", "listed queue position 1", "aira top has no owner identity", "--steal", "session-q's job", "holds every job behind it"} {
-		if !strings.Contains(summary, want) {
-			t.Fatalf("confirmation %q does not say %q", summary, want)
-		}
+	runtime, screen, keys := startTopKillRuntime(t, dispatcher, 100, 30, 2)
+	keys.press(t, runeKey('f'))
+	testdeadline.Eventually(t, time.Second, func() bool { return len(dispatcher.writes()) == 1 }, "f did not dispatch confine-front directly")
+	eventuallyOnUI(t, runtime, time.Second, func() bool { return !runtime.state.PaletteDispatching }, "direct front dispatch did not settle")
+	if page := frontPage(t, runtime); page != dashboardPage {
+		t.Fatalf("direct front success opened %q, want dashboardPage", page)
+	}
+	write := dispatcher.writes()[0]
+	if write.Verb != "confine-front" || write.Args["selector"] != queued.ScopeID || write.Args["steal"] != true || write.Args["owner"] != "session-a" {
+		t.Fatalf("sent %+v, want confine-front of %s with steal=true as session-a", write, queued.ScopeID)
+	}
+
+	// On daemon refusal, the error is surfaced cleanly via the Result dialog.
+	dispatcher.mu.Lock()
+	dispatcher.reply = core.Response{Code: runner.CodeConfineNotQueued, Error: runner.CodeConfineNotQueued + ": already admitted", Exit: 1}
+	dispatcher.mu.Unlock()
+	keys.press(t, runeKey('f'))
+	text := waitForSimulationText(t, runtime, screen, runner.CodeConfineNotQueued)
+	if page := frontPage(t, runtime); page != paletteResultPage || !strings.Contains(text, "REJECTED") {
+		t.Fatalf("direct front refusal page=%q text=\n%s", page, text)
+	}
+	keys.press(t, specialKey(tcell.KeyEscape))
+	keys.barrier(t)
+	if page := frontPage(t, runtime); page != dashboardPage {
+		t.Fatalf("Esc did not close refusal dialog: %q", page)
 	}
 }
 
@@ -138,27 +176,25 @@ func TestTopQueuedRowMarksAPushedJob(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-309 review advisory — a push from `top` is attributed: the
-// request carries the caller identity resolved at startup, so the daemon's
-// audit line names the pusher. steal=false only for the caller's OWN job under
-// an attested identity (what the shared guard passes without --steal); every
-// other push sends steal=true and the page says whose job it overrides.
+// verifies: AIRA-309 review advisory, AIRA-402 — a push from `top` is
+// attributed: the request carries the caller identity resolved at startup, so
+// the daemon's audit line names the pusher. steal=false only for the caller's
+// OWN job under an attested identity; every other push sends steal=true.
 func TestTopFrontPushIsAttributedToTheCaller(t *testing.T) {
 	descriptors := core.New(nil).DispatchDescriptors()
 	for _, test := range []struct {
 		name, caller, scopeID string
 		wantOwner             string
 		wantSteal             bool
-		wantText, notText     string
 	}{
 		{name: "another session's job", caller: "session-a", scopeID: "CONFINE-zulu-201-cc@session-q",
-			wantOwner: "session-a", wantSteal: true, wantText: "You are session-a; confirming overrides the owner check (--steal) for session-q's job"},
+			wantOwner: "session-a", wantSteal: true},
 		{name: "own job", caller: "session-q", scopeID: "CONFINE-zulu-201-cc@session-q",
-			wantOwner: "session-q", wantSteal: false, wantText: "It is your job (session-q)", notText: "--steal"},
+			wantOwner: "session-q", wantSteal: false},
 		{name: "inferred caller", caller: "@cwd-session-q", scopeID: "CONFINE-zulu-201-cc@session-q",
-			wantOwner: "@cwd-session-q", wantSteal: true, wantText: "You are @cwd-session-q; confirming overrides the owner check (--steal)"},
+			wantOwner: "@cwd-session-q", wantSteal: true},
 		{name: "unknown caller on an unknown-owned job", caller: "", scopeID: "CONFINE-zulu-201-cc@" + runner.ConfineUnknownOwner,
-			wantOwner: runner.ConfineUnknownOwner, wantSteal: true, wantText: "aira top has no owner identity"},
+			wantOwner: runner.ConfineUnknownOwner, wantSteal: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			queued := topQueuedTestRecord(test.scopeID, "zulu", 4*gib)
@@ -174,20 +210,13 @@ func TestTopFrontPushIsAttributedToTheCaller(t *testing.T) {
 			if got := state.Panels[viewTop].SelectedID; got != test.scopeID {
 				t.Fatalf("test premise: selected %q, want %q", got, test.scopeID)
 			}
-			state, _ = onTUIKey(state, 'f', descriptors)
-			confirm := state.PaletteConfirm
-			if confirm == nil {
-				t.Fatal("no confirmation")
+			state, commands := onTUIKey(state, 'f', descriptors)
+			if state.PaletteConfirm != nil || state.PaletteOpen || !state.PaletteDispatching || len(commands) != 1 || commands[0].Kind != cmdPalette || commands[0].Palette == nil {
+				t.Fatalf("f state confirm=%+v open=%v dispatching=%v commands=%+v, want direct dispatch", state.PaletteConfirm, state.PaletteOpen, state.PaletteDispatching, commands)
 			}
-			args := confirm.Request.Args
+			args := commands[0].Palette.Args
 			if args["owner"] != test.wantOwner || args["steal"] != test.wantSteal {
 				t.Fatalf("owner=%v steal=%v, want owner=%s steal=%v", args["owner"], args["steal"], test.wantOwner, test.wantSteal)
-			}
-			if !strings.Contains(confirm.Summary, test.wantText) {
-				t.Fatalf("confirmation %q does not say %q", confirm.Summary, test.wantText)
-			}
-			if test.notText != "" && strings.Contains(confirm.Summary, test.notText) {
-				t.Fatalf("confirmation %q says %q for the caller's own job", confirm.Summary, test.notText)
 			}
 		})
 	}

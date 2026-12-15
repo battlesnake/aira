@@ -118,20 +118,19 @@ func TestConfineFrontDaemonDownIsRefusedAndNeverKills(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-309 — the `aira top` palette path delivers the push. The
-// palette is routed-only and refuses client-routed verbs (Sol P0), and
-// confine-front is client-routed, so `f` reached the confirmation and then
-// failed with "not daemon-routed" until DispatchPalette admitted this one verb
-// through the management exchange. Driven from the real confirmation the `f`
-// key builds, through executePaletteRequest, the executor's own call.
+// verifies: AIRA-309, AIRA-402 — the `aira top` direct dispatch path delivers
+// the push. The palette is routed-only and refuses client-routed verbs (Sol P0),
+// and confine-front is client-routed, so DispatchPalette admits this verb
+// through the management exchange. Driven from the real request the `f` key
+// emits, through executePaletteRequest, the executor's own call.
 func TestTopFrontPushReachesTheDaemonThroughThePalette(t *testing.T) {
 	state, queued := topFrontState(t, false)
 	state = onTopHighlight(state, 3)
-	state, _ = onTUIKey(state, 'f', core.New(nil).DispatchDescriptors())
-	if state.PaletteConfirm == nil {
-		t.Fatal("no confirmation")
+	state, commands := onTUIKey(state, 'f', core.New(nil).DispatchDescriptors())
+	if state.PaletteConfirm != nil || len(commands) != 1 || commands[0].Kind != cmdPalette || commands[0].Palette == nil {
+		t.Fatalf("f did not dispatch directly: confirm=%+v commands=%+v", state.PaletteConfirm, commands)
 	}
-	request := state.PaletteConfirm.Request
+	request := *commands[0].Palette
 
 	var sent []daemon.RequestFrame
 	reply := daemon.ResponseFrame{OK: true, Code: "OK"}

@@ -71,7 +71,7 @@ func (d *topDialogDispatcher) Dispatch(ctx context.Context, _ daemon.WorktreeSco
 		listing.Queued = d.queued
 		data, _ := json.Marshal(listing)
 		return core.Response{OK: true, Code: "OK", RawData: data}
-	case "confine-resize", "confine-kill":
+	case "confine-resize", "confine-kill", "confine-front", "confine-session-tier":
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.sent = append(d.sent, clonePaletteRequest(request))
@@ -139,10 +139,10 @@ func openResizeForm(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationSc
 	keys.press(t, specialKey(tcell.KeyEnter), specialKey(tcell.KeyEnter))
 }
 
-func openResizeConfirmation(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationScreen, keys *keyTracker) {
+func openKillConfirmation(t *testing.T, runtime *tuiRuntime, screen tcell.SimulationScreen, keys *keyTracker) {
 	t.Helper()
-	openResizeForm(t, runtime, screen, keys, "2G")
-	waitForSimulationText(t, runtime, screen, "Confirm mutation")
+	keys.press(t, runeKey('K'), runeKey('K'))
+	waitForSimulationText(t, runtime, screen, "Confirm DESTRUCTIVE")
 }
 
 // buttonCell is how a button label is drawn: its first letter's attributes and
@@ -193,13 +193,13 @@ func assertFocusedButton(t *testing.T, runtime *tuiRuntime, screen tcell.Simulat
 	}
 }
 
-// verifies: AIRA-342 item 1, at 80x24 — the resize confirmation starts on
-// Cancel; focus reads from attributes and the marker; Left, Right and Tab move
-// it; Enter presses only the focused button; Esc cancels.
+// verifies: AIRA-342 item 1, AIRA-402, at 80x24 — the kill confirmation starts
+// on Cancel; focus reads from attributes and the marker; Left, Right and Tab
+// move it; Enter presses only the focused button; Esc cancels.
 func TestDialogButtonFocusEnterAndEsc(t *testing.T) {
 	dispatcher := &topDialogDispatcher{reply: core.Response{OK: true, Code: "OK", RawData: json.RawMessage(`{}`)}}
 	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 80, 24)
-	openResizeConfirmation(t, runtime, screen, keys)
+	openKillConfirmation(t, runtime, screen, keys)
 	if text := simulationTextOnUI(t, runtime, screen); !strings.Contains(text, "Tab/←→ move · Enter presses ▶ · Esc cancels") {
 		t.Fatalf("the confirmation carries no key hint:\n%s", text)
 	}
@@ -216,12 +216,12 @@ func TestDialogButtonFocusEnterAndEsc(t *testing.T) {
 		return frame.content.(*tview.Flex).GetItem(0).(*tview.TextView).GetText(true)
 	})
 	inside, _ := dialogInterior(t, runtime, screen, "")
-	if !strings.Contains(body, "Action: confine-resize") || !strings.Contains(inside, strings.Join(strings.Fields(body), "")) {
+	if !strings.Contains(body, "Action: confine-kill") || !strings.Contains(inside, strings.Join(strings.Fields(body), "")) {
 		t.Fatalf("the confirmation %q is not whole inside the dialog:\n%s", body, simulationTextOnUI(t, runtime, screen))
 	}
 	// The request's exact arguments are in it, through the last one, and the
 	// hint offers no scrolling it does not need.
-	if !strings.Contains(inside, "Sends:memory_reserve=2Gowner=session-aselector="+dialogTestJob+"slice=") || !strings.Contains(inside, "steal=false") || strings.Contains(inside, "PgUp") {
+	if !strings.Contains(inside, "Sends:owner=session-aselector="+dialogTestJob+"slice=") || !strings.Contains(inside, "steal=false") || strings.Contains(inside, "PgUp") {
 		t.Fatalf("the confirmation does not show the request's arguments through steal=false, or offers scrolling:\n%s", simulationTextOnUI(t, runtime, screen))
 	}
 	keys.press(t, specialKey(tcell.KeyLeft))
@@ -235,7 +235,7 @@ func TestDialogButtonFocusEnterAndEsc(t *testing.T) {
 		t.Fatalf("Enter on Cancel sent %+v or left the dialog open", writes)
 	}
 
-	openResizeConfirmation(t, runtime, screen, keys)
+	openKillConfirmation(t, runtime, screen, keys)
 	keys.press(t, specialKey(tcell.KeyTab))
 	assertFocusedButton(t, runtime, screen, "Confirm", "Cancel", "after Tab")
 	keys.press(t, specialKey(tcell.KeyEscape))
@@ -244,39 +244,39 @@ func TestDialogButtonFocusEnterAndEsc(t *testing.T) {
 		t.Fatalf("Esc sent %+v or left the dialog open", writes)
 	}
 
-	openResizeConfirmation(t, runtime, screen, keys)
+	openKillConfirmation(t, runtime, screen, keys)
 	keys.press(t, specialKey(tcell.KeyTab), specialKey(tcell.KeyEnter))
 	testdeadline.Eventually(t, time.Second, func() bool { return len(dispatcher.writes()) == 1 }, "Enter on Confirm sent nothing")
-	if write := dispatcher.writes()[0]; write.Args["memory_reserve"] != "2G" || write.Args["selector"] != dialogTestJob {
-		t.Fatalf("Enter on Confirm sent %+v, want alpha's resize to 2G", write)
+	if write := dispatcher.writes()[0]; write.Verb != "confine-kill" || write.Args["selector"] != dialogTestJob {
+		t.Fatalf("Enter on Confirm sent %+v, want alpha's kill", write)
 	}
 }
 
 // verifies: AIRA-342 item 2 — the result shows no JSON until `d`, which shows
 // the raw reply and hides it again.
 func TestDialogResultHidesJSONBehindD(t *testing.T) {
-	data, _ := json.Marshal(runner.ConfineResizeResult{Status: "resized", ScopeID: dialogTestJob, Name: "alpha", Owner: "session-a", OldReserveBytes: 8 * gib, NewReserveBytes: 2 * gib})
+	data, _ := json.Marshal(runner.ConfineKillResult{Status: "killed", Phase: "running", ScopeID: dialogTestJob, Name: "alpha", Owner: "session-a"})
 	dispatcher := &topDialogDispatcher{reply: core.Response{OK: true, Code: "OK", RawData: data}}
 	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 80, 24)
-	openResizeConfirmation(t, runtime, screen, keys)
+	openKillConfirmation(t, runtime, screen, keys)
 	keys.press(t, specialKey(tcell.KeyTab), specialKey(tcell.KeyEnter))
 	text := waitForSimulationText(t, runtime, screen, "APPLIED")
-	for _, want := range []string{"Name: alpha (owner session-a)", "Reserve: 8192M → 2048M", "Esc closes · d details"} {
+	for _, want := range []string{"Name: alpha (owner session-a)", "Status: killed", "Phase: running", "Esc closes · d details"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("the result does not say %q:\n%s", want, text)
 		}
 	}
-	if strings.ContainsAny(text, "{}") || strings.Contains(text, "new_reserve_bytes") {
+	if strings.ContainsAny(text, "{}") || strings.Contains(text, `"scope_id"`) {
 		t.Fatalf("the result shows JSON before d:\n%s", text)
 	}
 	keys.press(t, runeKey('d'))
 	keys.barrier(t)
-	if text = simulationTextOnUI(t, runtime, screen); !strings.Contains(text, `"new_reserve_bytes": 2147483648`) {
+	if text = simulationTextOnUI(t, runtime, screen); !strings.Contains(text, `"scope_id": "`+dialogTestJob+`"`) {
 		t.Fatalf("d did not reveal the raw reply:\n%s", text)
 	}
 	keys.press(t, runeKey('d'))
 	keys.barrier(t)
-	if text = simulationTextOnUI(t, runtime, screen); strings.Contains(text, "new_reserve_bytes") {
+	if text = simulationTextOnUI(t, runtime, screen); strings.Contains(text, `"scope_id"`) {
 		t.Fatalf("a second d did not hide the details:\n%s", text)
 	}
 }
@@ -313,13 +313,14 @@ func TestDialogRefusedSizeIsShownAboveTheForm(t *testing.T) {
 }
 
 // verifies: AIRA-342 item 1 — with the longest job name (100) and owner (64)
-// the CLI accepts, the resize confirmation is taller than 80x24 allows: the
-// hint says PgUp/PgDn scroll, the buttons stay with Cancel focused, and PgDn
-// reaches the last argument (the form holds the focus; the keys go to the body).
+// the CLI accepts on a short viewport, the kill confirmation is taller than the
+// viewport allows: the hint says PgUp/PgDn scroll, the buttons stay with Cancel
+// focused, and PgDn reaches the last argument (the form holds the focus; the
+// keys go to the body).
 func TestDialogLongConfirmationScrollsToItsLastArgument(t *testing.T) {
 	dispatcher := &topDialogDispatcher{name: strings.Repeat("n", 100), owner: strings.Repeat("o", 64), reply: core.Response{OK: true, Code: "OK", RawData: json.RawMessage(`{}`)}}
-	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 80, 24)
-	openResizeConfirmation(t, runtime, screen, keys)
+	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 80, 18)
+	openKillConfirmation(t, runtime, screen, keys)
 	inside, _ := dialogInterior(t, runtime, screen, "")
 	if strings.Contains(inside, "steal=false") || !strings.Contains(inside, "PgUp/PgDnscroll") {
 		t.Fatalf("premise: the long confirmation fits, or the hint does not offer scrolling:\n%s", simulationTextOnUI(t, runtime, screen))
@@ -515,7 +516,7 @@ func TestDialogOverlayPreservesAndDimsDashboardCells(t *testing.T) {
 	}
 
 	// Open confirmation overlay over the top dashboard.
-	openResizeConfirmation(t, runtime, screen, keys)
+	openKillConfirmation(t, runtime, screen, keys)
 
 	// Underlying dashboard cells outside the centered dialog remain visible AND dimmed.
 	found, attrs = cellAttrsAt(t, runtime, screen, "System RAM")
@@ -531,7 +532,7 @@ func TestDialogOverlayPreservesAndDimsDashboardCells(t *testing.T) {
 	}
 
 	// Dialog's own title/body inside the centered box is NOT dimmed.
-	foundTitle, attrsTitle := cellAttrsAt(t, runtime, screen, "Confirm mutation")
+	foundTitle, attrsTitle := cellAttrsAt(t, runtime, screen, "Confirm DESTRUCTIVE")
 	if !foundTitle || attrsTitle&tcell.AttrDim != 0 {
 		t.Fatalf("dialog title found=%v attrs=%v, want visible and undimmed", foundTitle, attrsTitle)
 	}

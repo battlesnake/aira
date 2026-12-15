@@ -571,9 +571,9 @@ func (d *daemonDispatcher) DispatchPalette(ctx context.Context, scope daemon.Wor
 		}
 	}
 	if canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-kill" || canonical == "confine-session-tier" {
-		// AIRA-309. `aira top`'s `f` key (topFrontConfirm), AIRA-312's `e` key
-		// (topResizeConfirm) and AIRA-271's KK (topKillConfirm) are the confirmed
-		// row actions that are client-routed:
+		// AIRA-309 / AIRA-402. `aira top`'s `f` (topFrontDispatch), `e`
+		// (topResizeDispatch), `t` (topTierDispatch) and AIRA-271's confirmed
+		// KK (topKillConfirm) are the top row actions that are client-routed:
 		// both verbs are project-less confine management and go through the same
 		// management exchange as the CLI's `confine --front` / `--resize`
 		// (dispatchConfineManagementOnce), never through a project store. The

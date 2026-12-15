@@ -116,17 +116,43 @@ func setTopConfirm(state tuiState, verb, summary string, args map[string]any) tu
 	return state
 }
 
-func topFrontConfirm(state tuiState, row tableRow) (tuiState, []tuiCmd) {
-	caller := topConfineCaller(state)
-	own, clause := topOwnerCheckClause(caller, row.ID, "push")
-	summary := row.ConfirmText
-	if summary == "" {
-		summary = "push " + row.ID + " to the front of the admission queue"
+// dispatchTopAction sends a non-destructive top action directly without
+// opening a confirmation modal.
+//
+// covers: AIRA-402
+func dispatchTopAction(state tuiState, verb string, args map[string]any) (tuiState, []tuiCmd) {
+	if state.PaletteDispatching {
+		return state, nil
 	}
-	summary += ". It then holds every job behind it until it fits. " + clause
-	return setTopConfirm(state, "confine-front", summary, map[string]any{
+	request := clonePaletteRequest(core.Request{Verb: verb, Args: args})
+	state.InlineAction = nil
+	state.InlineError = ""
+	state.PaletteConfirm = nil
+	state.PaletteOpen = false
+	state.PaletteDispatching = true
+	state.PaletteDispatchedVerb = verb
+	state.PaletteDirect = true
+	return state, []tuiCmd{{Kind: cmdPalette, Palette: &request}}
+}
+
+// topCallerOwnsScope reports whether caller holds an attested identity matching
+// the scope's parsed owner (used to decide steal = !own on direct confine actions).
+//
+// covers: AIRA-402
+func topCallerOwnsScope(caller, scopeID string) bool {
+	_, _, _, jobOwner, ok := runner.ParseConfineScopeID(scopeID)
+	return ok && runner.ConfineOwnerIsAttested(caller) && caller == jobOwner
+}
+
+// topFrontDispatch dispatches confine-front immediately for a queued row.
+//
+// covers: AIRA-402
+func topFrontDispatch(state tuiState, row tableRow) (tuiState, []tuiCmd) {
+	caller := topConfineCaller(state)
+	own := topCallerOwnsScope(caller, row.ID)
+	return dispatchTopAction(state, "confine-front", map[string]any{
 		"selector": row.ID, "steal": !own, "slice": runner.ResolveConfineSlice(""), "owner": caller,
-	}), nil
+	})
 }
 
 func onTopKillKey(state tuiState) (tuiState, []tuiCmd) {
@@ -175,25 +201,6 @@ func topConfineCaller(state tuiState) string {
 	return state.ConfineOwner
 }
 
-func topOwnerCheckClause(caller, scopeID, action string) (bool, string) {
-	jobOwner := ""
-	if _, _, _, parsed, ok := runner.ParseConfineScopeID(scopeID); ok {
-		jobOwner = parsed
-	}
-	owner := jobOwner
-	if owner == "" {
-		owner = "an unknown owner"
-	}
-	switch {
-	case runner.ConfineOwnerIsAttested(caller) && caller == jobOwner:
-		return true, "It is your job (" + caller + ")."
-	case caller == runner.ConfineUnknownOwner:
-		return false, "aira top has no owner identity; confirming overrides the owner check (--steal) for " + owner + "'s job."
-	default:
-		return false, "You are " + caller + "; confirming overrides the owner check (--steal) for " + owner + "'s job, and the " + action + " is logged as yours."
-	}
-}
-
 func topRowSessionOwner(scopeID string) string {
 	_, _, _, owner, ok := runner.ParseConfineScopeID(scopeID)
 	if !ok || owner == runner.ConfineUnknownOwner {
@@ -202,25 +209,28 @@ func topRowSessionOwner(scopeID string) string {
 	return owner
 }
 
-func topTierConfirm(state tuiState, tier string) tuiState {
-	pending := state.InlineAction
-	session := pending.Values["session"]
-	summary := "Set session " + session + " to " + strings.ToUpper(tier) + ". Changes the order of its waiting and future jobs only; running jobs are not affected. Kept until changed."
-	pending.Stage = inlineStageConfirm
-	return setTopConfirm(state, topTierVerb, summary, map[string]any{
+// topTierDispatch dispatches confine-session-tier immediately after picking a tier.
+//
+// covers: AIRA-402
+func topTierDispatch(state tuiState, tier string) (tuiState, []tuiCmd) {
+	session := state.InlineAction.Values["session"]
+	return dispatchTopAction(state, topTierVerb, map[string]any{
 		"session": session, "tier": tier, "owner": topConfineCaller(state),
 	})
 }
 
-func topResizeConfirm(state tuiState, raw string) (tuiState, []tuiCmd) {
+// topResizeDispatch validates the typed reserve and dispatches confine-resize
+// immediately without a confirmation modal.
+//
+// covers: AIRA-402
+func topResizeDispatch(state tuiState, raw string) (tuiState, []tuiCmd) {
 	pending := state.InlineAction
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		state.InlineError = "E_CONFINE_ARGUMENT_INVALID: lower reserve requires the new reserve, e.g. 2G"
 		return state, nil
 	}
-	size, err := runner.ParseConfineResizeReserve(raw)
-	if err != nil {
+	if _, err := runner.ParseConfineResizeReserve(raw); err != nil {
 		shown := raw
 		if runes := []rune(raw); len(runes) > 24 {
 			shown = string(runes[:24]) + "…"
@@ -230,19 +240,11 @@ func topResizeConfirm(state tuiState, raw string) (tuiState, []tuiCmd) {
 		return state, nil
 	}
 	caller := topConfineCaller(state)
-	own, clause := topOwnerCheckClause(caller, pending.TargetID, "resize")
-	job := pending.Summary
-	if job == "" {
-		job = pending.TargetID
-	}
-	summary := fmt.Sprintf("lower the admission reserve of %s to %s (%d bytes). ", job, raw, size) +
-		"This edits the admission ledger only: the job's memory.max cap is unchanged; its OOM-steering budget drops to the new reserve, so an overrun past it makes the job the preferred OOM victim under pressure; and any re-declare drops it: a daemon reconnect restores the booking the job was granted with (a pin-charge-discounted booking stays discounted), a daemon restart books the full pin. " +
-		"The daemon refuses a size that is not smaller than the current reserve or is below the job's live memory use at that moment. " + clause
-	pending.Stage = inlineStageConfirm
-	return setTopConfirm(state, "confine-resize", summary, map[string]any{
+	own := topCallerOwnsScope(caller, pending.TargetID)
+	return dispatchTopAction(state, "confine-resize", map[string]any{
 		"selector": pending.TargetID, topResizeMemoryArg: raw, "steal": !own,
 		"slice": runner.ResolveConfineSlice(""), "owner": caller,
-	}), nil
+	})
 }
 
 func inlineMiniFormTitle(pending *inlineActionState) string {
@@ -300,9 +302,7 @@ func onInlineActionStart(state tuiState, action inlineAction, descriptors []core
 			state.InlineAction = nil
 			return state, nil
 		}
-		state.InlineAction = pending
-		pending.Stage = inlineStageConfirm
-		return topFrontConfirm(state, row)
+		return topFrontDispatch(state, row)
 	case topTierVerb:
 		owner := row.SessionOwner
 		if owner == "" {
@@ -366,7 +366,7 @@ func onInlineActionPick(state tuiState, value string, descriptors []core.Dispatc
 	}
 	pending.Values[pending.Action.ValueArg] = value
 	if pending.Action.Verb == topTierVerb {
-		return topTierConfirm(state, value), nil
+		return topTierDispatch(state, value)
 	}
 	if pending.Action.Verb == "find" && pending.Action.Operation == "set" && value == "waived" {
 		if !inlineDescriptorArgsPresent(descriptors, "find", "reason", "actor") {
@@ -387,7 +387,7 @@ func onInlineMiniFormSubmit(state tuiState, values map[string]string, descriptor
 	}
 	state.InlineError = ""
 	if pending.Action.Verb == "confine-resize" {
-		return topResizeConfirm(state, values[topResizeMemoryArg])
+		return topResizeDispatch(state, values[topResizeMemoryArg])
 	}
 	for _, name := range pending.FormArgs {
 		if strings.TrimSpace(values[name]) == "" {

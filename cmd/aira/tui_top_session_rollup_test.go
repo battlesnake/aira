@@ -126,9 +126,11 @@ func TestTopSessionRollupKeyAndTierAction(t *testing.T) {
 	if sT.InlineAction == nil || sT.InlineAction.Stage != inlineStagePicker {
 		t.Fatalf("t on session rollup row failed: inline=%+v err=%q", sT.InlineAction, sT.InlineError)
 	}
-	sT, _ = onInlineActionPick(sT, "high", descriptors)
-	if sT.PaletteConfirm == nil || sT.PaletteConfirm.Request.Args["session"] != claudeOwner || sT.PaletteConfirm.Request.Args["tier"] != "high" {
-		t.Fatalf("t confirm=%+v, want session=%s tier=high", sT.PaletteConfirm, claudeOwner)
+	// verifies: AIRA-402 — picking a tier dispatches confine-session-tier directly.
+	sT, tCmds := onInlineActionPick(sT, "high", descriptors)
+	if sT.PaletteConfirm != nil || sT.PaletteOpen || !sT.PaletteDispatching || len(tCmds) != 1 || tCmds[0].Kind != cmdPalette || tCmds[0].Palette == nil ||
+		tCmds[0].Palette.Args["session"] != claudeOwner || tCmds[0].Palette.Args["tier"] != "high" {
+		t.Fatalf("t direct dispatch state=(confirm=%+v open=%v dispatching=%v) cmds=%+v, want session=%s tier=high", sT.PaletteConfirm, sT.PaletteOpen, sT.PaletteDispatching, tCmds, claudeOwner)
 	}
 
 	// e, f, K must not treat a session rollup row as a single job.

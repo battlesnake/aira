@@ -474,8 +474,9 @@ func (r *tuiRuntime) applyAsync(message tuiMessage) {
 	case msgBoardTranslateResult:
 		r.state, commands = onBoardTranslateResult(r.state, message.Translate)
 	case msgPaletteResult:
+		direct := r.state.PaletteDispatching && r.state.PaletteDirect
 		r.state, commands = onPaletteResult(r.state, message.PaletteOutcome, r.descriptors)
-		if r.state.PaletteOpen {
+		if r.state.PaletteOpen || (direct && message.PaletteOutcome != paletteApplied) {
 			r.showPaletteResult(message.PaletteResult, message.PaletteDetails)
 		}
 	case msgDetailResult:
@@ -1091,6 +1092,9 @@ func (r *tuiRuntime) showInlinePicker() {
 				r.showPaletteConfirmation()
 			case r.state.InlineAction != nil && r.state.InlineAction.Stage == inlineStageMiniForm:
 				r.showInlineMiniForm()
+			case len(commands) > 0 && !r.state.PaletteOpen:
+				r.resetPaletteWidgets()
+				r.hideOverlayPages()
 			}
 		})
 	}
@@ -1142,6 +1146,9 @@ func (r *tuiRuntime) showInlineMiniForm() {
 			r.showPaletteResult("ERROR "+r.state.InlineError, "")
 		case r.state.PaletteConfirm != nil:
 			r.showPaletteConfirmation()
+		case len(commands) > 0 && !r.state.PaletteOpen:
+			r.resetPaletteWidgets()
+			r.hideOverlayPages()
 		}
 	}
 	r.outerPages.RemovePage(inlinePage).AddPage(inlinePage, d.page(), true, true)

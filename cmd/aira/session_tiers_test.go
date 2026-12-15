@@ -331,14 +331,15 @@ func tierTopState(t *testing.T, tiers *[]runner.ConfineSessionTier, queued ...ru
 	return state
 }
 
-// pickTier presses `t` on table row, picks tier and returns the confirmation.
-func pickTier(t *testing.T, state tuiState, row int, tier string) (tuiState, *paletteConfirm) {
+// pickTier presses `t` on table row, picks tier and returns the directly
+// dispatched request (nil when `t` refused the row).
+func pickTier(t *testing.T, state tuiState, row int, tier string) (tuiState, *core.Request) {
 	t.Helper()
 	descriptors := core.New(nil).DispatchDescriptors()
 	state = onTopHighlight(state, row)
 	state, commands := onTUIKey(state, 't', descriptors)
 	if len(commands) != 0 {
-		t.Fatalf("t dispatched before any confirmation: %v", commands)
+		t.Fatalf("t dispatched before picking a tier: %v", commands)
 	}
 	if state.InlineAction == nil || state.InlineAction.Stage != inlineStagePicker {
 		return state, nil
@@ -347,20 +348,27 @@ func pickTier(t *testing.T, state tuiState, row int, tier string) (tuiState, *pa
 		t.Fatalf("picker offers %s, want high,medium,low", got)
 	}
 	state, commands = onInlineActionPick(state, tier, descriptors)
-	if len(commands) != 0 {
-		t.Fatalf("the pick dispatched before the confirmation: %v", commands)
+	if state.PaletteConfirm != nil || state.PaletteOpen || state.InlineAction != nil {
+		t.Fatalf("picking tier left modal/inline state: confirm=%+v open=%v inline=%+v", state.PaletteConfirm, state.PaletteOpen, state.InlineAction)
 	}
-	return state, state.PaletteConfirm
+	if !state.PaletteDispatching || state.PaletteDispatchedVerb != "confine-session-tier" || !state.PaletteDirect {
+		t.Fatalf("picking tier did not mark direct dispatch: dispatching=%v verb=%q direct=%v", state.PaletteDispatching, state.PaletteDispatchedVerb, state.PaletteDirect)
+	}
+	if len(commands) != 1 || commands[0].Kind != cmdPalette || commands[0].Palette == nil {
+		t.Fatalf("picking tier commands=%+v, want one immediate confine-session-tier dispatch", commands)
+	}
+	return state, commands[0].Palette
 }
 
-// verifies: AIRA-381 T19b — through the `aira top` model and DispatchPalette to
-// a REAL daemon: `t` then a pick on a running row and on a queued row each
-// sets the row's FULL owner parsed from its scope id (a queued row whose
-// SESSION cell shows a tmux name included), the sent request has no slice and
-// the caller as owner; an ownerless row sends nothing; `f` on a running row and
-// `e` on a queued row are still refused E_TUI_INLINE_ROW_KIND. Mutations: send
-// the SESSION cell text; drop AnyRow (one row kind refused); widen another
-// action's gate; DispatchPalette not admitting the verb.
+// verifies: AIRA-381 T19b, AIRA-402 — through the `aira top` model and
+// DispatchPalette to a REAL daemon: `t` then a pick on a running row and on a
+// queued row each dispatches immediately (no confirmation modal) and sets the
+// row's FULL owner parsed from its scope id (a queued row whose SESSION cell
+// shows a tmux name included), the sent request has no slice and the caller as
+// owner; an ownerless row sends nothing; `f` on a running row and `e` on a
+// queued row are still refused E_TUI_INLINE_ROW_KIND. Mutations: send the
+// SESSION cell text; drop AnyRow (one row kind refused); widen another action's
+// gate; DispatchPalette not admitting the verb.
 func TestTopTierKeySetsTheRowOwnerThroughARealDaemon(t *testing.T) {
 	paths := tierDaemon(t, t.TempDir())
 	const claude = "cc-1a2b3c4d-0000-4000-8000-000000000001"
@@ -383,18 +391,15 @@ func TestTopTierKeySetsTheRowOwnerThroughARealDaemon(t *testing.T) {
 		{1, "high", "field"},
 		{3, "low", claude},
 	} {
-		_, confirm := pickTier(t, state, test.row, test.tier)
-		if confirm == nil || confirm.Verb != "confine-session-tier" || !paletteConfirmEnabled(confirm) {
-			t.Fatalf("row %d: confirm %+v, want an enabled confine-session-tier confirmation", test.row, confirm)
+		_, req := pickTier(t, state, test.row, test.tier)
+		if req == nil || req.Verb != "confine-session-tier" {
+			t.Fatalf("row %d: req %+v, want an immediate confine-session-tier request", test.row, req)
 		}
-		args := confirm.Request.Args
+		args := req.Args
 		if _, has := args["slice"]; has || args["session"] != test.session || args["tier"] != test.tier || args["owner"] != "operator" {
-			t.Fatalf("row %d: request %+v, want session %s tier %s owner operator and no slice", test.row, confirm.Request, test.session, test.tier)
+			t.Fatalf("row %d: request %+v, want session %s tier %s owner operator and no slice", test.row, *req, test.session, test.tier)
 		}
-		if want := "Set session " + test.session + " to " + strings.ToUpper(test.tier) + "."; !strings.Contains(confirm.Summary, want) || !strings.Contains(confirm.Summary, "running jobs are not affected") {
-			t.Fatalf("row %d: page %q", test.row, confirm.Summary)
-		}
-		result := executePaletteRequest(context.Background(), dispatcher, daemon.WorktreeScope{}, confirm.Request)
+		result := executePaletteRequest(context.Background(), dispatcher, daemon.WorktreeScope{}, *req)
 		if result.Outcome != paletteApplied || !strings.Contains(result.Text, "session "+test.session+": medium -> "+test.tier) {
 			t.Fatalf("row %d: outcome %v text %q", test.row, result.Outcome, result.Text)
 		}
@@ -403,9 +408,9 @@ func TestTopTierKeySetsTheRowOwnerThroughARealDaemon(t *testing.T) {
 		t.Fatalf("store %v", got)
 	}
 	// An ownerless row (bravo) sends nothing and says why.
-	refused, confirm := pickTier(t, state, 2, "low")
-	if confirm != nil || refused.InlineAction != nil || !strings.Contains(refused.InlineError, "no session owner to mark") {
-		t.Fatalf("ownerless row: confirm %+v error %q", confirm, refused.InlineError)
+	refused, req := pickTier(t, state, 2, "low")
+	if req != nil || refused.InlineAction != nil || !strings.Contains(refused.InlineError, "no session owner to mark") {
+		t.Fatalf("ownerless row: req %+v error %q", req, refused.InlineError)
 	}
 	// The other actions' gates are unchanged.
 	descriptors := core.New(nil).DispatchDescriptors()
@@ -417,6 +422,40 @@ func TestTopTierKeySetsTheRowOwnerThroughARealDaemon(t *testing.T) {
 		if after.PaletteConfirm != nil || len(commands) != 0 || !strings.HasPrefix(after.InlineError, "E_TUI_INLINE_ROW_KIND:") {
 			t.Fatalf("%c on row %d: confirm %+v error %q, want the row-kind refusal", test.key, test.row, after.PaletteConfirm, after.InlineError)
 		}
+	}
+}
+
+// verifies: AIRA-402 — on a live `aira top` runtime, `t`, select, Enter
+// dispatches confine-session-tier directly without any confirmation modal,
+// closes the picker back to the dashboard on success, and surfaces daemon
+// errors cleanly on failure.
+func TestTopTierRuntimeDispatchesDirectlyAndSurfacesErrors(t *testing.T) {
+	data, _ := json.Marshal(runner.ConfineSessionTierResult{Session: "session-a", Previous: "medium", Tier: "high"})
+	dispatcher := &topDialogDispatcher{reply: core.Response{OK: true, Code: "OK", RawData: data}}
+	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 100, 30)
+	keys.press(t, runeKey('t'))
+	waitForSimulationText(t, runtime, screen, "set session tier")
+	keys.press(t, specialKey(tcell.KeyEnter))
+	testdeadline.Eventually(t, time.Second, func() bool { return len(dispatcher.writes()) == 1 }, "Enter in tier picker did not dispatch confine-session-tier")
+	eventuallyOnUI(t, runtime, time.Second, func() bool { return !runtime.state.PaletteDispatching }, "direct tier dispatch did not settle")
+	if page := frontPage(t, runtime); page != dashboardPage {
+		t.Fatalf("direct tier success left %q open, want dashboardPage", page)
+	}
+	write := dispatcher.writes()[0]
+	if write.Verb != "confine-session-tier" || write.Args["session"] != "session-a" || write.Args["tier"] != "high" || write.Args["owner"] != "session-a" {
+		t.Fatalf("sent %+v, want confine-session-tier session-a high", write)
+	}
+
+	// On daemon refusal, the error is surfaced cleanly via the Result dialog.
+	dispatcher.mu.Lock()
+	dispatcher.reply = core.Response{Code: "E_CONFINE_ARGUMENT_INVALID", Error: "E_CONFINE_ARGUMENT_INVALID: rejected", Exit: 2}
+	dispatcher.mu.Unlock()
+	keys.press(t, runeKey('t'))
+	waitForSimulationText(t, runtime, screen, "set session tier")
+	keys.press(t, specialKey(tcell.KeyEnter))
+	text := waitForSimulationText(t, runtime, screen, "E_CONFINE_ARGUMENT_INVALID")
+	if page := frontPage(t, runtime); page != paletteResultPage || !strings.Contains(text, "REJECTED") {
+		t.Fatalf("direct tier refusal page=%q text=\n%s", page, text)
 	}
 }
 
