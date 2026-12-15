@@ -381,6 +381,12 @@ var ExitCodes = map[string]int{
 	"E_ENTRY_VALUE":      2,
 	"E_ENTRY_STATUS":     2,
 	"E_ENTRY_SUPERSEDED": 2,
+	// covers: AIRA-395 — schema-2 (entry-v1) verb guard refusal. The request
+	// names a verb or ticket-bearing argument that an entry store does not
+	// support (or an entry verb reached through a non-CLI face); no change of
+	// state lets the request through as written, so it takes 2 by the rule in
+	// the package comment.
+	"E_ENTRY_UNSUPPORTED": 2,
 }
 
 // ExitForCode maps a stable code to its documented process exit status. A code

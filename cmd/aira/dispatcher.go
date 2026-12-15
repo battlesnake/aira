@@ -21,6 +21,7 @@ import (
 	"aira/internal/codes"
 	"aira/internal/core"
 	"aira/internal/daemon"
+	"aira/internal/entry"
 	"aira/internal/gitcontext"
 	"aira/internal/runner"
 	"aira/internal/store"
@@ -150,6 +151,17 @@ func (d *daemonDispatcher) environment() func(string) string {
 func (d *daemonDispatcher) Dispatch(ctx context.Context, scope daemon.WorktreeScope, request core.Request) core.Response {
 	canonical, route := core.ClassifyRequest(request)
 	request.Verb = canonical
+	// covers: AIRA-395 — refuse unsupported schema-2 verbs/args before any state
+	// directory creation, prepareClientProject, or daemon exchange.
+	if scope.EntryStore {
+		if message, refused := entry.Guard(canonical, request.Args); refused {
+			return core.Response{
+				Code:  entry.CodeUnsupported,
+				Error: entry.CodeUnsupported + ": " + message,
+				Exit:  codes.ExitForCode(entry.CodeUnsupported),
+			}
+		}
+	}
 	// AIRA-201. confine-budget belongs here with its two siblings. It is
 	// RouteClient like the rest of the confine family, and every confine-management
 	// caller hands this method an EMPTY WorktreeScope because these verbs resolve
@@ -542,6 +554,22 @@ func (d *daemonDispatcher) TUILeaseToken(scope daemon.WorktreeScope, ticketID st
 func (d *daemonDispatcher) DispatchPalette(ctx context.Context, scope daemon.WorktreeScope, request core.Request) paletteDispatchAttempt {
 	canonical, route := core.ClassifyRequest(request)
 	request.Verb = canonical
+	// covers: AIRA-395 — refuse unsupported schema-2 verbs/args before any state
+	// directory creation or daemon exchange, preserving pre-send evidence.
+	if scope.EntryStore {
+		if message, refused := entry.Guard(canonical, request.Args); refused {
+			errText := entry.CodeUnsupported + ": " + message
+			return paletteDispatchAttempt{
+				Response: core.Response{
+					Code:  entry.CodeUnsupported,
+					Error: errText,
+					Exit:  codes.ExitForCode(entry.CodeUnsupported),
+				},
+				Err:  errors.New(errText),
+				Send: paletteSendNotSent,
+			}
+		}
+	}
 	if canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-kill" || canonical == "confine-session-tier" {
 		// AIRA-309. `aira top`'s `f` key (topFrontConfirm), AIRA-312's `e` key
 		// (topResizeConfirm) and AIRA-271's KK (topKillConfirm) are the confirmed

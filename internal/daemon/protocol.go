@@ -338,6 +338,11 @@ type WorktreeScope struct {
 	ConfigDigest      string             `json:"config_digest"`
 	StateID           string             `json:"state_id,omitempty"`
 	Bootstrap         bool               `json:"bootstrap,omitempty"`
+	// covers: AIRA-395 — EntryStore records whether the discovered project uses
+	// schema 2 (entry-v1). Excluded from the wire format (json:"-"): the daemon
+	// protocol is unchanged and the client dispatcher reads it locally before
+	// any state or daemon I/O.
+	EntryStore bool `json:"-"`
 }
 
 // StoreOptions maps the scope onto store.ScopeOptions, carrying
