@@ -35,48 +35,83 @@ func initSchema1Repo(t *testing.T) string {
 	return dir
 }
 
-// TestEntryVerbsOnSchema1FallThrough verifies that schema-1 projects keep their
-// exact pre-entry-v1 refusals and exit codes when entry verb names are typed.
+// TestEntryVerbsOnSchema1FallThrough verifies that schema-1 projects (both
+// valid and broken) keep their exact pre-entry-v1 refusals and exit codes when
+// entry verb names are typed (W3, R2).
 func TestEntryVerbsOnSchema1FallThrough(t *testing.T) {
-	repo := initSchema1Repo(t)
-	cases := []struct {
-		name     string
-		argv     []string
-		wantCode string
+	configs := []struct {
+		name string
+		cfg  string
 	}{
 		{
-			name:     "refs BL-1",
-			argv:     []string{"--scope-dir", repo, "refs", "BL-1"},
-			wantCode: "E_UNKNOWN_VERB",
+			name: "valid-schema1",
+			cfg:  `{"schema":1,"project":{"slug":"s1","prefixes":["SA"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`,
 		},
 		{
-			name:     "note BL-1",
-			argv:     []string{"--scope-dir", repo, "note", "BL-1"},
-			wantCode: "E_UNKNOWN_VERB",
+			name: "broken-lease-ttl",
+			cfg:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"lease":{"ttl_seconds":10}}`,
 		},
 		{
-			name:     "check --store",
-			argv:     []string{"--scope-dir", repo, "check", "--store"},
-			wantCode: "E_SELECTOR_INVALID",
+			name: "broken-unknown-field",
+			cfg:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"foo":1}`,
+		},
+		{
+			name: "broken-store-null",
+			cfg:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"store":null}`,
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			exit := RunWithDispatcher(tc.argv, &stdout, &stderr, failDispatcher{t})
-			if exit != 2 {
-				t.Fatalf("%q exit=%d, want 2 (stdout=%q stderr=%q)", tc.argv, exit, stdout.String(), stderr.String())
+	for _, cfgCase := range configs {
+		t.Run(cfgCase.name, func(t *testing.T) {
+			repo := initSchema1Repo(t)
+			if err := os.WriteFile(filepath.Join(repo, ".aira", "config"), []byte(cfgCase.cfg+"\n"), 0o644); err != nil {
+				t.Fatal(err)
 			}
-			var env struct {
-				OK   bool   `json:"ok"`
-				Code string `json:"code"`
+			cases := []struct {
+				name     string
+				argv     []string
+				wantCode string
+			}{
+				{
+					name:     "refs XX-1",
+					argv:     []string{"--scope-dir", repo, "refs", "XX-1"},
+					wantCode: "E_UNKNOWN_VERB",
+				},
+				{
+					name:     "note XX-1",
+					argv:     []string{"--scope-dir", repo, "note", "XX-1"},
+					wantCode: "E_UNKNOWN_VERB",
+				},
+				{
+					name:     "check --store",
+					argv:     []string{"--scope-dir", repo, "check", "--store"},
+					wantCode: "E_SELECTOR_INVALID",
+				},
+				{
+					name:     "list --all",
+					argv:     []string{"--scope-dir", repo, "list", "--all"},
+					wantCode: "E_SELECTOR_INVALID",
+				},
 			}
-			if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
-				t.Fatalf("%q invalid JSON: %v (%q)", tc.argv, err, stdout.String())
-			}
-			if env.OK || env.Code != tc.wantCode {
-				t.Fatalf("%q envelope ok=%v code=%q, want ok=false code=%q", tc.argv, env.OK, env.Code, tc.wantCode)
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var stdout, stderr bytes.Buffer
+					exit := RunWithDispatcher(tc.argv, &stdout, &stderr, failDispatcher{t})
+					if exit != 2 {
+						t.Fatalf("%q exit=%d, want 2 (stdout=%q stderr=%q)", tc.argv, exit, stdout.String(), stderr.String())
+					}
+					var env struct {
+						OK   bool   `json:"ok"`
+						Code string `json:"code"`
+					}
+					if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+						t.Fatalf("%q invalid JSON: %v (%q)", tc.argv, err, stdout.String())
+					}
+					if env.OK || env.Code != tc.wantCode {
+						t.Fatalf("%q envelope ok=%v code=%q, want ok=false code=%q", tc.argv, env.OK, env.Code, tc.wantCode)
+					}
+				})
 			}
 		})
 	}
@@ -379,16 +414,24 @@ func TestEntryCLIEndToEndW3W4W9W5(t *testing.T) {
 	}
 	restoreCfg()
 
-	// A5 regression: invalid schema-1 config with `list --all` must return
-	// E_CONFIG_INVALID (exit 2), never fall through to schema-1 parseArgs
-	// (`E_SELECTOR_INVALID: option --all requires a value`).
-	invalidS1Cfg := `{"schema":1,"project":{"slug":"x","prefixes":["BL"]},"store":null}` + "\n"
-	if err := os.WriteFile(cfgPath, []byte(invalidS1Cfg), 0o644); err != nil {
+	// R2: capitalized "Schema": 2 with project.prefixes: [] still reads E_CONFIG_INVALID on check --store.
+	var doc map[string]any
+	if err := json.Unmarshal(origCfg, &doc); err != nil {
 		t.Fatal(err)
 	}
-	exit, out, _ = runCLI("--scope-dir", repo, "list", "--all")
+	doc["Schema"] = doc["schema"]
+	delete(doc, "schema")
+	doc["project"].(map[string]any)["prefixes"] = []string{}
+	upperSchema2Cfg, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, upperSchema2Cfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exit, out, _ = runCLI("--scope-dir", repo, "check", "--store")
 	if exit != 2 || !strings.Contains(out, `"E_CONFIG_INVALID"`) {
-		t.Fatalf("invalid schema-1 config with list --all: exit=%d out=%s, want exit 2 E_CONFIG_INVALID", exit, out)
+		t.Fatalf("Schema:2 with project.prefixes:[] on check --store: exit=%d out=%s, want exit 2 E_CONFIG_INVALID", exit, out)
 	}
 	restoreCfg()
 

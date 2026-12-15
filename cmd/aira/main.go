@@ -209,25 +209,31 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		args = rewritten
 		verb = args[0]
 	}
-	// AIRA-394 (W3) / AIRA-403 (A5): Schema-2 entry-v1 client switch. Runs after
+	// AIRA-394 (W3) / AIRA-403 (R2): Schema-2 entry-v1 client switch. Runs after
 	// the worktree rewrite and before parseArgs so entry verbs never meet
 	// schema-1 option tables, buildRequest's grammar, canonicalEnumArgs, or the
-	// daemon. Any E_CONFIG_INVALID (including an invalid schema-1 config such as
-	// `{"Schema":1,...,"store":null}` under `list --all`) must surface here
-	// instead of falling through to schema-1 parseArgs.
+	// daemon. Only errors from a declared schema-2 config render here; schema-1
+	// configs (valid or broken) fall through so schema-1 refusal precedence is
+	// unchanged.
+	var (
+		discoveredProject app.Project
+		discoverErr       error
+		discovered        bool
+	)
 	if entry.HasVerb(verb, args[1:]) {
-		project, discoverErr := app.DiscoverConfig(context.Background(), scopeDir)
+		discoveredProject, discoverErr = app.DiscoverConfig(context.Background(), scopeDir)
+		discovered = true
 		if discoverErr != nil {
-			if app.IsSchema2ConfigError(discoverErr) || store.ErrorCode(discoverErr) == "E_CONFIG_INVALID" {
+			if app.IsSchema2ConfigError(discoverErr) {
 				code := store.ErrorCode(discoverErr)
 				return render(core.Response{Code: code, Error: discoverErr.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)
 			}
-		} else if project.Config.Schema == 2 && project.Config.Store != nil {
+		} else if discoveredProject.Config.Schema == 2 && discoveredProject.Config.Store != nil {
 			res := entry.Run(context.Background(), entry.Project{
-				Root:      project.Root,
-				CommonDir: project.CommonDir,
-				IDPrefix:  project.Config.Project.IDPrefix,
-				Store:     *project.Config.Store,
+				Root:      discoveredProject.Root,
+				CommonDir: discoveredProject.CommonDir,
+				IDPrefix:  discoveredProject.Config.Project.IDPrefix,
+				Store:     *discoveredProject.Config.Store,
 			}, verb, args[1:], stdin)
 			return render(core.Response{
 				OK:       res.OK,
@@ -587,14 +593,20 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		code := store.ErrorCode(err)
 		return render(core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)
 	}
-	// covers: AIRA-403 (O1, O3) — on a schema-2 project, refuse guarded verbs
-	// before daemon.PathsFromEnv so unset HOME/XDG_STATE_HOME still returns
-	// E_ENTRY_UNSUPPORTED (exit 2) instead of E_DAEMON_UNAVAILABLE (exit 4), and
-	// pass store.dir so grep refusals print the configured store directory.
-	if project, discoverErr := app.DiscoverConfig(context.Background(), scopeDir); discoverErr == nil && project.Config.Schema == 2 {
+	// covers: AIRA-403 (O1, O3, N4) — discover config once per call and reuse
+	// the discovered project when building WorktreeScope below. On a schema-2
+	// project, refuse guarded verbs before daemon.PathsFromEnv so unset
+	// HOME/XDG_STATE_HOME still returns E_ENTRY_UNSUPPORTED (exit 2) instead of
+	// E_DAEMON_UNAVAILABLE (exit 4), and pass store.dir so grep refusals print
+	// the configured store directory.
+	if !discovered {
+		discoveredProject, discoverErr = app.DiscoverConfig(context.Background(), scopeDir)
+		discovered = true
+	}
+	if discoverErr == nil && discoveredProject.Config.Schema == 2 {
 		storeDir := ""
-		if project.Config.Store != nil {
-			storeDir = project.Config.Store.Dir
+		if discoveredProject.Config.Store != nil {
+			storeDir = discoveredProject.Config.Store.Dir
 		}
 		if message, refused := entry.Guard(core.CanonicalVerb(request.Verb), request.Args, storeDir); refused {
 			return render(core.Response{
@@ -609,13 +621,17 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
 	// AIRA-252 Increment 2. `aira board` hybridises its scope BEFORE the shared
-	// scopeForCWD abort below: inside an aira project it opens that project's
+	// scope error abort below: inside an aira project it opens that project's
 	// kanban; a plain git repo with no .aira/config (E_CONFIG_MISSING) or a
 	// non-repo (E_NOT_PROJECT) opens the all-projects overview instead of erroring.
 	// E_CONFIG_INVALID stays a hard error — a broken config is not "no project".
 	// --json was refused at the top; board's request is unused (no stamping needed).
 	if verb == "board" {
-		boardScope, scopeErr := scopeForCWD(context.Background(), scopeDir, paths)
+		var boardScope daemon.WorktreeScope
+		scopeErr := discoverErr
+		if scopeErr == nil {
+			boardScope, scopeErr = daemon.ScopeFromProject(discoveredProject, paths)
+		}
 		startOverview := false
 		if scopeErr != nil {
 			switch store.ErrorCode(scopeErr) {
@@ -635,7 +651,11 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		}
 		return runBoard(context.Background(), dispatcher, boardScope, startOverview, stdin, stdout, stderr)
 	}
-	scope, err := scopeForCWD(context.Background(), scopeDir, paths)
+	if discoverErr != nil {
+		code := store.ErrorCode(discoverErr)
+		return render(core.Response{Code: code, Error: discoverErr.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)
+	}
+	scope, err := daemon.ScopeFromProject(discoveredProject, paths)
 	if err != nil {
 		code := store.ErrorCode(err)
 		return render(core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}, renderJSON, stdout, stderr)

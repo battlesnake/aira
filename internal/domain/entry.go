@@ -472,7 +472,7 @@ func ParseEntry(cfg EntryStoreConfig, fileName string, data []byte) Entry {
 	for idx, line := range fmLines {
 		lineNo := idx + 2 // line 1 is opening "---"
 		key, val, hasSep := strings.Cut(line, ": ")
-		if !hasSep || !IsValidEntryKeyName(key) || val == "" {
+		if !hasSep || !isValidEntryKeyName(key) || val == "" {
 			stage2Problems = append(stage2Problems, EntryProblem{
 				Path:    relPath,
 				ID:      idPtr,
@@ -681,7 +681,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 
 	for _, kv := range op.Set {
 		key, val := kv[0], kv[1]
-		if !IsValidEntryKeyName(key) || val == "" {
+		if !isValidEntryKeyName(key) || val == "" {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid set %q=%q: key must match ^[a-z][a-z0-9_]*$ and value must be non-empty", key, val))
 		}
 		if key != "status" {
@@ -699,7 +699,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 	}
 
 	for _, key := range op.Unset {
-		if !IsValidEntryKeyName(key) {
+		if !isValidEntryKeyName(key) {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid key name %q", key))
 		}
 		if key != "status" {
@@ -712,7 +712,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 
 	for _, kv := range op.Append {
 		key, tok := kv[0], kv[1]
-		if !IsValidEntryKeyName(key) {
+		if !isValidEntryKeyName(key) {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid key name %q", key))
 		}
 		if key == "status" {
@@ -747,7 +747,7 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 
 	for _, kv := range op.Remove {
 		key, tok := kv[0], kv[1]
-		if !IsValidEntryKeyName(key) {
+		if !isValidEntryKeyName(key) {
 			return fail(CodeEntryLine, fmt.Sprintf("invalid key name %q", key))
 		}
 		if key == "status" {
@@ -810,6 +810,23 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 // ValidateEntryStore evaluates a whole store listing through stages 1-4
 // (sections 2.2, 2.3, 2.10, 2.11).
 func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStoreResult {
+	entries, problems, _ := validateEntryStore(cfg, files)
+	return EntryStoreResult{
+		Entries:  entries,
+		Problems: problems,
+	}
+}
+
+// ValidateEntryStoreStage4 returns only the stage-4 cross-entry problems
+// (section 2.10) for a store listing, sharing the single validator
+// implementation with ValidateEntryStore (R3).
+// covers: AIRA-403
+func ValidateEntryStoreStage4(cfg EntryStoreConfig, files []EntryStoreFile) []EntryProblem {
+	_, _, stage4 := validateEntryStore(cfg, files)
+	return stage4
+}
+
+func validateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) ([]Entry, []EntryProblem, []EntryProblem) {
 	sorted := make([]EntryStoreFile, 0, len(files))
 	for _, f := range files {
 		if strings.HasPrefix(f.Name, ".") {
@@ -823,6 +840,7 @@ func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStore
 
 	var entries []Entry
 	var problems []EntryProblem
+	var stage4 []EntryProblem
 	byID := make(map[string]int, len(sorted))
 
 	for _, f := range sorted {
@@ -886,6 +904,7 @@ func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStore
 			}
 			entries[i].Problems = append(entries[i].Problems, prob)
 			problems = append(problems, prob)
+			stage4 = append(stage4, prob)
 		}
 	}
 
@@ -893,10 +912,7 @@ func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStore
 		return EntryIDLess(entries[i].ID, entries[j].ID)
 	})
 
-	return EntryStoreResult{
-		Entries:  entries,
-		Problems: problems,
-	}
+	return entries, problems, stage4
 }
 
 func validateEntryTextBytes(data []byte, checkLeadingBOM bool) error {

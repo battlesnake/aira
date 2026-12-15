@@ -100,7 +100,7 @@ var schema2MachineVerbs = map[string]struct{}{
 // passed through with refused=false.
 //
 // covers: AIRA-395, AIRA-403
-func Guard(verb string, args map[string]any, storeDir ...string) (message string, refused bool) {
+func Guard(verb string, args map[string]any, storeDir string) (message string, refused bool) {
 	verb = strings.ToLower(strings.TrimSpace(verb))
 	if msg, ok := schema2EntryVerbs[verb]; ok {
 		return msg, true
@@ -109,11 +109,7 @@ func Guard(verb string, args map[string]any, storeDir ...string) (message string
 		return msg, true
 	}
 	if check, ok := schema2ConditionalVerbs[verb]; ok {
-		dir := ""
-		if len(storeDir) > 0 {
-			dir = strings.TrimSpace(storeDir[0])
-		}
-		return check(args, dir)
+		return check(args, strings.TrimSpace(storeDir))
 	}
 	return "", false
 }

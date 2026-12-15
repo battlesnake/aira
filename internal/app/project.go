@@ -650,19 +650,23 @@ func readConfig(path string) (Config, error) {
 	}
 
 	if topErr == nil && top != nil {
-		if err := rejectUnknownJSONFields(top, "", map[string]bool{
-			"schema":  true,
-			"project": true,
-			"store":   true,
-			"lease":   true,
-			"run":     true,
-			"git":     true,
-		}); err != nil {
-			return Config{}, wrapErr(err)
-		}
 		if isSchema2 {
+			if err := rejectUnknownJSONFields(top, "", map[string]bool{
+				"schema":  true,
+				"project": true,
+				"store":   true,
+				"lease":   true,
+				"run":     true,
+				"git":     true,
+			}); err != nil {
+				return Config{}, wrapErr(err)
+			}
 			if err := validateSchema2RawTop(top); err != nil {
 				return Config{}, wrapErr(err)
+			}
+		} else {
+			if err := rejectUnknownSchema1TopFields(top); err != nil {
+				return Config{}, err
 			}
 		}
 	}
@@ -884,6 +888,26 @@ func sortedKeys(m map[string]json.RawMessage) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// rejectUnknownSchema1TopFields rejects any unexpected top-level JSON key
+// (including "store" and case-mismatched keys like "Schema"/"Store") on
+// non-schema-2 configs using the base `json: unknown field` wording (N7).
+// covers: AIRA-403
+func rejectUnknownSchema1TopFields(top map[string]json.RawMessage) error {
+	allowed := map[string]bool{
+		"schema":  true,
+		"project": true,
+		"lease":   true,
+		"run":     true,
+		"git":     true,
+	}
+	for _, k := range sortedKeys(top) {
+		if !allowed[k] {
+			return fmt.Errorf("E_CONFIG_INVALID: json: unknown field %q", k)
+		}
+	}
+	return nil
 }
 
 func rejectUnknownJSONFields(m map[string]json.RawMessage, prefix string, allowed map[string]bool) error {

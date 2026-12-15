@@ -57,17 +57,17 @@ func TestSchema2VerbClassificationIsComplete(t *testing.T) {
 
 	// Verify runtime Guard agrees with every classification group.
 	for _, verb := range entryVerbs {
-		if msg, refused := entry.Guard(verb, nil); !refused || msg == "" {
+		if msg, refused := entry.Guard(verb, nil, ""); !refused || msg == "" {
 			t.Errorf("entry verb %q: Guard=(%q, %v), want refused with message", verb, msg, refused)
 		}
 	}
 	for _, verb := range refusedVerbs {
-		if msg, refused := entry.Guard(verb, nil); !refused || msg == "" {
+		if msg, refused := entry.Guard(verb, nil, ""); !refused || msg == "" {
 			t.Errorf("refused verb %q: Guard=(%q, %v), want refused with message", verb, msg, refused)
 		}
 	}
 	for _, verb := range machineVerbs {
-		if msg, refused := entry.Guard(verb, nil); refused {
+		if msg, refused := entry.Guard(verb, nil, ""); refused {
 			t.Errorf("machine verb %q: Guard unexpectedly refused: %q", verb, msg)
 		}
 	}
@@ -99,10 +99,10 @@ func TestSchema2VerbClassificationIsComplete(t *testing.T) {
 			t.Errorf("conditional verb %q missing probe in TestSchema2VerbClassificationIsComplete", verb)
 			continue
 		}
-		if msg, refused := entry.Guard(verb, probe.refusedArgs); !refused || msg == "" {
+		if msg, refused := entry.Guard(verb, probe.refusedArgs, ""); !refused || msg == "" {
 			t.Errorf("conditional verb %q refusedArgs=%v: Guard=(%q, %v), want refused", verb, probe.refusedArgs, msg, refused)
 		}
-		if msg, refused := entry.Guard(verb, probe.allowedArgs); refused {
+		if msg, refused := entry.Guard(verb, probe.allowedArgs, ""); refused {
 			t.Errorf("conditional verb %q allowedArgs=%v: Guard unexpectedly refused: %q", verb, probe.allowedArgs, msg)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -405,12 +406,13 @@ func TestRefsMentionsCommitsTruncationAndGitEnvScrubbing(t *testing.T) {
 	if !strings.HasPrefix(rd.Entries[0], "docs/ledger/BL-322.md:3: ") {
 		t.Fatalf("entries[0]=%q, want 'path:line: text' format", rd.Entries[0])
 	}
-	// commits.count == 5, commits.newest capped at 3.
+	// commits.count == 5, commits.newest capped at 3, each with full 40-char SHA.
 	if rd.Commits.Count != 5 || len(rd.Commits.Newest) != 3 {
 		t.Fatalf("commits=%#v, want count=5 len(newest)=3", rd.Commits)
 	}
-	if !strings.Contains(rd.Commits.Newest[0], "BL-683: note 5") {
-		t.Fatalf("newest commit=%q, want note 5 first", rd.Commits.Newest[0])
+	headSHA := strings.TrimSpace(runGitTest(t, proj.Root, "rev-parse", "HEAD~1"))
+	if rd.Commits.Newest[0] != headSHA+" BL-683: note 5" {
+		t.Fatalf("newest commit=%q, want %q", rd.Commits.Newest[0], headSHA+" BL-683: note 5")
 	}
 
 	// Superseded entry reports superseded_by.
@@ -554,5 +556,137 @@ func TestRefsFilesNULFramedNonASCIIAndHostileGitConfig(t *testing.T) {
 	}
 	if got := resHostile.Data.(RefsData).Files; !reflect.DeepEqual(got, want) {
 		t.Fatalf("refs files under hostile gitconfig = %#v, want %#v", got, want)
+	}
+}
+
+// verifies: AIRA-403
+func TestEntryGitOutputIgnoresGitConfig(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+
+	// Create a submodule whose file mentions BL-683 (must be ignored by refs).
+	subSrc := filepath.Join(t.TempDir(), "subsrc")
+	if err := os.MkdirAll(subSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, subSrc, "init", "-q")
+	if err := os.WriteFile(filepath.Join(subSrc, "s.md"), []byte("BL-683 in sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, subSrc, "add", "-A")
+	runGitTest(t, subSrc, "commit", "-q", "-m", "s")
+	runGitTest(t, proj.Root, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", subSrc, "sub")
+
+	// Create a tracked file whose path contains a newline.
+	newlineDir := filepath.Join(proj.Root, "docs", "x")
+	if err := os.MkdirAll(newlineDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newlineDir, "a\nb.md"), []byte("see BL-683 here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, proj.Root, "add", "-A")
+
+	// Sign the commit with ssh-keygen when available so log.showSignature=true is exercised on a real signature.
+	if sshKeygen, err := exec.LookPath("ssh-keygen"); err == nil {
+		keyPath := filepath.Join(t.TempDir(), "key")
+		cmd := exec.Command(sshKeygen, "-q", "-t", "ed25519", "-N", "", "-f", keyPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen: %v\n%s", err, out)
+		}
+		runGitTest(t, proj.Root, "-c", "gpg.format=ssh", "-c", "user.signingkey="+keyPath, "commit", "-q", "-S", "-m", "BL-683: signed")
+	} else {
+		runGitTest(t, proj.Root, "commit", "-q", "-m", "BL-683: signed")
+	}
+	sha := strings.TrimSpace(runGitTest(t, proj.Root, "rev-parse", "HEAD"))
+
+	cleanHome := t.TempDir()
+	t.Setenv("HOME", cleanHome)
+	cleanRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+	if !cleanRes.OK || cleanRes.Exit != 0 {
+		t.Fatalf("clean refs BL-683: %#v", cleanRes)
+	}
+	cleanData := cleanRes.Data.(RefsData)
+	wantCommits := RefsCommits{Count: 1, Newest: []string{sha + " BL-683: signed"}}
+	if !reflect.DeepEqual(cleanData.Commits, wantCommits) {
+		t.Fatalf("clean refs commits = %#v, want %#v", cleanData.Commits, wantCommits)
+	}
+	wantFiles := []string{"docs/x/a\nb.md:1: see BL-683 here"}
+	if !reflect.DeepEqual(cleanData.Files, wantFiles) {
+		t.Fatalf("clean refs files = %#v, want %#v", cleanData.Files, wantFiles)
+	}
+
+	hostileHome := t.TempDir()
+	hostileCfg := "[core]\n\tabbrev = 20\n\tquotePath = true\n[log]\n\tshowSignature = true\n\tshowRoot = false\n[submodule]\n\trecurse = true\n[grep]\n\tcolumn = true\n\tlineNumber = false\n[color]\n\tui = always\n"
+	if err := os.WriteFile(filepath.Join(hostileHome, ".gitconfig"), []byte(hostileCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", hostileHome)
+
+	hostileRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+	if !hostileRes.OK || hostileRes.Exit != 0 {
+		t.Fatalf("hostile refs BL-683: %#v", hostileRes)
+	}
+	if !reflect.DeepEqual(hostileRes.Data.(RefsData), cleanData) {
+		t.Fatalf("hostile refs != clean refs:\nhostile=%#v\nclean=  %#v", hostileRes.Data.(RefsData), cleanData)
+	}
+
+	// Delete root-commit BL-4657.md; under log.showRoot=false, create BL must still see it and allocate BL-4658.
+	runGitTest(t, proj.Root, "rm", "-q", "docs/ledger/BL-4657.md")
+	runGitTest(t, proj.Root, "commit", "-q", "-m", "del")
+
+	cr := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**X.**\n"))
+	if !cr.OK || cr.Exit != 0 {
+		t.Fatalf("hostile create BL: %#v", cr)
+	}
+	if gotID := cr.Data.(EntryWriteData).ID; gotID != "BL-4658" {
+		t.Fatalf("hostile create BL allocated %q, want BL-4658", gotID)
+	}
+}
+
+// verifies: AIRA-403
+func TestParseGitGrepNULRefusesMalformed(t *testing.T) {
+	// Valid record with newline inside tracked file path parses cleanly.
+	valid, err := parseGitGrepNUL("docs/x/a\nb.md\x001\x00see BL-683 here\n")
+	if err != nil {
+		t.Fatalf("parseGitGrepNUL(valid newline path): %v", err)
+	}
+	if !reflect.DeepEqual(valid, []string{"docs/x/a\nb.md:1: see BL-683 here"}) {
+		t.Fatalf("parseGitGrepNUL(valid) = %#v", valid)
+	}
+
+	malformedCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "no-nul", raw: "docs/a.md:1: BL-683\n"},
+		{name: "single-nul", raw: "docs/a.md\x001: BL-683\n"},
+		{name: "empty-path", raw: "\x001\x00BL-683\n"},
+		{name: "non-numeric-line", raw: "docs/a.md\x00abc\x00BL-683\n"},
+		{name: "zero-line", raw: "docs/a.md\x000\x00BL-683\n"},
+		{name: "missing-trailing-lf", raw: "docs/a.md\x001\x00BL-683"},
+		{name: "extra-nul-column-leak", raw: "docs/a.md\x001\x005\x00BL-683\n"},
+		{name: "trailing-junk-after-valid", raw: "docs/a.md\x001\x00BL-683\ntrailing"},
+	}
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if hits, err := parseGitGrepNUL(tc.raw); err == nil {
+				t.Fatalf("parseGitGrepNUL(%q) succeeded with %#v, want error", tc.raw, hits)
+			}
+		})
+	}
+
+	// End-to-end: malformed git grep output surfaces E_GIT_SCAN (exit 4), never silently skipped.
+	proj := conformanceProject(t)
+	shimDir := t.TempDir()
+	script := "#!/bin/sh\nprintf 'malformed-without-nul\\n'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res := Run(context.Background(), proj, "refs", []string{"BL-683"}, nil)
+	if res.OK || res.Code != "E_GIT_SCAN" || res.Exit != 4 {
+		t.Fatalf("refs with malformed git grep output: %#v, want E_GIT_SCAN exit 4", res)
 	}
 }

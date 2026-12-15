@@ -1259,3 +1259,285 @@ exec %q "$@"
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	})
 }
+
+// verifies: AIRA-403
+func TestStage4DiffIgnoresEarlierStageCodes(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+	ledger := filepath.Join(proj.Root, "docs", "ledger")
+
+	bl6000Path := filepath.Join(ledger, "BL-6000.md")
+	bl6001Path := filepath.Join(ledger, "BL-6001.md")
+	bl6000Orig := []byte("---\nstatus: superseded\nsev: P3\n---\n**A.**\n")
+	bl6001Orig := []byte("---\nstatus: dropped\nsev: P3\n---\n**B.**\n")
+	if err := os.WriteFile(bl6000Path, bl6000Orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bl6001Path, bl6001Orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// BL-6000 had a stage-3 E_ENTRY_SUPERSEDED (missing superseded_by).
+	// Setting superseded_by=BL-6001 fixes stage 3 but introduces a stage-4
+	// E_ENTRY_SUPERSEDED (target BL-6001 is dropped) and MUST be refused.
+	res := Run(ctx, proj, "set", []string{"BL-6000", "superseded_by=BL-6001"}, nil)
+	if res.OK || res.Exit != 2 || res.Code != domain.CodeEntrySuperseded {
+		t.Fatalf("set BL-6000 superseded_by=BL-6001 = %#v, want exit 2 %s", res, domain.CodeEntrySuperseded)
+	}
+	got, err := os.ReadFile(bl6000Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, bl6000Orig) {
+		t.Fatalf("BL-6000.md modified on refused set:\n%s", string(got))
+	}
+
+	// False-fail check: if BL-6000 already had the stage-4 E_ENTRY_SUPERSEDED
+	// problem before the edit, an unrelated edit (sev=P2) is allowed.
+	bl6000PreStage4 := []byte("---\nstatus: superseded\nsev: P3\nsuperseded_by: BL-6001\n---\n**A.**\n")
+	if err := os.WriteFile(bl6000Path, bl6000PreStage4, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	okRes := Run(ctx, proj, "set", []string{"BL-6000", "sev=P2"}, nil)
+	if !okRes.OK || okRes.Exit != 0 {
+		t.Fatalf("set BL-6000 sev=P2 with pre-existing stage-4 problem = %#v, want OK", okRes)
+	}
+}
+
+// verifies: AIRA-403
+func TestWriteVerbsSweepStaleTempFiles(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+	ledger := filepath.Join(proj.Root, "docs", "ledger")
+
+	keepPath := filepath.Join(ledger, ".keep")
+	if err := os.WriteFile(keepPath, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stale1 := filepath.Join(ledger, ".aira-entry-1.tmp")
+	if err := os.WriteFile(stale1, []byte("junk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reads take no lock and remove nothing.
+	for _, tc := range []struct {
+		verb string
+		args []string
+	}{
+		{"check", []string{"--store"}},
+		{"show", []string{"BL-683"}},
+		{"list", []string{"--all"}},
+		{"refs", []string{"BL-683"}},
+	} {
+		r := Run(ctx, proj, tc.verb, tc.args, nil)
+		if !r.OK || r.Exit != 0 {
+			t.Fatalf("%s: %#v", tc.verb, r)
+		}
+		if _, err := os.Stat(stale1); err != nil {
+			t.Fatalf("%s unexpectedly removed %s: %v", tc.verb, stale1, err)
+		}
+		if _, err := os.Stat(keepPath); err != nil {
+			t.Fatalf("%s unexpectedly removed %s: %v", tc.verb, keepPath, err)
+		}
+	}
+
+	// Every write verb (set, mv, note, create) removes stale .aira-entry-*.tmp
+	// under entry-write.lock while preserving .keep.
+	writeSteps := []struct {
+		stale string
+		verb  string
+		args  []string
+		stdin string
+	}{
+		{".aira-entry-1.tmp", "set", []string{"BL-683", "sev=P2"}, ""},
+		{".aira-entry-2.tmp", "mv", []string{"BL-683", "in-progress"}, ""},
+		{".aira-entry-3.tmp", "note", []string{"BL-683", "--body-file", "-"}, "Follow-up."},
+		{".aira-entry-4.tmp", "create", []string{"BL", "--body-file", "-"}, "**New.**"},
+	}
+	for _, step := range writeSteps {
+		stalePath := filepath.Join(ledger, step.stale)
+		if err := os.WriteFile(stalePath, []byte("junk"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var rdr *strings.Reader
+		if step.stdin != "" {
+			rdr = strings.NewReader(step.stdin)
+		}
+		res := Run(ctx, proj, step.verb, step.args, rdr)
+		if !res.OK || res.Exit != 0 {
+			t.Fatalf("%s failed: %#v", step.verb, res)
+		}
+		if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+			t.Fatalf("%s did not sweep %s (stat err=%v)", step.verb, step.stale, err)
+		}
+		if _, err := os.Stat(keepPath); err != nil {
+			t.Fatalf("%s unexpectedly removed .keep: %v", step.verb, err)
+		}
+	}
+}
+
+// verifies: AIRA-403
+func TestWriteLockWorksWhenLockFileReadOnly(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+
+	// Create entry-write.lock with an initial write.
+	if res := Run(ctx, proj, "set", []string{"BL-683", "sev=P2"}, nil); !res.OK || res.Exit != 0 {
+		t.Fatalf("initial set: %#v", res)
+	}
+	lockPath := filepath.Join(proj.CommonDir, "aira", "locks", entryWriteLockName)
+	if err := os.Chmod(lockPath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockPath, 0o644) })
+
+	if res := Run(ctx, proj, "set", []string{"BL-683", "sev=P3"}, nil); !res.OK || res.Exit != 0 {
+		t.Fatalf("set with mode-0444 lock file: %#v", res)
+	}
+	if res := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**RO lock.**\n")); !res.OK || res.Exit != 0 {
+		t.Fatalf("create with mode-0444 lock file: %#v", res)
+	}
+}
+
+// verifies: AIRA-403
+func TestWriteLockRetriesWhenLockFileUnlinkedOrRenamed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("renamed-while-held-preserves-mutual-exclusion", func(t *testing.T) {
+		commonDir := t.TempDir()
+		lockDir := filepath.Join(commonDir, "aira", "locks")
+		if err := os.MkdirAll(lockDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(lockDir, entryWriteLockName)
+
+		// Holder 1 locks inode A.
+		f1, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f1.Close()
+		if err := syscall.Flock(int(f1.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatalf("holder 1 flock: %v", err)
+		}
+
+		// Waiter opens inode A and blocks waiting for LOCK_EX.
+		acquired := make(chan func(), 1)
+		errCh := make(chan *Result, 1)
+		go func() {
+			rel, lockErr := acquireEntryLock(ctx, commonDir)
+			if lockErr != nil {
+				errCh <- lockErr
+				return
+			}
+			acquired <- rel
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+
+		// Rename inode A away, then Holder 2 creates and locks inode B at lockPath.
+		if err := os.Rename(lockPath, lockPath+".stale"); err != nil {
+			t.Fatal(err)
+		}
+		f2, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f2.Close()
+		if err := syscall.Flock(int(f2.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatalf("holder 2 flock: %v", err)
+		}
+
+		// Release inode A; waiter must notice inode mismatch and wait for Holder 2 on inode B.
+		_ = syscall.Flock(int(f1.Fd()), syscall.LOCK_UN)
+
+		select {
+		case rel := <-acquired:
+			rel()
+			t.Fatal("waiter acquired stale renamed inode while Holder 2 held new lockPath")
+		case lockErr := <-errCh:
+			t.Fatalf("waiter failed unexpectedly: %#v", lockErr)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Now release Holder 2; waiter must acquire inode B promptly.
+		_ = syscall.Flock(int(f2.Fd()), syscall.LOCK_UN)
+
+		select {
+		case rel := <-acquired:
+			rel()
+		case lockErr := <-errCh:
+			t.Fatalf("waiter failed after Holder 2 released: %#v", lockErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter did not acquire new lockPath after Holder 2 released")
+		}
+	})
+
+	t.Run("unlinked-after-flock-retries-and-recreates", func(t *testing.T) {
+		commonDir := t.TempDir()
+		unlinkedOnce := false
+		origHook := beforeLockVerify
+		beforeLockVerify = func(p string) {
+			if !unlinkedOnce {
+				unlinkedOnce = true
+				_ = os.Remove(p)
+			}
+		}
+		defer func() { beforeLockVerify = origHook }()
+
+		rel, lockErr := acquireEntryLock(ctx, commonDir)
+		if lockErr != nil {
+			t.Fatalf("acquireEntryLock after unlink: %#v", lockErr)
+		}
+		defer rel()
+		if !unlinkedOnce {
+			t.Fatal("beforeLockVerify hook was not called")
+		}
+		lockPath := filepath.Join(commonDir, "aira", "locks", entryWriteLockName)
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("recreated lock file missing: %v", err)
+		}
+	})
+}
+
+// verifies: AIRA-403
+func TestRedactImpliedPrefixNamesKey(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
+
+	// N8: status=FEE-x on set and mv must name "status" and contain no "FEE-".
+	for _, tc := range []struct {
+		name string
+		verb string
+		args []string
+	}{
+		{"set status", "set", []string{"BL-683", "status=FEE-x"}},
+		{"mv status", "mv", []string{"BL-683", "FEE-x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := Run(ctx, proj, tc.verb, tc.args, nil)
+			if res.OK || res.Code != domain.CodeEntryStatus || res.Exit != 2 {
+				t.Fatalf("%s: %#v, want exit 2 %s", tc.name, res, domain.CodeEntryStatus)
+			}
+			assertNoImpliedPrefixLeak(t, tc.name, res)
+			if !strings.Contains(res.Error, "status") {
+				t.Fatalf("%s error %q does not name key \"status\"", tc.name, res.Error)
+			}
+		})
+	}
+
+	// File on disk with status: FEE-x under check --store also names "status" and contains no "FEE-".
+	badPath := filepath.Join(proj.Root, "docs", "ledger", "BL-9099.md")
+	if err := os.WriteFile(badPath, []byte("---\nstatus: FEE-x\n---\n**Bad status.**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chk := Run(ctx, proj, "check", []string{"--store"}, nil)
+	if !chk.OK || chk.Code != "FAIL" || chk.Exit != 1 {
+		t.Fatalf("check --store on status: FEE-x: %#v", chk)
+	}
+	assertNoImpliedPrefixLeak(t, "check status FEE-x", chk)
+	probs := chk.Data.(CheckData).Problems
+	if len(probs) != 1 || probs[0].Code != domain.CodeEntryStatus || !strings.Contains(probs[0].Message, "status") {
+		t.Fatalf("check problems = %#v, want E_ENTRY_STATUS naming status", probs)
+	}
+}

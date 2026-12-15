@@ -785,6 +785,16 @@ func TestSchema1ErrorWordingMatchesBase(t *testing.T) {
 			raw:  `{"schema":1,"project":{"slug":"demo","prefixes":["BL"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":900}}`,
 			want: "E_CONFIG_INVALID: heartbeat must be shorter than ttl",
 		},
+		{
+			name: "unknown-top-level-field",
+			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"foo":1}`,
+			want: `E_CONFIG_INVALID: json: unknown field "foo"`,
+		},
+		{
+			name: "schema1-store-null",
+			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"store":null}`,
+			want: `E_CONFIG_INVALID: json: unknown field "store"`,
+		},
 	}
 
 	for _, tc := range cases {

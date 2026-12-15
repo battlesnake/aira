@@ -228,9 +228,6 @@ func scanEntryMentions(relPath, text, id string) []string {
 
 func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, exitCode int, err error) {
 	timeout := gitCallTimeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -264,54 +261,111 @@ func runGit(ctx context.Context, root string, args ...string) (stdout, stderr st
 
 func gitGrepMentions(ctx context.Context, project Project, id string) ([]string, error) {
 	excludeSpec := ":(exclude)" + project.Store.Dir
-	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "grep", "--no-color", "-z", "-n", "--no-column", "-I", "-w", "-F", "-e", id, "--", ".", excludeSpec)
+	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "grep", "--no-color", "-z", "-n", "--no-column", "--no-recurse-submodules", "-I", "-w", "-F", "-e", id, "--", ".", excludeSpec)
 	if err != nil {
 		if exitCode == 1 && strings.TrimSpace(stderr) == "" {
 			return []string{}, nil
 		}
 		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
 	}
-	return parseGitGrepNUL(stdout), nil
+	return parseGitGrepNUL(stdout)
 }
 
-// parseGitGrepNUL parses NUL-framed `git grep -z -n --no-column` records
-// (`path\x00line\x00text\n`) and formats each hit as `path:line: text` (A2).
-func parseGitGrepNUL(stdout string) []string {
-	lines := splitNonEmptyLines(stdout)
-	if len(lines) == 0 {
-		return []string{}
+// parseGitGrepNUL parses NUL-framed `git grep --no-color -z -n --no-column`
+// records (`path\x00line\x00text\n`) directly from raw output without splitting
+// on LF before NUL, so tracked paths containing `\n` are preserved. Any
+// malformed record returns an error instead of being silently skipped (R1).
+// covers: AIRA-403
+func parseGitGrepNUL(stdout string) ([]string, error) {
+	if stdout == "" {
+		return []string{}, nil
 	}
-	hits := make([]string, 0, len(lines))
-	for _, raw := range lines {
-		filePath, rest, ok1 := strings.Cut(raw, "\x00")
-		if !ok1 {
-			continue
+	var hits []string
+	rest := stdout
+	for len(rest) > 0 {
+		filePath, afterPath, ok1 := strings.Cut(rest, "\x00")
+		if !ok1 || filePath == "" {
+			return nil, fmt.Errorf("malformed git grep record: missing NUL after path")
 		}
-		lineNo, text, ok2 := strings.Cut(rest, "\x00")
-		if !ok2 {
-			continue
+		lineNo, afterLine, ok2 := strings.Cut(afterPath, "\x00")
+		if !ok2 || !isPositiveDigits(lineNo) {
+			return nil, fmt.Errorf("malformed git grep record: invalid line number %q", lineNo)
 		}
+		nlIdx := strings.IndexByte(afterLine, '\n')
+		if nlIdx < 0 {
+			return nil, fmt.Errorf("malformed git grep record: missing trailing newline")
+		}
+		text := afterLine[:nlIdx]
+		if strings.ContainsRune(text, '\x00') {
+			return nil, fmt.Errorf("malformed git grep record: unexpected NUL in match text")
+		}
+		text = strings.TrimSuffix(text, "\r")
 		hits = append(hits, fmt.Sprintf("%s:%s: %s", filePath, lineNo, text))
+		rest = afterLine[nlIdx+1:]
 	}
-	return hits
+	return hits, nil
+}
+
+func isPositiveDigits(s string) bool {
+	if s == "" || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func gitLogMentions(ctx context.Context, project Project, id string) (RefsCommits, error) {
 	pattern := fmt.Sprintf(`(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)`, id)
-	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "log", "-E", "--grep", pattern, "--format=%h %s")
+	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "log", "-z", "--no-show-signature", "--no-color", "-E", "--grep", pattern, "--format=%H %s")
 	if err != nil {
 		if exitCode == 128 && strings.Contains(stderr, "does not have any commits yet") {
 			return RefsCommits{Count: 0, Newest: []string{}}, nil
 		}
 		return RefsCommits{}, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
 	}
-	lines := splitNonEmptyLines(stdout)
+	return parseGitLogNUL(stdout)
+}
+
+// parseGitLogNUL parses NUL-terminated `git log -z --format=%H %s` records
+// (R1).
+// covers: AIRA-403
+func parseGitLogNUL(stdout string) (RefsCommits, error) {
+	if stdout == "" {
+		return RefsCommits{Count: 0, Newest: []string{}}, nil
+	}
+	if !strings.HasSuffix(stdout, "\x00") {
+		return RefsCommits{}, fmt.Errorf("malformed git log output: missing trailing NUL")
+	}
+	records := strings.Split(stdout[:len(stdout)-1], "\x00")
 	newest := make([]string, 0, RefsCommitsNewestLimit)
-	for i := 0; i < len(lines) && i < RefsCommitsNewestLimit; i++ {
-		newest = append(newest, lines[i])
+	for _, rec := range records {
+		sha, _, hasSpace := strings.Cut(rec, " ")
+		if !hasSpace || (len(sha) != 40 && len(sha) != 64) || !isHexString(sha) {
+			return RefsCommits{}, fmt.Errorf("malformed git log record")
+		}
+		if len(newest) < RefsCommitsNewestLimit {
+			newest = append(newest, rec)
+		}
 	}
 	return RefsCommits{
-		Count:  len(lines),
+		Count:  len(records),
 		Newest: newest,
 	}, nil
 }

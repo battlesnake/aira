@@ -51,6 +51,7 @@ var entryLockTimeout = 30 * time.Second
 var (
 	beforeCreateLink        func(targetPath string)
 	beforeEditDigestRecheck func(targetPath string)
+	beforeLockVerify        func(lockPath string)
 )
 
 // EntryWriteData is the `data` payload returned on success by create, set, mv,
@@ -68,9 +69,12 @@ type EntryProblemsData struct {
 }
 
 // acquireEntryLock acquires an exclusive non-blocking flock with bounded wait
-// on <git-common-dir>/aira/locks/<lockName>. Lock files are never unlinked, so
-// concurrent openers always synchronize on the same inode.
-func acquireEntryLock(ctx context.Context, commonDir, lockName string) (func(), *Result) {
+// on <git-common-dir>/aira/locks/entry-write.lock. It opens the lock file
+// O_RDONLY|O_CREATE (flock needs no write permission, N2) and verifies after
+// LOCK_EX that the locked fd still refers to the same (Dev, Ino) as lockPath,
+// retrying within entryLockTimeout if the file was unlinked or renamed (N3).
+// covers: AIRA-401, AIRA-403
+func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 	if strings.TrimSpace(commonDir) == "" {
 		res := errorResult("E_INTERNAL", "E_INTERNAL: git common directory is not set")
 		return nil, &res
@@ -80,18 +84,24 @@ func acquireEntryLock(ctx context.Context, commonDir, lockName string) (func(), 
 		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: create lock directory: %v", err))
 		return nil, &res
 	}
-	lockPath := filepath.Join(lockDir, lockName)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: open lock file %s: %v", lockName, err))
-		return nil, &res
+	lockPath := filepath.Join(lockDir, entryWriteLockName)
+
+	openLockFile := func() (*os.File, *Result) {
+		f, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: open lock file %s: %v", entryWriteLockName, err))
+			return nil, &res
+		}
+		syscall.CloseOnExec(int(f.Fd()))
+		return f, nil
 	}
-	syscall.CloseOnExec(int(f.Fd()))
+
+	f, openErr := openLockFile()
+	if openErr != nil {
+		return nil, openErr
+	}
 
 	timeout := entryLockTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -101,7 +111,7 @@ func acquireEntryLock(ctx context.Context, commonDir, lockName string) (func(), 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			_ = f.Close()
 			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out waiting for lock %s", CodeLockTimeout, lockName))
+				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out waiting for lock %s", CodeLockTimeout, entryWriteLockName))
 				return nil, &res
 			}
 			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctxErr))
@@ -110,15 +120,42 @@ func acquireEntryLock(ctx context.Context, commonDir, lockName string) (func(), 
 
 		flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if flockErr == nil {
-			release := func() {
+			if beforeLockVerify != nil {
+				beforeLockVerify(lockPath)
+			}
+			same, statErr := lockFileMatchesPath(f, lockPath)
+			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 				_ = f.Close()
+				res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: stat lock file %s: %v", entryWriteLockName, statErr))
+				return nil, &res
 			}
-			return release, nil
+			if same {
+				release := func() {
+					_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+					_ = f.Close()
+				}
+				return release, nil
+			}
+			// Lock file was unlinked or replaced at lockPath; release this stale
+			// inode and reopen lockPath within the remaining lock deadline (N3).
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+			select {
+			case <-timer.C:
+				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out after %s waiting for lock %s", CodeLockTimeout, timeout, entryWriteLockName))
+				return nil, &res
+			default:
+			}
+			f, openErr = openLockFile()
+			if openErr != nil {
+				return nil, openErr
+			}
+			continue
 		}
 		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) && !errors.Is(flockErr, syscall.EINTR) {
 			_ = f.Close()
-			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: flock %s: %v", lockName, flockErr))
+			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: flock %s: %v", entryWriteLockName, flockErr))
 			return nil, &res
 		}
 
@@ -126,18 +163,59 @@ func acquireEntryLock(ctx context.Context, commonDir, lockName string) (func(), 
 		case <-ctx.Done():
 			_ = f.Close()
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out waiting for lock %s", CodeLockTimeout, lockName))
+				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out waiting for lock %s", CodeLockTimeout, entryWriteLockName))
 				return nil, &res
 			}
 			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctx.Err()))
 			return nil, &res
 		case <-timer.C:
 			_ = f.Close()
-			res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out after %s waiting for lock %s", CodeLockTimeout, timeout, lockName))
+			res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out after %s waiting for lock %s", CodeLockTimeout, timeout, entryWriteLockName))
 			return nil, &res
 		case <-ticker.C:
 		}
 	}
+}
+
+func lockFileMatchesPath(f *os.File, lockPath string) (bool, error) {
+	var fdStat syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &fdStat); err != nil {
+		return false, err
+	}
+	pathInfo, err := os.Stat(lockPath)
+	if err != nil {
+		return false, err
+	}
+	pathStat, ok := pathInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, fmt.Errorf("unexpected stat info type %T", pathInfo.Sys())
+	}
+	return fdStat.Dev == pathStat.Dev && fdStat.Ino == pathStat.Ino, nil
+}
+
+// sweepStaleEntryTempFiles removes leftover `.aira-entry-*.tmp` temp files in
+// storeDir left behind by a hard-killed prior writer (R4). Callers must hold
+// entry-write.lock; other dot-files (such as .keep) and directories are left
+// untouched.
+// covers: AIRA-403
+func sweepStaleEntryTempFiles(storeDir string) {
+	entries, err := os.ReadDir(storeDir)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if !isEntryTempFileName(name) || de.IsDir() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(storeDir, name))
+	}
+}
+
+func isEntryTempFileName(name string) bool {
+	return strings.HasPrefix(name, ".aira-entry-") &&
+		strings.HasSuffix(name, ".tmp") &&
+		len(name) >= len(".aira-entry-")+len(".tmp")
 }
 
 func readerIsTerminal(r io.Reader) bool {
@@ -376,7 +454,7 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 	content := rendered.After
 
 	// Acquire the single store-wide exclusive write lock (A1).
-	release, lockErr := acquireEntryLock(ctx, project.CommonDir, entryWriteLockName)
+	release, lockErr := acquireEntryLock(ctx, project.CommonDir)
 	if lockErr != nil {
 		return *lockErr
 	}
@@ -416,12 +494,14 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 	if failRes != nil {
 		return *failRes
 	}
-	if newProbs := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, nil, content, true, false); len(newProbs) > 0 {
+	if newProbs := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, nil, content); len(newProbs) > 0 {
 		return createProblemsResult(project.Store.Dir, newProbs[0].Code, newProbs, project.IDPrefix)
 	}
 
-	// Step 3: write to a dot-temp file in store.dir, fsync, link(2) to target,
-	// then unlink temp file and best-effort sync store.dir.
+	// Step 3: sweep any leftover temp files from a killed prior writer (R4),
+	// write to a dot-temp file in store.dir, fsync, link(2) to target, then
+	// unlink temp file and best-effort sync store.dir.
+	sweepStaleEntryTempFiles(storeDir)
 	tmpFile, err := os.CreateTemp(storeDir, ".aira-entry-*.tmp")
 	if err != nil {
 		return errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: create temp entry file: %v", err))
@@ -701,6 +781,9 @@ func scanHistoryHighWater(ctx context.Context, project Project, prefix string) (
 		project.Root,
 		"-c", "core.quotePath=false",
 		"log",
+		"--root",
+		"--no-show-signature",
+		"--no-color",
 		"--all",
 		"--full-history",
 		"-m",
@@ -980,7 +1063,7 @@ func runNote(ctx context.Context, project Project, args []string, stdin io.Reade
 //  6. re-read original and compare SHA-256 digest (else E_WRITE_CONFLICT, exit 1);
 //  7. rename temp file atomically over the original.
 func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op domain.EntryEditOp) Result {
-	release, lockErr := acquireEntryLock(ctx, project.CommonDir, entryWriteLockName)
+	release, lockErr := acquireEntryLock(ctx, project.CommonDir)
 	if lockErr != nil {
 		return *lockErr
 	}
@@ -1055,16 +1138,18 @@ func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op do
 	}
 
 	// Stage-4 check under entry-write.lock: read the store listing once and
-	// refuse if the after set holds any (path, code) pair absent before (A1).
+	// refuse if the after set holds any stage-4 (path, code) pair absent before (R3).
 	storeFiles, failRes := readStoreFiles(ctx, project)
 	if failRes != nil {
 		return *failRes
 	}
-	if newStage4 := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, beforeBytes, editRes.After, false, len(beforeParsed.Problems) > 0); len(newStage4) > 0 {
+	if newStage4 := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, beforeBytes, editRes.After); len(newStage4) > 0 {
 		return problemsErrorResult(newStage4[0].Code, newStage4, project.IDPrefix)
 	}
 
-	// Write dot-temp file in store.dir and fsync.
+	// Sweep leftover temp files from any killed prior writer (R4), then write
+	// dot-temp file in store.dir and fsync.
+	sweepStaleEntryTempFiles(storeDir)
 	tmpFile, err := os.CreateTemp(storeDir, ".aira-entry-*.tmp")
 	if err != nil {
 		return errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: create temp entry file: %v", err))
@@ -1136,25 +1221,22 @@ type problemKey struct {
 	code string
 }
 
-// newStoreProblemsAfterEdit evaluates the store before and after replacing (or
-// adding) fileName with afterBytes using the single store validator
-// (domain.ValidateEntryStore), and returns every problem in the after set whose
-// (path, code) pair was not present in the before set (A1).
+// newStoreProblemsAfterEdit evaluates stage-4 cross-entry problems before and
+// after replacing (or adding, when beforeBytes is nil) fileName with afterBytes
+// via domain.ValidateEntryStoreStage4, returning every stage-4 problem in the
+// after set whose (path, code) pair was not present in the before set (R3).
+// covers: AIRA-403
 func newStoreProblemsAfterEdit(
 	cfg domain.EntryStoreConfig,
 	files []domain.EntryStoreFile,
 	fileName string,
 	beforeBytes []byte,
 	afterBytes []byte,
-	isCreate bool,
-	beforeHadStage13 bool,
 ) []domain.EntryProblem {
-	relPath := path.Join(cfg.Dir, fileName)
-
 	beforeFiles := make([]domain.EntryStoreFile, len(files))
 	copy(beforeFiles, files)
 	targetIdx := -1
-	if !isCreate {
+	if beforeBytes != nil {
 		for i := range beforeFiles {
 			if beforeFiles[i].Name == fileName {
 				targetIdx = i
@@ -1177,19 +1259,16 @@ func newStoreProblemsAfterEdit(
 		})
 	}
 
-	beforeRes := domain.ValidateEntryStore(cfg, beforeFiles)
-	afterRes := domain.ValidateEntryStore(cfg, afterFiles)
+	beforeStage4 := domain.ValidateEntryStoreStage4(cfg, beforeFiles)
+	afterStage4 := domain.ValidateEntryStoreStage4(cfg, afterFiles)
 
-	beforeSet := make(map[problemKey]bool, len(beforeRes.Problems))
-	for _, p := range beforeRes.Problems {
-		if !isCreate && beforeHadStage13 && p.Path == relPath {
-			continue
-		}
+	beforeSet := make(map[problemKey]bool, len(beforeStage4))
+	for _, p := range beforeStage4 {
 		beforeSet[problemKey{path: p.Path, code: p.Code}] = true
 	}
 
 	var added []domain.EntryProblem
-	for _, p := range afterRes.Problems {
+	for _, p := range afterStage4 {
 		if !beforeSet[problemKey{path: p.Path, code: p.Code}] {
 			added = append(added, p)
 		}

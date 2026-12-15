@@ -174,7 +174,7 @@ func ValidateEntryStoreConfig(cfg EntryStoreConfig) error {
 		hasSupersededBy := false
 		for j, key := range cls.Keys {
 			keyPath := fmt.Sprintf("%s.keys[%d]", clsPath, j)
-			if !IsValidEntryKeyName(key.Name) {
+			if !isValidEntryKeyName(key.Name) {
 				return fmt.Errorf("E_CONFIG_INVALID: %s.name %q must match ^[a-z][a-z0-9_]*$", keyPath, key.Name)
 			}
 			if key.Name == "status" {
@@ -315,9 +315,9 @@ func isValidEntryPrefix(s string) bool {
 	return true
 }
 
-// IsValidEntryKeyName reports whether s matches ^[a-z][a-z0-9_]*$.
+// isValidEntryKeyName reports whether s matches ^[a-z][a-z0-9_]*$.
 // covers: AIRA-403
-func IsValidEntryKeyName(s string) bool {
+func isValidEntryKeyName(s string) bool {
 	if len(s) == 0 {
 		return false
 	}

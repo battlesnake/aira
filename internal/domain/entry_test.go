@@ -669,8 +669,8 @@ func TestEntryO8EdgeCases(t *testing.T) {
 
 	t.Run("invalid-key-names-underscore-digit-hyphen", func(t *testing.T) {
 		for _, key := range []string{"_x", "1x", "a-b"} {
-			if IsValidEntryKeyName(key) {
-				t.Errorf("IsValidEntryKeyName(%q) = true, want false", key)
+			if isValidEntryKeyName(key) {
+				t.Errorf("isValidEntryKeyName(%q) = true, want false", key)
 			}
 			raw := "---\nstatus: queued\n" + key + ": v\n---\nX.\n"
 			got := ParseEntry(cfg, "BL-1.md", []byte(raw))
@@ -679,8 +679,8 @@ func TestEntryO8EdgeCases(t *testing.T) {
 			}
 		}
 		for _, valid := range []string{"status", "sev", "superseded_by", "a1_b2"} {
-			if !IsValidEntryKeyName(valid) {
-				t.Errorf("IsValidEntryKeyName(%q) = false, want true", valid)
+			if !isValidEntryKeyName(valid) {
+				t.Errorf("isValidEntryKeyName(%q) = false, want true", valid)
 			}
 		}
 	})

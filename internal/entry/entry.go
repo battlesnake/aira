@@ -286,20 +286,30 @@ func asciiEqualFold(a, b string) bool {
 // redactImpliedPrefixProblem returns p unchanged unless its message contains
 // "<idPrefix>-" at a token start. When it does, raw text is not quoted and no
 // characters are deleted from quoted text; instead the message names the field
-// or code without quoting the offending text (A4).
+// or code without quoting the offending text (A4, N8).
 func redactImpliedPrefixProblem(p domain.EntryProblem, idPrefix string) domain.EntryProblem {
 	if !containsImpliedPrefixToken(p.Message, idPrefix) {
 		return p
 	}
-	if strings.HasPrefix(p.Message, "key \"") {
-		rest := p.Message[len("key \""):]
-		if end := strings.IndexByte(rest, '"'); end > 0 {
-			key := rest[:end]
-			if !containsImpliedPrefixToken(key, idPrefix) {
-				p.Message = fmt.Sprintf("key %q failed validation (%s)", key, p.Code)
-				return p
+	for _, prefix := range []string{"key \"", "invalid set \""} {
+		if strings.HasPrefix(p.Message, prefix) {
+			rest := p.Message[len(prefix):]
+			if end := strings.IndexByte(rest, '"'); end > 0 {
+				key := rest[:end]
+				if !containsImpliedPrefixToken(key, idPrefix) {
+					p.Message = fmt.Sprintf("key %q failed validation (%s)", key, p.Code)
+					return p
+				}
 			}
 		}
+	}
+	switch p.Code {
+	case domain.CodeEntryStatus:
+		p.Message = fmt.Sprintf("key %q failed validation (%s)", "status", p.Code)
+		return p
+	case domain.CodeEntrySuperseded:
+		p.Message = fmt.Sprintf("key %q failed validation (%s)", "superseded_by", p.Code)
+		return p
 	}
 	p.Message = fmt.Sprintf("entry validation failed (%s)", p.Code)
 	return p
