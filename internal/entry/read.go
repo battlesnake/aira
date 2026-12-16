@@ -11,12 +11,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"aira/internal/codes"
 	"aira/internal/domain"
 )
 
-// covers: AIRA-394, AIRA-396, AIRA-398
+// covers: AIRA-394, AIRA-396, AIRA-398, AIRA-403
 
 // ShowData is the `data` payload of `aira show` (entry-v1 contract).
 type ShowData struct {
@@ -71,23 +72,49 @@ func storeAbsDir(project Project) string {
 	return filepath.Join(project.Root, filepath.FromSlash(project.Store.Dir))
 }
 
-// ensureStoreDir checks that store.dir exists as a directory in project.Root.
+// ensureStoreDir checks that every path component of store.dir under
+// project.Root exists, is a directory, and is not a symlink (A3).
 func ensureStoreDir(project Project) (string, *Result) {
-	dir := storeAbsDir(project)
-	info, err := os.Stat(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store directory %q does not exist", CodeStoreMissing, project.Store.Dir))
+	segments := strings.Split(project.Store.Dir, "/")
+	curAbs := project.Root
+	curRel := ""
+	for _, seg := range segments {
+		if seg == "" {
+			continue
+		}
+		curAbs = filepath.Join(curAbs, seg)
+		if curRel == "" {
+			curRel = seg
+		} else {
+			curRel = curRel + "/" + seg
+		}
+		info, err := os.Lstat(curAbs)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store directory %q does not exist", CodeStoreMissing, project.Store.Dir))
+				return "", &res
+			}
+			if errors.Is(err, syscall.ENOTDIR) {
+				res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store path %q is not a directory", CodeStoreMissing, project.Store.Dir))
+				return "", &res
+			}
+			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: cannot stat entry store %q: %v", project.Store.Dir, err))
 			return "", &res
 		}
-		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: cannot stat entry store %q: %v", project.Store.Dir, err))
+		if info.Mode()&os.ModeSymlink != 0 {
+			res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store path component %q is a symlink (store.dir %q must not traverse symlinks)", CodeStoreMissing, curRel, project.Store.Dir))
+			return "", &res
+		}
+		if !info.IsDir() {
+			res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store path %q is not a directory", CodeStoreMissing, project.Store.Dir))
+			return "", &res
+		}
+	}
+	if curRel == "" {
+		res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store directory %q does not exist", CodeStoreMissing, project.Store.Dir))
 		return "", &res
 	}
-	if !info.IsDir() {
-		res := errorResult(CodeStoreMissing, fmt.Sprintf("%s: entry store path %q is not a directory", CodeStoreMissing, project.Store.Dir))
-		return "", &res
-	}
-	return dir, nil
+	return curAbs, nil
 }
 
 // readStoreFiles lists store.dir and reads the bytes of every regular file with
@@ -221,58 +248,39 @@ func readSingleEntry(project Project, storeDir, id string) (domain.Entry, bool, 
 	}
 
 	e := domain.ParseEntry(project.Store, fileName, data)
-	// Stage 4 (section 2.10): only evaluated when stages 1-3 passed.
+	// Stage 4 (section 2.10): only evaluated when stages 1-3 passed. Delegate to
+	// the single store validator on the entry and its optional superseded_by target
+	// so show stays O(1) without duplicating stage-4 rules (A1).
 	if len(e.Problems) == 0 {
 		if targetID, hasTarget := e.FieldValue("superseded_by"); hasTarget {
-			if prob, failed := checkStage4Target(project, storeDir, e, targetID); failed {
-				e.Problems = append(e.Problems, prob)
+			subset := []domain.EntryStoreFile{
+				{Name: fileName, IsRegular: true, Data: data},
+			}
+			if targetID != e.ID {
+				targetFile := targetID + ".md"
+				targetPath := filepath.Join(storeDir, targetFile)
+				if tInfo, tErr := os.Lstat(targetPath); tErr == nil && tInfo.Mode().IsRegular() {
+					if targetData, readErr := os.ReadFile(targetPath); readErr == nil {
+						subset = append(subset, domain.EntryStoreFile{
+							Name:      targetFile,
+							IsRegular: true,
+							Data:      targetData,
+						})
+					}
+				}
+			}
+			validated := domain.ValidateEntryStore(project.Store, subset)
+			for _, ve := range validated.Entries {
+				if ve.ID == e.ID {
+					return ve, true, nil
+				}
 			}
 		}
 	}
 	return e, true, nil
 }
 
-func checkStage4Target(project Project, storeDir string, e domain.Entry, targetID string) (domain.EntryProblem, bool) {
-	relPath := path.Join(project.Store.Dir, e.FileName)
-	idCopy := e.ID
-	var reason string
-	if targetID == e.ID {
-		reason = fmt.Sprintf("superseded_by %q must not reference the entry itself", targetID)
-	} else {
-		targetFile := targetID + ".md"
-		targetPath := filepath.Join(storeDir, targetFile)
-		info, err := os.Lstat(targetPath)
-		if err != nil || !info.Mode().IsRegular() {
-			reason = fmt.Sprintf("superseded_by target %q does not exist or failed stage 1-2 validation", targetID)
-		} else {
-			targetData, readErr := os.ReadFile(targetPath)
-			if readErr != nil {
-				reason = fmt.Sprintf("superseded_by target %q does not exist or failed stage 1-2 validation", targetID)
-			} else {
-				target := domain.ParseEntry(project.Store, targetFile, targetData)
-				if !target.Stage12OK {
-					reason = fmt.Sprintf("superseded_by target %q does not exist or failed stage 1-2 validation", targetID)
-				} else {
-					targetCls, _ := project.Store.ClassForPrefix(target.Prefix)
-					if targetStatus, ok := target.FieldValue("status"); ok && targetCls.IsDeadStatus(targetStatus) {
-						reason = fmt.Sprintf("superseded_by target %q has dead status %q", targetID, targetStatus)
-					}
-				}
-			}
-		}
-	}
-	if reason == "" {
-		return domain.EntryProblem{}, false
-	}
-	return domain.EntryProblem{
-		Path:    relPath,
-		ID:      &idCopy,
-		Code:    domain.CodeEntrySuperseded,
-		Message: reason,
-	}, true
-}
-
-func parseFieldsFlag(verb, raw string) (map[string]bool, *Result) {
+func parseFieldsFlag(verb, raw, idPrefix string) (map[string]bool, *Result) {
 	if raw == "" {
 		res := selectorError(verb, "--fields requires a comma-separated list of field names")
 		return nil, &res
@@ -281,6 +289,10 @@ func parseFieldsFlag(verb, raw string) (map[string]bool, *Result) {
 	for _, part := range strings.Split(raw, ",") {
 		name := strings.TrimSpace(part)
 		if name == "" || !allowedRowFields[name] {
+			if containsImpliedPrefixToken(part, idPrefix) {
+				res := selectorError(verb, "unknown --fields key (allowed: id, class, path, fields, title, body, problems)")
+				return nil, &res
+			}
 			res := selectorError(verb, fmt.Sprintf("unknown --fields key %q (allowed: id, class, path, fields, title, body, problems)", part))
 			return nil, &res
 		}
@@ -289,7 +301,7 @@ func parseFieldsFlag(verb, raw string) (map[string]bool, *Result) {
 	return selected, nil
 }
 
-func buildEntryRow(cfg domain.EntryStoreConfig, e domain.Entry, selected map[string]bool) map[string]any {
+func buildEntryRow(cfg domain.EntryStoreConfig, idPrefix string, e domain.Entry, selected map[string]bool) map[string]any {
 	row := make(map[string]any, len(selected))
 	row["id"] = e.ID
 	if selected["class"] {
@@ -320,7 +332,7 @@ func buildEntryRow(cfg domain.EntryStoreConfig, e domain.Entry, selected map[str
 		}
 	}
 	if selected["problems"] {
-		probs := e.Problems
+		probs := redactImpliedPrefixProblems(e.Problems, idPrefix)
 		if probs == nil {
 			probs = []domain.EntryProblem{}
 		}
@@ -340,7 +352,10 @@ func runShow(_ context.Context, project Project, args []string) Result {
 		if strings.HasPrefix(arg, "-") {
 			name, val, hasVal := splitOption(arg)
 			if name != "--fields" {
-				return selectorError("show", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("show", "unknown option")
+				}
+				return selectorError("show", fmt.Sprintf("unknown option %q", name))
 			}
 			if seenFields {
 				return selectorError("show", "option --fields may occur once")
@@ -366,7 +381,7 @@ func runShow(_ context.Context, project Project, args []string) Result {
 	selected := defaultShowFields
 	if seenFields {
 		var failRes *Result
-		selected, failRes = parseFieldsFlag("show", fieldsRaw)
+		selected, failRes = parseFieldsFlag("show", fieldsRaw, project.IDPrefix)
 		if failRes != nil {
 			return *failRes
 		}
@@ -397,7 +412,7 @@ func runShow(_ context.Context, project Project, args []string) Result {
 			missing = append(missing, id)
 			continue
 		}
-		rows = append(rows, buildEntryRow(project.Store, e, selected))
+		rows = append(rows, buildEntryRow(project.Store, project.IDPrefix, e, selected))
 	}
 
 	data := ShowData{
@@ -467,7 +482,10 @@ func runList(ctx context.Context, project Project, args []string) Result {
 				}
 				n, ok := parsePositiveInt(val)
 				if !ok {
-					return selectorError("list", fmt.Sprintf("option --limit requires a positive integer (got %q)", sanitizeImpliedPrefix(val, project.IDPrefix)))
+					if containsImpliedPrefixToken(val, project.IDPrefix) {
+						return selectorError("list", "option --limit requires a positive integer")
+					}
+					return selectorError("list", fmt.Sprintf("option --limit requires a positive integer (got %q)", val))
 				}
 				limit = n
 			case "--all":
@@ -479,7 +497,10 @@ func runList(ctx context.Context, project Project, args []string) Result {
 				}
 				all = true
 			default:
-				return selectorError("list", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("list", "unknown option")
+				}
+				return selectorError("list", fmt.Sprintf("unknown option %q", name))
 			}
 			continue
 		}
@@ -493,7 +514,7 @@ func runList(ctx context.Context, project Project, args []string) Result {
 	selected := defaultListFields
 	if seenFields {
 		var failRes *Result
-		selected, failRes = parseFieldsFlag("list", fieldsRaw)
+		selected, failRes = parseFieldsFlag("list", fieldsRaw, project.IDPrefix)
 		if failRes != nil {
 			return *failRes
 		}
@@ -526,7 +547,7 @@ func runList(ctx context.Context, project Project, args []string) Result {
 
 	rows := make([]map[string]any, 0, len(matched))
 	for _, e := range matched {
-		rows = append(rows, buildEntryRow(project.Store, e, selected))
+		rows = append(rows, buildEntryRow(project.Store, project.IDPrefix, e, selected))
 	}
 
 	var warnings []string
@@ -577,11 +598,19 @@ func parseListQuery(project Project, terms []string) ([]listFilter, *Result) {
 	for _, term := range terms {
 		key, val, ok := strings.Cut(term, ":")
 		if !ok || key == "" || val == "" {
-			res := selectorError("list", fmt.Sprintf("plain text or malformed query term %q is refused (use key:value filters, or git grep for full-text search)", sanitizeImpliedPrefix(term, project.IDPrefix)))
+			if containsImpliedPrefixToken(term, project.IDPrefix) {
+				res := selectorError("list", "plain text or malformed query term is refused (use key:value filters, or git grep for full-text search)")
+				return nil, &res
+			}
+			res := selectorError("list", fmt.Sprintf("plain text or malformed query term %q is refused (use key:value filters, or git grep for full-text search)", term))
 			return nil, &res
 		}
 		if !allowed[key] {
-			res := selectorError("list", fmt.Sprintf("unknown query key %q (valid keys: %s)", sanitizeImpliedPrefix(key, project.IDPrefix), strings.Join(ordered, ", ")))
+			if containsImpliedPrefixToken(key, project.IDPrefix) {
+				res := selectorError("list", fmt.Sprintf("unknown query key (valid keys: %s)", strings.Join(ordered, ", ")))
+				return nil, &res
+			}
+			res := selectorError("list", fmt.Sprintf("unknown query key %q (valid keys: %s)", key, strings.Join(ordered, ", ")))
 			return nil, &res
 		}
 		if seen[key] {
@@ -589,6 +618,11 @@ func parseListQuery(project Project, terms []string) ([]listFilter, *Result) {
 			return nil, &res
 		}
 		seen[key] = true
+		if key == "prefix" {
+			if canon, ok := canonicalizeInputPrefix(val, project.IDPrefix); ok {
+				val = canon
+			}
+		}
 		filters = append(filters, listFilter{key: key, val: val})
 	}
 	return filters, nil
@@ -675,9 +709,15 @@ func runCheck(ctx context.Context, project Project, args []string) Result {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			return selectorError("check", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(arg, project.IDPrefix)))
+			if containsImpliedPrefixToken(arg, project.IDPrefix) {
+				return selectorError("check", "unknown option")
+			}
+			return selectorError("check", fmt.Sprintf("unknown option %q", arg))
 		}
-		return selectorError("check", fmt.Sprintf("unexpected argument %q", sanitizeImpliedPrefix(arg, project.IDPrefix)))
+		if containsImpliedPrefixToken(arg, project.IDPrefix) {
+			return selectorError("check", "unexpected argument")
+		}
+		return selectorError("check", fmt.Sprintf("unexpected argument %q", arg))
 	}
 	if !seenStore {
 		return selectorError("check", "check requires --store")
@@ -689,7 +729,7 @@ func runCheck(ctx context.Context, project Project, args []string) Result {
 	}
 	validated := domain.ValidateEntryStore(project.Store, files)
 
-	problems := validated.Problems
+	problems := redactImpliedPrefixProblems(validated.Problems, project.IDPrefix)
 	if problems == nil {
 		problems = []domain.EntryProblem{}
 	}

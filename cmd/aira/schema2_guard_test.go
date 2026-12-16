@@ -12,6 +12,7 @@ import (
 	"aira/internal/app"
 	"aira/internal/core"
 	"aira/internal/daemon"
+	"aira/internal/domain"
 	"aira/internal/entry"
 )
 
@@ -56,17 +57,17 @@ func TestSchema2VerbClassificationIsComplete(t *testing.T) {
 
 	// Verify runtime Guard agrees with every classification group.
 	for _, verb := range entryVerbs {
-		if msg, refused := entry.Guard(verb, nil); !refused || msg == "" {
+		if msg, refused := entry.Guard(verb, nil, ""); !refused || msg == "" {
 			t.Errorf("entry verb %q: Guard=(%q, %v), want refused with message", verb, msg, refused)
 		}
 	}
 	for _, verb := range refusedVerbs {
-		if msg, refused := entry.Guard(verb, nil); !refused || msg == "" {
+		if msg, refused := entry.Guard(verb, nil, ""); !refused || msg == "" {
 			t.Errorf("refused verb %q: Guard=(%q, %v), want refused with message", verb, msg, refused)
 		}
 	}
 	for _, verb := range machineVerbs {
-		if msg, refused := entry.Guard(verb, nil); refused {
+		if msg, refused := entry.Guard(verb, nil, ""); refused {
 			t.Errorf("machine verb %q: Guard unexpectedly refused: %q", verb, msg)
 		}
 	}
@@ -98,10 +99,10 @@ func TestSchema2VerbClassificationIsComplete(t *testing.T) {
 			t.Errorf("conditional verb %q missing probe in TestSchema2VerbClassificationIsComplete", verb)
 			continue
 		}
-		if msg, refused := entry.Guard(verb, probe.refusedArgs); !refused || msg == "" {
+		if msg, refused := entry.Guard(verb, probe.refusedArgs, ""); !refused || msg == "" {
 			t.Errorf("conditional verb %q refusedArgs=%v: Guard=(%q, %v), want refused", verb, probe.refusedArgs, msg, refused)
 		}
-		if msg, refused := entry.Guard(verb, probe.allowedArgs); refused {
+		if msg, refused := entry.Guard(verb, probe.allowedArgs, ""); refused {
 			t.Errorf("conditional verb %q allowedArgs=%v: Guard unexpectedly refused: %q", verb, probe.allowedArgs, msg)
 		}
 	}
@@ -126,7 +127,7 @@ func TestSchema2GuardRefusesBeforeAnyExchange(t *testing.T) {
 		StateID:          "schema2-guard-test",
 	}
 
-	// Verify ScopeFromProject sets EntryStore only for schema 2 and omits it on the wire.
+	// Verify ScopeFromProject sets EntryStore and EntryStoreDir only for schema 2 and omits both on the wire.
 	schema2Project := app.Project{
 		Root:       filepath.Join(base, "repo"),
 		CommonDir:  filepath.Join(base, "repo", ".git"),
@@ -139,6 +140,9 @@ func TestSchema2GuardRefusesBeforeAnyExchange(t *testing.T) {
 				Slug:     "conformance",
 				IDPrefix: "FEE",
 			},
+			Store: &domain.EntryStoreConfig{
+				Dir: "docs/ledger",
+			},
 		},
 	}
 	scope, err := daemon.ScopeFromProject(schema2Project, paths)
@@ -148,16 +152,20 @@ func TestSchema2GuardRefusesBeforeAnyExchange(t *testing.T) {
 	if !scope.EntryStore {
 		t.Fatal("ScopeFromProject(schema 2): EntryStore=false, want true")
 	}
+	if scope.EntryStoreDir != "docs/ledger" {
+		t.Fatalf("ScopeFromProject(schema 2): EntryStoreDir=%q, want docs/ledger", scope.EntryStoreDir)
+	}
 
 	schema1Project := schema2Project
 	schema1Project.Config.Schema = 1
+	schema1Project.Config.Store = nil
 	schema1Project.Config.Project.Prefixes = []string{"BL"}
 	schema1Scope, err := daemon.ScopeFromProject(schema1Project, paths)
 	if err != nil {
 		t.Fatalf("ScopeFromProject(schema 1): %v", err)
 	}
-	if schema1Scope.EntryStore {
-		t.Fatal("ScopeFromProject(schema 1): EntryStore=true, want false")
+	if schema1Scope.EntryStore || schema1Scope.EntryStoreDir != "" {
+		t.Fatalf("ScopeFromProject(schema 1): EntryStore=%v EntryStoreDir=%q, want false and empty", schema1Scope.EntryStore, schema1Scope.EntryStoreDir)
 	}
 
 	wireTrue, err := json.Marshal(scope)
@@ -166,6 +174,7 @@ func TestSchema2GuardRefusesBeforeAnyExchange(t *testing.T) {
 	}
 	scopeCopy := scope
 	scopeCopy.EntryStore = false
+	scopeCopy.EntryStoreDir = ""
 	wireFalse, err := json.Marshal(scopeCopy)
 	if err != nil {
 		t.Fatalf("marshal schema-2 scope copy: %v", err)
@@ -227,6 +236,9 @@ func TestSchema2GuardRefusesBeforeAnyExchange(t *testing.T) {
 		}
 		if req.Verb == "ready" && !strings.Contains(resp.Error, "readiness") {
 			t.Errorf("Dispatch(ready) error %q missing 'readiness'", resp.Error)
+		}
+		if req.Verb == "grep" && !strings.Contains(resp.Error, "-- docs/ledger") {
+			t.Errorf("Dispatch(grep) error %q missing configured store.dir '-- docs/ledger'", resp.Error)
 		}
 
 		attempt := dispatcher.DispatchPalette(ctx, scope, req)

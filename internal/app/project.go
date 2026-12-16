@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -147,12 +148,37 @@ type InitPlan struct {
 	Adopt   bool
 }
 
+// parseGitRevParseLines splits git rev-parse output into exactly count paths,
+// stripping a single trailing LF without calling TrimSpace on any path, and
+// refusing any path that contains an embedded LF (O4).
+// covers: AIRA-403
+func parseGitRevParseLines(out string, count int) ([]string, bool) {
+	if !strings.HasSuffix(out, "\n") {
+		return nil, false
+	}
+	trimmed := strings.TrimSuffix(out, "\n")
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) != count {
+		return nil, false
+	}
+	for _, line := range lines {
+		if line == "" {
+			return nil, false
+		}
+	}
+	return lines, true
+}
+
 func discoverGitRoot(ctx context.Context, cwd, notProject string) (string, error) {
-	root, err := gitValue(ctx, cwd, "--show-toplevel")
+	out, err := gitValue(ctx, cwd, "--show-toplevel")
 	if err != nil {
 		return "", errors.New("E_NOT_PROJECT: " + notProject)
 	}
-	return filepath.Abs(strings.TrimSpace(root))
+	lines, ok := parseGitRevParseLines(out, 1)
+	if !ok {
+		return "", errors.New("E_NOT_PROJECT: " + notProject)
+	}
+	return filepath.Abs(lines[0])
 }
 
 // covers: AIRA-393
@@ -181,17 +207,17 @@ func buildGitProject(root, common, gitDir string) (Project, error) {
 	return project, nil
 }
 
-// covers: AIRA-393
+// covers: AIRA-393, AIRA-403
 func discoverGitIdentityWithoutState(ctx context.Context, cwd, notProject string) (Project, error) {
 	out, err := gitValue(ctx, cwd, "--show-toplevel", "--git-common-dir", "--git-dir")
 	if err != nil {
 		return Project{}, errors.New("E_NOT_PROJECT: " + notProject)
 	}
-	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
-	if len(lines) != 3 {
+	lines, ok := parseGitRevParseLines(out, 3)
+	if !ok {
 		return Project{}, errors.New("E_NOT_PROJECT: " + notProject)
 	}
-	root, err := filepath.Abs(strings.TrimSpace(lines[0]))
+	root, err := filepath.Abs(lines[0])
 	if err != nil {
 		return Project{}, err
 	}
@@ -199,8 +225,8 @@ func discoverGitIdentityWithoutState(ctx context.Context, cwd, notProject string
 	if err != nil {
 		cwdAbs = root
 	}
-	common := absoluteGitPath(cwdAbs, strings.TrimSpace(lines[1]))
-	gitDir := absoluteGitPath(cwdAbs, strings.TrimSpace(lines[2]))
+	common := absoluteGitPath(cwdAbs, lines[1])
+	gitDir := absoluteGitPath(cwdAbs, lines[2])
 	return buildGitProjectWithoutState(root, common, gitDir), nil
 }
 
@@ -218,16 +244,19 @@ func discoverGitIdentity(ctx context.Context, cwd, notProject string) (Project, 
 }
 
 func gitIdentity(ctx context.Context, root string) (Project, error) {
+	if strings.ContainsRune(root, '\n') {
+		return Project{}, errors.New("E_NOT_PROJECT: git directory is unavailable")
+	}
 	out, err := gitValue(ctx, root, "--git-common-dir", "--git-dir")
 	if err != nil {
 		return Project{}, errors.New("E_NOT_PROJECT: git directory is unavailable")
 	}
-	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
-	if len(lines) != 2 {
+	lines, ok := parseGitRevParseLines(out, 2)
+	if !ok {
 		return Project{}, errors.New("E_NOT_PROJECT: git directory is unavailable")
 	}
-	common := absoluteGitPath(root, strings.TrimSpace(lines[0]))
-	gitDir := absoluteGitPath(root, strings.TrimSpace(lines[1]))
+	common := absoluteGitPath(root, lines[0])
+	gitDir := absoluteGitPath(root, lines[1])
 	return buildGitProject(root, common, gitDir)
 }
 
@@ -563,65 +592,85 @@ type configSchema1Wire struct {
 	Git     GitConfig       `json:"git,omitempty"`
 }
 
-// probeDeclaredSchema reads top-level "schema" from raw JSON before strict
-// decode so callers know whether the file declared schema 2 even when strict
-// decoding fails.
-// covers: AIRA-393
-func probeDeclaredSchema(data []byte) (int, bool) {
-	var top map[string]json.RawMessage
-	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&top); err == nil {
+// inspectDeclaredSchema extracts top-level "schema" from the single-decoded
+// top-level map (or falls back to streaming tokens when JSON is truncated) so
+// callers know the declared schema and whether to tag errors as schema-2.
+// covers: AIRA-393, AIRA-403
+func inspectDeclaredSchema(data []byte, top map[string]json.RawMessage, topErr error) (int, bool, bool) {
+	if topErr == nil && top != nil {
 		if raw, ok := top["schema"]; ok {
 			var schema int
 			if json.Unmarshal(raw, &schema) == nil {
-				return schema, true
+				return schema, true, schema == 2
+			}
+			return 0, false, false
+		}
+		for _, k := range sortedKeys(top) {
+			if strings.EqualFold(k, "schema") {
+				var schema int
+				if json.Unmarshal(top[k], &schema) == nil && schema == 2 {
+					return 0, false, true
+				}
 			}
 		}
-		return 0, false
+		return 0, false, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return 0, false
+		return 0, false, false
 	}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return 0, false
+			return 0, false, false
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return 0, false
+			return 0, false, false
 		}
 		if key == "schema" {
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
-				return 0, false
+				return 0, false, false
 			}
 			var schema int
 			if json.Unmarshal(raw, &schema) == nil {
-				return schema, true
+				return schema, true, schema == 2
 			}
-			return 0, false
+			return 0, false, false
+		}
+		if strings.EqualFold(key, "schema") {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return 0, false, false
+			}
+			var schema int
+			if json.Unmarshal(raw, &schema) == nil && schema == 2 {
+				return 0, false, true
+			}
+			continue
 		}
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
-			return 0, false
+			return 0, false, false
 		}
 	}
-	return 0, false
+	return 0, false, false
 }
 
-// covers: AIRA-393
+// covers: AIRA-393, AIRA-403
 func readConfig(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
 	}
-	declaredSchema, hasSchema := probeDeclaredSchema(data)
-	isSchema2 := hasSchema && declaredSchema == 2
+	var top map[string]json.RawMessage
+	topErr := json.NewDecoder(bytes.NewReader(data)).Decode(&top)
+	_, _, isSchema2 := inspectDeclaredSchema(data, top, topErr)
 	wrapErr := func(err error) error {
 		if isSchema2 {
 			return wrapSchema2ConfigError(err)
@@ -629,8 +678,18 @@ func readConfig(path string) (Config, error) {
 		return err
 	}
 
-	if isSchema2 {
-		if err := validateSchema2RawJSON(data); err != nil {
+	if topErr == nil && top != nil && isSchema2 {
+		if err := rejectUnknownJSONFields(top, "", map[string]bool{
+			"schema":  true,
+			"project": true,
+			"store":   true,
+			"lease":   true,
+			"run":     true,
+			"git":     true,
+		}); err != nil {
+			return Config{}, wrapErr(err)
+		}
+		if err := validateSchema2RawTop(top); err != nil {
 			return Config{}, wrapErr(err)
 		}
 	}
@@ -638,9 +697,18 @@ func readConfig(path string) (Config, error) {
 	var config Config
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if hasSchema && declaredSchema == 1 {
+	if !isSchema2 {
 		var wire configSchema1Wire
 		if err := dec.Decode(&wire); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				switch {
+				case typeErr.Struct == "configSchema1Wire":
+					typeErr.Struct = "Config"
+				case typeErr.Struct == "" && typeErr.Type == reflect.TypeFor[configSchema1Wire]():
+					typeErr.Type = reflect.TypeFor[Config]()
+				}
+			}
 			return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
 		}
 		config = Config{
@@ -662,31 +730,22 @@ func readConfig(path string) (Config, error) {
 		}
 		return Config{}, wrapErr(fmt.Errorf("E_CONFIG_INVALID: %w", err))
 	}
+	if !isSchema2 {
+		if err := rejectNonCanonicalSchema1TopFields(data); err != nil {
+			return Config{}, err
+		}
+	}
 	if err := validateConfig(config); err != nil {
 		return Config{}, wrapErr(err)
 	}
 	return config, nil
 }
 
-// validateSchema2RawJSON checks schema-2 structural constraints and rejects
+// validateSchema2RawTop checks schema-2 structural constraints and rejects
 // unknown fields with their exact JSON path (e.g. store.classes[0].keys[0].extra)
 // before strict struct decoding runs.
-// covers: AIRA-393
-func validateSchema2RawJSON(data []byte) error {
-	var top map[string]json.RawMessage
-	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&top); err != nil {
-		return fmt.Errorf("E_CONFIG_INVALID: %w", err)
-	}
-	if err := rejectUnknownJSONFields(top, "", map[string]bool{
-		"schema":  true,
-		"project": true,
-		"store":   true,
-		"lease":   true,
-		"run":     true,
-		"git":     true,
-	}); err != nil {
-		return err
-	}
+// covers: AIRA-393, AIRA-403
+func validateSchema2RawTop(top map[string]json.RawMessage) error {
 
 	if projRaw, ok := top["project"]; ok {
 		if isJSONNull(projRaw) {
@@ -868,6 +927,47 @@ func sortedKeys(m map[string]json.RawMessage) []string {
 	return keys
 }
 
+// rejectNonCanonicalSchema1TopFields scans top-level JSON keys in document
+// order after strict schema-1 decoding succeeds and refuses case-mismatched
+// keys such as "Schema" or "Project" using the base `json: unknown field`
+// wording (O3).
+// covers: AIRA-403
+func rejectNonCanonicalSchema1TopFields(data []byte) error {
+	allowed := map[string]bool{
+		"schema":  true,
+		"project": true,
+		"lease":   true,
+		"run":     true,
+		"git":     true,
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		if !allowed[key] {
+			return fmt.Errorf("E_CONFIG_INVALID: json: unknown field %q", key)
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
 func rejectUnknownJSONFields(m map[string]json.RawMessage, prefix string, allowed map[string]bool) error {
 	for _, k := range sortedKeys(m) {
 		if !allowed[k] {
@@ -909,7 +1009,7 @@ func checkJSONStringSlice(raw json.RawMessage, path string) error {
 	return nil
 }
 
-// covers: AIRA-393
+// covers: AIRA-393, AIRA-403
 func validateConfig(config Config) error {
 	switch config.Schema {
 	case 1:
@@ -920,7 +1020,7 @@ func validateConfig(config Config) error {
 	case 2:
 		return wrapSchema2ConfigError(validateSchema2Config(config))
 	default:
-		return errors.New("E_CONFIG_INVALID: schema: unsupported config schema")
+		return errors.New("E_CONFIG_INVALID: unsupported config schema")
 	}
 }
 
@@ -967,10 +1067,10 @@ func validateSchema1Config(config Config) error {
 			}
 		}
 	}
-	return validateLeaseAndGitConfig(config)
+	return validateLeaseAndGitConfig(config, false)
 }
 
-// covers: AIRA-393
+// covers: AIRA-393, AIRA-403
 func validateSchema2Config(config Config) error {
 	if err := domain.ValidateProjectSlug(config.Project.Slug); err != nil {
 		return fmt.Errorf("E_CONFIG_INVALID: project.slug %q is invalid", config.Project.Slug)
@@ -1022,26 +1122,36 @@ func validateSchema2Config(config Config) error {
 			}
 		}
 	}
-	return validateLeaseAndGitConfig(config)
+	return validateLeaseAndGitConfig(config, true)
 }
 
-func validateLeaseAndGitConfig(config Config) error {
+// covers: AIRA-403
+func validateLeaseAndGitConfig(config Config, isSchema2 bool) error {
 	ttlSeconds := config.Lease.TTLSeconds
 	if ttlSeconds == 0 {
 		ttlSeconds = 900
 	}
 	if ttlSeconds <= 0 || ttlSeconds < 60 || ttlSeconds > 86400 {
-		return errors.New("E_CONFIG_INVALID: lease.ttl_seconds is outside the permitted range")
+		if isSchema2 {
+			return errors.New("E_CONFIG_INVALID: lease.ttl_seconds is outside the permitted range")
+		}
+		return errors.New("E_CONFIG_INVALID: lease ttl is outside the permitted range")
 	}
 	heartbeatSeconds := config.Lease.HeartbeatSeconds
 	if heartbeatSeconds == 0 {
 		heartbeatSeconds = 30
 	}
 	if heartbeatSeconds <= 0 {
-		return errors.New("E_CONFIG_INVALID: lease.heartbeat_seconds must be positive")
+		if isSchema2 {
+			return errors.New("E_CONFIG_INVALID: lease.heartbeat_seconds must be positive")
+		}
+		return errors.New("E_CONFIG_INVALID: heartbeat must be positive")
 	}
 	if heartbeatSeconds >= ttlSeconds {
-		return errors.New("E_CONFIG_INVALID: lease.heartbeat_seconds must be shorter than lease.ttl_seconds")
+		if isSchema2 {
+			return errors.New("E_CONFIG_INVALID: lease.heartbeat_seconds must be shorter than lease.ttl_seconds")
+		}
+		return errors.New("E_CONFIG_INVALID: heartbeat must be shorter than ttl")
 	}
 	if (config.Git.sshTimeoutPresent && config.Git.SSHConnectTimeoutSeconds <= 0) || (!config.Git.sshTimeoutPresent && config.Git.SSHConnectTimeoutSeconds < 0) {
 		return errors.New("E_CONFIG_INVALID: git.ssh_connect_timeout_seconds must be positive when configured")

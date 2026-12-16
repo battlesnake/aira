@@ -26,6 +26,10 @@ func ScopeFromProject(project app.Project, paths Paths) (WorktreeScope, error) {
 	if project.Config.Lease.TTLSeconds > 0 {
 		leaseTTL = uint64(project.Config.Lease.TTLSeconds) * uint64(time.Second)
 	}
+	entryStoreDir := ""
+	if project.Config.Schema == 2 && project.Config.Store != nil {
+		entryStoreDir = project.Config.Store.Dir
+	}
 	return WorktreeScope{
 		Root: project.Root, CommonDir: project.CommonDir, GitDir: project.GitDir,
 		ProjectID: project.ProjectID, WorktreeID: project.WorktreeID,
@@ -37,7 +41,8 @@ func ScopeFromProject(project app.Project, paths Paths) (WorktreeScope, error) {
 		MaxComputeEvents: project.Config.Project.Compute.MaxEvents, MaxComputeAgeDays: project.Config.Project.Compute.MaxAgeDays,
 		MaxQuotaSnapshots: project.Config.Project.Compute.MaxQuotaSnapshots,
 		LeaseTTLNS:        leaseTTL, ConfigDigest: hex.EncodeToString(digest[:]), StateID: paths.StateID,
-		// covers: AIRA-395
-		EntryStore: project.Config.Schema == 2,
+		// covers: AIRA-395, AIRA-403
+		EntryStore:    project.Config.Schema == 2,
+		EntryStoreDir: entryStoreDir,
 	}, nil
 }

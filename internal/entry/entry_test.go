@@ -13,7 +13,7 @@ import (
 	"aira/internal/domain"
 )
 
-// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399
+// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-403
 
 func assertNoImpliedPrefixLeak(t *testing.T, label string, res Result) {
 	t.Helper()
@@ -364,21 +364,25 @@ func TestCheckStoreMissingAndUncappedProblems(t *testing.T) {
 	assertNoImpliedPrefixLeak(t, "check uncapped", res)
 }
 
-func TestRefsMentionsCommitsTruncationAndGitEnvScrubbing(t *testing.T) {
+// verifies: AIRA-399, AIRA-403
+func TestRefsMentionsAndTruncation(t *testing.T) {
 	proj := conformanceProject(t)
 	ctx := context.Background()
 
-	// Add a tracked file with BL-683 (match) and BL-6830 (non-match), and 5 commits naming BL-683.
+	// Baseline refs before adding tracked files and commits naming BL-683.
+	beforeRes := Run(ctx, proj, "refs", []string{"FEE-BL-683"}, nil)
+	if !beforeRes.OK || beforeRes.Code != "OK" || beforeRes.Exit != 0 {
+		t.Fatalf("refs FEE-BL-683 (before): %#v", beforeRes)
+	}
+	assertNoImpliedPrefixLeak(t, "refs FEE-BL-683", beforeRes)
+
+	// Add a tracked file and commits naming BL-683; refs reads store files only,
+	// so neither changes its output (A3-2).
 	if err := os.WriteFile(filepath.Join(proj.Root, "notes.md"), []byte("see BL-683 and BL-6830\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGitTest(t, proj.Root, "add", "notes.md")
 	runGitTest(t, proj.Root, "commit", "-q", "-m", "BL-683: note 1")
-	for i := 2; i <= 5; i++ {
-		runGitTest(t, proj.Root, "commit", "--allow-empty", "-q", "-m", fmt.Sprintf("BL-683: note %d", i))
-	}
-	// Commit mentioning BL-6830 must not match BL-683.
-	runGitTest(t, proj.Root, "commit", "--allow-empty", "-q", "-m", "BL-6830: unrelated")
 
 	res := Run(ctx, proj, "refs", []string{"FEE-BL-683"}, nil)
 	if !res.OK || res.Code != "OK" || res.Exit != 0 {
@@ -386,6 +390,9 @@ func TestRefsMentionsCommitsTruncationAndGitEnvScrubbing(t *testing.T) {
 	}
 	assertNoImpliedPrefixLeak(t, "refs FEE-BL-683", res)
 	rd := res.Data.(RefsData)
+	if !reflect.DeepEqual(rd, beforeRes.Data.(RefsData)) {
+		t.Fatalf("tracked file/commit changed refs output:\nbefore=%#v\nafter= %#v", beforeRes.Data.(RefsData), rd)
+	}
 	if rd.Definition == nil || *rd.Definition != "docs/ledger/BL-683.md" {
 		t.Fatalf("definition=%v, want docs/ledger/BL-683.md", rd.Definition)
 	}
@@ -395,22 +402,12 @@ func TestRefsMentionsCommitsTruncationAndGitEnvScrubbing(t *testing.T) {
 	if !reflect.DeepEqual(rd.SupersededFrom, []string{"BL-322"}) {
 		t.Fatalf("superseded_from=%v, want [BL-322]", rd.SupersededFrom)
 	}
-	if len(rd.Files) != 1 || !strings.Contains(rd.Files[0], "notes.md:1:see BL-683 and BL-6830") {
-		t.Fatalf("files=%v", rd.Files)
-	}
 	// BL-322 mentions BL-683 in both front matter and body.
 	if len(rd.Entries) != 2 {
 		t.Fatalf("entries=%v, want 2 lines from BL-322", rd.Entries)
 	}
 	if !strings.HasPrefix(rd.Entries[0], "docs/ledger/BL-322.md:3: ") {
 		t.Fatalf("entries[0]=%q, want 'path:line: text' format", rd.Entries[0])
-	}
-	// commits.count == 5, commits.newest capped at 3.
-	if rd.Commits.Count != 5 || len(rd.Commits.Newest) != 3 {
-		t.Fatalf("commits=%#v, want count=5 len(newest)=3", rd.Commits)
-	}
-	if !strings.Contains(rd.Commits.Newest[0], "BL-683: note 5") {
-		t.Fatalf("newest commit=%q, want note 5 first", rd.Commits.Newest[0])
 	}
 
 	// Superseded entry reports superseded_by.
@@ -453,64 +450,41 @@ func TestRefsMentionsCommitsTruncationAndGitEnvScrubbing(t *testing.T) {
 		t.Fatalf("refs truncation warning=%v", trunc.Warnings)
 	}
 
+	lim2 := Run(ctx, proj, "refs", []string{"BL-683", "--limit", "2"}, nil)
+	ld2 := lim2.Data.(RefsData)
+	if !ld2.Truncated || len(ld2.SupersededFrom) != 2 || len(ld2.Entries) != 2 {
+		t.Fatalf("refs --limit 2: %#v", ld2)
+	}
+
 	allRefs := Run(ctx, proj, "refs", []string{"BL-683", "--all"}, nil)
 	ard := allRefs.Data.(RefsData)
 	if ard.Truncated || len(ard.SupersededFrom) != 13 || len(ard.Entries) != 26 || len(allRefs.Warnings) != 0 {
 		t.Fatalf("refs --all: %#v", allRefs)
 	}
-
-	// Git hook environment scrubbing: poison GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE
-	// to point at a completely separate repo with different commits/files.
-	otherRepo := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherRepo, "poison.txt"), []byte("BL-683 poison\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	initGitRepo(t, otherRepo)
-	runGitTest(t, otherRepo, "commit", "--allow-empty", "-q", "-m", "BL-683: poison commit")
-
-	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
-	t.Setenv("GIT_WORK_TREE", otherRepo)
-	t.Setenv("GIT_INDEX_FILE", filepath.Join(otherRepo, ".git", "index"))
-
-	hookRes := Run(ctx, proj, "refs", []string{"BL-683", "--all"}, nil)
-	if !hookRes.OK {
-		t.Fatalf("refs under poisoned GIT_DIR: %#v", hookRes)
-	}
-	hrd := hookRes.Data.(RefsData)
-	if hrd.Commits.Count != 5 || len(hrd.Files) != 1 || strings.Contains(hrd.Files[0], "poison") {
-		t.Fatalf("GIT_DIR leaked into refs: commits=%#v files=%#v", hrd.Commits, hrd.Files)
-	}
 }
 
-func TestRefsOnUnbornHeadRepo(t *testing.T) {
-	root := t.TempDir()
-	storeDir := filepath.Join(root, "docs", "ledger")
-	if err := os.MkdirAll(storeDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(storeDir, "BL-1.md"), []byte("---\nstatus: queued\n---\n**Hello.**\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitTest(t, root, "init", "-q", ".")
+// verifies: AIRA-403
+func TestRefsReadsOnlyStoreFiles(t *testing.T) {
+	proj := conformanceProject(t)
+	ctx := context.Background()
 
-	proj := Project{
-		Root:      root,
-		CommonDir: filepath.Join(root, ".git"),
-		Store: domain.EntryStoreConfig{
-			Format: domain.EntryFormatV1,
-			Dir:    "docs/ledger",
-			Classes: []domain.EntryClassConfig{
-				{Name: "backlog", Prefixes: []string{"BL"}, Statuses: []string{"queued"}},
-			},
-		},
+	cleanRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+	if !cleanRes.OK || cleanRes.Exit != 0 {
+		t.Fatalf("clean refs BL-683: %#v", cleanRes)
 	}
 
-	res := Run(context.Background(), proj, "refs", []string{"BL-1"}, nil)
-	if !res.OK || res.Exit != 0 {
-		t.Fatalf("refs on unborn HEAD: %#v", res)
+	// Replace git on PATH with a shim that exits 99 on every invocation.
+	shimDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte("#!/bin/sh\nexit 99\n"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	rd := res.Data.(RefsData)
-	if rd.Commits.Count != 0 || len(rd.Commits.Newest) != 0 || len(rd.Files) != 0 {
-		t.Fatalf("refs unborn HEAD data: %#v", rd)
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	shimRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
+	if !shimRes.OK || shimRes.Exit != 0 {
+		t.Fatalf("refs BL-683 with exit-99 git shim: %#v", shimRes)
+	}
+	if !reflect.DeepEqual(shimRes.Data.(RefsData), cleanRes.Data.(RefsData)) {
+		t.Fatalf("refs data differed under git shim:\ngot:  %#v\nwant: %#v", shimRes.Data.(RefsData), cleanRes.Data.(RefsData))
 	}
 }

@@ -15,7 +15,7 @@ import (
 	"aira/internal/store"
 )
 
-// verifies: AIRA-393
+// verifies: AIRA-393, AIRA-403
 
 func validSchema2ConfigJSON() string {
 	return `{
@@ -314,6 +314,27 @@ func TestConfigSchema2Validation(t *testing.T) {
 				wantPath: "store.dir",
 			},
 			{
+				name: "quote-in-store-dir",
+				raw: mutateSchema2JSON(t, func(doc map[string]any) {
+					doc["store"].(map[string]any)["dir"] = `docs/le"dger`
+				}),
+				wantPath: "store.dir",
+			},
+			{
+				name: "colon-bang-in-store-dir",
+				raw: mutateSchema2JSON(t, func(doc map[string]any) {
+					doc["store"].(map[string]any)["dir"] = "docs/:!x"
+				}),
+				wantPath: "store.dir",
+			},
+			{
+				name: "space-in-store-dir",
+				raw: mutateSchema2JSON(t, func(doc map[string]any) {
+					doc["store"].(map[string]any)["dir"] = "docs/my ledger"
+				}),
+				wantPath: "store.dir",
+			},
+			{
 				name: "empty-classes",
 				raw: mutateSchema2JSON(t, func(doc map[string]any) {
 					doc["store"].(map[string]any)["classes"] = []any{}
@@ -499,6 +520,53 @@ func TestConfigSchema2Validation(t *testing.T) {
 		}
 	})
 
+	t.Run("top-level-and-nested-case-mismatch-refused", func(t *testing.T) {
+		// A5 acceptance case 1: capitalized "Schema": 1 with "store": null must be refused.
+		schema1Upper := `{"Schema":1,"project":{"slug":"x","prefixes":["BL"]},"store":null}`
+		if _, err := readConfig(writeTempConfig(t, schema1Upper)); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") {
+			t.Fatalf("readConfig(Schema:1 with store:null) = %v, want E_CONFIG_INVALID", err)
+		} else if IsSchema2ConfigError(err) {
+			t.Fatalf("Schema:1 error must not satisfy IsSchema2ConfigError: %v", err)
+		}
+
+		// Schema 1 with capitalized "Store": null must also be refused.
+		schema1UpperStore := `{"schema":1,"project":{"slug":"x","prefixes":["BL"]},"Store":null}`
+		if _, err := readConfig(writeTempConfig(t, schema1UpperStore)); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") {
+			t.Fatalf("readConfig(schema:1 with Store:null) = %v, want E_CONFIG_INVALID", err)
+		} else if IsSchema2ConfigError(err) {
+			t.Fatalf("schema:1 Store:null error must not satisfy IsSchema2ConfigError: %v", err)
+		}
+
+		// A5 acceptance case 2: capitalized "Schema": 2 with project.prefixes: [] must be refused
+		// and tagged as schema-2 so `aira check --store` reports E_CONFIG_INVALID.
+		schema2Upper := mutateSchema2JSON(t, func(doc map[string]any) {
+			doc["Schema"] = doc["schema"]
+			delete(doc, "schema")
+			doc["project"].(map[string]any)["prefixes"] = []string{}
+		})
+		if _, err := readConfig(writeTempConfig(t, schema2Upper)); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") {
+			t.Fatalf("readConfig(Schema:2 with project.prefixes:[]) = %v, want E_CONFIG_INVALID", err)
+		} else if !IsSchema2ConfigError(err) {
+			t.Fatalf("Schema:2 error must satisfy IsSchema2ConfigError: %v", err)
+		}
+
+		// Nested case mismatch in schema 2 (project.Prefixes, top-level Store).
+		schema2UpperPrefixes := mutateSchema2JSON(t, func(doc map[string]any) {
+			doc["project"].(map[string]any)["Prefixes"] = []string{}
+		})
+		if _, err := readConfig(writeTempConfig(t, schema2UpperPrefixes)); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") || !IsSchema2ConfigError(err) {
+			t.Fatalf("readConfig(project.Prefixes) = %v, want schema-2 E_CONFIG_INVALID", err)
+		}
+
+		schema2UpperStore := mutateSchema2JSON(t, func(doc map[string]any) {
+			doc["Store"] = doc["store"]
+			delete(doc, "store")
+		})
+		if _, err := readConfig(writeTempConfig(t, schema2UpperStore)); err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID:") || !IsSchema2ConfigError(err) {
+			t.Fatalf("readConfig(Store) = %v, want schema-2 E_CONFIG_INVALID", err)
+		}
+	})
+
 	t.Run("IsSchema2ConfigError-false-for-non-schema2", func(t *testing.T) {
 		if IsSchema2ConfigError(nil) {
 			t.Fatal("IsSchema2ConfigError(nil) = true")
@@ -678,4 +746,156 @@ func TestInitAdoptsSchema2Config(t *testing.T) {
 			t.Fatalf("matching project & id_prefix = (%+v, %v), want adopt=true", plan, err)
 		}
 	})
+}
+
+// verifies: AIRA-403
+func TestSchema1ErrorWordingMatchesBase(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "unsupported-schema-3",
+			raw:  `{"schema":3,"project":{"slug":"demo","prefixes":["BL"]}}`,
+			want: "E_CONFIG_INVALID: unsupported config schema",
+		},
+		{
+			name: "unsupported-schema-0",
+			raw:  `{"schema":0,"project":{"slug":"demo","prefixes":["BL"]}}`,
+			want: "E_CONFIG_INVALID: unsupported config schema",
+		},
+		{
+			name: "lease-ttl-too-small",
+			raw:  `{"schema":1,"project":{"slug":"demo","prefixes":["BL"]},"lease":{"ttl_seconds":10,"heartbeat_seconds":5}}`,
+			want: "E_CONFIG_INVALID: lease ttl is outside the permitted range",
+		},
+		{
+			name: "lease-ttl-too-large",
+			raw:  `{"schema":1,"project":{"slug":"demo","prefixes":["BL"]},"lease":{"ttl_seconds":90000,"heartbeat_seconds":30}}`,
+			want: "E_CONFIG_INVALID: lease ttl is outside the permitted range",
+		},
+		{
+			name: "lease-heartbeat-negative",
+			raw:  `{"schema":1,"project":{"slug":"demo","prefixes":["BL"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":-1}}`,
+			want: "E_CONFIG_INVALID: heartbeat must be positive",
+		},
+		{
+			name: "lease-heartbeat-gte-ttl",
+			raw:  `{"schema":1,"project":{"slug":"demo","prefixes":["BL"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":900}}`,
+			want: "E_CONFIG_INVALID: heartbeat must be shorter than ttl",
+		},
+		{
+			name: "unknown-top-level-field",
+			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"foo":1}`,
+			want: `E_CONFIG_INVALID: json: unknown field "foo"`,
+		},
+		{
+			name: "schema1-store-null",
+			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"store":null}`,
+			want: `E_CONFIG_INVALID: json: unknown field "store"`,
+		},
+		{
+			name: "unknown-fields-reported-in-document-order",
+			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"zz":1,"aa":2}`,
+			want: `E_CONFIG_INVALID: json: unknown field "zz"`,
+		},
+		{
+			name: "type-error-before-unknown-field-reported-first",
+			raw:  `{"schema":1,"project":{"slug":123,"prefixes":["BL"]},"aa":1}`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal number into Go struct field ProjectConfig.project.slug of type string`,
+		},
+		{
+			name: "top-level-type-error-before-unknown-field-matches-config-struct-name",
+			raw:  `{"schema":1,"lease":"bad","aa":1}`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal string into Go struct field Config.lease of type app.LeaseConfig`,
+		},
+		{
+			name: "top-level-array-names-config-like-v0.51",
+			raw:  `[]`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal array into Go value of type app.Config`,
+		},
+		{
+			name: "top-level-number-names-config-like-v0.51",
+			raw:  `1`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal number into Go value of type app.Config`,
+		},
+		{
+			name: "top-level-string-names-config-like-v0.51",
+			raw:  `"x"`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal string into Go value of type app.Config`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := readConfig(writeTempConfig(t, tc.raw))
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tc.want)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("got %q, want %q", err.Error(), tc.want)
+			}
+			if IsSchema2ConfigError(err) {
+				t.Fatalf("schema-1 error must not satisfy IsSchema2ConfigError: %v", err)
+			}
+		})
+	}
+}
+
+// verifies: AIRA-403
+func TestDiscoverPreservesTrailingSpaceAndRefusesNewlinePath(t *testing.T) {
+	ctx := context.Background()
+
+	// O4: checkout directory ending in a space works cleanly.
+	spaceDir := filepath.Join(t.TempDir(), "sp ")
+	if err := os.MkdirAll(filepath.Join(spaceDir, ".aira"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spaceDir, ".aira", "config"), []byte(validSchema2ConfigJSON()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, spaceDir)
+
+	root, err := discoverGitRoot(ctx, spaceDir, "not a git repo")
+	if err != nil {
+		t.Fatalf("discoverGitRoot(%q) failed: %v", spaceDir, err)
+	}
+	if root != spaceDir {
+		t.Fatalf("discoverGitRoot(%q) = %q, want %q", spaceDir, root, spaceDir)
+	}
+
+	proj, err := DiscoverConfig(ctx, spaceDir)
+	if err != nil {
+		t.Fatalf("DiscoverConfig(%q) failed: %v", spaceDir, err)
+	}
+	if proj.Root != spaceDir {
+		t.Fatalf("DiscoverConfig(%q).Root = %q, want %q", spaceDir, proj.Root, spaceDir)
+	}
+	if proj.CommonDir != filepath.Join(spaceDir, ".git") {
+		t.Fatalf("DiscoverConfig(%q).CommonDir = %q, want %q", spaceDir, proj.CommonDir, filepath.Join(spaceDir, ".git"))
+	}
+	if proj.Config.Schema != 2 || proj.Config.Store == nil {
+		t.Fatalf("DiscoverConfig(%q) unexpected config: %+v", spaceDir, proj.Config)
+	}
+
+	// O4: checkout directory containing a newline is refused with E_NOT_PROJECT.
+	nlDir := filepath.Join(t.TempDir(), "has\nlf")
+	if err := os.MkdirAll(filepath.Join(nlDir, ".aira"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nlDir, ".aira", "config"), []byte(validSchema2ConfigJSON()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, nlDir)
+
+	if _, err := discoverGitRoot(ctx, nlDir, "not a git repo"); err == nil || !strings.HasPrefix(err.Error(), "E_NOT_PROJECT:") {
+		t.Fatalf("discoverGitRoot(%q) = %v, want E_NOT_PROJECT", nlDir, err)
+	}
+	if _, err := DiscoverConfig(ctx, nlDir); err == nil || !strings.HasPrefix(err.Error(), "E_NOT_PROJECT:") {
+		t.Fatalf("DiscoverConfig(%q) = %v, want E_NOT_PROJECT", nlDir, err)
+	}
+	if _, err := gitIdentity(ctx, nlDir); err == nil || !strings.HasPrefix(err.Error(), "E_NOT_PROJECT:") {
+		t.Fatalf("gitIdentity(%q) = %v, want E_NOT_PROJECT", nlDir, err)
+	}
 }

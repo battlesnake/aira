@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 )
 
-// covers: AIRA-392
+// covers: AIRA-392, AIRA-403
 
 // Entry-v1 problem codes (section 2.11).
 const (
@@ -71,11 +71,6 @@ func (e Entry) FieldMap() map[string]string {
 		m[f.Key] = f.Value
 	}
 	return m
-}
-
-// Render returns the canonical byte representation of e under cls (2.12).
-func (e Entry) Render(cls EntryClassConfig) []byte {
-	return RenderEntry(cls, e.FieldMap(), e.Body)
 }
 
 // EntryStoreFile is one directory entry in a store listing handed to
@@ -655,22 +650,6 @@ func RenderEntry(cls EntryClassConfig, fields map[string]string, body string) []
 	return buf.Bytes()
 }
 
-// RenderEntryOrdered renders front-matter fields in the exact slice order given.
-func RenderEntryOrdered(fields []EntryField, body string) []byte {
-	var buf bytes.Buffer
-	buf.WriteString("---\n")
-	for _, f := range fields {
-		buf.WriteString(f.Key)
-		buf.WriteString(": ")
-		buf.WriteString(f.Value)
-		buf.WriteByte('\n')
-	}
-	buf.WriteString("---\n")
-	buf.WriteString(body)
-	buf.WriteByte('\n')
-	return buf.Bytes()
-}
-
 // ApplyEntryEdit applies an EntryEditOp to before bytes and validates the
 // resulting entry through stages 1-3 (section 2.12).
 func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op EntryEditOp) EntryEditResult {
@@ -831,6 +810,23 @@ func ApplyEntryEdit(cfg EntryStoreConfig, fileName string, before []byte, op Ent
 // ValidateEntryStore evaluates a whole store listing through stages 1-4
 // (sections 2.2, 2.3, 2.10, 2.11).
 func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStoreResult {
+	entries, problems, _ := validateEntryStore(cfg, files)
+	return EntryStoreResult{
+		Entries:  entries,
+		Problems: problems,
+	}
+}
+
+// ValidateEntryStoreStage4 returns only the stage-4 cross-entry problems
+// (section 2.10) for a store listing, sharing the single validator
+// implementation with ValidateEntryStore (R3).
+// covers: AIRA-403
+func ValidateEntryStoreStage4(cfg EntryStoreConfig, files []EntryStoreFile) []EntryProblem {
+	_, _, stage4 := validateEntryStore(cfg, files)
+	return stage4
+}
+
+func validateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) ([]Entry, []EntryProblem, []EntryProblem) {
 	sorted := make([]EntryStoreFile, 0, len(files))
 	for _, f := range files {
 		if strings.HasPrefix(f.Name, ".") {
@@ -844,6 +840,7 @@ func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStore
 
 	var entries []Entry
 	var problems []EntryProblem
+	var stage4 []EntryProblem
 	byID := make(map[string]int, len(sorted))
 
 	for _, f := range sorted {
@@ -907,6 +904,7 @@ func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStore
 			}
 			entries[i].Problems = append(entries[i].Problems, prob)
 			problems = append(problems, prob)
+			stage4 = append(stage4, prob)
 		}
 	}
 
@@ -914,10 +912,7 @@ func ValidateEntryStore(cfg EntryStoreConfig, files []EntryStoreFile) EntryStore
 		return EntryIDLess(entries[i].ID, entries[j].ID)
 	})
 
-	return EntryStoreResult{
-		Entries:  entries,
-		Problems: problems,
-	}
+	return entries, problems, stage4
 }
 
 func validateEntryTextBytes(data []byte, checkLeadingBOM bool) error {

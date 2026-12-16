@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// verifies: AIRA-395
+// verifies: AIRA-395, AIRA-403
 func TestSchema2TicketArgumentsRefused(t *testing.T) {
 	t.Run("grep", func(t *testing.T) {
 		refusedCases := []struct {
@@ -20,7 +20,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 		}
 		for _, tc := range refusedCases {
 			t.Run("refused/"+tc.name, func(t *testing.T) {
-				msg, refused := Guard("grep", tc.args)
+				msg, refused := Guard("grep", tc.args, "")
 				if !refused {
 					t.Fatalf("Guard(grep, %v) refused=false, want true", tc.args)
 				}
@@ -29,6 +29,13 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 				}
 				if !strings.Contains(msg, "aira refs <ID>") {
 					t.Fatalf("grep refusal %q missing aira refs guidance", msg)
+				}
+				msgWithDir, refusedWithDir := Guard("grep", tc.args, "docs/ledger")
+				if !refusedWithDir {
+					t.Fatalf("Guard(grep, %v, docs/ledger) refused=false, want true", tc.args)
+				}
+				if !strings.Contains(msgWithDir, "git grep -n -F -e <text> -- docs/ledger") {
+					t.Fatalf("grep refusal with storeDir %q missing '-- docs/ledger'", msgWithDir)
 				}
 			})
 		}
@@ -44,7 +51,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 		}
 		for _, tc := range allowedCases {
 			t.Run("allowed/"+tc.name, func(t *testing.T) {
-				if msg, refused := Guard("grep", tc.args); refused {
+				if msg, refused := Guard("grep", tc.args, ""); refused {
 					t.Fatalf("Guard(grep, %v) unexpectedly refused: %q", tc.args, msg)
 				}
 			})
@@ -52,7 +59,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 	})
 
 	t.Run("import", func(t *testing.T) {
-		if msg, refused := Guard("import", map[string]any{"file": "t.jsonl", "tickets": true}); !refused || msg == "" {
+		if msg, refused := Guard("import", map[string]any{"file": "t.jsonl", "tickets": true}, ""); !refused || msg == "" {
 			t.Fatalf("Guard(import --tickets) = (%q, %v), want refused", msg, refused)
 		}
 		for _, args := range []map[string]any{
@@ -60,7 +67,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 			{"file": "f.jsonl"},
 			{"file": "f.jsonl", "tickets": false},
 		} {
-			if msg, refused := Guard("import", args); refused {
+			if msg, refused := Guard("import", args, ""); refused {
 				t.Fatalf("Guard(import, %v) unexpectedly refused: %q", args, msg)
 			}
 		}
@@ -78,7 +85,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 		}
 		for _, tc := range refusedCases {
 			t.Run("refused/"+tc.name, func(t *testing.T) {
-				if msg, refused := Guard("find", tc.args); !refused || msg == "" {
+				if msg, refused := Guard("find", tc.args, ""); !refused || msg == "" {
 					t.Fatalf("Guard(find, %v) = (%q, %v), want refused", tc.args, msg, refused)
 				}
 			})
@@ -94,7 +101,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 		}
 		for _, tc := range allowedCases {
 			t.Run("allowed/"+tc.name, func(t *testing.T) {
-				if msg, refused := Guard("find", tc.args); refused {
+				if msg, refused := Guard("find", tc.args, ""); refused {
 					t.Fatalf("Guard(find, %v) unexpectedly refused: %q", tc.args, msg)
 				}
 			})
@@ -141,7 +148,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 		}
 		for _, tc := range refusedCases {
 			t.Run("refused/"+tc.name, func(t *testing.T) {
-				if msg, refused := Guard("rant", tc.args); !refused || msg == "" {
+				if msg, refused := Guard("rant", tc.args, ""); !refused || msg == "" {
 					t.Fatalf("Guard(rant, %v) = (%q, %v), want refused", tc.args, msg, refused)
 				}
 			})
@@ -186,7 +193,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 		}
 		for _, tc := range allowedCases {
 			t.Run("allowed/"+tc.name, func(t *testing.T) {
-				if msg, refused := Guard("rant", tc.args); refused {
+				if msg, refused := Guard("rant", tc.args, ""); refused {
 					t.Fatalf("Guard(rant, %v) unexpectedly refused: %q", tc.args, msg)
 				}
 			})
@@ -194,7 +201,7 @@ func TestSchema2TicketArgumentsRefused(t *testing.T) {
 	})
 }
 
-// verifies: AIRA-395
+// verifies: AIRA-395, AIRA-403
 func TestSchema2GuardMessagesAndPassthrough(t *testing.T) {
 	checks := []struct {
 		verb        string
@@ -212,7 +219,7 @@ func TestSchema2GuardMessagesAndPassthrough(t *testing.T) {
 		{verb: "mv", wantContain: []string{"aira mv"}},
 	}
 	for _, tc := range checks {
-		msg, refused := Guard(tc.verb, nil)
+		msg, refused := Guard(tc.verb, nil, "")
 		if !refused {
 			t.Fatalf("Guard(%q, nil) refused=false, want true", tc.verb)
 		}
@@ -228,7 +235,7 @@ func TestSchema2GuardMessagesAndPassthrough(t *testing.T) {
 
 	// Non-dispatch transport verbs and unknown verbs must pass through.
 	for _, verb := range []string{"watch", "version", "unknown-verb"} {
-		if msg, refused := Guard(verb, nil); refused {
+		if msg, refused := Guard(verb, nil, ""); refused {
 			t.Fatalf("Guard(%q, nil) unexpectedly refused: %q", verb, msg)
 		}
 	}

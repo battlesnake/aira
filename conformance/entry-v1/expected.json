@@ -166,6 +166,15 @@
       ]
     },
     {
+      "case": "line-only-empty-line-in-front-matter",
+      "name": "BL-1.md",
+      "text": "---\n\n---\nX.\n",
+      "ok": false,
+      "codes": [
+        "E_ENTRY_LINE"
+      ]
+    },
+    {
       "case": "line-space-before-colon",
       "name": "BL-1.md",
       "text": "---\nstatus : queued\n---\nX.\n",
@@ -750,6 +759,24 @@
         [
           "VR-3.md",
           "E_ENTRY_SUPERSEDED"
+        ]
+      ]
+    },
+    {
+      "case": "superseded-target-empty-line-front-matter",
+      "entries": {
+        "VR-1.md": "---\nstatus: superseded\nsuperseded_by: VR-2\n---\nX.\n",
+        "VR-2.md": "---\n\n---\nY.\n"
+      },
+      "dirs": [],
+      "problems": [
+        [
+          "VR-1.md",
+          "E_ENTRY_SUPERSEDED"
+        ],
+        [
+          "VR-2.md",
+          "E_ENTRY_LINE"
         ]
       ]
     },

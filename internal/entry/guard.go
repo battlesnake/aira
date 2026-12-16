@@ -5,6 +5,7 @@
 package entry
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -52,7 +53,7 @@ var schema2RefusedVerbs = map[string]string{
 
 // schema2ConditionalVerbs are the dispatch-table verbs whose refusal on a
 // schema-2 project depends on request arguments.
-var schema2ConditionalVerbs = map[string]func(map[string]any) (string, bool){
+var schema2ConditionalVerbs = map[string]func(map[string]any, string) (string, bool){
 	"grep":   guardGrep,
 	"import": guardImport,
 	"find":   guardFind,
@@ -98,8 +99,8 @@ var schema2MachineVerbs = map[string]struct{}{
 // and transport verbs not in the refusal tables (such as watch or version) are
 // passed through with refused=false.
 //
-// covers: AIRA-395
-func Guard(verb string, args map[string]any) (message string, refused bool) {
+// covers: AIRA-395, AIRA-403
+func Guard(verb string, args map[string]any, storeDir string) (message string, refused bool) {
 	verb = strings.ToLower(strings.TrimSpace(verb))
 	if msg, ok := schema2EntryVerbs[verb]; ok {
 		return msg, true
@@ -108,7 +109,7 @@ func Guard(verb string, args map[string]any) (message string, refused bool) {
 		return msg, true
 	}
 	if check, ok := schema2ConditionalVerbs[verb]; ok {
-		return check(args)
+		return check(args, strings.TrimSpace(storeDir))
 	}
 	return "", false
 }
@@ -135,22 +136,26 @@ func sortedMapKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func guardGrep(args map[string]any) (string, bool) {
+func guardGrep(args map[string]any, storeDir string) (string, bool) {
 	kind := strings.ToLower(strings.TrimSpace(guardStringArg(args, "kind")))
 	if kind == "rant" || kind == "finding" {
 		return "", false
 	}
-	return "grep over entries is not supported on schema-2 projects; use 'git grep -n -F -e <text> -- <store.dir>' or 'aira refs <ID>' (pass --kind rant or --kind finding to search rants or findings)", true
+	target := "<store.dir>"
+	if storeDir != "" {
+		target = storeDir
+	}
+	return fmt.Sprintf("grep over entries is not supported on schema-2 projects; use 'git grep -n -F -e <text> -- %s' or 'aira refs <ID>' (pass --kind rant or --kind finding to search rants or findings)", target), true
 }
 
-func guardImport(args map[string]any) (string, bool) {
+func guardImport(args map[string]any, _ string) (string, bool) {
 	if guardBoolArg(args, "tickets") {
 		return "import --tickets is not supported on schema-2 projects (pending handover 2)", true
 	}
 	return "", false
 }
 
-func guardFind(args map[string]any) (string, bool) {
+func guardFind(args map[string]any, _ string) (string, bool) {
 	if strings.TrimSpace(guardStringArg(args, "ticket")) != "" ||
 		strings.EqualFold(strings.TrimSpace(guardStringArg(args, "subverb")), "add") {
 		return "find with a ticket is not supported on schema-2 projects (pending handover 2)", true
@@ -158,7 +163,7 @@ func guardFind(args map[string]any) (string, bool) {
 	return "", false
 }
 
-func guardRant(args map[string]any) (string, bool) {
+func guardRant(args map[string]any, _ string) (string, bool) {
 	// A targeted rant (--project or --prefix) runs against the target project's
 	// store, where ticket refs resolve normally.
 	if strings.TrimSpace(guardStringArg(args, "project")) != "" ||

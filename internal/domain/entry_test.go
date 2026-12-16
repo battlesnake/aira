@@ -10,9 +10,10 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-// verifies: AIRA-392
+// verifies: AIRA-392, AIRA-403
 
 type conformanceSuiteFile struct {
 	Format string                `json:"format"`
@@ -310,13 +311,9 @@ func TestEntryRoundTrip(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s missing class for prefix %q", f.Name, entry.Prefix)
 		}
-		got := entry.Render(cls)
+		got := RenderEntry(cls, entry.FieldMap(), entry.Body)
 		if !bytes.Equal(got, f.Data) {
 			t.Errorf("%s round-trip mismatch:\n got: %q\nwant: %q", f.Name, got, f.Data)
-		}
-		ordered := RenderEntryOrdered(entry.Fields, entry.Body)
-		if !bytes.Equal(ordered, f.Data) {
-			t.Errorf("%s ordered render mismatch:\n got: %q\nwant: %q", f.Name, ordered, f.Data)
 		}
 	}
 }
@@ -460,11 +457,13 @@ func TestValidateEntryStoreConfig(t *testing.T) {
 		t.Fatalf("valid base config rejected: %v", err)
 	}
 
-	// .aira/ledger must be accepted.
-	airaLedger := base()
-	airaLedger.Dir = ".aira/ledger"
-	if err := ValidateEntryStoreConfig(airaLedger); err != nil {
-		t.Fatalf(".aira/ledger should be accepted, got: %v", err)
+	// .aira/ledger and alphanumeric/._- segments must be accepted.
+	for _, validDir := range []string{".aira/ledger", "docs/a_b-c.09"} {
+		c := base()
+		c.Dir = validDir
+		if err := ValidateEntryStoreConfig(c); err != nil {
+			t.Fatalf("%q should be accepted, got: %v", validDir, err)
+		}
 	}
 
 	invalidCases := []struct {
@@ -480,6 +479,10 @@ func TestValidateEntryStoreConfig(t *testing.T) {
 		{"dotdot-dir", func(c *EntryStoreConfig) { c.Dir = "../ledger" }, "store.dir"},
 		{"unclean-dir", func(c *EntryStoreConfig) { c.Dir = "docs//ledger" }, "store.dir"},
 		{"trailing-slash", func(c *EntryStoreConfig) { c.Dir = "docs/ledger/" }, "store.dir"},
+		{"quote-in-dir", func(c *EntryStoreConfig) { c.Dir = `docs/le"dger` }, "store.dir"},
+		{"colon-bang-in-dir", func(c *EntryStoreConfig) { c.Dir = "docs/:!x" }, "store.dir"},
+		{"space-in-dir", func(c *EntryStoreConfig) { c.Dir = "docs/my ledger" }, "store.dir"},
+		{"non-ascii-in-dir", func(c *EntryStoreConfig) { c.Dir = "docs/na\u00efve" }, "store.dir"},
 		{"git-dir", func(c *EntryStoreConfig) { c.Dir = ".git/ledger" }, "store.dir"},
 		{"bare-aira", func(c *EntryStoreConfig) { c.Dir = ".aira" }, "store.dir"},
 		{"aira-tickets", func(c *EntryStoreConfig) { c.Dir = ".aira/tickets" }, "store.dir"},
@@ -628,6 +631,210 @@ func TestEntryEdgeCases(t *testing.T) {
 		}
 		if _, code, _ := NormalizeEntryUserText("bad\r\n"); code != CodeEntryText {
 			t.Fatalf("CR got code %q, want %s", code, CodeEntryText)
+		}
+	})
+}
+
+// verifies: AIRA-403
+func TestEntryO8EdgeCases(t *testing.T) {
+	cfg := loadConformanceStoreConfig(t)
+
+	t.Run("u0085-and-u2029-in-front-matter-and-body", func(t *testing.T) {
+		cases := map[string]string{
+			"nel-front-matter":  "---\nstatus: queued\u0085sev: P2\n---\nX.\n",
+			"nel-body":          "---\nstatus: queued\n---\nA\u0085B.\n",
+			"psep-front-matter": "---\nstatus: queued\u2029sev: P2\n---\nX.\n",
+			"psep-body":         "---\nstatus: queued\n---\nA\u2029B.\n",
+		}
+		for name, raw := range cases {
+			got := ParseEntry(cfg, "BL-1.md", []byte(raw))
+			if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, []string{CodeEntryText}) {
+				t.Errorf("%s: codes=%v, want [%s]", name, codes, CodeEntryText)
+			}
+			if got.Stage12OK {
+				t.Errorf("%s: expected Stage12OK=false", name)
+			}
+		}
+	})
+
+	t.Run("no-space-after-colon-is-E_ENTRY_LINE", func(t *testing.T) {
+		got := ParseEntry(cfg, "BL-1.md", []byte("---\nstatus:queued\n---\nX.\n"))
+		if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, []string{CodeEntryLine}) {
+			t.Fatalf("codes=%v, want [%s]", codes, CodeEntryLine)
+		}
+		if got.Stage12OK {
+			t.Fatal("expected Stage12OK=false")
+		}
+	})
+
+	t.Run("invalid-key-names-underscore-digit-hyphen", func(t *testing.T) {
+		for _, key := range []string{"_x", "1x", "a-b"} {
+			if isValidEntryKeyName(key) {
+				t.Errorf("isValidEntryKeyName(%q) = true, want false", key)
+			}
+			raw := "---\nstatus: queued\n" + key + ": v\n---\nX.\n"
+			got := ParseEntry(cfg, "BL-1.md", []byte(raw))
+			if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, []string{CodeEntryLine}) {
+				t.Errorf("key %q: codes=%v, want [%s]", key, codes, CodeEntryLine)
+			}
+		}
+		for _, valid := range []string{"status", "sev", "superseded_by", "a1_b2"} {
+			if !isValidEntryKeyName(valid) {
+				t.Errorf("isValidEntryKeyName(%q) = false, want true", valid)
+			}
+		}
+	})
+
+	t.Run("zs-and-cc-control-chars-in-values", func(t *testing.T) {
+		cases := map[string]string{
+			"zs-leading-nbsp":       "---\nstatus: queued\n---\nX.\n", // overwritten below
+			"zs-trailing-en-quad":   "---\nstatus: queued\u2000\n---\nX.\n",
+			"zs-leading-ideo-space": "---\nstatus: \u3000queued\n---\nX.\n",
+			"zs-trailing-ideo":      "---\nstatus: queued\u3000\n---\nX.\n",
+			"cc-bel-in-value":       "---\nstatus: que\x07ued\n---\nX.\n",
+			"cc-esc-in-list":        "---\nstatus: built\nimplemented_by: a\x1bb.py\n---\nX.\n",
+			"cc-del-in-value":       "---\nstatus: queued\x7f\n---\nX.\n",
+			"cc-c1-u0080-in-value":  "---\nstatus: queued\u0080\n---\nX.\n",
+			"cc-c1-u009f-in-list":   "---\nstatus: built\nimplemented_by: a\u009fb.py\n---\nX.\n",
+		}
+		cases["zs-leading-nbsp"] = "---\nstatus: \u00a0queued\n---\nX.\n"
+		for name, raw := range cases {
+			fileName := "BL-1.md"
+			if strings.Contains(raw, "implemented_by:") {
+				fileName = "VR-1.md"
+			}
+			got := ParseEntry(cfg, fileName, []byte(raw))
+			if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, []string{CodeEntryValue}) {
+				t.Errorf("%s: codes=%v, want [%s]", name, codes, CodeEntryValue)
+			}
+		}
+	})
+
+	t.Run("title-cap-200-vs-201-codepoints", func(t *testing.T) {
+		for _, ch := range []string{"a", "\u00e9"} {
+			exact200 := strings.Repeat(ch, 200)
+			got200 := ParseEntry(cfg, "BL-1.md", []byte("---\nstatus: queued\n---\n"+exact200+"\n"))
+			if len(got200.Problems) != 0 {
+				t.Fatalf("200(%q) unexpected problems: %+v", ch, got200.Problems)
+			}
+			if got200.Title != exact200 {
+				t.Errorf("200(%q) title was altered: runeCount=%d", ch, utf8.RuneCountInString(got200.Title))
+			}
+			if strings.HasSuffix(got200.Title, "\u2026") {
+				t.Errorf("200(%q) title must not be truncated with ellipsis", ch)
+			}
+
+			over201 := strings.Repeat(ch, 201)
+			got201 := ParseEntry(cfg, "BL-1.md", []byte("---\nstatus: queued\n---\n"+over201+"\n"))
+			if len(got201.Problems) != 0 {
+				t.Fatalf("201(%q) unexpected problems: %+v", ch, got201.Problems)
+			}
+			want201 := strings.Repeat(ch, 199) + "\u2026"
+			if got201.Title != want201 {
+				t.Errorf("201(%q) title runeCount=%d suffix=%q, want 200 runes ending in ellipsis",
+					ch, utf8.RuneCountInString(got201.Title), got201.Title[len(got201.Title)-len("\u2026"):])
+			}
+		}
+	})
+
+	t.Run("stage2-line-and-key-together", func(t *testing.T) {
+		raw := "---\nstatus:queued\nunknown_key: x\n---\nX.\n"
+		got := ParseEntry(cfg, "BL-1.md", []byte(raw))
+		want := []string{CodeEntryKey, CodeEntryLine}
+		if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, want) {
+			t.Fatalf("codes=%v, want %v", codes, want)
+		}
+		if got.Stage12OK {
+			t.Fatal("expected Stage12OK=false")
+		}
+	})
+
+	t.Run("stage3-status-and-value-together", func(t *testing.T) {
+		raw := "---\nstatus: retired\nsev: P9\n---\nX.\n"
+		got := ParseEntry(cfg, "BL-1.md", []byte(raw))
+		want := []string{CodeEntryStatus, CodeEntryValue}
+		if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, want) {
+			t.Fatalf("codes=%v, want %v", codes, want)
+		}
+		if !got.Stage12OK {
+			t.Fatal("expected Stage12OK=true for stage-3-only errors")
+		}
+	})
+
+	t.Run("stage2-stops-stage3", func(t *testing.T) {
+		// Has stage-2 E_ENTRY_KEY (unknown key) AND stage-3 defects (invalid status,
+		// invalid sev, superseded_by mismatch). Only stage-2 codes may be reported.
+		raw := "---\nstatus: retired\nsev: P9\nunknown_key: x\n---\nX.\n"
+		got := ParseEntry(cfg, "BL-1.md", []byte(raw))
+		want := []string{CodeEntryKey}
+		if codes := uniqueSortedCodes(got.Problems); !reflect.DeepEqual(codes, want) {
+			t.Fatalf("codes=%v, want %v (stage 2 must stop stage 3)", codes, want)
+		}
+		if got.Stage12OK {
+			t.Fatal("expected Stage12OK=false")
+		}
+
+		// Same when stage-2 fails with E_ENTRY_LINE and status is missing.
+		rawLine := "---\nsev: P9\n_bad: x\n---\nX.\n"
+		gotLine := ParseEntry(cfg, "BL-1.md", []byte(rawLine))
+		wantLine := []string{CodeEntryLine}
+		if codes := uniqueSortedCodes(gotLine.Problems); !reflect.DeepEqual(codes, wantLine) {
+			t.Fatalf("codes=%v, want %v (stage 2 must stop stage 3)", codes, wantLine)
+		}
+	})
+
+	t.Run("id-null-for-E_ENTRY_NAME", func(t *testing.T) {
+		for _, badName := range []string{"bl-1.md", "FEE-BL-1.md", "README.md", "BL-01.md"} {
+			got := ParseEntry(cfg, badName, []byte("---\nstatus: queued\n---\nX.\n"))
+			if len(got.Problems) != 1 || got.Problems[0].Code != CodeEntryName {
+				t.Fatalf("%s: problems=%+v, want single %s", badName, got.Problems, CodeEntryName)
+			}
+			if got.Problems[0].ID != nil {
+				t.Errorf("%s: ID=%q, want nil", badName, *got.Problems[0].ID)
+			}
+			b, err := json.Marshal(got.Problems[0])
+			if err != nil {
+				t.Fatalf("marshal problem: %v", err)
+			}
+			if !strings.Contains(string(b), `"id":null`) {
+				t.Errorf("%s: marshalled problem %s does not contain \"id\":null", badName, string(b))
+			}
+		}
+
+		res := ValidateEntryStore(cfg, []EntryStoreFile{
+			{Name: "README.md", IsRegular: true, Data: []byte("hi\n")},
+			{Name: "sub", IsRegular: false},
+		})
+		if len(res.Problems) != 2 {
+			t.Fatalf("store problems=%+v, want 2", res.Problems)
+		}
+		for _, p := range res.Problems {
+			if p.Code != CodeEntryName || p.ID != nil {
+				t.Errorf("store problem %+v: want code=%s and nil ID", p, CodeEntryName)
+			}
+		}
+	})
+
+	t.Run("before-invalid-on-stage1-and-stage2-edit", func(t *testing.T) {
+		cases := map[string]struct {
+			before   string
+			wantCode string
+		}{
+			"stage1-text-cr":     {"---\nstatus: queued\r\n---\nX.\n", CodeEntryText},
+			"stage1-frame-empty": {"---\nstatus: queued\n---\n", CodeEntryFrame},
+			"stage2-line":        {"---\nstatus:queued\n---\nX.\n", CodeEntryLine},
+			"stage2-key-order":   {"---\nsev: P2\nstatus: queued\n---\nX.\n", CodeEntryKey},
+		}
+		for name, tc := range cases {
+			res := ApplyEntryEdit(cfg, "BL-1.md", []byte(tc.before), EntryEditOp{
+				Set: [][2]string{{"status", "done"}},
+			})
+			if !res.BeforeInvalid || res.After != nil {
+				t.Errorf("%s: expected BeforeInvalid=true and After=nil, got %+v", name, res)
+			}
+			if codes := uniqueSortedCodes(res.Problems); !reflect.DeepEqual(codes, []string{tc.wantCode}) {
+				t.Errorf("%s: problems=%v, want [%s]", name, codes, tc.wantCode)
+			}
 		}
 	})
 }

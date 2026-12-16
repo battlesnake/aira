@@ -1,44 +1,31 @@
 package entry
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"os/exec"
 	"path"
 	"strings"
 	"unicode/utf8"
 
 	"aira/internal/domain"
-	"aira/internal/gitcontext"
 )
 
-// covers: AIRA-399, AIRA-398, AIRA-396
-
-// RefsCommits summarizes commit-message references to an entry ID (W5).
-type RefsCommits struct {
-	Count  int      `json:"count"`
-	Newest []string `json:"newest"`
-}
+// covers: AIRA-399, AIRA-398, AIRA-396, AIRA-403
 
 // RefsTotals carries the untruncated lengths of each paged array group in RefsData.
 type RefsTotals struct {
 	Entries        int `json:"entries"`
-	Files          int `json:"files"`
 	SupersededFrom int `json:"superseded_from"`
 }
 
-// RefsData is the `data` payload of `aira refs` (entry-v1 contract, W5).
+// RefsData is the `data` payload of `aira refs` (entry-v1 contract, W5, A3-2).
 type RefsData struct {
-	Definition     *string     `json:"definition"`
-	SupersededBy   *string     `json:"superseded_by"`
-	SupersededFrom []string    `json:"superseded_from"`
-	Entries        []string    `json:"entries"`
-	Files          []string    `json:"files"`
-	Commits        RefsCommits `json:"commits"`
-	Totals         RefsTotals  `json:"totals"`
-	Truncated      bool        `json:"truncated"`
+	Definition     *string    `json:"definition"`
+	SupersededBy   *string    `json:"superseded_by"`
+	SupersededFrom []string   `json:"superseded_from"`
+	Entries        []string   `json:"entries"`
+	Totals         RefsTotals `json:"totals"`
+	Truncated      bool       `json:"truncated"`
 }
 
 // runRefs executes `aira refs <ID> [--limit N | --all]`.
@@ -67,7 +54,10 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 				}
 				n, ok := parsePositiveInt(val)
 				if !ok {
-					return selectorError("refs", fmt.Sprintf("option --limit requires a positive integer (got %q)", sanitizeImpliedPrefix(val, project.IDPrefix)))
+					if containsImpliedPrefixToken(val, project.IDPrefix) {
+						return selectorError("refs", "option --limit requires a positive integer")
+					}
+					return selectorError("refs", fmt.Sprintf("option --limit requires a positive integer (got %q)", val))
 				}
 				limit = n
 			case "--all":
@@ -79,7 +69,10 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 				}
 				all = true
 			default:
-				return selectorError("refs", fmt.Sprintf("unknown option %q", sanitizeImpliedPrefix(name, project.IDPrefix)))
+				if containsImpliedPrefixToken(name, project.IDPrefix) {
+					return selectorError("refs", "unknown option")
+				}
+				return selectorError("refs", fmt.Sprintf("unknown option %q", name))
 			}
 			continue
 		}
@@ -141,19 +134,8 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 		}
 	}
 
-	fileMentions, err := gitGrepMentions(ctx, project, id)
-	if err != nil {
-		return errorResult("E_GIT_SCAN", fmt.Sprintf("E_GIT_SCAN: git grep failed: %v", err))
-	}
-
-	commits, err := gitLogMentions(ctx, project, id)
-	if err != nil {
-		return errorResult("E_GIT_SCAN", fmt.Sprintf("E_GIT_SCAN: git log failed: %v", err))
-	}
-
 	totals := RefsTotals{
 		Entries:        len(entryMentions),
-		Files:          len(fileMentions),
 		SupersededFrom: len(supersededFrom),
 	}
 
@@ -162,11 +144,6 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 		omitted := len(entryMentions) - limit
 		entryMentions = entryMentions[:limit]
 		cutGroups = append(cutGroups, fmt.Sprintf("entries (%d omitted)", omitted))
-	}
-	if !all && len(fileMentions) > limit {
-		omitted := len(fileMentions) - limit
-		fileMentions = fileMentions[:limit]
-		cutGroups = append(cutGroups, fmt.Sprintf("files (%d omitted)", omitted))
 	}
 	if !all && len(supersededFrom) > limit {
 		omitted := len(supersededFrom) - limit
@@ -188,8 +165,6 @@ func runRefs(ctx context.Context, project Project, args []string) Result {
 			SupersededBy:   supersededBy,
 			SupersededFrom: supersededFrom,
 			Entries:        entryMentions,
-			Files:          fileMentions,
-			Commits:        commits,
 			Totals:         totals,
 			Truncated:      truncated,
 		},
@@ -211,74 +186,4 @@ func scanEntryMentions(relPath, text, id string) []string {
 		}
 	}
 	return hits
-}
-
-func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, exitCode int, err error) {
-	fullArgs := append([]string{"-C", root}, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = append(gitcontext.ScrubbedEnvironment(), "GIT_NO_LAZY_FETCH=1")
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	runErr := cmd.Run()
-	if runErr == nil {
-		return outBuf.String(), errBuf.String(), 0, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) {
-		return outBuf.String(), errBuf.String(), exitErr.ExitCode(), runErr
-	}
-	return outBuf.String(), errBuf.String(), -1, runErr
-}
-
-func gitGrepMentions(ctx context.Context, project Project, id string) ([]string, error) {
-	excludeSpec := ":(exclude)" + project.Store.Dir
-	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "grep", "-I", "-n", "-w", "-F", "-e", id, "--", ".", excludeSpec)
-	if err != nil {
-		if exitCode == 1 && strings.TrimSpace(stderr) == "" {
-			return []string{}, nil
-		}
-		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
-	}
-	lines := splitNonEmptyLines(stdout)
-	if lines == nil {
-		return []string{}, nil
-	}
-	return lines, nil
-}
-
-func gitLogMentions(ctx context.Context, project Project, id string) (RefsCommits, error) {
-	pattern := fmt.Sprintf(`(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)`, id)
-	stdout, stderr, exitCode, err := runGit(ctx, project.Root, "log", "-E", "--grep", pattern, "--format=%h %s")
-	if err != nil {
-		if exitCode == 128 && strings.Contains(stderr, "does not have any commits yet") {
-			return RefsCommits{Count: 0, Newest: []string{}}, nil
-		}
-		return RefsCommits{}, fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
-	}
-	lines := splitNonEmptyLines(stdout)
-	newest := make([]string, 0, RefsCommitsNewestLimit)
-	for i := 0; i < len(lines) && i < RefsCommitsNewestLimit; i++ {
-		newest = append(newest, lines[i])
-	}
-	return RefsCommits{
-		Count:  len(lines),
-		Newest: newest,
-	}, nil
-}
-
-func splitNonEmptyLines(s string) []string {
-	s = strings.TrimRight(s, "\r\n")
-	if s == "" {
-		return nil
-	}
-	raw := strings.Split(s, "\n")
-	out := make([]string, 0, len(raw))
-	for _, line := range raw {
-		line = strings.TrimSuffix(line, "\r")
-		if line != "" {
-			out = append(out, line)
-		}
-	}
-	return out
 }
