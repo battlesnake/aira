@@ -83,7 +83,7 @@ var entryVerbs = []verbMeta{
 	{
 		verb:    "create",
 		usage:   "create <PREFIX> [key=value ...] --body-file <path|->",
-		summary: "Allocate the next ID and create a new entry",
+		summary: "Allocate the next ID and create a new entry. IDs are allocated per git common dir (one clone and its linked worktrees), so two clones can hand out the same number",
 	},
 	{
 		verb:    "set",

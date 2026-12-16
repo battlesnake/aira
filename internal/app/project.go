@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -700,8 +701,13 @@ func readConfig(path string) (Config, error) {
 		var wire configSchema1Wire
 		if err := dec.Decode(&wire); err != nil {
 			var typeErr *json.UnmarshalTypeError
-			if errors.As(err, &typeErr) && typeErr.Struct == "configSchema1Wire" {
-				typeErr.Struct = "Config"
+			if errors.As(err, &typeErr) {
+				switch {
+				case typeErr.Struct == "configSchema1Wire":
+					typeErr.Struct = "Config"
+				case typeErr.Struct == "" && typeErr.Type == reflect.TypeFor[configSchema1Wire]():
+					typeErr.Type = reflect.TypeFor[Config]()
+				}
 			}
 			return Config{}, fmt.Errorf("E_CONFIG_INVALID: %w", err)
 		}

@@ -810,6 +810,21 @@ func TestSchema1ErrorWordingMatchesBase(t *testing.T) {
 			raw:  `{"schema":1,"lease":"bad","aa":1}`,
 			want: `E_CONFIG_INVALID: json: cannot unmarshal string into Go struct field Config.lease of type app.LeaseConfig`,
 		},
+		{
+			name: "top-level-array-names-config-like-v0.51",
+			raw:  `[]`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal array into Go value of type app.Config`,
+		},
+		{
+			name: "top-level-number-names-config-like-v0.51",
+			raw:  `1`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal number into Go value of type app.Config`,
+		},
+		{
+			name: "top-level-string-names-config-like-v0.51",
+			raw:  `"x"`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal string into Go value of type app.Config`,
+		},
 	}
 
 	for _, tc := range cases {

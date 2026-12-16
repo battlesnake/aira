@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -550,6 +551,71 @@ func TestCreateHighWaterFile(t *testing.T) {
 		}
 	})
 
+	t.Run("fifo_refused_without_blocking", func(t *testing.T) {
+		proj := conformanceProject(t)
+		hwDir := filepath.Join(proj.CommonDir, "aira", "high-water")
+		hwPath := filepath.Join(hwDir, "BL")
+		if err := os.MkdirAll(hwDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(hwPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan Result, 1)
+		go func() {
+			done <- Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**FIFO.**\n"))
+		}()
+		select {
+		case r := <-done:
+			if r.OK || r.Code != CodeAllocationUnsafe || r.Exit != 1 || !strings.Contains(r.Error, "aira/high-water/BL") {
+				t.Fatalf("create with a FIFO high-water file: %#v, want E_ALLOCATION_UNSAFE naming aira/high-water/BL", r)
+			}
+		case <-time.After(5 * time.Second):
+			if w, err := os.OpenFile(hwPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = w.Close()
+			}
+			<-done
+			t.Fatal("create blocked opening a FIFO high-water file")
+		}
+	})
+
+	t.Run("high_water_dir_is_a_file_names_it", func(t *testing.T) {
+		proj := conformanceProject(t)
+		if err := os.MkdirAll(filepath.Join(proj.CommonDir, "aira"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj.CommonDir, "aira", "high-water"), []byte("4664\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**HW file.**\n"))
+		if r.OK || r.Code != CodeAllocationUnsafe || r.Exit != 1 || !strings.Contains(r.Error, "delete aira/high-water to recover") {
+			t.Fatalf("create with aira/high-water a file: %#v, want E_ALLOCATION_UNSAFE naming aira/high-water", r)
+		}
+	})
+
+	t.Run("stage4_refusal_leaves_high_water_unchanged", func(t *testing.T) {
+		proj := conformanceProject(t)
+		hwDir := filepath.Join(proj.CommonDir, "aira", "high-water")
+		hwPath := filepath.Join(hwDir, "BL")
+		if err := os.MkdirAll(hwDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(hwPath, []byte("5000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := Run(ctx, proj, "create", []string{"BL", "status=superseded", "superseded_by=BL-9999", "--body-file", "-"}, strings.NewReader("**Dangling.**\n"))
+		if r.OK || r.Code != domain.CodeEntrySuperseded {
+			t.Fatalf("create with dangling superseded_by: %#v, want %s", r, domain.CodeEntrySuperseded)
+		}
+		got, err := os.ReadFile(hwPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "5000\n" {
+			t.Fatalf("high-water after stage-4 refusal = %q, want %q", got, "5000\n")
+		}
+	})
+
 	t.Run("beforeCreateLink_panic_leaves_gap", func(t *testing.T) {
 		proj := conformanceProject(t)
 		hwPath := filepath.Join(proj.CommonDir, "aira", "high-water", "BL")
@@ -690,6 +756,106 @@ func TestCreateInGitHookListsItsOwnWorktrees(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4658.md")); err != nil {
 		t.Fatalf("BL-4658.md not written in target repo: %v", err)
+	}
+}
+
+// verifies: AIRA-403
+func TestCreateScansEveryListedWorktree(t *testing.T) {
+	ctx := context.Background()
+	createID := func(t *testing.T, proj Project, body string) Result {
+		t.Helper()
+		return Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**"+body+".**\n"))
+	}
+	copySeedEntry := func(t *testing.T, proj Project, storeRoot, name string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(proj.Root, "docs", "ledger", "BL-683.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(storeRoot, "docs", "ledger", name), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	porcelainTokens := func(t *testing.T, dir string) []string {
+		t.Helper()
+		return strings.Split(runGitTest(t, dir, "worktree", "list", "--porcelain", "-z"), "\x00")
+	}
+
+	t.Run("core_bare_main_worktree_store_is_scanned", func(t *testing.T) {
+		proj := conformanceProject(t)
+		l1 := filepath.Join(t.TempDir(), "l1")
+		runGitTest(t, proj.Root, "worktree", "add", "-q", "--detach", l1)
+		copySeedEntry(t, proj, proj.Root, "BL-4658.md")
+		cfg, err := os.OpenFile(filepath.Join(proj.CommonDir, "config"), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfg.WriteString("[core]\n\tbare = true\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(porcelainTokens(t, l1), "bare") {
+			t.Fatal("setup: core.bare=true did not label the main worktree bare")
+		}
+		l1Proj := proj
+		l1Proj.Root = l1
+		if r := createID(t, l1Proj, "Bare"); !r.OK || r.Data.(EntryWriteData).ID != "BL-4659" {
+			t.Fatalf("create from linked worktree with core.bare=true: %#v, want BL-4659", r)
+		}
+	})
+
+	t.Run("prunable_worktree_store_is_scanned", func(t *testing.T) {
+		proj := conformanceProject(t)
+		l2 := filepath.Join(t.TempDir(), "l2")
+		runGitTest(t, proj.Root, "worktree", "add", "-q", "--detach", l2)
+		copySeedEntry(t, proj, l2, "BL-7000.md")
+		if err := os.Remove(filepath.Join(l2, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(porcelainTokens(t, proj.Root), func(tok string) bool { return strings.HasPrefix(tok, "prunable") }) {
+			t.Fatal("setup: a worktree without its .git file is not labelled prunable")
+		}
+		if r := createID(t, proj, "Prunable"); !r.OK || r.Data.(EntryWriteData).ID != "BL-7001" {
+			t.Fatalf("create with a prunable worktree holding BL-7000: %#v, want BL-7001", r)
+		}
+	})
+
+	t.Run("unopenable_listed_worktree_is_refused", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 000 does not block root")
+		}
+		proj := conformanceProject(t)
+		np := filepath.Join(t.TempDir(), "np")
+		if err := os.Mkdir(np, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, proj.Root, "worktree", "add", "-q", "--detach", filepath.Join(np, "l3"))
+		if err := os.Chmod(np, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(np, 0o755) })
+		r := createID(t, proj, "Unopenable")
+		if r.OK || r.Code != CodeAllocationUnsafe || r.Exit != 1 || !strings.Contains(r.Error, filepath.Join("np", "l3")) {
+			t.Fatalf("create with an unopenable listed worktree: %#v, want E_ALLOCATION_UNSAFE naming np/l3", r)
+		}
+	})
+}
+
+// verifies: AIRA-403
+func TestParseWorktreePorcelainZReturnsEveryPath(t *testing.T) {
+	raw := strings.Join([]string{
+		"worktree /main", "bare", "",
+		"worktree /pr", "HEAD 1111111111111111111111111111111111111111", "detached", "prunable gitdir file points to non-existent location", "",
+		"worktree /lk", "HEAD 2222222222222222222222222222222222222222", "branch refs/heads/x", "locked reason with\nan LF and\nworktree /x", "",
+		"worktree /dt", "HEAD 3333333333333333333333333333333333333333", "detached", "",
+		"worktree /pl", "HEAD 4444444444444444444444444444444444444444", "detached", "prunable", "locked", "",
+	}, "\x00")
+	got := parseWorktreePorcelainZ(raw)
+	want := []string{"/main", "/pr", "/lk", "/dt", "/pl"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseWorktreePorcelainZ = %q, want %q", got, want)
 	}
 }
 
@@ -1032,6 +1198,11 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 		if r.OK || r.Code != CodeLockTimeout || r.Exit != 1 {
 			t.Fatalf("%s lock timeout: %#v", name, r)
 		}
+		for _, want := range []string{entryWriteLockName, "flock", "never stale", "do not delete"} {
+			if !strings.Contains(r.Error, want) {
+				t.Fatalf("%s lock timeout message %q lacks %q (A4-3)", name, r.Error, want)
+			}
+		}
 	}
 	if _, err := os.Stat(filepath.Join(ledger, "BL-4659.md")); !os.IsNotExist(err) {
 		t.Fatal("create wrote file despite lock timeout")
@@ -1076,6 +1247,14 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 		if ptyNote.OK || ptyNote.Code != "E_ARGUMENT_INVALID" || ptyNote.Exit != 2 {
 			t.Fatalf("note real PTY stdin: %#v", ptyNote)
 		}
+	}
+}
+
+// verifies: AIRA-403
+func TestGitCallTimeoutBelowLockTimeout(t *testing.T) {
+	// A4-3: one hung git must not time every waiting writer out.
+	if gitCallTimeout >= entryLockTimeout {
+		t.Fatalf("gitCallTimeout %s must be below entryLockTimeout %s", gitCallTimeout, entryLockTimeout)
 	}
 }
 
@@ -1380,6 +1559,19 @@ exec %q "$@"
 		failRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Exit1.**\n"))
 		if failRes.OK || failRes.Code != CodeAllocationUnsafe || failRes.Exit != 1 {
 			t.Fatalf("create with exit-1 empty-stderr git: %#v, want E_ALLOCATION_UNSAFE exit 1", failRes)
+		}
+	})
+
+	t.Run("A4_O8_empty_worktree_list_refused", func(t *testing.T) {
+		proj := conformanceProject(t)
+		shimDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		r := Run(context.Background(), proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Empty list.**\n"))
+		if r.OK || r.Code != CodeAllocationUnsafe || r.Exit != 1 {
+			t.Fatalf("create with a git that lists no worktree: %#v, want E_ALLOCATION_UNSAFE exit 1", r)
 		}
 	})
 

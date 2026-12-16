@@ -50,9 +50,10 @@ const (
 var entryLockTimeout = 30 * time.Second
 
 // gitCallTimeout bounds the git subprocess launched by internal/entry so a
-// hung git invocation cannot hold entry-write.lock indefinitely (A3-3). Tests
-// may shorten it.
-var gitCallTimeout = 60 * time.Second
+// hung git invocation cannot hold entry-write.lock indefinitely (A3-3). It
+// stays below entryLockTimeout so one hung git cannot time every waiting
+// writer out (A4-3). Tests may shorten it.
+var gitCallTimeout = 15 * time.Second
 
 // Package-private test hooks (nil in production) for deterministic concurrency
 // and conflict tests without racy sleeps.
@@ -73,6 +74,16 @@ type EntryWriteData struct {
 // (section 2.12).
 type EntryProblemsData struct {
 	Problems []domain.EntryProblem `json:"problems"`
+}
+
+// lockTimeoutResult is the E_LOCK_TIMEOUT refusal. Developers delete a
+// timed-out `*.lock` out of git habit; deleting entry-write.lock while a
+// writer holds it lets two writers allocate the same ID (A4-3).
+func lockTimeoutResult(waited string) *Result {
+	res := errorResult(CodeLockTimeout, fmt.Sprintf(
+		"%s: timed out%s waiting for lock %s: another aira write holds it; the lock is an flock released when its holder exits, so it is never stale; do not delete the lock file, retry instead",
+		CodeLockTimeout, waited, entryWriteLockName))
+	return &res
 }
 
 // acquireEntryLock acquires an exclusive non-blocking flock with bounded wait
@@ -108,8 +119,7 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			_ = f.Close()
 			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out waiting for lock %s", CodeLockTimeout, entryWriteLockName))
-				return nil, &res
+				return nil, lockTimeoutResult("")
 			}
 			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctxErr))
 			return nil, &res
@@ -133,15 +143,13 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 		case <-ctx.Done():
 			_ = f.Close()
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out waiting for lock %s", CodeLockTimeout, entryWriteLockName))
-				return nil, &res
+				return nil, lockTimeoutResult("")
 			}
 			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctx.Err()))
 			return nil, &res
 		case <-timer.C:
 			_ = f.Close()
-			res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out after %s waiting for lock %s", CodeLockTimeout, timeout, entryWriteLockName))
-			return nil, &res
+			return nil, lockTimeoutResult(" after " + timeout.String())
 		case <-ticker.C:
 		}
 	}
@@ -256,12 +264,7 @@ func createProblemsResult(storeDir, code string, problems []domain.EntryProblem,
 }
 
 func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
+	_ = syncDirErr(dir)
 }
 
 func syncDirErr(dir string) error {
@@ -553,13 +556,15 @@ func computePrefixHighWater(ctx context.Context, project Project, currentStoreDi
 // with no error; any non-regular file, read error, or byte format outside
 // positive int64 decimal digits with no leading zero and exactly one LF is
 // refused with E_ALLOCATION_UNSAFE naming aira/high-water/<PREFIX> and stating
-// that deleting it is the recovery.
+// the recovery: delete it, or write the highest number this clone issued and
+// an LF. Deleting it after the worktrees that held its numbers are gone
+// reissues them (O3).
 // covers: AIRA-403
 func readHighWaterFile(commonDir, prefix string) (int64, *Result) {
 	hwPath := filepath.Join(commonDir, "aira", "high-water", prefix)
 	hwRel := "aira/high-water/" + prefix
 	refuse := func(reason string) *Result {
-		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: invalid high-water file %s (%s); delete %s to recover", CodeAllocationUnsafe, hwRel, reason, hwRel))
+		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: invalid high-water file %s (%s); to recover, delete %s or write the highest number this clone issued, then LF", CodeAllocationUnsafe, hwRel, reason, hwRel))
 		return &res
 	}
 
@@ -567,6 +572,10 @@ func readHighWaterFile(commonDir, prefix string) (int64, *Result) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
+		}
+		if errors.Is(err, syscall.ENOTDIR) {
+			res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: cannot read high-water file %s: aira/high-water is not a directory; delete aira/high-water to recover", CodeAllocationUnsafe, hwRel))
+			return 0, &res
 		}
 		return 0, refuse(fmt.Sprintf("lstat failed: %v", err))
 	}
@@ -665,7 +674,7 @@ func writeHighWaterFile(commonDir, prefix string, n int64) *Result {
 }
 
 // covers: AIRA-403
-func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, exitCode int, err error) {
+func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, err error) {
 	timeout := gitCallTimeout
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -685,58 +694,35 @@ func runGit(ctx context.Context, root string, args ...string) (stdout, stderr st
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	runErr := cmd.Run()
-	if runErr == nil {
-		return outBuf.String(), errBuf.String(), 0, nil
+	if runErr != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		return outBuf.String(), errBuf.String(), fmt.Errorf("git timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
-	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("git timed out after %s: %w", timeout, context.DeadlineExceeded)
-	}
-	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) {
-		return outBuf.String(), errBuf.String(), exitErr.ExitCode(), runErr
-	}
-	return outBuf.String(), errBuf.String(), -1, runErr
+	return outBuf.String(), errBuf.String(), runErr
 }
 
 func listWorktreePaths(ctx context.Context, root string) ([]string, error) {
-	stdout, stderr, _, err := runGit(ctx, root, "worktree", "list", "--porcelain", "-z")
+	stdout, stderr, err := runGit(ctx, root, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("git worktree list failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
-	return parseWorktreePorcelainZ(stdout), nil
+	paths := parseWorktreePorcelainZ(stdout)
+	if len(paths) == 0 {
+		return nil, errors.New("git worktree list printed no worktree record")
+	}
+	return paths, nil
 }
 
-// parseWorktreePorcelainZ parses NUL-delimited `git worktree list --porcelain -z`
-// output, skipping bare and prunable worktrees.
+// parseWorktreePorcelainZ returns the path of every `worktree <path>` record
+// of `git worktree list --porcelain -z` and reads no label: a `bare` or
+// `prunable` worktree can still hold a store, and skipping one could reissue a
+// number (A4-1).
 func parseWorktreePorcelainZ(raw string) []string {
-	tokens := strings.Split(raw, "\x00")
 	var paths []string
-	var curPath string
-	var curBare, curPrunable bool
-
-	flush := func() {
-		if curPath != "" && !curBare && !curPrunable {
-			paths = append(paths, curPath)
-		}
-		curPath = ""
-		curBare = false
-		curPrunable = false
-	}
-
-	for _, tok := range tokens {
-		if tok == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(tok, "worktree ") {
-			curPath = strings.TrimPrefix(tok, "worktree ")
-		} else if tok == "bare" {
-			curBare = true
-		} else if tok == "prunable" || strings.HasPrefix(tok, "prunable ") {
-			curPrunable = true
+	for _, tok := range strings.Split(raw, "\x00") {
+		if p, ok := strings.CutPrefix(tok, "worktree "); ok {
+			paths = append(paths, p)
 		}
 	}
-	flush()
 	return paths
 }
 
