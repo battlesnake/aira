@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# AIRA-400 (W10) + AIRA-401 (W6) + AIRA-403 (A1): entry-v1 cold-read, edit,
-# and create benchmark (5,644 entries, ~13 MB bodies; create timed with 125
-# linked worktrees & 4,173 refs).
+# AIRA-400 (W10) + AIRA-401 (W6) + AIRA-403 (A1, A3-1): entry-v1 cold-read,
+# edit, and create benchmark (5,644 entries, ~13 MB bodies; create timed with
+# 125 linked worktrees).
 #
 # covers: AIRA-400, AIRA-401, AIRA-403
 # verifies: AIRA-400, AIRA-401, AIRA-403
@@ -401,24 +401,19 @@ bench_cmd "aira check --store" "2 s" -- check --store
 bench_cmd "aira list --all --fields class,path,fields,title,body,problems" "2 s" -- list --all --fields class,path,fields,title,body,problems
 bench_cmd "aira set BL-123 sev=P3" "—" -- set BL-123 sev=P3
 
-# W6 (AIRA-401): before timing the create row, add 125 linked worktrees
-# (git worktree add --detach) and 4,173 refs (git update-ref --stdin on branches
-# pointing at the seed commit), matching fastest.ee's clone shape.
+# W6 (AIRA-401, A3-1): before timing the create row, add 125 linked worktrees
+# (git worktree add --detach), matching fastest.ee's worktree count.
 WT_ROOT="$SCRATCH/worktrees"
 mkdir -p "$WT_ROOT"
-SEED_SHA="$(git -C "$CLONE_DIR" rev-parse HEAD)"
-for ((r = 1; r <= 4173; r++)); do
-  printf 'create refs/heads/bench-ref-%04d %s\n' "$r" "$SEED_SHA"
-done | git -C "$CLONE_DIR" update-ref --stdin
 for ((w = 1; w <= 125; w++)); do
   git -C "$CLONE_DIR" worktree add -q --detach "$WT_ROOT/wt-$w" HEAD
 done
 
 CREATE_BODY="$SCRATCH/create-body.md"
-printf '**Benchmark entry created under 125 linked worktrees and 4173 refs.**\n' > "$CREATE_BODY"
+printf '**Benchmark entry created under 125 linked worktrees.**\n' > "$CREATE_BODY"
 
-bench_cmd "aira create BL (125 worktrees, 4173 refs)" "5 s" -- create BL sev=P2 --body-file "$CREATE_BODY"
+bench_cmd "aira create BL in a clone with 125 linked worktrees" "5 s" -- create BL sev=P2 --body-file "$CREATE_BODY"
 
 echo ""
-echo "create_setup: 125 linked worktrees, 4173 refs"
+echo "create_setup: 125 linked worktrees"
 echo "state_and_daemon_artifacts: none (verified after every run)"

@@ -450,9 +450,31 @@ func TestEntryCLIEndToEndW3W4W9W5(t *testing.T) {
 		}
 	}
 
-	// W5: refs + help refs + refs --help.
+	// W5 + A3-2: refs shape (no files/commits) + help refs naming git grep and git log + refs --help.
+	exit, out, _ = runCLI("--scope-dir", repo, "refs", "BL-683")
+	if exit != 0 {
+		t.Fatalf("refs BL-683 exit=%d out=%s", exit, out)
+	}
+	var refsEnv struct {
+		OK   bool           `json:"ok"`
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &refsEnv); err != nil || !refsEnv.OK {
+		t.Fatalf("refs BL-683 decode err=%v out=%s", err, out)
+	}
+	if _, hasFiles := refsEnv.Data["files"]; hasFiles {
+		t.Fatalf("refs BL-683 unexpectedly returned files: %s", out)
+	}
+	if _, hasCommits := refsEnv.Data["commits"]; hasCommits {
+		t.Fatalf("refs BL-683 unexpectedly returned commits: %s", out)
+	}
+	totalsMap, ok := refsEnv.Data["totals"].(map[string]any)
+	if !ok || len(totalsMap) != 2 {
+		t.Fatalf("refs BL-683 totals = %#v, want {entries, superseded_from}", refsEnv.Data["totals"])
+	}
 	exit, out, _ = runCLI("help", "refs")
-	if exit != 0 || !strings.Contains(out, `"verb":"refs"`) || !strings.Contains(out, `"store":"entry-v1"`) {
+	if exit != 0 || !strings.Contains(out, `"verb":"refs"`) || !strings.Contains(out, `"store":"entry-v1"`) ||
+		!strings.Contains(out, "git grep") || !strings.Contains(out, "git log") {
 		t.Fatalf("help refs exit=%d out=%s", exit, out)
 	}
 	exit, out, _ = runCLI("refs", "--help")

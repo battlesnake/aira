@@ -7,12 +7,12 @@ runs_per_command: 5
 
 | Command | Median | First run | Target | Runs (s) |
 |---|---|---|---|---|
-| `aira show BL-123` | 0.050 s | 0.050 s | 0.3 s | 0.050, 0.022, 0.076, 0.085, 0.024 |
-| `aira list prefix:BL --all` | 0.343 s | 0.409 s | 2 s | 0.409, 0.235, 0.228, 0.366, 0.343 |
-| `aira check --store` | 0.217 s | 0.260 s | 2 s | 0.260, 0.213, 0.232, 0.156, 0.217 |
-| `aira list --all --fields class,path,fields,title,body,problems` | 0.566 s | 0.599 s | 2 s | 0.599, 0.507, 0.477, 0.566, 0.633 |
-| `aira set BL-123 sev=P3` | 0.275 s | 0.269 s | — | 0.269, 0.338, 0.243, 0.294, 0.275 |
-| `aira create BL (125 worktrees, 4173 refs)` | 1.834 s | 15.585 s | 5 s | 15.585, 1.429, 1.025, 1.872, 1.834 |
+| `aira show BL-123` | 0.058 s | 0.087 s | 0.3 s | 0.087, 0.058, 0.032, 0.083, 0.036 |
+| `aira list prefix:BL --all` | 0.327 s | 0.453 s | 2 s | 0.453, 0.277, 0.278, 0.403, 0.327 |
+| `aira check --store` | 0.302 s | 0.319 s | 2 s | 0.319, 0.329, 0.302, 0.189, 0.290 |
+| `aira list --all --fields class,path,fields,title,body,problems` | 0.598 s | 0.903 s | 2 s | 0.903, 0.544, 0.572, 0.598, 0.860 |
+| `aira set BL-123 sev=P3` | 0.324 s | 0.291 s | — | 0.291, 0.355, 0.324, 0.341, 0.252 |
+| `aira create BL in a clone with 125 linked worktrees` | 2.054 s | 9.998 s | 5 s | 9.998, 1.304, 2.054, 2.309, 1.041 |
 
-create_setup: 125 linked worktrees, 4173 refs
+create_setup: 125 linked worktrees
 state_and_daemon_artifacts: none (verified after every run)

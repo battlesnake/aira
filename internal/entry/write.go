@@ -1,6 +1,7 @@
 package entry
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -20,6 +22,7 @@ import (
 
 	"aira/internal/codes"
 	"aira/internal/domain"
+	"aira/internal/gitcontext"
 )
 
 // covers: AIRA-401, AIRA-403
@@ -31,8 +34,8 @@ const (
 	// file that fails stage 1 or 2 validation.
 	CodeEntryInvalid = "E_ENTRY_INVALID"
 	// CodeAllocationUnsafe is returned (exit 1) when create cannot safely
-	// establish the prefix high-water mark (shallow repo, missing git objects,
-	// or unreadable worktree/history state).
+	// establish the prefix high-water mark (unreadable worktree state, corrupt
+	// high-water file, or int64 overflow).
 	CodeAllocationUnsafe = "E_ALLOCATION_UNSAFE"
 	// CodeLockTimeout is returned (exit 1) when a write lock in
 	// <git-common-dir>/aira/locks/ cannot be acquired within entryLockTimeout.
@@ -46,12 +49,16 @@ const (
 // flock in <git-common-dir>/aira/locks/ (section 4, W6). Tests may shorten it.
 var entryLockTimeout = 30 * time.Second
 
+// gitCallTimeout bounds the git subprocess launched by internal/entry so a
+// hung git invocation cannot hold entry-write.lock indefinitely (A3-3). Tests
+// may shorten it.
+var gitCallTimeout = 60 * time.Second
+
 // Package-private test hooks (nil in production) for deterministic concurrency
 // and conflict tests without racy sleeps.
 var (
 	beforeCreateLink        func(targetPath string)
 	beforeEditDigestRecheck func(targetPath string)
-	beforeLockVerify        func(lockPath string)
 )
 
 // EntryWriteData is the `data` payload returned on success by create, set, mv,
@@ -69,10 +76,8 @@ type EntryProblemsData struct {
 }
 
 // acquireEntryLock acquires an exclusive non-blocking flock with bounded wait
-// on <git-common-dir>/aira/locks/entry-write.lock. It opens the lock file
-// O_RDONLY|O_CREATE (flock needs no write permission, N2) and verifies after
-// LOCK_EX that the locked fd still refers to the same (Dev, Ino) as lockPath,
-// retrying within entryLockTimeout if the file was unlinked or renamed (N3).
+// on <git-common-dir>/aira/locks/entry-write.lock, opened O_RDWR|O_CREATE so
+// exclusive flock works on NFS as well as local filesystems (R6, O1).
 // covers: AIRA-401, AIRA-403
 func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 	if strings.TrimSpace(commonDir) == "" {
@@ -86,20 +91,12 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 	}
 	lockPath := filepath.Join(lockDir, entryWriteLockName)
 
-	openLockFile := func() (*os.File, *Result) {
-		f, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
-		if err != nil {
-			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: open lock file %s: %v", entryWriteLockName, err))
-			return nil, &res
-		}
-		syscall.CloseOnExec(int(f.Fd()))
-		return f, nil
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: open lock file %s: %v", entryWriteLockName, err))
+		return nil, &res
 	}
-
-	f, openErr := openLockFile()
-	if openErr != nil {
-		return nil, openErr
-	}
+	syscall.CloseOnExec(int(f.Fd()))
 
 	timeout := entryLockTimeout
 	timer := time.NewTimer(timeout)
@@ -120,38 +117,11 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 
 		flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if flockErr == nil {
-			if beforeLockVerify != nil {
-				beforeLockVerify(lockPath)
-			}
-			same, statErr := lockFileMatchesPath(f, lockPath)
-			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			release := func() {
 				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 				_ = f.Close()
-				res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: stat lock file %s: %v", entryWriteLockName, statErr))
-				return nil, &res
 			}
-			if same {
-				release := func() {
-					_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-					_ = f.Close()
-				}
-				return release, nil
-			}
-			// Lock file was unlinked or replaced at lockPath; release this stale
-			// inode and reopen lockPath within the remaining lock deadline (N3).
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			_ = f.Close()
-			select {
-			case <-timer.C:
-				res := errorResult(CodeLockTimeout, fmt.Sprintf("%s: timed out after %s waiting for lock %s", CodeLockTimeout, timeout, entryWriteLockName))
-				return nil, &res
-			default:
-			}
-			f, openErr = openLockFile()
-			if openErr != nil {
-				return nil, openErr
-			}
-			continue
+			return release, nil
 		}
 		if !errors.Is(flockErr, syscall.EWOULDBLOCK) && !errors.Is(flockErr, syscall.EAGAIN) && !errors.Is(flockErr, syscall.EINTR) {
 			_ = f.Close()
@@ -177,22 +147,6 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 	}
 }
 
-func lockFileMatchesPath(f *os.File, lockPath string) (bool, error) {
-	var fdStat syscall.Stat_t
-	if err := syscall.Fstat(int(f.Fd()), &fdStat); err != nil {
-		return false, err
-	}
-	pathInfo, err := os.Stat(lockPath)
-	if err != nil {
-		return false, err
-	}
-	pathStat, ok := pathInfo.Sys().(*syscall.Stat_t)
-	if !ok {
-		return false, fmt.Errorf("unexpected stat info type %T", pathInfo.Sys())
-	}
-	return fdStat.Dev == pathStat.Dev && fdStat.Ino == pathStat.Ino, nil
-}
-
 // sweepStaleEntryTempFiles removes leftover `.aira-entry-*.tmp` temp files in
 // storeDir left behind by a hard-killed prior writer (R4). Callers must hold
 // entry-write.lock; other dot-files (such as .keep) and directories are left
@@ -213,9 +167,7 @@ func sweepStaleEntryTempFiles(storeDir string) {
 }
 
 func isEntryTempFileName(name string) bool {
-	return strings.HasPrefix(name, ".aira-entry-") &&
-		strings.HasSuffix(name, ".tmp") &&
-		len(name) >= len(".aira-entry-")+len(".tmp")
+	return strings.HasPrefix(name, ".aira-entry-") && strings.HasSuffix(name, ".tmp")
 }
 
 func readerIsTerminal(r io.Reader) bool {
@@ -310,6 +262,19 @@ func syncDir(dir string) {
 	}
 	_ = d.Sync()
 	_ = d.Close()
+}
+
+func syncDirErr(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // runCreate executes `aira create <PREFIX> [key=value ...] --body-file <path|->`.
@@ -466,13 +431,8 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 		return *failRes
 	}
 
-	// Step 1: refuse shallow repositories (fail closed).
-	if failRes := checkNotShallowRepo(ctx, project.Root); failRes != nil {
-		return *failRes
-	}
-
-	// Step 2: compute prefix high-water mark across (a) all worktrees,
-	// (b) full git history across all refs and worktree HEADs, and (c) floor.
+	// Step 0 (A3-1): compute prefix high-water mark across (a) all worktrees,
+	// (b) per-clone high-water file, and (c) configured floor, then N = H + 1.
 	highWater, failRes := computePrefixHighWater(ctx, project, storeDir, prefix)
 	if failRes != nil {
 		return *failRes
@@ -487,15 +447,23 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 	relPath := path.Join(project.Store.Dir, fileName)
 	targetPath := filepath.Join(storeDir, fileName)
 
-	// Under entry-write.lock, read the store listing once and compute stage-4
-	// problems before vs after adding the new entry via the single store
-	// validator (A1). Refuse with store.dir / id=nil on any new problem (A7).
+	// Step 1 (A3-1): under entry-write.lock, read the store listing once and
+	// compute stage-4 problems before vs after adding the new entry via the
+	// single store validator (A1). Refuse with store.dir / id=nil on any new
+	// problem (A7) before advancing the high-water file.
 	storeFiles, failRes := readStoreFiles(ctx, project)
 	if failRes != nil {
 		return *failRes
 	}
 	if newProbs := newStoreProblemsAfterEdit(project.Store, storeFiles, fileName, nil, content); len(newProbs) > 0 {
 		return createProblemsResult(project.Store.Dir, newProbs[0].Code, newProbs, project.IDPrefix)
+	}
+
+	// Step 2 (A3-1): persist N\n to <git-common-dir>/aira/high-water/<PREFIX>
+	// before creating or linking the entry file so a later crash leaves a gap
+	// rather than a reissue.
+	if failRes := writeHighWaterFile(project.CommonDir, prefix, nextNum); failRes != nil {
+		return *failRes
 	}
 
 	// Step 3: sweep any leftover temp files from a killed prior writer (R4),
@@ -550,24 +518,7 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 	}
 }
 
-func checkNotShallowRepo(ctx context.Context, root string) *Result {
-	stdout, stderr, _, err := runGit(ctx, root, "rev-parse", "--is-shallow-repository")
-	if err != nil {
-		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: cannot verify repository depth: %v (%s)", CodeAllocationUnsafe, err, strings.TrimSpace(stderr)))
-		return &res
-	}
-	val := strings.TrimSpace(stdout)
-	if val == "true" {
-		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: cannot allocate entry ID in a shallow repository; unshallow the clone first", CodeAllocationUnsafe))
-		return &res
-	}
-	if val != "false" {
-		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: unexpected rev-parse --is-shallow-repository output %q", CodeAllocationUnsafe, val))
-		return &res
-	}
-	return nil
-}
-
+// covers: AIRA-403
 func computePrefixHighWater(ctx context.Context, project Project, currentStoreDir, prefix string) (int64, *Result) {
 	var highWater int64
 
@@ -580,13 +531,13 @@ func computePrefixHighWater(ctx context.Context, project Project, currentStoreDi
 		highWater = wtHigh
 	}
 
-	// (b) Scan full git history across all refs and all worktree HEADs.
-	histHigh, failRes := scanHistoryHighWater(ctx, project, prefix)
+	// (b) Read per-clone high-water file <git-common-dir>/aira/high-water/<PREFIX>.
+	hwHigh, failRes := readHighWaterFile(project.CommonDir, prefix)
 	if failRes != nil {
 		return 0, failRes
 	}
-	if histHigh > highWater {
-		highWater = histHigh
+	if hwHigh > highWater {
+		highWater = hwHigh
 	}
 
 	// (c) Configured floor in current worktree's .aira/config.
@@ -595,6 +546,156 @@ func computePrefixHighWater(ctx context.Context, project Project, currentStoreDi
 	}
 
 	return highWater, nil
+}
+
+// readHighWaterFile reads and strictly validates
+// <git-common-dir>/aira/high-water/<PREFIX> (A3-1). An absent file returns 0
+// with no error; any non-regular file, read error, or byte format outside
+// positive int64 decimal digits with no leading zero and exactly one LF is
+// refused with E_ALLOCATION_UNSAFE naming aira/high-water/<PREFIX> and stating
+// that deleting it is the recovery.
+// covers: AIRA-403
+func readHighWaterFile(commonDir, prefix string) (int64, *Result) {
+	hwPath := filepath.Join(commonDir, "aira", "high-water", prefix)
+	hwRel := "aira/high-water/" + prefix
+	refuse := func(reason string) *Result {
+		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: invalid high-water file %s (%s); delete %s to recover", CodeAllocationUnsafe, hwRel, reason, hwRel))
+		return &res
+	}
+
+	info, err := os.Lstat(hwPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, refuse(fmt.Sprintf("lstat failed: %v", err))
+	}
+	if !info.Mode().IsRegular() {
+		return 0, refuse("not a regular file")
+	}
+
+	f, err := os.OpenFile(hwPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, refuse(fmt.Sprintf("open failed: %v", err))
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, 64))
+	closeErr := f.Close()
+	if readErr != nil {
+		return 0, refuse(fmt.Sprintf("read failed: %v", readErr))
+	}
+	if closeErr != nil {
+		return 0, refuse(fmt.Sprintf("close failed: %v", closeErr))
+	}
+	if len(raw) < 2 || raw[len(raw)-1] != '\n' {
+		return 0, refuse("expected positive decimal integer followed by a single LF")
+	}
+	digits := raw[:len(raw)-1]
+	if digits[0] < '1' || digits[0] > '9' {
+		return 0, refuse("expected positive decimal integer with no leading zero")
+	}
+	for i := 1; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, refuse("expected decimal digits followed by a single LF")
+		}
+	}
+	n, err := strconv.ParseInt(string(digits), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, refuse("value overflows int64")
+	}
+	return n, nil
+}
+
+// writeHighWaterFile atomically persists "<n>\n" to
+// <git-common-dir>/aira/high-water/<PREFIX> under entry-write.lock (A3-1).
+// Any failure returns E_INTERNAL (exit 4).
+// covers: AIRA-403
+func writeHighWaterFile(commonDir, prefix string, n int64) *Result {
+	airaDir := filepath.Join(commonDir, "aira")
+	hwDir := filepath.Join(airaDir, "high-water")
+	createdDir := false
+	if _, err := os.Stat(hwDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: stat high-water directory: %v", err))
+			return &res
+		}
+		if mkErr := os.MkdirAll(hwDir, 0o755); mkErr != nil {
+			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: create high-water directory: %v", mkErr))
+			return &res
+		}
+		createdDir = true
+	}
+
+	tmpPath := filepath.Join(hwDir, prefix+".tmp")
+	finalPath := filepath.Join(hwDir, prefix)
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: open high-water temp file: %v", err))
+		return &res
+	}
+	payload := strconv.FormatInt(n, 10) + "\n"
+	if _, err := io.WriteString(f, payload); err != nil {
+		_ = f.Close()
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: write high-water temp file: %v", err))
+		return &res
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: fsync high-water temp file: %v", err))
+		return &res
+	}
+	if err := f.Close(); err != nil {
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: close high-water temp file: %v", err))
+		return &res
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: rename high-water file: %v", err))
+		return &res
+	}
+	if err := syncDirErr(hwDir); err != nil {
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: fsync high-water directory: %v", err))
+		return &res
+	}
+	if createdDir {
+		if err := syncDirErr(airaDir); err != nil {
+			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: fsync aira directory: %v", err))
+			return &res
+		}
+	}
+	return nil
+}
+
+// covers: AIRA-403
+func runGit(ctx context.Context, root string, args ...string) (stdout, stderr string, exitCode int, err error) {
+	timeout := gitCallTimeout
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	fullArgs := append([]string{"-C", root}, args...)
+	cmd := exec.CommandContext(callCtx, "git", fullArgs...)
+	cmd.Env = append(gitcontext.ScrubbedEnvironment(), "GIT_NO_LAZY_FETCH=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 200 * time.Millisecond
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	if runErr == nil {
+		return outBuf.String(), errBuf.String(), 0, nil
+	}
+	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("git timed out after %s: %w", timeout, context.DeadlineExceeded)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		return outBuf.String(), errBuf.String(), exitErr.ExitCode(), runErr
+	}
+	return outBuf.String(), errBuf.String(), -1, runErr
 }
 
 func listWorktreePaths(ctx context.Context, root string) ([]string, error) {
@@ -771,62 +872,6 @@ func scanWorktreesHighWater(ctx context.Context, project Project, currentStoreDi
 	if firstErr != nil {
 		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: %v", CodeAllocationUnsafe, firstErr))
 		return 0, &res
-	}
-	return maxNum, nil
-}
-
-func scanHistoryHighWater(ctx context.Context, project Project, prefix string) (int64, *Result) {
-	stdout, stderr, _, err := runGit(
-		ctx,
-		project.Root,
-		"-c", "core.quotePath=false",
-		"log",
-		"--root",
-		"--no-show-signature",
-		"--no-color",
-		"--all",
-		"--full-history",
-		"-m",
-		"--no-renames",
-		"--diff-filter=A",
-		"--name-only",
-		"--format=",
-		"--",
-		project.Store.Dir,
-	)
-	if err != nil {
-		res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: git history scan failed: %v (%s)", CodeAllocationUnsafe, err, strings.TrimSpace(stderr)))
-		return 0, &res
-	}
-
-	dirPrefix := project.Store.Dir + "/"
-	var maxNum int64
-	rest := stdout
-	for len(rest) > 0 {
-		var line string
-		if idx := strings.IndexByte(rest, '\n'); idx >= 0 {
-			line = rest[:idx]
-			rest = rest[idx+1:]
-		} else {
-			line = rest
-			rest = ""
-		}
-		line = strings.TrimSuffix(line, "\r")
-		if !strings.HasPrefix(line, dirPrefix) {
-			continue
-		}
-		base := line[len(dirPrefix):]
-		if strings.ContainsRune(base, '/') {
-			continue
-		}
-		num, ok, parseErr := entryNumberForPrefix(base, prefix)
-		if parseErr != nil {
-			res := errorResult(CodeAllocationUnsafe, fmt.Sprintf("%s: %v", CodeAllocationUnsafe, parseErr))
-			return 0, &res
-		}
-		if ok && num > maxNum {
-			maxNum = num
-		}
 	}
 	return maxNum, nil
 }

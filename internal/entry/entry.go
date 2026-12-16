@@ -31,8 +31,6 @@ const (
 	DefaultListLimit = 50
 	// DefaultRefsLimit is the default per-group array cap for `aira refs` (W5).
 	DefaultRefsLimit = 10
-	// RefsCommitsNewestLimit is the fixed cap on `refs`'s commits.newest array (W5).
-	RefsCommitsNewestLimit = 3
 
 	exitRuleLine = "exits: 0 ok (including W_ warnings), 1 durable-state refusal or check FAIL, 2 bad request or not found, 4 infrastructure failure"
 )
@@ -80,7 +78,7 @@ var entryVerbs = []verbMeta{
 	{
 		verb:    "refs",
 		usage:   "refs <ID> [--limit N | --all]",
-		summary: "Report definition, supersession, and mentions of an ID",
+		summary: "Report definition, supersession, and store mentions of an ID (use git grep -n -w -F -e <ID> for code/docs and git log -E --grep for commits)",
 	},
 	{
 		verb:    "create",

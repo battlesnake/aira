@@ -327,34 +327,293 @@ func TestCreateOnUnbornHeadRepo(t *testing.T) {
 	}
 }
 
-func TestCreateAllocationSafetyHistoryWorktreesFloorsAndHooks(t *testing.T) {
+// verifies: AIRA-403
+func TestCreateHighWaterFile(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("absent_file_and_reads_never_create_or_open", func(t *testing.T) {
+		proj := conformanceProject(t)
+		hwPath := filepath.Join(proj.CommonDir, "aira", "high-water", "BL")
+		if _, err := os.Lstat(hwPath); !os.IsNotExist(err) {
+			t.Fatalf("expected absent high-water file, got err=%v", err)
+		}
+
+		// Read verbs never create the high-water file or directory.
+		for _, tc := range []struct {
+			verb string
+			args []string
+		}{
+			{"show", []string{"BL-683"}},
+			{"list", []string{"--all"}},
+			{"check", []string{"--store"}},
+			{"refs", []string{"BL-683"}},
+		} {
+			r := Run(ctx, proj, tc.verb, tc.args, nil)
+			if !r.OK || r.Exit != 0 {
+				t.Fatalf("%s: %#v", tc.verb, r)
+			}
+			if _, err := os.Lstat(filepath.Join(proj.CommonDir, "aira", "high-water")); !os.IsNotExist(err) {
+				t.Fatalf("%s created high-water dir: err=%v", tc.verb, err)
+			}
+		}
+
+		// First create allocates max(worktrees, floors)+1 and writes N\n.
+		r := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**First.**\n"))
+		if !r.OK || r.Exit != 0 || r.Data.(EntryWriteData).ID != "BL-4658" {
+			t.Fatalf("first create: %#v", r)
+		}
+		gotHW, err := os.ReadFile(hwPath)
+		if err != nil {
+			t.Fatalf("read high-water file: %v", err)
+		}
+		if string(gotHW) != "4658\n" {
+			t.Fatalf("high-water bytes = %q, want %q", string(gotHW), "4658\n")
+		}
+	})
+
+	t.Run("S1_removed_linked_worktree", func(t *testing.T) {
+		proj := conformanceProject(t)
+		wt1 := filepath.Join(t.TempDir(), "wt1")
+		runGitTest(t, proj.Root, "worktree", "add", "-q", "--detach", wt1)
+		wt1Proj := proj
+		wt1Proj.Root = wt1
+
+		r1 := Run(ctx, wt1Proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**S1.**\n"))
+		if !r1.OK || r1.Data.(EntryWriteData).ID != "BL-4658" {
+			t.Fatalf("S1 create in wt1: %#v", r1)
+		}
+		runGitTest(t, proj.Root, "worktree", "remove", "--force", wt1)
+
+		r2 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After S1.**\n"))
+		if !r2.OK || r2.Data.(EntryWriteData).ID != "BL-4659" {
+			t.Fatalf("create after S1 worktree removal: %#v, want BL-4659", r2)
+		}
+	})
+
+	t.Run("S2_deleted_branch", func(t *testing.T) {
+		proj := conformanceProject(t)
+		runGitTest(t, proj.Root, "checkout", "-q", "-b", "feat")
+		r1 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**S2.**\n"))
+		if !r1.OK || r1.Data.(EntryWriteData).ID != "BL-4658" {
+			t.Fatalf("S2 create on feat: %#v", r1)
+		}
+		runGitTest(t, proj.Root, "add", "-A")
+		runGitTest(t, proj.Root, "commit", "-q", "-m", "feat")
+		runGitTest(t, proj.Root, "checkout", "-q", "master")
+		runGitTest(t, proj.Root, "branch", "-q", "-D", "feat")
+		if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4658.md")); !os.IsNotExist(err) {
+			t.Fatal("BL-4658.md should not exist on master after deleting feat")
+		}
+
+		r2 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After S2.**\n"))
+		if !r2.OK || r2.Data.(EntryWriteData).ID != "BL-4659" {
+			t.Fatalf("create after S2 branch delete: %#v, want BL-4659", r2)
+		}
+	})
+
+	t.Run("S3_reset_hard_dropping_commit", func(t *testing.T) {
+		proj := conformanceProject(t)
+		r1 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**S3.**\n"))
+		if !r1.OK || r1.Data.(EntryWriteData).ID != "BL-4658" {
+			t.Fatalf("S3 create: %#v", r1)
+		}
+		runGitTest(t, proj.Root, "add", "-A")
+		runGitTest(t, proj.Root, "commit", "-q", "-m", "s3")
+		runGitTest(t, proj.Root, "reset", "-q", "--hard", "HEAD~1")
+		if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4658.md")); !os.IsNotExist(err) {
+			t.Fatal("BL-4658.md should not exist after reset --hard HEAD~1")
+		}
+
+		r2 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After S3.**\n"))
+		if !r2.OK || r2.Data.(EntryWriteData).ID != "BL-4659" {
+			t.Fatalf("create after S3 reset --hard: %#v, want BL-4659", r2)
+		}
+	})
+
+	t.Run("malformed_high_water_forms_and_recovery", func(t *testing.T) {
+		proj := conformanceProject(t)
+		hwDir := filepath.Join(proj.CommonDir, "aira", "high-water")
+		hwPath := filepath.Join(hwDir, "BL")
+		if err := os.MkdirAll(hwDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		assertRefusedAndReadsOK := func(t *testing.T, label string) {
+			t.Helper()
+			cr := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Bad HW.**\n"))
+			if cr.OK || cr.Code != CodeAllocationUnsafe || cr.Exit != 1 {
+				t.Fatalf("%s: create = %#v, want E_ALLOCATION_UNSAFE exit 1", label, cr)
+			}
+			if !strings.Contains(cr.Error, "aira/high-water/BL") {
+				t.Fatalf("%s: error %q must name aira/high-water/BL", label, cr.Error)
+			}
+			if !strings.Contains(strings.ToLower(cr.Error), "delete") {
+				t.Fatalf("%s: error %q must state deleting it is the recovery", label, cr.Error)
+			}
+			if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4658.md")); !os.IsNotExist(err) {
+				t.Fatalf("%s: refused create wrote BL-4658.md", label)
+			}
+			// Reads never open the high-water file.
+			for _, tc := range []struct {
+				verb string
+				args []string
+			}{
+				{"show", []string{"BL-683"}},
+				{"list", []string{"--all"}},
+				{"check", []string{"--store"}},
+				{"refs", []string{"BL-683"}},
+			} {
+				rr := Run(ctx, proj, tc.verb, tc.args, nil)
+				if !rr.OK || rr.Exit != 0 {
+					t.Fatalf("%s: read %s failed: %#v", label, tc.verb, rr)
+				}
+			}
+		}
+
+		badBytes := []struct {
+			name string
+			raw  string
+		}{
+			{"empty", ""},
+			{"non_decimal", "x\n"},
+			{"leading_zero", "04664\n"},
+			{"missing_lf", "4664"},
+			{"leading_space", " 4664\n"},
+			{"multi_line", "4664\n4665\n"},
+			{"zero", "0\n"},
+			{"negative", "-1\n"},
+			{"int64_overflow", "9223372036854775808\n"},
+		}
+		for _, tc := range badBytes {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := os.WriteFile(hwPath, []byte(tc.raw), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				assertRefusedAndReadsOK(t, tc.name)
+			})
+		}
+
+		t.Run("directory", func(t *testing.T) {
+			_ = os.RemoveAll(hwPath)
+			if err := os.Mkdir(hwPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(hwPath) })
+			assertRefusedAndReadsOK(t, "directory")
+		})
+
+		t.Run("symlink", func(t *testing.T) {
+			_ = os.RemoveAll(hwPath)
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, []byte("4664\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, hwPath); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(hwPath) })
+			assertRefusedAndReadsOK(t, "symlink")
+		})
+
+		t.Run("unreadable_file", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("chmod 000 does not block root")
+			}
+			_ = os.RemoveAll(hwPath)
+			if err := os.WriteFile(hwPath, []byte("4664\n"), 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(hwPath, 0o644)
+				_ = os.RemoveAll(hwPath)
+			})
+			assertRefusedAndReadsOK(t, "unreadable")
+		})
+
+		t.Run("max_int64_next_overflow", func(t *testing.T) {
+			_ = os.RemoveAll(hwPath)
+			if err := os.WriteFile(hwPath, []byte("9223372036854775807\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(hwPath) })
+			cr := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**MaxInt64.**\n"))
+			if cr.OK || cr.Code != CodeAllocationUnsafe || cr.Exit != 1 {
+				t.Fatalf("max int64 create = %#v, want E_ALLOCATION_UNSAFE exit 1", cr)
+			}
+		})
+
+		// Deleting the file is the recovery: H falls to max(worktrees, floors).
+		_ = os.RemoveAll(hwPath)
+		rec := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Recovered.**\n"))
+		if !rec.OK || rec.Exit != 0 || rec.Data.(EntryWriteData).ID != "BL-4658" {
+			t.Fatalf("recovered create = %#v, want BL-4658", rec)
+		}
+	})
+
+	t.Run("beforeCreateLink_panic_leaves_gap", func(t *testing.T) {
+		proj := conformanceProject(t)
+		hwPath := filepath.Join(proj.CommonDir, "aira", "high-water", "BL")
+
+		beforeCreateLink = func(string) {
+			panic("simulated crash after high-water write before link")
+		}
+		defer func() { beforeCreateLink = nil }()
+
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_ = Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Crash.**\n"))
+		}()
+		beforeCreateLink = nil
+		if !panicked {
+			t.Fatal("expected beforeCreateLink panic")
+		}
+
+		// High-water file holds 4658\n, no entry file exists, next create gives 4659.
+		gotHW, err := os.ReadFile(hwPath)
+		if err != nil {
+			t.Fatalf("read high-water after panic: %v", err)
+		}
+		if string(gotHW) != "4658\n" {
+			t.Fatalf("high-water after panic = %q, want %q", string(gotHW), "4658\n")
+		}
+		if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4658.md")); !os.IsNotExist(err) {
+			t.Fatal("BL-4658.md should not exist after panic before link")
+		}
+		assertNoTempFiles(t, filepath.Join(proj.Root, "docs", "ledger"))
+
+		nextRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After gap.**\n"))
+		if !nextRes.OK || nextRes.Exit != 0 || nextRes.Data.(EntryWriteData).ID != "BL-4659" {
+			t.Fatalf("create after panic gap = %#v, want BL-4659", nextRes)
+		}
+	})
+}
+
+// verifies: AIRA-401, AIRA-403
+func TestCreateAllocationSafetyWorktreesFloorsAndHooks(t *testing.T) {
 	proj := conformanceProject(t)
 	ctx := context.Background()
 
-	// 1. Committed and then deleted ID is never reissued.
-	r1 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Will be deleted.**\n"))
+	// 1. Initial create in main worktree allocates BL-4658.
+	r1 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Main wt.**\n"))
 	if !r1.OK || r1.Data.(EntryWriteData).ID != "BL-4658" {
 		t.Fatalf("r1: %#v", r1)
 	}
-	runGitTest(t, proj.Root, "add", "-A")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "add BL-4658")
-	runGitTest(t, proj.Root, "rm", "-q", "docs/ledger/BL-4658.md")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "delete BL-4658")
 
-	r2 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After delete.**\n"))
-	if !r2.OK || r2.Data.(EntryWriteData).ID != "BL-4659" {
-		t.Fatalf("r2 after delete: %#v", r2)
-	}
-
-	// 2. Linked worktree sees uncommitted BL-4659 in main worktree.
+	// 2. Linked worktree sees uncommitted BL-4658 in main worktree (even without high-water file).
+	_ = os.Remove(filepath.Join(proj.CommonDir, "aira", "high-water", "BL"))
 	wtBase := t.TempDir()
 	wt2 := filepath.Join(wtBase, "wt2")
 	runGitTest(t, proj.Root, "worktree", "add", "-q", wt2)
 	wt2Proj := proj
 	wt2Proj.Root = wt2
-	r3 := Run(ctx, wt2Proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**From wt2.**\n"))
-	if !r3.OK || r3.Data.(EntryWriteData).ID != "BL-4660" {
-		t.Fatalf("r3 from wt2: %#v", r3)
+	r2 := Run(ctx, wt2Proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**From wt2.**\n"))
+	if !r2.OK || r2.Data.(EntryWriteData).ID != "BL-4659" {
+		t.Fatalf("r2 from wt2: %#v", r2)
 	}
 
 	// 3. Prunable/missing worktree, worktree without store.dir, non-canonical file, and nested subdir add nothing.
@@ -384,31 +643,7 @@ func TestCreateAllocationSafetyHistoryWorktreesFloorsAndHooks(t *testing.T) {
 		t.Fatalf("create IN after IN-4b: %#v", inRes)
 	}
 
-	// 4. Branch-only commit seen in a fresh clone.
-	runGitTest(t, proj.Root, "checkout", "-q", "-b", "feat")
-	r4 := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**On branch.**\n"))
-	if !r4.OK || r4.Data.(EntryWriteData).ID != "BL-4661" {
-		t.Fatalf("r4 on feat: %#v", r4)
-	}
-	runGitTest(t, proj.Root, "add", "-A")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "feat commit")
-	runGitTest(t, proj.Root, "checkout", "-q", "master")
-
-	cloneDir := filepath.Join(t.TempDir(), "clone")
-	cloneCmd := exec.Command("git", "clone", "-q", proj.Root, cloneDir)
-	cloneCmd.Env = append(gitcontext.ScrubbedEnvironment(), "GIT_NO_LAZY_FETCH=1")
-	if out, err := cloneCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git clone: %v\n%s", err, out)
-	}
-	cloneProj := proj
-	cloneProj.Root = cloneDir
-	cloneProj.CommonDir = filepath.Join(cloneDir, ".git")
-	rClone := Run(ctx, cloneProj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**In clone.**\n"))
-	if !rClone.OK || rClone.Data.(EntryWriteData).ID != "BL-4662" {
-		t.Fatalf("rClone: %#v", rClone)
-	}
-
-	// 5. Shallow clone refused with E_ALLOCATION_UNSAFE (exit 1), writes nothing.
+	// 4. Fresh shallow clone and normal clone both succeed with max(files, floors) + 1 (A3-1).
 	shallowDir := filepath.Join(t.TempDir(), "shallow")
 	shCmd := exec.Command("git", "clone", "-q", "--depth", "1", "file://"+proj.Root, shallowDir)
 	shCmd.Env = append(gitcontext.ScrubbedEnvironment(), "GIT_NO_LAZY_FETCH=1")
@@ -419,12 +654,11 @@ func TestCreateAllocationSafetyHistoryWorktreesFloorsAndHooks(t *testing.T) {
 	shallowProj.Root = shallowDir
 	shallowProj.CommonDir = filepath.Join(shallowDir, ".git")
 	rShallow := Run(ctx, shallowProj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Shallow.**\n"))
-	if rShallow.OK || rShallow.Code != CodeAllocationUnsafe || rShallow.Exit != 1 {
-		t.Fatalf("shallow create: %#v", rShallow)
+	if !rShallow.OK || rShallow.Exit != 0 || rShallow.Data.(EntryWriteData).ID != "BL-4658" {
+		t.Fatalf("shallow create: %#v, want BL-4658", rShallow)
 	}
-	assertNoTempFiles(t, filepath.Join(shallowDir, "docs", "ledger"))
 
-	// 6. Floor lifts high-water mark.
+	// 5. Floor lifts high-water mark.
 	floorProj := proj
 	floorProj.Store.Floors = map[string]int{"BL": 9000}
 	rFloor := Run(ctx, floorProj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After floor.**\n"))
@@ -433,95 +667,12 @@ func TestCreateAllocationSafetyHistoryWorktreesFloorsAndHooks(t *testing.T) {
 	}
 }
 
-func TestCreateHistoryEdgeCasesSideBranchEvilMergeDetachedStashAndHook(t *testing.T) {
-	// Fresh seed repo to test every history edge case in isolation.
+// verifies: AIRA-403
+func TestCreateInGitHookListsItsOwnWorktrees(t *testing.T) {
 	proj := conformanceProject(t)
 	ctx := context.Background()
 
-	// 1. Side branch adds and deletes BL-4658, is merged --no-ff, and deleted.
-	runGitTest(t, proj.Root, "checkout", "-q", "-b", "side")
-	rSide := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Side.**\n"))
-	if !rSide.OK || rSide.Data.(EntryWriteData).ID != "BL-4658" {
-		t.Fatalf("side create: %#v", rSide)
-	}
-	runGitTest(t, proj.Root, "add", "-A")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "add BL-4658")
-	runGitTest(t, proj.Root, "rm", "-q", "docs/ledger/BL-4658.md")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "del BL-4658")
-	runGitTest(t, proj.Root, "checkout", "-q", "master")
-	runGitTest(t, proj.Root, "merge", "-q", "--no-ff", "-m", "merge side", "side")
-	runGitTest(t, proj.Root, "branch", "-q", "-D", "side")
-
-	rAfterMerge := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After merge.**\n"))
-	if !rAfterMerge.OK || rAfterMerge.Data.(EntryWriteData).ID != "BL-4659" {
-		t.Fatalf("after merged+deleted side branch: %#v", rAfterMerge)
-	}
-	runGitTest(t, proj.Root, "add", "-A")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "keep BL-4659")
-
-	// 2. Evil merge: a merge commit itself introduces BL-4660 (present in neither parent)
-	// and a subsequent commit deletes it. Only `-m` sees BL-4660.
-	runGitTest(t, proj.Root, "checkout", "-q", "-b", "evil-side")
-	if err := os.WriteFile(filepath.Join(proj.Root, "evil-side.txt"), []byte("side\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitTest(t, proj.Root, "add", "evil-side.txt")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "evil side")
-	runGitTest(t, proj.Root, "checkout", "-q", "master")
-	runGitTest(t, proj.Root, "merge", "-q", "--no-ff", "--no-commit", "evil-side")
-	if err := os.WriteFile(filepath.Join(proj.Root, "docs", "ledger", "BL-4660.md"), []byte("---\nstatus: queued\n---\n**Evil merge.**\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitTest(t, proj.Root, "add", "docs/ledger/BL-4660.md")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "evil merge adding BL-4660")
-	runGitTest(t, proj.Root, "branch", "-q", "-D", "evil-side")
-	runGitTest(t, proj.Root, "rm", "-q", "docs/ledger/BL-4660.md")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "remove evil BL-4660")
-
-	rAfterEvil := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After evil merge.**\n"))
-	if !rAfterEvil.OK || rAfterEvil.Data.(EntryWriteData).ID != "BL-4661" {
-		t.Fatalf("after evil merge: %#v", rAfterEvil)
-	}
-	runGitTest(t, proj.Root, "add", "-A")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "keep BL-4661")
-
-	// 3. Detached HEAD's own commits count, even after deleting the file.
-	runGitTest(t, proj.Root, "checkout", "-q", "--detach")
-	rDet := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Detached.**\n"))
-	if !rDet.OK || rDet.Data.(EntryWriteData).ID != "BL-4662" {
-		t.Fatalf("detached create: %#v", rDet)
-	}
-	runGitTest(t, proj.Root, "add", "-A")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "add detached")
-	runGitTest(t, proj.Root, "rm", "-q", "docs/ledger/BL-4662.md")
-	runGitTest(t, proj.Root, "commit", "-q", "-m", "del detached")
-
-	rStillDet := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Still detached.**\n"))
-	if !rStillDet.OK || rStillDet.Data.(EntryWriteData).ID != "BL-4663" {
-		t.Fatalf("still detached create: %#v", rStillDet)
-	}
-
-	// 4. Another linked worktree's detached HEAD commits count too (--all).
-	detWt := filepath.Join(t.TempDir(), "det-wt")
-	runGitTest(t, proj.Root, "worktree", "add", "-q", "--detach", detWt, "HEAD")
-	detWtProj := proj
-	detWtProj.Root = detWt
-	rOtherDet := Run(ctx, detWtProj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Other detached.**\n"))
-	if !rOtherDet.OK || rOtherDet.Data.(EntryWriteData).ID != "BL-4664" {
-		t.Fatalf("other detached create: %#v", rOtherDet)
-	}
-	runGitTest(t, detWt, "add", "-A")
-	runGitTest(t, detWt, "commit", "-q", "-m", "add other det")
-	runGitTest(t, detWt, "rm", "-q", "docs/ledger/BL-4664.md")
-	runGitTest(t, detWt, "commit", "-q", "-m", "del other det")
-
-	// Main worktree sees BL-4664 from detWt's detached HEAD and allocates BL-4665.
-	rMainAfterOtherDet := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Main after other det.**\n"))
-	if !rMainAfterOtherDet.OK || rMainAfterOtherDet.Data.(EntryWriteData).ID != "BL-4665" {
-		t.Fatalf("main after other detached: %#v", rMainAfterOtherDet)
-	}
-
-	// 5. Git hook override poisoning (GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE pointing to another repo with BL-9001).
+	// Poison GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE to point at another repo with BL-9001.
 	otherRepo := conformanceProject(t)
 	if err := os.WriteFile(filepath.Join(otherRepo.Root, "docs", "ledger", "BL-9001.md"), []byte("---\nstatus: queued\n---\n**Poison.**\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -534,32 +685,11 @@ func TestCreateHistoryEdgeCasesSideBranchEvilMergeDetachedStashAndHook(t *testin
 	t.Setenv("GIT_INDEX_FILE", filepath.Join(otherRepo.Root, ".git", "index"))
 
 	rHook := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**From hook.**\n"))
-	if !rHook.OK || rHook.Data.(EntryWriteData).ID != "BL-4666" {
-		t.Fatalf("hook create got %#v, want BL-4666 (not poisoned 9002)", rHook)
+	if !rHook.OK || rHook.Data.(EntryWriteData).ID != "BL-4658" {
+		t.Fatalf("hook create got %#v, want BL-4658 (not poisoned 9002)", rHook)
 	}
-	if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4666.md")); err != nil {
-		t.Fatalf("BL-4666.md not written in target repo: %v", err)
-	}
-
-	// 6. Entry reachable ONLY from refs/agent-stash/x.
-	rStashed := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Stashed.**\n"))
-	if !rStashed.OK || rStashed.Data.(EntryWriteData).ID != "BL-4667" {
-		t.Fatalf("stashed create: %#v", rStashed)
-	}
-	runGitTest(t, proj.Root, "add", "-A")
-	stashSHA := strings.TrimSpace(runGitTest(t, proj.Root, "stash", "create", "stashed"))
-	if stashSHA == "" {
-		t.Fatal("git stash create returned empty sha")
-	}
-	runGitTest(t, proj.Root, "update-ref", "refs/agent-stash/x", stashSHA)
-	runGitTest(t, proj.Root, "reset", "-q", "--hard")
-	if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4667.md")); !os.IsNotExist(err) {
-		t.Fatal("BL-4667.md should be gone after reset --hard")
-	}
-
-	rAfterStash := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**After stash.**\n"))
-	if !rAfterStash.OK || rAfterStash.Data.(EntryWriteData).ID != "BL-4668" {
-		t.Fatalf("after named stash ref: %#v, want BL-4668", rAfterStash)
+	if _, err := os.Stat(filepath.Join(proj.Root, "docs", "ledger", "BL-4658.md")); err != nil {
+		t.Fatalf("BL-4658.md not written in target repo: %v", err)
 	}
 }
 
@@ -1161,7 +1291,18 @@ func TestGitTimeoutAndNoLazyFetchShim(t *testing.T) {
 		t.Fatalf("lookpath git: %v", err)
 	}
 
-	t.Run("O6_assert_GIT_NO_LAZY_FETCH_on_every_git_call", func(t *testing.T) {
+	splitLogLines := func(raw []byte) []string {
+		var out []string
+		for _, line := range strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+
+	t.Run("A3_3_refs_zero_git_and_create_single_worktree_call", func(t *testing.T) {
 		proj := conformanceProject(t)
 		ctx := context.Background()
 
@@ -1181,10 +1322,16 @@ exec %q "$@"
 		}
 		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+		// refs makes zero git calls.
 		refsRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
 		if !refsRes.OK || refsRes.Exit != 0 {
 			t.Fatalf("refs under git shim: %#v", refsRes)
 		}
+		if raw, err := os.ReadFile(logPath); err == nil && len(splitLogLines(raw)) != 0 {
+			t.Fatalf("refs unexpectedly invoked git:\n%s", string(raw))
+		}
+
+		// create makes exactly one git call: worktree list --porcelain -z with GIT_NO_LAZY_FETCH=1.
 		createRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Shim.**\n"))
 		if !createRes.OK || createRes.Exit != 0 {
 			t.Fatalf("create under git shim: %#v", createRes)
@@ -1194,24 +1341,49 @@ exec %q "$@"
 		if err != nil {
 			t.Fatalf("read shim log: %v", err)
 		}
-		lines := splitNonEmptyLines(string(logBytes))
-		if len(lines) < 5 {
-			t.Fatalf("expected at least 5 git calls (grep, log, rev-parse, worktree, history log), got %d:\n%s", len(lines), string(logBytes))
+		lines := splitLogLines(logBytes)
+		if len(lines) != 1 {
+			t.Fatalf("expected exactly 1 git call from create, got %d:\n%s", len(lines), string(logBytes))
 		}
-		wantSubcmds := []string{"grep", "log", "rev-parse", "worktree", "--full-history"}
-		for _, want := range wantSubcmds {
-			if !strings.Contains(string(logBytes), want) {
-				t.Errorf("shim log missing expected git invocation %q:\n%s", want, string(logBytes))
-			}
+		if !strings.HasPrefix(lines[0], "GIT_NO_LAZY_FETCH=1 ") {
+			t.Errorf("git call missing GIT_NO_LAZY_FETCH=1: %s", lines[0])
 		}
-		for _, line := range lines {
-			if !strings.HasPrefix(line, "GIT_NO_LAZY_FETCH=1 ") {
-				t.Errorf("git call missing GIT_NO_LAZY_FETCH=1: %s", line)
-			}
+		if !strings.Contains(lines[0], "worktree list --porcelain -z") {
+			t.Errorf("expected worktree list --porcelain -z, got: %s", lines[0])
 		}
 	})
 
-	t.Run("O5_hanging_git_refused_within_timeout", func(t *testing.T) {
+	t.Run("A3_3_stderr_noise_ignored_and_empty_stderr_exit1_refused", func(t *testing.T) {
+		proj := conformanceProject(t)
+		ctx := context.Background()
+
+		// Shim writing noise to stderr and exiting 0 changes no result.
+		noisyDir := t.TempDir()
+		noisyScript := fmt.Sprintf("#!/bin/sh\necho 'warning: noisy stderr trace' >&2\nexec %q \"$@\"\n", realGit)
+		if err := os.WriteFile(filepath.Join(noisyDir, "git"), []byte(noisyScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", noisyDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		noisyRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Noisy.**\n"))
+		if !noisyRes.OK || noisyRes.Exit != 0 || noisyRes.Data.(EntryWriteData).ID != "BL-4658" {
+			t.Fatalf("create with noisy stderr exiting 0: %#v, want BL-4658", noisyRes)
+		}
+
+		// Shim exiting 1 with empty stderr gives E_ALLOCATION_UNSAFE.
+		failDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(failDir, "git"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", failDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		failRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Exit1.**\n"))
+		if failRes.OK || failRes.Code != CodeAllocationUnsafe || failRes.Exit != 1 {
+			t.Fatalf("create with exit-1 empty-stderr git: %#v, want E_ALLOCATION_UNSAFE exit 1", failRes)
+		}
+	})
+
+	t.Run("A3_3_hanging_git_refused_within_timeout_and_releases_lock", func(t *testing.T) {
 		proj := conformanceProject(t)
 		ctx := context.Background()
 
@@ -1227,18 +1399,8 @@ exec %q "$@"
 		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		start := time.Now()
-		refsRes := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
-		elapsedRefs := time.Since(start)
-		if refsRes.OK || refsRes.Code != "E_GIT_SCAN" || refsRes.Exit != 4 {
-			t.Fatalf("refs on hung git: %#v, want E_GIT_SCAN exit 4", refsRes)
-		}
-		if elapsedRefs > 3*time.Second {
-			t.Fatalf("refs hung for %s, expected fast timeout near 150ms", elapsedRefs)
-		}
-
-		start2 := time.Now()
 		createRes := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**Hung.**\n"))
-		elapsedCreate := time.Since(start2)
+		elapsedCreate := time.Since(start)
 		if createRes.OK || createRes.Code != CodeAllocationUnsafe || createRes.Exit != 1 {
 			t.Fatalf("create on hung git: %#v, want E_ALLOCATION_UNSAFE exit 1", createRes)
 		}
@@ -1377,127 +1539,85 @@ func TestWriteVerbsSweepStaleTempFiles(t *testing.T) {
 }
 
 // verifies: AIRA-403
-func TestWriteLockWorksWhenLockFileReadOnly(t *testing.T) {
-	proj := conformanceProject(t)
+func TestSweepRunsOnlyUnderWriteLock(t *testing.T) {
 	ctx := context.Background()
 
-	// Create entry-write.lock with an initial write.
-	if res := Run(ctx, proj, "set", []string{"BL-683", "sev=P2"}, nil); !res.OK || res.Exit != 0 {
-		t.Fatalf("initial set: %#v", res)
+	cases := []struct {
+		name  string
+		verb  string
+		args  []string
+		stdin string
+	}{
+		{"set", "set", []string{"BL-683", "sev=P2"}, ""},
+		{"create", "create", []string{"BL", "--body-file", "-"}, "**Under lock.**\n"},
 	}
-	lockPath := filepath.Join(proj.CommonDir, "aira", "locks", entryWriteLockName)
-	if err := os.Chmod(lockPath, 0o444); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(lockPath, 0o644) })
 
-	if res := Run(ctx, proj, "set", []string{"BL-683", "sev=P3"}, nil); !res.OK || res.Exit != 0 {
-		t.Fatalf("set with mode-0444 lock file: %#v", res)
-	}
-	if res := Run(ctx, proj, "create", []string{"BL", "--body-file", "-"}, strings.NewReader("**RO lock.**\n")); !res.OK || res.Exit != 0 {
-		t.Fatalf("create with mode-0444 lock file: %#v", res)
-	}
-}
-
-// verifies: AIRA-403
-func TestWriteLockRetriesWhenLockFileUnlinkedOrRenamed(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("renamed-while-held-preserves-mutual-exclusion", func(t *testing.T) {
-		commonDir := t.TempDir()
-		lockDir := filepath.Join(commonDir, "aira", "locks")
-		if err := os.MkdirAll(lockDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		lockPath := filepath.Join(lockDir, entryWriteLockName)
-
-		// Holder 1 locks inode A.
-		f1, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f1.Close()
-		if err := syscall.Flock(int(f1.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			t.Fatalf("holder 1 flock: %v", err)
-		}
-
-		// Waiter opens inode A and blocks waiting for LOCK_EX.
-		acquired := make(chan func(), 1)
-		errCh := make(chan *Result, 1)
-		go func() {
-			rel, lockErr := acquireEntryLock(ctx, commonDir)
-			if lockErr != nil {
-				errCh <- lockErr
-				return
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proj := conformanceProject(t)
+			ledger := filepath.Join(proj.Root, "docs", "ledger")
+			stalePath := filepath.Join(ledger, ".aira-entry-under-lock.tmp")
+			if err := os.WriteFile(stalePath, []byte("junk"), 0o644); err != nil {
+				t.Fatal(err)
 			}
-			acquired <- rel
-		}()
 
-		time.Sleep(25 * time.Millisecond)
-
-		// Rename inode A away, then Holder 2 creates and locks inode B at lockPath.
-		if err := os.Rename(lockPath, lockPath+".stale"); err != nil {
-			t.Fatal(err)
-		}
-		f2, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f2.Close()
-		if err := syscall.Flock(int(f2.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			t.Fatalf("holder 2 flock: %v", err)
-		}
-
-		// Release inode A; waiter must notice inode mismatch and wait for Holder 2 on inode B.
-		_ = syscall.Flock(int(f1.Fd()), syscall.LOCK_UN)
-
-		select {
-		case rel := <-acquired:
-			rel()
-			t.Fatal("waiter acquired stale renamed inode while Holder 2 held new lockPath")
-		case lockErr := <-errCh:
-			t.Fatalf("waiter failed unexpectedly: %#v", lockErr)
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		// Now release Holder 2; waiter must acquire inode B promptly.
-		_ = syscall.Flock(int(f2.Fd()), syscall.LOCK_UN)
-
-		select {
-		case rel := <-acquired:
-			rel()
-		case lockErr := <-errCh:
-			t.Fatalf("waiter failed after Holder 2 released: %#v", lockErr)
-		case <-time.After(2 * time.Second):
-			t.Fatal("waiter did not acquire new lockPath after Holder 2 released")
-		}
-	})
-
-	t.Run("unlinked-after-flock-retries-and-recreates", func(t *testing.T) {
-		commonDir := t.TempDir()
-		unlinkedOnce := false
-		origHook := beforeLockVerify
-		beforeLockVerify = func(p string) {
-			if !unlinkedOnce {
-				unlinkedOnce = true
-				_ = os.Remove(p)
+			lockDir := filepath.Join(proj.CommonDir, "aira", "locks")
+			if err := os.MkdirAll(lockDir, 0o755); err != nil {
+				t.Fatal(err)
 			}
-		}
-		defer func() { beforeLockVerify = origHook }()
+			lockPath := filepath.Join(lockDir, entryWriteLockName)
+			lockFile, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lockFile.Close()
+			if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatalf("acquire external lock: %v", err)
+			}
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+				}
+			}
+			defer release()
 
-		rel, lockErr := acquireEntryLock(ctx, commonDir)
-		if lockErr != nil {
-			t.Fatalf("acquireEntryLock after unlink: %#v", lockErr)
-		}
-		defer rel()
-		if !unlinkedOnce {
-			t.Fatal("beforeLockVerify hook was not called")
-		}
-		lockPath := filepath.Join(commonDir, "aira", "locks", entryWriteLockName)
-		if _, err := os.Stat(lockPath); err != nil {
-			t.Fatalf("recreated lock file missing: %v", err)
-		}
-	})
+			done := make(chan Result, 1)
+			go func() {
+				var rdr *strings.Reader
+				if tc.stdin != "" {
+					rdr = strings.NewReader(tc.stdin)
+				}
+				done <- Run(ctx, proj, tc.verb, tc.args, rdr)
+			}()
+
+			// While the external holder holds entry-write.lock, the writer must
+			// block and must NOT sweep stale temp files yet.
+			select {
+			case res := <-done:
+				t.Fatalf("%s completed while entry-write.lock was held: %#v", tc.verb, res)
+			case <-time.After(80 * time.Millisecond):
+			}
+			if _, err := os.Stat(stalePath); err != nil {
+				t.Fatalf("%s swept %s BEFORE acquiring entry-write.lock: stat err=%v", tc.verb, stalePath, err)
+			}
+
+			// Release lock; writer now completes and sweeps stale temp file.
+			release()
+			select {
+			case res := <-done:
+				if !res.OK || res.Exit != 0 {
+					t.Fatalf("%s after lock release: %#v", tc.verb, res)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s did not complete after lock release", tc.verb)
+			}
+			if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+				t.Fatalf("%s did not sweep %s after acquiring entry-write.lock (stat err=%v)", tc.verb, stalePath, err)
+			}
+		})
+	}
 }
 
 // verifies: AIRA-403

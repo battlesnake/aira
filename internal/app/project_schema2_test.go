@@ -795,6 +795,21 @@ func TestSchema1ErrorWordingMatchesBase(t *testing.T) {
 			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"store":null}`,
 			want: `E_CONFIG_INVALID: json: unknown field "store"`,
 		},
+		{
+			name: "unknown-fields-reported-in-document-order",
+			raw:  `{"schema":1,"project":{"slug":"proj","prefixes":["BL"]},"zz":1,"aa":2}`,
+			want: `E_CONFIG_INVALID: json: unknown field "zz"`,
+		},
+		{
+			name: "type-error-before-unknown-field-reported-first",
+			raw:  `{"schema":1,"project":{"slug":123,"prefixes":["BL"]},"aa":1}`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal number into Go struct field ProjectConfig.project.slug of type string`,
+		},
+		{
+			name: "top-level-type-error-before-unknown-field-matches-config-struct-name",
+			raw:  `{"schema":1,"lease":"bad","aa":1}`,
+			want: `E_CONFIG_INVALID: json: cannot unmarshal string into Go struct field Config.lease of type app.LeaseConfig`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -810,5 +825,62 @@ func TestSchema1ErrorWordingMatchesBase(t *testing.T) {
 				t.Fatalf("schema-1 error must not satisfy IsSchema2ConfigError: %v", err)
 			}
 		})
+	}
+}
+
+// verifies: AIRA-403
+func TestDiscoverPreservesTrailingSpaceAndRefusesNewlinePath(t *testing.T) {
+	ctx := context.Background()
+
+	// O4: checkout directory ending in a space works cleanly.
+	spaceDir := filepath.Join(t.TempDir(), "sp ")
+	if err := os.MkdirAll(filepath.Join(spaceDir, ".aira"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spaceDir, ".aira", "config"), []byte(validSchema2ConfigJSON()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, spaceDir)
+
+	root, err := discoverGitRoot(ctx, spaceDir, "not a git repo")
+	if err != nil {
+		t.Fatalf("discoverGitRoot(%q) failed: %v", spaceDir, err)
+	}
+	if root != spaceDir {
+		t.Fatalf("discoverGitRoot(%q) = %q, want %q", spaceDir, root, spaceDir)
+	}
+
+	proj, err := DiscoverConfig(ctx, spaceDir)
+	if err != nil {
+		t.Fatalf("DiscoverConfig(%q) failed: %v", spaceDir, err)
+	}
+	if proj.Root != spaceDir {
+		t.Fatalf("DiscoverConfig(%q).Root = %q, want %q", spaceDir, proj.Root, spaceDir)
+	}
+	if proj.CommonDir != filepath.Join(spaceDir, ".git") {
+		t.Fatalf("DiscoverConfig(%q).CommonDir = %q, want %q", spaceDir, proj.CommonDir, filepath.Join(spaceDir, ".git"))
+	}
+	if proj.Config.Schema != 2 || proj.Config.Store == nil {
+		t.Fatalf("DiscoverConfig(%q) unexpected config: %+v", spaceDir, proj.Config)
+	}
+
+	// O4: checkout directory containing a newline is refused with E_NOT_PROJECT.
+	nlDir := filepath.Join(t.TempDir(), "has\nlf")
+	if err := os.MkdirAll(filepath.Join(nlDir, ".aira"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nlDir, ".aira", "config"), []byte(validSchema2ConfigJSON()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitInit(t, nlDir)
+
+	if _, err := discoverGitRoot(ctx, nlDir, "not a git repo"); err == nil || !strings.HasPrefix(err.Error(), "E_NOT_PROJECT:") {
+		t.Fatalf("discoverGitRoot(%q) = %v, want E_NOT_PROJECT", nlDir, err)
+	}
+	if _, err := DiscoverConfig(ctx, nlDir); err == nil || !strings.HasPrefix(err.Error(), "E_NOT_PROJECT:") {
+		t.Fatalf("DiscoverConfig(%q) = %v, want E_NOT_PROJECT", nlDir, err)
+	}
+	if _, err := gitIdentity(ctx, nlDir); err == nil || !strings.HasPrefix(err.Error(), "E_NOT_PROJECT:") {
+		t.Fatalf("gitIdentity(%q) = %v, want E_NOT_PROJECT", nlDir, err)
 	}
 }

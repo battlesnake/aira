@@ -16,7 +16,7 @@ import (
 	"aira/internal/gitcontext"
 )
 
-// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-401
+// verifies: AIRA-394, AIRA-396, AIRA-398, AIRA-399, AIRA-401, AIRA-403
 
 func jsonRoundTrip(t *testing.T, v any) any {
 	t.Helper()
@@ -270,7 +270,7 @@ func TestEntryOutputContract(t *testing.T) {
 		mustString(t, "problem.message", p["message"])
 	})
 
-	// 4. refs contract.
+	// 4. refs contract (A3-2: store files only, no files/commits).
 	t.Run("refs", func(t *testing.T) {
 		res := Run(ctx, proj, "refs", []string{"BL-683"}, nil)
 		if !res.OK || res.Code != "OK" || res.Exit != 0 {
@@ -279,22 +279,16 @@ func TestEntryOutputContract(t *testing.T) {
 		data := mustMap(t, "refs.data", jsonRoundTrip(t, res.Data))
 		assertExactKeys(t, "refs.data", data,
 			"definition", "superseded_by", "superseded_from",
-			"entries", "files", "commits", "totals", "truncated")
+			"entries", "totals", "truncated")
 		mustString(t, "refs.data.definition", data["definition"])
 		if data["superseded_by"] != nil {
 			t.Fatalf("refs BL-683 superseded_by = %#v, want nil", data["superseded_by"])
 		}
 		mustSlice(t, "refs.data.superseded_from", data["superseded_from"])
 		mustSlice(t, "refs.data.entries", data["entries"])
-		mustSlice(t, "refs.data.files", data["files"])
-		commits := mustMap(t, "refs.data.commits", data["commits"])
-		assertExactKeys(t, "refs.data.commits", commits, "count", "newest")
-		mustNumber(t, "refs.data.commits.count", commits["count"])
-		mustSlice(t, "refs.data.commits.newest", commits["newest"])
 		totals := mustMap(t, "refs.data.totals", data["totals"])
-		assertExactKeys(t, "refs.data.totals", totals, "entries", "files", "superseded_from")
+		assertExactKeys(t, "refs.data.totals", totals, "entries", "superseded_from")
 		mustNumber(t, "refs.data.totals.entries", totals["entries"])
-		mustNumber(t, "refs.data.totals.files", totals["files"])
 		mustNumber(t, "refs.data.totals.superseded_from", totals["superseded_from"])
 		mustBool(t, "refs.data.truncated", data["truncated"])
 	})
