@@ -14,7 +14,8 @@ import (
 
 // VRAM admission-gating: third conjunctive resource dimension (RAM, CPU, VRAM).
 // Accounting-only (no VRAM cgroup exists on NVIDIA); reads aggregate GPU memory
-// off-lock via nvidia-smi (s.vramReader seam).
+// off-lock via sysmon JSON with automatic fallback to nvidia-smi (s.vramReader
+// seam takes precedence in tests).
 
 const (
 	defaultVRAMHeadroom  = int64(1) << 30 // 1 GiB
@@ -99,11 +100,36 @@ func readNvidiaSmiVRAM() (total, free int64, ok bool) {
 	return parseNvidiaSmiMemory(out)
 }
 
-func (s *Server) readVRAM() (total, free int64, ok bool) {
+func (s *Server) vramSysmonMaxAgeDur() time.Duration {
+	return sysmonMaxAgeFromEnv(s.vramStalenessDur())
+}
+
+func (s *Server) readVRAMWithTime() (total, free int64, sampledAt time.Time, ok bool) {
 	if s.vramReader != nil {
-		return s.vramReader()
+		total, free, ok = s.vramReader()
+		return total, free, s.admitNowTime(), ok
 	}
-	return readNvidiaSmiVRAM()
+	now := s.admitNowTime()
+	maxAge := s.vramSysmonMaxAgeDur()
+	if s.vramSysmonPaths != nil {
+		total, free, sampledAt, ok = readSysmonVRAMFromPaths(s.vramSysmonPaths, now, maxAge)
+	} else {
+		total, free, sampledAt, ok = readSysmonVRAM(now, maxAge)
+	}
+	if ok {
+		return total, free, sampledAt, true
+	}
+	if s.vramNvidiaSmiReader != nil {
+		total, free, ok = s.vramNvidiaSmiReader()
+	} else {
+		total, free, ok = readNvidiaSmiVRAM()
+	}
+	return total, free, s.admitNowTime(), ok
+}
+
+func (s *Server) readVRAM() (total, free int64, ok bool) {
+	total, free, _, ok = s.readVRAMWithTime()
+	return total, free, ok
 }
 
 func (s *Server) vramHeadroomBytes() int64 {
@@ -121,9 +147,11 @@ func (s *Server) vramStalenessDur() time.Duration {
 }
 
 func (s *Server) vramSampleOnce() {
-	total, free, ok := s.readVRAM()
-	prev := s.vramSnap.Swap(&vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()})
-	if prev == nil || prev.evaluated != ok || prev.free != free || prev.total != total {
+	total, free, sampledAt, ok := s.readVRAMWithTime()
+	now := s.admitNowTime()
+	prev := s.vramSnap.Swap(&vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: sampledAt})
+	if prev == nil || prev.evaluated != ok || prev.free != free || prev.total != total ||
+		(prev.evaluated && ok && now.Sub(prev.sampledAt) > s.vramStalenessDur()) {
 		s.kickAdmitQueue()
 	}
 }

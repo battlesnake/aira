@@ -300,16 +300,19 @@ type Server struct {
 	adoptRebuild           func(context.Context, *store.Store) error
 	beforeEjectTransaction func()
 	// AIRA-268. VRAM admission state. vramReader is the GPU-memory seam (nil →
-	// readNvidiaSmiVRAM); tests inject a deterministic reader. vramBudgetBytes is
-	// the configured machine-wide VRAM budget (0 → auto-detect = total). vramSnap
-	// is the atomically-published aggregate reading, refreshed off-lock by the
-	// sampler goroutine so the fit never forks nvidia-smi under queue.mu.
-	vramReader        func() (total, free int64, ok bool)
-	vramBudgetBytes   int64
-	vramHeadroom      int64
-	vramStaleness     time.Duration
-	vramSnap          atomic.Pointer[vramSnapshot]
-	vramEverRequested atomic.Bool // set at the first vram>0 enqueue; the sampler forks only after
+	// sysmon JSON with nvidia-smi fallback); tests inject a deterministic reader.
+	// vramBudgetBytes is the configured machine-wide VRAM budget (0 → auto-detect
+	// = total). vramSnap is the atomically-published aggregate reading, refreshed
+	// off-lock by the sampler goroutine so the fit never forks nvidia-smi under
+	// queue.mu.
+	vramReader          func() (total, free int64, ok bool)
+	vramSysmonPaths     []string
+	vramNvidiaSmiReader func() (total, free int64, ok bool)
+	vramBudgetBytes     int64
+	vramHeadroom        int64
+	vramStaleness       time.Duration
+	vramSnap            atomic.Pointer[vramSnapshot]
+	vramEverRequested   atomic.Bool // set at the first vram>0 enqueue; the sampler forks only after
 }
 
 func NewServer(paths Paths) *Server {
