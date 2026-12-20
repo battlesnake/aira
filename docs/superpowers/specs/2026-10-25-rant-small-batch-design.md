@@ -372,7 +372,9 @@ item-1 pytest run and the item-4 `-count=3` run above.
   pre-commit hook: each has a reader in the Go suite or is out of the rant's scope.
 - An opt-out environment switch for the skip: `make ci` can be run by hand; no flag needed.
 - Dropping the full-`make ci` cost of a ref-deletion push: rare, and fail-closed is the
-  explicit requirement.
+  explicit requirement. (Reversed 2026-12-20 on the owner's word by AIRA-405: a push whose
+  every ref line is a well-formed branch or tag deletion pushes no objects and skips every
+  target; a deletion in a mixed push still runs full, and this classifier is unchanged.)
 
 ## 10. Expected yield
 

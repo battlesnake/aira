@@ -13,8 +13,9 @@ import (
 // paths, driven through the REAL hook files with real `git push`es (the same
 // recording-shim harness as githooks_test.go). Narrowing a gate is a
 // false-pass hazard, so most cases below are pushes that must NOT narrow:
-// every look-alike, rename, deletion, tag, multi-ref, stale-base and
-// malformed-input edge falls to the full `make ci`. A narrowed case asserts the
+// every look-alike, rename, path deletion, tag, multi-ref, stale-base and
+// malformed-input edge falls to the full `make ci`. A push of ref deletions
+// only skips every target (AIRA-405, TestPrePushDeleteOnlySkipsEveryTarget). A narrowed case asserts the
 // hook's notice too, so a lone make line cannot come from some other path.
 //
 // verifies: AIRA-315
@@ -128,19 +129,40 @@ func (fx pushFixture) runHookDirectly(t *testing.T, stdin string) (string, error
 	return string(out), err
 }
 
+// prepushDeleteOnlyNotice is the notice the hook prints when every pushed ref
+// line is a deletion and it runs nothing (AIRA-405).
+const prepushDeleteOnlyNotice = "every pushed ref is a deletion, so no objects are pushed and there is nothing to test; skipped make ci (AIRA-405)"
+
 // prepushRefusalNotice is the AIRA-355 refusal for a pushed branch whose tree
 // is neither the checked-out tree (the one `make ci` would test) nor recorded
 // as passed.
 const prepushRefusalNotice = "pre-push: refusing the push: "
 
-// expectScope asserts exactly what the hook ran: "refused" (AIRA-355: no make
-// at all, the push refused with its notice), or the single make invocation
+// expectScope asserts exactly what the hook ran: "delete-skip" (AIRA-405: the
+// push succeeds, the make and aira shims never run, the delete-only notice is
+// printed once), "refused" (AIRA-355: no make at all, the push refused with its
+// notice), or the single make invocation
 // whose targets are want: `ci`, or a narrowed set (`test-docs`, `test-store`,
 // `test-store test-docs`) that must print the narrowed notice and must leave no
 // AIRA-355 ci-pass marker behind (only a full `make ci` may record one).
 // Every outcome but "refused" must leave the push succeeding.
 func (fx pushFixture) expectScope(t *testing.T, output string, pushErr error, want string) {
 	t.Helper()
+	if want == "delete-skip" {
+		if pushErr != nil {
+			t.Fatalf("push failed: %v\noutput:\n%s", pushErr, output)
+		}
+		if lines := fx.logLines(t); len(lines) != 0 {
+			t.Fatalf("a delete-only push ran a shim: %q\noutput:\n%s", lines, output)
+		}
+		if n := strings.Count(output, prepushDeleteOnlyNotice); n != 1 {
+			t.Fatalf("delete-only notice printed %d times, want 1\noutput:\n%s", n, output)
+		}
+		return
+	}
+	if strings.Contains(output, prepushDeleteOnlyNotice) {
+		t.Fatalf("outcome %s but the delete-only notice was printed\noutput:\n%s", want, output)
+	}
 	var makes []string
 	for _, line := range fx.logLines(t) {
 		if strings.HasPrefix(line, "make argv: ") {
@@ -424,7 +446,7 @@ func TestPrePushHookFastPathIsFailClosed(t *testing.T) {
 			fx.git(t, fx.worktree, "tag", "-a", "docs-tag", "-m", "annotated")
 			return fx.push(t, "origin", "docs-tag")
 		}},
-		{"ref-delete", "ci", func(t *testing.T, fx pushFixture) (string, error) {
+		{"ref-delete", "delete-skip", func(t *testing.T, fx pushFixture) (string, error) {
 			fx.write(t, "docs/a.md", "a\n")
 			fx.commitAll(t, "docs")
 			fx.git(t, fx.worktree, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/docs-a")

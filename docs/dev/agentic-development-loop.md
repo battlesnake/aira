@@ -59,8 +59,9 @@ The close path is `aira mv <id> in-progress`, then `in-review`, then `done`, in
 that order. A ticket file's `status` is never hand-edited. A refused transition
 (`E_TRANSITION_INVALID`) names the legal next statuses from where the ticket is.
 
-The pre-push hook runs the full `make ci` on every push except three proven
-cases. Two are path-based (AIRA-315), judged only when the pushed commit sits on
+The pre-push hook runs the full `make ci` on every push except four proven
+cases. A push whose every ref line deletes a remote branch or tag sends no
+objects, so it runs nothing and says so (AIRA-405). Two are path-based (AIRA-315), judged only when the pushed commit sits on
 top of the `origin/master` tip and measured from that tip: when every pushed
 path is a non-Go file under `docs/` or Markdown under `.aira/tickets/`, it runs,
 instead of `make ci`, only the named test that reads those files (AIRA-359):
@@ -82,7 +83,7 @@ and when. The marker proves the tree's content passed, not its ancestry: a
 merge or conflict resolution that produces a new tree runs in full, but a rebase
 that leaves the tree identical skips. Markers expire after 14 days or beyond the
 newest 200, after which the push runs in full. Any doubt
-(a tag, a deletion, a missing `origin/master`, a branch behind it, any other
+(a tag, a deletion pushed alongside an update, a missing `origin/master`, a branch behind it, any other
 path or file type, such as a `.go` file under `docs/` or a non-Markdown file
 under `.aira/tickets/`, a tree with no
 marker) runs the full `make ci`. Because `make ci` tests the checked-out tree,
