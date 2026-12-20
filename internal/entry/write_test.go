@@ -840,7 +840,7 @@ func TestCreateScansEveryListedWorktree(t *testing.T) {
 		if r.OK || r.Code != CodeAllocationUnsafe || r.Exit != 1 || !strings.Contains(r.Error, filepath.Join("np", "l3")) {
 			t.Fatalf("create with an unopenable listed worktree: %#v, want E_ALLOCATION_UNSAFE naming np/l3", r)
 		}
-		for _, recovery := range []string{"fix the directory's permissions", "git worktree prune", "only if that worktree is gone for good"} {
+		for _, recovery := range []string{"make the directory readable", "git worktree prune", "only if that worktree is gone for good"} {
 			if !strings.Contains(r.Error, recovery) {
 				t.Fatalf("unopenable-worktree refusal %q does not name the recovery %q", r.Error, recovery)
 			}
@@ -1289,6 +1289,19 @@ func TestLockWaitEndedByDeadlineNamesNoHolder(t *testing.T) {
 		defer cancel()
 		release, res := acquireEntryLock(ctx, proj.CommonDir)
 		assertDeadlineRefusal(t, release, res)
+	})
+
+	t.Run("cancelled_context_is_internal_not_a_lock_refusal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		release, res := acquireEntryLock(ctx, proj.CommonDir)
+		if release != nil {
+			release()
+			t.Fatal("acquireEntryLock succeeded under a cancelled context")
+		}
+		if res.Code != "E_INTERNAL" {
+			t.Fatalf("cancelled context: %#v, want E_INTERNAL", res)
+		}
 	})
 }
 

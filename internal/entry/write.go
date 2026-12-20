@@ -91,7 +91,7 @@ func lockWaitEndedResult(ctxErr error) *Result {
 		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctxErr))
 		return &res
 	}
-	return lockRefusal(fmt.Sprintf("the command deadline expired while waiting for lock %s; it may have been spent before the wait began", entryWriteLockName))
+	return lockRefusal(fmt.Sprintf("the command deadline expired before lock %s was acquired; it may have been spent before the wait began", entryWriteLockName))
 }
 
 func lockRefusal(cause string) *Result {
@@ -729,7 +729,7 @@ func parseWorktreePorcelainZ(raw string) []string {
 	return paths
 }
 
-const worktreeStoreRecovery = "fix the directory's permissions; run 'git worktree prune' only if that worktree is gone for good with no unlanded entries, because a pruned worktree is no longer scanned"
+const worktreeStoreRecovery = "make the directory readable (permissions, mount); run 'git worktree prune' only if that worktree is gone for good with no unlanded entries, because a pruned worktree is no longer scanned"
 
 func scanWorktreesHighWater(ctx context.Context, project Project, currentStoreDir, prefix string) (int64, *Result) {
 	wtRoots, err := listWorktreePaths(ctx, project.Root)
