@@ -840,6 +840,11 @@ func TestCreateScansEveryListedWorktree(t *testing.T) {
 		if r.OK || r.Code != CodeAllocationUnsafe || r.Exit != 1 || !strings.Contains(r.Error, filepath.Join("np", "l3")) {
 			t.Fatalf("create with an unopenable listed worktree: %#v, want E_ALLOCATION_UNSAFE naming np/l3", r)
 		}
+		for _, recovery := range []string{"make the directory readable", "git worktree prune", "only if that worktree is gone for good"} {
+			if !strings.Contains(r.Error, recovery) {
+				t.Fatalf("unopenable-worktree refusal %q does not name the recovery %q", r.Error, recovery)
+			}
+		}
 	})
 }
 
@@ -1198,7 +1203,7 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 		if r.OK || r.Code != CodeLockTimeout || r.Exit != 1 {
 			t.Fatalf("%s lock timeout: %#v", name, r)
 		}
-		for _, want := range []string{entryWriteLockName, "flock", "never stale", "do not delete"} {
+		for _, want := range []string{entryWriteLockName, "flock", "never stale", "do not delete", "another aira write holds it"} {
 			if !strings.Contains(r.Error, want) {
 				t.Fatalf("%s lock timeout message %q lacks %q (A4-3)", name, r.Error, want)
 			}
@@ -1248,6 +1253,56 @@ func TestWriteConflictIDExistsLockTimeoutAndTTYRefusal(t *testing.T) {
 			t.Fatalf("note real PTY stdin: %#v", ptyNote)
 		}
 	}
+}
+
+// verifies: AIRA-403, AIRA-404
+func TestLockWaitEndedByDeadlineNamesNoHolder(t *testing.T) {
+	proj := conformanceProject(t)
+	assertDeadlineRefusal := func(t *testing.T, release func(), res *Result) {
+		t.Helper()
+		if release != nil {
+			release()
+			t.Fatal("acquireEntryLock succeeded under an expired context")
+		}
+		if res.Code != CodeLockTimeout || res.Exit != 1 {
+			t.Fatalf("deadline refusal: %#v, want E_LOCK_TIMEOUT exit 1", res)
+		}
+		if strings.Contains(res.Error, "holds it") || !strings.Contains(res.Error, "deadline expired") || !strings.Contains(res.Error, "do not delete") {
+			t.Fatalf("deadline refusal %q must name the expired deadline, assert no holder, and keep the do-not-delete advice", res.Error)
+		}
+	}
+
+	t.Run("deadline_spent_before_the_wait", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		release, res := acquireEntryLock(ctx, proj.CommonDir)
+		assertDeadlineRefusal(t, release, res)
+	})
+
+	t.Run("deadline_expires_during_the_wait", func(t *testing.T) {
+		holderRelease, holderRes := acquireEntryLock(context.Background(), proj.CommonDir)
+		if holderRes != nil {
+			t.Fatalf("holder acquire: %#v", holderRes)
+		}
+		defer holderRelease()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		release, res := acquireEntryLock(ctx, proj.CommonDir)
+		assertDeadlineRefusal(t, release, res)
+	})
+
+	t.Run("cancelled_context_is_internal_not_a_lock_refusal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		release, res := acquireEntryLock(ctx, proj.CommonDir)
+		if release != nil {
+			release()
+			t.Fatal("acquireEntryLock succeeded under a cancelled context")
+		}
+		if res.Code != "E_INTERNAL" {
+			t.Fatalf("cancelled context: %#v, want E_INTERNAL", res)
+		}
+	})
 }
 
 // verifies: AIRA-403

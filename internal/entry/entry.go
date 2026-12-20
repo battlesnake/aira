@@ -83,7 +83,7 @@ var entryVerbs = []verbMeta{
 	{
 		verb:    "create",
 		usage:   "create <PREFIX> [key=value ...] --body-file <path|->",
-		summary: "Allocate the next ID and create a new entry. IDs are allocated per git common dir (one clone and its linked worktrees), so two clones can hand out the same number",
+		summary: "Allocate the next ID and create a new entry. IDs are allocated per git common dir (one clone and its linked worktrees), so two clones can hand out the same number. In a git submodule or a --separate-git-dir checkout, create run from a linked worktree does not see the main checkout's store (git lists the git dir, not the checkout) and can reissue an ID used there, so create from the main checkout there",
 	},
 	{
 		verb:    "set",
