@@ -152,8 +152,9 @@ aira_prepush_head_tree() {
 # id of 40 or 64 characters, a refs/heads/ or refs/tags/ name, and the
 # non-zero hex id of the same length that the remote ref held. A mixed push, an
 # empty push or any other line returns 1 and goes through every check below.
+# An empty stdin is one empty line here, which the `(delete)` check refuses.
 aira_prepush_delete_only() {
-	local input local_ref local_sha remote_ref remote_sha extra refs=0
+	local input local_ref local_sha remote_ref remote_sha extra
 	input="$(cat)" || return 1
 	while IFS=' ' read -r local_ref local_sha remote_ref remote_sha extra; do
 		[ "$local_ref" = "(delete)" ] && [ -z "$extra" ] || return 1
@@ -163,9 +164,8 @@ aira_prepush_delete_only() {
 		[ "${#remote_sha}" -eq "${#local_sha}" ] || return 1
 		case "$remote_sha" in *[!0-9a-f]*) return 1 ;; esac
 		case "$remote_sha" in *[!0]*) ;; *) return 1 ;; esac
-		refs=$((refs + 1))
 	done <<<"$input"
-	[ "$refs" -gt 0 ]
+	return 0
 }
 
 # All of stdin once: the delete-only check, the fast-path classifier and the

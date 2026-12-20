@@ -13,11 +13,12 @@ import (
 // it had before, the full `make ci`. Each "delete-skip" case asserts the make
 // and aira shims never ran.
 //
-// Mutations each case below is built to kill: accept any input (every "ci"
-// case); accept when ANY line is a deletion (delete-plus-update,
-// delete-then-update-unterminated, delete-then-garbage); drop the `(delete)`,
-// field-count, namespace, length, zero, hex or non-zero-remote check (the case
-// named for it); accept an empty push (stdin-empty).
+// Mutations each case below is built to kill (each run against the hook): accept
+// any input (every "ci" case); accept once the FIRST line is a deletion
+// (delete-plus-update, delete-then-update-unterminated, delete-then-garbage);
+// drop the `(delete)`, extra-field, namespace, 40-or-64 length, zero-local,
+// equal-length, hex or non-zero-remote check (the case named for it); remove
+// the call (every "delete-skip" case).
 //
 // verifies: AIRA-405
 
@@ -112,8 +113,9 @@ func TestPrePushDeleteOnlySkipsEveryTarget(t *testing.T) {
 		{"stdin-nonzero-local-sha", "ci", func(t *testing.T, fx pushFixture) (string, error) {
 			return fx.runHookDirectly(t, "(delete) "+fx.base+" refs/heads/doomed "+fx.base+"\n")
 		}},
-		{"stdin-local-sha-39-zeros", "ci", func(t *testing.T, fx pushFixture) (string, error) {
-			return fx.runHookDirectly(t, "(delete) "+zeros40[1:]+" refs/heads/doomed "+fx.base+"\n")
+		{"stdin-39-char-ids", "ci", func(t *testing.T, fx pushFixture) (string, error) {
+			// Both ids are 39 characters, so only the 40-or-64 check refuses.
+			return fx.runHookDirectly(t, "(delete) "+zeros40[1:]+" refs/heads/doomed "+fx.base[1:]+"\n")
 		}},
 		{"stdin-remote-sha-length-mismatch", "ci", func(t *testing.T, fx pushFixture) (string, error) {
 			return fx.runHookDirectly(t, "(delete) "+zeros64+" refs/heads/doomed "+fx.base+"\n")
