@@ -15,8 +15,9 @@ set -euo pipefail
 # hands it; anything else (a git error, an empty push, a tag, a deletion
 # pushed alongside an update, an unresolvable base, a branch not on top of
 # origin/master, any .go file, any path that is not under docs/ or Markdown
-# under .aira/tickets/) runs the full `make ci` exactly as before. A narrowed run never records an AIRA-355
-# tree-pass marker (its targets do not go through .githooks/ci-pass). Like
+# under .aira/tickets/) runs the full `make ci` exactly as before. A narrowed
+# run never records an AIRA-355 tree-pass marker (its targets do not go through
+# .githooks/ci-pass). Like
 # `make ci`, it tests the CHECKED-OUT tree, so it runs only after the AIRA-355
 # checks below have refused a pushed branch whose tree is neither that tree nor
 # recorded as passed, under the same HEAD re-check, and only from a clean
