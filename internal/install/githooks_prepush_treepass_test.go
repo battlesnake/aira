@@ -31,7 +31,8 @@ import (
 //   - write a marker on a failed step, a dirty tree (before or after), a dry
 //     run, -i, or a variable override;
 //   - trust a marker without its version line (wrong-version-marker-runs);
-//   - treat a tag, a deletion or an empty push as provable.
+//   - treat a tag, a deletion pushed alongside an update or an empty push as
+//     provable (a push of deletions only is AIRA-405's skip).
 //
 // verifies: AIRA-355
 
@@ -124,6 +125,9 @@ func (fx pushFixture) expectTreePass(t *testing.T, output string, pushErr error,
 	}
 	if len(trees) == 0 {
 		t.Fatal("tree-skip expectation names no tree")
+	}
+	if strings.Contains(output, prepushDeleteOnlyNotice) {
+		t.Fatalf("the tree-pass skip printed the delete-only notice\noutput:\n%s", output)
 	}
 	for _, tree := range trees {
 		want := "pre-push: tree " + tree + " " + treePassSkipNotice
@@ -234,7 +238,7 @@ func TestPrePushTreePassSkip(t *testing.T) {
 			out, err := fx.push(t, "origin", "linked-branch", ":refs/heads/doomed")
 			return result{out, err, nil}
 		}},
-		{"deletion-only-runs", "ci", func(t *testing.T, fx pushFixture) result {
+		{"deletion-only-skips-everything", "delete-skip", func(t *testing.T, fx pushFixture) result {
 			fx.git(t, fx.worktree, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/doomed")
 			fx.record(t)
 			out, err := fx.push(t, "origin", "--delete", "doomed")

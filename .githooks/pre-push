@@ -12,16 +12,19 @@ set -euo pipefail
 # touches both. Narrowing a gate is a false-pass hazard, so the classifier is
 # FAIL-CLOSED: it prints exactly `docs`, `tickets` or `docs+tickets` and
 # returns 0 only when every condition below is proven for every ref line git
-# hands it; anything else (a git error, an empty push, a tag, a deletion, an
-# unresolvable base, a branch not on top of origin/master, any .go file, any
-# path that is not under docs/ or Markdown under .aira/tickets/) runs the full
-# `make ci` exactly as before. A narrowed run never records an AIRA-355
-# tree-pass marker (its targets do not go through .githooks/ci-pass). Like
+# hands it; anything else (a git error, an empty push, a tag, a deletion
+# pushed alongside an update, an unresolvable base, a branch not on top of
+# origin/master, any .go file, any path that is not under docs/ or Markdown
+# under .aira/tickets/) runs the full `make ci` exactly as before. A narrowed
+# run never records an AIRA-355 tree-pass marker (its targets do not go through
+# .githooks/ci-pass). Like
 # `make ci`, it tests the CHECKED-OUT tree, so it runs only after the AIRA-355
 # checks below have refused a pushed branch whose tree is neither that tree nor
 # recorded as passed, under the same HEAD re-check, and only from a clean
 # worktree (it reads the working files, see below). Design: invariant I5 of
-# docs/superpowers/specs/2026-10-25-rant-small-batch-design.md.
+# docs/superpowers/specs/2026-10-25-rant-small-batch-design.md. A push whose
+# every ref line deletes a remote branch or tag sends no objects, so it skips
+# every target before any of this (AIRA-405, aira_prepush_delete_only).
 #
 # No .go file: the Go toolchain walks docs/ (a .go file there is a package
 # `go test ./...` builds), and fmt-check's `find . -name '*.go'` walks .aira/.
@@ -144,10 +147,37 @@ aira_prepush_head_tree() {
 	git -C "$1" rev-parse --verify --quiet 'HEAD^{tree}' 2>/dev/null || true
 }
 
-# All of stdin once: the fast-path classifier and the tree-pass checks each
-# read it from a here-string, which normalises it exactly as `$(cat)` inside
-# the classifier always did.
+# AIRA-405: a push that only deletes remote branches or tags sends no objects,
+# so there is no tree for any target to test. Returns 0 only when every ref
+# line is a deletion exactly as git writes one: `(delete)`, an all-zero local
+# id of 40 or 64 characters, a refs/heads/ or refs/tags/ name, and the
+# non-zero hex id of the same length that the remote ref held. A mixed push, an
+# empty push or any other line returns 1 and goes through every check below.
+# An empty stdin is one empty line here, which the `(delete)` check refuses.
+aira_prepush_delete_only() {
+	local input local_ref local_sha remote_ref remote_sha extra
+	input="$(cat)" || return 1
+	while IFS=' ' read -r local_ref local_sha remote_ref remote_sha extra; do
+		[ "$local_ref" = "(delete)" ] && [ -z "$extra" ] || return 1
+		case "$remote_ref" in refs/heads/?* | refs/tags/?*) ;; *) return 1 ;; esac
+		case "${#local_sha}" in 40 | 64) ;; *) return 1 ;; esac
+		case "$local_sha" in *[!0]*) return 1 ;; esac
+		[ "${#remote_sha}" -eq "${#local_sha}" ] || return 1
+		case "$remote_sha" in *[!0-9a-f]*) return 1 ;; esac
+		case "$remote_sha" in *[!0]*) ;; *) return 1 ;; esac
+	done <<<"$input"
+	return 0
+}
+
+# All of stdin once: the delete-only check, the fast-path classifier and the
+# tree-pass checks each read it from a here-string, which normalises it exactly
+# as `$(cat)` inside the classifier always did.
 input="$(cat)" || input=""
+
+if aira_prepush_delete_only <<<"$input"; then
+	printf 'pre-push: every pushed ref is a deletion, so no objects are pushed and there is nothing to test; skipped make ci (AIRA-405).\n' >&2
+	exit 0
+fi
 
 scope=full
 root=""
