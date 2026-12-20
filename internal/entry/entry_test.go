@@ -65,6 +65,9 @@ func TestHasVerbAndHelpRowForVerb(t *testing.T) {
 	if row, ok := HelpRowForVerb("new"); !ok || row["verb"] != "create" || row["store"] != domain.EntryFormatV1 {
 		t.Fatalf("HelpRowForVerb(new) = %v, %v", row, ok)
 	}
+	if row, _ := HelpRowForVerb("create"); !strings.Contains(row["summary"], "In a git submodule or a --separate-git-dir checkout") || !strings.Contains(row["summary"], "create from the main checkout there") {
+		t.Fatalf("create help %q does not carry the --separate-git-dir limit (AIRA-404)", row["summary"])
+	}
 	for _, v := range []string{"create", "set", "mv", "note"} {
 		if row, ok := HelpRowForVerb(v); !ok || row["verb"] != v || row["store"] != domain.EntryFormatV1 {
 			t.Fatalf("HelpRowForVerb(%s) = %v, %v", v, row, ok)

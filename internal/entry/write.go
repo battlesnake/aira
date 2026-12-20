@@ -79,10 +79,25 @@ type EntryProblemsData struct {
 // lockTimeoutResult is the E_LOCK_TIMEOUT refusal. Developers delete a
 // timed-out `*.lock` out of git habit; deleting entry-write.lock while a
 // writer holds it lets two writers allocate the same ID (A4-3).
-func lockTimeoutResult(waited string) *Result {
+func lockTimeoutResult(timeout time.Duration) *Result {
+	return lockRefusal(fmt.Sprintf("timed out after %s waiting for lock %s: another aira write holds it", timeout, entryWriteLockName))
+}
+
+// lockWaitEndedResult refuses a lock wait cut short by the command context.
+// An expired deadline names no holder: an earlier step, such as a slow git
+// call, can use up the deadline before the lock is ever contended.
+func lockWaitEndedResult(ctxErr error) *Result {
+	if !errors.Is(ctxErr, context.DeadlineExceeded) {
+		res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctxErr))
+		return &res
+	}
+	return lockRefusal(fmt.Sprintf("the command deadline expired while waiting for lock %s; it may have been spent before the wait began", entryWriteLockName))
+}
+
+func lockRefusal(cause string) *Result {
 	res := errorResult(CodeLockTimeout, fmt.Sprintf(
-		"%s: timed out%s waiting for lock %s: another aira write holds it; the lock is an flock released when its holder exits, so it is never stale; do not delete the lock file, retry instead",
-		CodeLockTimeout, waited, entryWriteLockName))
+		"%s: %s; the lock is an flock released when its holder exits, so it is never stale; do not delete the lock file, retry instead",
+		CodeLockTimeout, cause))
 	return &res
 }
 
@@ -118,11 +133,7 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			_ = f.Close()
-			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				return nil, lockTimeoutResult("")
-			}
-			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctxErr))
-			return nil, &res
+			return nil, lockWaitEndedResult(ctxErr)
 		}
 
 		flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
@@ -142,14 +153,10 @@ func acquireEntryLock(ctx context.Context, commonDir string) (func(), *Result) {
 		select {
 		case <-ctx.Done():
 			_ = f.Close()
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return nil, lockTimeoutResult("")
-			}
-			res := errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: %v", ctx.Err()))
-			return nil, &res
+			return nil, lockWaitEndedResult(ctx.Err())
 		case <-timer.C:
 			_ = f.Close()
-			return nil, lockTimeoutResult(" after " + timeout.String())
+			return nil, lockTimeoutResult(timeout)
 		case <-ticker.C:
 		}
 	}
@@ -261,10 +268,6 @@ func createProblemsResult(storeDir, code string, problems []domain.EntryProblem,
 		normalized[i] = p
 	}
 	return problemsErrorResult(code, normalized, idPrefix)
-}
-
-func syncDir(dir string) {
-	_ = syncDirErr(dir)
 }
 
 func syncDirErr(dir string) error {
@@ -507,7 +510,7 @@ func runCreate(ctx context.Context, project Project, args []string, stdin io.Rea
 		return errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: link %s: %v", relPath, err))
 	}
 	_ = os.Remove(tmpName)
-	syncDir(storeDir)
+	_ = syncDirErr(storeDir)
 
 	// Step 4: return allocated ID and path ONLY after link(2) has succeeded.
 	return Result{
@@ -726,6 +729,8 @@ func parseWorktreePorcelainZ(raw string) []string {
 	return paths
 }
 
+const worktreeStoreRecovery = "fix the directory's permissions; run 'git worktree prune' only if that worktree is gone for good with no unlanded entries, because a pruned worktree is no longer scanned"
+
 func scanWorktreesHighWater(ctx context.Context, project Project, currentStoreDir, prefix string) (int64, *Result) {
 	wtRoots, err := listWorktreePaths(ctx, project.Root)
 	if err != nil {
@@ -754,7 +759,7 @@ func scanWorktreesHighWater(ctx context.Context, project Project, currentStoreDi
 			if errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, syscall.ENOTDIR) {
 				return 0, nil
 			}
-			return 0, fmt.Errorf("cannot open worktree store %s: %v", dir, openErr)
+			return 0, fmt.Errorf("cannot open worktree store %s: %v; %s", dir, openErr, worktreeStoreRecovery)
 		}
 		names, readErr := f.Readdirnames(-1)
 		_ = f.Close()
@@ -762,7 +767,7 @@ func scanWorktreesHighWater(ctx context.Context, project Project, currentStoreDi
 			if errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, syscall.ENOTDIR) {
 				return 0, nil
 			}
-			return 0, fmt.Errorf("cannot list worktree store %s: %v", dir, readErr)
+			return 0, fmt.Errorf("cannot list worktree store %s: %v; %s", dir, readErr, worktreeStoreRecovery)
 		}
 		var maxNum int64
 		for _, name := range names {
@@ -1234,7 +1239,7 @@ func applyAtomicEntryEdit(ctx context.Context, project Project, id string, op do
 		return errorResult("E_INTERNAL", fmt.Sprintf("E_INTERNAL: rename %s: %v", relPath, err))
 	}
 	renamed = true
-	syncDir(storeDir)
+	_ = syncDirErr(storeDir)
 
 	return Result{
 		OK:   true,
