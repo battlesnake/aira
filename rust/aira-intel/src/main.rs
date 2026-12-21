@@ -12,8 +12,8 @@ use intel_proto::{
     MAX_BUDGET_TOKENS,
 };
 use intel_server::{
-    exit_code_for_response, EvalParams, IntelServer, ServerConfig, UnixRpcClient, WarmCacheParams,
-    WorkspaceBackend, WorktreeScope, DEFAULT_FAST_WORKERS,
+    exit_code_for_response, EvalParams, IntelServer, LiveBackend, ServerConfig, UnixRpcClient,
+    WarmCacheParams, WorktreeScope, DEFAULT_FAST_WORKERS,
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -265,10 +265,7 @@ fn build_server(socket_override: Option<&str>) -> IntelServer {
         .map(PathBuf::from)
         .or_else(resolve_socket_path)
         .unwrap_or_else(|| PathBuf::from("aira-intel.sock"));
-    IntelServer::new(
-        ServerConfig::new(socket_path),
-        Arc::new(WorkspaceBackend::with_stubs()),
-    )
+    IntelServer::new(ServerConfig::new(socket_path), Arc::new(LiveBackend::new()))
 }
 
 /// Dispatches an RPC request either over the daemon Unix socket or directly in-process.
@@ -370,10 +367,7 @@ fn cmd_serve(args: &[String]) -> i32 {
     cfg.fast_workers = fast_workers;
     cfg.gpu_slots = gpu_slots;
 
-    let server = Arc::new(IntelServer::new(
-        cfg,
-        Arc::new(WorkspaceBackend::with_stubs()),
-    ));
+    let server = Arc::new(IntelServer::new(cfg, Arc::new(LiveBackend::new())));
     match server.serve_until_signal() {
         Ok(()) => 0,
         Err(e) => emit_error("cli-serve", codes::E_INTEL_INTERNAL, e.to_string()),
@@ -957,6 +951,7 @@ fn cmd_warm_cache(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use intel_server::WorkspaceBackend;
 
     #[test]
     fn cli_argument_validation_returns_exit_code_2() {
@@ -1111,20 +1106,27 @@ mod tests {
             ]),
             3
         );
+        // Non-existent repo path must exit 2 (`E_NOT_PROJECT`) for eval, warm-cache, and inspect.
         assert_eq!(
-            run_cli(&["eval".to_string(), "--limit".to_string(), "5".to_string()]),
-            3
+            run_cli(&[
+                "eval".to_string(),
+                "--limit".to_string(),
+                "5".to_string(),
+                "--repo".to_string(),
+                "/nonexistent-aira-intel-repo-path".to_string(),
+            ]),
+            2
         );
         assert_eq!(
             run_cli(&[
                 "warm-cache".to_string(),
                 "--scope".to_string(),
                 "src/**".to_string(),
+                "--repo".to_string(),
+                "/nonexistent-aira-intel-repo-path".to_string(),
             ]),
-            3
+            2
         );
-
-        // Non-existent repo path must exit 2 (`E_NOT_PROJECT`).
         assert_eq!(
             run_cli(&[
                 "inspect".to_string(),

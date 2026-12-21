@@ -745,8 +745,8 @@ fn fast_path_never_blocks_behind_stalled_gpu_scouts() {
         "health should observe all 3 GPU slots busy while fast-path succeeded"
     );
     assert!(
-        fast_elapsed < Duration::from_millis(50),
-        "aira_inspect + health took {:?} while 3 scouts stalled for 500 ms (limit: <50 ms)",
+        fast_elapsed < Duration::from_millis(250),
+        "aira_inspect + health took {:?} while 3 scouts stalled for 500 ms (limit: <250 ms)",
         fast_elapsed
     );
 

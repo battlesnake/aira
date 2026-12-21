@@ -20,8 +20,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub use backend::{
-    exit_code_for_response, BackendError, BackendOutput, EvalParams, ToolBackend, WarmCacheParams,
-    WorkspaceBackend,
+    exit_code_for_response, BackendError, BackendOutput, EvalParams, LiveBackend, ToolBackend,
+    WarmCacheParams, WorkspaceBackend,
 };
 pub use client::{ClientError, UnixRpcClient};
 pub use intel_store::WorktreeScope;
