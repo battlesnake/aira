@@ -1183,7 +1183,7 @@ func runUserInstall(d installDeps, opts installOpts) error {
 		planned, _ := runner.InstallModeRecord{CPUSlotsPerCore: installCPUSlotsPerCore(opts, runner.InstallModePathFor(paths.StateHome))}.EffectiveCPUSlotsPerCore()
 		d.logf("planned: record cpu slots per core %d; restart a present daemon running another ratio", planned)
 		d.logf("planned: restart a present daemon whose running binary differs from %s", executable)
-		return refreshRegisteredSkillTargets(d, opts)
+		return refreshRegisteredInstalls(d, opts)
 	}
 
 	if err := d.mkdirAll(unitDir, 0o755); err != nil {
@@ -1440,7 +1440,7 @@ func runUserInstall(d installDeps, opts installOpts) error {
 	}
 	d.logf("installed: %s MemoryMax=%s MemoryHigh=%s; anchor active; memory delegation: %s; %s active, running, and MainPID-tied", d.sliceUnit, maximum, high, enforcement, d.daemonUnit)
 	d.logf("slice ceiling source: %s", describeCeilingSource(ceilingSource))
-	return refreshRegisteredSkillTargets(d, opts)
+	return refreshRegisteredInstalls(d, opts)
 }
 
 func fillInstallDeps(d installDeps) installDeps {

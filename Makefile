@@ -221,11 +221,11 @@ install-no-intel: install-aira
 install: install-aira
 	@if [ "$(AIRA_INSTALL_INTEL)" != "0" ]; then \
 		$(MAKE) install-intel; \
+		if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then \
+			$(MAKE) install-intel-service; \
+		fi; \
 	fi
 	$(BINDIR)/aira install
-	@if [ "$(AIRA_INSTALL_INTEL)" != "0" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then \
-		$(MAKE) install-intel-service; \
-	fi
 
 test-intel:
 	$(CARGO) test --manifest-path $(INTEL_MANIFEST) --all-targets

@@ -26,8 +26,7 @@ type InstallsRegistry struct {
 }
 
 // SkillTargetRecord records one directory where `aira skill install` wrote
-// SKILL.md, along with the SHA-256 of the bytes AIRA installed so `aira install`
-// can auto-refresh unmodified targets without clobbering local edits.
+// SKILL.md so `aira install` keeps it updated automatically.
 type SkillTargetRecord struct {
 	Dir       string `json:"dir"`
 	SHA256    string `json:"sha256"`
@@ -207,11 +206,13 @@ func runRegisterProject(d installDeps, opts installOpts) error {
 	return nil
 }
 
-// refreshRegisteredSkillTargets refreshes any unmodified skill targets recorded
-// in $XDG_CONFIG_HOME/aira/installs.json during `aira install`. Missing
-// directories are skipped without recreating them; locally edited SKILL.md
-// files are never clobbered.
-func refreshRegisteredSkillTargets(d installDeps, opts installOpts) error {
+// refreshRegisteredInstalls brings all tracked skill targets and tracked
+// projects in $XDG_CONFIG_HOME/aira/installs.json up to date during
+// `aira install`: AIRA-owned skill files are overwritten unconditionally for
+// existing target directories (missing directories are skipped without
+// recreating them), and each existing tracked project runs `aira-intel sync`
+// when `aira-intel` is available.
+func refreshRegisteredInstalls(d installDeps, opts installOpts) error {
 	home, err := installHome(d)
 	if err != nil {
 		return err
@@ -219,57 +220,46 @@ func refreshRegisteredSkillTargets(d installDeps, opts installOpts) error {
 	regPath := InstallsRegistryPath(d.getenv, home)
 	reg, present, err := LoadInstallsRegistry(regPath)
 	if err != nil {
-		d.logf("warning: could not load skill install registry %s: %v", regPath, err)
+		d.logf("warning: could not load install registry %s: %v", regPath, err)
 		return nil
 	}
-	if !present || len(reg.SkillTargets) == 0 {
+	if !present {
 		return nil
 	}
-	artifacts, err := core.GenerateSkillArtifacts(core.DispatchDescriptors())
-	if err != nil {
-		return unavailable(fmt.Errorf("generate shipped skill artifacts: %w", err))
+	if len(reg.SkillTargets) > 0 {
+		artifacts, err := core.GenerateSkillArtifacts(core.DispatchDescriptors())
+		if err != nil {
+			return unavailable(fmt.Errorf("generate shipped skill artifacts: %w", err))
+		}
+		if err := refreshSkillTargetsWithArtifacts(d, regPath, &reg, artifacts, opts.dryRun); err != nil {
+			return err
+		}
 	}
-	return refreshSkillTargetsWithArtifacts(d, regPath, reg, artifacts, opts.dryRun)
+	if len(reg.Projects) > 0 {
+		syncRegisteredProjects(d, reg.Projects, opts.dryRun)
+	}
+	return nil
 }
 
-func refreshSkillTargetsWithArtifacts(d installDeps, regPath string, reg InstallsRegistry, artifacts core.SkillArtifacts, dryRun bool) error {
+func refreshSkillTargetsWithArtifacts(d installDeps, regPath string, reg *InstallsRegistry, artifacts core.SkillArtifacts, dryRun bool) error {
 	shippedSHA := sha256Hex(artifacts.SkillMD)
 	changed := false
 	for i := range reg.SkillTargets {
 		target := &reg.SkillTargets[i]
 		info, statErr := os.Stat(target.Dir)
 		if errors.Is(statErr, fs.ErrNotExist) {
-			d.logf("skill target %s: missing directory, skipping (not recreated)", target.Dir)
+			d.logf("warning: skill target %s missing, skipping (not recreated)", target.Dir)
 			continue
 		}
 		if statErr != nil || !info.IsDir() {
-			d.logf("skill target %s: not a directory, skipping", target.Dir)
-			continue
-		}
-		skillPath := filepath.Join(target.Dir, "SKILL.md")
-		existing, readErr := os.ReadFile(skillPath)
-		if readErr != nil {
-			d.logf("skill target %s: SKILL.md unreadable or missing, skipping (run 'aira skill install %s --force' to overwrite)", target.Dir, target.Dir)
-			continue
-		}
-		existingSHA := sha256Hex(existing)
-		if existingSHA == shippedSHA {
-			if target.SHA256 != shippedSHA && !dryRun {
-				target.SHA256 = shippedSHA
-				target.UpdatedAt = d.now().UTC().Format(time.RFC3339)
-				changed = true
-			}
-			d.logf("skill target %s: up to date", target.Dir)
-			continue
-		}
-		if existingSHA != target.SHA256 {
-			d.logf("skill target %s: locally modified, skipping (run 'aira skill install %s --force' to overwrite)", target.Dir, target.Dir)
+			d.logf("warning: skill target %s is not a directory, skipping", target.Dir)
 			continue
 		}
 		if dryRun {
-			d.logf("planned: refresh unmodified skill target %s", target.Dir)
+			d.logf("planned: update skill target %s", target.Dir)
 			continue
 		}
+		skillPath := filepath.Join(target.Dir, "SKILL.md")
 		if err := writeFileAtomic(skillPath, artifacts.SkillMD, 0o644); err != nil {
 			return unavailable(fmt.Errorf("refresh %s: %w", skillPath, err))
 		}
@@ -280,14 +270,59 @@ func refreshSkillTargetsWithArtifacts(d installDeps, regPath string, reg Install
 		target.SHA256 = shippedSHA
 		target.UpdatedAt = d.now().UTC().Format(time.RFC3339)
 		changed = true
-		d.logf("skill target %s: refreshed", target.Dir)
+		d.logf("skill target %s: updated", target.Dir)
 	}
 	if changed && !dryRun {
-		if err := SaveInstallsRegistry(regPath, reg); err != nil {
+		if err := SaveInstallsRegistry(regPath, *reg); err != nil {
 			return unavailable(fmt.Errorf("update installs registry %s: %w", regPath, err))
 		}
 	}
 	return nil
+}
+
+func resolveIntelBinary(d installDeps) (string, bool) {
+	if d.lookPath != nil {
+		if path, err := d.lookPath("aira-intel"); err == nil && strings.TrimSpace(path) != "" {
+			return path, true
+		}
+	}
+	if d.executable != nil {
+		if exe, err := d.executable(); err == nil && strings.TrimSpace(exe) != "" {
+			sibling := filepath.Join(filepath.Dir(exe), "aira-intel")
+			if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
+				return sibling, true
+			}
+		}
+	}
+	return "", false
+}
+
+func syncRegisteredProjects(d installDeps, projects []ProjectRecord, dryRun bool) {
+	intelBin, found := resolveIntelBinary(d)
+	if !found {
+		d.logf("intel sync: aira-intel not installed, skipping %d tracked project(s)", len(projects))
+		return
+	}
+	for _, proj := range projects {
+		info, err := os.Stat(proj.Root)
+		if errors.Is(err, fs.ErrNotExist) {
+			d.logf("warning: tracked project %s missing, skipping intel sync", proj.Root)
+			continue
+		}
+		if err != nil || !info.IsDir() {
+			d.logf("warning: tracked project %s is not a directory, skipping intel sync", proj.Root)
+			continue
+		}
+		if dryRun {
+			d.logf("planned: %s sync --repo %s", intelBin, proj.Root)
+			continue
+		}
+		if _, err := d.run([]string{intelBin, "sync", "--repo", proj.Root}, nil); err != nil {
+			d.logf("warning: aira-intel sync --repo %s failed: %v", proj.Root, err)
+			continue
+		}
+		d.logf("intel sync %s: ok", proj.Root)
+	}
 }
 
 func detectProjectComponents(root string) []string {

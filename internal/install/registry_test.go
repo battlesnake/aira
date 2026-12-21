@@ -2,9 +2,11 @@ package install
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,15 +14,7 @@ import (
 	"aira/internal/core"
 )
 
-func TestInstallsRegistrySkillTargetLifecycle(t *testing.T) {
-	xdg := t.TempDir()
-	regPath := InstallsRegistryPath(func(k string) string {
-		if k == "XDG_CONFIG_HOME" {
-			return xdg
-		}
-		return ""
-	}, t.TempDir())
-
+func TestInstallsRegistryLifecycleAndProjectSync(t *testing.T) {
 	shipped, err := core.GenerateSkillArtifacts(core.DispatchDescriptors())
 	if err != nil {
 		t.Fatal(err)
@@ -28,57 +22,84 @@ func TestInstallsRegistrySkillTargetLifecycle(t *testing.T) {
 	oldSkill := []byte("# Old AIRA Skill v0\n")
 	fixedNow := time.Date(2026, 12, 22, 1, 20, 0, 0, time.UTC)
 
-	t.Run("fresh-record-and-unmodified-auto-refresh", func(t *testing.T) {
-		targetDir := filepath.Join(t.TempDir(), "skill-clean")
+	newTestDeps := func(xdg string, logs *[]string, synced *[][]string) installDeps {
+		d := realInstallDeps()
+		d.getenv = func(k string) string {
+			if k == "XDG_CONFIG_HOME" || k == "HOME" {
+				return xdg
+			}
+			return ""
+		}
+		d.now = func() time.Time { return fixedNow.Add(time.Minute) }
+		d.logf = func(format string, args ...any) {
+			*logs = append(*logs, fmt.Sprintf(format, args...))
+		}
+		d.lookPath = func(bin string) (string, error) {
+			if bin == "aira-intel" {
+				return "/mock/bin/aira-intel", nil
+			}
+			return "", errors.New("not found")
+		}
+		d.run = func(argv []string, _ []byte) ([]byte, error) {
+			if synced != nil {
+				*synced = append(*synced, append([]string(nil), argv...))
+			}
+			return nil, nil
+		}
+		return d
+	}
+
+	t.Run("unconditional-skill-refresh-and-project-sync-with-dry-run", func(t *testing.T) {
+		xdg := t.TempDir()
+		regPath := InstallsRegistryPath(func(k string) string {
+			if k == "XDG_CONFIG_HOME" {
+				return xdg
+			}
+			return ""
+		}, xdg)
+
+		targetDir := filepath.Join(t.TempDir(), "skill-target")
 		if err := os.MkdirAll(targetDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(targetDir, "SKILL.md"), oldSkill, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(targetDir, "SKILL.md"), []byte("stale or edited\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := recordSkillTargetAt(regPath, targetDir, oldSkill, fixedNow); err != nil {
 			t.Fatalf("recordSkillTargetAt: %v", err)
 		}
 
-		reg, present, err := LoadInstallsRegistry(regPath)
-		if err != nil || !present || len(reg.SkillTargets) != 1 {
-			t.Fatalf("load registry: present=%v len=%d err=%v", present, len(reg.SkillTargets), err)
-		}
-		if reg.Version != 1 || reg.SkillTargets[0].SHA256 != sha256Hex(oldSkill) {
-			t.Fatalf("unexpected record: %+v", reg)
+		projDir := t.TempDir()
+		if err := recordProjectAt(regPath, projDir, []string{"aira-config", "intel"}, fixedNow); err != nil {
+			t.Fatalf("recordProjectAt: %v", err)
 		}
 
-		// Dry-run must plan without mutating disk or registry.
+		// Dry-run plans both skill update and intel sync without mutating disk or invoking aira-intel.
 		var dryLogs []string
-		dDry := realInstallDeps()
-		dDry.getenv = func(k string) string {
-			if k == "XDG_CONFIG_HOME" || k == "HOME" {
-				return xdg
-			}
-			return ""
-		}
-		dDry.now = func() time.Time { return fixedNow.Add(time.Minute) }
-		dDry.logf = func(format string, args ...any) { dryLogs = append(dryLogs, fmt.Sprintf(format, args...)) }
-		if err := refreshRegisteredSkillTargets(dDry, installOpts{dryRun: true}); err != nil {
+		var drySynced [][]string
+		dDry := newTestDeps(xdg, &dryLogs, &drySynced)
+		if err := refreshRegisteredInstalls(dDry, installOpts{dryRun: true}); err != nil {
 			t.Fatalf("dry-run refresh: %v", err)
 		}
-		if !strings.Contains(strings.Join(dryLogs, "\n"), "planned: refresh unmodified skill target") {
-			t.Fatalf("dry-run logs = %v", dryLogs)
+		if len(drySynced) != 0 {
+			t.Fatalf("dry-run unexpectedly invoked commands: %v", drySynced)
+		}
+		dryJoined := strings.Join(dryLogs, "\n")
+		if !strings.Contains(dryJoined, "planned: update skill target "+targetDir) ||
+			!strings.Contains(dryJoined, "planned: /mock/bin/aira-intel sync --repo "+projDir) {
+			t.Fatalf("unexpected dry-run logs:\n%s", dryJoined)
 		}
 		gotAfterDry, _ := os.ReadFile(filepath.Join(targetDir, "SKILL.md"))
-		if !bytes.Equal(gotAfterDry, oldSkill) {
+		if string(gotAfterDry) != "stale or edited\n" {
 			t.Fatalf("dry-run modified SKILL.md")
 		}
 
-		// Live refresh updates SKILL.md, aira.skill.json, and registry sha256.
+		// Live refresh overwrites AIRA-owned skill files unconditionally and syncs tracked projects.
 		var liveLogs []string
-		dLive := dDry
-		dLive.logf = func(format string, args ...any) { liveLogs = append(liveLogs, fmt.Sprintf(format, args...)) }
-		if err := refreshRegisteredSkillTargets(dLive, installOpts{}); err != nil {
+		var liveSynced [][]string
+		dLive := newTestDeps(xdg, &liveLogs, &liveSynced)
+		if err := refreshRegisteredInstalls(dLive, installOpts{}); err != nil {
 			t.Fatalf("live refresh: %v", err)
-		}
-		if !strings.Contains(strings.Join(liveLogs, "\n"), "refreshed") {
-			t.Fatalf("live logs = %v", liveLogs)
 		}
 		gotSkill, err := os.ReadFile(filepath.Join(targetDir, "SKILL.md"))
 		if err != nil || !bytes.Equal(gotSkill, shipped.SkillMD) {
@@ -87,6 +108,10 @@ func TestInstallsRegistrySkillTargetLifecycle(t *testing.T) {
 		gotManifest, err := os.ReadFile(filepath.Join(targetDir, "aira.skill.json"))
 		if err != nil || !bytes.Equal(gotManifest, shipped.ManifestJSON) {
 			t.Fatalf("refreshed aira.skill.json mismatch (err=%v)", err)
+		}
+		wantCmds := [][]string{{"/mock/bin/aira-intel", "sync", "--repo", projDir}}
+		if !reflect.DeepEqual(liveSynced, wantCmds) {
+			t.Fatalf("synced=%v want %v", liveSynced, wantCmds)
 		}
 		regAfter, _, err := LoadInstallsRegistry(regPath)
 		if err != nil {
@@ -97,63 +122,47 @@ func TestInstallsRegistrySkillTargetLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("locally-modified-not-clobbered-and-missing-dir-skipped", func(t *testing.T) {
-		isolatedXDG := t.TempDir()
-		isolatedReg := InstallsRegistryPath(func(k string) string {
+	t.Run("missing-paths-and-absent-intel-warn-non-fatally", func(t *testing.T) {
+		xdg := t.TempDir()
+		regPath := InstallsRegistryPath(func(k string) string {
 			if k == "XDG_CONFIG_HOME" {
-				return isolatedXDG
+				return xdg
 			}
 			return ""
-		}, isolatedXDG)
+		}, xdg)
 
-		editedDir := filepath.Join(t.TempDir(), "skill-edited")
-		if err := os.MkdirAll(editedDir, 0o755); err != nil {
+		missingSkill := filepath.Join(t.TempDir(), "skill-deleted")
+		if err := recordSkillTargetAt(regPath, missingSkill, oldSkill, fixedNow); err != nil {
 			t.Fatal(err)
 		}
-		userEdit := []byte("# Custom user notes\n")
-		if err := os.WriteFile(filepath.Join(editedDir, "SKILL.md"), userEdit, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := recordSkillTargetAt(isolatedReg, editedDir, oldSkill, fixedNow); err != nil {
-			t.Fatal(err)
-		}
-
-		missingDir := filepath.Join(t.TempDir(), "skill-deleted")
-		if err := recordSkillTargetAt(isolatedReg, missingDir, oldSkill, fixedNow); err != nil {
+		missingProj := filepath.Join(t.TempDir(), "repo-deleted")
+		if err := recordProjectAt(regPath, missingProj, []string{"intel"}, fixedNow); err != nil {
 			t.Fatal(err)
 		}
 
 		var logs []string
-		d := realInstallDeps()
-		d.getenv = func(k string) string {
-			if k == "XDG_CONFIG_HOME" || k == "HOME" {
-				return isolatedXDG
-			}
-			return ""
-		}
-		d.now = func() time.Time { return fixedNow.Add(time.Minute) }
-		d.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
-		if err := refreshRegisteredSkillTargets(d, installOpts{}); err != nil {
+		var synced [][]string
+		d := newTestDeps(xdg, &logs, &synced)
+		if err := refreshRegisteredInstalls(d, installOpts{}); err != nil {
 			t.Fatalf("refresh: %v", err)
 		}
+		if len(synced) != 0 {
+			t.Fatalf("expected no sync for missing project, got %v", synced)
+		}
 		joined := strings.Join(logs, "\n")
-		if !strings.Contains(joined, "locally modified, skipping") || !strings.Contains(joined, "aira skill install "+editedDir+" --force") {
-			t.Fatalf("expected locally-modified notice with --force hint, got:\n%s", joined)
+		if !strings.Contains(joined, "skill target "+missingSkill+" missing, skipping (not recreated)") {
+			t.Fatalf("missing skill warning absent:\n%s", joined)
 		}
-		if !strings.Contains(joined, "missing directory, skipping (not recreated)") {
-			t.Fatalf("expected missing directory skip notice, got:\n%s", joined)
+		if !strings.Contains(joined, "tracked project "+missingProj+" missing, skipping intel sync") {
+			t.Fatalf("missing project warning absent:\n%s", joined)
 		}
-		stillEdited, err := os.ReadFile(filepath.Join(editedDir, "SKILL.md"))
-		if err != nil || !bytes.Equal(stillEdited, userEdit) {
-			t.Fatalf("locally edited SKILL.md was clobbered: %q (err=%v)", stillEdited, err)
-		}
-		if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
-			t.Fatalf("missing directory was unexpectedly recreated (err=%v)", err)
+		if _, err := os.Stat(missingSkill); !os.IsNotExist(err) {
+			t.Fatalf("missing skill directory was unexpectedly recreated")
 		}
 	})
 
 	t.Run("register-project-records-components-and-honors-dry-run", func(t *testing.T) {
-		isolatedXDG := t.TempDir()
+		xdg := t.TempDir()
 		projDir := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(projDir, ".aira"), 0o755); err != nil {
 			t.Fatal(err)
@@ -166,20 +175,11 @@ func TestInstallsRegistrySkillTargetLifecycle(t *testing.T) {
 		}
 
 		var logs []string
-		d := realInstallDeps()
-		d.getenv = func(k string) string {
-			if k == "XDG_CONFIG_HOME" || k == "HOME" {
-				return isolatedXDG
-			}
-			return ""
-		}
-		d.now = func() time.Time { return fixedNow }
-		d.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
-
+		d := newTestDeps(xdg, &logs, nil)
 		if err := runRegisterProject(d, installOpts{registerProject: projDir, dryRun: true}); err != nil {
 			t.Fatalf("dry-run register project: %v", err)
 		}
-		regPath := InstallsRegistryPath(d.getenv, isolatedXDG)
+		regPath := InstallsRegistryPath(d.getenv, xdg)
 		if _, present, err := LoadInstallsRegistry(regPath); err != nil || present {
 			t.Fatalf("dry-run should not write installs.json (present=%v err=%v)", present, err)
 		}
@@ -192,11 +192,8 @@ func TestInstallsRegistrySkillTargetLifecycle(t *testing.T) {
 			t.Fatalf("loaded projects: present=%v len=%d err=%v", present, len(reg.Projects), err)
 		}
 		got := reg.Projects[0]
-		if got.Root != filepath.Clean(projDir) {
-			t.Fatalf("root=%q want %q", got.Root, projDir)
-		}
-		if strings.Join(got.Components, ",") != "aira-config,docs,intel" {
-			t.Fatalf("components=%v want [aira-config docs intel]", got.Components)
+		if got.Root != filepath.Clean(projDir) || strings.Join(got.Components, ",") != "aira-config,docs,intel" {
+			t.Fatalf("unexpected project record: %+v", got)
 		}
 	})
 }
