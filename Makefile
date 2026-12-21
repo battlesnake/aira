@@ -163,3 +163,29 @@ ci:
 install-hooks:
 	git config core.hooksPath .githooks
 	chmod +x .githooks/pre-commit .githooks/pre-push .githooks/ci-pass .githooks/test-tmpdir
+
+# Companion Rust binary (`aira-intel`). Kept strictly separate from Go `build`,
+# `test`, `dist`, and `ci` so pure-Go targets remain fast and Rust-independent.
+CARGO ?= cargo
+INTEL_MANIFEST := rust/aira-intel/Cargo.toml
+INTEL_DIST_ARCH := $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+
+.PHONY: build-intel test-intel clippy-intel dist-intel
+
+build-intel:
+	$(CARGO) build --release --manifest-path $(INTEL_MANIFEST) --bin aira-intel
+
+test-intel:
+	$(CARGO) test --manifest-path $(INTEL_MANIFEST) --all-targets
+
+clippy-intel:
+	$(CARGO) clippy --manifest-path $(INTEL_MANIFEST) --all-targets -- -D warnings
+
+dist-intel:
+	@mkdir -p $(DIST_DIR)
+	$(CARGO) build --release --manifest-path $(INTEL_MANIFEST) --bin aira-intel
+	@out="$(DIST_DIR)/aira-intel-linux-$(INTEL_DIST_ARCH)"; \
+	echo "staging $$out"; \
+	cp rust/aira-intel/target/release/aira-intel "$$out"; \
+	sha256sum "$$out" > "$$out.sha256"; \
+	file "$$out"
