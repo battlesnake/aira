@@ -1,0 +1,1968 @@
+//! Comprehensive hermetic integration tests for `intel-tools`:
+//! - `PluginRunner` (JSON-stdio framing, blob-SHA caching, dirty bypass, timeouts, errors)
+//! - `handle_inspect` (tri-state honesty, outline, symbol slicing, caller grouping,
+//!   transitive test/helper/fixture closure, citations, test commands, commits, budget)
+//! - `handle_docs` (section, toc, ledger + schema + citations + dead warnings, weighted
+//!   search + retired down-ranking, read-only index_hint)
+//! - `handle_impact` (preflight + plugin merge + citation diff, diff_diagnostics + merge-base
+//!   blob cache, pr_snapshot + conflict hunks, query_structured TOML/JSON/JSONL)
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use intel_proto::{
+    codes, edge_kind, CommitRecord, DocSection, DocsOperation, DocsParams, EdgeConfidence,
+    EdgeRecord, EdgesPluginInput, ImpactOperation, ImpactParams, ImpactPluginInput, IndexState,
+    InspectOperation, InspectParams, LedgerRecord, LogParserPluginInput, PluginMode, SourceSlice,
+    SymbolKind, SymbolRecord, TestCoverageKind,
+};
+use intel_store::{IndexStore, StoreError, WorktreeScope};
+use intel_tools::{
+    handle_docs, handle_impact, handle_inspect, DeterministicTools, PluginError, PluginRunner,
+    ToolError, ToolsEngine,
+};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Hermetic Test Helpers (TempGitWorktree under ~/tmp/ + MockIndexStore)
+// ---------------------------------------------------------------------------
+
+struct TempGitWorktree {
+    root: PathBuf,
+}
+
+impl TempGitWorktree {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let leaf = format!("{tag}-{pid}-{seq}");
+
+        let mut candidates = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join("tmp").join("intel-tools-tests"));
+        }
+        if let Some(cargo_tmp) = option_env!("CARGO_TARGET_TMPDIR") {
+            candidates.push(PathBuf::from(cargo_tmp).join("intel-tools-tests"));
+        }
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("tmp")
+                .join("intel-tools-tests"),
+        );
+
+        let mut root = None;
+        for base in candidates {
+            let dir = base.join(&leaf);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                root = Some(dir);
+                break;
+            }
+        }
+        let root = root.expect("create temp test dir");
+
+        let wt = Self { root };
+        wt.git(&["init", "-b", "main"]);
+        wt.git(&["config", "user.name", "Test Bot"]);
+        wt.git(&["config", "user.email", "test@example.com"]);
+        wt.git(&["config", "commit.gpgsign", "false"]);
+        wt
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn scope(&self) -> WorktreeScope {
+        let common = self.root.join(".git").to_string_lossy().into_owned();
+        let wt = self.root.to_string_lossy().into_owned();
+        WorktreeScope::new(common, wt)
+    }
+
+    fn write_file(&self, rel: &str, content: &str) {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        std::fs::write(&p, content).expect("write file");
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit_all(&self, msg: &str) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-m", msg]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+impl Drop for TempGitWorktree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct MockIndexStore {
+    state: IndexState,
+    symbols_by_file: HashMap<String, Vec<SymbolRecord>>,
+    edges_from: HashMap<String, Vec<EdgeRecord>>,
+    edges_to: HashMap<String, Vec<EdgeRecord>>,
+    doc_sections: HashMap<String, Vec<DocSection>>,
+    search_results: Vec<DocSection>,
+    ledger: HashMap<String, LedgerRecord>,
+    commits_by_path: HashMap<String, Vec<CommitRecord>>,
+}
+
+impl MockIndexStore {
+    fn ready() -> Self {
+        Self {
+            state: IndexState::ready("deadbeef00000000000000000000000000000000", 0),
+            ..Self::default()
+        }
+    }
+
+    fn add_symbol(&mut self, sym: SymbolRecord) {
+        self.symbols_by_file
+            .entry(sym.file.clone())
+            .or_default()
+            .push(sym);
+    }
+
+    fn add_edge(&mut self, edge: EdgeRecord) {
+        self.edges_from
+            .entry(edge.src.clone())
+            .or_default()
+            .push(edge.clone());
+        self.edges_to
+            .entry(edge.dst.clone())
+            .or_default()
+            .push(edge);
+    }
+}
+
+impl IndexStore for MockIndexStore {
+    fn index_state(&self, _scope: &WorktreeScope) -> Result<IndexState, StoreError> {
+        Ok(self.state.clone())
+    }
+
+    fn symbols_in_file(
+        &self,
+        _scope: &WorktreeScope,
+        path: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        Ok(self.symbols_by_file.get(path).cloned().unwrap_or_default())
+    }
+
+    fn find_symbols(
+        &self,
+        _scope: &WorktreeScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        let mut out = Vec::new();
+        for syms in self.symbols_by_file.values() {
+            for s in syms {
+                if s.name.contains(query) || s.qualified_name.contains(query) || s.id == query {
+                    out.push(s.clone());
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn edges_from(&self, _scope: &WorktreeScope, src: &str) -> Result<Vec<EdgeRecord>, StoreError> {
+        Ok(self.edges_from.get(src).cloned().unwrap_or_default())
+    }
+
+    fn edges_to(&self, _scope: &WorktreeScope, dst: &str) -> Result<Vec<EdgeRecord>, StoreError> {
+        Ok(self.edges_to.get(dst).cloned().unwrap_or_default())
+    }
+
+    fn doc_sections(
+        &self,
+        _scope: &WorktreeScope,
+        path: &str,
+    ) -> Result<Vec<DocSection>, StoreError> {
+        Ok(self.doc_sections.get(path).cloned().unwrap_or_default())
+    }
+
+    fn search_docs(
+        &self,
+        _scope: &WorktreeScope,
+        _query: &str,
+        limit: usize,
+    ) -> Result<Vec<DocSection>, StoreError> {
+        Ok(self.search_results.iter().take(limit).cloned().collect())
+    }
+
+    fn ledger_entry(
+        &self,
+        _scope: &WorktreeScope,
+        id: &str,
+    ) -> Result<Option<LedgerRecord>, StoreError> {
+        Ok(self.ledger.get(id).cloned())
+    }
+
+    fn recent_commits(
+        &self,
+        _scope: &WorktreeScope,
+        path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CommitRecord>, StoreError> {
+        let key = path.unwrap_or("*");
+        Ok(self
+            .commits_by_path
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(limit)
+            .collect())
+    }
+
+    fn read_worktree_lines(
+        &self,
+        scope: &WorktreeScope,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<SourceSlice, StoreError> {
+        let full = Path::new(&scope.worktree_dir).join(path);
+        let content =
+            std::fs::read_to_string(&full).map_err(|_| StoreError::NotFound(path.to_string()))?;
+        let lines: Vec<&str> = content.lines().collect();
+        let s = start_line.max(1) as usize;
+        let e = (end_line.max(start_line) as usize).min(lines.len());
+        let body = if s > lines.len() || lines.is_empty() {
+            String::new()
+        } else {
+            lines[s - 1..e].join("\n")
+        };
+        Ok(SourceSlice {
+            path: path.to_string(),
+            start_line: s as u32,
+            end_line: e as u32,
+            content: body,
+            symbol: None,
+            truncated: false,
+            redacted: false,
+        })
+    }
+}
+
+fn make_sym(
+    file: &str,
+    name: &str,
+    kind: SymbolKind,
+    lang: &str,
+    start: u32,
+    end: u32,
+    is_test: bool,
+) -> SymbolRecord {
+    let qn = format!("{file}::{name}");
+    SymbolRecord {
+        id: qn.clone(),
+        name: name.to_string(),
+        qualified_name: qn,
+        kind,
+        language: lang.to_string(),
+        file: file.to_string(),
+        start_line: start,
+        end_line: end,
+        signature: Some(format!("def {name}()")),
+        parent_symbol: None,
+        is_test,
+        blob_sha: None,
+    }
+}
+
+// ===========================================================================
+// 1. PluginRunner tests
+// ===========================================================================
+
+#[test]
+fn plugin_runner_edges_caching_and_dirty_bypass() {
+    let wt = TempGitWorktree::new("plugin-edges");
+    wt.write_file("affected.toml", "tier = \"v1\"\n");
+    wt.write_file("src/a.py", "def a():\n    pass\n");
+    wt.write_file(
+        "scripts/edges.py",
+        r#"import json, sys, pathlib
+req = json.loads(sys.stdin.read())
+cnt_file = pathlib.Path(req["worktree_dir"]) / ".plugin_runs"
+n = int(cnt_file.read_text()) + 1 if cnt_file.exists() else 1
+cnt_file.write_text(str(n))
+tier = (pathlib.Path(req["worktree_dir"]) / "affected.toml").read_text().strip()
+print(json.dumps({
+    "src": "services/b/client.py::call_a",
+    "dst": "src/a.py::a",
+    "kind": "mesh_calls",
+    "file": "services/b/client.py",
+    "line": 12,
+    "meta": {"tier": tier, "run": n}
+}))
+"#,
+    );
+    wt.write_file(".gitignore", ".plugin_runs\n");
+    wt.commit_all("initial plugin setup");
+
+    let runner = PluginRunner::new(5_000);
+    let argv = vec!["python3".to_string(), "scripts/edges.py".to_string()];
+    let input = EdgesPluginInput {
+        worktree_dir: wt.path().to_string_lossy().into_owned(),
+        changed_files: vec!["src/a.py".to_string()],
+        mode: PluginMode::Delta,
+    };
+
+    // 1st run: clean worktree -> executes plugin and caches by blob SHA.
+    let r1 = runner.run_edges(wt.path(), &argv, &input).expect("run 1");
+    assert!(!r1.from_cache);
+    assert!(!r1.cache_bypassed_dirty);
+    assert_eq!(r1.value.len(), 1);
+    assert_eq!(r1.value[0].confidence, EdgeConfidence::Plugin);
+    assert_eq!(r1.value[0].kind, "mesh_calls");
+    assert_eq!(runner.cache_len(), 1);
+
+    // 2nd run: still clean -> hits cache, subprocess NOT re-executed.
+    let r2 = runner.run_edges(wt.path(), &argv, &input).expect("run 2");
+    assert!(r2.from_cache);
+    assert!(!r2.cache_bypassed_dirty);
+    let runs_after_2 = std::fs::read_to_string(wt.path().join(".plugin_runs")).unwrap();
+    assert_eq!(runs_after_2, "1");
+
+    // 3rd run: dirty `affected.toml` -> automatically bypasses cache!
+    wt.write_file("affected.toml", "tier = \"v2-dirty\"\n");
+    let r3 = runner.run_edges(wt.path(), &argv, &input).expect("run 3");
+    assert!(!r3.from_cache);
+    assert!(r3.cache_bypassed_dirty);
+    assert_eq!(
+        r3.value[0].meta.as_ref().unwrap()["tier"],
+        serde_json::json!("tier = \"v2-dirty\"")
+    );
+    let runs_after_3 = std::fs::read_to_string(wt.path().join(".plugin_runs")).unwrap();
+    assert_eq!(runs_after_3, "2");
+
+    // 4th run: commit `affected.toml` -> new blob SHA -> misses once, then caches cleanly!
+    wt.commit_all("update affected.toml");
+    let r4 = runner.run_edges(wt.path(), &argv, &input).expect("run 4");
+    assert!(!r4.from_cache);
+    assert!(!r4.cache_bypassed_dirty);
+    let r5 = runner.run_edges(wt.path(), &argv, &input).expect("run 5");
+    assert!(r5.from_cache);
+    assert_eq!(runner.cache_len(), 2);
+}
+
+#[test]
+fn plugin_runner_impact_log_parser_timeout_and_errors() {
+    let wt = TempGitWorktree::new("plugin-errors");
+    wt.write_file(
+        "scripts/impact.py",
+        r#"import json, sys
+req = json.loads(sys.stdin.read())
+print(json.dumps({
+    "suites": ["unit", "mesh"],
+    "test_paths": ["tests/test_mesh.py"],
+    "review_tier": "strict",
+    "docs_only": False,
+    "boundaries": ["auth->billing"],
+    "ratchets": ["dup-ratchet"],
+    "warnings": ["check migration"]
+}))
+"#,
+    );
+    wt.write_file(
+        "scripts/logs.py",
+        r#"import json, sys
+req = json.loads(sys.stdin.read())
+print(json.dumps({
+    "handled": True,
+    "tool": "custom-gate",
+    "failures": [{"id": "f1", "summary": "ratchet +2", "file": "a.py", "line": 7}]
+}))
+"#,
+    );
+    wt.write_file("scripts/slow.py", "import time; time.sleep(5)\n");
+    wt.write_file(
+        "scripts/fail.py",
+        "import sys; sys.stderr.write('boom'); sys.exit(2)\n",
+    );
+    wt.write_file("scripts/bad_json.py", "print('not json at all')\n");
+    wt.write_file("gate.log", "failure line\n");
+    wt.commit_all("add plugin scripts");
+
+    let runner = PluginRunner::new(5_000);
+
+    // Impact plugin success
+    let imp = runner
+        .run_impact(
+            wt.path(),
+            &["python3".into(), "scripts/impact.py".into()],
+            &ImpactPluginInput {
+                worktree_dir: wt.path().to_string_lossy().into_owned(),
+                paths: vec!["src/a.py".into()],
+                base_sha: Some("abc123".into()),
+            },
+        )
+        .expect("impact plugin");
+    assert_eq!(imp.value.suites, vec!["unit", "mesh"]);
+    assert_eq!(imp.value.review_tier.as_deref(), Some("strict"));
+    assert_eq!(imp.value.ratchets, vec!["dup-ratchet"]);
+
+    // Log parser plugin success
+    let lp = runner
+        .run_log_parser(
+            wt.path(),
+            &["python3".into(), "scripts/logs.py".into()],
+            &LogParserPluginInput {
+                log_path: wt.path().join("gate.log").to_string_lossy().into_owned(),
+                worktree_dir: wt.path().to_string_lossy().into_owned(),
+            },
+        )
+        .expect("log parser plugin");
+    assert!(lp.value.handled);
+    assert_eq!(lp.value.tool.as_deref(), Some("custom-gate"));
+    assert_eq!(lp.value.failures.len(), 1);
+
+    // Strict wall-clock timeout (fast: 150 ms)
+    let fast_timeout = PluginRunner::new(150);
+    let err = fast_timeout
+        .run_impact(
+            wt.path(),
+            &["python3".into(), "scripts/slow.py".into()],
+            &ImpactPluginInput {
+                worktree_dir: wt.path().to_string_lossy().into_owned(),
+                paths: vec![],
+                base_sha: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, PluginError::Timeout { .. }), "got {err:?}");
+
+    // Non-zero exit
+    let err = runner
+        .run_impact(
+            wt.path(),
+            &["python3".into(), "scripts/fail.py".into()],
+            &ImpactPluginInput {
+                worktree_dir: wt.path().to_string_lossy().into_owned(),
+                paths: vec![],
+                base_sha: None,
+            },
+        )
+        .unwrap_err();
+    match err {
+        PluginError::NonZeroExit { code, stderr, .. } => {
+            assert_eq!(code, Some(2));
+            assert!(stderr.contains("boom"));
+        }
+        other => panic!("expected NonZeroExit, got {other:?}"),
+    }
+
+    // Invalid JSON output
+    let err = runner
+        .run_impact(
+            wt.path(),
+            &["python3".into(), "scripts/bad_json.py".into()],
+            &ImpactPluginInput {
+                worktree_dir: wt.path().to_string_lossy().into_owned(),
+                paths: vec![],
+                base_sha: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, PluginError::InvalidOutput { .. }),
+        "got {err:?}"
+    );
+}
+
+// ===========================================================================
+// 2. aira_inspect tests
+// ===========================================================================
+
+#[test]
+fn inspect_honest_unevaluated_when_index_incomplete() {
+    let wt = TempGitWorktree::new("inspect-uneval");
+    wt.write_file("src/app.py", "def run():\n    return 1\n");
+    let scope = wt.scope();
+
+    let params = InspectParams {
+        target: "src/app.py".into(),
+        operation: InspectOperation::Target,
+        names: None,
+        include_slices: None,
+        budget_tokens: None,
+        scope_dir: None,
+    };
+
+    // Missing index
+    let missing_store = MockIndexStore {
+        state: IndexState::missing(),
+        ..MockIndexStore::default()
+    };
+    let err = handle_inspect(&missing_store, &scope, &params).unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_INDEX_MISSING);
+
+    // Building index
+    let building_store = MockIndexStore {
+        state: IndexState::building(None),
+        ..MockIndexStore::default()
+    };
+    let err = handle_inspect(&building_store, &scope, &params).unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_INDEX_BUILDING);
+
+    // Ready status but complete=false -> still unevaluated!
+    let incomplete_store = MockIndexStore {
+        state: IndexState {
+            base_sha: Some("abc".into()),
+            overlay_files: 0,
+            complete: false,
+            status: intel_proto::IndexStatus::Ready,
+        },
+        ..MockIndexStore::default()
+    };
+    let err = handle_inspect(&incomplete_store, &scope, &params).unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_UNEVALUATED);
+}
+
+#[test]
+fn inspect_target_caller_splits_test_closure_citations_commits_and_budget() {
+    let wt = TempGitWorktree::new("inspect-full");
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "unit_globs": [
+      {"kind": "service", "glob": "services/*/**"},
+      {"kind": "lib", "glob": "libs/*/**"}
+    ],
+    "plugins": {
+      "edges": ["python3", "scripts/mesh_edges.py"]
+    }
+  }
+}"#,
+    );
+    wt.write_file(
+        "scripts/mesh_edges.py",
+        r#"import json
+print(json.dumps({
+    "src": "services/billing/worker.py::charge",
+    "dst": "services/auth/core.py::verify_token",
+    "kind": "mesh_calls",
+    "file": "services/billing/worker.py",
+    "line": 88
+}))
+"#,
+    );
+    wt.write_file(
+        "services/auth/core.py",
+        "# covers: VR-207, VR-208\n# verifies: AIRA-10\ndef verify_token(tok):\n    secret = 'AKIA1234567890ABCDEF'\n    return bool(tok) and secret != ''\n\ndef helper_fn():\n    return 42\n",
+    );
+    wt.commit_all("c1");
+    wt.write_file("services/auth/core.py", "# covers: VR-207, VR-208\n# verifies: AIRA-10\ndef verify_token(tok):\n    secret = 'AKIA1234567890ABCDEF'\n    return bool(tok) and secret != '' # c2\n\ndef helper_fn():\n    return 42\n");
+    wt.commit_all("c2");
+    wt.write_file("services/auth/core.py", "# covers: VR-207, VR-208\n# verifies: AIRA-10\ndef verify_token(tok):\n    secret = 'AKIA1234567890ABCDEF'\n    return bool(tok) and secret != '' # c3\n\ndef helper_fn():\n    return 42\n");
+    wt.commit_all("c3");
+    wt.write_file("services/auth/core.py", "# covers: VR-207, VR-208\n# verifies: AIRA-10\ndef verify_token(tok):\n    secret = 'AKIA1234567890ABCDEF'\n    return bool(tok) and secret != '' # c4\n\ndef helper_fn():\n    return 42\n");
+    wt.commit_all("c4");
+
+    let mut store = MockIndexStore::ready();
+    let target_sym = make_sym(
+        "services/auth/core.py",
+        "verify_token",
+        SymbolKind::Function,
+        "python",
+        3,
+        5,
+        false,
+    );
+    let helper_sym = make_sym(
+        "services/auth/core.py",
+        "helper_fn",
+        SymbolKind::Function,
+        "python",
+        7,
+        8,
+        false,
+    );
+    store.add_symbol(target_sym.clone());
+    store.add_symbol(helper_sym);
+
+    // Same-package caller (same unit `services/auth`)
+    store.add_edge(EdgeRecord {
+        src: "services/auth/routes.py::login".into(),
+        dst: target_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "services/auth/routes.py".into(),
+        line: 20,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    // Cross-tree caller (`libs/gateway`)
+    store.add_edge(EdgeRecord {
+        src: "libs/gateway/mw.py::check".into(),
+        dst: target_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "libs/gateway/mw.py".into(),
+        line: 14,
+        confidence: EdgeConfidence::Scip,
+        meta: None,
+    });
+    // Transitive test helper -> test -> fixture chain!
+    // Direct caller: test helper (distance 1)
+    store.add_edge(EdgeRecord {
+        src: "tests/helpers/auth_helper.py::make_verified".into(),
+        dst: target_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "tests/helpers/auth_helper.py".into(),
+        line: 9,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    // Test calls test helper (distance 2)
+    store.add_edge(EdgeRecord {
+        src: "tests/test_login.py::test_valid_login".into(),
+        dst: "tests/helpers/auth_helper.py::make_verified".into(),
+        kind: edge_kind::CALLS.into(),
+        file: "tests/test_login.py".into(),
+        line: 33,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    // Test uses conftest fixture (distance 3)
+    store.add_edge(EdgeRecord {
+        src: "tests/test_login.py::test_valid_login".into(),
+        dst: "tests/conftest.py::auth_fixture".into(),
+        kind: edge_kind::REFERENCES.into(),
+        file: "tests/test_login.py".into(),
+        line: 31,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+
+    let scope = wt.scope();
+
+    // A. `target` operation
+    let out = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: "services/auth/core.py".into(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(1500),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect target");
+    assert!(!out.truncated);
+    assert_eq!(
+        out.data.resolved_path.as_deref(),
+        Some("services/auth/core.py")
+    );
+    assert_eq!(out.data.callers.same_pkg.len(), 1);
+    assert_eq!(out.data.callers.cross_tree.len(), 1);
+    assert_eq!(out.data.callers.mesh_or_contract.len(), 1);
+    assert_eq!(out.data.callers.test.len(), 1);
+
+    // Transitive test closure must contain Helper (d=1), Test (d=2), and Fixture (d=3)!
+    assert!(out
+        .data
+        .tests
+        .iter()
+        .any(|t| t.path == "tests/helpers/auth_helper.py"
+            && t.kind == TestCoverageKind::Helper
+            && t.distance == 1));
+    assert!(out
+        .data
+        .tests
+        .iter()
+        .any(|t| t.path == "tests/test_login.py"
+            && t.kind == TestCoverageKind::Test
+            && t.distance == 2));
+    assert!(out.data.tests.iter().any(|t| t.path == "tests/conftest.py"
+        && t.kind == TestCoverageKind::Fixture
+        && t.distance == 3));
+
+    assert_eq!(out.data.covers_ids, vec!["VR-207", "VR-208"]);
+    assert_eq!(out.data.verifies_ids, vec!["AIRA-10"]);
+    assert_eq!(
+        out.data.test_command.as_deref(),
+        Some("pytest tests/test_login.py")
+    );
+    // Capped at last 3 commits even though 4 exist in git history!
+    assert_eq!(out.data.recent_commits.len(), 3);
+    assert_eq!(out.data.recent_commits[0].subject, "c4");
+
+    // B. `symbol` (`read_symbol`) operation with exact AST line slicing & secret redaction!
+    let sym_out = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: "services/auth/core.py".into(),
+            operation: InspectOperation::Symbol,
+            names: Some(vec!["verify_token".into()]),
+            include_slices: None, // defaults to true for Symbol
+            budget_tokens: Some(1000),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect symbol");
+    assert_eq!(sym_out.data.slices.len(), 1);
+    let sl = &sym_out.data.slices[0];
+    assert_eq!(sl.start_line, 3);
+    assert_eq!(sl.end_line, 5);
+    assert!(sl.redacted);
+    assert!(!sl.content.contains("AKIA1234567890ABCDEF"));
+    assert!(sl.content.contains("[REDACTED]"));
+
+    // C. `outline` operation (compact symbols, no callers)
+    let outline_out = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: "services/auth/core.py".into(),
+            operation: InspectOperation::Outline,
+            names: None,
+            include_slices: None,
+            budget_tokens: Some(500),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect outline");
+    assert_eq!(outline_out.data.symbols.len(), 2);
+    assert!(outline_out.data.slices.is_empty());
+    assert!(outline_out.data.callers.same_pkg.is_empty());
+
+    // D. Tight `budget_tokens` enforces truncation + drill-down warning
+    let tight = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: "services/auth/core.py".into(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(true),
+            budget_tokens: Some(35),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect tight budget");
+    assert!(tight.truncated);
+    assert!(tight
+        .data
+        .warnings
+        .iter()
+        .any(|w| w.contains("truncated") && w.contains("budget_tokens")));
+}
+
+// ===========================================================================
+// 3. aira_docs tests
+// ===========================================================================
+
+#[test]
+fn docs_section_toc_ledger_search_and_readonly_index_hint() {
+    let wt = TempGitWorktree::new("docs-all");
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "store": {
+    "format": "entry-v1",
+    "dir": ".aira/entries",
+    "classes": [
+      {
+        "name": "requirement",
+        "prefixes": ["VR"],
+        "statuses": ["draft", "active", "superseded", "dropped"],
+        "dead": ["superseded", "dropped"],
+        "default_status": "draft",
+        "keys": [
+          {"name": "owner", "type": "string"},
+          {"name": "priority", "type": "enum", "values": ["p0", "p1", "p2"]}
+        ]
+      }
+    ]
+  },
+  "intel": {
+    "docs": {
+      "weights": [
+        {"glob": "docs/MAP.md", "weight": 120},
+        {"glob": "docs/architecture/**", "weight": 100},
+        {"glob": "docs/retired/**", "weight": 5, "retired": true}
+      ],
+      "index_files": ["docs/README.md", "docs/plans/README.md"]
+    }
+  }
+}"#,
+    );
+    wt.write_file(
+        "docs/architecture/mesh.md",
+        "\
+# 1. Mesh Overview
+Intro paragraph.
+
+## §2.1 Token Auth & Rotation
+Auth tokens use Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig
+Line two of auth.
+
+## 2.2 Retry Policy
+Bounded exponential backoff.
+",
+    );
+    wt.write_file(
+        "docs/retired/old-mesh.md",
+        "# Old Mesh\nDeprecated design.\n",
+    );
+    wt.write_file(
+        "docs/README.md",
+        "\
+# Documentation Index
+
+## Architecture
+
+| Doc | Summary |
+| --- | --- |
+| [Mesh](architecture/mesh.md) | Mesh overview |
+
+## Misc
+- [Notes](notes.md) — misc notes
+",
+    );
+    wt.write_file(
+        "docs/plans/README.md",
+        "\
+# Plans
+
+## 2026 Plans
+- [2026-12-01 Alpha](2026-12-01-alpha.md) — initial alpha
+",
+    );
+    wt.write_file(
+        ".aira/entries/VR-207.md",
+        "title: Old Token Rule\nstatus: superseded\n\nReplaced by VR-300.\n",
+    );
+    wt.commit_all("initial docs and VR-207");
+
+    let mut store = MockIndexStore::ready();
+    store.ledger.insert(
+        "VR-207".into(),
+        LedgerRecord {
+            id: "VR-207".into(),
+            class: Some("requirement".into()),
+            status: "superseded".into(),
+            is_dead: false, // Handler must still detect dead from `.aira/config` + builtin!
+            title: "Old Token Rule".into(),
+            file: ".aira/entries/VR-207.md".into(),
+            fields: BTreeMap::new(),
+            body_excerpt: Some("Replaced by VR-300.".into()),
+        },
+    );
+    store.add_edge(EdgeRecord {
+        src: "services/auth/core.py::verify_token".into(),
+        dst: "VR-207".into(),
+        kind: edge_kind::COVERS.into(),
+        file: "services/auth/core.py".into(),
+        line: 1,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    store.add_edge(EdgeRecord {
+        src: "tests/test_auth.py::test_token".into(),
+        dst: "VR-207".into(),
+        kind: edge_kind::VERIFIES.into(),
+        file: "tests/test_auth.py".into(),
+        line: 10,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+
+    // Search results intentionally put retired doc FIRST to verify handler down-ranks it!
+    store.search_results = vec![
+        DocSection {
+            path: "docs/retired/old-mesh.md".into(),
+            heading: "Old Mesh".into(),
+            level: 1,
+            section_num: None,
+            slug: "old-mesh".into(),
+            start_line: 1,
+            end_line: 2,
+            token_estimate: 10,
+            weight: 50,
+            retired: false,
+            blob_sha: None,
+        },
+        DocSection {
+            path: "docs/architecture/mesh.md".into(),
+            heading: "Mesh Overview".into(),
+            level: 1,
+            section_num: Some("1".into()),
+            slug: "mesh-overview".into(),
+            start_line: 1,
+            end_line: 3,
+            token_estimate: 15,
+            weight: 50,
+            retired: false,
+            blob_sha: None,
+        },
+        DocSection {
+            path: "docs/MAP.md".into(),
+            heading: "Mesh Map".into(),
+            level: 1,
+            section_num: None,
+            slug: "mesh-map".into(),
+            start_line: 1,
+            end_line: 10,
+            token_estimate: 20,
+            weight: 50,
+            retired: false,
+            blob_sha: None,
+        },
+    ];
+
+    let scope = wt.scope();
+
+    // A. `section` by `§2.1` + secret redaction
+    let sec_num = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Section,
+            path: Some("docs/architecture/mesh.md".into()),
+            section: Some("§2.1".into()),
+            ids: None,
+            query: None,
+            budget_tokens: Some(600),
+            scope_dir: None,
+        },
+    )
+    .expect("docs section by §2.1");
+    assert_eq!(sec_num.data.slices.len(), 1);
+    assert_eq!(sec_num.data.slices[0].start_line, 4);
+    assert_eq!(sec_num.data.slices[0].end_line, 7);
+    assert!(sec_num.data.slices[0].redacted);
+    assert!(!sec_num.data.slices[0].content.contains("eyJhbGci"));
+    assert!(sec_num.data.slices[0].content.contains("[REDACTED]"));
+
+    // B. `section` by `#slug` and fuzzy heading
+    let sec_slug = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Section,
+            path: Some("docs/architecture/mesh.md".into()),
+            section: Some("#22-retry-policy".into()),
+            ids: None,
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("docs section by slug");
+    assert!(sec_slug.data.slices[0]
+        .content
+        .contains("Bounded exponential backoff"));
+
+    let sec_fuzzy = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Section,
+            path: Some("docs/architecture/mesh.md".into()),
+            section: Some("Retry".into()),
+            ids: None,
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("docs section fuzzy");
+    assert_eq!(sec_fuzzy.data.sections[0].heading, "2.2 Retry Policy");
+
+    // C. `toc`
+    let toc = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Toc,
+            path: Some("docs/architecture/mesh.md".into()),
+            section: None,
+            ids: None,
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("docs toc");
+    assert_eq!(toc.data.sections.len(), 3);
+    assert_eq!(toc.data.sections[1].section_num.as_deref(), Some("2.1"));
+    assert!(toc.data.sections[1].token_estimate > 0);
+
+    // D. `ledger` (row + commits + covers/verifies sites + `.aira/config` schema + dead warning)
+    let ledger = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Ledger,
+            path: None,
+            section: None,
+            ids: Some(vec!["VR-207".into()]),
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("docs ledger");
+    assert_eq!(ledger.data.ledger_entries.len(), 1);
+    let entry = &ledger.data.ledger_entries[0];
+    assert!(entry.record.is_dead);
+    assert_eq!(entry.covers_sites.len(), 1);
+    assert_eq!(entry.verifies_sites.len(), 1);
+    assert!(!entry.recent_commits.is_empty());
+    let schema = entry.class_schema.as_ref().expect("class_schema loaded");
+    assert_eq!(schema.name, "requirement");
+    assert!(schema.dead.contains(&"superseded".to_string()));
+    assert_eq!(schema.keys.len(), 2);
+    assert!(ledger
+        .data
+        .retired_warnings
+        .iter()
+        .any(|w| w.contains("VR-207") && w.contains("superseded")));
+
+    // E. `search` (weighted ranking + `docs/retired/` down-ranked and flagged!)
+    let search = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Search,
+            path: None,
+            section: None,
+            ids: None,
+            query: Some("mesh".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("docs search");
+    assert_eq!(search.data.sections.len(), 3);
+    // MAP.md (weight 120) should outrank architecture (100), and retired must be LAST!
+    assert_eq!(search.data.sections[0].path, "docs/MAP.md");
+    assert_eq!(search.data.sections[2].path, "docs/retired/old-mesh.md");
+    assert!(search.data.sections[2].retired);
+    assert!(search
+        .data
+        .retired_warnings
+        .iter()
+        .any(|w| w.contains("docs/retired/old-mesh.md")));
+
+    // F. `index_hint` (read-only analysis: exact line + matching table/bullet format; NO mutation)
+    let before_readme = std::fs::read_to_string(wt.path().join("docs/README.md")).unwrap();
+    let before_plans = std::fs::read_to_string(wt.path().join("docs/plans/README.md")).unwrap();
+
+    let hint_arch = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::IndexHint,
+            path: Some("docs/architecture/new-protocol.md".into()),
+            section: None,
+            ids: None,
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("index_hint arch");
+    let first_hint = &hint_arch.data.index_hints[0];
+    assert_eq!(first_hint.index_file, "docs/README.md");
+    assert_eq!(first_hint.suggested_section, "Architecture");
+    assert_eq!(first_hint.insert_after_line, 7);
+    assert!(first_hint
+        .suggested_line
+        .starts_with("| [new protocol](architecture/new-protocol.md) |"));
+
+    let hint_plan = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::IndexHint,
+            path: Some("docs/plans/2026-12-21-beta.md".into()),
+            section: None,
+            ids: None,
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("index_hint plan");
+    let plan_hint = &hint_plan.data.index_hints[0];
+    assert_eq!(plan_hint.index_file, "docs/plans/README.md");
+    assert_eq!(plan_hint.insert_after_line, 4);
+    assert!(plan_hint
+        .suggested_line
+        .starts_with("- [2026 12 21 beta](2026-12-21-beta.md) — "));
+
+    // Verify strictly read-only: zero file mutations!
+    assert_eq!(
+        before_readme,
+        std::fs::read_to_string(wt.path().join("docs/README.md")).unwrap()
+    );
+    assert_eq!(
+        before_plans,
+        std::fs::read_to_string(wt.path().join("docs/plans/README.md")).unwrap()
+    );
+}
+
+// ===========================================================================
+// 4. aira_impact tests
+// ===========================================================================
+
+#[test]
+fn impact_preflight_multihop_plugin_merge_and_citation_diff() {
+    let wt = TempGitWorktree::new("impact-preflight");
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "unit_globs": [
+      {"kind": "service", "glob": "services/*/**"},
+      {"kind": "contract", "glob": "contracts/**"}
+    ],
+    "plugins": {
+      "impact": ["python3", "scripts/impact.py"]
+    }
+  }
+}"#,
+    );
+    wt.write_file(
+        "scripts/impact.py",
+        r#"import json
+print(json.dumps({
+    "suites": ["auth-unit", "mesh-smoke"],
+    "test_paths": ["tests/test_plugin_extra.py"],
+    "review_tier": "tier-2",
+    "docs_only": False,
+    "boundaries": ["auth->billing"],
+    "ratchets": ["dup-ratchet"],
+    "warnings": ["plugin advisory"]
+}))
+"#,
+    );
+    wt.write_file(
+        "services/auth/core.py",
+        "# covers: VR-100\ndef auth(): pass\n",
+    );
+    wt.commit_all("base main");
+
+    // Feature branch edits `services/auth/core.py`: removes VR-100, adds VR-200 (exists), VR-999 (dangling), VR-301 (dead)
+    wt.git(&["checkout", "-b", "feat/auth-change"]);
+    wt.write_file(
+        "services/auth/core.py",
+        "# covers: VR-200, VR-999, VR-301\n# verifies: VR-200\ndef auth(): return True\n",
+    );
+
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "services/auth/core.py",
+        "auth",
+        SymbolKind::Function,
+        "python",
+        3,
+        3,
+        false,
+    ));
+    // Hop 1: prod caller
+    store.add_edge(EdgeRecord {
+        src: "services/api/handler.py::handle".into(),
+        dst: "services/auth/core.py::auth".into(),
+        kind: edge_kind::CALLS.into(),
+        file: "services/api/handler.py".into(),
+        line: 10,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    // Hop 2: mesh peer calling hop-1 handler
+    store.add_edge(EdgeRecord {
+        src: "services/edge/proxy.py::forward".into(),
+        dst: "services/api/handler.py::handle".into(),
+        kind: edge_kind::MESH_CALLS.into(),
+        file: "services/edge/proxy.py".into(),
+        line: 22,
+        confidence: EdgeConfidence::Plugin,
+        meta: None,
+    });
+    // Hop 2: contract consumer
+    store.add_edge(EdgeRecord {
+        src: "contracts/auth_v1.py::schema".into(),
+        dst: "services/api/handler.py::handle".into(),
+        kind: edge_kind::CONTRACT_BINDS.into(),
+        file: "contracts/auth_v1.py".into(),
+        line: 5,
+        confidence: EdgeConfidence::Plugin,
+        meta: None,
+    });
+    // Hop 1: test target
+    store.add_edge(EdgeRecord {
+        src: "tests/test_auth.py::test_auth".into(),
+        dst: "services/auth/core.py::auth".into(),
+        kind: edge_kind::CALLS.into(),
+        file: "tests/test_auth.py".into(),
+        line: 12,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+
+    store.ledger.insert(
+        "VR-200".into(),
+        LedgerRecord {
+            id: "VR-200".into(),
+            class: None,
+            status: "active".into(),
+            is_dead: false,
+            title: "Active req".into(),
+            file: ".aira/entries/VR-200.md".into(),
+            fields: BTreeMap::new(),
+            body_excerpt: None,
+        },
+    );
+    store.ledger.insert(
+        "VR-301".into(),
+        LedgerRecord {
+            id: "VR-301".into(),
+            class: None,
+            status: "retired".into(),
+            is_dead: true,
+            title: "Retired req".into(),
+            file: ".aira/entries/VR-301.md".into(),
+            fields: BTreeMap::new(),
+            body_excerpt: None,
+        },
+    );
+
+    let out = handle_impact(
+        &store,
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: None, // auto-detects changed files vs main!
+            base: Some("main".into()),
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: Some(1500),
+            scope_dir: None,
+        },
+    )
+    .expect("impact preflight");
+
+    let pf = out.data.preflight.expect("preflight report");
+    assert_eq!(pf.changed_paths, vec!["services/auth/core.py"]);
+    assert!(!pf.docs_only);
+    assert!(pf
+        .blast_radius
+        .iter()
+        .any(|n| n.file == "services/api/handler.py"
+            && n.hops == 1
+            && n.relation == "prod_caller"));
+    assert!(pf
+        .blast_radius
+        .iter()
+        .any(|n| n.file == "services/edge/proxy.py" && n.hops == 2 && n.relation == "mesh_peer"));
+    assert!(pf
+        .blast_radius
+        .iter()
+        .any(|n| n.file == "contracts/auth_v1.py"
+            && n.hops == 2
+            && n.relation == "contract_consumer"
+            && n.unit_kind.as_deref() == Some("contract")));
+    // Merged test_paths from both AST graph and impact plugin
+    assert!(pf.test_paths.contains(&"tests/test_auth.py".to_string()));
+    assert!(pf
+        .test_paths
+        .contains(&"tests/test_plugin_extra.py".to_string()));
+    assert_eq!(pf.suites, vec!["auth-unit", "mesh-smoke"]);
+    assert_eq!(pf.review_tier.as_deref(), Some("tier-2"));
+    assert_eq!(pf.boundaries, vec!["auth->billing"]);
+    assert_eq!(pf.ratchets, vec!["dup-ratchet"]);
+
+    // Citation diff consistency checks
+    assert_eq!(pf.citation_diff.removed_covers, vec!["VR-100"]);
+    assert_eq!(
+        pf.citation_diff.added_covers,
+        vec!["VR-200", "VR-301", "VR-999"]
+    );
+    assert_eq!(pf.citation_diff.added_verifies, vec!["VR-200"]);
+    assert_eq!(pf.citation_diff.dangling_ids, vec!["VR-999"]);
+    assert!(pf.warnings.iter().any(|w| w.contains("VR-301")));
+}
+
+#[test]
+fn impact_diff_diagnostics_only_new_findings_and_blob_cache() {
+    let wt = TempGitWorktree::new("impact-diag");
+    // Mock ruff-format checker and pyright-format checker that flag marker comments
+    wt.write_file(
+        "scripts/mock_ruff.py",
+        r#"import json, sys, pathlib
+out = []
+for f in sys.argv[1:]:
+    p = pathlib.Path(f)
+    if not p.exists():
+        continue
+    for idx, line in enumerate(p.read_text().splitlines(), 1):
+        if "BAD_RUFF_OLD" in line:
+            out.append({"filename": f, "code": "F401", "message": "unused old import", "location": {"row": idx, "column": 1}})
+        if "BAD_RUFF_FIXED" in line:
+            out.append({"filename": f, "code": "F841", "message": "unused local fixed", "location": {"row": idx, "column": 1}})
+        if "BAD_RUFF_NEW" in line:
+            out.append({"filename": f, "code": "E711", "message": "comparison to None", "location": {"row": idx, "column": 5}})
+print(json.dumps(out))
+sys.exit(1 if out else 0)
+"#,
+    );
+    wt.write_file(
+        "scripts/mock_pyright.py",
+        r#"import json, sys, pathlib
+diags = []
+for f in sys.argv[1:]:
+    p = pathlib.Path(f)
+    if not p.exists():
+        continue
+    for idx, line in enumerate(p.read_text().splitlines()):
+        if "BAD_TYPE_NEW" in line:
+            diags.append({
+                "file": f,
+                "severity": "error",
+                "rule": "reportArgumentType",
+                "message": "str is not assignable to int",
+                "range": {"start": {"line": idx, "character": 3}}
+            })
+print(json.dumps({"generalDiagnostics": diags}))
+sys.exit(1 if diags else 0)
+"#,
+    );
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 1,
+  "intel": {
+    "checkers": {
+      "ruff": ["python3", "scripts/mock_ruff.py"],
+      "pyright": ["python3", "scripts/mock_pyright.py"]
+    }
+  }
+}"#,
+    );
+    wt.write_file(
+        "src/app.py",
+        "# line 1\nimport os  # BAD_RUFF_OLD\nx = 1  # BAD_RUFF_FIXED\n",
+    );
+    wt.commit_all("base main with pre-existing lint issues");
+
+    // Branch shifts BAD_RUFF_OLD down by 2 lines, fixes BAD_RUFF_FIXED, adds BAD_RUFF_NEW & BAD_TYPE_NEW
+    wt.git(&["checkout", "-b", "feat/lint-test"]);
+    wt.write_file(
+        "src/app.py",
+        "# added header 1\n# added header 2\n# line 3\nimport os  # BAD_RUFF_OLD\ny = None == True  # BAD_RUFF_NEW\nz: int = 'oops'  # BAD_TYPE_NEW\n",
+    );
+
+    let engine = ToolsEngine::default();
+    let store = MockIndexStore::ready();
+    let params = ImpactParams {
+        operation: ImpactOperation::DiffDiagnostics,
+        targets: None,
+        base: Some("main".into()),
+        checkers: None,
+        path: None,
+        selector: None,
+        budget_tokens: Some(1500),
+        scope_dir: None,
+    };
+
+    let out = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("diff_diagnostics run 1");
+    let diag = out.data.diagnostics.expect("diagnostics report");
+
+    assert_eq!(diag.checkers_run, vec!["pyright", "ruff"]);
+    assert_eq!(
+        diag.unchanged_count, 1,
+        "shifted BAD_RUFF_OLD must be unchanged"
+    );
+    assert_eq!(diag.fixed_count, 1, "removed BAD_RUFF_FIXED must be fixed");
+    assert_eq!(
+        diag.new_findings.len(),
+        2,
+        "only new ruff + new pyright findings"
+    );
+
+    let ruff_new = diag
+        .new_findings
+        .iter()
+        .find(|f| f.checker == "ruff")
+        .expect("new ruff finding");
+    assert_eq!(ruff_new.rule.as_deref(), Some("E711"));
+    assert_eq!(ruff_new.line, 5);
+
+    let pyright_new = diag
+        .new_findings
+        .iter()
+        .find(|f| f.checker == "pyright")
+        .expect("new pyright finding");
+    assert_eq!(pyright_new.rule.as_deref(), Some("reportArgumentType"));
+    assert_eq!(pyright_new.line, 6); // 0-indexed line 5 -> 1-indexed line 6!
+
+    // Merge-base blob cache was populated for both checkers on `src/app.py`
+    assert_eq!(engine.checker_cache().len(), 2);
+
+    // 2nd run reuses merge-base blob cache with identical output
+    let out2 = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("diff_diagnostics run 2");
+    assert_eq!(out2.data.diagnostics, Some(diag));
+}
+
+#[test]
+fn impact_pr_snapshot_ahead_behind_and_conflict_hunks() {
+    let wt = TempGitWorktree::new("impact-pr");
+    wt.write_file(
+        "src/config.py",
+        "line1 = 1\nline2 = 2\nval = 'base'\nline4 = 4\nline5 = 5\n",
+    );
+    wt.commit_all("base");
+
+    wt.git(&["checkout", "-b", "feat/branch"]);
+    wt.write_file("src/extra.py", "a = 1\n");
+    wt.commit_all("ahead commit 1");
+    wt.write_file("src/extra.py", "a = 2\n");
+    wt.commit_all("ahead commit 2");
+
+    // Advance main by 1 commit so feature branch is 2 ahead, 1 behind!
+    wt.git(&["checkout", "main"]);
+    wt.write_file("src/main_only.py", "m = 1\n");
+    wt.commit_all("main advance");
+    wt.git(&["checkout", "feat/branch"]);
+
+    // Inject conflict markers + a secret into a dirty file
+    wt.write_file(
+        "src/config.py",
+        "\
+line1 = 1
+line2 = 2
+<<<<<<< HEAD
+val = 'ours'
+token = 'ghp_1234567890abcdefghijklmnop'
+=======
+val = 'theirs'
+>>>>>>> main
+line4 = 4
+line5 = 5
+",
+    );
+
+    let store = MockIndexStore::ready();
+    let out = handle_impact(
+        &store,
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::PrSnapshot,
+            targets: None,
+            base: Some("main".into()),
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: Some(1500),
+            scope_dir: None,
+        },
+    )
+    .expect("pr_snapshot");
+
+    let snap = out.data.pr_snapshot.expect("pr_snapshot report");
+    assert_eq!(snap.branch.as_deref(), Some("feat/branch"));
+    assert_eq!(snap.base_ref.as_deref(), Some("main"));
+    assert!(snap.merge_base_sha.is_some());
+    assert_eq!(snap.ahead, 2);
+    assert_eq!(snap.behind, 1);
+    assert!(snap.dirty_files.contains(&"src/config.py".to_string()));
+    assert_eq!(snap.conflict_hunks.len(), 1);
+    let hunk = &snap.conflict_hunks[0];
+    assert_eq!(hunk.file, "src/config.py");
+    assert_eq!(hunk.start_line, 1); // includes 2 context lines before line 3
+    assert_eq!(hunk.end_line, 10); // includes 2 context lines after line 8
+    assert!(hunk.excerpt.contains("<<<<<<< HEAD"));
+    assert!(hunk.excerpt.contains("[REDACTED]"));
+    assert!(!hunk.excerpt.contains("ghp_1234567890abcdefghijklmnop"));
+}
+
+#[test]
+fn impact_query_structured_toml_json_and_jsonl() {
+    let wt = TempGitWorktree::new("impact-query");
+    wt.write_file(
+        "affected.toml",
+        r#"
+[meta]
+version = 2
+
+[tool."my.pkg"]
+strict = true
+
+[[rules]]
+name = "auth-service"
+kind = "service"
+suite = "pytest services/auth"
+
+[[rules]]
+name = "billing-lib"
+kind = "lib"
+suite = "pytest libs/billing"
+"#,
+    );
+    wt.write_file(
+        "data/items.json",
+        r#"{
+  "items": [
+    {"id": "a", "active": true, "secret": "AKIA1234567890ABCDEF"},
+    {"id": "b", "active": false, "secret": "none"}
+  ]
+}"#,
+    );
+    wt.write_file(
+        "logs/events.jsonl",
+        "{\"level\":\"INFO\",\"msg\":\"started\"}\n{\"level\":\"ERROR\",\"msg\":\"rpc timeout on auth\"}\n{\"level\":\"ERROR\",\"msg\":\"disk full\"}\n",
+    );
+
+    let store = MockIndexStore::ready();
+    let scope = wt.scope();
+
+    // 1. TOML filter selector on array-of-tables
+    let q_toml = handle_impact(
+        &store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("affected.toml".into()),
+            selector: Some("rules[kind==\"service\"].suite".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("query toml");
+    let sq = q_toml.data.structured.unwrap();
+    assert_eq!(sq.format, "toml");
+    assert_eq!(sq.matches, vec![serde_json::json!("pytest services/auth")]);
+
+    // 2. TOML quoted key with dot
+    let q_quoted = handle_impact(
+        &store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("affected.toml".into()),
+            selector: Some("tool.\"my.pkg\".strict".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("query quoted toml key");
+    assert_eq!(
+        q_quoted.data.structured.unwrap().matches,
+        vec![serde_json::json!(true)]
+    );
+
+    // 3. JSON filter + secret redaction
+    let q_json = handle_impact(
+        &store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("data/items.json".into()),
+            selector: Some("items[active==true]".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("query json");
+    let json_matches = q_json.data.structured.unwrap().matches;
+    assert_eq!(json_matches.len(), 1);
+    assert_eq!(json_matches[0]["id"], serde_json::json!("a"));
+    assert_eq!(json_matches[0]["secret"], serde_json::json!("[REDACTED]"));
+
+    // 4. JSONL chained filter (`level==ERROR` and `msg~=timeout`)
+    let q_jsonl = handle_impact(
+        &store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("logs/events.jsonl".into()),
+            selector: Some("[level==\"ERROR\"][msg~=\"timeout\"].msg".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("query jsonl");
+    let jl = q_jsonl.data.structured.unwrap();
+    assert_eq!(jl.format, "jsonl");
+    assert_eq!(jl.matches, vec![serde_json::json!("rpc timeout on auth")]);
+}
+
+#[test]
+fn deterministic_tools_trait_dispatch_via_engine() {
+    let wt = TempGitWorktree::new("engine-trait");
+    wt.write_file("README.md", "# Title\nHello world.\n");
+    let store = MockIndexStore::ready();
+    let engine = ToolsEngine::default();
+    let tools: &dyn DeterministicTools = &engine;
+
+    let res = tools
+        .docs(
+            &store,
+            &wt.scope(),
+            &DocsParams {
+                operation: DocsOperation::Toc,
+                path: Some("README.md".into()),
+                section: None,
+                ids: None,
+                query: None,
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .expect("trait docs");
+    assert_eq!(res.sections.len(), 1);
+    assert_eq!(res.sections[0].heading, "Title");
+
+    // Verify ToolError::InvalidArgument maps to E_ARGUMENT_INVALID
+    let err = tools
+        .docs(
+            &store,
+            &wt.scope(),
+            &DocsParams {
+                operation: DocsOperation::Section,
+                path: None,
+                section: None,
+                ids: None,
+                query: None,
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ToolError::InvalidArgument(_)));
+    assert_eq!(err.aira_code(), codes::E_ARGUMENT_INVALID);
+}
+
+// ===========================================================================
+// 5. Additional edge-case & adversarial tests
+// ===========================================================================
+
+#[test]
+fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() {
+    let wt = TempGitWorktree::new("inspect-lang-cmd");
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema":1,"intel":{"plugins":{"edges":["python3","scripts/broken.py"]}}}"#,
+    );
+    wt.write_file("scripts/broken.py", "import sys; sys.exit(9)\n");
+    wt.write_file("crates/mycrate/src/lib.rs", "pub fn calc() -> i32 { 42 }\n");
+    wt.write_file("internal/pkg/foo.go", "package pkg\nfunc Foo() {}\n");
+    wt.commit_all("init");
+
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "crates/mycrate/src/lib.rs",
+        "calc",
+        SymbolKind::Function,
+        "rust",
+        1,
+        1,
+        false,
+    ));
+    store.add_symbol(make_sym(
+        "internal/pkg/foo.go",
+        "Foo",
+        SymbolKind::Function,
+        "go",
+        2,
+        2,
+        false,
+    ));
+
+    // Look up Rust symbol by bare name (not file path); broken plugin emits warning instead of failing!
+    let rs = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "calc".into(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(600),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect rust by symbol");
+    assert_eq!(
+        rs.data.resolved_path.as_deref(),
+        Some("crates/mycrate/src/lib.rs")
+    );
+    assert_eq!(
+        rs.data.test_command.as_deref(),
+        Some("cargo test -p mycrate")
+    );
+    assert!(rs
+        .data
+        .warnings
+        .iter()
+        .any(|w| w.contains("edges plugin warning")));
+
+    // Go file test command
+    let go = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "internal/pkg/foo.go".into(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(600),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect go");
+    assert_eq!(
+        go.data.test_command.as_deref(),
+        Some("go test ./internal/pkg")
+    );
+
+    // Missing target -> E_NOT_FOUND
+    let nf = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "does/not/exist.rs".into(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(nf.aira_code(), codes::E_NOT_FOUND);
+}
+
+#[test]
+fn docs_retired_section_utf8_truncation_and_incomplete_search_unevaluated() {
+    let wt = TempGitWorktree::new("docs-edge");
+    wt.write_file(
+        "docs/retired/legacy.md",
+        "# §1.0 Legacy Guide\nαβγδεζηθικλμνξοπρστυφχψω — very long UTF-8 body repeated "
+            .repeat(10)
+            .as_str(),
+    );
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema":2,"store":{"format":"entry-v1","dir":".aira/entries","classes":[]}}"#,
+    );
+    wt.write_file(
+        ".aira/entries/VR-500.md",
+        "title: Disk Entry\nstatus: dropped\n\nBody text.\n",
+    );
+    wt.commit_all("docs edge");
+
+    let ready_store = MockIndexStore::ready();
+    let scope = wt.scope();
+
+    // Reading retired section with tight budget truncates UTF-8 safely & warns retired
+    let sec = handle_docs(
+        &ready_store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Section,
+            path: Some("docs/retired/legacy.md".into()),
+            section: Some("§1.0".into()),
+            ids: None,
+            query: None,
+            budget_tokens: Some(12),
+            scope_dir: None,
+        },
+    )
+    .expect("retired section");
+    assert!(sec.truncated);
+    assert!(sec.data.slices[0].truncated);
+    assert!(sec.data.sections[0].retired);
+    assert!(!sec.data.retired_warnings.is_empty());
+
+    // Ledger disk fallback detects built-in dead status `dropped`
+    let led = handle_docs(
+        &ready_store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Ledger,
+            path: None,
+            section: None,
+            ids: Some(vec!["VR-500".into()]),
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("disk fallback ledger");
+    assert!(led.data.ledger_entries[0].record.is_dead);
+    assert!(led
+        .data
+        .retired_warnings
+        .iter()
+        .any(|w| w.contains("VR-500") && w.contains("dropped")));
+
+    // Search with incomplete index -> Unevaluated
+    let missing_store = MockIndexStore {
+        state: IndexState::missing(),
+        ..MockIndexStore::default()
+    };
+    let err = handle_docs(
+        &missing_store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Search,
+            path: None,
+            section: None,
+            ids: None,
+            query: Some("legacy".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_INDEX_MISSING);
+}
+
+#[test]
+fn impact_edge_cases_docs_only_path_escape_and_unknown_checker() {
+    let wt = TempGitWorktree::new("impact-edge");
+    wt.write_file("docs/guide.md", "# Guide\nhello\n");
+    wt.commit_all("base");
+    wt.write_file("docs/guide.md", "# Guide\nupdated\n");
+
+    let ready_store = MockIndexStore::ready();
+    let scope = wt.scope();
+
+    // Preflight docs_only=true
+    let pf = handle_impact(
+        &ready_store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: None,
+            base: Some("HEAD".into()),
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("docs_only preflight");
+    assert!(pf.data.preflight.unwrap().docs_only);
+
+    // Preflight with incomplete index -> Unevaluated
+    let missing_store = MockIndexStore {
+        state: IndexState::building(None),
+        ..MockIndexStore::default()
+    };
+    let err = handle_impact(
+        &missing_store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec!["docs/guide.md".into()]),
+            base: None,
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_INDEX_BUILDING);
+
+    // Unknown checker -> E_ARGUMENT_INVALID
+    let err = handle_impact(
+        &ready_store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::DiffDiagnostics,
+            targets: Some(vec!["docs/guide.md".into()]),
+            base: None,
+            checkers: Some(vec!["nonexistent_checker".into()]),
+            path: None,
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.aira_code(), codes::E_ARGUMENT_INVALID);
+
+    // Path traversal attempt in query_structured -> E_ARGUMENT_INVALID
+    let err = handle_impact(
+        &ready_store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("../../etc/passwd".into()),
+            selector: Some(".".into()),
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.aira_code(), codes::E_ARGUMENT_INVALID);
+}
