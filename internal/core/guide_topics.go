@@ -32,6 +32,7 @@ var guideTopics = []GuideTopic{
 	{"tickets", "Backlog and release discipline: build only `ready:true` tickets"},
 	{"worktrees", "Worktrees: register when you start, audit before you remove"},
 	{"honesty", "Honesty contract"},
+	{"intel", "Code and repo intelligence (`aira intel` and MCP intel tools)"},
 }
 
 // GuideTopics returns the guide topics in guide order.

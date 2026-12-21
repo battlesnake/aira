@@ -42,7 +42,7 @@ func TestMCPInstructionsAreTheCriticalRulesVerbatim(t *testing.T) {
 		"1. Run memory-heavy commands (builds, tests, data loads) as `aira confine --name <unique> -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `aira confine -- podman run`.",
 		"2. SIGINT or SIGTERM to a job's supervisor kills its whole tree (no graceful shutdown). Name every job and stop it with `aira confine --kill <name>` or the `" + mcpConfineKillTool + "` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.",
 		"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.",
-		"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow the project's rules.",
+		"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow project rules.",
 		"5. `unevaluated` (not established) is not a pass, not zero.",
 		"",
 		"More: `aira skill guide <topic>`. Topics: " + strings.Join(topics, ", ") + ".",

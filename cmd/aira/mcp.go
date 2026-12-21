@@ -32,7 +32,7 @@ var mcpServerInstructions = "AIRA rules for every agent here:\n\n" +
 	"1. Run memory-heavy commands (builds, tests, data loads) as `aira confine --name <unique> -- <cmd>`: it is capped in its own scope (an escaped process is not: heed `" + runner.ConfineWarningPrefix + "`). This MCP server has no tool that launches a confined job. `docker run` containers are never contained (`sh -c`, compose, sudo and global-flag forms get no warning): use `aira confine -- podman run`.\n" +
 	"2. SIGINT or SIGTERM to a job's supervisor kills its whole tree (no graceful shutdown). Name every job and stop it with `aira confine --kill <name>` or the `aira_confine_kill` tool (name, supervisor PID or scope id; ownership-checked, kills only that job's scope), not kill, pkill or killall. Plain kill only for a process not run under aira confine (save its PID at start). Never stop or restart `aira.slice`.\n" +
 	"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.\n" +
-	"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow the project's rules.\n" +
+	"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow project rules.\n" +
 	"5. `unevaluated` (not established) is not a pass, not zero.\n\n" +
 	"More: `aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
 
@@ -71,6 +71,9 @@ type mcpToolBinding struct {
 	// acceptsScopeDir mirrors what the schema advertises: a project-less tool
 	// neither declares nor accepts the per-call scope override (AIRA-82).
 	acceptsScopeDir bool
+	// intelHandler handles the 5 read-only code/repo intelligence tools routed
+	// to the companion `aira-intel` Unix-socket daemon.
+	intelHandler intelMCPHandler
 }
 
 type mcpOperation struct {
@@ -136,6 +139,7 @@ func newMCPServer(provider mcpProvider) *mcpServer {
 		server.tools = append(server.tools, binding.tool)
 		server.byName[name] = binding
 	}
+	registerIntelMCPTools(server)
 	server.toolsJSON, _ = json.Marshal(map[string]any{"tools": server.tools})
 	return server
 }
@@ -402,10 +406,12 @@ func (s *mcpServer) Serve(ctx context.Context, input io.Reader, output, diagnost
 }
 
 type preparedMCPCall struct {
-	id       any
-	respond  bool
-	request  core.Request
-	scopeDir string
+	id           any
+	respond      bool
+	request      core.Request
+	scopeDir     string
+	intelHandler intelMCPHandler
+	intelArgs    map[string]json.RawMessage
 }
 
 func isToolsCallLine(line []byte) bool {
@@ -431,6 +437,23 @@ func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool)
 	if !ok || !binding.tool.Annotations.ReadOnlyHint {
 		return preparedMCPCall{}, false
 	}
+	if binding.intelHandler != nil {
+		schema, ok := binding.tool.InputSchema.(mcpInputSchema)
+		if !ok {
+			return preparedMCPCall{}, false
+		}
+		scopeDir, err := validateIntelMCPArguments(schema, params.Arguments)
+		if err != nil {
+			return preparedMCPCall{}, false
+		}
+		return preparedMCPCall{
+			id:           requestID(request.ID),
+			respond:      hasRequestID(request.ID),
+			scopeDir:     scopeDir,
+			intelHandler: binding.intelHandler,
+			intelArgs:    params.Arguments,
+		}, true
+	}
 	decoded, scopeDir, err := decodeMCPRequest(binding, params.Arguments)
 	if err != nil {
 		return preparedMCPCall{}, false
@@ -444,6 +467,13 @@ func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool)
 }
 
 func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCall) mcpResponse {
+	if call.intelHandler != nil {
+		resp, err := call.intelHandler(ctx, call.intelArgs, call.scopeDir)
+		if err != nil {
+			return protocolResponse(call.id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		return intelMCPResponse(call.id, resp)
+	}
 	if s.dispatch != nil {
 		return toolResponse(call.id, s.dispatch(ctx, call.request, call.scopeDir))
 	}
@@ -515,6 +545,23 @@ func (s *mcpServer) call(ctx context.Context, id any, raw json.RawMessage) mcpRe
 	binding, ok := s.byName[params.Name]
 	if !ok {
 		return protocolResponse(id, -32602, "unknown tool", stableArgumentData("unknown tool"))
+	}
+	if binding.intelHandler != nil {
+		schema, ok := binding.tool.InputSchema.(mcpInputSchema)
+		if !ok {
+			return protocolResponse(id, -32602, "invalid tool schema", stableArgumentData("invalid tool schema"))
+		}
+		scopeDir, err := validateIntelMCPArguments(schema, params.Arguments)
+		if err != nil {
+			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		return s.executePreparedCall(ctx, preparedMCPCall{
+			id:           id,
+			respond:      true,
+			scopeDir:     scopeDir,
+			intelHandler: binding.intelHandler,
+			intelArgs:    params.Arguments,
+		})
 	}
 	request, scopeDir, err := decodeMCPRequest(binding, params.Arguments)
 	if err != nil {

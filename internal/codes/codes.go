@@ -403,6 +403,12 @@ var ExitCodes = map[string]int{
 	"E_ALLOCATION_UNSAFE": 1,
 	"E_LOCK_TIMEOUT":      1,
 	"E_ID_EXISTS":         1,
+	// AIRA Code & Repo Intelligence (`aira` <-> `aira-intel` bridge).
+	// Unreachable or timed-out intel daemon reports unevaluated (exit 3), never a
+	// silent pass; protocol and argument errors exit 2 alongside their daemon/confine peers.
+	"U_INTEL_UNAVAILABLE": 3,
+	"U_INTEL_TIMEOUT":     3,
+	"E_INTEL_PROTOCOL":    2,
 }
 
 // ExitForCode maps a stable code to its documented process exit status. A code

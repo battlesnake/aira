@@ -63,7 +63,7 @@ func (e *helpRequestError) otherArgumentsRefusal(verb string) string {
 // verbsWithoutHelpEntry are the dispatched verbs that have no help-table entry
 // (the spec's list). `aira help <one of these>` must not say the verb is unknown.
 var verbsWithoutHelpEntry = map[string]bool{
-	"skill": true, "top": true, "board": true, "tui": true, "mcp": true, "daemon": true,
+	"skill": true, "top": true, "board": true, "tui": true, "mcp": true, "daemon": true, "intel": true,
 	"version": true, "watch": true, "worker-admit": true, "worker-admit-broker": true, "confine-report": true, "drain-hold": true,
 }
 
@@ -155,7 +155,7 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // confineManagementFlags are the `confine` options that make a request a
 // management request (list/kill/front/resize/status/budget/dump) rather than a launch.
-var confineManagementFlags = map[string]bool{"--list": true, "--kill": true, "--front": true, "--resize": true, "--status": true, "--budget": true, "--stats": true, "--dump": true}
+var confineManagementFlags = map[string]bool{"--list": true, "--kill": true, "--front": true, "--resize": true, "--status": true, "--wait": true, "--budget": true, "--stats": true, "--dump": true}
 
 // isConfineLaunch reports whether argv (verb first) is a request to LAUNCH a
 // confine job: the verb is exactly `confine` (the hyphenated confine-* verbs are

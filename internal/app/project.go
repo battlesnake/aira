@@ -30,6 +30,7 @@ type Config struct {
 	Lease   LeaseConfig              `json:"lease"`
 	Run     json.RawMessage          `json:"run,omitempty"`
 	Git     GitConfig                `json:"git,omitempty"`
+	Intel   *IntelConfig             `json:"intel,omitempty"`
 }
 
 // schema2ConfigError tags any config read or validation error originating from
@@ -590,6 +591,7 @@ type configSchema1Wire struct {
 	Lease   LeaseConfig     `json:"lease"`
 	Run     json.RawMessage `json:"run,omitempty"`
 	Git     GitConfig       `json:"git,omitempty"`
+	Intel   *IntelConfig    `json:"intel,omitempty"`
 }
 
 // inspectDeclaredSchema extracts top-level "schema" from the single-decoded
@@ -686,6 +688,7 @@ func readConfig(path string) (Config, error) {
 			"lease":   true,
 			"run":     true,
 			"git":     true,
+			"intel":   true,
 		}); err != nil {
 			return Config{}, wrapErr(err)
 		}
@@ -717,6 +720,7 @@ func readConfig(path string) (Config, error) {
 			Lease:   wire.Lease,
 			Run:     wire.Run,
 			Git:     wire.Git,
+			Intel:   wire.Intel,
 		}
 	} else {
 		if err := dec.Decode(&config); err != nil {
@@ -911,6 +915,11 @@ func validateSchema2RawTop(top map[string]json.RawMessage) error {
 			}
 		}
 	}
+	if intelRaw, ok := top["intel"]; ok {
+		if err := validateIntelRaw(intelRaw); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -939,6 +948,7 @@ func rejectNonCanonicalSchema1TopFields(data []byte) error {
 		"lease":   true,
 		"run":     true,
 		"git":     true,
+		"intel":   true,
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -1067,6 +1077,9 @@ func validateSchema1Config(config Config) error {
 			}
 		}
 	}
+	if err := validateIntelConfig(config.Intel); err != nil {
+		return err
+	}
 	return validateLeaseAndGitConfig(config, false)
 }
 
@@ -1121,6 +1134,9 @@ func validateSchema2Config(config Config) error {
 				return fmt.Errorf("E_CONFIG_INVALID: project.id_prefix %q must not equal declared store prefix %q", idp, prefix)
 			}
 		}
+	}
+	if err := validateIntelConfig(config.Intel); err != nil {
+		return err
 	}
 	return validateLeaseAndGitConfig(config, true)
 }

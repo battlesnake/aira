@@ -195,6 +195,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		return render(response, renderJSON, stdout, stderr)
 	}
 	verb := strings.ToLower(args[0])
+	if verb == "intel" {
+		return runIntelCommand(context.Background(), args[1:], scopeDirOption, renderJSON, stdout, stderr)
+	}
 	// AIRA-176. `aira worktree <subverb>` is spelled as one canonical verb
 	// (`worktree-register` / `worktree-audit`) everywhere below it, exactly as
 	// `confine --list` is spelled `confine-list`. The rewrite happens here, before
@@ -340,15 +343,19 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		// survivability verb depend on the component most likely to have been
 		// restarted during exactly the long pause it exists to survive.
 		status := options["status"] == "true"
+		waitSelector := options["wait"]
 		// AIRA (admission-counter rebuild) S18.
 		dumpPath := options["dump"]
-		management := options["list"] == "true" || options["kill"] != "" || options["front"] != "" || options["resize"] != "" || status || options["budget"] == "true" || options["stats"] == "true" || dumpPath != ""
+		management := options["list"] == "true" || options["kill"] != "" || options["front"] != "" || options["resize"] != "" || status || waitSelector != "" || options["budget"] == "true" || options["stats"] == "true" || dumpPath != ""
 		if jsonOutput && !management {
 			response := core.Response{Code: "E_CONFINE_ARGUMENT_INVALID", Error: "E_CONFINE_ARGUMENT_INVALID: option --json is not valid for confine", Exit: codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")}
 			return renderConfineRefusal(args, response, true, stdout, stderr)
 		}
 		if status {
 			return runConfineStatusCommand(context.Background(), options, renderJSON, stdout, stderr)
+		}
+		if waitSelector != "" {
+			return runConfineWaitCommand(context.Background(), options, renderJSON, stdout, stderr, injected)
 		}
 		// --dump writes a LOCAL FILE (the caller's own filesystem), which is not
 		// something the generic render()-based runConfineManagementCommand does
@@ -1509,7 +1516,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s does not take a value", name)
 			}
 			options[name] = "true"
-		case "list", "steal", "budget", "stats", "all":
+		case "list", "steal", "budget", "stats", "all", "diagnose":
 			if hasInline {
 				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s does not take a value", name)
 			}
@@ -1536,7 +1543,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 		// reserve), which is otherwise a launch option.
 		// AIRA-336 adds --budget's selection: --limit, --direction and --grep.
 		// AIRA-383 adds --stats's filters: --repo, --session, --command, --ticket, --since, --by.
-		case "kill", "front", "resize", "memory-reserve", "slice", "owner", "dump", "limit", "direction", "grep",
+		case "kill", "front", "resize", "wait", "timeout", "memory-reserve", "slice", "owner", "dump", "limit", "direction", "grep",
 			"repo", "session", "command", "ticket", "since", "by":
 			value := inline
 			if !hasInline {
@@ -1568,11 +1575,12 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 	front := options["front"] != ""
 	resize := options["resize"] != ""
 	status := options["status"] == "true"
+	wait := options["wait"] != ""
 	budget := options["budget"] == "true"
 	stats := options["stats"] == "true"
 	dump := options["dump"] != ""
 	selected := 0
-	for _, chosen := range []bool{list, kill, front, resize, status, budget, stats, dump} {
+	for _, chosen := range []bool{list, kill, front, resize, status, wait, budget, stats, dump} {
 		if chosen {
 			selected++
 		}
@@ -1580,14 +1588,28 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 	if _, present := options["memory-reserve"]; present && !resize {
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --memory-reserve is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --memory-reserve 4G -- <cmd>; in confine management it is valid only with --resize <selector>")
 	}
+	if _, present := options["timeout"]; present && !wait {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --timeout is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --timeout 5m -- <cmd>; in confine management it is valid only with --wait <selector>")
+	}
 	if _, present := options["ticket"]; present && !stats && selected == 0 {
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --ticket is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --ticket AIRA-1 -- <cmd>; in confine management it is valid only with --stats")
 	}
 	if selected == 0 {
-		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine requires either a management flag (--list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector> --memory-reserve SZ, or --status [<selector>]) or a launch target after the -- delimiter (e.g. aira confine --memory-reserve 4G -- make test); run 'aira confine --help' for the full option list")
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine requires either a management flag (--list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector> --memory-reserve SZ, --status [<selector>], or --wait <selector>) or a launch target after the -- delimiter (e.g. aira confine --memory-reserve 4G -- make test); run 'aira confine --help' for the full option list")
 	}
 	if selected != 1 {
-		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine management requires exactly one of --list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector>, or --status [<selector>]")
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine management requires exactly one of --list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector>, --status [<selector>], or --wait <selector>")
+	}
+	if options["diagnose"] == "true" && !wait {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --diagnose is valid only with --wait")
+	}
+	if wait {
+		if options["slice"] != "" {
+			return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --slice is not valid with --wait: a confine wait is keyed by owner and scope selector, not by slice")
+		}
+		if _, err := runner.ParseConfineWaitTimeout(options["timeout"]); err != nil {
+			return nil, nil, err
+		}
 	}
 	if _, present := options["limit"]; present && !budget && !stats {
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --limit is valid only with --budget or --stats")

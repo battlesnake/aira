@@ -43,7 +43,7 @@ func TestMCPToolListIsGeneratedAndStable(t *testing.T) {
 	for _, tool := range result.Tools {
 		got = append(got, tool.Name)
 	}
-	want := []string{"aira_check", "aira_claim", "aira_confine_budget", "aira_confine_front", "aira_confine_input", "aira_confine_kill", "aira_confine_list", "aira_confine_log", "aira_confine_resize", "aira_confine_stats", "aira_count", "aira_create", "aira_eject", "aira_finding", "aira_get", "aira_git", "aira_grep", "aira_heartbeat", "aira_id", "aira_import", "aira_init", "aira_insights", "aira_intent_retire", "aira_lease", "aira_link", "aira_list", "aira_quota", "aira_rant", "aira_ready", "aira_reconcile", "aira_release", "aira_requirement", "aira_review", "aira_spend", "aira_test_report", "aira_touch", "aira_transition", "aira_worktree_audit", "aira_worktree_register"}
+	want := []string{"aira_check", "aira_claim", "aira_confine_budget", "aira_confine_front", "aira_confine_input", "aira_confine_kill", "aira_confine_list", "aira_confine_log", "aira_confine_resize", "aira_confine_stats", "aira_count", "aira_create", "aira_diagnose", "aira_docs", "aira_eject", "aira_finding", "aira_get", "aira_git", "aira_grep", "aira_heartbeat", "aira_id", "aira_impact", "aira_import", "aira_init", "aira_insights", "aira_inspect", "aira_intent_retire", "aira_lease", "aira_link", "aira_list", "aira_quota", "aira_rant", "aira_ready", "aira_reconcile", "aira_release", "aira_requirement", "aira_review", "aira_scout", "aira_spend", "aira_test_report", "aira_touch", "aira_transition", "aira_worktree_audit", "aira_worktree_register"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("tools=%v, want=%v", got, want)
 	}

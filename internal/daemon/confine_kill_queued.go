@@ -132,6 +132,7 @@ func (s *Server) cancelQueuedConfine(path, selector, callerOwner string, steal b
 	queue.mu.Unlock()
 	s.admitRegistryMu.Unlock()
 	if handled && err == nil {
+		s.notifyScopeCancelled(result.ScopeID)
 		queue.signal()
 	}
 	return result, handled, err
