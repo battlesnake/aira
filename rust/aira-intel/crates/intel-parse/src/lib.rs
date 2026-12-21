@@ -1,7 +1,21 @@
-//! Source language, Markdown, and SCIP parsing interfaces (Wave 1 `ws2` implements backends).
+//! Source language, Markdown, and SCIP parsing interfaces and native backends.
+
+pub mod citations;
+pub mod markdown;
+pub mod registry;
+pub mod scip;
+pub mod treesitter;
 
 use intel_proto::{CitationSite, DocSection, EdgeRecord, SymbolRecord};
 use thiserror::Error;
+
+pub use citations::CitationExtractor;
+pub use markdown::{
+    github_slug, resolve_doc_metadata, simple_glob_match, DefaultMarkdownExtractor,
+};
+pub use registry::ParserRegistry;
+pub use scip::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role, DefaultScipIngester};
+pub use treesitter::{SupportedLanguage, TreeSitterExtractor};
 
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -60,7 +74,7 @@ pub trait ScipIngester: Send + Sync {
     fn ingest_scip(&self, bytes: &[u8]) -> Result<ScipBatch, ParseError>;
 }
 
-/// Placeholder parser stub used before Wave 1 backend registration.
+/// Placeholder parser stub preserved for backward compatibility.
 #[derive(Debug, Default)]
 pub struct StubParser;
 
