@@ -8,4 +8,14 @@ publish.workspace = true
 
 [dependencies]
 intel-proto.workspace = true
+prost = "0.14"
+regex.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tree-sitter = "0.25"
+tree-sitter-c = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"

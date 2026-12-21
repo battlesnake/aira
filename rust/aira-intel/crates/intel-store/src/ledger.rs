@@ -1,0 +1,232 @@
+//! `.aira/config` loader and `entry-v1` / schema-1 ledger file parser.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use intel_proto::{redact_secrets_str, AiraConfigSubset, LedgerRecord};
+use regex::Regex;
+use serde_json::Value;
+
+static ENTRY_FILENAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Z]{2,}-[1-9][0-9]*[a-z]?)\.md$").expect("valid entry re"));
+
+static BOLD_TITLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*").expect("valid bold title re"));
+
+/// Loads `.aira/config` from `worktree_dir` if present; otherwise returns default config.
+pub fn load_aira_config(worktree_dir: &Path) -> AiraConfigSubset {
+    let cfg_path = worktree_dir.join(".aira").join("config");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return AiraConfigSubset::default();
+    };
+    serde_json::from_str::<AiraConfigSubset>(&raw).unwrap_or_default()
+}
+
+/// Returns true if `rel_path` belongs to either the configured `entry-v1` store
+/// directory or legacy schema-1 `.aira/tickets/`.
+pub fn is_ledger_path(rel_path: &str, cfg: &AiraConfigSubset) -> bool {
+    let norm = rel_path.trim_start_matches("./");
+    if let Some(ref store) = cfg.store {
+        if store.format == "entry-v1" && !store.dir.is_empty() {
+            let prefix = format!("{}/", store.dir.trim_matches('/'));
+            if let Some(file_name) = norm.strip_prefix(&prefix) {
+                if !file_name.contains('/') && ENTRY_FILENAME_RE.is_match(file_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(file_name) = norm.strip_prefix(".aira/tickets/") {
+        if !file_name.contains('/') && ENTRY_FILENAME_RE.is_match(file_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses an `entry-v1` (YAML-style front-matter) or schema-1 ticket (JSON
+/// front-matter) file into a [`LedgerRecord`].
+pub fn parse_ledger_file(
+    rel_path: &str,
+    content: &str,
+    cfg: &AiraConfigSubset,
+) -> Option<LedgerRecord> {
+    let file_name = Path::new(rel_path).file_name()?.to_str()?;
+    let caps = ENTRY_FILENAME_RE.captures(file_name)?;
+    let file_id = caps.get(1)?.as_str().to_string();
+
+    let (front, body) = split_front_matter(content)?;
+    let trimmed_front = front.trim();
+
+    if trimmed_front.starts_with('{') {
+        parse_schema1_ticket(rel_path, &file_id, trimmed_front, body)
+    } else {
+        parse_entry_v1(rel_path, &file_id, front, body, cfg)
+    }
+}
+
+fn split_front_matter(content: &str) -> Option<(&str, &str)> {
+    let rest = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let clean = line.trim_end_matches(['\r', '\n']);
+        if clean == "---" {
+            let front = &rest[..offset];
+            let body = &rest[offset + line.len()..];
+            return Some((front, body));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn parse_entry_v1(
+    rel_path: &str,
+    id: &str,
+    front: &str,
+    body: &str,
+    cfg: &AiraConfigSubset,
+) -> Option<LedgerRecord> {
+    let mut fields: BTreeMap<String, Value> = BTreeMap::new();
+    let mut status = String::new();
+
+    for line in front.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key == "status" {
+            status = val;
+        } else {
+            fields.insert(key, Value::String(val));
+        }
+    }
+
+    let prefix = id.split('-').next().unwrap_or("");
+    let class_cfg = cfg.store.as_ref().and_then(|s| s.class_for_prefix(prefix));
+    let class_name = class_cfg.map(|c| c.name.clone());
+
+    if status.is_empty() {
+        status = class_cfg
+            .and_then(|c| c.default_status.clone())
+            .unwrap_or_else(|| "open".to_string());
+    }
+
+    let is_dead = class_cfg
+        .map(|c| c.is_dead_status(&status))
+        .unwrap_or_else(|| is_default_dead_status(&status));
+
+    let title = derive_entry_title(body);
+    let body_excerpt = make_body_excerpt(body);
+
+    Some(LedgerRecord {
+        id: id.to_string(),
+        class: class_name,
+        status,
+        is_dead,
+        title,
+        file: rel_path.to_string(),
+        fields,
+        body_excerpt,
+    })
+}
+
+fn parse_schema1_ticket(
+    rel_path: &str,
+    file_id: &str,
+    json_front: &str,
+    body: &str,
+) -> Option<LedgerRecord> {
+    let Value::Object(mut map) = serde_json::from_str::<Value>(json_front).ok()? else {
+        return None;
+    };
+    let id = map
+        .remove("id")
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| file_id.to_string());
+    let title = map
+        .remove("title")
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| derive_entry_title(body));
+    let status = map
+        .remove("status")
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| "open".to_string());
+    let class = map
+        .remove("kind")
+        .and_then(|v| v.as_str().map(ToString::to_string));
+    let is_dead = is_default_dead_status(&status);
+
+    let mut fields = BTreeMap::new();
+    for (k, v) in map {
+        fields.insert(k, v);
+    }
+
+    Some(LedgerRecord {
+        id,
+        class,
+        status,
+        is_dead,
+        title,
+        file: rel_path.to_string(),
+        fields,
+        body_excerpt: make_body_excerpt(body),
+    })
+}
+
+fn is_default_dead_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "superseded" | "dropped" | "retired" | "wontfix" | "done" | "closed"
+    )
+}
+
+/// Mirrors Go `domain.DeriveEntryTitle`: bold span in first paragraph, else first sentence.
+fn derive_entry_title(body: &str) -> String {
+    let para = body.split("\n\n").next().unwrap_or(body).trim();
+    let title = if let Some(caps) = BOLD_TITLE_RE.captures(para) {
+        caps.get(1).map(|m| m.as_str()).unwrap_or(para).to_string()
+    } else {
+        let bytes = para.as_bytes();
+        let mut end = para.len();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if matches!(bytes[i], b'.' | b'!' | b'?')
+                && matches!(bytes[i + 1], b' ' | b'\t' | b'\n')
+            {
+                end = i + 1;
+                break;
+            }
+        }
+        para[..end].to_string()
+    };
+
+    if title.chars().count() > 200 {
+        let truncated: String = title.chars().take(199).collect();
+        format!("{truncated}…")
+    } else {
+        title
+    }
+}
+
+fn make_body_excerpt(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = redact_secrets_str(trimmed);
+    if redacted.chars().count() > 400 {
+        let cut: String = redacted.chars().take(399).collect();
+        Some(format!("{cut}…"))
+    } else {
+        Some(redacted)
+    }
+}

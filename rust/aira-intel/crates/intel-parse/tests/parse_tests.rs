@@ -1,0 +1,752 @@
+use intel_parse::{
+    github_slug, resolve_doc_metadata, scip_proto, symbol_info_kind, symbol_role,
+    DefaultMarkdownExtractor, DefaultScipIngester, MarkdownExtractor, ParseError, ParserRegistry,
+    ScipIngester,
+};
+use intel_proto::{
+    edge_kind, CitationsConfig, DocWeightRule, DocsConfig, EdgeConfidence, IntelConfig, SymbolKind,
+};
+use prost::Message;
+
+#[test]
+fn python_extracts_symbols_edges_decorators_tests_and_citations() {
+    let src = r#"import os
+from pkg.core import helper as h
+
+MAX_RETRIES = 3
+
+# covers: AIRA-101, AIRA-102
+class Worker(BaseWorker, Mixin):
+    @classmethod
+    def create(cls):
+        return h()
+
+    def run(self, x):
+        # verifies: AIRA-205
+        return self.create()
+
+@pytest.mark.slow
+def test_worker_runs():
+    w = Worker()
+    w.run(1)
+"#;
+    let reg = ParserRegistry::new();
+    let parsed = reg
+        .parse_file("services/a/worker.py", src, Some("abc123"))
+        .unwrap();
+
+    assert_eq!(parsed.language, "python");
+    assert_eq!(parsed.blob_sha.as_deref(), Some("abc123"));
+
+    let const_sym = parsed
+        .symbols
+        .iter()
+        .find(|s| s.name == "MAX_RETRIES")
+        .unwrap();
+    assert_eq!(const_sym.kind, SymbolKind::Const);
+    assert_eq!(const_sym.start_line, 4);
+
+    let cls = parsed.symbols.iter().find(|s| s.name == "Worker").unwrap();
+    assert_eq!(cls.kind, SymbolKind::Class);
+    assert_eq!(cls.start_line, 7);
+    assert_eq!(cls.end_line, 14);
+    assert!(!cls.is_test);
+
+    let create = parsed
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "Worker.create")
+        .unwrap();
+    assert_eq!(create.kind, SymbolKind::Method);
+    assert_eq!(create.parent_symbol.as_deref(), Some("Worker"));
+    assert_eq!(create.start_line, 8);
+    assert!(create
+        .signature
+        .as_deref()
+        .unwrap()
+        .contains("@classmethod"));
+
+    let run = parsed
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "Worker.run")
+        .unwrap();
+    assert_eq!(run.start_line, 12);
+    assert_eq!(run.end_line, 14);
+
+    let test_fn = parsed
+        .symbols
+        .iter()
+        .find(|s| s.name == "test_worker_runs")
+        .unwrap();
+    assert_eq!(test_fn.kind, SymbolKind::Function);
+    assert!(test_fn.is_test);
+    assert_eq!(test_fn.start_line, 16);
+
+    // Imports
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "os"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "pkg.core.helper"));
+
+    // Inheritance
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::INHERITS && e.src == cls.id && e.dst == "BaseWorker"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::INHERITS && e.src == cls.id && e.dst == "Mixin"));
+
+    // Calls
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.src == create.id && e.dst == "h"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.src == run.id && e.dst == "self.create"));
+
+    // Citations
+    assert_eq!(parsed.citations.len(), 3);
+    assert!(parsed.citations.iter().any(|c| c.ledger_id == "AIRA-101"
+        && c.kind == "covers"
+        && c.symbol.as_deref() == Some("Worker")));
+    assert!(parsed
+        .citations
+        .iter()
+        .any(|c| c.ledger_id == "AIRA-102" && c.kind == "covers"));
+    assert!(parsed.citations.iter().any(|c| c.ledger_id == "AIRA-205"
+        && c.kind == "verifies"
+        && c.symbol.as_deref() == Some("Worker.run")));
+}
+
+#[test]
+fn js_and_typescript_extract_symbols_and_edges() {
+    let ts_src = r#"import { Engine } from "./engine";
+const legacy = require("legacy-lib");
+
+export const MAX_ITEMS = 10;
+
+export interface Runner extends BaseRunner {
+    run(): void;
+}
+
+export enum Mode {
+    Fast,
+    Safe,
+}
+
+export type JobId = string;
+
+export class TaskRunner extends AbstractRunner implements Runner {
+    run(): void {
+        helperCall();
+    }
+}
+
+export const launch = (id: JobId) => {
+    const r = new TaskRunner();
+    r.run();
+};
+"#;
+    let reg = ParserRegistry::new();
+    let parsed = reg.parse_file("web/src/runner.ts", ts_src, None).unwrap();
+    assert_eq!(parsed.language, "typescript");
+
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "MAX_ITEMS" && s.kind == SymbolKind::Const));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Runner" && s.kind == SymbolKind::Interface));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Mode" && s.kind == SymbolKind::Enum));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "JobId" && s.kind == SymbolKind::TypeAlias));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "TaskRunner" && s.kind == SymbolKind::Class));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.qualified_name == "TaskRunner.run" && s.kind == SymbolKind::Method));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "launch" && s.kind == SymbolKind::Function));
+
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "./engine"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "legacy-lib"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::INHERITS && e.dst == "AbstractRunner"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPLEMENTS && e.dst == "Runner"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.dst == "helperCall"));
+
+    // JS file with test path
+    let js_src = "function compute(x) { return helper(x); }\n";
+    let js_parsed = reg
+        .parse_file("web/src/compute.test.js", js_src, None)
+        .unwrap();
+    assert_eq!(js_parsed.language, "javascript");
+    let compute = js_parsed
+        .symbols
+        .iter()
+        .find(|s| s.name == "compute")
+        .unwrap();
+    assert!(compute.is_test);
+    assert!(js_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.dst == "helper"));
+}
+
+#[test]
+fn rust_extracts_structs_traits_impls_attrs_and_tests() {
+    let rs_src = r#"use std::collections::HashMap;
+
+pub const DEFAULT_CAP: usize = 64;
+
+pub trait Store {
+    fn get(&self, key: &str) -> Option<String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct MemStore {
+    data: HashMap<String, String>,
+}
+
+pub enum StoreMode {
+    Read,
+    Write,
+}
+
+impl Store for MemStore {
+    fn get(&self, key: &str) -> Option<String> {
+        self.data.get(key).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mem_store() {
+        let _ = DEFAULT_CAP;
+        assert_eq!(1, 1);
+    }
+}
+"#;
+    let reg = ParserRegistry::new();
+    let parsed = reg.parse_file("src/mem.rs", rs_src, None).unwrap();
+    assert_eq!(parsed.language, "rust");
+
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "DEFAULT_CAP" && s.kind == SymbolKind::Const));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Store" && s.kind == SymbolKind::Trait));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "MemStore" && s.kind == SymbolKind::Struct));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "StoreMode" && s.kind == SymbolKind::Enum));
+    assert!(parsed
+        .symbols
+        .iter()
+        .any(|s| s.qualified_name == "MemStore::get" && s.kind == SymbolKind::Method));
+
+    let test_fn = parsed
+        .symbols
+        .iter()
+        .find(|s| s.name == "test_mem_store")
+        .unwrap();
+    assert!(test_fn.is_test);
+
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst.contains("HashMap")));
+    assert!(parsed.edges.iter().any(|e| e.kind == edge_kind::IMPLEMENTS
+        && e.src == "src/mem.rs::MemStore"
+        && e.dst == "Store"));
+    assert!(parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPLEMENTS && e.dst == "Debug"));
+}
+
+#[test]
+fn go_and_c_extract_symbols_and_edges() {
+    let go_src = r#"package demo
+
+import (
+	"fmt"
+	"strings"
+)
+
+const MaxSize = 128
+
+type Runner interface {
+	Run() error
+}
+
+type Service struct {
+	Name string
+}
+
+// covers: AIRA-392
+func (s *Service) Start() {
+	fmt.Println(strings.ToUpper(s.Name))
+}
+
+func TestServiceStart() {
+	s := &Service{}
+	s.Start()
+}
+"#;
+    let reg = ParserRegistry::new();
+    let go_parsed = reg.parse_file("pkg/service.go", go_src, None).unwrap();
+    assert_eq!(go_parsed.language, "go");
+    assert!(go_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "MaxSize" && s.kind == SymbolKind::Const));
+    assert!(go_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Runner" && s.kind == SymbolKind::Interface));
+    assert!(go_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Service" && s.kind == SymbolKind::Struct));
+    let start_m = go_parsed
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "Service.Start")
+        .unwrap();
+    assert_eq!(start_m.kind, SymbolKind::Method);
+    assert_eq!(start_m.parent_symbol.as_deref(), Some("Service"));
+    let test_fn = go_parsed
+        .symbols
+        .iter()
+        .find(|s| s.name == "TestServiceStart")
+        .unwrap();
+    assert!(test_fn.is_test);
+    assert!(go_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "fmt"));
+    assert!(go_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.dst == "fmt.Println"));
+    assert!(go_parsed
+        .citations
+        .iter()
+        .any(|c| c.ledger_id == "AIRA-392" && c.symbol.as_deref() == Some("Service.Start")));
+
+    let c_src = r#"#include <stdio.h>
+#include "local.h"
+
+#define BUF_LEN 256
+#define SQR(x) ((x) * (x))
+
+struct Node {
+    int val;
+};
+
+enum Color { RED, BLUE };
+
+typedef unsigned long u64_t;
+
+int compute_sum(int a, int b) {
+    printf("%d\n", a + b);
+    return a + b;
+}
+"#;
+    let c_parsed = reg.parse_file("native/calc.c", c_src, None).unwrap();
+    assert_eq!(c_parsed.language, "c");
+    assert!(c_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "BUF_LEN" && s.kind == SymbolKind::Const));
+    assert!(c_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "SQR" && s.kind == SymbolKind::Macro));
+    assert!(c_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Node" && s.kind == SymbolKind::Struct));
+    assert!(c_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Color" && s.kind == SymbolKind::Enum));
+    assert!(c_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "u64_t" && s.kind == SymbolKind::TypeAlias));
+    assert!(c_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "compute_sum" && s.kind == SymbolKind::Function));
+    assert!(c_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "stdio.h"));
+    assert!(c_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.dst == "local.h"));
+    assert!(c_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.dst == "printf"));
+}
+
+#[test]
+fn registry_respects_config_languages_and_custom_citations() {
+    let cfg = IntelConfig {
+        languages: vec!["python".to_string()],
+        citations: CitationsConfig {
+            covers_regex: Some(r"REQ:\s*([A-Z]+-\d+)".to_string()),
+            verifies_regex: None,
+        },
+        ..Default::default()
+    };
+    let reg = ParserRegistry::from_config(&cfg).unwrap();
+    assert!(reg.supports_path("a.py"));
+    assert!(!reg.supports_path("a.rs"));
+    assert!(matches!(
+        reg.parse_file("a.rs", "fn main() {}", None),
+        Err(ParseError::UnsupportedLanguage(_))
+    ));
+
+    let parsed = reg
+        .parse_file("a.py", "# REQ: VR-42\ndef run():\n    pass\n", None)
+        .unwrap();
+    assert_eq!(parsed.citations.len(), 1);
+    assert_eq!(parsed.citations[0].ledger_id, "VR-42");
+    assert_eq!(parsed.citations[0].symbol.as_deref(), Some("run"));
+}
+
+#[test]
+fn markdown_extracts_heading_tree_slugs_dedup_fences_and_weights() {
+    let md = r#"# Architecture Guide
+
+Intro text.
+
+## §1.1 Overview
+
+```markdown
+# Not A Heading Inside Code Fence
+## Also Ignored
+```
+
+## Overview
+
+Second overview details.
+
+### Overview
+
+Third overview details.
+
+## 2.3 Protocol Details
+
+Some content about protocol.
+"#;
+    let extractor = DefaultMarkdownExtractor;
+    let docs_cfg = DocsConfig {
+        weights: vec![
+            DocWeightRule {
+                glob: "docs/architecture/**".to_string(),
+                weight: 100,
+                retired: false,
+            },
+            DocWeightRule {
+                glob: "docs/retired/**".to_string(),
+                weight: 5,
+                retired: true,
+            },
+        ],
+        index_files: vec![],
+    };
+
+    let (weight, retired) = resolve_doc_metadata("docs/architecture/guide.md", &docs_cfg);
+    assert_eq!(weight, 100);
+    assert!(!retired);
+
+    let (ret_weight, ret_flag) = resolve_doc_metadata("docs/retired/old.md", &docs_cfg);
+    assert_eq!(ret_weight, 5);
+    assert!(ret_flag);
+
+    let sections = extractor
+        .parse_markdown(
+            "docs/architecture/guide.md",
+            md,
+            weight,
+            retired,
+            Some("sha1"),
+        )
+        .unwrap();
+
+    // Fenced headings must be ignored -> exactly 5 real headings.
+    assert_eq!(sections.len(), 5);
+
+    assert_eq!(sections[0].heading, "Architecture Guide");
+    assert_eq!(sections[0].level, 1);
+    assert_eq!(sections[0].slug, "architecture-guide");
+    assert_eq!(sections[0].start_line, 1);
+    assert_eq!(sections[0].end_line, 22);
+    assert!(sections[0].token_estimate > 0);
+
+    assert_eq!(sections[1].heading, "§1.1 Overview");
+    assert_eq!(sections[1].section_num.as_deref(), Some("§1.1"));
+    assert_eq!(sections[1].start_line, 5);
+    assert_eq!(sections[1].end_line, 11);
+
+    // Duplicate heading slugs get -1, -2
+    assert_eq!(sections[2].heading, "Overview");
+    assert_eq!(sections[2].slug, "overview");
+    assert_eq!(sections[2].start_line, 12);
+    assert_eq!(sections[2].end_line, 19);
+
+    assert_eq!(sections[3].heading, "Overview");
+    assert_eq!(sections[3].slug, "overview-1");
+    assert_eq!(sections[3].start_line, 16);
+    assert_eq!(sections[3].end_line, 19);
+
+    assert_eq!(sections[4].heading, "2.3 Protocol Details");
+    assert_eq!(sections[4].section_num.as_deref(), Some("§2.3"));
+    assert_eq!(sections[4].start_line, 20);
+    assert_eq!(sections[4].end_line, 22);
+
+    assert_eq!(github_slug("4.1 `aira_inspect`"), "41-aira_inspect");
+}
+
+#[test]
+fn scip_ingester_parses_protobuf_and_upgrades_edges() {
+    let callee_sym = "scip-python python demo 0.1 services/b/handler/handle().".to_string();
+    let caller_sym = "scip-python python demo 0.1 services/a/client/Client#call_b().".to_string();
+    let iface_sym = "scip-python python demo 0.1 services/a/client/BaseClient#".to_string();
+    let class_sym = "scip-python python demo 0.1 services/a/client/Client#".to_string();
+
+    let index = scip_proto::Index {
+        metadata: Some(scip_proto::Metadata {
+            version: 0,
+            tool_info: Some(scip_proto::ToolInfo {
+                name: "scip-python".to_string(),
+                version: "0.6.0".to_string(),
+                arguments: vec![],
+            }),
+            project_root: "file:///repo".to_string(),
+            text_document_encoding: 1,
+        }),
+        documents: vec![
+            scip_proto::Document {
+                language: "python".to_string(),
+                relative_path: "services/b/handler.py".to_string(),
+                occurrences: vec![scip_proto::Occurrence {
+                    range: vec![9, 4, 10], // line 10 (1-based)
+                    symbol: callee_sym.clone(),
+                    symbol_roles: symbol_role::DEFINITION,
+                    override_documentation: vec![],
+                    syntax_kind: 0,
+                    enclosing_range: vec![9, 0, 14, 0],
+                }],
+                symbols: vec![scip_proto::SymbolInformation {
+                    symbol: callee_sym.clone(),
+                    documentation: vec![],
+                    relationships: vec![],
+                    kind: symbol_info_kind::FUNCTION,
+                    display_name: "handle".to_string(),
+                    signature_documentation: None,
+                    enclosing_symbol: String::new(),
+                }],
+            },
+            scip_proto::Document {
+                language: "python".to_string(),
+                relative_path: "services/a/client.py".to_string(),
+                occurrences: vec![
+                    scip_proto::Occurrence {
+                        range: vec![0, 5, 11],
+                        symbol: callee_sym.clone(),
+                        symbol_roles: symbol_role::IMPORT,
+                        override_documentation: vec![],
+                        syntax_kind: 0,
+                        enclosing_range: vec![],
+                    },
+                    scip_proto::Occurrence {
+                        range: vec![4, 6, 12],
+                        symbol: class_sym.clone(),
+                        symbol_roles: symbol_role::DEFINITION,
+                        override_documentation: vec![],
+                        syntax_kind: 0,
+                        enclosing_range: vec![4, 0, 20, 0],
+                    },
+                    scip_proto::Occurrence {
+                        range: vec![7, 8, 14],
+                        symbol: caller_sym.clone(),
+                        symbol_roles: symbol_role::DEFINITION,
+                        override_documentation: vec![],
+                        syntax_kind: 0,
+                        enclosing_range: vec![7, 4, 12, 0],
+                    },
+                    scip_proto::Occurrence {
+                        range: vec![9, 12, 18], // inside call_b() at line 10
+                        symbol: callee_sym.clone(),
+                        symbol_roles: symbol_role::READ_ACCESS,
+                        override_documentation: vec![],
+                        syntax_kind: 0,
+                        enclosing_range: vec![],
+                    },
+                ],
+                symbols: vec![
+                    scip_proto::SymbolInformation {
+                        symbol: class_sym.clone(),
+                        documentation: vec![],
+                        relationships: vec![scip_proto::Relationship {
+                            symbol: iface_sym.clone(),
+                            is_reference: false,
+                            is_implementation: true,
+                            is_type_definition: false,
+                            is_definition: false,
+                        }],
+                        kind: symbol_info_kind::CLASS,
+                        display_name: "Client".to_string(),
+                        signature_documentation: None,
+                        enclosing_symbol: String::new(),
+                    },
+                    scip_proto::SymbolInformation {
+                        symbol: caller_sym.clone(),
+                        documentation: vec![],
+                        relationships: vec![],
+                        kind: symbol_info_kind::METHOD,
+                        display_name: "call_b".to_string(),
+                        signature_documentation: None,
+                        enclosing_symbol: class_sym.clone(),
+                    },
+                ],
+            },
+        ],
+        external_symbols: vec![],
+    };
+
+    let bytes = index.encode_to_vec();
+    let ingester = DefaultScipIngester;
+    let batch = ingester.ingest_scip(&bytes).unwrap();
+
+    assert_eq!(batch.symbols.len(), 3);
+    assert!(batch
+        .symbols
+        .iter()
+        .any(|s| s.id == "services/b/handler.py::handler.handle" && s.start_line == 10));
+
+    // All SCIP edges carry EdgeConfidence::Scip
+    assert!(!batch.edges.is_empty());
+    assert!(batch
+        .edges
+        .iter()
+        .all(|e| e.confidence == EdgeConfidence::Scip));
+
+    // Call edge resolved to target definition ID inside enclosing method
+    assert!(batch.edges.iter().any(|e| {
+        e.kind == edge_kind::CALLS
+            && e.src == "services/a/client.py::Client.call_b"
+            && e.dst == "services/b/handler.py::handler.handle"
+            && e.line == 10
+    }));
+
+    // Import edge
+    assert!(batch
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPORTS && e.file == "services/a/client.py"));
+
+    // Implementation relationship edge
+    assert!(batch
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::IMPLEMENTS && e.dst == iface_sym));
+
+    // Empty / invalid payloads return ParseError::Scip
+    assert!(matches!(
+        ingester.ingest_scip(&[]),
+        Err(ParseError::Scip(_))
+    ));
+    assert!(matches!(
+        ingester.ingest_scip(&[0xff, 0xff, 0xff, 0xff, 0xff]),
+        Err(ParseError::Scip(_))
+    ));
+}
+
+#[test]
+fn markdown_duplicate_slugs_disambiguate_dash_1_and_dash_2() {
+    let md = "# Guide\n\n## Notes\nfirst\n\n## Notes\nsecond\n\n## Notes\nthird\n";
+    let sections = DefaultMarkdownExtractor
+        .parse_markdown("docs/guide.md", md, 50, false, None)
+        .unwrap();
+    let note_slugs: Vec<&str> = sections
+        .iter()
+        .filter(|s| s.heading == "Notes")
+        .map(|s| s.slug.as_str())
+        .collect();
+    assert_eq!(note_slugs, vec!["notes", "notes-1", "notes-2"]);
+}
+
+#[test]
+fn python_async_and_tsx_components_parse_cleanly() {
+    let reg = ParserRegistry::new();
+    let py = "async def fetch_data(url):\n    return await client.get(url)\n";
+    let py_parsed = reg.parse_file("svc/net.py", py, None).unwrap();
+    assert_eq!(py_parsed.symbols.len(), 1);
+    assert_eq!(py_parsed.symbols[0].name, "fetch_data");
+    assert_eq!(py_parsed.symbols[0].kind, SymbolKind::Function);
+    assert!(py_parsed
+        .edges
+        .iter()
+        .any(|e| e.kind == edge_kind::CALLS && e.dst == "client.get"));
+
+    let tsx = "export function Badge({ label }: { label: string }) {\n  return <span>{label}</span>;\n}\n";
+    let tsx_parsed = reg.parse_file("ui/Badge.tsx", tsx, None).unwrap();
+    assert_eq!(tsx_parsed.language, "typescript");
+    assert!(tsx_parsed
+        .symbols
+        .iter()
+        .any(|s| s.name == "Badge" && s.kind == SymbolKind::Function));
+}
