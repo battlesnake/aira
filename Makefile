@@ -5,7 +5,7 @@ GO ?= go
 GO_BIN := $(shell $(GO) env GOROOT 2>/dev/null)/bin
 export PATH := $(GO_BIN):$(HOME)/.local/bin:$(PATH)
 
-.PHONY: fmt fmt-check vet lint build dist test test-store test-docs race cover fuzz tidy ci ci-steps install-hooks claude-mod-check
+.PHONY: fmt fmt-check vet lint build build-aira-bin dist test test-store test-docs race cover fuzz tidy ci ci-steps install-hooks claude-mod-check install-aira install-intel install-intel-service install install-no-intel
 
 # AIRA-205. The file set every gofmt-driving target shares, defined ONCE. It was
 # previously spelled out at three sites, and a nested-worktree exclusion added to
@@ -167,13 +167,65 @@ install-hooks:
 # Companion Rust binary (`aira-intel`). Kept strictly separate from Go `build`,
 # `test`, `dist`, and `ci` so pure-Go targets remain fast and Rust-independent.
 CARGO ?= cargo
+BINDIR ?= $(HOME)/.local/bin
+SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
+AIRA_INSTALL_INTEL ?= 1
 INTEL_MANIFEST := rust/aira-intel/Cargo.toml
 INTEL_DIST_ARCH := $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 
 .PHONY: build-intel test-intel clippy-intel dist-intel
 
+build-aira-bin:
+	@mkdir -p bin
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w" -o bin/aira ./cmd/aira
+
+install-aira: build-aira-bin
+	@mkdir -p $(BINDIR)
+	install -m 0755 bin/aira $(BINDIR)/aira
+
 build-intel:
 	$(CARGO) build --release --manifest-path $(INTEL_MANIFEST) --bin aira-intel
+
+install-intel: build-intel
+	@mkdir -p $(BINDIR)
+	install -m 0755 rust/aira-intel/target/release/aira-intel $(BINDIR)/aira-intel
+
+install-intel-service:
+	@mkdir -p $(SYSTEMD_USER_DIR)
+	@tmp="$(SYSTEMD_USER_DIR)/.aira-intel.service.tmp.$$$$"; \
+	printf '%s\n' \
+		'[Unit]' \
+		'Description=AIRA code and repository intelligence daemon (aira-intel)' \
+		'After=default.target' \
+		'' \
+		'[Service]' \
+		'ExecStart=$(BINDIR)/aira-intel serve' \
+		'Environment=PATH=$(BINDIR):$(HOME)/.cargo/bin:$(GO_BIN):/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+		'MemoryAccounting=yes' \
+		'MemoryMax=2G' \
+		'MemoryHigh=1536M' \
+		'TasksMax=512' \
+		'Restart=always' \
+		'RestartSec=2' \
+		'' \
+		'[Install]' \
+		'WantedBy=default.target' \
+		> "$$tmp" && mv -f "$$tmp" $(SYSTEMD_USER_DIR)/aira-intel.service
+	systemctl --user daemon-reload
+	systemctl --user enable --now aira-intel.service
+	systemctl --user restart aira-intel.service
+
+install-no-intel: install-aira
+	$(BINDIR)/aira install
+
+install: install-aira
+	@if [ "$(AIRA_INSTALL_INTEL)" != "0" ]; then \
+		$(MAKE) install-intel; \
+	fi
+	$(BINDIR)/aira install
+	@if [ "$(AIRA_INSTALL_INTEL)" != "0" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then \
+		$(MAKE) install-intel-service; \
+	fi
 
 test-intel:
 	$(CARGO) test --manifest-path $(INTEL_MANIFEST) --all-targets

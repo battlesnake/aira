@@ -119,6 +119,24 @@ func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
 			t.Fatal("expected non-nil empty IntelConfig")
 		}
 	})
+
+	t.Run("loopback-ipv6-and-localhost-urls-valid", func(t *testing.T) {
+		raw := mutateSchema2JSON(t, func(doc map[string]any) {
+			doc["intel"] = map[string]any{
+				"gpu": map[string]any{
+					"llm_url":   "http://localhost:18421/v1",
+					"embed_url": "http://[::1]:18422/v1",
+				},
+			}
+		})
+		cfg, err := readConfig(writeTempConfig(t, raw))
+		if err != nil {
+			t.Fatalf("valid loopback GPU URLs failed: %v", err)
+		}
+		if cfg.Intel == nil || cfg.Intel.GPU == nil || cfg.Intel.GPU.EmbedURL != "http://[::1]:18422/v1" {
+			t.Fatalf("gpu = %+v", cfg.Intel)
+		}
+	})
 }
 
 func TestIntelConfigStrictValidationAndUnknownFields(t *testing.T) {
@@ -171,6 +189,34 @@ func TestIntelConfigStrictValidationAndUnknownFields(t *testing.T) {
 				doc["intel"] = map[string]any{"gpu": map[string]any{"max_slots": -1}}
 			},
 			want: "intel.gpu.max_slots",
+		},
+		{
+			name: "non-loopback-llm-url-rejected",
+			mutate: func(doc map[string]any) {
+				doc["intel"] = map[string]any{"gpu": map[string]any{"llm_url": "http://192.168.1.10:18421/v1"}}
+			},
+			want: "intel.gpu.llm_url",
+		},
+		{
+			name: "https-loopback-embed-url-rejected",
+			mutate: func(doc map[string]any) {
+				doc["intel"] = map[string]any{"gpu": map[string]any{"embed_url": "https://127.0.0.1:18422/v1"}}
+			},
+			want: "intel.gpu.embed_url",
+		},
+		{
+			name: "userinfo-spoof-llm-url-rejected",
+			mutate: func(doc map[string]any) {
+				doc["intel"] = map[string]any{"gpu": map[string]any{"llm_url": "http://127.0.0.1@evil.example/v1"}}
+			},
+			want: "intel.gpu.llm_url",
+		},
+		{
+			name: "zero-port-embed-url-rejected",
+			mutate: func(doc map[string]any) {
+				doc["intel"] = map[string]any{"gpu": map[string]any{"embed_url": "http://localhost:0/v1"}}
+			},
+			want: "intel.gpu.embed_url",
 		},
 	}
 

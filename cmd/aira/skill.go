@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"aira/internal/core"
+	installpkg "aira/internal/install"
 )
 
 const skillUsage = "usage: aira skill guide [<topic>] | install <dir> [--force]"
@@ -97,6 +98,9 @@ func installSkill(dir string, force bool, stdout, stderr io.Writer) int {
 		if err := os.WriteFile(target.path, target.data, 0o644); err != nil {
 			return skillError(stderr, fmt.Errorf("E_SKILL_INSTALL: cannot write %s: %w", target.path, err))
 		}
+	}
+	if _, err := installpkg.RecordSkillTarget(dir, artifacts.SkillMD); err != nil {
+		_, _ = fmt.Fprintf(stderr, "warning: could not record skill target in installs.json: %v\n", err)
 	}
 	_, _ = fmt.Fprintf(stdout, "SKILL.md: %s\naira.skill.json: %s\nversion: %s\n", targets[0].path, targets[1].path, artifacts.Manifest.Version)
 	return 0

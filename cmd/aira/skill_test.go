@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"aira/internal/core"
+	installpkg "aira/internal/install"
 )
 
 func TestSkillExamplesBuildCLIRequestsForEveryAction(t *testing.T) {
@@ -188,6 +189,8 @@ func mcpProbeValues(action core.SkillAction, cli core.Request) map[string]json.R
 }
 
 func TestSkillFaceInstallGuideAndRefusalRules(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
 	dir := t.TempDir()
 	var guide bytes.Buffer
 	if exit := Run([]string{"skill", "guide"}, &guide, &bytes.Buffer{}); exit != 0 || !strings.Contains(guide.String(), "# AIRA Agent Guide") {
@@ -197,6 +200,11 @@ func TestSkillFaceInstallGuideAndRefusalRules(t *testing.T) {
 	var out, stderr bytes.Buffer
 	if exit := Run([]string{"skill", "install", installDir}, &out, &stderr); exit != 0 {
 		t.Fatalf("install exit=%d stdout=%q stderr=%q", exit, out.String(), stderr.String())
+	}
+	regPath := filepath.Join(xdg, "aira", "installs.json")
+	reg, present, err := installpkg.LoadInstallsRegistry(regPath)
+	if err != nil || !present || len(reg.SkillTargets) != 1 || reg.SkillTargets[0].Dir != filepath.Clean(installDir) {
+		t.Fatalf("expected recorded skill target in %s, got present=%v reg=%+v err=%v", regPath, present, reg, err)
 	}
 	manifest, err := os.ReadFile(filepath.Join(installDir, "aira.skill.json"))
 	if err != nil {
@@ -331,6 +339,7 @@ func TestSkillExamplesReachCoreFromRun(t *testing.T) {
 // "--force" as the directory and create ./--force/. Each case runs in its own
 // temp cwd with a filesystem assertion.
 func TestSkillInstallFlagHandling(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	inTempCWD := func(t *testing.T) string {
 		t.Helper()
 		dir := t.TempDir()

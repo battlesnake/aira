@@ -12,5 +12,74 @@
     "ttl_seconds": 900,
     "heartbeat_seconds": 30
   },
-  "git": {}
+  "git": {},
+  "intel": {
+    "languages": [
+      "go",
+      "rust",
+      "markdown"
+    ],
+    "exclude_globs": [
+      ".claude/**",
+      ".worktrees/**",
+      "rust/aira-intel/target/**",
+      "vendor/**",
+      "dist/**",
+      "bin/**"
+    ],
+    "unit_globs": [
+      {
+        "kind": "cli",
+        "glob": "cmd/aira/**"
+      },
+      {
+        "kind": "pkg",
+        "glob": "internal/*/**"
+      },
+      {
+        "kind": "crate",
+        "glob": "rust/aira-intel/crates/*/**"
+      },
+      {
+        "kind": "bin",
+        "glob": "rust/aira-intel/src/**"
+      }
+    ],
+    "citations": {
+      "covers_regex": "\\bcovers:\\s*([A-Z]+-\\d+(?:\\s*,\\s*[A-Z]+-\\d+)*)",
+      "verifies_regex": "\\bverifies:\\s*([A-Z]+-\\d+(?:\\s*,\\s*[A-Z]+-\\d+)*)"
+    },
+    "docs": {
+      "weights": [
+        {
+          "glob": "CLAUDE.md",
+          "weight": 120
+        },
+        {
+          "glob": "docs/specs/**",
+          "weight": 110
+        },
+        {
+          "glob": "docs/superpowers/specs/**",
+          "weight": 100
+        },
+        {
+          "glob": "docs/dev/**",
+          "weight": 70
+        },
+        {
+          "glob": "docs/plans/**",
+          "weight": 50
+        },
+        {
+          "glob": "docs/superpowers/plans/**",
+          "weight": 40
+        }
+      ],
+      "index_files": [
+        "CLAUDE.md",
+        "docs/backlog.md"
+      ]
+    }
+  }
 }

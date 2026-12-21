@@ -1,12 +1,17 @@
 #!/bin/bash
 
-set -xe
+set -euo pipefail
 
-INSTALL_INTEL="${AIRA_INSTALL_INTEL:-auto}"
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALL_INTEL="${AIRA_INSTALL_INTEL:-1}"
 for arg in "$@"; do
     case "$arg" in
         --with-intel) INSTALL_INTEL="1" ;;
         --no-intel) INSTALL_INTEL="0" ;;
+        -h|--help)
+            echo "usage: $0 [--with-intel|--no-intel]" >&2
+            exit 0
+            ;;
         *)
             echo "usage: $0 [--with-intel|--no-intel]" >&2
             exit 2
@@ -14,21 +19,8 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p ~/.local/bin
-
-go build -o bin/ ./cmd/aira/...
-
-install bin/aira ~/.local/bin/aira
-
-if [ "$INSTALL_INTEL" = "1" ]; then
-    cargo build --release --manifest-path rust/aira-intel/Cargo.toml --bin aira-intel
-    install rust/aira-intel/target/release/aira-intel ~/.local/bin/aira-intel
-elif [ "$INSTALL_INTEL" = "auto" ]; then
-    if [ -x rust/aira-intel/target/release/aira-intel ]; then
-        install rust/aira-intel/target/release/aira-intel ~/.local/bin/aira-intel
-    elif [ -x bin/aira-intel ]; then
-        install bin/aira-intel ~/.local/bin/aira-intel
-    fi
+if [ "$INSTALL_INTEL" = "0" ]; then
+    exec make -C "$REPO_DIR" install-no-intel
 fi
 
-~/.local/bin/aira install
+exec make -C "$REPO_DIR" install AIRA_INSTALL_INTEL=1

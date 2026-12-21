@@ -198,7 +198,7 @@ func TestNoLiveCodeOrDocNamesTheDeletedPrior(t *testing.T) {
 			return nil
 		}
 		if entry.IsDir() {
-			if rel == "dist" || historical(rel+"/") {
+			if rel == "dist" || rel == "bin" || rel == "rust/aira-intel/target" || historical(rel+"/") {
 				return filepath.SkipDir
 			}
 			return nil

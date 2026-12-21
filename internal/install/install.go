@@ -204,6 +204,8 @@ type installOpts struct {
 	// mod is left exactly as it is), claudeModOn (bare flag: install it) or
 	// claudeModOff (=off: remove the files aira wrote).
 	claudeUsageMod string
+	// registerProject records a project root in $XDG_CONFIG_HOME/aira/installs.json.
+	registerProject string
 }
 
 // AIRA-106. An ABSENT daemon-mode option is now the ZERO VALUE all the way from
@@ -405,6 +407,9 @@ func Run(args []string, stdout io.Writer) error {
 	if opts.status {
 		return runStatus(d)
 	}
+	if opts.registerProject != "" {
+		return runRegisterProject(d, opts)
+	}
 	return runInstall(d, opts)
 }
 
@@ -483,7 +488,7 @@ func parseInstallArgs(args []string) (installOpts, error) {
 				return opts, argumentInvalid("--stage must be build or start")
 			}
 			opts.stage = value
-		case "memory-max", "memory-high", "watchdog", "watchdog-interval", "slice-ceiling", "cpu-slots-per-core", "pin-charge", "pin-charge-factor", "small-lane", "small-lane-job-max":
+		case "memory-max", "memory-high", "watchdog", "watchdog-interval", "slice-ceiling", "cpu-slots-per-core", "pin-charge", "pin-charge-factor", "small-lane", "small-lane-job-max", "register-project":
 			if !hasValue {
 				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
 					return opts, argumentInvalid(fmt.Sprintf("option --%s requires a value", name))
@@ -543,6 +548,8 @@ func parseInstallArgs(args []string) (installOpts, error) {
 					return opts, argumentInvalid("--slice-ceiling must be off, observe, or enforce")
 				}
 				opts.sliceCeiling = value
+			case "register-project":
+				opts.registerProject = strings.TrimSpace(value)
 			default:
 				interval, parseErr := time.ParseDuration(value)
 				if parseErr != nil || interval < time.Second || interval >= 30*time.Second {
@@ -576,10 +583,16 @@ func parseInstallArgs(args []string) (installOpts, error) {
 		return opts, argumentInvalid("--ci=auto and --memory-max are mutually exclusive: --ci=auto may resolve to the real-slice install, where --memory-max conflicts with the MemAvailable snapshot; use --ci=shim to declare a ledger budget explicitly")
 	}
 	if opts.status && (opts.memoryMax != "" || opts.memoryHigh != "" || opts.allowOvercommit || opts.dryRun || opts.ci ||
-		opts.ciValue != "" || opts.stage != "" ||
+		opts.ciValue != "" || opts.stage != "" || opts.registerProject != "" ||
 		seen["watchdog"] || seen["watchdog-interval"] || seen["slice-ceiling"] || seen["cpu-slots-per-core"] || seen["claude-usage-mod"] ||
 		seen["pin-charge"] || seen["pin-charge-factor"] || seen["small-lane"] || seen["small-lane-job-max"]) {
 		return opts, argumentInvalid("--status cannot be combined with mutation options")
+	}
+	if opts.registerProject != "" && (opts.memoryMax != "" || opts.memoryHigh != "" || opts.allowOvercommit || opts.ci ||
+		opts.ciValue != "" || opts.stage != "" ||
+		seen["watchdog"] || seen["watchdog-interval"] || seen["slice-ceiling"] || seen["cpu-slots-per-core"] || seen["claude-usage-mod"] ||
+		seen["pin-charge"] || seen["pin-charge-factor"] || seen["small-lane"] || seen["small-lane-job-max"]) {
+		return opts, argumentInvalid("--register-project cannot be combined with slice or daemon install options (only --dry-run is permitted)")
 	}
 	// AIRA-283 (E8). The start stage never rewrites the install-mode record, so a
 	// ratio given there would be silently ignored: refuse it rather than lie.
@@ -1170,7 +1183,7 @@ func runUserInstall(d installDeps, opts installOpts) error {
 		planned, _ := runner.InstallModeRecord{CPUSlotsPerCore: installCPUSlotsPerCore(opts, runner.InstallModePathFor(paths.StateHome))}.EffectiveCPUSlotsPerCore()
 		d.logf("planned: record cpu slots per core %d; restart a present daemon running another ratio", planned)
 		d.logf("planned: restart a present daemon whose running binary differs from %s", executable)
-		return nil
+		return refreshRegisteredSkillTargets(d, opts)
 	}
 
 	if err := d.mkdirAll(unitDir, 0o755); err != nil {
@@ -1427,7 +1440,7 @@ func runUserInstall(d installDeps, opts installOpts) error {
 	}
 	d.logf("installed: %s MemoryMax=%s MemoryHigh=%s; anchor active; memory delegation: %s; %s active, running, and MainPID-tied", d.sliceUnit, maximum, high, enforcement, d.daemonUnit)
 	d.logf("slice ceiling source: %s", describeCeilingSource(ceilingSource))
-	return nil
+	return refreshRegisteredSkillTargets(d, opts)
 }
 
 func fillInstallDeps(d installDeps) installDeps {

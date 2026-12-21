@@ -1903,7 +1903,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 		// AIRA-62 and were simply never described.) Omitting a mode flag PRESERVES
 		// whatever the installed unit declares rather than resetting it, which is
 		// why each description says so.
-		"install": {Name: "install", Usage: "install [--memory-max SZ] [--memory-high SZ] [--ci[=shim|direct|auto]] [--watchdog MODE] [--watchdog-interval D] [--slice-ceiling MODE] [--pin-charge MODE] [--pin-charge-factor F] [--small-lane SIZE|off] [--small-lane-job-max SIZE] [--cpu-slots-per-core R] [--claude-usage-mod[=off]] [--allow-overcommit] [--dry-run] [--status]", Args: []ArgSpec{
+		"install": {Name: "install", Usage: "install [--memory-max SZ] [--memory-high SZ] [--ci[=shim|direct|auto]] [--watchdog MODE] [--watchdog-interval D] [--slice-ceiling MODE] [--pin-charge MODE] [--pin-charge-factor F] [--small-lane SIZE|off] [--small-lane-job-max SIZE] [--cpu-slots-per-core R] [--claude-usage-mod[=off]] [--register-project DIR] [--allow-overcommit] [--dry-run] [--status]", Args: []ArgSpec{
 			stringSpec("memory_max", false, false, "aira.slice MemoryMax (<N>G)"),
 			boolSpec("ci", false, false, "Dedicated CI worker: bare --ci sizes real-slice from MemAvailable; --ci=direct installs real-slice onto a pre-delegated cgroup v2 aira.slice without systemd; --ci=shim uses advisory ledger; --ci=auto probes systemd > direct cgroup v2 > ci-shim"),
 			stringSpec("memory_high", false, false, "aira.slice MemoryHigh (<N>G)"),
@@ -1916,6 +1916,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			stringSpec("small_lane_job_max", false, false, "Small-job lane job maximum: jobs booking at most this size use the lane, from 1M to the lane's size; omitted keeps the installed value, or 1G"),
 			stringSpec("cpu_slots_per_core", false, false, "CPU admission slots per core R, 1-64 (default 2): the daemon's CPU ceiling is R x NumCPU; omitted keeps the recorded value; refused with --stage=start and --status"),
 			boolSpec("claude_usage_mod", false, false, "Opt in: install the fixed aira-usage Claude Code mod into ~/.claude/skills/aira-usage/ (--claude-usage-mod=off removes only the files aira wrote). The mod reports each turn's token counters and the session id (never prompts or file contents) to `aira spend add`; omitted leaves an installed mod untouched; refused with --stage=start and --status"),
+			stringSpec("register_project", false, false, "Record a configured project root in $XDG_CONFIG_HOME/aira/installs.json (honors --dry-run)"),
 			boolSpec("allow_overcommit", false, false, "Acknowledge coexistence with capped whale.slice"),
 			boolSpec("dry_run", false, false, "Render units and planned actions without mutation"),
 			boolSpec("status", false, false, "Report each installed and live facet honestly"),
@@ -1933,6 +1934,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			_ = stringArg(args, "small_lane_job_max")
 			_ = stringArg(args, "cpu_slots_per_core")
 			_ = boolArg(args, "claude_usage_mod")
+			_ = stringArg(args, "register_project")
 			_ = boolArg(args, "allow_overcommit")
 			_ = boolArg(args, "dry_run")
 			_ = boolArg(args, "status")

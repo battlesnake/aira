@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // IntelConfig holds the optional top-level "intel" block in .aira/config.
@@ -319,9 +321,71 @@ func validateIntelConfig(cfg *IntelConfig) error {
 		}
 	}
 	if cfg.GPU != nil {
+		for _, pair := range []struct {
+			field string
+			url   string
+		}{
+			{"intel.gpu.llm_url", cfg.GPU.LLMURL},
+			{"intel.gpu.embed_url", cfg.GPU.EmbedURL},
+		} {
+			if pair.url != "" && !isLoopbackHTTPURL(pair.url) {
+				return fmt.Errorf("E_CONFIG_INVALID: %s must be a localhost/127.0.0.1 HTTP URL (got %q)", pair.field, pair.url)
+			}
+		}
 		if cfg.GPU.MaxSlots < 0 {
 			return errors.New("E_CONFIG_INVALID: intel.gpu.max_slots must be non-negative")
 		}
 	}
 	return nil
+}
+
+// isLoopbackHTTPURL matches Rust's intel_proto::config::is_loopback_http_url so
+// Go config validation fails closed on non-loopback GPU URLs before spawning or
+// contacting any external host.
+func isLoopbackHTTPURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(trimmed, "http://")
+	if !ok {
+		return false
+	}
+	authority := rest
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+	}
+	if authority == "" || strings.Contains(authority, "@") {
+		return false
+	}
+	var host, port string
+	hasPort := false
+	if after, isBracketed := strings.CutPrefix(authority, "["); isBracketed {
+		ipv6, tail, closed := strings.Cut(after, "]")
+		if !closed {
+			return false
+		}
+		host = ipv6
+		if tail != "" {
+			p, colon := strings.CutPrefix(tail, ":")
+			if !colon {
+				return false
+			}
+			port = p
+			hasPort = true
+		}
+	} else if h, p, colon := strings.Cut(authority, ":"); colon {
+		host = h
+		port = p
+		hasPort = true
+	} else {
+		host = authority
+	}
+	if hasPort {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }

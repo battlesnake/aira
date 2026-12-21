@@ -440,7 +440,7 @@ func renderMarkdownBody(title string, actions []SkillAction, contract ResponseCo
 	out.WriteString("- `aira_diagnose` / `aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--slices]`: deduplicated failure clusters with source slices around both failing test and production callee and copy-pasteable rerun commands. Also wired into `aira confine --wait <name|scope-id> --diagnose` on non-zero exit.\n")
 	out.WriteString("- `aira_scout` / `aira intel scout <question> [--scope S] [--max-tokens N]`: hybrid retrieval plus verified brief (degrades fail-closed to `partial_facts_only` with `gaps[]` when GPU/LLM is absent or unverified).\n")
 	out.WriteString("- `aira intel status` and `aira intel sync [--force] [--scip PATH]`: check daemon health/index state and trigger index sync.\n\n")
-	out.WriteString("Tri-state honesty applies everywhere: if `aira-intel` is not running or times out, tools return `status: \"unevaluated\"` with `U_INTEL_UNAVAILABLE` or `U_INTEL_TIMEOUT` rather than a silent empty pass. Optional repo-specific rules live under the additive `\"intel\"` block in `.aira/config`.\n")
+	out.WriteString("Tri-state honesty applies everywhere: if `aira-intel` is not running or times out, tools return `status: \"unevaluated\"` with `U_INTEL_UNAVAILABLE` or `U_INTEL_TIMEOUT` rather than a silent empty pass. Optional repo-specific rules live under the additive `\"intel\"` block in `.aira/config`. Print just this section with `aira skill guide intel`.\n")
 	out.WriteString("\n## Actions\n\n")
 	for _, action := range actions {
 		fmt.Fprintf(&out, "### `%s %s`\n\n%s\n\nSafety: `%s`\n\nCommand: `%s`\n\n", action.Verb, action.Operation, action.Summary, action.Safety, action.Command)

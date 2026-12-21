@@ -481,6 +481,7 @@ def main() -> int:
                         "-c",
                         "user.email=bench@aira.local",
                         "commit",
+                        "--no-verify",
                         "-m",
                         "bench shift",
                     ]
