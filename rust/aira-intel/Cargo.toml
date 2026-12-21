@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/intel-proto",
+    "crates/intel-parse",
+    "crates/intel-store",
+    "crates/intel-tools",
+    "crates/intel-log",
+    "crates/intel-verify",
+    "crates/intel-scout",
+    "crates/intel-server",
+    ".",
+]
+default-members = [
+    "crates/intel-proto",
+    "crates/intel-parse",
+    "crates/intel-store",
+    "crates/intel-tools",
+    "crates/intel-log",
+    "crates/intel-verify",
+    "crates/intel-scout",
+    "crates/intel-server",
+    ".",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+intel-proto = { path = "crates/intel-proto" }
+intel-parse = { path = "crates/intel-parse" }
+intel-store = { path = "crates/intel-store" }
+intel-tools = { path = "crates/intel-tools" }
+intel-log = { path = "crates/intel-log" }
+intel-verify = { path = "crates/intel-verify" }
+intel-scout = { path = "crates/intel-scout" }
+intel-server = { path = "crates/intel-server" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+regex = "1.12"
+
+[package]
+name = "aira-intel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aira-intel"
+path = "src/main.rs"
+
+[dependencies]
+intel-proto.workspace = true
+intel-server.workspace = true
+serde_json.workspace = true

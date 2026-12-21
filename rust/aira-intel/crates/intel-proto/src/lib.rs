@@ -1,0 +1,77 @@
+//! Frozen v1 wire, configuration, domain, tool, plugin, and verifier contracts
+//! shared across all `aira-intel` crates and mirrored by `aira` (Go).
+
+pub mod budget;
+pub mod config;
+pub mod domain;
+pub mod plugin;
+pub mod redact;
+pub mod rpc;
+pub mod tools;
+pub mod verify;
+
+pub use budget::{estimate_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS};
+pub use config::{
+    AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig, EntryClassConfig, EntryKeyConfig,
+    EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig, ProjectConfigSubset, UnitGlob,
+    DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS,
+    DEFAULT_VERIFIES_REGEX, DEFAULT_VRAM_BUDGET,
+};
+pub use domain::{
+    edge_kind, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
+    LedgerClassSchema, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
+};
+pub use plugin::{
+    EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput, LogParserPluginInput,
+    LogParserPluginOutput, PluginLogFailure, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
+};
+pub use redact::{contains_secret, redact_secrets, redact_secrets_str, RedactionResult};
+pub use rpc::{
+    resolve_socket_path, resolve_socket_path_from, HealthData, IndexData, IndexParams, IndexState,
+    IndexStatus, PingData, ResponseStatus, RpcRequest, RpcResponse, SyncData, SyncParams, ToolName,
+    ENV_AIRA_INTEL_SOCKET, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+};
+pub use tools::{
+    CallerGroups, CitationDiff, ConflictHunk, DiagnoseParams, DiagnoseResult, DiagnosticFinding,
+    DiffDiagnosticsReport, DocsOperation, DocsParams, DocsResult, ImpactNode, ImpactOperation,
+    ImpactParams, ImpactResult, IndexHint, InspectOperation, InspectParams, InspectResult,
+    LedgerDetail, PrSnapshotReport, PreflightReport, ScoutParams, StructuredQueryResult,
+    TestCoverageItem, TestCoverageKind,
+};
+pub use verify::{
+    DraftCitation, DraftClaim, DraftEdge, ScoutDraft, VerificationError, VerificationErrorKind,
+    VerifiedBrief, VerifiedCitation, MAX_SCOUT_RETRIES,
+};
+
+/// Stable AIRA status/error codes aligned with `internal/codes/codes.go`.
+pub mod codes {
+    /// Degraded scout returned verified deterministic facts + explicit `gaps[]` (exit 0).
+    pub const W_INTEL_PARTIAL_FACTS: &str = "W_INTEL_PARTIAL_FACTS";
+
+    /// `aira-intel` socket absent or unreachable (exit 3 — unevaluated).
+    pub const U_INTEL_UNAVAILABLE: &str = "U_INTEL_UNAVAILABLE";
+    /// RPC or index operation timed out (exit 3 — unevaluated).
+    pub const U_INTEL_TIMEOUT: &str = "U_INTEL_TIMEOUT";
+    /// Base index is currently building (exit 3 — unevaluated).
+    pub const U_INTEL_INDEX_BUILDING: &str = "U_INTEL_INDEX_BUILDING";
+    /// No base index exists yet for this repo (exit 3 — unevaluated).
+    pub const U_INTEL_INDEX_MISSING: &str = "U_INTEL_INDEX_MISSING";
+    /// General unestablished result (exit 3 — unevaluated).
+    pub const U_INTEL_UNEVALUATED: &str = "U_INTEL_UNEVALUATED";
+
+    /// Invalid or missing tool/operation/argument (exit 2).
+    pub const E_ARGUMENT_INVALID: &str = "E_ARGUMENT_INVALID";
+    /// Directory is not a git worktree / project (exit 2).
+    pub const E_NOT_PROJECT: &str = "E_NOT_PROJECT";
+    /// Named file, symbol, section, or log does not exist (exit 2).
+    pub const E_NOT_FOUND: &str = "E_NOT_FOUND";
+    /// Invalid `.aira/config` or `"intel"` block (exit 2).
+    pub const E_CONFIG_INVALID: &str = "E_CONFIG_INVALID";
+    /// Protocol version mismatch, invalid frame, or unknown tool (exit 2).
+    pub const E_INTEL_PROTOCOL: &str = "E_INTEL_PROTOCOL";
+
+    /// Internal store/daemon/I/O error (exit 4).
+    pub const E_INTEL_INTERNAL: &str = "E_INTEL_INTERNAL";
+    /// Repo plugin exited non-zero, timed out, or emitted invalid JSON (exit 4).
+    pub const E_INTEL_PLUGIN_FAILED: &str = "E_INTEL_PLUGIN_FAILED";
+}

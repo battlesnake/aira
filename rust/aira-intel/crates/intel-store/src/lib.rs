@@ -1,0 +1,191 @@
+//! Shared SQLite index + live worktree overlay traits (Wave 1 `ws2` implements storage).
+
+use std::path::Path;
+
+use intel_proto::{
+    CommitRecord, DocSection, EdgeRecord, IndexState, LedgerRecord, SourceSlice, SymbolRecord,
+};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("index not ready: {0}")]
+    IndexNotReady(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("parse error: {0}")]
+    Parse(#[from] intel_parse::ParseError),
+    #[error("storage backend error: {0}")]
+    Backend(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Identifies the shared base index (`repo_common_dir`) and the caller's live
+/// checkout (`worktree_dir`) whose dirty/branch files shadow `master`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorktreeScope {
+    pub repo_common_dir: String,
+    pub worktree_dir: String,
+}
+
+impl WorktreeScope {
+    pub fn new(repo_common_dir: impl Into<String>, worktree_dir: impl Into<String>) -> Self {
+        Self {
+            repo_common_dir: repo_common_dir.into(),
+            worktree_dir: worktree_dir.into(),
+        }
+    }
+}
+
+/// Read-only query surface consumed by `intel-tools`, `intel-log`, `intel-verify`,
+/// and `intel-scout`. Implementations must apply the caller worktree's live overlay
+/// synchronously before returning rows.
+pub trait IndexStore: Send + Sync {
+    fn index_state(&self, scope: &WorktreeScope) -> Result<IndexState, StoreError>;
+
+    fn symbols_in_file(
+        &self,
+        scope: &WorktreeScope,
+        path: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError>;
+
+    fn find_symbols(
+        &self,
+        scope: &WorktreeScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolRecord>, StoreError>;
+
+    fn edges_from(&self, scope: &WorktreeScope, src: &str) -> Result<Vec<EdgeRecord>, StoreError>;
+
+    fn edges_to(&self, scope: &WorktreeScope, dst: &str) -> Result<Vec<EdgeRecord>, StoreError>;
+
+    fn doc_sections(
+        &self,
+        scope: &WorktreeScope,
+        path: &str,
+    ) -> Result<Vec<DocSection>, StoreError>;
+
+    fn search_docs(
+        &self,
+        scope: &WorktreeScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<DocSection>, StoreError>;
+
+    fn ledger_entry(
+        &self,
+        scope: &WorktreeScope,
+        id: &str,
+    ) -> Result<Option<LedgerRecord>, StoreError>;
+
+    fn recent_commits(
+        &self,
+        scope: &WorktreeScope,
+        path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CommitRecord>, StoreError>;
+
+    fn read_worktree_lines(
+        &self,
+        scope: &WorktreeScope,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<SourceSlice, StoreError>;
+}
+
+/// Write/sync surface for building and refreshing the shared base index.
+pub trait IndexWriter: Send + Sync {
+    fn sync(&mut self, scope: &WorktreeScope, force: bool) -> Result<IndexState, StoreError>;
+
+    fn ingest_scip_file(
+        &mut self,
+        scope: &WorktreeScope,
+        scip_path: &Path,
+    ) -> Result<usize, StoreError>;
+}
+
+/// Compilable stub store returning `IndexState::missing()` and empty results.
+#[derive(Debug, Default)]
+pub struct StubStore;
+
+impl IndexStore for StubStore {
+    fn index_state(&self, _scope: &WorktreeScope) -> Result<IndexState, StoreError> {
+        Ok(IndexState::missing())
+    }
+
+    fn symbols_in_file(
+        &self,
+        _scope: &WorktreeScope,
+        _path: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn find_symbols(
+        &self,
+        _scope: &WorktreeScope,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn edges_from(
+        &self,
+        _scope: &WorktreeScope,
+        _src: &str,
+    ) -> Result<Vec<EdgeRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn edges_to(&self, _scope: &WorktreeScope, _dst: &str) -> Result<Vec<EdgeRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn doc_sections(
+        &self,
+        _scope: &WorktreeScope,
+        _path: &str,
+    ) -> Result<Vec<DocSection>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn search_docs(
+        &self,
+        _scope: &WorktreeScope,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<DocSection>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn ledger_entry(
+        &self,
+        _scope: &WorktreeScope,
+        _id: &str,
+    ) -> Result<Option<LedgerRecord>, StoreError> {
+        Ok(None)
+    }
+
+    fn recent_commits(
+        &self,
+        _scope: &WorktreeScope,
+        _path: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<CommitRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn read_worktree_lines(
+        &self,
+        _scope: &WorktreeScope,
+        path: &str,
+        _start_line: u32,
+        _end_line: u32,
+    ) -> Result<SourceSlice, StoreError> {
+        Err(StoreError::NotFound(path.to_string()))
+    }
+}
