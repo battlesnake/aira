@@ -138,18 +138,39 @@ impl IntelConfig {
 }
 
 fn is_loopback_http_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"));
-    let Some(rest) = rest else {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("http://") else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(after) = host_port.strip_prefix('[') {
-        after.split(']').next().unwrap_or("")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
     } else {
-        host_port.split(':').next().unwrap_or("")
+        (authority, None)
     };
+    if let Some(p) = port_opt {
+        if p.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+            return false;
+        }
+    }
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 

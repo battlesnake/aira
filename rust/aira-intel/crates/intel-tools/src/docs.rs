@@ -189,22 +189,29 @@ fn match_section(sections: &[DocSection], raw_query: &str) -> Option<DocSection>
         return None;
     }
 
-    // 1. Exact §N.M / N.M section number match.
-    let norm_num = q
-        .trim_start_matches('§')
-        .trim()
-        .trim_end_matches('.')
-        .to_string();
+    // 1. Exact §N.M / N.M section number match (normalize leading `§` on both sides).
+    let normalize_sec_num = |raw: &str| {
+        raw.trim()
+            .trim_start_matches('§')
+            .trim()
+            .trim_end_matches('.')
+            .to_string()
+    };
+    let norm_num = normalize_sec_num(q);
     if !norm_num.is_empty()
         && norm_num
             .split('.')
             .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
     {
-        if let Some(found) = sections
-            .iter()
-            .find(|s| s.section_num.as_deref() == Some(norm_num.as_str()))
-        {
+        if let Some(found) = sections.iter().find(|s| {
+            s.section_num.as_deref().map(normalize_sec_num).as_deref() == Some(norm_num.as_str())
+        }) {
             return Some(found.clone());
+        }
+        // Fail closed for explicit `§N.M` queries rather than falling through to
+        // token-overlap fuzzy matching that could confuse `§1.2` with `§2.1`.
+        if q.starts_with('§') {
+            return None;
         }
     }
 

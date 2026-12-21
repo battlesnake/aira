@@ -11,7 +11,7 @@ use crate::traits::VectorEncoding;
 use crate::StoreError;
 
 pub const SCHEMA_VERSION: i32 = 1;
-pub const DEFAULT_MMAP_BYTES: i64 = 256 * 1024 * 1024; // 256 MiB shared mmap
+pub const DEFAULT_MMAP_BYTES: i64 = 64 * 1024 * 1024; // 64 MiB shared mmap (bounds daemon VmHWM)
 
 /// Resolves the shared SQLite DB path for `repo_common_dir`:
 /// `<cache_root>/<sha256(repo_common_dir)[..32]>.sqlite`

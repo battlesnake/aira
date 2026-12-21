@@ -111,6 +111,11 @@ impl LocalScoutEngine {
         self
     }
 
+    pub fn with_slot_pool(mut self, slot_pool: Arc<GpuSlotPool>) -> Self {
+        self.slot_pool = slot_pool;
+        self
+    }
+
     pub fn config(&self) -> &IntelConfig {
         &self.config
     }
@@ -171,6 +176,20 @@ impl LocalScoutEngine {
         params: &ScoutParams,
         cache_key: Option<&str>,
     ) -> Result<VerifiedBrief, ScoutError> {
+        self.scout_with_bundle(store, verifier, scope, params, cache_key, None)
+    }
+
+    /// Executes the grounded scout flow, optionally reusing a precomputed
+    /// [`RetrievalBundle`] (used by PR-replay eval to avoid double retrieval).
+    pub fn scout_with_bundle(
+        &self,
+        store: &dyn IndexStore,
+        verifier: &dyn DraftVerifier,
+        scope: &WorktreeScope,
+        params: &ScoutParams,
+        cache_key: Option<&str>,
+        precomputed_bundle: Option<RetrievalBundle>,
+    ) -> Result<VerifiedBrief, ScoutError> {
         let max_tokens = params
             .max_tokens
             .unwrap_or(DEFAULT_SCOUT_MAX_TOKENS)
@@ -196,21 +215,24 @@ impl LocalScoutEngine {
 
         // 2. Deterministic hybrid retrieval (FTS5 + optional vector + optional rerank),
         //    with all slices secret-redacted before any LLM exposure.
-        let bundle = retrieve_hybrid(
-            store,
-            scope,
-            &self.config,
-            &params.question,
-            params.scope.as_deref(),
-            self.embedding_provider.as_deref(),
-            self.vector_index.as_deref(),
-            self.rerank_provider.as_deref(),
-            deadline,
-        )
-        .map_err(|e| match e {
-            crate::retrieval::RetrievalError::Store(s) => ScoutError::Store(s),
-            crate::retrieval::RetrievalError::Http(h) => ScoutError::Http(h),
-        })?;
+        let bundle = match precomputed_bundle {
+            Some(b) => b,
+            None => retrieve_hybrid(
+                store,
+                scope,
+                &self.config,
+                &params.question,
+                params.scope.as_deref(),
+                self.embedding_provider.as_deref(),
+                self.vector_index.as_deref(),
+                self.rerank_provider.as_deref(),
+                deadline,
+            )
+            .map_err(|e| match e {
+                crate::retrieval::RetrievalError::Store(s) => ScoutError::Store(s),
+                crate::retrieval::RetrievalError::Http(h) => ScoutError::Http(h),
+            })?,
+        };
 
         // 3. Fail-closed immediately if GPU LLM is unconfigured.
         if !self.gpu_client.has_llm() {

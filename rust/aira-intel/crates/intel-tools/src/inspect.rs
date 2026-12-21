@@ -433,6 +433,20 @@ fn resolve_target(
                 });
             }
         }
+        // Fail closed when the path side looks like a file path (e.g. deleted in worktree).
+        if looks_like_file_path(file_part) {
+            return Err(ToolError::NotFound(format!(
+                "target `{raw_target}` not found in worktree or index"
+            )));
+        }
+    }
+
+    // Fail closed if target looks like a file path (e.g. deleted in worktree overlay)
+    // instead of falling through to fuzzy FTS symbol search on another file.
+    if looks_like_file_path(raw_target) {
+        return Err(ToolError::NotFound(format!(
+            "file `{raw_target}` not found in worktree"
+        )));
     }
 
     // Case D: symbol name / qualified name search via `find_symbols`.
@@ -468,6 +482,43 @@ fn resolve_target(
     Err(ToolError::NotFound(format!(
         "target `{raw_target}` not found in worktree or index"
     )))
+}
+
+fn looks_like_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("::") {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KNOWN_EXTS: &[&str] = &[
+        ".py",
+        ".rs",
+        ".go",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".md",
+        ".markdown",
+        ".toml",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".sh",
+        ".txt",
+    ];
+    KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
 fn collect_lookup_keys(resolved_path: Option<&str>, symbols: &[SymbolRecord]) -> BTreeSet<String> {

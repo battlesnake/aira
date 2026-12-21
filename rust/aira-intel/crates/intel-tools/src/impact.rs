@@ -971,8 +971,13 @@ fn handle_pr_snapshot(
         }
     }
 
-    // Optional `gh pr view` pass-through (gracefully omitted when unavailable/offline/unauthed).
-    let pr_meta = query_gh_pr_meta(worktree_dir);
+    // Optional `gh pr view` pass-through is strictly opt-in (disabled by default to uphold
+    // protocol v1 §1.6 local-only guarantee and keep `pr_snapshot` latency < 30 ms).
+    let pr_meta = if std::env::var("AIRA_INTEL_ENABLE_GH_PR_META").as_deref() == Ok("1") {
+        query_gh_pr_meta(worktree_dir)
+    } else {
+        None
+    };
 
     let mut truncated = false;
     let _ = budget.try_consume(32);

@@ -1,16 +1,23 @@
-//! Synchronous in-memory live worktree overlay shadowing base SQLite rows.
+//! Synchronous in-memory live worktree overlay shadowing base SQLite rows,
+//! plus bounded `edges` JSON-stdio plugin execution.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::RwLock;
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use intel_parse::{
     resolve_doc_metadata, DefaultMarkdownExtractor, MarkdownExtractor, ParsedFile, ParserRegistry,
 };
-use intel_proto::{AiraConfigSubset, DocSection, LedgerRecord};
+use intel_proto::{
+    AiraConfigSubset, DocSection, EdgeRecord, EdgesPluginInput, EdgesPluginLine, LedgerRecord,
+    PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
+};
 use sha2::{Digest, Sha256};
 
 use crate::git;
@@ -19,20 +26,23 @@ use crate::{StoreError, WorktreeScope};
 
 const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MTIME_FAST_PATH_AGE: Duration = Duration::from_secs(2);
+const MAX_OVERLAY_CACHE_ENTRIES: usize = 512;
+const MAX_PLUGIN_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedOverlayEntry {
     pub mtime: Option<SystemTime>,
     pub size: u64,
     pub content_hash: [u8; 32],
+    pub config_hash: [u8; 32],
     pub code: Option<ParsedFile>,
     pub docs: Option<Vec<DocSection>>,
     pub doc_bodies: HashMap<String, String>,
     pub ledger: Option<LedgerRecord>,
 }
 
-/// Thread-safe cache of parsed dirty/untracked/branch overlay files keyed by
-/// `(worktree_dir, relative_path)`.
+/// Bounded thread-safe cache of parsed dirty/untracked/branch overlay files
+/// keyed by `(worktree_dir, relative_path)` and validated by `.aira/config` hash.
 #[derive(Debug, Default)]
 pub struct OverlayCache {
     entries: RwLock<HashMap<(String, String), CachedOverlayEntry>>,
@@ -56,9 +66,24 @@ impl OverlayCache {
             map.retain(|(wt, _), _| wt != worktree_dir);
         }
     }
+
+    fn insert_bounded(&self, key: (String, String), entry: CachedOverlayEntry) {
+        if let Ok(mut map) = self.entries.write() {
+            if map.len() >= MAX_OVERLAY_CACHE_ENTRIES && !map.contains_key(&key) {
+                // Evict half the table deterministically to keep memory bounded.
+                let drop_count = map.len() / 2;
+                let keys_to_drop: Vec<(String, String)> =
+                    map.keys().take(drop_count).cloned().collect();
+                for k in keys_to_drop {
+                    map.remove(&k);
+                }
+            }
+            map.insert(key, entry);
+        }
+    }
 }
 
-/// Materialized synchronous overlay snapshot for one query on `scope.worktree_dir`.
+/// Materialized synchronous overlay snapshot for one RPC/query on `scope.worktree_dir`.
 #[derive(Debug, Default)]
 pub struct OverlaySnapshot {
     pub deleted_paths: HashSet<String>,
@@ -67,6 +92,7 @@ pub struct OverlaySnapshot {
     pub doc_files: HashMap<String, Vec<DocSection>>,
     pub doc_bodies: HashMap<(String, String), String>,
     pub ledger_entries: HashMap<String, LedgerRecord>,
+    pub plugin_edges: Vec<EdgeRecord>,
 }
 
 impl OverlaySnapshot {
@@ -123,12 +149,112 @@ pub fn count_overlay_files(
     Ok(mod_count + del_count)
 }
 
+/// Invokes a configured `intel.plugins.edges` JSON-stdio plugin in `Full` or `Delta` mode
+/// with strict wall-clock timeout and non-deadlocking stdio threads.
+pub fn run_edges_plugin(
+    argv: &[String],
+    worktree_dir: &Path,
+    changed_files: &[String],
+    mode: PluginMode,
+) -> Vec<EdgeRecord> {
+    if argv.is_empty() || argv[0].trim().is_empty() {
+        return Vec::new();
+    }
+    let input = EdgesPluginInput {
+        worktree_dir: worktree_dir.display().to_string(),
+        changed_files: changed_files.to_vec(),
+        mode,
+    };
+    let Ok(payload) = serde_json::to_vec(&input) else {
+        return Vec::new();
+    };
+
+    let Ok(mut child) = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(worktree_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.write_all(b"\n");
+        })
+    });
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .take(MAX_PLUGIN_STDOUT_BYTES as u64)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(DEFAULT_PLUGIN_TIMEOUT_MS);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break false,
+        }
+    };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !exited_ok {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let mut edges = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<EdgesPluginLine>(trimmed) {
+            edges.push(EdgeRecord::from(parsed));
+        }
+    }
+    edges
+}
+
 /// Synchronously inspects `scope.worktree_dir` against `base_sha`, parsing ONLY
-/// changed/dirty/untracked files (with mtime/size + content-hash caching).
+/// changed/dirty/untracked files (with mtime/size + content-hash + config-hash caching).
 pub fn compute_overlay(
     scope: &WorktreeScope,
     base_sha: &str,
     cfg: &AiraConfigSubset,
+    config_hash: [u8; 32],
     registry: &ParserRegistry,
     excludes: &GlobSet,
     cache: &OverlayCache,
@@ -150,6 +276,7 @@ pub fn compute_overlay(
     let intel_cfg = cfg.intel.clone().unwrap_or_default();
     let md_extractor = DefaultMarkdownExtractor;
     let now = SystemTime::now();
+    let mut modified_list: Vec<String> = Vec::new();
 
     for path in diff.modified {
         if excludes.is_match(&path) {
@@ -165,6 +292,7 @@ pub fn compute_overlay(
         }
 
         snap.modified_paths.insert(path.clone());
+        modified_list.push(path.clone());
         let size = meta.len();
         if size > MAX_OVERLAY_FILE_BYTES {
             continue;
@@ -172,7 +300,7 @@ pub fn compute_overlay(
         let mtime = meta.modified().ok();
         let cache_key = (scope.worktree_dir.clone(), path.clone());
 
-        // Fast path: if mtime + size match AND mtime is older than 2 seconds,
+        // Fast path: if mtime + size + config_hash match AND mtime is older than 2 seconds,
         // skip reading bytes from disk (< 0.05 ms).
         if let Some(cached) = cache
             .entries
@@ -184,14 +312,18 @@ pub fn compute_overlay(
                 .and_then(|mt| now.duration_since(mt).ok())
                 .map(|age| age >= MTIME_FAST_PATH_AGE)
                 .unwrap_or(false);
-            if cached.size == size && cached.mtime == mtime && mtime_is_settled {
+            if cached.size == size
+                && cached.mtime == mtime
+                && cached.config_hash == config_hash
+                && mtime_is_settled
+            {
                 apply_cached_entry(&path, cached, &mut snap);
                 continue;
             }
         }
 
-        // Read file bytes and check SHA-256 content hash so rapid same-second
-        // edits (even with identical byte length) are never served stale.
+        // Read file bytes and check SHA-256 content hash + config hash so rapid same-second
+        // edits or `.aira/config` edits are never served stale.
         let Ok(bytes) = fs::read(&abs) else {
             continue;
         };
@@ -207,12 +339,10 @@ pub fn compute_overlay(
             .ok()
             .and_then(|m| m.get(&cache_key).cloned())
         {
-            if cached.content_hash == content_hash {
+            if cached.content_hash == content_hash && cached.config_hash == config_hash {
                 cached.mtime = mtime;
                 cached.size = size;
-                if let Ok(mut map) = cache.entries.write() {
-                    map.insert(cache_key, cached.clone());
-                }
+                cache.insert_bounded(cache_key, cached.clone());
                 apply_cached_entry(&path, cached, &mut snap);
                 continue;
             }
@@ -225,16 +355,23 @@ pub fn compute_overlay(
             mtime,
             size,
             content_hash,
+            config_hash,
             cfg,
             &intel_cfg.docs,
             registry,
             &md_extractor,
         );
 
-        if let Ok(mut map) = cache.entries.write() {
-            map.insert(cache_key, entry.clone());
-        }
+        cache.insert_bounded(cache_key, entry.clone());
         apply_cached_entry(&path, entry, &mut snap);
+    }
+
+    // Run `edges` plugin in delta mode for modified worktree files so dirty edits
+    // immediately update plugin-contributed edges (mesh_calls, contract_binds, etc.).
+    if !modified_list.is_empty() {
+        if let Some(ref argv) = intel_cfg.plugins.edges {
+            snap.plugin_edges = run_edges_plugin(argv, wt, &modified_list, PluginMode::Delta);
+        }
     }
 
     Ok(snap)
@@ -247,6 +384,7 @@ fn parse_single_overlay_file(
     mtime: Option<SystemTime>,
     size: u64,
     content_hash: [u8; 32],
+    config_hash: [u8; 32],
     cfg: &AiraConfigSubset,
     docs_cfg: &intel_proto::DocsConfig,
     registry: &ParserRegistry,
@@ -289,6 +427,7 @@ fn parse_single_overlay_file(
         mtime,
         size,
         content_hash,
+        config_hash,
         code,
         docs,
         doc_bodies,

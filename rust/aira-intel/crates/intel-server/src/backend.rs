@@ -1,10 +1,11 @@
 //! `ToolBackend` trait, default workspace-crate wiring (`WorkspaceBackend`,
 //! `LiveBackend`), error-to-envelope mapping, and protocol v1 exit codes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,10 +14,12 @@ use intel_proto::{
     codes, AiraConfigSubset, DiagnoseParams, DiagnoseResult, DocsParams, DocsResult, ImpactParams,
     ImpactResult, IndexData, IndexParams, IndexState, IndexStatus, InspectParams, InspectResult,
     IntelConfig, ResponseStatus, RpcResponse, ScoutParams, SyncData, SyncParams, VerifiedBrief,
+    MAX_BUDGET_TOKENS,
 };
 use intel_scout::{
-    compute_cited_blobs, run_pr_eval, warm_cache, LocalScoutEngine, PrEvalCase, ScoredVectorHit,
-    ScoutEngine, ScoutError, StubScout, VectorIndex, VectorItem, VerifiedBriefCache, WarmTarget,
+    compute_cited_blobs, git_blob_sha, run_pr_eval, warm_cache, GpuSlotPool, LocalScoutEngine,
+    PrEvalCase, ScoredVectorHit, ScoutEngine, ScoutError, StubScout, VectorIndex, VectorItem,
+    VerifiedBriefCache, WarmCacheReport, WarmTarget, DEFAULT_SCOUT_MAX_TOKENS,
 };
 use intel_store::{
     EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
@@ -688,21 +691,25 @@ impl VectorIndex for SqliteVectorIndexAdapter {
     }
 }
 
-/// Full production [`ToolBackend`] wiring `SqliteIndexStore`, `ToolsEngine`,
-/// `intel_log::handle_diagnose`, `MechanicalVerifier`, `LocalScoutEngine`,
-/// `run_pr_eval`, and `warm_cache` with per-worktree `.aira/config` loading.
+/// Full production [`ToolBackend`] wiring one shared `SqliteIndexStore`
+/// (with per-RPC overlay snapshot scoping), `ToolsEngine`, `intel_log::handle_diagnose`,
+/// `MechanicalVerifier`, `LocalScoutEngine` (with shared `VerifiedBriefCache` + SQLite
+/// persistence and shared `GpuSlotPool`), `run_pr_eval`, and `warm_cache`.
 pub struct LiveBackend {
     store: Arc<SqliteIndexStore>,
-    writer: Mutex<SqliteIndexStore>,
     tools: ToolsEngine,
     verified_cache: Arc<VerifiedBriefCache>,
-    gpu_configured: bool,
+    slot_pools: Mutex<HashMap<usize, Arc<GpuSlotPool>>>,
+    gpu_configured: AtomicBool,
 }
 
 impl std::fmt::Debug for LiveBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveBackend")
-            .field("gpu_configured", &self.gpu_configured)
+            .field(
+                "gpu_configured",
+                &self.gpu_configured.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -713,50 +720,82 @@ impl Default for LiveBackend {
     }
 }
 
+fn probe_cwd_gpu_configured() -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let mut cur = cwd.as_path();
+    loop {
+        let cfg_path = cur.join(".aira").join("config");
+        if cfg_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                if let Ok(subset) = serde_json::from_str::<AiraConfigSubset>(&raw) {
+                    if let Some(intel) = subset.intel {
+                        return intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some();
+                    }
+                }
+            }
+            return false;
+        }
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
 impl LiveBackend {
     /// Creates a production backend storing per-repo SQLite DBs under the
     /// default XDG cache directory (`$XDG_CACHE_HOME/aira/intel/`).
     pub fn new() -> Self {
         Self {
             store: Arc::new(SqliteIndexStore::new()),
-            writer: Mutex::new(SqliteIndexStore::new()),
             tools: ToolsEngine::default(),
             verified_cache: Arc::new(VerifiedBriefCache::new()),
-            gpu_configured: false,
+            slot_pools: Mutex::new(HashMap::new()),
+            gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
 
     /// Creates a backend storing per-repo SQLite DBs under `cache_dir`.
     pub fn with_cache_dir(cache_dir: impl Into<PathBuf>) -> Self {
-        let dir = cache_dir.into();
         Self {
-            store: Arc::new(SqliteIndexStore::with_cache_dir(&dir)),
-            writer: Mutex::new(SqliteIndexStore::with_cache_dir(dir)),
+            store: Arc::new(SqliteIndexStore::with_cache_dir(cache_dir)),
             tools: ToolsEngine::default(),
             verified_cache: Arc::new(VerifiedBriefCache::new()),
-            gpu_configured: false,
+            slot_pools: Mutex::new(HashMap::new()),
+            gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
 
     /// Creates a backend backed by a single explicit SQLite file path.
     pub fn with_db_path(db_path: impl Into<PathBuf>) -> Self {
-        let path = db_path.into();
         Self {
-            store: Arc::new(SqliteIndexStore::with_db_path(&path)),
-            writer: Mutex::new(SqliteIndexStore::with_db_path(path)),
+            store: Arc::new(SqliteIndexStore::with_db_path(db_path)),
             tools: ToolsEngine::default(),
             verified_cache: Arc::new(VerifiedBriefCache::new()),
-            gpu_configured: false,
+            slot_pools: Mutex::new(HashMap::new()),
+            gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
 
-    pub fn with_gpu_configured(mut self, configured: bool) -> Self {
-        self.gpu_configured = configured;
+    pub fn with_gpu_configured(self, configured: bool) -> Self {
+        self.gpu_configured.store(configured, Ordering::Relaxed);
         self
     }
 
     pub fn store(&self) -> &Arc<SqliteIndexStore> {
         &self.store
+    }
+
+    fn shared_slot_pool(&self, max_slots: usize) -> Arc<GpuSlotPool> {
+        let slots = max_slots.max(1);
+        let mut guard = self.slot_pools.lock().expect("slot_pools lock");
+        Arc::clone(
+            guard
+                .entry(slots)
+                .or_insert_with(|| GpuSlotPool::new(slots)),
+        )
     }
 
     fn load_worktree_config(&self, scope: &WorktreeScope) -> Result<IntelConfig, BackendError> {
@@ -774,7 +813,70 @@ impl LiveBackend {
         intel
             .validate()
             .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
+        if intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some() {
+            self.gpu_configured.store(true, Ordering::Relaxed);
+        }
         Ok(intel)
+    }
+
+    fn lookup_sqlite_verified_cache(
+        &self,
+        scope: &WorktreeScope,
+        cache_key: &str,
+        max_tokens: u32,
+    ) -> Option<VerifiedBrief> {
+        let entry = self
+            .store
+            .get_verified_cache(scope, cache_key)
+            .ok()
+            .flatten()?;
+        let wt_root = Path::new(&scope.worktree_dir);
+        for (rel_path, expected_sha) in &entry.cited_blobs {
+            let live_sha = intel_verify::resolve_worktree_path(wt_root, rel_path)
+                .and_then(|p| fs::read(p).ok())
+                .map(|bytes| git_blob_sha(&bytes));
+            if live_sha.as_deref() != Some(expected_sha.as_str()) {
+                let _ = self
+                    .store
+                    .invalidate_verified_cache_by_blob(scope, expected_sha);
+                return None;
+            }
+        }
+        let brief: VerifiedBrief = serde_json::from_str(&entry.brief_json).ok()?;
+        if brief.status == ResponseStatus::Ok && brief.budget_tokens_used <= max_tokens {
+            Some(brief)
+        } else {
+            None
+        }
+    }
+
+    fn persist_verified_brief(
+        &self,
+        scope: &WorktreeScope,
+        cache_key: &str,
+        brief: &VerifiedBrief,
+    ) {
+        if brief.status != ResponseStatus::Ok {
+            return;
+        }
+        let wt_root = Path::new(&scope.worktree_dir);
+        let Ok(cited_blobs) = compute_cited_blobs(wt_root, brief) else {
+            return;
+        };
+        let Ok(brief_json) = serde_json::to_string(brief) else {
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let entry = VerifiedCacheEntry {
+            key: cache_key.to_string(),
+            cited_blobs,
+            brief_json,
+            created_at: now,
+        };
+        let _ = self.store.put_verified_cache(scope, &entry);
     }
 
     fn require_ready_index(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
@@ -808,10 +910,11 @@ impl LiveBackend {
 
 impl ToolBackend for LiveBackend {
     fn gpu_configured(&self) -> bool {
-        self.gpu_configured
+        self.gpu_configured.load(Ordering::Relaxed)
     }
 
     fn index_state(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
+        let _ = self.load_worktree_config(scope);
         self.store
             .index_state(scope)
             .map_err(|e| map_store_error(self.store.as_ref(), scope, e))
@@ -822,12 +925,10 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &SyncParams,
     ) -> Result<BackendOutput<SyncData>, BackendError> {
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| BackendError::Internal("index writer mutex poisoned".to_string()))?;
-        let (state, report) = guard
-            .sync_with_report(scope, params.force)
+        let _ = self.load_worktree_config(scope)?;
+        let (state, report) = self
+            .store
+            .sync_with_report_shared(scope, params.force)
             .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
         Ok(BackendOutput::ok(report, state, false))
     }
@@ -837,16 +938,14 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &IndexParams,
     ) -> Result<BackendOutput<IndexData>, BackendError> {
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| BackendError::Internal("index writer mutex poisoned".to_string()))?;
-        let (state, report) = guard
-            .sync_with_report(scope, params.force)
+        let _ = self.load_worktree_config(scope)?;
+        let (state, report) = self
+            .store
+            .sync_with_report_shared(scope, params.force)
             .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
         let scip_edges_ingested = if let Some(ref scip_path) = params.scip_path {
-            guard
-                .ingest_scip_file(scope, Path::new(scip_path))
+            self.store
+                .ingest_scip_file_shared(scope, Path::new(scip_path))
                 .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?
         } else {
             0
@@ -868,6 +967,7 @@ impl ToolBackend for LiveBackend {
         params: &InspectParams,
         budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<InspectResult>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let mut effective = params.clone();
         if effective.budget_tokens.is_none() {
             effective.budget_tokens = budget_tokens;
@@ -889,6 +989,7 @@ impl ToolBackend for LiveBackend {
         params: &DocsParams,
         budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<DocsResult>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let mut effective = params.clone();
         if effective.budget_tokens.is_none() {
             effective.budget_tokens = budget_tokens;
@@ -910,6 +1011,7 @@ impl ToolBackend for LiveBackend {
         params: &ImpactParams,
         budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<ImpactResult>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let mut effective = params.clone();
         if effective.budget_tokens.is_none() {
             effective.budget_tokens = budget_tokens;
@@ -931,6 +1033,7 @@ impl ToolBackend for LiveBackend {
         params: &DiagnoseParams,
         budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<DiagnoseResult>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let config = self.load_worktree_config(scope)?;
         let mut effective = params.clone();
         if effective.budget_tokens.is_none() {
@@ -948,23 +1051,62 @@ impl ToolBackend for LiveBackend {
         params: &ScoutParams,
         budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<VerifiedBrief>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let state = self.require_ready_index(scope)?;
         let config = self.load_worktree_config(scope)?;
         let mut effective = params.clone();
         if effective.max_tokens.is_none() {
             effective.max_tokens = budget_tokens;
         }
+        let max_tokens = effective
+            .max_tokens
+            .unwrap_or(DEFAULT_SCOUT_MAX_TOKENS)
+            .min(MAX_BUDGET_TOKENS);
+        let cache_key = format!(
+            "{}::{}",
+            effective.scope.as_deref().unwrap_or("*"),
+            effective.question.trim()
+        );
+
+        // Check in-memory and SQLite persisted verified caches before calling GPU/retrieval.
+        if let Some(cached) = self.verified_cache.get(scope, &cache_key) {
+            if cached.budget_tokens_used <= max_tokens {
+                return map_scout_brief(cached, state);
+            }
+        }
+        if let Some(cached) = self.lookup_sqlite_verified_cache(scope, &cache_key, max_tokens) {
+            let _ = self.verified_cache.insert_verified(
+                self.store.as_ref(),
+                scope,
+                &config,
+                cache_key.clone(),
+                cached.clone(),
+                max_tokens,
+            );
+            return map_scout_brief(cached, state);
+        }
+
         let verifier = MechanicalVerifier::new(config.clone());
         let adapter: Arc<dyn VectorIndex> = Arc::new(SqliteVectorIndexAdapter {
             store: Arc::clone(&self.store),
             scope: scope.clone(),
         });
+        let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
         let engine = LocalScoutEngine::new(config)
             .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?
-            .with_vector_index(adapter);
+            .with_vector_index(adapter)
+            .with_cache(Arc::clone(&self.verified_cache))
+            .with_slot_pool(slot_pool);
         let brief = engine
-            .scout(self.store.as_ref(), &verifier, scope, &effective)
+            .scout_with_cache_key(
+                self.store.as_ref(),
+                &verifier,
+                scope,
+                &effective,
+                Some(&cache_key),
+            )
             .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
+        self.persist_verified_brief(scope, &cache_key, &brief);
         map_scout_brief(brief, state)
     }
 
@@ -973,6 +1115,7 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &EvalParams,
     ) -> Result<BackendOutput<Value>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let state = self.require_ready_index(scope)?;
         let config = self.load_worktree_config(scope)?;
         let limit = params.limit.unwrap_or(10).clamp(1, 200);
@@ -989,42 +1132,51 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &WarmCacheParams,
     ) -> Result<BackendOutput<Value>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
         let state = self.require_ready_index(scope)?;
         let config = self.load_worktree_config(scope)?;
         let verifier = MechanicalVerifier::new(config.clone());
+        let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
         let engine = LocalScoutEngine::new(config.clone())
-            .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
+            .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?
+            .with_cache(Arc::clone(&self.verified_cache))
+            .with_slot_pool(slot_pool);
 
-        let targets = build_warm_targets(&config, params);
-        let report = warm_cache(
+        let all_targets = build_warm_targets(&config, params);
+        let mut to_warm = Vec::new();
+        let mut already_cached = 0usize;
+        for target in all_targets {
+            let max_tokens = target.max_tokens.unwrap_or(DEFAULT_SCOUT_MAX_TOKENS);
+            if params.force {
+                let _ = self.verified_cache.invalidate(&target.scope_key);
+                to_warm.push(target);
+            } else if self.verified_cache.get(scope, &target.scope_key).is_some()
+                || self
+                    .lookup_sqlite_verified_cache(scope, &target.scope_key, max_tokens)
+                    .is_some()
+            {
+                already_cached += 1;
+            } else {
+                to_warm.push(target);
+            }
+        }
+
+        let mut report: WarmCacheReport = warm_cache(
             &engine,
             self.verified_cache.as_ref(),
             self.store.as_ref(),
             &verifier,
             scope,
             &config,
-            &targets,
+            &to_warm,
         );
+        report.attempted += already_cached;
+        report.cached += already_cached;
 
         // Persist any newly verified briefs into SQLite's `verified_cache` table.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let wt_root = Path::new(&scope.worktree_dir);
-        for target in &targets {
+        for target in &to_warm {
             if let Some(brief) = self.verified_cache.get(scope, &target.scope_key) {
-                if let Ok(cited_blobs) = compute_cited_blobs(wt_root, &brief) {
-                    if let Ok(brief_json) = serde_json::to_string(&brief) {
-                        let entry = VerifiedCacheEntry {
-                            key: target.scope_key.clone(),
-                            cited_blobs,
-                            brief_json,
-                            created_at: now,
-                        };
-                        let _ = self.store.put_verified_cache(scope, &entry);
-                    }
-                }
+                self.persist_verified_brief(scope, &target.scope_key, &brief);
             }
         }
 
@@ -1082,6 +1234,8 @@ fn collect_pr_eval_cases(
         .args([
             "log",
             rev,
+            "--first-parent",
+            "-m",
             "-n",
             &limit.to_string(),
             "--pretty=format:===COMMIT===%n%H%n%P%n%s%n%b===FILES===",
@@ -1115,9 +1269,13 @@ fn collect_pr_eval_cases(
         }
         let parent_sha = parents.split_whitespace().next().unwrap_or(sha).to_string();
 
+        let mut seen_files = HashSet::new();
         let mut ground_truth_files = Vec::new();
         let mut ground_truth_tests = Vec::new();
         for line in files_part.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if !seen_files.insert(line.to_string()) {
+                continue;
+            }
             ground_truth_files.push(line.to_string());
             if is_probable_test_path(line) {
                 ground_truth_tests.push(line.to_string());

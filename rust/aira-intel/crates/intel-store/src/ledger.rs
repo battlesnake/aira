@@ -8,6 +8,9 @@ use std::sync::LazyLock;
 use intel_proto::{redact_secrets_str, AiraConfigSubset, LedgerRecord};
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::StoreError;
 
 static ENTRY_FILENAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Z]{2,}-[1-9][0-9]*[a-z]?)\.md$").expect("valid entry re"));
@@ -17,11 +20,34 @@ static BOLD_TITLE_RE: LazyLock<Regex> =
 
 /// Loads `.aira/config` from `worktree_dir` if present; otherwise returns default config.
 pub fn load_aira_config(worktree_dir: &Path) -> AiraConfigSubset {
+    try_load_aira_config(worktree_dir)
+        .map(|(cfg, _)| cfg)
+        .unwrap_or_default()
+}
+
+/// Strictly loads `.aira/config` alongside its SHA-256 content hash.
+/// Returns `Ok((default, [0; 32]))` when `.aira/config` does not exist, and
+/// `Err(StoreError::Backend(...))` when the file exists but contains invalid JSON.
+pub fn try_load_aira_config(
+    worktree_dir: &Path,
+) -> Result<(AiraConfigSubset, [u8; 32]), StoreError> {
     let cfg_path = worktree_dir.join(".aira").join("config");
-    let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return AiraConfigSubset::default();
-    };
-    serde_json::from_str::<AiraConfigSubset>(&raw).unwrap_or_default()
+    if !cfg_path.is_file() {
+        return Ok((AiraConfigSubset::default(), [0u8; 32]));
+    }
+    let bytes = fs::read(&cfg_path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest);
+    let cfg = serde_json::from_slice::<AiraConfigSubset>(&bytes).map_err(|e| {
+        StoreError::Backend(format!(
+            "E_CONFIG_INVALID: invalid {}: {e}",
+            cfg_path.display()
+        ))
+    })?;
+    Ok((cfg, hash))
 }
 
 /// Returns true if `rel_path` belongs to either the configured `entry-v1` store

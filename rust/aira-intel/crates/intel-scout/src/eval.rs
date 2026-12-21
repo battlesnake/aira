@@ -11,7 +11,7 @@ use intel_verify::{normalize_rel_path, DraftVerifier, MechanicalVerifier};
 use serde::{Deserialize, Serialize};
 
 use crate::scout::{LocalScoutEngine, DEFAULT_SCOUT_MAX_TOKENS};
-use crate::{ScoutEngine, ScoutError};
+use crate::ScoutError;
 
 /// Historical PR fixture replayed by [`run_pr_eval`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +120,14 @@ pub fn run_pr_eval_with_engine(
 
         let start = Instant::now();
         let retrieval = engine.retrieve(store, scope, &question, case.scope.as_deref())?;
-        let brief = engine.scout(store, verifier, scope, &params)?;
+        let brief = engine.scout_with_bundle(
+            store,
+            verifier,
+            scope,
+            &params,
+            None,
+            Some(retrieval.clone()),
+        )?;
         let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         // Build ranked deduplicated retrieved file list (citations first, then test targets,

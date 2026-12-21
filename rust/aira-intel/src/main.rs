@@ -936,6 +936,19 @@ fn cmd_warm_cache(args: &[String]) -> i32 {
     if let Err(e) = parsed.validate_allowed(&["repo", "scope", "force", "socket"]) {
         return emit_error("cli-warm-cache", codes::E_ARGUMENT_INVALID, e);
     }
+    if let Some(sock) = parsed.get("socket") {
+        let ping = RpcRequest::new(
+            "cli-warm-cache-health",
+            "",
+            "",
+            ToolName::Health,
+            serde_json::json!({}),
+        );
+        let resp = UnixRpcClient::call_or_response(Path::new(sock), &ping, Duration::from_secs(5));
+        if !resp.ok {
+            return emit_response(&resp);
+        }
+    }
     let scope = match resolve_git_scope(parsed.get("repo")) {
         Ok(s) => s,
         Err((code, msg)) => return emit_error("cli-warm-cache", &code, msg),

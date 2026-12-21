@@ -17,7 +17,7 @@ use thiserror::Error;
 pub use schema::{
     cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,
 };
-pub use sqlite::SqliteIndexStore;
+pub use sqlite::{RpcOverlayGuard, SqliteIndexStore};
 pub use traits::{
     CitationStore, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
     VerifiedCacheEntry, VerifiedCacheStore,

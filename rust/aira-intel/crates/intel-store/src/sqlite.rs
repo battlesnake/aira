@@ -1,6 +1,7 @@
 //! Shared SQLite index store (`SqliteIndexStore`) implementing `IndexStore`,
 //! `IndexWriter`, `CitationStore`, `EmbeddingStore`, and `VerifiedCacheStore`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -13,16 +14,16 @@ use intel_parse::{
 };
 use intel_proto::{
     redact_secrets, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, IndexState,
-    IndexStatus, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord, SyncData,
+    IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind, SymbolRecord, SyncData,
 };
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::git;
-use crate::ledger::{is_ledger_path, load_aira_config, parse_ledger_file};
+use crate::ledger::{is_ledger_path, parse_ledger_file, try_load_aira_config};
 use crate::overlay::{
-    build_exclude_globset, compute_overlay, count_overlay_files, is_markdown_path, OverlayCache,
-    OverlaySnapshot,
+    build_exclude_globset, compute_overlay, count_overlay_files, is_markdown_path,
+    run_edges_plugin, OverlayCache, OverlaySnapshot,
 };
 use crate::schema::{
     cosine_similarity, decode_vector, encode_vector, open_and_migrate, resolve_db_path,
@@ -44,6 +45,58 @@ enum StoreLocation {
     ExplicitPath(PathBuf),
 }
 
+#[derive(Default)]
+struct RpcOverlayScopeState {
+    depth: usize,
+    snapshots: HashMap<(String, String), Arc<OverlaySnapshot>>,
+    wt_heads: HashMap<String, Option<String>>,
+}
+
+thread_local! {
+    static RPC_OVERLAY_SCOPE: RefCell<RpcOverlayScopeState> =
+        RefCell::new(RpcOverlayScopeState::default());
+}
+
+/// RAII guard activating per-RPC thread-local caching of materialized
+/// [`OverlaySnapshot`] and worktree `HEAD` lookups. Dropping the outermost
+/// guard immediately clears the snapshot so subsequent RPCs always observe
+/// fresh worktree state with zero staleness.
+#[derive(Debug)]
+pub struct RpcOverlayGuard {
+    _private: (),
+}
+
+impl RpcOverlayGuard {
+    fn enter() -> Self {
+        RPC_OVERLAY_SCOPE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.depth += 1;
+        });
+        Self { _private: () }
+    }
+}
+
+impl Drop for RpcOverlayGuard {
+    fn drop(&mut self) {
+        RPC_OVERLAY_SCOPE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.depth = st.depth.saturating_sub(1);
+            if st.depth == 0 {
+                st.snapshots.clear();
+                st.wt_heads.clear();
+            }
+        });
+    }
+}
+
+fn clear_thread_local_overlay_scope() {
+    RPC_OVERLAY_SCOPE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.snapshots.clear();
+        st.wt_heads.clear();
+    });
+}
+
 /// Production SQLite-backed code/doc/ledger/commit/vector index with
 /// synchronous per-worktree live overlay.
 #[derive(Debug)]
@@ -51,6 +104,7 @@ pub struct SqliteIndexStore {
     location: StoreLocation,
     conns: RwLock<HashMap<PathBuf, Arc<Mutex<Connection>>>>,
     overlay_cache: OverlayCache,
+    sync_lock: Mutex<()>,
 }
 
 impl Default for SqliteIndexStore {
@@ -67,6 +121,7 @@ impl SqliteIndexStore {
             location: StoreLocation::CacheDir(None),
             conns: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
+            sync_lock: Mutex::new(()),
         }
     }
 
@@ -76,6 +131,7 @@ impl SqliteIndexStore {
             location: StoreLocation::CacheDir(Some(cache_dir.into())),
             conns: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
+            sync_lock: Mutex::new(()),
         }
     }
 
@@ -85,7 +141,15 @@ impl SqliteIndexStore {
             location: StoreLocation::ExplicitPath(db_path.into()),
             conns: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
+            sync_lock: Mutex::new(()),
         }
+    }
+
+    /// Begins a thread-local per-RPC overlay snapshot scope so repeated
+    /// `IndexStore` calls within a single RPC spawn `git diff` / `git status`
+    /// at most once per `(worktree_dir, base_sha)`.
+    pub fn begin_rpc_overlay_scope(&self) -> RpcOverlayGuard {
+        RpcOverlayGuard::enter()
     }
 
     /// Returns the resolved SQLite database file path for `scope`.
@@ -110,6 +174,21 @@ impl SqliteIndexStore {
         scope: &WorktreeScope,
         force: bool,
     ) -> Result<(IndexState, SyncData), StoreError> {
+        self.sync_with_report_shared(scope, force)
+    }
+
+    /// Thread-safe `&self` variant of [`Self::sync_with_report`] serialized via
+    /// an internal sync lock, allowing a single shared `Arc<SqliteIndexStore>`
+    /// across both readers and writers so sync immediately invalidates caches.
+    pub fn sync_with_report_shared(
+        &self,
+        scope: &WorktreeScope,
+        force: bool,
+    ) -> Result<(IndexState, SyncData), StoreError> {
+        let _sync_guard = self
+            .sync_lock
+            .lock()
+            .map_err(|_| StoreError::Backend("sync lock poisoned".to_string()))?;
         let wt = Path::new(&scope.worktree_dir);
         if !wt.exists() {
             return Err(StoreError::NotFound(format!(
@@ -136,7 +215,8 @@ impl SqliteIndexStore {
         match build_result {
             Ok((base_sha, report)) => {
                 self.overlay_cache.clear_worktree(&scope.worktree_dir);
-                let cfg = load_aira_config(wt);
+                clear_thread_local_overlay_scope();
+                let (cfg, _) = try_load_aira_config(wt)?;
                 let excludes = build_exclude_globset(
                     &cfg.intel
                         .as_ref()
@@ -168,7 +248,7 @@ impl SqliteIndexStore {
         force: bool,
     ) -> Result<(String, SyncData), StoreError> {
         let wt = Path::new(&scope.worktree_dir);
-        let cfg = load_aira_config(wt);
+        let (cfg, _) = try_load_aira_config(wt)?;
         let intel_cfg = cfg.intel.clone().unwrap_or_default();
         let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
         let registry = ParserRegistry::from_config(&intel_cfg)?;
@@ -457,6 +537,22 @@ impl SqliteIndexStore {
             .map_err(sql_err)?;
         }
 
+        // Run configured `intel.plugins.edges` in full mode so incoming & outgoing
+        // domain edges (e.g. mesh_calls, contract_binds) are persisted in SQLite
+        // and visible to `inspect`, `impact`, and `intel-verify`.
+        if let Some(ref argv) = intel_cfg.plugins.edges {
+            let plugin_edges = run_edges_plugin(argv, wt, &[], PluginMode::Full);
+            tx.execute("DELETE FROM edges WHERE confidence = 'plugin'", [])
+                .map_err(sql_err)?;
+            for edge in &plugin_edges {
+                let mut normalized = edge.clone();
+                normalized.file = normalize_rel_path(&edge.file);
+                normalized.confidence = EdgeConfidence::Plugin;
+                insert_edge_row(&tx, &normalized)?;
+                edges_indexed += 1;
+            }
+        }
+
         // Invalidate verified_cache rows referencing stale blobs.
         for blob in &invalidated_blobs {
             let _ = invalidate_cache_by_blob_in_tx(&tx, blob)?;
@@ -534,46 +630,78 @@ impl SqliteIndexStore {
         &self,
         scope: &WorktreeScope,
         base_sha: &str,
-    ) -> Result<OverlaySnapshot, StoreError> {
+    ) -> Result<Arc<OverlaySnapshot>, StoreError> {
+        let scope_key = (scope.worktree_dir.clone(), base_sha.to_string());
+        let cached_in_rpc = RPC_OVERLAY_SCOPE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth > 0 {
+                st.snapshots.get(&scope_key).cloned()
+            } else {
+                None
+            }
+        });
+        if let Some(snap) = cached_in_rpc {
+            return Ok(snap);
+        }
+
         let wt = Path::new(&scope.worktree_dir);
-        let cfg = load_aira_config(wt);
+        let (cfg, config_hash) = try_load_aira_config(wt)?;
         let intel_cfg = cfg.intel.clone().unwrap_or_default();
         let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
         let registry = ParserRegistry::from_config(&intel_cfg)?;
-        compute_overlay(
+        let snap = Arc::new(compute_overlay(
             scope,
             base_sha,
             &cfg,
+            config_hash,
             &registry,
             &excludes,
             &self.overlay_cache,
-        )
-    }
-}
+        )?);
 
-struct IndexedFileBundle {
-    path: String,
-    blob_sha: String,
-    language: String,
-    kind: String,
-    line_count: u32,
-    code: Option<ParsedFile>,
-    docs: Vec<DocSection>,
-    doc_bodies: Vec<String>,
-    ledger: Option<LedgerRecord>,
-}
+        RPC_OVERLAY_SCOPE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.depth > 0 {
+                st.snapshots.insert(scope_key, Arc::clone(&snap));
+            }
+        });
 
-impl IndexWriter for SqliteIndexStore {
-    fn sync(&mut self, scope: &WorktreeScope, force: bool) -> Result<IndexState, StoreError> {
-        let (state, _) = self.sync_with_report(scope, force)?;
-        Ok(state)
+        Ok(snap)
     }
 
-    fn ingest_scip_file(
-        &mut self,
+    fn resolve_wt_head_cached(&self, wt: &Path) -> Option<String> {
+        let key = wt.display().to_string();
+        let cached = RPC_OVERLAY_SCOPE.with(|cell| {
+            let st = cell.borrow();
+            if st.depth > 0 {
+                st.wt_heads.get(&key).cloned()
+            } else {
+                None
+            }
+        });
+        if let Some(found) = cached {
+            return found;
+        }
+        let head = git::head_sha(wt).ok();
+        RPC_OVERLAY_SCOPE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.depth > 0 {
+                st.wt_heads.insert(key, head.clone());
+            }
+        });
+        head
+    }
+
+    /// Thread-safe `&self` variant of `IndexWriter::ingest_scip_file`.
+    pub fn ingest_scip_file_shared(
+        &self,
         scope: &WorktreeScope,
         scip_path: &Path,
     ) -> Result<usize, StoreError> {
+        let _sync_guard = self
+            .sync_lock
+            .lock()
+            .map_err(|_| StoreError::Backend("sync lock poisoned".to_string()))?;
         let bytes = fs::read(scip_path)?;
         let batch = DefaultScipIngester.ingest_scip(&bytes)?;
 
@@ -628,9 +756,6 @@ impl IndexWriter for SqliteIndexStore {
                 .as_ref()
                 .and_then(|v| serde_json::to_string(v).ok());
 
-            // Upgrade a matching AST/name edge on the same (file, line, src, kind) whose
-            // target matches either the exact SCIP dst or its unqualified symbol name
-            // (so multiple calls on one line never clobber each other).
             let dst_candidates = expand_edge_dst_targets(&edge.dst);
             let mut upgraded_id: Option<i64> = None;
             for cand in &dst_candidates {
@@ -685,6 +810,33 @@ impl IndexWriter for SqliteIndexStore {
     }
 }
 
+struct IndexedFileBundle {
+    path: String,
+    blob_sha: String,
+    language: String,
+    kind: String,
+    line_count: u32,
+    code: Option<ParsedFile>,
+    docs: Vec<DocSection>,
+    doc_bodies: Vec<String>,
+    ledger: Option<LedgerRecord>,
+}
+
+impl IndexWriter for SqliteIndexStore {
+    fn sync(&mut self, scope: &WorktreeScope, force: bool) -> Result<IndexState, StoreError> {
+        let (state, _) = self.sync_with_report_shared(scope, force)?;
+        Ok(state)
+    }
+
+    fn ingest_scip_file(
+        &mut self,
+        scope: &WorktreeScope,
+        scip_path: &Path,
+    ) -> Result<usize, StoreError> {
+        self.ingest_scip_file_shared(scope, scip_path)
+    }
+}
+
 impl IndexStore for SqliteIndexStore {
     fn index_state(&self, scope: &WorktreeScope) -> Result<IndexState, StoreError> {
         let path = self.db_path_for_scope(scope);
@@ -698,15 +850,34 @@ impl IndexStore for SqliteIndexStore {
 
         if state.status == IndexStatus::Ready && state.complete {
             if let Some(ref base_sha) = state.base_sha {
-                let wt = Path::new(&scope.worktree_dir);
-                let cfg = load_aira_config(wt);
-                let excludes = build_exclude_globset(
-                    &cfg.intel
-                        .as_ref()
-                        .map(|i| i.exclude_globs.clone())
-                        .unwrap_or_default(),
-                );
-                state.overlay_files = count_overlay_files(scope, base_sha, &excludes).unwrap_or(0);
+                let scope_key = (scope.worktree_dir.clone(), base_sha.clone());
+                let cached_count = RPC_OVERLAY_SCOPE.with(|cell| {
+                    let st = cell.borrow();
+                    if st.depth > 0 {
+                        st.snapshots.get(&scope_key).map(|s| s.overlay_files())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(n) = cached_count {
+                    state.overlay_files = n;
+                } else if RPC_OVERLAY_SCOPE.with(|cell| cell.borrow().depth > 0) {
+                    state.overlay_files = self
+                        .load_overlay_for_query(scope, base_sha)
+                        .map(|s| s.overlay_files())
+                        .unwrap_or(0);
+                } else {
+                    let wt = Path::new(&scope.worktree_dir);
+                    let (cfg, _) = try_load_aira_config(wt).unwrap_or_default();
+                    let excludes = build_exclude_globset(
+                        &cfg.intel
+                            .as_ref()
+                            .map(|i| i.exclude_globs.clone())
+                            .unwrap_or_default(),
+                    );
+                    state.overlay_files =
+                        count_overlay_files(scope, base_sha, &excludes).unwrap_or(0);
+                }
             }
         }
         Ok(state)
@@ -857,6 +1028,11 @@ impl IndexStore for SqliteIndexStore {
                 }
             }
         }
+        for e in &overlay.plugin_edges {
+            if e.src == src {
+                out.push(e.clone());
+            }
+        }
 
         dedup_and_sort_edges(&mut out);
         Ok(out)
@@ -896,6 +1072,11 @@ impl IndexStore for SqliteIndexStore {
                 if targets.contains(&e.dst) {
                     out.push(e.clone());
                 }
+            }
+        }
+        for e in &overlay.plugin_edges {
+            if targets.contains(&e.dst) || e.dst == dst {
+                out.push(e.clone());
             }
         }
 
@@ -1085,7 +1266,7 @@ impl IndexStore for SqliteIndexStore {
 
         // Include branch-local commits ahead of base_sha in the caller's worktree.
         let wt = Path::new(&scope.worktree_dir);
-        if let Ok(wt_head) = git::head_sha(wt) {
+        if let Some(wt_head) = self.resolve_wt_head_cached(wt) {
             if wt_head != base_sha {
                 let range = format!("{base_sha}..HEAD");
                 if let Ok(branch_commits) = git::recent_commits(wt, Some(&range), limit) {

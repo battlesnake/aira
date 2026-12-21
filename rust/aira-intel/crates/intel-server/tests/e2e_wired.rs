@@ -633,3 +633,408 @@ FAILED tests/test_engine.py::test_compute_score_negative - ValueError: negative 
 
     handle.shutdown().expect("shutdown server");
 }
+
+#[test]
+fn regression_p1_and_p2_counterexamples_e2e() {
+    use intel_proto::{
+        DraftCitation, DraftClaim, DraftEdge, HealthData, IntelConfig, ScoutDraft, VerifiedCitation,
+    };
+    use intel_scout::compute_cited_blobs;
+    use intel_store::{VerifiedCacheEntry, VerifiedCacheStore};
+    use intel_verify::verify_draft;
+
+    let tmp = make_temp_base();
+    let main_repo = tmp.path().join("reg-main");
+    let linked_wt = tmp.path().join("reg-wt");
+    let cache_dir = tmp.path().join("reg-cache");
+    let sock_path = tmp.path().join("reg.sock");
+
+    fs::create_dir_all(&main_repo).expect("create reg main");
+    fs::create_dir_all(&cache_dir).expect("create reg cache");
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.name", "AIRA Reg"]);
+    run_git(&main_repo, &["config", "user.email", "reg@aira.local"]);
+
+    // Mock `edges` plugin script emitting an incoming `mesh_calls` edge from another file.
+    write_file(
+        &main_repo,
+        "scripts/mock_edges.py",
+        "\
+import json, sys
+inp = json.loads(sys.stdin.read() or '{}')
+edge = {
+    'src': 'services/caller/app.py::invoke',
+    'dst': 'src/engine.py::compute_score',
+    'kind': 'mesh_calls',
+    'file': 'services/caller/app.py',
+    'line': 2,
+    'confidence': 'plugin',
+}
+print(json.dumps(edge))
+",
+    );
+
+    write_file(
+        &main_repo,
+        ".aira/config",
+        &serde_json::to_string_pretty(&json!({
+            "schema": 1,
+            "project": { "slug": "reg-demo", "prefixes": ["REG"] },
+            "lease": { "ttl_seconds": 900, "heartbeat_seconds": 30 },
+            "intel": {
+                "languages": ["python", "markdown"],
+                "plugins": {
+                    "edges": ["python3", "scripts/mock_edges.py"]
+                },
+                "gpu": {
+                    "llm_url": "http://127.0.0.1:18421/v1"
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    write_file(&main_repo, "src/engine.py", &make_engine_source(5));
+    write_file(
+        &main_repo,
+        "services/caller/app.py",
+        "def invoke(v: int) -> int:\n    return v + 1\n",
+    );
+    write_file(
+        &main_repo,
+        "tests/test_engine.py",
+        "from src.engine import compute_score\ndef test_ok():\n    assert compute_score(1) == 3\n",
+    );
+    // P1-1 fixture: headings WITHOUT numbers in their text so section_num is purely `§1.2` / `§2.1`.
+    write_file(
+        &main_repo,
+        "docs/GUIDE.md",
+        "\
+# Agent Guide
+
+## Start here
+Setup instructions.
+
+## Persistent scratch
+Never put scratch files in /tmp; use ~/tmp instead.
+
+## Architecture
+Core layout.
+
+### Storage layer
+SQLite WAL details.
+",
+    );
+
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "initial commit"]);
+
+    // P1-4 fixture: create a real --no-ff merge commit so `eval` must include merge commits.
+    run_git(&main_repo, &["checkout", "-b", "feat/branch-change"]);
+    write_file(
+        &main_repo,
+        "src/helper.py",
+        "def helper(x: int) -> int:\n    return x + 10\n",
+    );
+    run_git(&main_repo, &["add", "src/helper.py"]);
+    run_git(&main_repo, &["commit", "-m", "feat: add helper"]);
+    run_git(&main_repo, &["checkout", "main"]);
+    run_git(
+        &main_repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge feat/branch-change",
+            "feat/branch-change",
+        ],
+    );
+
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/delete-check",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+
+    let main_str = fs::canonicalize(&main_repo).unwrap().display().to_string();
+    let wt_str = fs::canonicalize(&linked_wt).unwrap().display().to_string();
+    let common_str = fs::canonicalize(main_repo.join(".git"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    let backend = Arc::new(LiveBackend::with_cache_dir(&cache_dir));
+    let store_ref = Arc::clone(backend.store());
+    let server = Arc::new(IntelServer::new(ServerConfig::new(&sock_path), backend));
+    let handle = server.clone().spawn().expect("spawn reg server");
+
+    // Sync via socket -> runs full-mode `edges` plugin and updates `gpu_configured`.
+    let sync_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-sync",
+            &common_str,
+            &main_str,
+            ToolName::Sync,
+            json!({ "force": true }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc sync");
+    assert!(sync_resp.ok, "sync failed: {sync_resp:?}");
+
+    // P2-3: health reports `gpu_configured == true` after loading config with `gpu.llm_url`.
+    let health_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new("reg-health", "", "", ToolName::Health, json!({})),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc health");
+    assert!(health_resp.ok);
+    let health: HealthData = serde_json::from_value(health_resp.data.unwrap()).unwrap();
+    assert!(health.gpu_configured, "expected gpu_configured=true");
+
+    // P1-1: `docs --op toc` produces `§1.2`, and `docs --op section --section §1.2` matches
+    // exact `Persistent scratch`, while nonexistent `§9.9` fails closed with E_NOT_FOUND.
+    let toc_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-toc",
+            &common_str,
+            &main_str,
+            ToolName::AiraDocs,
+            json!({ "operation": "toc", "path": "docs/GUIDE.md" }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc toc");
+    assert!(toc_resp.ok, "toc failed: {toc_resp:?}");
+    let toc: DocsResult = serde_json::from_value(toc_resp.data.unwrap()).unwrap();
+    let scratch_sec = toc
+        .sections
+        .iter()
+        .find(|s| s.heading == "Persistent scratch")
+        .expect("Persistent scratch in toc");
+    let toc_sec_num = scratch_sec
+        .section_num
+        .clone()
+        .expect("section_num present");
+
+    let sec_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-sec",
+            &common_str,
+            &main_str,
+            ToolName::AiraDocs,
+            json!({ "operation": "section", "path": "docs/GUIDE.md", "section": toc_sec_num }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc section");
+    assert!(
+        sec_resp.ok,
+        "section lookup by toc section_num failed: {sec_resp:?}"
+    );
+    let sec_res: DocsResult = serde_json::from_value(sec_resp.data.unwrap()).unwrap();
+    assert_eq!(sec_res.sections[0].heading, "Persistent scratch");
+    assert!(sec_res.slices[0].content.contains("~/tmp"));
+
+    let bad_sec = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-bad-sec",
+            &common_str,
+            &main_str,
+            ToolName::AiraDocs,
+            json!({ "operation": "section", "path": "docs/GUIDE.md", "section": "§9.9" }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc bad section");
+    assert!(!bad_sec.ok);
+    assert_eq!(bad_sec.code.as_deref(), Some(codes::E_NOT_FOUND));
+
+    // P1-6: incoming `mesh_calls` edge from `services/caller/app.py` is visible to
+    // `aira_inspect`, `aira_impact --op preflight`, AND `intel-verify`.
+    let inspect_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-inspect-mesh",
+            &common_str,
+            &main_str,
+            ToolName::AiraInspect,
+            json!({ "target": "src/engine.py", "operation": "target" }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc inspect mesh");
+    assert!(inspect_resp.ok, "inspect mesh failed: {inspect_resp:?}");
+    let inspect_res: InspectResult = serde_json::from_value(inspect_resp.data.unwrap()).unwrap();
+    assert!(
+        inspect_res
+            .callers
+            .mesh_or_contract
+            .iter()
+            .any(|e| e.src == "services/caller/app.py::invoke" && e.kind == "mesh_calls"),
+        "expected incoming mesh_calls caller from plugin, got {:?}",
+        inspect_res.callers
+    );
+
+    let impact_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-impact-mesh",
+            &common_str,
+            &main_str,
+            ToolName::AiraImpact,
+            json!({ "operation": "preflight", "targets": ["src/engine.py"] }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc impact mesh");
+    assert!(impact_resp.ok, "impact preflight failed: {impact_resp:?}");
+    let impact_res: ImpactResult = serde_json::from_value(impact_resp.data.unwrap()).unwrap();
+    let preflight = impact_res.preflight.expect("preflight");
+    assert!(
+        preflight
+            .blast_radius
+            .iter()
+            .any(|n| n.file == "services/caller/app.py"),
+        "expected services/caller/app.py in preflight blast_radius, got {:?}",
+        preflight.blast_radius
+    );
+
+    let main_scope = WorktreeScope::new(&common_str, &main_str);
+    let draft = ScoutDraft {
+        claims: vec![DraftClaim {
+            text: "services/caller/app.py invokes compute_score via mesh".to_string(),
+            evidence_ids: vec!["e1".to_string()],
+        }],
+        citations: vec![DraftCitation {
+            id: "e1".to_string(),
+            path: "src/engine.py".to_string(),
+            start_line: 6,
+            end_line: 10,
+            anchor: "def compute_score(".to_string(),
+        }],
+        edges: vec![DraftEdge {
+            src: "services/caller/app.py::invoke".to_string(),
+            dst: "src/engine.py::compute_score".to_string(),
+            kind: "mesh_calls".to_string(),
+        }],
+        ledger_ids: vec![],
+        test_targets: vec!["tests/test_engine.py".to_string()],
+        gaps: vec![],
+    };
+    let verified = verify_draft(
+        store_ref.as_ref(),
+        &main_scope,
+        &IntelConfig::default(),
+        &draft,
+        500,
+    )
+    .expect("intel-verify must accept plugin mesh_calls edge");
+    assert_eq!(verified.status, ResponseStatus::Ok);
+
+    // P1-5: SQLite verified_cache read-through serves cached VerifiedBrief on `aira_scout`
+    // and auto-invalidates when a cited file changes!
+    let cache_key = "*::How does caller reach compute_score?";
+    let cited_blobs = compute_cited_blobs(&main_repo, &verified).expect("cited blobs");
+    store_ref
+        .put_verified_cache(
+            &main_scope,
+            &VerifiedCacheEntry {
+                key: cache_key.to_string(),
+                cited_blobs,
+                brief_json: serde_json::to_string(&verified).unwrap(),
+                created_at: 1,
+            },
+        )
+        .expect("put_verified_cache");
+    let cached_scout = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-scout-cache-hit",
+            &common_str,
+            &main_str,
+            ToolName::AiraScout,
+            json!({ "question": "How does caller reach compute_score?", "max_tokens": 500 }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc scout cache hit");
+    assert!(cached_scout.ok);
+    assert_eq!(cached_scout.status, ResponseStatus::Ok);
+    let cached_brief: VerifiedBrief = serde_json::from_value(cached_scout.data.unwrap()).unwrap();
+    assert_eq!(cached_brief.claims.len(), 1);
+    assert!(cached_brief
+        .citations
+        .iter()
+        .any(|c: &VerifiedCitation| c.path == "src/engine.py"));
+
+    // P1-2: Deleting `src/engine.py` in linked worktree must fail closed with E_NOT_FOUND
+    // rather than resolving to `tests/test_engine.py` via fuzzy FTS fallback!
+    fs::remove_file(linked_wt.join("src/engine.py")).expect("delete engine.py in wt");
+    let deleted_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-deleted-file",
+            &common_str,
+            &wt_str,
+            ToolName::AiraInspect,
+            json!({ "target": "src/engine.py", "operation": "outline" }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc deleted inspect");
+    assert!(
+        !deleted_resp.ok,
+        "deleted file must NOT return ok: {deleted_resp:?}"
+    );
+    assert_eq!(deleted_resp.code.as_deref(), Some(codes::E_NOT_FOUND));
+
+    // P1-4: `eval --limit 5` includes merge commits (not silently dropped).
+    let eval_resp = server.run_eval(
+        &main_scope,
+        &EvalParams {
+            limit: Some(5),
+            base_ref: None,
+        },
+    );
+    assert!(eval_resp.ok, "eval failed: {eval_resp:?}");
+    let eval_data = eval_resp.data.unwrap();
+    let total_cases = eval_data["summary"]["total_cases"].as_u64().unwrap_or(0);
+    assert!(
+        total_cases >= 2,
+        "expected merge commit + initial commit (>=2 cases), got {total_cases}: {eval_data}"
+    );
+
+    // P1-7: `pr_snapshot` makes zero outbound `gh` calls by default (`pr_meta` is None).
+    let snap_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "reg-pr-snap",
+            &common_str,
+            &main_str,
+            ToolName::AiraImpact,
+            json!({ "operation": "pr_snapshot" }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc pr_snapshot");
+    assert!(snap_resp.ok, "pr_snapshot failed: {snap_resp:?}");
+    let snap_res: ImpactResult = serde_json::from_value(snap_resp.data.unwrap()).unwrap();
+    assert!(
+        snap_res.pr_snapshot.unwrap().pr_meta.is_none(),
+        "pr_meta must be None without explicit opt-in"
+    );
+
+    handle.shutdown().expect("shutdown reg server");
+}

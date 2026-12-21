@@ -100,15 +100,31 @@ fn intel_config_defaults_and_rejects_invalid_and_unknown_fields() {
     let unknown = serde_json::from_str::<IntelConfig>(r#"{"unknown_key": true}"#);
     assert!(unknown.is_err());
 
-    // Non-loopback GPU URL must be rejected
-    let bad_gpu = IntelConfig {
+    // Non-loopback GPU URL, userinfo smuggling, and non-http schemes must be rejected
+    for bad_url in [
+        "https://api.example.com/v1",
+        "http://127.0.0.1:80@evil.com/v1",
+        "http://localhost@evil.com:18421/v1",
+        "https://127.0.0.1:18421/v1",
+        "http://127.0.0.1:0/v1",
+    ] {
+        let bad_gpu = IntelConfig {
+            gpu: GpuConfig {
+                llm_url: Some(bad_url.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_gpu.validate().is_err(), "must reject {bad_url}");
+    }
+    let ipv6_gpu = IntelConfig {
         gpu: GpuConfig {
-            llm_url: Some("https://api.example.com/v1".into()),
+            llm_url: Some("http://[::1]:18421/v1".into()),
             ..Default::default()
         },
         ..Default::default()
     };
-    assert!(bad_gpu.validate().is_err());
+    ipv6_gpu.validate().expect("loopback ipv6 valid");
 
     // Invalid regex rejected
     let bad_re = IntelConfig {
