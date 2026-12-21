@@ -9,4 +9,5 @@ publish.workspace = true
 [dependencies]
 intel-proto.workspace = true
 intel-store.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
