@@ -10,4 +10,6 @@ publish.workspace = true
 intel-proto.workspace = true
 intel-store.workspace = true
 intel-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
