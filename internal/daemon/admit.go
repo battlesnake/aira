@@ -3476,9 +3476,11 @@ func (s *Server) timeoutAdmitWaiter(queue *sliceQueue, waiter *admitWaiter) {
 
 func (s *Server) releaseAdmitWaiter(queue *sliceQueue, waiter *admitWaiter) {
 	queue.mu.Lock()
+	scopeID := waiter.scopeID
 	released := releaseAdmitWaiterLocked(queue, waiter)
 	queue.mu.Unlock()
 	if released {
+		s.notifyScopeLeaseReleased(scopeID)
 		s.afterAdmitRelease(queue)
 	}
 }
@@ -3495,9 +3497,11 @@ func (s *Server) releaseAdmitWaiter(queue *sliceQueue, waiter *admitWaiter) {
 // is not).
 func (s *Server) releaseAdmitWaiterAnchored(queue *sliceQueue, waiter *admitWaiter, conn net.Conn) bool {
 	queue.mu.Lock()
+	scopeID := waiter.scopeID
 	released := releaseAdmitWaiterLockedAnchored(queue, waiter, conn)
 	queue.mu.Unlock()
 	if released {
+		s.notifyScopeLeaseReleased(scopeID)
 		s.afterAdmitRelease(queue)
 	}
 	return released

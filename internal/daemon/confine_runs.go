@@ -78,6 +78,7 @@ func (s *Server) confineRun(args map[string]any) core.Response {
 	if err := s.db.RecordConfineRun(ctx, report); err != nil {
 		return core.Response{Code: CodeInternal, Error: CodeInternal + ": record confine run: " + err.Error()}
 	}
+	s.notifyScopeRunCompleted(report)
 	return core.Response{OK: true, Code: "OK", Data: map[string]any{"recorded": true}}
 }
 

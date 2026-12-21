@@ -177,6 +177,13 @@ type Server struct {
 	admitSliceHeadroomBase       int64
 	admitSliceHeadroomSupervisor int64
 
+	// Event-driven scope completion hub for `aira confine --wait`.
+	scopeWaitMu          sync.Mutex
+	scopeWaiters         map[string]map[chan scopeWaitEvent]struct{}
+	recentScopeRuns      map[string]runner.ConfineRunReport
+	recentScopeOrder     []string
+	scopeWaitSettleGrace time.Duration
+
 	// workerScopeSeq is the daemon-monotonic worker-scope sequence (S2a §16a). The
 	// worker id is minted as CONFINE-aitest-w<seq>-<parentPid>-<stamp>, so
 	// (seq, parentPid, stamp) is unique by construction — no per-outer-scope
@@ -998,6 +1005,21 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 			s.OnRequest(request.Scope, request.Request)
 		}
 		wrote = s.reply(conn, responseFrame(s.confineStats(request.Request.Args)))
+		return
+	}
+	if verb == "confine-wait" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		connCtx, cancelConn := context.WithCancel(ctx)
+		go func() {
+			var one [1]byte
+			_, _ = conn.Read(one[:])
+			cancelConn()
+		}()
+		response := s.confineWait(connCtx, request.Request.Args)
+		cancelConn()
+		wrote = s.reply(conn, responseFrame(response))
 		return
 	}
 	if verb == "confine-list" || verb == "confine-kill" || verb == "confine-front" || verb == "confine-resize" || verb == "confine-session-tier" {
