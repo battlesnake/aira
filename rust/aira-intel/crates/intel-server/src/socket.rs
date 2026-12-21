@@ -97,7 +97,11 @@ pub fn read_ndjson_frame<R: BufRead>(
     let max_drain = max_bytes.saturating_add(64 * 1024);
 
     loop {
-        let chunk = reader.fill_buf()?;
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        };
         if chunk.is_empty() {
             if too_large {
                 return Err(FrameError::TooLarge { max_bytes });

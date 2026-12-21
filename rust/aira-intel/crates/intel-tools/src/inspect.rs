@@ -193,13 +193,25 @@ pub fn handle_inspect_with_runner(
         });
     }
 
-    // 5. Fetch slices first for `operation: "symbol"` so requested bodies always get priority.
+    // 5. Reserve symbol metadata first so requested symbols are never dropped when
+    //    their source body exceeds `budget_tokens`, then slice bodies for `operation: "symbol"`.
+    let mut out_symbols = Vec::new();
+    for sym in &selected_symbols {
+        let cost = estimate_symbol_tokens(sym);
+        if budget.try_consume(cost) {
+            out_symbols.push(sym.clone());
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
     let mut slices = Vec::new();
     if include_slices && matches!(params.operation, InspectOperation::Symbol) {
         collect_symbol_slices(
             store,
             scope,
-            &selected_symbols,
+            &out_symbols,
             &mut budget,
             &mut slices,
             &mut truncated,
@@ -319,18 +331,7 @@ pub fn handle_inspect_with_runner(
     }
     recent_commits.truncate(MAX_RECENT_COMMITS);
 
-    // 12. Apply `budget_tokens` cleanly across symbols, slices, callers, callees, tests, commits.
-    let mut out_symbols = Vec::new();
-    for sym in &selected_symbols {
-        let cost = estimate_symbol_tokens(sym);
-        if budget.try_consume(cost) {
-            out_symbols.push(sym.clone());
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
+    // 12. Apply remaining `budget_tokens` cleanly across slices (target op), callers, callees, tests, commits.
     if include_slices && matches!(params.operation, InspectOperation::Target) {
         collect_symbol_slices(
             store,

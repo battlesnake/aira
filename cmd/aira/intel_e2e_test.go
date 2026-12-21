@@ -1,0 +1,418 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"aira/internal/intelclient"
+)
+
+func findAiraIntelBinary(t *testing.T) string {
+	t.Helper()
+	if envBin := strings.TrimSpace(os.Getenv("AIRA_INTEL_BIN")); envBin != "" {
+		if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+			return envBin
+		}
+		t.Fatalf("AIRA_INTEL_BIN=%q does not exist", envBin)
+	}
+	candidates := []string{
+		filepath.Join("..", "..", "rust", "aira-intel", "target", "release", "aira-intel"),
+		filepath.Join("..", "..", "rust", "aira-intel", "target", "debug", "aira-intel"),
+	}
+	for _, cand := range candidates {
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+			return abs
+		}
+	}
+	t.Skip("aira-intel Rust binary not built (run `make build-intel` or set AIRA_INTEL_BIN to enable Go<->Rust E2E test)")
+	return ""
+}
+
+func runGitE2E(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=AIRA GoRust E2E",
+		"GIT_AUTHOR_EMAIL=e2e@aira.local",
+		"GIT_COMMITTER_NAME=AIRA GoRust E2E",
+		"GIT_COMMITTER_EMAIL=e2e@aira.local",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+	}
+}
+
+func writeFixtureFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", full, err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", full, err)
+	}
+}
+
+func makePythonEngineFixture(leadingCommentLines int) string {
+	var b strings.Builder
+	for i := 1; i <= leadingCommentLines; i++ {
+		fmt.Fprintf(&b, "# filler line %d\n", i)
+	}
+	// `def compute_score(x: int) -> int:` lands on line leadingCommentLines+1.
+	b.WriteString("def compute_score(x: int) -> int:\n")
+	b.WriteString("    # covers: VR-207\n")
+	b.WriteString("    if x < 0:\n")
+	b.WriteString("        raise ValueError(\"negative input\")\n")
+	b.WriteString("    return x * 2 + 1\n")
+	return b.String()
+}
+
+func TestGoRustIntelLiveUnixSocketE2E(t *testing.T) {
+	intelBin := findAiraIntelBinary(t)
+
+	// Short socket directory under ~/tmp (fallback to os.MkdirTemp) so sun_path < 108 bytes.
+	sockBase := ""
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		homeTmp := filepath.Join(home, "tmp")
+		if os.MkdirAll(homeTmp, 0o755) == nil {
+			sockBase = homeTmp
+		}
+	}
+	sockDir, err := os.MkdirTemp(sockBase, "aira-e2e-")
+	if err != nil {
+		t.Fatalf("mkdirtemp sockdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	sockPath := filepath.Join(sockDir, "intel.sock")
+	cacheDir := filepath.Join(sockDir, "cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatalf("mkdir cache: %v", err)
+	}
+
+	// Build a temporary git repository + linked worktree.
+	mainRepo := filepath.Join(sockDir, "repo-main")
+	linkedWT := filepath.Join(sockDir, "repo-wt")
+	if err := os.MkdirAll(mainRepo, 0o755); err != nil {
+		t.Fatalf("mkdir mainRepo: %v", err)
+	}
+	runGitE2E(t, mainRepo, "init", "-b", "main")
+	runGitE2E(t, mainRepo, "config", "user.name", "AIRA GoRust E2E")
+	runGitE2E(t, mainRepo, "config", "user.email", "e2e@aira.local")
+
+	writeFixtureFile(t, mainRepo, ".aira/config", `{
+  "schema": 2,
+  "project": { "slug": "go-rust-e2e" },
+  "store": {
+    "format": "entry-v1",
+    "dir": ".aira/entries",
+    "classes": [{
+      "name": "tickets",
+      "prefixes": ["VR"],
+      "statuses": ["open", "done", "superseded"],
+      "dead": ["superseded"],
+      "default_status": "open"
+    }]
+  },
+  "lease": { "ttl_seconds": 900, "heartbeat_seconds": 30 },
+  "intel": {
+    "languages": ["python", "markdown"],
+    "docs": {
+      "weights": [
+        {"glob": "docs/GUIDE.md", "weight": 120},
+        {"glob": "docs/retired/**", "weight": 5, "retired": true}
+      ]
+    }
+  }
+}
+`)
+	// `def compute_score` at line 31 on main.
+	writeFixtureFile(t, mainRepo, "src/engine.py", makePythonEngineFixture(30))
+	writeFixtureFile(t, mainRepo, "tests/test_engine.py", `from src.engine import compute_score
+
+# verifies: VR-207
+def test_compute_positive():
+    assert compute_score(2) == 5
+
+def test_compute_negative():
+    assert compute_score(-1) == 0
+`)
+	writeFixtureFile(t, mainRepo, "docs/GUIDE.md", `# Guide
+
+## Start here
+Setup steps.
+
+## Persistent scratch
+Never put scratch files in /tmp; use ~/tmp instead.
+`)
+	writeFixtureFile(t, mainRepo, ".aira/entries/VR-207.md", "---\nstatus: open\n---\n\n# Engine contract\n\nKeep compute_score accurate.\n")
+	writeFixtureFile(t, mainRepo, ".aira/entries/VR-208.md", "---\nstatus: superseded\n---\n\n# Old engine\n\nSuperseded by VR-207.\n")
+	writeFixtureFile(t, mainRepo, "affected.toml", "[suites.unit]\npaths = [\"tests/test_engine.py\"]\ntimeout_s = 60\n")
+
+	runGitE2E(t, mainRepo, "add", ".")
+	runGitE2E(t, mainRepo, "commit", "-m", "feat(engine): add compute_score for VR-207")
+	runGitE2E(t, mainRepo, "worktree", "add", "-b", "feat/shift", linkedWT)
+
+	// Shift `def compute_score` to line 36 in the linked worktree (uncommitted).
+	writeFixtureFile(t, linkedWT, "src/engine.py", makePythonEngineFixture(35))
+
+	mainCanon, _ := filepath.EvalSymlinks(mainRepo)
+	wtCanon, _ := filepath.EvalSymlinks(linkedWT)
+
+	// Start the real Rust `aira-intel serve` daemon with isolated XDG_CACHE_HOME.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	daemonCmd := exec.CommandContext(ctx, intelBin, "serve", "--socket", sockPath)
+	var daemonStderr bytes.Buffer
+	daemonCmd.Stderr = &daemonStderr
+	daemonCmd.Env = append(os.Environ(), "XDG_CACHE_HOME="+cacheDir)
+	if err := daemonCmd.Start(); err != nil {
+		t.Fatalf("start aira-intel serve: %v", err)
+	}
+	t.Cleanup(func() {
+		if daemonCmd.Process != nil {
+			_ = daemonCmd.Process.Signal(syscall.SIGTERM)
+			done := make(chan error, 1)
+			go func() { done <- daemonCmd.Wait() }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				_ = daemonCmd.Process.Kill()
+				<-done
+			}
+		}
+	})
+
+	client := &intelclient.Client{SocketPath: sockPath, Timeout: 10 * time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp := client.Health(context.Background(), intelclient.RepoScope{})
+		if resp.OK && resp.Status == intelclient.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("aira-intel daemon did not become healthy on %s; last=%+v stderr=%s", sockPath, resp, daemonStderr.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sockPath, Timeout: 15 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	// 1. Go CLI: pre-sync inspect must return exit 3 (`unevaluated`, `U_INTEL_INDEX_MISSING`).
+	var stdout, stderr bytes.Buffer
+	exit := Run([]string{"--scope-dir", mainCanon, "intel", "inspect", "src/engine.py", "--op", "outline"}, &stdout, &stderr)
+	if exit != 3 {
+		t.Fatalf("pre-sync CLI inspect exit=%d, want 3; stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
+	}
+	var preResp intelclient.Response
+	if err := json.Unmarshal(stdout.Bytes(), &preResp); err != nil {
+		t.Fatalf("decode pre-sync response: %v", err)
+	}
+	if preResp.OK || preResp.Status != intelclient.StatusUnevaluated || preResp.Code != "U_INTEL_INDEX_MISSING" {
+		t.Fatalf("unexpected pre-sync response: %+v", preResp)
+	}
+
+	// 2. Go CLI: `aira intel sync` indexes the repo.
+	stdout.Reset()
+	stderr.Reset()
+	if exit := Run([]string{"--scope-dir", mainCanon, "intel", "sync"}, &stdout, &stderr); exit != 0 {
+		t.Fatalf("CLI sync exit=%d stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
+	}
+	var syncResp intelclient.Response
+	if err := json.Unmarshal(stdout.Bytes(), &syncResp); err != nil {
+		t.Fatalf("decode sync response: %v", err)
+	}
+	if !syncResp.OK || syncResp.IndexState == nil || !syncResp.IndexState.Complete {
+		t.Fatalf("unexpected sync response: %+v", syncResp)
+	}
+
+	// 3. Go CLI: `aira intel inspect` shows line 31 on main vs line 36 on linked worktree!
+	inspectLine := func(scopeDir string) (int, int) {
+		stdout.Reset()
+		stderr.Reset()
+		code := Run([]string{"--scope-dir", scopeDir, "intel", "inspect", "src/engine.py", "--op", "symbol", "--names", "compute_score", "--slices"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("CLI inspect(%s) exit=%d stdout=%s stderr=%s", scopeDir, code, stdout.String(), stderr.String())
+		}
+		var resp intelclient.Response
+		if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+			t.Fatalf("decode inspect: %v", err)
+		}
+		var data struct {
+			Symbols []struct {
+				Name      string `json:"name"`
+				StartLine int    `json:"start_line"`
+			} `json:"symbols"`
+		}
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			t.Fatalf("decode inspect data: %v", err)
+		}
+		for _, sym := range data.Symbols {
+			if sym.Name == "compute_score" {
+				overlay := 0
+				if resp.IndexState != nil {
+					overlay = resp.IndexState.OverlayFiles
+				}
+				return sym.StartLine, overlay
+			}
+		}
+		t.Fatalf("compute_score missing in %s: %s", scopeDir, string(resp.Data))
+		return 0, 0
+	}
+	if line, _ := inspectLine(mainCanon); line != 31 {
+		t.Fatalf("main compute_score start_line=%d, want 31", line)
+	}
+	if line, overlay := inspectLine(wtCanon); line != 36 || overlay < 1 {
+		t.Fatalf("wt compute_score start_line=%d overlay=%d, want line=36 overlay>=1", line, overlay)
+	}
+
+	// 4. Go MCP server live calls against the Rust daemon across all 5 tools!
+	mcpCall := func(id int, tool string, args map[string]any) (bool, intelclient.Response) {
+		server := newMCPServer(nil)
+		reqObj := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tool, "arguments": args},
+		}
+		lineBytes, err := json.Marshal(reqObj)
+		if err != nil {
+			t.Fatalf("marshal mcp req: %v", err)
+		}
+		var out bytes.Buffer
+		if err := server.Serve(context.Background(), bytes.NewReader(append(lineBytes, '\n')), &out, &bytes.Buffer{}); err != nil {
+			t.Fatalf("mcp Serve(%s): %v", tool, err)
+		}
+		var rpcResp mcpResponse
+		if err := json.Unmarshal(out.Bytes(), &rpcResp); err != nil {
+			t.Fatalf("unmarshal mcpResponse(%s): %v (raw=%s)", tool, err, out.String())
+		}
+		if rpcResp.Error != nil {
+			t.Fatalf("mcp RPC error(%s): %+v", tool, rpcResp.Error)
+		}
+		var res struct {
+			IsError           bool                 `json:"isError"`
+			StructuredContent intelclient.Response `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(rpcResp.Result, &res); err != nil {
+			t.Fatalf("unmarshal mcp result(%s): %v", tool, err)
+		}
+		return res.IsError, res.StructuredContent
+	}
+
+	// 4a. MCP `aira_inspect` on linked worktree -> line 36 + slice.
+	isErr, inspResp := mcpCall(1, "aira_inspect", map[string]any{
+		"target":         "src/engine.py",
+		"operation":      "symbol",
+		"names":          []string{"compute_score"},
+		"include_slices": true,
+		"scope_dir":      wtCanon,
+	})
+	if isErr || !inspResp.OK || !strings.Contains(string(inspResp.Data), `"start_line":36`) {
+		t.Fatalf("MCP aira_inspect wt mismatch: isErr=%v resp=%+v data=%s", isErr, inspResp, string(inspResp.Data))
+	}
+
+	// 4b. MCP `aira_docs` section `§1.2` (`Persistent scratch`) + ledger (`VR-207`, `VR-208`).
+	isErr, docSecResp := mcpCall(2, "aira_docs", map[string]any{
+		"operation": "section",
+		"path":      "docs/GUIDE.md",
+		"section":   "§1.2",
+		"scope_dir": wtCanon,
+	})
+	if isErr || !docSecResp.OK || !strings.Contains(string(docSecResp.Data), "Persistent scratch") {
+		t.Fatalf("MCP aira_docs §1.2 mismatch: isErr=%v resp=%+v data=%s", isErr, docSecResp, string(docSecResp.Data))
+	}
+
+	isErr, ledgerResp := mcpCall(3, "aira_docs", map[string]any{
+		"operation": "ledger",
+		"ids":       []string{"VR-207", "VR-208"},
+		"scope_dir": wtCanon,
+	})
+	if isErr || !ledgerResp.OK || !strings.Contains(string(ledgerResp.Data), "VR-208") || !strings.Contains(string(ledgerResp.Data), "retired_warnings") {
+		t.Fatalf("MCP aira_docs ledger mismatch: isErr=%v resp=%+v data=%s", isErr, ledgerResp, string(ledgerResp.Data))
+	}
+
+	// 4c. MCP `aira_impact` (`query_structured` + `preflight`).
+	isErr, impResp := mcpCall(4, "aira_impact", map[string]any{
+		"operation": "query_structured",
+		"path":      "affected.toml",
+		"selector":  "suites.unit.timeout_s",
+		"scope_dir": wtCanon,
+	})
+	if isErr || !impResp.OK || !strings.Contains(string(impResp.Data), "60") {
+		t.Fatalf("MCP aira_impact query_structured mismatch: isErr=%v resp=%+v data=%s", isErr, impResp, string(impResp.Data))
+	}
+
+	// 4d. MCP `aira_diagnose` on a pytest failure log with secret redaction + dual slices.
+	logPath := filepath.Join(sockDir, "pytest.log")
+	pytestLog := `============================= FAILURES =============================
+_______________________ test_compute_negative ______________________
+
+    def test_compute_negative():
+>       assert compute_score(-1) == 0
+
+tests/test_engine.py:8:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    def compute_score(x: int) -> int:
+        if x < 0:
+>           raise ValueError("negative input token=ghp_1234567890abcdefghij1234567890abcd")
+E           ValueError: negative input token=ghp_1234567890abcdefghij1234567890abcd
+
+src/engine.py:39: ValueError
+=========================== short test summary info ============================
+FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
+`
+	if err := os.WriteFile(logPath, []byte(pytestLog), 0o644); err != nil {
+		t.Fatalf("write pytest.log: %v", err)
+	}
+	isErr, diagResp := mcpCall(5, "aira_diagnose", map[string]any{
+		"log_path":       logPath,
+		"include_slices": true,
+		"scope_dir":      wtCanon,
+	})
+	diagData := string(diagResp.Data)
+	if isErr || !diagResp.OK || !strings.Contains(diagData, `"tool":"pytest"`) || strings.Contains(diagData, "ghp_1234567890") || !strings.Contains(diagData, "callee_slice") {
+		t.Fatalf("MCP aira_diagnose mismatch: isErr=%v resp=%+v data=%s", isErr, diagResp, diagData)
+	}
+
+	// 4e. MCP `aira_scout` without GPU sidecar returns honest `partial_facts_only`.
+	isErr, scoutResp := mcpCall(6, "aira_scout", map[string]any{
+		"question":   "How does compute_score handle VR-207?",
+		"max_tokens": 500,
+		"scope_dir":  wtCanon,
+	})
+	if isErr || !scoutResp.OK || scoutResp.Status != intelclient.StatusPartialFactsOnly || scoutResp.Code != "W_INTEL_PARTIAL_FACTS" {
+		t.Fatalf("MCP aira_scout mismatch: isErr=%v resp=%+v data=%s", isErr, scoutResp, string(scoutResp.Data))
+	}
+
+	// 4f. Deleting `src/engine.py` in linked worktree fails closed with `E_NOT_FOUND`.
+	if err := os.Remove(filepath.Join(wtCanon, "src", "engine.py")); err != nil {
+		t.Fatalf("remove wt src/engine.py: %v", err)
+	}
+	isErr, delResp := mcpCall(7, "aira_inspect", map[string]any{
+		"target":    "src/engine.py",
+		"operation": "outline",
+		"scope_dir": wtCanon,
+	})
+	if !isErr || delResp.OK || delResp.Code != "E_NOT_FOUND" {
+		t.Fatalf("deleted file must fail closed with E_NOT_FOUND: isErr=%v resp=%+v", isErr, delResp)
+	}
+}
