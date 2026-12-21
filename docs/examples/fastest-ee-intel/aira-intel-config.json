@@ -1,0 +1,55 @@
+{
+  "intel": {
+    "languages": ["python", "javascript", "markdown"],
+    "exclude_globs": [
+      "vendor/**",
+      "ohw-study-repos/**",
+      ".claude/worktrees/**"
+    ],
+    "unit_globs": [
+      {"kind": "service", "glob": "fastest_ee/services/*/**"},
+      {"kind": "step", "glob": "fastest_ee/steps/*/**"},
+      {"kind": "gateway", "glob": "fastest_ee/gateways/*/**"},
+      {"kind": "dialer", "glob": "fastest_ee/dialers/*/**"},
+      {"kind": "contract", "glob": "fastest_ee/contracts/**"},
+      {"kind": "lib", "glob": "fastest_ee/libs/*/**"}
+    ],
+    "citations": {
+      "covers_regex": "\\bcovers:\\s*([A-Z]+-\\d+(?:\\s*,\\s*[A-Z]+-\\d+)*)",
+      "verifies_regex": "\\bverifies:\\s*([A-Z]+-\\d+(?:\\s*,\\s*[A-Z]+-\\d+)*)"
+    },
+    "docs": {
+      "weights": [
+        {"glob": "docs/MAP.md", "weight": 120},
+        {"glob": "docs/architecture/**", "weight": 100},
+        {"glob": "docs/dev/**", "weight": 60},
+        {"glob": "docs/plans/**", "weight": 30},
+        {"glob": "docs/retired/**", "weight": 5, "retired": true}
+      ],
+      "index_files": [
+        "docs/README.md",
+        "docs/plans/README.md"
+      ]
+    },
+    "plugins": {
+      "edges": ["python3", "scripts/intel_edges_plugin.py"],
+      "impact": ["python3", "scripts/intel_impact_plugin.py"],
+      "log_parsers": ["python3", "scripts/intel_logs_plugin.py"]
+    },
+    "checkers": {
+      "ruff": [
+        "fastest_ee/libs/engine/.venv/bin/ruff",
+        "check",
+        "--output-format=json"
+      ],
+      "pyright": ["pyright", "--outputjson"]
+    },
+    "gpu": {
+      "llm_url": "http://127.0.0.1:18421/v1",
+      "embed_url": "http://127.0.0.1:18422/v1",
+      "vram_budget": "9G",
+      "max_slots": 3,
+      "scout_timeout_ms": 9000
+    }
+  }
+}
