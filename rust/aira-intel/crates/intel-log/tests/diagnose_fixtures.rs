@@ -1,0 +1,1320 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use intel_log::{
+    diagnose_with_options, handle_diagnose, DiagnoseOptions, LogError, SystemJobLogResolver,
+};
+use intel_proto::{
+    codes, contains_secret, CommitRecord, DiagnoseParams, DocSection, EdgeRecord, IndexState,
+    IntelConfig, LedgerRecord, PluginsConfig, SourceSlice, SymbolKind, SymbolRecord,
+};
+use intel_store::{IndexStore, StoreError, StubStore, WorktreeScope};
+
+static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempWorktree {
+    root: PathBuf,
+}
+
+impl TempWorktree {
+    fn new(name: &str) -> Self {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("intel-log-test-tmp");
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = base.join(format!("fixture-{name}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp worktree");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, content).expect("write fixture file");
+        full
+    }
+
+    fn scope(&self) -> WorktreeScope {
+        let s = self.root.to_string_lossy().into_owned();
+        WorktreeScope::new(format!("{s}/.git"), s)
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TempWorktree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Mock store that serves custom worktree overlay lines and symbol metadata
+/// so tests verify `IndexStore::read_worktree_lines` is preferred over disk.
+struct OverlayMockStore {
+    files: HashMap<String, Vec<String>>,
+    symbols: HashMap<String, Vec<SymbolRecord>>,
+}
+
+impl OverlayMockStore {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            symbols: HashMap::new(),
+        }
+    }
+
+    fn with_file(mut self, path: &str, content: &str) -> Self {
+        self.files.insert(
+            path.to_string(),
+            content.lines().map(ToString::to_string).collect(),
+        );
+        self
+    }
+
+    fn with_symbol(mut self, sym: SymbolRecord) -> Self {
+        self.symbols.entry(sym.file.clone()).or_default().push(sym);
+        self
+    }
+}
+
+impl IndexStore for OverlayMockStore {
+    fn index_state(&self, _scope: &WorktreeScope) -> Result<IndexState, StoreError> {
+        Ok(IndexState::ready("deadbeef", self.files.len()))
+    }
+
+    fn symbols_in_file(
+        &self,
+        _scope: &WorktreeScope,
+        path: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        Ok(self.symbols.get(path).cloned().unwrap_or_default())
+    }
+
+    fn find_symbols(
+        &self,
+        _scope: &WorktreeScope,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn edges_from(
+        &self,
+        _scope: &WorktreeScope,
+        _src: &str,
+    ) -> Result<Vec<EdgeRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn edges_to(&self, _scope: &WorktreeScope, _dst: &str) -> Result<Vec<EdgeRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn doc_sections(
+        &self,
+        _scope: &WorktreeScope,
+        _path: &str,
+    ) -> Result<Vec<DocSection>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn search_docs(
+        &self,
+        _scope: &WorktreeScope,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<DocSection>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn ledger_entry(
+        &self,
+        _scope: &WorktreeScope,
+        _id: &str,
+    ) -> Result<Option<LedgerRecord>, StoreError> {
+        Ok(None)
+    }
+
+    fn recent_commits(
+        &self,
+        _scope: &WorktreeScope,
+        _path: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<CommitRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn read_worktree_lines(
+        &self,
+        _scope: &WorktreeScope,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<SourceSlice, StoreError> {
+        let Some(lines) = self.files.get(path) else {
+            return Err(StoreError::NotFound(path.to_string()));
+        };
+        let start = start_line.max(1) as usize;
+        let end = (end_line as usize).min(lines.len());
+        if start > end {
+            return Err(StoreError::NotFound(path.to_string()));
+        }
+        Ok(SourceSlice {
+            path: path.to_string(),
+            start_line: start as u32,
+            end_line: end as u32,
+            content: lines[start - 1..end].join("\n"),
+            symbol: None,
+            truncated: false,
+            redacted: false,
+        })
+    }
+}
+
+fn numbered_lines(
+    prefix: &str,
+    count: usize,
+    highlight_line: usize,
+    highlight_text: &str,
+) -> String {
+    (1..=count)
+        .map(|i| {
+            if i == highlight_line {
+                highlight_text.to_string()
+            } else {
+                format!("{prefix} line {i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn pytest_dedup_parameterized_dual_slices_and_store_overlay() {
+    let wt = TempWorktree::new("pytest");
+    wt.write(
+        "tests/test_pricing.py",
+        &numbered_lines(
+            "# test",
+            25,
+            14,
+            "    assert apply_discount(100, rate) == 80",
+        ),
+    );
+    wt.write(
+        "src/pricing/calc.py",
+        &numbered_lines(
+            "# prod",
+            30,
+            18,
+            "    return amount / divisor  # ZeroDivisionError",
+        ),
+    );
+
+    let wt_str = wt.path().to_string_lossy();
+    let log = format!(
+        r#"============================= test session starts ==============================
+collected 3 items
+
+tests/test_pricing.py FF.                                                [100%]
+
+=================================== FAILURES ===================================
+___________________________ test_discount[tier-a] ______________________________
+
+rate = 0
+
+    def test_discount(rate):
+>       assert apply_discount(100, rate) == 80
+
+{wt_str}/tests/test_pricing.py:14:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+/usr/lib/python3.12/site-packages/wrapper/hook.py:88: in dispatch
+    return fn(*args)
+{wt_str}/src/pricing/calc.py:18: in apply_discount
+    return amount / divisor
+E   ZeroDivisionError: division by zero
+___________________________ test_discount[tier-b] ______________________________
+
+rate = 0
+
+    def test_discount(rate):
+>       assert apply_discount(100, rate) == 80
+
+{wt_str}/tests/test_pricing.py:14:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+{wt_str}/src/pricing/calc.py:18: in apply_discount
+    return amount / divisor
+E   ZeroDivisionError: division by zero
+=========================== short test summary info ============================
+FAILED tests/test_pricing.py::test_discount[tier-a] - ZeroDivisionError: division by zero
+FAILED tests/test_pricing.py::test_discount[tier-b] - ZeroDivisionError: division by zero
+========================= 2 failed, 1 passed in 0.12s ==========================
+"#
+    );
+    let log_file = wt.write("logs/pytest.log", &log);
+
+    // Put a worktree overlay version in OverlayMockStore for calc.py to verify store takes precedence,
+    // while test_pricing.py falls back to direct worktree filesystem read.
+    let store = OverlayMockStore::new()
+        .with_file(
+            "src/pricing/calc.py",
+            &numbered_lines(
+                "# overlay",
+                30,
+                18,
+                "    return amount / divisor  # OVERLAY_TRUTH",
+            ),
+        )
+        .with_symbol(SymbolRecord {
+            id: "sym1".to_string(),
+            name: "apply_discount".to_string(),
+            qualified_name: "src/pricing/calc.py::apply_discount".to_string(),
+            kind: SymbolKind::Function,
+            language: "python".to_string(),
+            file: "src/pricing/calc.py".to_string(),
+            start_line: 10,
+            end_line: 24,
+            signature: Some("def apply_discount(amount, divisor):".to_string()),
+            parent_symbol: None,
+            is_test: false,
+            blob_sha: None,
+        });
+
+    let resp = handle_diagnose(
+        &store,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(log_file.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("diagnose pytest");
+
+    assert_eq!(resp.result.tool.as_deref(), Some("pytest"));
+    assert_eq!(resp.result.total_failures, 2);
+    assert_eq!(
+        resp.result.clusters.len(),
+        1,
+        "parameterized variants with same root cause cluster together"
+    );
+
+    let c = &resp.result.clusters[0];
+    assert_eq!(c.count, 2);
+    assert_eq!(c.file.as_deref(), Some("tests/test_pricing.py"));
+    assert_eq!(c.line, Some(14));
+    assert_eq!(c.callee_file.as_deref(), Some("src/pricing/calc.py"));
+    assert_eq!(c.callee_line, Some(18));
+    let rerun = c.rerun_cmd.as_deref().expect("rerun cmd");
+    assert!(rerun.starts_with("pytest "));
+    assert!(rerun.contains("tests/test_pricing.py::test_discount[tier-a]"));
+
+    // Dual source slices (8-12 lines each): test_slice from disk fallback, callee_slice from store overlay!
+    let t_slice = c.test_slice.as_ref().expect("test slice");
+    assert_eq!(t_slice.path, "tests/test_pricing.py");
+    assert_eq!(t_slice.start_line, 10);
+    assert_eq!(t_slice.end_line, 19);
+    assert!(t_slice.content.contains("apply_discount(100, rate)"));
+
+    let c_slice = c.callee_slice.as_ref().expect("callee slice");
+    assert_eq!(c_slice.path, "src/pricing/calc.py");
+    assert_eq!(c_slice.start_line, 14);
+    assert_eq!(c_slice.end_line, 23);
+    assert!(c_slice.content.contains("OVERLAY_TRUTH"));
+    assert_eq!(
+        c_slice.symbol.as_deref(),
+        Some("src/pricing/calc.py::apply_discount")
+    );
+}
+
+#[test]
+fn ruff_text_modern_and_json_formats() {
+    let wt = TempWorktree::new("ruff");
+    wt.write("src/app.py", &numbered_lines("# py", 30, 12, "import os"));
+
+    // 1. Concise text
+    let concise_log = wt.write(
+        "ruff_concise.log",
+        "src/app.py:12:8: F401 [*] `os` imported but unused\nsrc/app.py:25:89: E501 Line too long (104 > 88)\nFound 2 errors.\n",
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(concise_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("ruff concise");
+    assert_eq!(resp.result.tool.as_deref(), Some("ruff"));
+    assert_eq!(resp.result.total_failures, 2);
+    assert_eq!(
+        resp.result.clusters[0].rule_doc.as_deref(),
+        Some("ruff:F401")
+    );
+    assert_eq!(
+        resp.result.clusters[0].rerun_cmd.as_deref(),
+        Some("ruff check src/app.py")
+    );
+    assert!(resp.result.clusters[0].test_slice.is_some());
+
+    // 2. Modern multiline ruff output
+    let modern_log = wt.write(
+        "ruff_modern.log",
+        "B006 Do not use mutable data structures for argument defaults\n --> src/app.py:12:20\n  |\n12 | def f(items=[]):\n  |             ^^\n  |\nFound 1 error.\n",
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(modern_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("ruff modern");
+    assert_eq!(resp.result.tool.as_deref(), Some("ruff"));
+    assert_eq!(resp.result.total_failures, 1);
+    assert_eq!(
+        resp.result.clusters[0].rule_doc.as_deref(),
+        Some("ruff:B006")
+    );
+    assert_eq!(resp.result.clusters[0].line, Some(12));
+
+    // 3. Ruff JSON output
+    let json_log = wt.write(
+        "ruff.json",
+        r#"[
+  {
+    "code": "F401",
+    "message": "`os` imported but unused",
+    "filename": "src/app.py",
+    "location": {"row": 12, "column": 8},
+    "url": "https://docs.astral.sh/ruff/rules/unused-import"
+  }
+]"#,
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(json_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("ruff json");
+    assert_eq!(resp.result.tool.as_deref(), Some("ruff"));
+    assert_eq!(resp.result.total_failures, 1);
+    assert_eq!(
+        resp.result.clusters[0].rule_doc.as_deref(),
+        Some("https://docs.astral.sh/ruff/rules/unused-import")
+    );
+    assert_eq!(resp.result.clusters[0].line, Some(12));
+}
+
+#[test]
+fn pyright_text_and_json_formats() {
+    let wt = TempWorktree::new("pyright");
+    let wt_str = wt.path().to_string_lossy();
+    wt.write(
+        "src/service.py",
+        &numbered_lines("# svc", 50, 42, "send_id(123)"),
+    );
+
+    let text_log = wt.write(
+        "pyright.log",
+        &format!(
+            "{wt_str}/src/service.py\n  {wt_str}/src/service.py:42:9 - error: Argument of type \"int\" cannot be assigned to parameter \"user_id\" of type \"str\"\n    \"int\" is not assignable to \"str\" (reportArgumentType)\n  {wt_str}/src/service.py:5:1 - information: Unnecessary comment\n1 error, 0 warnings, 1 information\n"
+        ),
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(text_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("pyright text");
+    assert_eq!(resp.result.tool.as_deref(), Some("pyright"));
+    assert_eq!(
+        resp.result.total_failures, 1,
+        "information diagnostic is ignored"
+    );
+    let c = &resp.result.clusters[0];
+    assert_eq!(c.file.as_deref(), Some("src/service.py"));
+    assert_eq!(c.line, Some(42));
+    assert_eq!(c.rule_doc.as_deref(), Some("pyright:reportArgumentType"));
+    assert_eq!(c.rerun_cmd.as_deref(), Some("pyright src/service.py"));
+
+    // JSON output (0-based line 41 -> 1-based line 42)
+    let json_log = wt.write(
+        "pyright.json",
+        &serde_json::json!({
+            "version": "1.1.380",
+            "generalDiagnostics": [
+                {
+                    "file": format!("{wt_str}/src/service.py"),
+                    "severity": "error",
+                    "message": "Cannot access attribute \"foo\" for class \"None\"",
+                    "rule": "reportOptionalMemberAccess",
+                    "range": {
+                        "start": {"line": 41, "character": 8},
+                        "end": {"line": 41, "character": 11}
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(json_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("pyright json");
+    assert_eq!(resp.result.tool.as_deref(), Some("pyright"));
+    assert_eq!(resp.result.clusters[0].line, Some(42));
+    assert_eq!(
+        resp.result.clusters[0].rule_doc.as_deref(),
+        Some("pyright:reportOptionalMemberAccess")
+    );
+}
+
+#[test]
+fn cargo_rustc_and_cargo_test_with_backtrace_dual_slices() {
+    let wt = TempWorktree::new("cargo");
+    wt.write(
+        "src/math.rs",
+        &numbered_lines("// math", 25, 11, "    panic!(\"divide by zero\");"),
+    );
+    wt.write(
+        "tests/math_test.rs",
+        &numbered_lines("// test", 25, 16, "    assert_eq!(divide(10, 0), 0);"),
+    );
+
+    // 1. rustc compiler error
+    let rustc_log = wt.write(
+        "rustc.log",
+        r#"   Compiling demo-crate v0.1.0 (/repo)
+error[E0308]: mismatched types
+  --> src/math.rs:11:5
+   |
+11 |     "not_a_number"
+   |     ^^^^^^^^^^^^^^ expected `i32`, found `&str`
+
+error: could not compile `demo-crate` (lib) due to 1 previous error
+"#,
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(rustc_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("rustc diagnose");
+    assert_eq!(resp.result.tool.as_deref(), Some("cargo"));
+    assert_eq!(resp.result.total_failures, 1);
+    let c = &resp.result.clusters[0];
+    assert!(c.summary.contains("error[E0308]"));
+    assert_eq!(c.file.as_deref(), Some("src/math.rs"));
+    assert_eq!(c.line, Some(11));
+    assert_eq!(c.rule_doc.as_deref(), Some("rustc --explain E0308"));
+    assert_eq!(c.rerun_cmd.as_deref(), Some("cargo check -p demo-crate"));
+
+    // 2. cargo test failure with backtrace splitting test frame and production callee frame
+    let test_log = wt.write(
+        "cargo_test.log",
+        r#"running 2 tests
+test math::test_div ... FAILED
+test math::test_add ... ok
+
+failures:
+
+---- math::test_div stdout ----
+thread 'math::test_div' panicked at src/math.rs:11:5:
+divide by zero
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/abc123/library/std/src/panicking.rs:645:5
+   1: demo_crate::math::divide
+             at ./src/math.rs:11:5
+   2: math_test::math::test_div
+             at ./tests/math_test.rs:16:5
+
+failures:
+    math::test_div
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored
+"#,
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(test_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("cargo test diagnose");
+    assert_eq!(resp.result.tool.as_deref(), Some("cargo"));
+    assert_eq!(resp.result.total_failures, 1);
+    let c = &resp.result.clusters[0];
+    assert_eq!(c.file.as_deref(), Some("tests/math_test.rs"));
+    assert_eq!(c.line, Some(16));
+    assert_eq!(c.callee_file.as_deref(), Some("src/math.rs"));
+    assert_eq!(c.callee_line, Some(11));
+    assert_eq!(c.rerun_cmd.as_deref(), Some("cargo test math::test_div"));
+    assert!(c
+        .test_slice
+        .as_ref()
+        .unwrap()
+        .content
+        .contains("divide(10, 0)"));
+    assert!(c
+        .callee_slice
+        .as_ref()
+        .unwrap()
+        .content
+        .contains("divide by zero"));
+}
+
+#[test]
+fn go_test_subtest_and_race_detector_stacks() {
+    let wt = TempWorktree::new("go");
+    let wt_str = wt.path().to_string_lossy();
+    wt.write("go.mod", "module github.com/acme/demo\n\ngo 1.23\n");
+    wt.write(
+        "internal/orders/order_test.go",
+        &numbered_lines(
+            "// go test",
+            30,
+            18,
+            "\tt.Fatalf(\"expected 150, got %d\", got)",
+        ),
+    );
+    wt.write(
+        "internal/cache/cache_test.go",
+        &numbered_lines(
+            "// cache test",
+            35,
+            29,
+            "\tgo func() { c.Set(\"k\", \"v\") }()",
+        ),
+    );
+    wt.write(
+        "internal/cache/cache.go",
+        &numbered_lines("// cache prod", 50, 44, "\tc.items[k] = v"),
+    );
+
+    // 1. Subtest assertion failure
+    let subtest_log = wt.write(
+        "go_subtest.log",
+        r#"=== RUN   TestOrderTotal
+=== RUN   TestOrderTotal/negative_discount
+    order_test.go:18: expected 150, got 120
+--- FAIL: TestOrderTotal (0.01s)
+    --- FAIL: TestOrderTotal/negative_discount (0.00s)
+FAIL
+FAIL	github.com/acme/demo/internal/orders	0.012s
+"#,
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(subtest_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("go subtest");
+    assert_eq!(resp.result.tool.as_deref(), Some("go_test"));
+    assert_eq!(resp.result.total_failures, 1);
+    let c = &resp.result.clusters[0];
+    assert_eq!(c.file.as_deref(), Some("internal/orders/order_test.go"));
+    assert_eq!(c.line, Some(18));
+    assert_eq!(
+        c.rerun_cmd.as_deref(),
+        Some("go test -run ^TestOrderTotal$/^negative_discount$ ./internal/orders")
+    );
+    assert!(c.test_slice.is_some());
+
+    // 2. Race detector log with dual test + production callee frames
+    let race_log = wt.write(
+        "go_race.log",
+        &format!(
+            r#"=== RUN   TestCacheConcurrent
+==================
+WARNING: DATA RACE
+Write at 0x00c00012a080 by goroutine 8:
+  github.com/acme/demo/internal/cache.(*Cache).Set()
+      {wt_str}/internal/cache/cache.go:44 +0x58
+  github.com/acme/demo/internal/cache.TestCacheConcurrent.func1()
+      {wt_str}/internal/cache/cache_test.go:29 +0x44
+
+Previous read at 0x00c00012a080 by goroutine 7:
+  github.com/acme/demo/internal/cache.(*Cache).Get()
+      {wt_str}/internal/cache/cache.go:31 +0x3c
+==================
+--- FAIL: TestCacheConcurrent (0.02s)
+FAIL
+FAIL	github.com/acme/demo/internal/cache	0.045s
+"#
+        ),
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(race_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("go race");
+    assert_eq!(resp.result.tool.as_deref(), Some("go_test"));
+    assert_eq!(resp.result.total_failures, 1);
+    let c = &resp.result.clusters[0];
+    assert_eq!(c.file.as_deref(), Some("internal/cache/cache_test.go"));
+    assert_eq!(c.line, Some(29));
+    assert_eq!(c.callee_file.as_deref(), Some("internal/cache/cache.go"));
+    assert!(c.callee_line.is_some());
+    assert_eq!(c.rule_doc.as_deref(), Some("go:race"));
+    assert_eq!(
+        c.rerun_cmd.as_deref(),
+        Some("go test -race -run ^TestCacheConcurrent$ ./internal/cache")
+    );
+    assert!(c.test_slice.is_some());
+    assert!(c.callee_slice.is_some());
+}
+
+#[test]
+fn lint_imports_broken_contracts_and_chains() {
+    let wt = TempWorktree::new("lint-imports");
+    wt.write(
+        "myapp/domain/orders.py",
+        &numbered_lines(
+            "# domain",
+            20,
+            8,
+            "from myapp.domain.helpers import db_conn",
+        ),
+    );
+    wt.write("myapp/infra/db.py", "# infra db\n");
+
+    let log = wt.write(
+        "lint_imports.log",
+        r#"=============
+Import Linter
+=============
+
+---------
+Contracts
+---------
+
+Domain isolation BROKEN
+Service layering KEPT
+
+Contracts: 1 kept, 1 broken.
+
+----------------
+Broken contracts
+----------------
+
+Domain isolation
+----------------
+
+myapp.domain is not allowed to import myapp.infra:
+
+-   myapp.domain.orders -> myapp.domain.helpers (l.8)
+    myapp.domain.helpers -> myapp.infra.db (l.22)
+"#,
+    );
+
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("lint-imports");
+
+    assert_eq!(resp.result.tool.as_deref(), Some("lint_imports"));
+    assert_eq!(resp.result.total_failures, 1);
+    let c = &resp.result.clusters[0];
+    assert!(c.summary.contains("Domain isolation"));
+    assert!(c
+        .summary
+        .contains("myapp.domain.orders -> myapp.domain.helpers (l.8)"));
+    assert_eq!(c.file.as_deref(), Some("myapp/domain/orders.py"));
+    assert_eq!(c.line, Some(8));
+    assert_eq!(c.callee_file.as_deref(), Some("myapp/infra/db.py"));
+    assert_eq!(c.rule_doc.as_deref(), Some("lint-imports:Domain isolation"));
+    assert_eq!(c.rerun_cmd.as_deref(), Some("lint-imports"));
+    assert!(c.test_slice.is_some());
+}
+
+#[test]
+fn traceability_covers_and_verifies_failures() {
+    let wt = TempWorktree::new("trace");
+    wt.write(
+        "internal/store/repo.go",
+        &numbered_lines("// go", 20, 12, "// covers: AIRA-999"),
+    );
+
+    let log = wt.write(
+        "traceability.log",
+        r#"traceability check failed:
+internal/store/repo.go:12: dangling covers: AIRA-999 not found in registry
+UNVERIFIED: VR-207 (missing verifies: test site)
+"#,
+    );
+
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("traceability");
+
+    assert_eq!(resp.result.tool.as_deref(), Some("traceability"));
+    assert_eq!(resp.result.total_failures, 2);
+    assert_eq!(resp.result.clusters.len(), 2);
+
+    let site_cluster = resp
+        .result
+        .clusters
+        .iter()
+        .find(|c| c.file.as_deref() == Some("internal/store/repo.go"))
+        .expect("site cluster");
+    assert_eq!(site_cluster.line, Some(12));
+    assert!(site_cluster.summary.contains("AIRA-999"));
+    assert!(site_cluster.test_slice.is_some());
+
+    let id_cluster = resp
+        .result
+        .clusters
+        .iter()
+        .find(|c| c.summary.contains("VR-207"))
+        .expect("missing verifies cluster");
+    assert_eq!(
+        id_cluster.rule_doc.as_deref(),
+        Some("traceability:verifies")
+    );
+}
+
+#[test]
+fn generic_fallback_python_rust_and_go_tracebacks() {
+    let wt = TempWorktree::new("generic");
+    let wt_str = wt.path().to_string_lossy();
+    wt.write(
+        "src/worker.py",
+        &numbered_lines("# py", 30, 21, "    raise ValueError('bad state')"),
+    );
+    wt.write(
+        "tests/test_worker.py",
+        &numbered_lines("# test", 20, 9, "    run_worker()"),
+    );
+
+    // 1. Generic Python traceback (no pytest markers)
+    let py_tb = wt.write(
+        "raw_py.log",
+        &format!(
+            r#"Traceback (most recent call last):
+  File "{wt_str}/tests/test_worker.py", line 9, in main
+    run_worker()
+  File "{wt_str}/src/worker.py", line 21, in run_worker
+    raise ValueError('bad state')
+ValueError: bad state
+"#
+        ),
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(py_tb.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("generic python");
+    assert_eq!(resp.result.tool.as_deref(), Some("python-traceback"));
+    assert_eq!(
+        resp.result.clusters[0].file.as_deref(),
+        Some("tests/test_worker.py")
+    );
+    assert_eq!(resp.result.clusters[0].line, Some(9));
+    assert_eq!(
+        resp.result.clusters[0].callee_file.as_deref(),
+        Some("src/worker.py")
+    );
+    assert_eq!(resp.result.clusters[0].callee_line, Some(21));
+
+    // 2. Generic Go panic (no go test headers)
+    let go_tb = wt.write(
+        "raw_go.log",
+        &format!(
+            r#"panic: runtime error: invalid memory address or nil pointer dereference
+goroutine 1 [running]:
+main.process()
+	{wt_str}/cmd/app/main.go:33 +0x24
+"#
+        ),
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(go_tb.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("generic go");
+    assert_eq!(resp.result.tool.as_deref(), Some("go-traceback"));
+    assert_eq!(
+        resp.result.clusters[0].file.as_deref(),
+        Some("cmd/app/main.go")
+    );
+    assert_eq!(resp.result.clusters[0].line, Some(33));
+}
+
+#[test]
+fn plugin_handled_fallback_and_timeout() {
+    let wt = TempWorktree::new("plugin");
+    wt.write(
+        "src/foo.py",
+        &numbered_lines(
+            "# foo",
+            20,
+            10,
+            "api_key = \"sk-ant-secretvalue1234567890\"",
+        ),
+    );
+    wt.write(
+        "src/bar.py",
+        &numbered_lines("# bar", 20, 7, "return compute()"),
+    );
+    let log = wt.write(
+        "custom.log",
+        "src/foo.py:10:1: F401 `sys` imported but unused\n",
+    );
+
+    // 1. Plugin returns handled: true -> integrates failures + dual slices + redacts secrets!
+    let mut cfg = IntelConfig {
+        plugins: PluginsConfig {
+            log_parsers: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                r#"cat >/dev/null; printf '{"handled":true,"tool":"custom-gate","failures":[{"id":"ratchet-1","summary":"ratchet regressed with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abc","file":"src/foo.py","line":10,"callee_file":"src/bar.py","callee_line":7,"rule_doc":"docs/quality.md#ratchet","rerun_cmd":"make check-ratchet"}]}'"#.to_string(),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &cfg,
+        DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("plugin handled");
+    assert_eq!(resp.result.tool.as_deref(), Some("custom-gate"));
+    assert_eq!(resp.result.total_failures, 1);
+    let c = &resp.result.clusters[0];
+    assert_eq!(c.id, "ratchet-1");
+    assert_eq!(c.rerun_cmd.as_deref(), Some("make check-ratchet"));
+    assert!(c.summary.contains("[REDACTED]"));
+    assert!(!contains_secret(&c.summary));
+    let t_slice = c.test_slice.as_ref().expect("plugin test slice");
+    assert!(t_slice.redacted);
+    assert!(!contains_secret(&t_slice.content));
+    assert!(c.callee_slice.is_some());
+
+    // 2. Plugin returns handled: false -> clean fallback to built-in ruff parser
+    cfg.plugins.log_parsers = Some(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"cat >/dev/null; printf '{"handled":false,"failures":[]}'"#.to_string(),
+    ]);
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &cfg,
+        DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("plugin fallback");
+    assert_eq!(resp.result.tool.as_deref(), Some("ruff"));
+    assert_eq!(resp.result.total_failures, 1);
+
+    // 3. Plugin timeout -> LogError::Plugin with E_INTEL_PLUGIN_FAILED
+    cfg.plugins.log_parsers = Some(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "exec sleep 5".to_string(),
+    ]);
+    let resolver = SystemJobLogResolver::with_detach_dir(wt.path().join("none"));
+    let err = diagnose_with_options(
+        &StubStore,
+        &wt.scope(),
+        &cfg,
+        &DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &resolver,
+        DiagnoseOptions {
+            max_log_bytes: 64 * 1024,
+            plugin_timeout_ms: 100,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, LogError::Plugin(_)));
+    assert_eq!(err.code(), codes::E_INTEL_PLUGIN_FAILED);
+}
+
+#[test]
+fn gate_directory_job_name_huge_log_redaction_and_budget_truncation() {
+    let wt = TempWorktree::new("e2e");
+    wt.write(
+        "src/secret.py",
+        &numbered_lines(
+            "# sec",
+            20,
+            10,
+            "TOKEN = 'ghp_1234567890abcdefghijklmnop123456'  # AWS AKIAIOSFODNN7EXAMPLE",
+        ),
+    );
+
+    // 1. Multi-log gate run directory prioritizing non-zero failing logs
+    let gate_dir = wt.path().join("gate-run-42");
+    fs::create_dir_all(&gate_dir).unwrap();
+    wt.write("gate-run-42/01_ok.log", "All tests passed!\n");
+    wt.write("gate-run-42/01_ok.exit", "0\n");
+    wt.write(
+        "gate-run-42/02_ruff.log",
+        "src/secret.py:10:1: E501 Line too long with https://admin:supersecret@db.internal/app\n",
+    );
+    wt.write("gate-run-42/02_ruff.exit", "1\n");
+
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(gate_dir.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("gate dir");
+    assert_eq!(resp.result.tool.as_deref(), Some("ruff"));
+    assert_eq!(resp.result.total_failures, 1);
+
+    // Verify NO secret leaked anywhere in the serialized JSON response!
+    let serialized = serde_json::to_string(&resp).unwrap();
+    assert!(!serialized.contains("ghp_1234567890"));
+    assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!serialized.contains("admin:supersecret"));
+    assert!(!contains_secret(&serialized));
+    assert!(
+        resp.result.clusters[0]
+            .test_slice
+            .as_ref()
+            .unwrap()
+            .redacted
+    );
+
+    // 2. job_name via injectable confine detach store
+    let detach_root = wt.path().join("confine-state");
+    let job_err = wt.write(
+        "confine-state/job.err",
+        "error[E0425]: cannot find value `x`\n --> src/lib.rs:4:9\n",
+    );
+    let job_out = wt.write("confine-state/job.out", "building...\n");
+    let scope_dir = detach_root.join("scope-xyz");
+    fs::create_dir_all(&scope_dir).unwrap();
+    fs::write(
+        scope_dir.join("record.json"),
+        serde_json::json!({
+            "scope_id": "scope-xyz",
+            "name": "nightly-build",
+            "started_at": "2026-12-21T18:00:00Z",
+            "stdout_path": job_out,
+            "stderr_path": job_err
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let resolver = SystemJobLogResolver::with_detach_dir(detach_root);
+    let resp = diagnose_with_options(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        &DiagnoseParams {
+            job_name: Some("nightly-build".to_string()),
+            ..Default::default()
+        },
+        &resolver,
+        DiagnoseOptions::default(),
+    )
+    .expect("job_name diagnose");
+    assert_eq!(resp.result.source, "job:nightly-build");
+    assert_eq!(resp.result.tool.as_deref(), Some("cargo"));
+    assert_eq!(resp.result.total_failures, 1);
+
+    // 3. Huge log bounded head+tail reading without OOM
+    let mut huge = String::from("test session starts\n");
+    for i in 0..4000 {
+        huge.push_str(&format!(
+            "passed test_case_{i:05} ok padding padding padding\n"
+        ));
+    }
+    huge.push_str(
+        "=========================== short test summary info ============================\nFAILED tests/test_tail.py::test_last - AssertionError: boom\n",
+    );
+    let huge_log = wt.write("huge.log", &huge);
+    let resp = diagnose_with_options(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        &DiagnoseParams {
+            log_path: Some(huge_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+        &resolver,
+        DiagnoseOptions {
+            max_log_bytes: 8 * 1024,
+            plugin_timeout_ms: 2_000,
+        },
+    )
+    .expect("huge log diagnose");
+    assert_eq!(resp.result.total_failures, 1);
+    assert!(resp.result.warnings.iter().any(|w| w.contains("head+tail")));
+
+    // 4. Budget enforcement prioritizes top clusters + rerun_cmds and sets truncated: true
+    let mut many_ruff = String::new();
+    for line in 1..=30 {
+        many_ruff.push_str(&format!(
+            "src/secret.py:{line}:1: E501 Line {line} is far too long for the configured line length limit in this repository\n"
+        ));
+    }
+    let many_log = wt.write("many_ruff.log", &many_ruff);
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(many_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(140),
+            include_slices: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("budgeted diagnose");
+    assert!(resp.truncated, "expected truncated=true under tight budget");
+    assert_eq!(
+        resp.result.total_failures, 30,
+        "total_failures reflects pre-truncation count"
+    );
+    assert!(!resp.result.clusters.is_empty());
+    assert!(resp.result.clusters.len() < 30);
+    assert!(
+        resp.result.clusters[0].rerun_cmd.is_some(),
+        "rerun_cmd is preserved for top cluster"
+    );
+
+    // 5. include_slices: Some(false) suppresses slices
+    let resp_no_slices = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(many_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1000),
+            include_slices: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("no slices");
+    assert!(resp_no_slices
+        .result
+        .clusters
+        .iter()
+        .all(|c| c.test_slice.is_none() && c.callee_slice.is_none()));
+
+    // 6. Error paths: missing args & missing path
+    let err_arg = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_arg.code(), codes::E_ARGUMENT_INVALID);
+
+    let err_missing = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some("does/not/exist.log".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_missing.code(), codes::E_NOT_FOUND);
+}
+
+#[test]
+fn cli_job_resolver_passing_log_ansi_and_path_traversal_guard() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wt = TempWorktree::new("edge-cases");
+    let target_log = wt.write(
+        "captured.log",
+        "\x1b[31mFAILED\x1b[0m tests/test_a.py::test_one - AssertionError: 1 != 2\n\x1b[31mFAILED\x1b[0m tests/test_a.py::test_two - KeyError: 'missing'\n",
+    );
+
+    // 1. Mock `aira confine-log --path <job>` executable
+    let mock_aira = wt.write(
+        "bin/mock-aira",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"confine-log\" ] && [ \"$2\" = \"--path\" ] && [ \"$3\" = \"ci-job\" ]; then\n  echo \"{}\"\n  exit 0\nfi\nexit 1\n",
+            target_log.display()
+        ),
+    );
+    let mut perms = fs::metadata(&mock_aira).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_aira, perms).unwrap();
+
+    let resolver = SystemJobLogResolver::with_cli_only(mock_aira, 2_000);
+    let resp = diagnose_with_options(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        &DiagnoseParams {
+            job_name: Some("ci-job".to_string()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+        &resolver,
+        DiagnoseOptions::default(),
+    )
+    .expect("cli job_name");
+    assert_eq!(resp.result.tool.as_deref(), Some("pytest"));
+    assert_eq!(resp.result.total_failures, 2);
+    assert_eq!(resp.result.clusters.len(), 2, "distinct tests do not merge");
+
+    // 2. Clean passing log produces zero failures and no false positives
+    let ok_log = wt.write(
+        "passing.log",
+        "============================= test session starts ==============================\ncollected 12 items\n12 passed in 0.14s\n",
+    );
+    let ok_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(ok_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("passing log");
+    assert_eq!(ok_resp.result.total_failures, 0);
+    assert!(ok_resp.result.clusters.is_empty());
+    assert!(!ok_resp.truncated);
+
+    // 3. Path traversal in log must NEVER read files outside worktree_dir
+    let traversal_log = wt.write(
+        "traversal.log",
+        "../../../../../../etc/passwd:1:1: E501 suspicious line\n",
+    );
+    let trav_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(traversal_log.to_string_lossy().into_owned()),
+            include_slices: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("traversal diagnose");
+    for c in &trav_resp.result.clusters {
+        assert!(
+            c.test_slice.is_none() && c.callee_slice.is_none(),
+            "must refuse slicing outside worktree"
+        );
+    }
+
+    // 4. Generic Rust panic fallback & Go build error
+    let go_build_log = wt.write(
+        "go_build.log",
+        "# github.com/acme/demo/internal/x [github.com/acme/demo/internal/x.test]\ninternal/x/x.go:14:9: undefined: missingFn\nFAIL\tgithub.com/acme/demo/internal/x [build failed]\n",
+    );
+    let go_build_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(go_build_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("go build error");
+    assert_eq!(go_build_resp.result.tool.as_deref(), Some("go_test"));
+    assert_eq!(go_build_resp.result.total_failures, 1);
+    assert_eq!(
+        go_build_resp.result.clusters[0].file.as_deref(),
+        Some("internal/x/x.go")
+    );
+    assert_eq!(go_build_resp.result.clusters[0].line, Some(14));
+}
