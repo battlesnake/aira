@@ -1,4 +1,11 @@
-//! Shared SQLite index + live worktree overlay traits (Wave 1 `ws2` implements storage).
+//! Shared SQLite index + synchronous live worktree overlay.
+
+pub mod git;
+pub mod ledger;
+pub mod overlay;
+pub mod schema;
+pub mod sqlite;
+pub mod traits;
 
 use std::path::Path;
 
@@ -6,6 +13,15 @@ use intel_proto::{
     CommitRecord, DocSection, EdgeRecord, IndexState, LedgerRecord, SourceSlice, SymbolRecord,
 };
 use thiserror::Error;
+
+pub use schema::{
+    cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,
+};
+pub use sqlite::SqliteIndexStore;
+pub use traits::{
+    CitationStore, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
+    VerifiedCacheEntry, VerifiedCacheStore,
+};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
