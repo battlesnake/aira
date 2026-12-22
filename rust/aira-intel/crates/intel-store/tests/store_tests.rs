@@ -838,3 +838,94 @@ fn overlay_shadows_docs_and_ledger_and_handles_schema1_and_fts_punctuation() {
     assert_eq!(recovered.status, IndexStatus::Ready);
     assert!(recovered.complete);
 }
+
+#[test]
+fn bulk_purge_avoids_fts_full_scans_and_skips_unparseable_files() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    // 1. Create code files with >1,000 symbols plus unparseable corpus/binary files.
+    for f in 0..20 {
+        let mut src = String::new();
+        for s in 0..55 {
+            src.push_str(&format!("def fn_{f}_{s}():\n    return {s}\n\n"));
+        }
+        write_rel(&repo, &format!("src/mod_{f}.py"), &src);
+    }
+    write_rel(&repo, "docs/guide.md", "# Guide\n\n## Alpha\nBody.\n");
+    write_rel(&repo, "corpus/circuit.cir", "* SPICE netlist\nR1 1 0 1k\n");
+    fs::create_dir_all(repo.join("corpus")).unwrap();
+    fs::write(repo.join("corpus/blob.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial corpus"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    let (_, initial_sync) = store.sync_with_report(&scope, false).unwrap();
+    assert!(
+        initial_sync.symbols_indexed >= 1100,
+        "expected >=1100 symbols, got {}",
+        initial_sync.symbols_indexed
+    );
+
+    // Unparseable `.cir` and `.bin` files must not be stored in `files`.
+    let db_path = store.db_path_for_scope(&scope);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let corpus_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE path LIKE 'corpus/%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(corpus_rows, 0, "unparseable corpus files should be skipped");
+
+    // 2. Simulate an existing pre-fix DB containing 600 stale excluded/deleted file rows
+    //    (plus deleting 2 real code files so FTS rebuild also exercises symbol removal).
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..600 {
+            tx.execute(
+                "INSERT INTO files (path, blob_sha, language, kind, line_count, indexed_at)
+                 VALUES (?1, ?2, 'text', 'other', 10, 0)",
+                rusqlite::params![format!("legacy/deck_{i}.ng42"), format!("deadbeef{i:06}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    drop(conn);
+
+    fs::remove_file(repo.join("src/mod_0.py")).unwrap();
+    fs::remove_file(repo.join("src/mod_1.py")).unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "drop two modules"]);
+
+    let start = std::time::Instant::now();
+    let (state, _) = store.sync_with_report(&scope, false).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(state.status, IndexStatus::Ready);
+    // Under unoptimized debug builds with parallel git/sqlite tests, sync takes ~150-800ms
+    // (vs >10s with the old O(N_deleted * N_fts_rows) per-file FTS5 scan).
+    assert!(
+        elapsed.as_millis() < 2500,
+        "bulk purge of 602 files with 1,100 symbols took {:?} (want <2500ms)",
+        elapsed
+    );
+
+    // Verify FTS symbols stayed consistent: deleted module gone, remaining modules searchable.
+    let gone = store.find_symbols(&scope, "fn_0_0", 5).unwrap();
+    assert!(gone.is_empty(), "deleted symbol should be absent from FTS");
+    let kept = store.find_symbols(&scope, "fn_10_10", 5).unwrap();
+    assert!(
+        kept.iter().any(|s| s.name == "fn_10_10"),
+        "surviving symbol should remain searchable in FTS"
+    );
+}

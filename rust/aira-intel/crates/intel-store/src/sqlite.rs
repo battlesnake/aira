@@ -266,7 +266,7 @@ impl SqliteIndexStore {
         let mut files_skipped = 0usize;
 
         for (path, blob_sha) in tracked {
-            if excludes.is_match(&path) {
+            if excludes.is_match(&path) || !should_index_path(&path, &registry, &cfg) {
                 continue;
             }
             tracked_map.insert(path.clone(), blob_sha.clone());
@@ -310,17 +310,7 @@ impl SqliteIndexStore {
                 let bytes = blob_bytes.get(blob_sha)?;
                 if bytes.len() > MAX_INDEXED_FILE_BYTES || bytes.iter().take(8192).any(|&b| b == 0)
                 {
-                    return Some(IndexedFileBundle {
-                        path: path.clone(),
-                        blob_sha: blob_sha.clone(),
-                        language: "binary".to_string(),
-                        kind: "binary".to_string(),
-                        line_count: 0,
-                        code: None,
-                        docs: Vec::new(),
-                        doc_bodies: Vec::new(),
-                        ledger: None,
-                    });
+                    return None;
                 }
 
                 let source = String::from_utf8_lossy(bytes);
@@ -397,9 +387,9 @@ impl SqliteIndexStore {
         for item in &parsed_items {
             paths_to_purge.push(item.path.as_str());
         }
-        for path in paths_to_purge {
-            purge_file_rows(&tx, path)?;
-        }
+        let (deleted_syms, deleted_docs) = purge_paths_without_fts(&tx, &paths_to_purge)?;
+        let rebuild_fts_symbols = deleted_syms > 0;
+        let rebuild_fts_docs = deleted_docs > 0;
 
         let mut symbols_indexed = 0usize;
         let mut edges_indexed = 0usize;
@@ -421,7 +411,7 @@ impl SqliteIndexStore {
 
             if let Some(ref parsed) = item.code {
                 for sym in &parsed.symbols {
-                    insert_symbol_row(&tx, sym)?;
+                    insert_symbol_row(&tx, sym, !rebuild_fts_symbols)?;
                     symbols_indexed += 1;
                 }
                 for edge in &parsed.edges {
@@ -459,13 +449,15 @@ impl SqliteIndexStore {
                     ],
                 )
                 .map_err(sql_err)?;
-                let sec_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![sec_id, sec.path, sec.heading, sec.slug, body],
-                )
-                .map_err(sql_err)?;
+                if !rebuild_fts_docs {
+                    let sec_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![sec_id, sec.path, sec.heading, sec.slug, body],
+                    )
+                    .map_err(sql_err)?;
+                }
             }
 
             if let Some(ref ledger) = item.ledger {
@@ -489,6 +481,27 @@ impl SqliteIndexStore {
                 )
                 .map_err(sql_err)?;
             }
+        }
+
+        // Rebuild FTS5 indexes once per sync when any symbol/doc rows were purged,
+        // avoiding O(N_deleted * N_fts_rows) full-table scans on UNINDEXED FTS columns.
+        if rebuild_fts_symbols {
+            tx.execute("DELETE FROM fts_symbols", []).map_err(sql_err)?;
+            tx.execute(
+                "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
+                 SELECT id, name, qualified_name, file, COALESCE(signature, '') FROM symbols",
+                [],
+            )
+            .map_err(sql_err)?;
+        }
+        if rebuild_fts_docs {
+            tx.execute("DELETE FROM fts_docs", []).map_err(sql_err)?;
+            tx.execute(
+                "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
+                 SELECT id, path, heading, slug, body_text FROM doc_sections",
+                [],
+            )
+            .map_err(sql_err)?;
         }
 
         // Refresh commits index.
@@ -553,9 +566,9 @@ impl SqliteIndexStore {
             }
         }
 
-        // Invalidate verified_cache rows referencing stale blobs.
-        for blob in &invalidated_blobs {
-            let _ = invalidate_cache_by_blob_in_tx(&tx, blob)?;
+        // Invalidate verified_cache rows referencing stale blobs in a single pass.
+        if !invalidated_blobs.is_empty() {
+            let _ = invalidate_cache_by_blobs_in_tx(&tx, &invalidated_blobs)?;
         }
 
         // Mark index ready atomically.
@@ -1810,33 +1823,58 @@ fn load_existing_file_blobs(conn: &Connection) -> Result<HashMap<String, String>
     Ok(map)
 }
 
-fn purge_file_rows(tx: &Connection, path: &str) -> Result<(), StoreError> {
-    tx.execute(
-        "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file = ?1)",
-        params![path],
-    )
-    .map_err(sql_err)?;
-    tx.execute("DELETE FROM symbols WHERE file = ?1", params![path])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM edges WHERE file = ?1", params![path])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM citations WHERE file = ?1", params![path])
-        .map_err(sql_err)?;
-    tx.execute(
-        "DELETE FROM fts_docs WHERE section_id IN (SELECT id FROM doc_sections WHERE path = ?1)",
-        params![path],
-    )
-    .map_err(sql_err)?;
-    tx.execute("DELETE FROM doc_sections WHERE path = ?1", params![path])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM ledger_entries WHERE file = ?1", params![path])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM files WHERE path = ?1", params![path])
-        .map_err(sql_err)?;
-    Ok(())
+fn should_index_path(
+    path: &str,
+    registry: &ParserRegistry,
+    cfg: &intel_proto::AiraConfigSubset,
+) -> bool {
+    registry.supports_path(path)
+        || is_markdown_path(path)
+        || is_ledger_path(path, cfg)
+        || path == ".aira/config"
 }
 
-fn insert_symbol_row(tx: &Connection, sym: &SymbolRecord) -> Result<(), StoreError> {
+fn purge_paths_without_fts(tx: &Connection, paths: &[&str]) -> Result<(usize, usize), StoreError> {
+    if paths.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut del_symbols = tx
+        .prepare("DELETE FROM symbols WHERE file = ?1")
+        .map_err(sql_err)?;
+    let mut del_edges = tx
+        .prepare("DELETE FROM edges WHERE file = ?1")
+        .map_err(sql_err)?;
+    let mut del_citations = tx
+        .prepare("DELETE FROM citations WHERE file = ?1")
+        .map_err(sql_err)?;
+    let mut del_docs = tx
+        .prepare("DELETE FROM doc_sections WHERE path = ?1")
+        .map_err(sql_err)?;
+    let mut del_ledger = tx
+        .prepare("DELETE FROM ledger_entries WHERE file = ?1")
+        .map_err(sql_err)?;
+    let mut del_files = tx
+        .prepare("DELETE FROM files WHERE path = ?1")
+        .map_err(sql_err)?;
+
+    let mut total_syms = 0usize;
+    let mut total_docs = 0usize;
+    for path in paths {
+        total_syms += del_symbols.execute(params![path]).map_err(sql_err)?;
+        del_edges.execute(params![path]).map_err(sql_err)?;
+        del_citations.execute(params![path]).map_err(sql_err)?;
+        total_docs += del_docs.execute(params![path]).map_err(sql_err)?;
+        del_ledger.execute(params![path]).map_err(sql_err)?;
+        del_files.execute(params![path]).map_err(sql_err)?;
+    }
+    Ok((total_syms, total_docs))
+}
+
+fn insert_symbol_row(
+    tx: &Connection,
+    sym: &SymbolRecord,
+    insert_fts: bool,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT OR REPLACE INTO symbols
          (id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha)
@@ -1857,18 +1895,20 @@ fn insert_symbol_row(tx: &Connection, sym: &SymbolRecord) -> Result<(), StoreErr
         ],
     )
     .map_err(sql_err)?;
-    tx.execute(
-        "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            sym.id,
-            sym.name,
-            sym.qualified_name,
-            sym.file,
-            sym.signature.as_deref().unwrap_or("")
-        ],
-    )
-    .map_err(sql_err)?;
+    if insert_fts {
+        tx.execute(
+            "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                sym.id,
+                sym.name,
+                sym.qualified_name,
+                sym.file,
+                sym.signature.as_deref().unwrap_or("")
+            ],
+        )
+        .map_err(sql_err)?;
+    }
     Ok(())
 }
 
@@ -1894,7 +1934,14 @@ fn insert_edge_row(tx: &Connection, edge: &EdgeRecord) -> Result<(), StoreError>
     Ok(())
 }
 
-fn invalidate_cache_by_blob_in_tx(tx: &Connection, blob_sha: &str) -> Result<usize, StoreError> {
+fn invalidate_cache_by_blobs_in_tx(
+    tx: &Connection,
+    blob_shas: &[String],
+) -> Result<usize, StoreError> {
+    if blob_shas.is_empty() {
+        return Ok(0);
+    }
+    let doomed_blobs: HashSet<&str> = blob_shas.iter().map(String::as_str).collect();
     let keys: Vec<String> = {
         let mut stmt = tx
             .prepare("SELECT key, cited_blobs_json FROM verified_cache")
@@ -1905,18 +1952,28 @@ fn invalidate_cache_by_blob_in_tx(tx: &Connection, blob_sha: &str) -> Result<usi
         let mut doomed = Vec::new();
         for row in rows.flatten() {
             if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&row.1) {
-                if map.values().any(|v| v == blob_sha) {
+                if map.values().any(|v| doomed_blobs.contains(v.as_str())) {
                     doomed.push(row.0);
                 }
             }
         }
         doomed
     };
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut del = tx
+        .prepare("DELETE FROM verified_cache WHERE key = ?1")
+        .map_err(sql_err)?;
     for key in &keys {
-        tx.execute("DELETE FROM verified_cache WHERE key = ?1", params![key])
-            .map_err(sql_err)?;
+        del.execute(params![key]).map_err(sql_err)?;
     }
     Ok(keys.len())
+}
+
+#[allow(dead_code)]
+fn invalidate_cache_by_blob_in_tx(tx: &Connection, blob_sha: &str) -> Result<usize, StoreError> {
+    invalidate_cache_by_blobs_in_tx(tx, &[blob_sha.to_string()])
 }
 
 fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRecord> {
