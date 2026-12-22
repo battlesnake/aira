@@ -45,7 +45,7 @@ func TestMCPInstructionsAreTheCriticalRulesVerbatim(t *testing.T) {
 		"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow project rules.",
 		"5. `unevaluated` (not established) is not a pass, not zero.",
 		"",
-		"More: `aira skill guide <topic>`. Topics: " + strings.Join(topics, ", ") + ".",
+		"`aira skill guide <topic>`. Topics: " + strings.Join(topics, ", ") + ".",
 	}
 	got := strings.Split(mcpWireInstructions(t), "\n")
 	if len(got) != len(want) {

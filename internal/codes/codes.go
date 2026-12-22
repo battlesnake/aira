@@ -409,6 +409,26 @@ var ExitCodes = map[string]int{
 	"U_INTEL_UNAVAILABLE": 3,
 	"U_INTEL_TIMEOUT":     3,
 	"E_INTEL_PROTOCOL":    2,
+	// AIRA Global Agent Messageboard (`aira msg` / `aira_msg`, protocol v1).
+	// State conflicts exit 1 (change durable state and the same well-formed request
+	// succeeds); bad requests, malformed inputs, and invalid targets exit 2; quiet
+	// long-poll timeout reports unevaluated at exit 3.
+	"E_MSG_IDEMPOTENCY_CONFLICT": 1,
+	"E_MSG_TRANSITION_INVALID":   1,
+	"E_MSG_RECEIPT_CONFLICT":     1,
+	"E_MSG_CLOSED":               1,
+	"E_MSG_EXPIRED":              1,
+	"E_MSG_REDACTED":             1,
+	"E_MSG_CURSOR_REGRESSION":    1,
+	"E_MSG_INVALID":              2,
+	"E_MSG_NOT_FOUND":            2,
+	"E_MSG_TOO_LARGE":            2,
+	"E_MSG_AGENT_REQUIRED":       2,
+	"E_MSG_SELF_RECEIPT":         2,
+	"E_MSG_NOT_RECIPIENT":        2,
+	"E_MSG_REASON_REQUIRED":      2,
+	"E_MSG_CURSOR_AHEAD":         2,
+	"U_MSG_WAIT_TIMEOUT":         3,
 }
 
 // ExitForCode maps a stable code to its documented process exit status. A code

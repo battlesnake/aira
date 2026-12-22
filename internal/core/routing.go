@@ -48,6 +48,8 @@ func Classify(verb, selector string) (string, Route) {
 	switch {
 	case canonical == "watch":
 		return canonical, RouteDaemon
+	case IsMsgDaemonVerb(canonical):
+		return canonical, RouteDaemon
 	case isClientConfineVerb(canonical) || canonical == "eject" || canonical == "drain" || canonical == "install" || canonical == "git":
 		return canonical, RouteClient
 	// AIRA-176: worktree verbs touch the caller's git checkout locally.

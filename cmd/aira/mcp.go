@@ -34,7 +34,7 @@ var mcpServerInstructions = "AIRA rules for every agent here:\n\n" +
 	"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.\n" +
 	"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow project rules.\n" +
 	"5. `unevaluated` (not established) is not a pass, not zero.\n\n" +
-	"More: `aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
+	"`aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
 
 type mcpProvider func(context.Context, core.Request) (*core.Core, func(), error)
 
@@ -74,6 +74,8 @@ type mcpToolBinding struct {
 	// intelHandler handles the 5 read-only code/repo intelligence tools routed
 	// to the companion `aira-intel` Unix-socket daemon.
 	intelHandler intelMCPHandler
+	// msgHandler handles the single folded projectless `aira_msg` board tool.
+	msgHandler msgMCPHandler
 }
 
 type mcpOperation struct {
@@ -140,6 +142,7 @@ func newMCPServer(provider mcpProvider) *mcpServer {
 		server.byName[name] = binding
 	}
 	registerIntelMCPTools(server)
+	registerMsgMCPTool(server)
 	server.toolsJSON, _ = json.Marshal(map[string]any{"tools": server.tools})
 	return server
 }
@@ -562,6 +565,34 @@ func (s *mcpServer) call(ctx context.Context, id any, raw json.RawMessage) mcpRe
 			intelHandler: binding.intelHandler,
 			intelArgs:    params.Arguments,
 		})
+	}
+	if binding.msgHandler != nil {
+		schema, ok := binding.tool.InputSchema.(mcpInputSchema)
+		if !ok {
+			return protocolResponse(id, -32602, "invalid tool schema", stableArgumentData("invalid tool schema"))
+		}
+		if err := validateMsgMCPArguments(schema, params.Arguments); err != nil {
+			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		dispatchFn := func(reqCtx context.Context, req core.Request) core.Response {
+			if s.dispatch != nil {
+				return s.dispatch(reqCtx, req, "")
+			}
+			dispatcher, closeFn, err := s.provider(reqCtx, req)
+			if err != nil {
+				code := store.ErrorCode(err)
+				return core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
+			}
+			if closeFn != nil {
+				defer closeFn()
+			}
+			return dispatcher.Do(reqCtx, req)
+		}
+		resp, err := binding.msgHandler(ctx, params.Arguments, dispatchFn)
+		if err != nil {
+			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		return toolResponse(id, resp)
 	}
 	request, scopeDir, err := decodeMCPRequest(binding, params.Arguments)
 	if err != nil {
