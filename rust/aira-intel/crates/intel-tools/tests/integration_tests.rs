@@ -16,9 +16,9 @@ use intel_proto::{
     codes, edge_kind, CommitRecord, DocSection, DocsOperation, DocsParams, EdgeConfidence,
     EdgeRecord, EdgesPluginInput, ImpactOperation, ImpactParams, ImpactPluginInput, IndexState,
     InspectOperation, InspectParams, LedgerRecord, LogParserPluginInput, PluginMode, SourceSlice,
-    SymbolKind, SymbolRecord, TestCoverageKind,
+    SymbolKind, SymbolRecord, TestCoverageKind, MAX_INSPECT_BATCH,
 };
-use intel_store::{IndexStore, StoreError, WorktreeScope};
+use intel_store::{IndexStore, RepoMapStats, StoreError, WorktreeScope};
 use intel_tools::{
     handle_docs, handle_impact, handle_inspect, DeterministicTools, PluginError, PluginRunner,
     ToolError, ToolsEngine,
@@ -132,6 +132,7 @@ struct MockIndexStore {
     search_results: Vec<DocSection>,
     ledger: HashMap<String, LedgerRecord>,
     commits_by_path: HashMap<String, Vec<CommitRecord>>,
+    map_stats: RepoMapStats,
 }
 
 impl MockIndexStore {
@@ -271,6 +272,10 @@ impl IndexStore for MockIndexStore {
             truncated: false,
             redacted: false,
         })
+    }
+
+    fn repo_map_stats(&self, _scope: &WorktreeScope) -> Result<RepoMapStats, StoreError> {
+        Ok(self.map_stats.clone())
     }
 }
 
@@ -1029,7 +1034,7 @@ Bounded exponential backoff.
     )
     .expect("docs toc");
     assert_eq!(toc.data.sections.len(), 3);
-    assert_eq!(toc.data.sections[1].section_num.as_deref(), Some("2.1"));
+    assert_eq!(toc.data.sections[1].section_num.as_deref(), Some("§2.1"));
     assert!(toc.data.sections[1].token_estimate > 0);
 
     // D. `ledger` (row + commits + covers/verifies sites + `.aira/config` schema + dead warning)
@@ -2046,4 +2051,492 @@ fn impact_edge_cases_docs_only_path_escape_and_unknown_checker() {
     )
     .unwrap_err();
     assert_eq!(err.aira_code(), codes::E_ARGUMENT_INVALID);
+}
+
+// ===========================================================================
+// 6. AIRA Intel v2 tests (batch inspect, docs map, clippy/go vet checkers)
+// ===========================================================================
+
+#[test]
+fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
+    let wt = TempGitWorktree::new("inspect-batch");
+    wt.write_file("src/a.py", "def alpha():\n    return 1\n");
+    wt.write_file("src/b.py", "def beta():\n    return 2\n");
+    wt.commit_all("add a and b");
+
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "src/a.py",
+        "alpha",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+    store.add_symbol(make_sym(
+        "src/b.py",
+        "beta",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+    let scope = wt.scope();
+
+    // 1. Batch with valid targets, duplicate target, and a missing target.
+    //    `target` + `targets` are combined and deduped preserving order; missing target records
+    //    `ok: false, code: E_NOT_FOUND` inside `batch[]` without failing the rest!
+    let out = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: "src/a.py".into(),
+            targets: vec![
+                "src/a.py".into(),
+                "src/missing.py".into(),
+                "src/b.py".into(),
+            ],
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(900),
+            scope_dir: None,
+        },
+    )
+    .expect("batch inspect succeeds with partial missing");
+    assert!(!out.truncated);
+    assert_eq!(out.data.batch.len(), 3);
+
+    assert_eq!(out.data.batch[0].target, "src/a.py");
+    assert!(out.data.batch[0].ok);
+    assert!(out.data.batch[0].code.is_none());
+    let res_a = out.data.batch[0].result.as_ref().expect("result a");
+    assert_eq!(res_a.resolved_path.as_deref(), Some("src/a.py"));
+    assert_eq!(res_a.symbols.len(), 1);
+    assert_eq!(res_a.symbols[0].name, "alpha");
+
+    assert_eq!(out.data.batch[1].target, "src/missing.py");
+    assert!(!out.data.batch[1].ok);
+    assert_eq!(out.data.batch[1].code.as_deref(), Some(codes::E_NOT_FOUND));
+    assert!(out.data.batch[1].result.is_none());
+
+    assert_eq!(out.data.batch[2].target, "src/b.py");
+    assert!(out.data.batch[2].ok);
+    let res_b = out.data.batch[2].result.as_ref().expect("result b");
+    assert_eq!(res_b.resolved_path.as_deref(), Some("src/b.py"));
+    assert_eq!(res_b.symbols[0].name, "beta");
+
+    // 2. Exceeding MAX_INSPECT_BATCH -> E_ARGUMENT_INVALID
+    let too_many: Vec<String> = (0..=MAX_INSPECT_BATCH)
+        .map(|i| format!("src/f{i}.py"))
+        .collect();
+    let err = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: String::new(),
+            targets: too_many,
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.aira_code(), codes::E_ARGUMENT_INVALID);
+
+    // 3. Both `target` and `targets` empty -> E_ARGUMENT_INVALID
+    let err = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: "   ".into(),
+            targets: Vec::new(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.aira_code(), codes::E_ARGUMENT_INVALID);
+
+    // 4. Incomplete index fails closed up front for batch mode too!
+    let missing_store = MockIndexStore {
+        state: IndexState::missing(),
+        ..MockIndexStore::default()
+    };
+    let err = handle_inspect(
+        &missing_store,
+        &scope,
+        &InspectParams {
+            target: String::new(),
+            targets: vec!["src/a.py".into(), "src/b.py".into()],
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_INDEX_MISSING);
+
+    // 5. Tight budget on batch truncates fairly and surfaces `truncated: true`
+    let tight = handle_inspect(
+        &store,
+        &scope,
+        &InspectParams {
+            target: String::new(),
+            targets: vec!["src/a.py".into(), "src/b.py".into()],
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(true),
+            budget_tokens: Some(40),
+            scope_dir: None,
+        },
+    )
+    .expect("tight batch inspect");
+    assert!(tight.truncated);
+    assert_eq!(tight.data.batch.len(), 2);
+    assert!(tight.data.batch[0].ok && tight.data.batch[1].ok);
+}
+
+#[test]
+fn docs_map_aggregates_units_languages_docs_exclusions_gpu_and_budget() {
+    let wt = TempGitWorktree::new("docs-map");
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "exclude_globs": ["ohw-corpus/**", "vendor/**", "tmp/**"],
+    "unit_globs": [
+      {"kind": "service", "glob": "services/*/**"},
+      {"kind": "crate", "glob": "crates/*/**"}
+    ],
+    "docs": {
+      "weights": [
+        {"glob": "docs/MAP.md", "weight": 120},
+        {"glob": "docs/architecture/**", "weight": 95},
+        {"glob": "docs/retired/**", "weight": 5, "retired": true}
+      ],
+      "index_files": ["docs/README.md"]
+    },
+    "plugins": {
+      "edges": ["python3", "scripts/edges.py"],
+      "impact": ["python3", "scripts/impact.py"]
+    },
+    "checkers": {
+      "ruff": ["ruff", "check", "--output-format=json"],
+      "clippy": ["cargo", "clippy", "--message-format=json"]
+    },
+    "gpu": {
+      "embed_url": "http://127.0.0.1:18422"
+    }
+  }
+}"#,
+    );
+    wt.write_file("docs/README.md", "# Docs\n");
+    wt.commit_all("config");
+
+    let mut store = MockIndexStore::ready();
+    store.map_stats = RepoMapStats {
+        files_total: 42,
+        symbols_total: 510,
+        edges_total: 1200,
+        doc_sections_total: 35,
+        embeddings_total: 256,
+        languages: vec![("python".into(), 20), ("rust".into(), 22)],
+        file_symbol_counts: vec![
+            ("services/auth/core.py".into(), 45),
+            ("services/auth/routes.py".into(), 30),
+            ("services/billing/pay.py".into(), 25),
+            ("crates/intel-tools/src/docs.rs".into(), 120),
+            ("crates/intel-proto/src/tools.rs".into(), 60),
+        ],
+        doc_section_counts: vec![
+            ("docs/MAP.md".into(), 6),
+            ("docs/architecture/design.md".into(), 12),
+            ("docs/notes.md".into(), 20),
+            ("docs/retired/old.md".into(), 30),
+        ],
+    };
+    let scope = wt.scope();
+
+    // 1. Complete index returns compact structured RepoMapResult.
+    let out = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Map,
+            path: None,
+            section: None,
+            ids: None,
+            query: None,
+            budget_tokens: Some(400),
+            scope_dir: None,
+        },
+    )
+    .expect("docs map");
+    assert!(!out.truncated);
+    assert_eq!(out.data.operation, DocsOperation::Map);
+    let map = out.data.repo_map.expect("repo_map populated");
+    assert_eq!(map.files_total, 42);
+    assert_eq!(map.symbols_total, 510);
+    assert_eq!(map.edges_total, 1200);
+    assert_eq!(map.doc_sections_total, 35);
+
+    // Units sorted by symbols descending: crates/intel-tools (120) > services/auth (75) > crates/intel-proto (60) > services/billing (25).
+    assert_eq!(map.units.len(), 4);
+    assert_eq!(map.units[0].kind, "crate");
+    assert_eq!(map.units[0].prefix, "crates/intel-tools");
+    assert_eq!(map.units[0].files, 1);
+    assert_eq!(map.units[0].symbols, 120);
+    assert_eq!(map.units[1].kind, "service");
+    assert_eq!(map.units[1].prefix, "services/auth");
+    assert_eq!(map.units[1].files, 2);
+    assert_eq!(map.units[1].symbols, 75);
+
+    // Languages sorted by file count descending.
+    assert_eq!(map.languages[0].language, "rust");
+    assert_eq!(map.languages[0].files, 22);
+    assert_eq!(map.languages[1].language, "python");
+
+    // Top docs includes only `weight >= 80` non-retired docs (MAP.md weight 120, design.md weight 95).
+    assert_eq!(map.top_docs.len(), 2);
+    assert_eq!(map.top_docs[0].path, "docs/MAP.md");
+    assert_eq!(map.top_docs[0].weight, 120);
+    assert_eq!(map.top_docs[1].path, "docs/architecture/design.md");
+
+    assert_eq!(map.index_files, vec!["docs/README.md"]);
+    assert_eq!(map.plugins, vec!["edges", "impact"]);
+    assert_eq!(map.checkers, vec!["clippy", "ruff"]);
+
+    assert_eq!(map.exclusions.total_globs, 4);
+    assert!(map
+        .exclusions
+        .notable
+        .contains(&"ohw-corpus/**".to_string()));
+    assert!(map
+        .exclusions
+        .notable
+        .contains(&"docs/retired/**".to_string()));
+    assert!(map.exclusions.notable.contains(&"vendor/**".to_string()));
+
+    assert!(!map.gpu.llm_configured);
+    assert!(map.gpu.embed_configured);
+    assert_eq!(map.gpu.embeddings_count, 256);
+
+    // 2. Tight budget trims lists and marks `truncated: true`.
+    let tight = handle_docs(
+        &store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Map,
+            path: None,
+            section: None,
+            ids: None,
+            query: None,
+            budget_tokens: Some(35),
+            scope_dir: None,
+        },
+    )
+    .expect("tight docs map");
+    assert!(tight.truncated);
+
+    // 3. Incomplete index fails closed with `Unevaluated`.
+    let missing_store = MockIndexStore {
+        state: IndexState::missing(),
+        ..MockIndexStore::default()
+    };
+    let err = handle_docs(
+        &missing_store,
+        &scope,
+        &DocsParams {
+            operation: DocsOperation::Map,
+            path: None,
+            section: None,
+            ids: None,
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err.is_unevaluated());
+    assert_eq!(err.aira_code(), codes::U_INTEL_INDEX_MISSING);
+}
+
+#[test]
+fn impact_diff_diagnostics_clippy_ndjson_and_govet_json_merge_base_diff() {
+    let wt = TempGitWorktree::new("impact-rust-go");
+    // Mock `cargo clippy --message-format=json` NDJSON checker
+    wt.write_file(
+        "scripts/mock_clippy.py",
+        r#"import json, sys, pathlib
+print(json.dumps({"reason": "compiler-artifact", "package_id": "demo#0.1.0"}))
+found = False
+for f in sys.argv[1:]:
+    p = pathlib.Path(f)
+    if not p.exists():
+        continue
+    for idx, line in enumerate(p.read_text().splitlines(), 1):
+        if "CLIPPY_OLD" in line:
+            found = True
+            print(json.dumps({
+                "reason": "compiler-message",
+                "message": {
+                    "level": "warning",
+                    "code": {"code": "clippy::needless_return", "explanation": None},
+                    "message": "unneeded `return` statement",
+                    "spans": [{"file_name": f, "line_start": idx, "column_start": 5, "is_primary": True}]
+                }
+            }))
+        if "CLIPPY_NEW" in line:
+            found = True
+            print(json.dumps({
+                "reason": "compiler-message",
+                "message": {
+                    "level": "warning",
+                    "code": {"code": "clippy::redundant_clone", "explanation": None},
+                    "message": "redundant clone",
+                    "spans": [{"file_name": f, "line_start": idx, "column_start": 9, "is_primary": True}]
+                }
+            }))
+# Also emit a warning on an untouched file to verify diff_diagnostics scopes to changed targets!
+print(json.dumps({
+    "reason": "compiler-message",
+    "message": {
+        "level": "warning",
+        "code": {"code": "dead_code", "explanation": None},
+        "message": "unused helper in untouched file",
+        "spans": [{"file_name": "crates/app/src/untouched.rs", "line_start": 1, "column_start": 1, "is_primary": True}]
+    }
+}))
+print(json.dumps({"reason": "build-finished", "success": not found}))
+sys.exit(0)
+"#,
+    );
+    // Mock `go vet -json` checker emitting to STDERR (matching real `go vet -json`!)
+    wt.write_file(
+        "scripts/mock_govet.py",
+        r##"import json, sys, pathlib
+findings = {}
+for f in sys.argv[1:]:
+    p = pathlib.Path(f)
+    if not p.exists():
+        continue
+    for idx, line in enumerate(p.read_text().splitlines(), 1):
+        if "GOVET_FIXED" in line:
+            findings.setdefault("printf", []).append({"posn": f"{f}:{idx}:2", "message": "old printf mismatch"})
+        if "GOVET_NEW" in line:
+            findings.setdefault("unreachable", []).append({"posn": f"{f}:{idx}:4", "message": "unreachable code"})
+sys.stderr.write("# demo/internal/svc\n")
+if findings:
+    sys.stderr.write(json.dumps({"demo/internal/svc": findings}) + "\n")
+    sys.exit(1)
+else:
+    sys.stderr.write("{}\n")
+    sys.exit(0)
+"##,
+    );
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 1,
+  "intel": {
+    "checkers": {
+      "clippy": ["python3", "scripts/mock_clippy.py"],
+      "govet": ["python3", "scripts/mock_govet.py"]
+    }
+  }
+}"#,
+    );
+    wt.write_file(
+        "crates/app/src/lib.rs",
+        "pub fn f() -> i32 {\n    return 1; // CLIPPY_OLD\n}\n",
+    );
+    wt.write_file("crates/app/src/untouched.rs", "fn unused() {}\n");
+    wt.write_file(
+        "internal/svc/svc.go",
+        "package svc\nfunc Run() { // GOVET_FIXED\n}\n",
+    );
+    wt.write_file("README.md", "# Demo\n");
+    wt.commit_all("base");
+
+    wt.git(&["checkout", "-b", "feat/rust-go-checkers"]);
+
+    let engine = ToolsEngine::default();
+    let store = MockIndexStore::ready();
+    let params = ImpactParams {
+        operation: ImpactOperation::DiffDiagnostics,
+        targets: None,
+        base: Some("main".into()),
+        checkers: None,
+        path: None,
+        selector: None,
+        budget_tokens: Some(1500),
+        scope_dir: None,
+    };
+
+    // 1. Only README.md changed -> both `clippy` and `govet` are skipped!
+    wt.write_file("README.md", "# Demo updated\n");
+    let docs_only = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("docs-only diff_diagnostics");
+    let d0 = docs_only.data.diagnostics.unwrap();
+    assert!(d0.checkers_run.is_empty());
+    assert!(d0.new_findings.is_empty());
+
+    // 2. Edit both .rs (shift CLIPPY_OLD, add CLIPPY_NEW) and .go (fix GOVET_FIXED, add GOVET_NEW)
+    wt.write_file(
+        "crates/app/src/lib.rs",
+        "// header comment\npub fn f() -> i32 {\n    return 1; // CLIPPY_OLD\n    let _x = String::new().clone(); // CLIPPY_NEW\n}\n",
+    );
+    wt.write_file(
+        "internal/svc/svc.go",
+        "package svc\nfunc Run() {\n    return\n    _ = 1 // GOVET_NEW\n}\n",
+    );
+
+    let out = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("rust+go diff_diagnostics");
+    let diag = out.data.diagnostics.unwrap();
+    assert_eq!(diag.checkers_run, vec!["clippy", "govet"]);
+    assert_eq!(diag.unchanged_count, 1, "shifted CLIPPY_OLD unchanged");
+    assert_eq!(diag.fixed_count, 1, "removed GOVET_FIXED counted as fixed");
+    assert_eq!(
+        diag.new_findings.len(),
+        2,
+        "only CLIPPY_NEW and GOVET_NEW reported (untouched.rs filtered out)"
+    );
+
+    let clippy_f = diag
+        .new_findings
+        .iter()
+        .find(|f| f.checker == "clippy")
+        .expect("clippy finding");
+    assert_eq!(clippy_f.file, "crates/app/src/lib.rs");
+    assert_eq!(clippy_f.line, 4);
+    assert_eq!(clippy_f.column, Some(9));
+    assert_eq!(clippy_f.rule.as_deref(), Some("clippy::redundant_clone"));
+
+    let govet_f = diag
+        .new_findings
+        .iter()
+        .find(|f| f.checker == "govet")
+        .expect("govet finding");
+    assert_eq!(govet_f.file, "internal/svc/svc.go");
+    assert_eq!(govet_f.line, 4);
+    assert_eq!(govet_f.column, Some(4));
+    assert_eq!(govet_f.rule.as_deref(), Some("unreachable"));
+
+    // Merge-base blob cache populated for both files!
+    assert_eq!(engine.checker_cache().len(), 2);
 }
