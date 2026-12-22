@@ -278,12 +278,10 @@ func mergeJSONStopHook(rootObj map[string]json.RawMessage, harness, desiredCmd, 
 		newHandlers := make([]json.RawMessage, 0, len(handlers))
 		groupTouched := false
 		for _, hRaw := range handlers {
-			if prevCmd != "" && handlerMatchesManaged(hRaw, harness, prevCmd, false) {
+			if !replaced && prevCmd != "" && handlerMatchesManaged(hRaw, harness, prevCmd, false) {
 				groupTouched = true
-				if !replaced {
-					newHandlers = append(newHandlers, json.RawMessage(desiredHandlerRaw))
-					replaced = true
-				}
+				newHandlers = append(newHandlers, json.RawMessage(desiredHandlerRaw))
+				replaced = true
 				continue
 			}
 			newHandlers = append(newHandlers, hRaw)
@@ -365,7 +363,7 @@ func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd 
 		newHandlers := make([]json.RawMessage, 0, len(handlers))
 		groupRemoved := false
 		for _, hRaw := range handlers {
-			if handlerMatchesManaged(hRaw, harness, recordedCmd, allowFallback) {
+			if !removedAny && handlerMatchesManaged(hRaw, harness, recordedCmd, allowFallback) {
 				groupRemoved = true
 				removedAny = true
 				continue
@@ -421,6 +419,10 @@ func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd 
 }
 
 func handlerMatchesManaged(raw json.RawMessage, harness, recordedCmd string, allowFallback bool) bool {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil || len(rawMap) != 3 {
+		return false
+	}
 	var h struct {
 		Type    string `json:"type"`
 		Command string `json:"command"`
@@ -429,18 +431,13 @@ func handlerMatchesManaged(raw json.RawMessage, harness, recordedCmd string, all
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return false
 	}
-	if h.Type != "" && h.Type != "command" {
+	if h.Type != "command" || h.Timeout != boardHookTimeoutSeconds {
 		return false
 	}
 	if recordedCmd != "" {
 		return strings.TrimSpace(h.Command) == strings.TrimSpace(recordedCmd)
 	}
 	if !allowFallback {
-		return false
-	}
-	// Manifest-absent fallback: require exact canonical command shape AND
-	// canonical AIRA timeout so user-authored manual hooks are left intact.
-	if h.Type != "command" || h.Timeout != boardHookTimeoutSeconds {
 		return false
 	}
 	return isManagedBoardHookCommand(h.Command, harness, "")

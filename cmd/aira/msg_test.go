@@ -1206,4 +1206,29 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 			t.Fatalf("exit=%d elapsed=%v out=%q, want exit=4 E_DAEMON_UNAVAILABLE within budget", exit, elapsed, out.String())
 		}
 	})
+
+	t.Run("Round-4 P2 structured transient E_DAEMON_TIMEOUT fails closed on inline --commit", func(t *testing.T) {
+		cSeq := int64(5)
+		var calls int
+		var out, errBuf bytes.Buffer
+		exit := runMsgWaitLoop(
+			context.Background(),
+			domain.PollInput{Agent: "agent-b", CommitSeq: &cSeq},
+			5*time.Second,
+			true,
+			&out,
+			&errBuf,
+			nil,
+			msgWaitDeps{
+				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+					calls++
+					return daemon.ResponseFrame{OK: false, Code: daemon.CodeTimeout, Error: "E_DAEMON_TIMEOUT: drain timed out", Exit: 3}, nil
+				},
+				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+			},
+		)
+		if exit != 3 || calls != 1 || !strings.Contains(out.String(), daemon.CodeTimeout) {
+			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 E_DAEMON_TIMEOUT (no replay)", exit, calls, out.String())
+		}
+	})
 }

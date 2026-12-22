@@ -1066,4 +1066,58 @@ func TestBoardHooksRound3ManifestAndOpenCodeIntegrity(t *testing.T) {
 			t.Fatalf("modified opencode plugin was not preserved without manifest: got=%q err=%v", got, err)
 		}
 	})
+
+	t.Run("Round-4 P1 canonical 3-key handler matching and absolute path requirement", func(t *testing.T) {
+		// Relative `aira` path must never match fallback.
+		if isManagedBoardHookCommand("aira msg hook-check --harness claude", HarnessClaude, "") {
+			t.Fatal("relative aira command must not match managed fallback")
+		}
+		if !isManagedBoardHookCommand("/usr/local/bin/aira msg hook-check --harness claude", HarnessClaude, "") {
+			t.Fatal("absolute aira command should match managed fallback")
+		}
+
+		d, state, fakeBin := newBoardHooksTestDeps(t, nil)
+		if err := installBoardHooks(d, installOpts{boardHooks: "claude"}); err != nil {
+			t.Fatalf("install claude: %v", err)
+		}
+		// Add a user-customized handler with the exact same command but custom timeout:10 and extra key,
+		// plus a relative `aira` handler with timeout:5.
+		sameCmd := boardHookCommand(fakeBin, HarnessClaude)
+		rawSettings := `{"hooks":{"Stop":[` +
+			`{"hooks":[{"type":"command","command":"` + sameCmd + `","timeout":5}]},` +
+			`{"hooks":[{"type":"command","command":"` + sameCmd + `","timeout":10,"custom":true}]},` +
+			`{"hooks":[{"type":"command","command":"aira msg hook-check --harness claude","timeout":5}]}` +
+			`]}}` + "\n"
+		if err := os.WriteFile(claudeSettingsPath(state.home), []byte(rawSettings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Uninstall removes ONLY the single canonical AIRA-owned handler; both user handlers stay intact!
+		if err := installBoardHooks(d, installOpts{boardHooks: boardHooksOff}); err != nil {
+			t.Fatalf("uninstall claude: %v", err)
+		}
+		after, err := os.ReadFile(claudeSettingsPath(state.home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			Hooks struct {
+				Stop []struct {
+					Hooks []map[string]any `json:"hooks"`
+				} `json:"Stop"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal(after, &parsed); err != nil {
+			t.Fatalf("parse after settings: %v\n%s", err, after)
+		}
+		if len(parsed.Hooks.Stop) != 2 {
+			t.Fatalf("expected 2 preserved Stop hook groups, got %d:\n%s", len(parsed.Hooks.Stop), after)
+		}
+		if parsed.Hooks.Stop[0].Hooks[0]["timeout"] != float64(10) || parsed.Hooks.Stop[0].Hooks[0]["custom"] != true {
+			t.Fatalf("customized handler not preserved: %#v", parsed.Hooks.Stop[0].Hooks[0])
+		}
+		if parsed.Hooks.Stop[1].Hooks[0]["command"] != "aira msg hook-check --harness claude" {
+			t.Fatalf("relative aira handler not preserved: %#v", parsed.Hooks.Stop[1].Hooks[0])
+		}
+	})
 }

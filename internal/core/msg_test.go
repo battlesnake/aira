@@ -196,6 +196,16 @@ func TestBuildMsgRequestsValidation(t *testing.T) {
 	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "", State: domain.ReceiptStateAcked}); domain.BoardErrorCode(err) != domain.CodeMsgAgentRequired {
 		t.Fatalf("missing agent: err=%v, want %s", err, domain.CodeMsgAgentRequired)
 	}
+	// Invalid UTF-8 reason is rejected before json.Marshal coerces it to U+FFFD.
+	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateAcked, Reason: string([]byte{0xff})}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
+		t.Fatalf("invalid UTF-8 reason: err=%v, want %s", err, domain.CodeMsgInvalid)
+	}
+	if _, err := BuildMsgBatchReceiptRequest([]domain.ReceiptInput{
+		{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateAcked},
+		{MsgID: "MSG-2", By: "agent-b", State: domain.ReceiptStateAcked, Reason: string([]byte{0xff})},
+	}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
+		t.Fatalf("batch invalid UTF-8 reason: err=%v, want %s", err, domain.CodeMsgInvalid)
+	}
 
 	batchReq, err := BuildMsgBatchReceiptRequest([]domain.ReceiptInput{
 		{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateAcked},

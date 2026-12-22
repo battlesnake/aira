@@ -143,14 +143,15 @@ func discoverBoardWorktreeID(ctx context.Context, dir string) string {
 	slug := strings.TrimSpace(project.Config.Project.Slug)
 	if slug != "" {
 		combined := slug + "." + wtID
-		if len(combined) > domain.MaxMsgIdentityBytes {
-			combined = combined[:domain.MaxMsgIdentityBytes]
-		}
 		if domain.ValidateBoardIdentity(combined) == nil {
 			return combined
 		}
+		return ""
 	}
-	return wtID
+	if domain.ValidateBoardIdentity(wtID) == nil {
+		return wtID
+	}
+	return ""
 }
 
 func inferBoardProjectSlug(ctx context.Context, dir string) string {

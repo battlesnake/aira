@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"aira/internal/domain"
 	"aira/internal/runner"
@@ -299,6 +300,13 @@ func BuildMsgReceiptRequest(in domain.ReceiptInput) (Request, error) {
 	if err := in.Validate(); err != nil {
 		return Request{}, err
 	}
+	// Reject invalid UTF-8 before json.Marshal silently coerces bytes to U+FFFD.
+	if !utf8.ValidString(in.Reason) {
+		return Request{}, &domain.BoardError{
+			Code:    domain.CodeMsgInvalid,
+			Message: "receipt reason must be valid UTF-8",
+		}
+	}
 	args, err := structToRequestArgs(in)
 	if err != nil {
 		return Request{}, err
@@ -326,6 +334,12 @@ func BuildMsgBatchReceiptRequest(items []domain.ReceiptInput) (Request, error) {
 		item.Reason = strings.TrimSpace(item.Reason)
 		if err := item.Validate(); err != nil {
 			return Request{}, err
+		}
+		if !utf8.ValidString(item.Reason) {
+			return Request{}, &domain.BoardError{
+				Code:    domain.CodeMsgInvalid,
+				Message: "receipt reason must be valid UTF-8",
+			}
 		}
 		normalised[i] = item
 	}

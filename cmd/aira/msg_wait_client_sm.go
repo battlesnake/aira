@@ -559,10 +559,12 @@ func runMsgWaitLoop(
 				switch {
 				case coreResp.Code == domain.CodeMsgWaitTimeout:
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventTimedOut, resp: &coreResp}, nowFn())
-				case coreResp.Code == "U_DAEMON_OUTCOME_UNKNOWN" && (pollIn.AutoCommit || pollIn.CommitSeq != nil):
-					action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &coreResp}, nowFn())
 				case isMsgWaitTransientCode(coreResp.Code):
-					action, _ = sm.Transition(waitClientEvent{kind: waitEventTransient, resp: &coreResp}, nowFn())
+					if pollIn.AutoCommit || pollIn.CommitSeq != nil {
+						action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &coreResp}, nowFn())
+					} else {
+						action, _ = sm.Transition(waitClientEvent{kind: waitEventTransient, resp: &coreResp}, nowFn())
+					}
 				default:
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &coreResp}, nowFn())
 				}

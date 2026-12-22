@@ -873,11 +873,17 @@ func TestBoardE2E_Round2Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P2-10 discoverBoardWorktreeID includes project_slug prefix", func(t *testing.T) {
+	t.Run("P2-10 discoverBoardWorktreeID includes project_slug prefix and refuses >100B truncation", func(t *testing.T) {
 		repo := makeAiraProjectRepo(t, "demo-proj", "DEMO")
 		got := discoverBoardWorktreeID(context.Background(), repo)
 		if !strings.HasPrefix(got, "demo-proj.") || domain.ValidateBoardIdentity(got) != nil {
 			t.Fatalf("discoverBoardWorktreeID = %q, want demo-proj.<worktree_id>", got)
+		}
+		// Oversized slug + worktree_id (>100 bytes) must return "" rather than silently truncating.
+		longSlug := strings.Repeat("a", 85)
+		longRepo := makeAiraProjectRepo(t, longSlug, "LONG")
+		if gotLong := discoverBoardWorktreeID(context.Background(), longRepo); gotLong != "" {
+			t.Fatalf("oversized slug.worktree_id = %q, want empty (no silent truncation)", gotLong)
 		}
 	})
 

@@ -549,7 +549,7 @@ func isManagedBoardHookCommand(cmd, harness, recordedCmd string) bool {
 		}
 		execPath = prefix
 	}
-	return filepath.Base(execPath) == "aira"
+	return filepath.IsAbs(execPath) && filepath.Base(execPath) == "aira"
 }
 
 // checkNoSymlinkChain inspects every existing path component from root
