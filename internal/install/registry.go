@@ -313,8 +313,12 @@ func syncRegisteredProjects(d installDeps, projects []ProjectRecord, dryRun bool
 			d.logf("warning: tracked project %s is not a directory, skipping intel sync", proj.Root)
 			continue
 		}
+		hasEmbed := projectHasEmbedURL(proj.Root)
 		if dryRun {
 			d.logf("planned: %s sync --repo %s", intelBin, proj.Root)
+			if hasEmbed {
+				d.logf("planned: %s embed --repo %s", intelBin, proj.Root)
+			}
 			continue
 		}
 		if _, err := d.run([]string{intelBin, "sync", "--repo", proj.Root}, nil); err != nil {
@@ -322,7 +326,33 @@ func syncRegisteredProjects(d installDeps, projects []ProjectRecord, dryRun bool
 			continue
 		}
 		d.logf("intel sync %s: ok", proj.Root)
+		if hasEmbed {
+			if _, err := d.run([]string{intelBin, "embed", "--repo", proj.Root}, nil); err != nil {
+				d.logf("warning: aira-intel embed --repo %s failed (non-fatal): %v", proj.Root, err)
+				continue
+			}
+			d.logf("intel embed %s: ok", proj.Root)
+		}
 	}
+}
+
+func projectHasEmbedURL(root string) bool {
+	cfgPath := filepath.Join(root, ".aira", "config")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false
+	}
+	var cfg struct {
+		Intel struct {
+			GPU struct {
+				EmbedURL string `json:"embed_url"`
+			} `json:"gpu"`
+		} `json:"intel"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return false
+	}
+	return strings.TrimSpace(cfg.Intel.GPU.EmbedURL) != ""
 }
 
 func detectProjectComponents(root string) []string {

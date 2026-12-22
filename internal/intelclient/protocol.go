@@ -14,6 +14,10 @@ const (
 
 	// MaxResponseBytes bounds a single NDJSON response line from `aira-intel`.
 	MaxResponseBytes = 16 << 20
+
+	// MaxInspectBatch bounds the number of targets accepted in a single
+	// batched `aira_inspect` request.
+	MaxInspectBatch = 16
 )
 
 // Tool names on the NDJSON-RPC v1 wire.
@@ -27,6 +31,9 @@ const (
 	ToolPing     = "ping"
 	ToolSync     = "sync"
 	ToolIndex    = "index"
+	ToolEmbed    = "embed"
+	ToolMetrics  = "metrics"
+	ToolDoctor   = "doctor"
 )
 
 // Tri-state response statuses matching docs/specs/aira-intel-protocol-v1.md.
@@ -90,7 +97,8 @@ type Response struct {
 
 // InspectParams are the typed parameters for `aira_inspect`.
 type InspectParams struct {
-	Target        string   `json:"target"`
+	Target        string   `json:"target,omitempty"`
+	Targets       []string `json:"targets,omitempty"`
 	Operation     string   `json:"operation"`
 	Names         []string `json:"names,omitempty"`
 	IncludeSlices *bool    `json:"include_slices,omitempty"`
@@ -137,4 +145,34 @@ type ScoutParams struct {
 type SyncParams struct {
 	Force    bool   `json:"force,omitempty"`
 	SCIPPath string `json:"scip_path,omitempty"`
+}
+
+// EmbedParams are the typed parameters for `embed`.
+type EmbedParams struct {
+	Scope     string  `json:"scope,omitempty"`
+	Force     bool    `json:"force,omitempty"`
+	BatchSize *uint32 `json:"batch_size,omitempty"`
+}
+
+// MetricsParams are the typed parameters for `metrics`.
+type MetricsParams struct {
+	SinceHours *uint64 `json:"since_hours,omitempty"`
+}
+
+// DoctorParams are the typed parameters for `doctor`.
+type DoctorParams struct{}
+
+// DoctorCheck is one health check entry returned by `doctor`.
+type DoctorCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+// DoctorResult is the structured payload returned by `doctor`.
+type DoctorResult struct {
+	DaemonPID  uint32        `json:"daemon_pid"`
+	Version    string        `json:"version"`
+	SocketPath string        `json:"socket_path"`
+	Checks     []DoctorCheck `json:"checks"`
 }

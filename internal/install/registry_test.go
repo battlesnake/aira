@@ -196,4 +196,102 @@ func TestInstallsRegistryLifecycleAndProjectSync(t *testing.T) {
 			t.Fatalf("unexpected project record: %+v", got)
 		}
 	})
+
+	t.Run("incremental-embed-refresh-skipped-when-unset-and-best-effort-when-configured", func(t *testing.T) {
+		xdg := t.TempDir()
+		regPath := InstallsRegistryPath(func(k string) string {
+			if k == "XDG_CONFIG_HOME" {
+				return xdg
+			}
+			return ""
+		}, xdg)
+
+		// Project A: embed_url unset -> only sync runs, embed is skipped.
+		projNoEmbed := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(projNoEmbed, ".aira"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projNoEmbed, ".aira", "config"), []byte(`{"schema":1,"intel":{"languages":["go"],"gpu":{}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordProjectAt(regPath, projNoEmbed, []string{"aira-config", "intel"}, fixedNow); err != nil {
+			t.Fatal(err)
+		}
+
+		// Project B: embed_url configured -> sync + embed run.
+		projWithEmbed := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(projWithEmbed, ".aira"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projWithEmbed, ".aira", "config"), []byte(`{"schema":1,"intel":{"languages":["go"],"gpu":{"embed_url":"http://127.0.0.1:18422"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordProjectAt(regPath, projWithEmbed, []string{"aira-config", "intel"}, fixedNow); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run plans embed only for configured project and invokes nothing.
+		var dryLogs []string
+		var dryCmds [][]string
+		dDry := newTestDeps(xdg, &dryLogs, &dryCmds)
+		if err := refreshRegisteredInstalls(dDry, installOpts{dryRun: true}); err != nil {
+			t.Fatalf("dry-run refresh: %v", err)
+		}
+		if len(dryCmds) != 0 {
+			t.Fatalf("dry-run invoked commands: %v", dryCmds)
+		}
+		dryJoined := strings.Join(dryLogs, "\n")
+		if strings.Contains(dryJoined, "embed --repo "+projNoEmbed) {
+			t.Fatalf("dry-run unexpectedly planned embed for unset project:\n%s", dryJoined)
+		}
+		if !strings.Contains(dryJoined, "planned: /mock/bin/aira-intel embed --repo "+projWithEmbed) {
+			t.Fatalf("dry-run missing planned embed for configured project:\n%s", dryJoined)
+		}
+
+		// Live refresh with working embedder invokes embed only for configured project.
+		var okLogs []string
+		var okCmds [][]string
+		dOK := newTestDeps(xdg, &okLogs, &okCmds)
+		if err := refreshRegisteredInstalls(dOK, installOpts{}); err != nil {
+			t.Fatalf("live refresh: %v", err)
+		}
+		embedInvoked := map[string]bool{}
+		syncInvoked := map[string]bool{}
+		for _, argv := range okCmds {
+			if len(argv) == 4 && argv[1] == "sync" && argv[2] == "--repo" {
+				syncInvoked[argv[3]] = true
+			}
+			if len(argv) == 4 && argv[1] == "embed" && argv[2] == "--repo" {
+				embedInvoked[argv[3]] = true
+			}
+		}
+		if !syncInvoked[projNoEmbed] || !syncInvoked[projWithEmbed] {
+			t.Fatalf("expected sync for both projects, got cmds=%v", okCmds)
+		}
+		if embedInvoked[projNoEmbed] {
+			t.Fatalf("embed should be skipped when embed_url is unset, got cmds=%v", okCmds)
+		}
+		if !embedInvoked[projWithEmbed] {
+			t.Fatalf("embed should run when embed_url is configured, got cmds=%v", okCmds)
+		}
+
+		// Live refresh when embedder sidecar is down/times out warns non-fatally.
+		var failLogs []string
+		var failCmds [][]string
+		dFail := newTestDeps(xdg, &failLogs, &failCmds)
+		dFail.run = func(argv []string, _ []byte) ([]byte, error) {
+			failCmds = append(failCmds, append([]string(nil), argv...))
+			if len(argv) >= 2 && argv[1] == "embed" {
+				return nil, errors.New("connection refused: sidecar down")
+			}
+			return nil, nil
+		}
+		if err := refreshRegisteredInstalls(dFail, installOpts{}); err != nil {
+			t.Fatalf("embed failure must be non-fatal, got error: %v", err)
+		}
+		failJoined := strings.Join(failLogs, "\n")
+		if !strings.Contains(failJoined, "warning: aira-intel embed --repo "+projWithEmbed+" failed (non-fatal)") {
+			t.Fatalf("expected non-fatal embed warning, got logs:\n%s", failJoined)
+		}
+	})
 }

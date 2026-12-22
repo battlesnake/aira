@@ -18,28 +18,29 @@ func registerIntelMCPTools(server *mcpServer) {
 	bindings := []mcpToolBinding{
 		makeIntelToolBinding(
 			intelclient.ToolInspect,
-			"Inspect a file or symbol in the caller's worktree: outline, AST symbol bodies, callers/callees split, covering tests, citations, and recent commits.",
+			"Inspect one or up to 16 files/symbols in the caller's worktree: outline, AST symbol bodies, callers/callees split, covering tests, citations, and recent commits.",
 			mcpInputSchema{
 				Type: "object",
 				Properties: map[string]mcpProperty{
 					"target":         {Type: "string", Description: "Relative or absolute file path, or symbol name to inspect"},
+					"targets":        {Type: "array", Items: map[string]string{"type": "string"}, Description: "Batch of up to 16 relative or absolute file paths, or symbol names to inspect in one call"},
 					"operation":      {Type: "string", Enum: []string{"target", "symbol", "outline"}, Description: "Operation: target (full anticipatory bundle), symbol (AST bodies for names), or outline (symbol/line index)"},
 					"names":          {Type: "array", Items: map[string]string{"type": "string"}, Description: "Symbol names to fetch when operation is symbol"},
 					"include_slices": {Type: "boolean", Description: "Include bounded source slices in output"},
 					"budget_tokens":  {Type: "integer", Description: "Hard output token budget cap"},
 					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
 				},
-				Required: []string{"operation", "target"},
+				Required: []string{"operation"},
 			},
 			handleMCPInspect,
 		),
 		makeIntelToolBinding(
 			intelclient.ToolDocs,
-			"Read Markdown sections or ToC deterministically, query entry-v1 ledger IDs with citations/history, search docs, or get index hints with retired warnings.",
+			"Read Markdown sections or ToC deterministically, query entry-v1 ledger IDs with citations/history, search docs, get index hints with retired warnings, or fetch a compact repo structural map.",
 			mcpInputSchema{
 				Type: "object",
 				Properties: map[string]mcpProperty{
-					"operation":      {Type: "string", Enum: []string{"section", "toc", "ledger", "search", "index_hint"}, Description: "Operation: section, toc, ledger, search, or index_hint"},
+					"operation":      {Type: "string", Enum: []string{"section", "toc", "ledger", "search", "index_hint", "map"}, Description: "Operation: section, toc, ledger, search, index_hint, or map (compact cold-start repo structural overview)"},
 					"path":           {Type: "string", Description: "Relative Markdown document path"},
 					"section":        {Type: "string", Description: "Section selector (§N.M, #anchor, or heading match)"},
 					"ids":            {Type: "array", Items: map[string]string{"type": "string"}, Description: "Ledger entry IDs (e.g. VR-207)"},
@@ -256,8 +257,28 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 	if err != nil {
 		return intelclient.Response{}, err
 	}
-	if strings.TrimSpace(target) == "" {
-		return intelclient.Response{}, fmt.Errorf("E_ARGUMENT_INVALID: argument %q must not be empty", "target")
+	target = strings.TrimSpace(target)
+	rawTargets, err := decodeOptStringList(values, "targets")
+	if err != nil {
+		return intelclient.Response{}, err
+	}
+	var targets []string
+	for _, item := range rawTargets {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			return intelclient.Response{}, fmt.Errorf("E_ARGUMENT_INVALID: argument %q must not contain empty items", "targets")
+		}
+		targets = append(targets, trimmed)
+	}
+	if target == "" && len(targets) == 0 {
+		return intelclient.Response{}, fmt.Errorf("E_ARGUMENT_INVALID: aira_inspect requires either target or non-empty targets")
+	}
+	totalTargets := len(targets)
+	if target != "" {
+		totalTargets++
+	}
+	if totalTargets > intelclient.MaxInspectBatch {
+		return intelclient.Response{}, fmt.Errorf("E_ARGUMENT_INVALID: aira_inspect supports at most %d targets, got %d", intelclient.MaxInspectBatch, totalTargets)
 	}
 	op, err := decodeOptString(values, "operation")
 	if err != nil {
@@ -278,12 +299,17 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 	if err != nil {
 		return intelclient.Response{}, err
 	}
-	scope, errResp := resolveMCPIntelScope(ctx, scopeDir, target, false)
+	hint := target
+	if hint == "" && len(targets) > 0 {
+		hint = targets[0]
+	}
+	scope, errResp := resolveMCPIntelScope(ctx, scopeDir, hint, false)
 	if errResp != nil {
 		return *errResp, nil
 	}
 	return newIntelClient().Inspect(ctx, scope, intelclient.InspectParams{
 		Target:        target,
+		Targets:       targets,
 		Operation:     op,
 		Names:         names,
 		IncludeSlices: includeSlices,
@@ -296,7 +322,7 @@ func handleMCPDocs(ctx context.Context, values map[string]json.RawMessage, scope
 	if err != nil {
 		return intelclient.Response{}, err
 	}
-	if err := checkEnumValue("operation", op, []string{"section", "toc", "ledger", "search", "index_hint"}); err != nil {
+	if err := checkEnumValue("operation", op, []string{"section", "toc", "ledger", "search", "index_hint", "map"}); err != nil {
 		return intelclient.Response{}, err
 	}
 	path, err := decodeOptString(values, "path")

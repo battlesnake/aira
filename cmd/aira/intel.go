@@ -48,21 +48,30 @@ func runIntelCommand(ctx context.Context, argv []string, scopeDirOption string, 
 		return runIntelStatus(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
 	case "sync":
 		return runIntelSync(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
+	case "embed":
+		return runIntelEmbed(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
+	case "metrics":
+		return runIntelMetrics(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
+	case "doctor":
+		return runIntelDoctor(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
 	default:
-		return renderIntelArgError(fmt.Errorf("%s: unknown intel subcommand %q (expected: inspect, docs, impact, diagnose, scout, status, sync)",
+		return renderIntelArgError(fmt.Errorf("%s: unknown intel subcommand %q (expected: inspect, docs, impact, diagnose, scout, status, sync, embed, metrics, doctor)",
 			intelclient.CodeIntelArgumentInvalid, sub), renderJSON, stdout, stderr)
 	}
 }
 
 func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	usage := []map[string]string{
-		{"subcommand": "inspect", "usage": "aira intel inspect <target> [--op target|symbol|outline] [--names a,b] [--slices] [--budget N]"},
-		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint] [--path P] [--section S] [--ids a,b] [--query Q] [--budget N]"},
+		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline] [--names a,b] [--slices] [--budget N]"},
+		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint|map] [--path P] [--section S] [--ids a,b] [--query Q] [--budget N]"},
 		{"subcommand": "impact", "usage": "aira intel impact [--op preflight|diff_diagnostics|pr_snapshot|query_structured] [--targets a,b] [--base REF] [--checkers a,b] [--path P] [--selector S] [--budget N]"},
 		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--slices] [--budget N]"},
 		{"subcommand": "scout", "usage": "aira intel scout <question> [--scope S] [--max-tokens N]"},
 		{"subcommand": "status", "usage": "aira intel status"},
 		{"subcommand": "sync", "usage": "aira intel sync [--force] [--scip PATH]"},
+		{"subcommand": "embed", "usage": "aira intel embed [--scope docs|code|all] [--force] [--batch-size N]"},
+		{"subcommand": "metrics", "usage": "aira intel metrics [--since-hours N]"},
+		{"subcommand": "doctor", "usage": "aira intel doctor"},
 	}
 	if renderJSON {
 		return render(core.Response{OK: true, Code: "OK", Data: usage}, true, stdout, stderr)
@@ -242,24 +251,44 @@ func parseUint32Flag(vals []string, flagName string) (*uint32, error) {
 	return &v, nil
 }
 
+func parseUint64Flag(vals []string, flagName string) (*uint64, error) {
+	raw := lastFlagValue(vals)
+	if raw == "" {
+		return nil, nil
+	}
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || n == 0 {
+		return nil, fmt.Errorf("%s: --%s must be a positive integer, got %q", intelclient.CodeIntelArgumentInvalid, flagName, raw)
+	}
+	return &n, nil
+}
+
 func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
 	flags, err := parseIntelFlags(argv,
 		map[string]bool{"slices": true, "include-slices": true},
-		map[string]bool{"target": true, "op": true, "operation": true, "names": true, "name": true, "budget": true, "budget-tokens": true},
+		map[string]bool{"target": true, "targets": true, "op": true, "operation": true, "names": true, "name": true, "budget": true, "budget-tokens": true},
 	)
 	if err != nil {
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
 	}
 	target := lastFlagValue(flags.values["target"])
-	if target == "" && len(flags.positionals) > 0 {
+	targets := splitCSVFlags(flags.values["targets"])
+	if target == "" && len(targets) == 0 && len(flags.positionals) > 0 {
 		target = strings.TrimSpace(flags.positionals[0])
 		flags.positionals = flags.positionals[1:]
 	}
 	if len(flags.positionals) > 0 {
 		return renderIntelArgError(fmt.Errorf("%s: unexpected positional arguments %v", intelclient.CodeIntelArgumentInvalid, flags.positionals), renderJSON, stdout, stderr)
 	}
-	if target == "" {
-		return renderIntelArgError(fmt.Errorf("%s: intel inspect requires a <target> path or symbol", intelclient.CodeIntelArgumentInvalid), renderJSON, stdout, stderr)
+	if target == "" && len(targets) == 0 {
+		return renderIntelArgError(fmt.Errorf("%s: intel inspect requires a <target> path/symbol or --targets", intelclient.CodeIntelArgumentInvalid), renderJSON, stdout, stderr)
+	}
+	totalTargets := len(targets)
+	if target != "" {
+		totalTargets++
+	}
+	if totalTargets > intelclient.MaxInspectBatch {
+		return renderIntelArgError(fmt.Errorf("%s: intel inspect supports at most %d targets, got %d", intelclient.CodeIntelArgumentInvalid, intelclient.MaxInspectBatch, totalTargets), renderJSON, stdout, stderr)
 	}
 	names := append(splitCSVFlags(flags.values["names"]), splitCSVFlags(flags.values["name"])...)
 	op := lastFlagValue(flags.values["operation"])
@@ -286,12 +315,17 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 	} else if v, ok := flags.bools["include-slices"]; ok {
 		includeSlices = &v
 	}
-	scope, err := intelclient.ResolveRepoScope(ctx, scopeDirOption, target)
+	targetHint := target
+	if targetHint == "" && len(targets) > 0 {
+		targetHint = targets[0]
+	}
+	scope, err := intelclient.ResolveRepoScope(ctx, scopeDirOption, targetHint)
 	if err != nil {
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
 	}
 	resp := newIntelClient().Inspect(ctx, scope, intelclient.InspectParams{
 		Target:        target,
+		Targets:       targets,
 		Operation:     op,
 		Names:         names,
 		IncludeSlices: includeSlices,
@@ -349,9 +383,9 @@ func runIntelDocs(ctx context.Context, argv []string, scopeDirOption string, ren
 		}
 	}
 	switch op {
-	case "section", "toc", "ledger", "search", "index_hint":
+	case "section", "toc", "ledger", "search", "index_hint", "map":
 	default:
-		return renderIntelArgError(fmt.Errorf("%s: invalid docs operation %q (allowed: section, toc, ledger, search, index_hint)", intelclient.CodeIntelArgumentInvalid, op), renderJSON, stdout, stderr)
+		return renderIntelArgError(fmt.Errorf("%s: invalid docs operation %q (allowed: section, toc, ledger, search, index_hint, map)", intelclient.CodeIntelArgumentInvalid, op), renderJSON, stdout, stderr)
 	}
 	budget, err := parseUint32Flag(append(flags.values["budget"], flags.values["budget-tokens"]...), "budget")
 	if err != nil {
@@ -573,4 +607,135 @@ func runIntelSync(ctx context.Context, argv []string, scopeDirOption string, ren
 		SCIPPath: lastFlagValue(flags.values["scip"]),
 	})
 	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+}
+
+func runIntelEmbed(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
+	flags, err := parseIntelFlags(argv,
+		map[string]bool{"force": true},
+		map[string]bool{"scope": true, "batch-size": true},
+	)
+	if err != nil {
+		return renderIntelArgError(err, renderJSON, stdout, stderr)
+	}
+	if len(flags.positionals) > 0 {
+		return renderIntelArgError(fmt.Errorf("%s: unexpected positional arguments %v", intelclient.CodeIntelArgumentInvalid, flags.positionals), renderJSON, stdout, stderr)
+	}
+	embedScope := strings.ToLower(lastFlagValue(flags.values["scope"]))
+	switch embedScope {
+	case "", "docs", "code", "all":
+	default:
+		return renderIntelArgError(fmt.Errorf("%s: invalid embed scope %q (allowed: docs, code, all)", intelclient.CodeIntelArgumentInvalid, embedScope), renderJSON, stdout, stderr)
+	}
+	batchSize, err := parseUint32Flag(flags.values["batch-size"], "batch-size")
+	if err != nil {
+		return renderIntelArgError(err, renderJSON, stdout, stderr)
+	}
+	scope, err := intelclient.ResolveRepoScope(ctx, scopeDirOption, "")
+	if err != nil {
+		return renderIntelArgError(err, renderJSON, stdout, stderr)
+	}
+	resp := newIntelClient().Embed(ctx, scope, intelclient.EmbedParams{
+		Scope:     embedScope,
+		Force:     flags.bools["force"],
+		BatchSize: batchSize,
+	})
+	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+}
+
+func runIntelMetrics(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
+	flags, err := parseIntelFlags(argv,
+		map[string]bool{},
+		map[string]bool{"since-hours": true},
+	)
+	if err != nil {
+		return renderIntelArgError(err, renderJSON, stdout, stderr)
+	}
+	if len(flags.positionals) > 0 {
+		return renderIntelArgError(fmt.Errorf("%s: unexpected positional arguments %v", intelclient.CodeIntelArgumentInvalid, flags.positionals), renderJSON, stdout, stderr)
+	}
+	sinceHours, err := parseUint64Flag(flags.values["since-hours"], "since-hours")
+	if err != nil {
+		return renderIntelArgError(err, renderJSON, stdout, stderr)
+	}
+	scope, err := intelclient.ResolveRepoScope(ctx, scopeDirOption, "")
+	if err != nil {
+		if strings.TrimSpace(scopeDirOption) != "" {
+			return renderIntelArgError(err, renderJSON, stdout, stderr)
+		}
+		scope = intelclient.RepoScope{}
+	}
+	resp := newIntelClient().Metrics(ctx, scope, intelclient.MetricsParams{
+		SinceHours: sinceHours,
+	})
+	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+}
+
+func runIntelDoctor(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
+	if len(argv) > 0 {
+		return renderIntelArgError(fmt.Errorf("%s: intel doctor accepts no arguments", intelclient.CodeIntelArgumentInvalid), renderJSON, stdout, stderr)
+	}
+	scope, err := intelclient.ResolveRepoScope(ctx, scopeDirOption, "")
+	if err != nil {
+		if strings.TrimSpace(scopeDirOption) != "" {
+			return renderIntelArgError(err, renderJSON, stdout, stderr)
+		}
+		scope = intelclient.RepoScope{}
+	}
+	resp := newIntelClient().Doctor(ctx, scope)
+	return renderIntelDoctorResponse(resp, renderJSON, stdout, stderr)
+}
+
+func renderIntelDoctorResponse(resp intelclient.Response, renderJSON bool, stdout, stderr io.Writer) int {
+	if renderJSON {
+		return renderIntelResponse(resp, true, stdout, stderr)
+	}
+	exit := intelResponseExit(resp)
+	var head strings.Builder
+	head.WriteString("intel doctor: status=" + resp.Status)
+	if resp.Code != "" {
+		head.WriteString(" code=" + resp.Code)
+	}
+	head.WriteString(fmt.Sprintf(" elapsed=%dms", resp.ElapsedMS))
+	_, _ = fmt.Fprintln(stdout, head.String())
+	if resp.Message != "" {
+		if resp.OK {
+			_, _ = fmt.Fprintln(stdout, resp.Message)
+		} else {
+			_, _ = fmt.Fprintln(stderr, resp.Message)
+		}
+	}
+	if len(resp.Data) == 0 || string(resp.Data) == "null" {
+		return exit
+	}
+	var doc intelclient.DoctorResult
+	if err := json.Unmarshal(resp.Data, &doc); err == nil && (doc.DaemonPID > 0 || doc.Version != "" || doc.SocketPath != "" || len(doc.Checks) > 0) {
+		var meta []string
+		if doc.DaemonPID > 0 {
+			meta = append(meta, fmt.Sprintf("pid=%d", doc.DaemonPID))
+		}
+		if doc.Version != "" {
+			meta = append(meta, "version="+doc.Version)
+		}
+		if doc.SocketPath != "" {
+			meta = append(meta, "socket="+doc.SocketPath)
+		}
+		if len(meta) > 0 {
+			_, _ = fmt.Fprintln(stdout, "daemon: "+strings.Join(meta, " "))
+		}
+		for _, chk := range doc.Checks {
+			status := chk.Status
+			if status == "" {
+				status = "unknown"
+			}
+			_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", status, chk.Name, chk.Detail)
+		}
+		return exit
+	}
+	var pretty any
+	if json.Unmarshal(resp.Data, &pretty) == nil {
+		if encoded, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+			_, _ = stdout.Write(append(encoded, '\n'))
+		}
+	}
+	return exit
 }
