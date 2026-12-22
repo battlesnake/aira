@@ -1,0 +1,229 @@
+package core
+
+import (
+	"strings"
+	"testing"
+
+	"aira/internal/domain"
+)
+
+func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
+	verbs := []string{
+		VerbMsgPost,
+		VerbMsgReceipt,
+		VerbMsgPoll,
+		VerbMsgWait,
+		VerbMsgCommit,
+		VerbMsgSubscribe,
+		VerbMsgUnsubscribe,
+		VerbMsgLs,
+		VerbMsgShow,
+		VerbMsgClose,
+		VerbMsgRedact,
+		VerbMsgTicketSummary,
+	}
+	for _, verb := range verbs {
+		if !IsMsgDaemonVerb(verb) {
+			t.Errorf("IsMsgDaemonVerb(%q) = false, want true", verb)
+		}
+		canonical, route := Classify(verb, "")
+		if canonical != verb || route != RouteDaemon {
+			t.Errorf("Classify(%q) = (%q, %v), want (%q, RouteDaemon)", verb, canonical, route, verb)
+		}
+		if RequiresGitContext(Request{Verb: verb}) {
+			t.Errorf("RequiresGitContext(%q) = true, want false", verb)
+		}
+		if StoreFreeCarved(verb, nil) {
+			t.Errorf("StoreFreeCarved(%q) = true, want false", verb)
+		}
+	}
+	if IsMsgDaemonVerb("show") || IsMsgDaemonVerb("msg") || IsMsgDaemonVerb("") {
+		t.Fatalf("unexpected true from IsMsgDaemonVerb for non-board verb")
+	}
+}
+
+func TestResolveBoardIdentityPrecedence(t *testing.T) {
+	envOf := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	const (
+		claudeUUID = "01957d4a-0000-7000-8000-000000000001"
+		agyUUID    = "71d781ac-ec12-4871-bfb4-cc9258f5e578"
+	)
+
+	t.Run("explicit wins over everything", func(t *testing.T) {
+		got, err := ResolveBoardIdentity(BoardIdentityInput{
+			Explicit:   "custom.agent",
+			Env:        envOf(map[string]string{"AIRA_AGENT": "env-agent", "AIRA_CONFINE_OWNER": "confine-owner", "CLAUDE_CODE_SESSION_ID": claudeUUID}),
+			WorktreeID: "wt-1234",
+		})
+		if err != nil || got != "custom.agent" {
+			t.Fatalf("got (%q, %v), want (custom.agent, nil)", got, err)
+		}
+	})
+
+	t.Run("explicit invalid refuses with E_MSG_INVALID", func(t *testing.T) {
+		_, err := ResolveBoardIdentity(BoardIdentityInput{
+			Explicit: "@cwd-foo",
+			Env:      envOf(map[string]string{"AIRA_AGENT": "env-agent"}),
+		})
+		if domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
+			t.Fatalf("err=%v, want %s", err, domain.CodeMsgInvalid)
+		}
+	})
+
+	t.Run("AIRA_AGENT beats AIRA_CONFINE_OWNER", func(t *testing.T) {
+		got, err := ResolveBoardIdentity(BoardIdentityInput{
+			Env:        envOf(map[string]string{"AIRA_AGENT": "agent-a", "AIRA_CONFINE_OWNER": "owner-b", "CLAUDE_CODE_SESSION_ID": claudeUUID}),
+			WorktreeID: "wt-1234",
+		})
+		if err != nil || got != "agent-a" {
+			t.Fatalf("got (%q, %v), want (agent-a, nil)", got, err)
+		}
+	})
+
+	t.Run("AIRA_CONFINE_OWNER valid beats session env", func(t *testing.T) {
+		got, err := ResolveBoardIdentity(BoardIdentityInput{
+			Env:        envOf(map[string]string{"AIRA_CONFINE_OWNER": "owner-b", "CLAUDE_CODE_SESSION_ID": claudeUUID}),
+			WorktreeID: "wt-1234",
+		})
+		if err != nil || got != "owner-b" {
+			t.Fatalf("got (%q, %v), want (owner-b, nil)", got, err)
+		}
+	})
+
+	t.Run("inferred @cwd AIRA_CONFINE_OWNER falls through to session ID", func(t *testing.T) {
+		got, err := ResolveBoardIdentity(BoardIdentityInput{
+			Env:        envOf(map[string]string{"AIRA_CONFINE_OWNER": "@cwd-aira", "ANTIGRAVITY_CONVERSATION_ID": agyUUID}),
+			WorktreeID: "wt-1234",
+		})
+		if err != nil || got != "agy-"+agyUUID {
+			t.Fatalf("got (%q, %v), want (%q, nil)", got, err, "agy-"+agyUUID)
+		}
+	})
+
+	t.Run("attested session IDs across all four harnesses", func(t *testing.T) {
+		cases := []struct {
+			env  map[string]string
+			want string
+		}{
+			{map[string]string{"CLAUDE_CODE_SESSION_ID": claudeUUID}, "cc-" + claudeUUID},
+			{map[string]string{"ANTIGRAVITY_CONVERSATION_ID": agyUUID}, "agy-" + agyUUID},
+			{map[string]string{"CODEX_THREAD_ID": "thr_abc123"}, "codex-thr_abc123"},
+			{map[string]string{"CODEX_SESSION_ID": "sess-xyz"}, "codex-sess-xyz"},
+			{map[string]string{"OPENCODE_SESSION_ID": "oc_42:foo"}, "oc-oc_42-foo"},
+		}
+		for _, tc := range cases {
+			got, err := ResolveBoardIdentity(BoardIdentityInput{Env: envOf(tc.env), MCP: true})
+			if err != nil || got != tc.want {
+				t.Errorf("env=%v: got (%q, %v), want (%q, nil)", tc.env, got, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("harness stdin ID used when matching harness env unset", func(t *testing.T) {
+		got, err := ResolveBoardIdentity(BoardIdentityInput{
+			Env:     envOf(nil),
+			Harness: "agy",
+			StdinID: agyUUID,
+		})
+		if err != nil || got != "agy-"+agyUUID {
+			t.Fatalf("got (%q, %v), want (%q, nil)", got, err, "agy-"+agyUUID)
+		}
+	})
+
+	t.Run("CLI falls back to worktree ID; MCP refuses with E_MSG_AGENT_REQUIRED", func(t *testing.T) {
+		got, err := ResolveBoardIdentity(BoardIdentityInput{
+			Env:        envOf(nil),
+			WorktreeID: "aira.wt1234",
+		})
+		if err != nil || got != "aira.wt1234" {
+			t.Fatalf("CLI got (%q, %v), want (aira.wt1234, nil)", got, err)
+		}
+		_, err = ResolveBoardIdentity(BoardIdentityInput{
+			Env:        envOf(nil),
+			WorktreeID: "aira.wt1234",
+			MCP:        true,
+		})
+		if domain.BoardErrorCode(err) != domain.CodeMsgAgentRequired {
+			t.Fatalf("MCP got err=%v, want %s", err, domain.CodeMsgAgentRequired)
+		}
+	})
+
+	t.Run("overlong session ID is truncated to <=100 bytes", func(t *testing.T) {
+		raw := strings.Repeat("a", 150)
+		got, ok := FormatBoardSessionIdentity("codex-", raw)
+		if !ok || len(got) != domain.MaxMsgIdentityBytes || !strings.HasPrefix(got, "codex-") {
+			t.Fatalf("got=(%q, %v) len=%d", got, ok, len(got))
+		}
+	})
+}
+
+func TestBuildMsgRequestsValidation(t *testing.T) {
+	req, err := BuildMsgPostRequest(domain.PostInput{
+		From:    "agent-a",
+		To:      "agent-b",
+		Project: "aira",
+		Channel: "handoff",
+		Ticket:  "AIRA-42",
+		Kind:    domain.MessageKindHandoff,
+		Refs:    []string{"PR-2", "PR-1"},
+		Body:    "ready for review",
+	})
+	if err != nil {
+		t.Fatalf("BuildMsgPostRequest: %v", err)
+	}
+	if req.Verb != VerbMsgPost || req.Args["from"] != "agent-a" || req.Args["kind"] != "handoff" {
+		t.Fatalf("unexpected post request: %+v", req)
+	}
+
+	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateNacked}); domain.BoardErrorCode(err) != domain.CodeMsgReasonRequired {
+		t.Fatalf("nack without reason: err=%v, want %s", err, domain.CodeMsgReasonRequired)
+	}
+	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateSeen, Reason: "hi"}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
+		t.Fatalf("seen with reason: err=%v, want %s", err, domain.CodeMsgInvalid)
+	}
+
+	batchReq, err := BuildMsgBatchReceiptRequest([]domain.ReceiptInput{
+		{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateAcked},
+		{MsgID: "MSG-2", By: "agent-b", State: domain.ReceiptStateAcked},
+	})
+	if err != nil {
+		t.Fatalf("BuildMsgBatchReceiptRequest: %v", err)
+	}
+	items, ok := batchReq.Args["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("batch items=%#v", batchReq.Args["items"])
+	}
+
+	waitReq, err := BuildMsgWaitRequest(domain.PollInput{Agent: "agent-b"}, 5000)
+	if err != nil {
+		t.Fatalf("BuildMsgWaitRequest: %v", err)
+	}
+	if waitReq.Verb != VerbMsgWait || waitReq.Args["timeout_ms"] != int64(5000) {
+		t.Fatalf("unexpected wait request: %+v", waitReq)
+	}
+}
+
+func TestBoardGuideTopicExistsAndHasRecipes(t *testing.T) {
+	guide := []byte(generatedGuide(t))
+	section, ok := GuideTopicSection(guide, "board")
+	if !ok {
+		t.Fatal("board topic missing from generated guide")
+	}
+	for _, needle := range []string{
+		"aira msg wait",
+		"aira msg hook-check",
+		"aira msg poll",
+		"aira_msg",
+		"E_MSG_AGENT_REQUIRED",
+		"U_MSG_WAIT_TIMEOUT",
+		"AIRA_AGENT",
+		"ANTIGRAVITY_CONVERSATION_ID",
+	} {
+		if !strings.Contains(section, needle) {
+			t.Errorf("board guide section missing %q", needle)
+		}
+	}
+}
