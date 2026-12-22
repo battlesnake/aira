@@ -138,6 +138,10 @@ type DB struct {
 	confineMu     sync.Mutex
 	confineDB     *sql.DB
 	confineReadDB *sql.DB
+
+	boardMu        sync.RWMutex
+	boardNow       func() time.Time
+	boardRetention *BoardRetentionConfig
 }
 
 // ConfineDBPath returns the path to the dedicated confine.db owned by db.
@@ -899,7 +903,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 }
 
 const (
-	stateSchemaVersion   = 2
+	stateSchemaVersion   = 3
 	confineSchemaVersion = 1
 )
 
@@ -927,6 +931,9 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 			return err
 		}
 		if err := migrateLegacyConfineTables(ctx, conn, ownerDB); err != nil {
+			return err
+		}
+		if err := migrateBoardV3(ctx, conn); err != nil {
 			return err
 		}
 		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, stateSchemaVersion))
