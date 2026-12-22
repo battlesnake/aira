@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use intel_parse::{encode_scip_index, scip_proto};
 use intel_proto::{
-    codes, DiagnoseResult, DocsResult, ImpactResult, IndexData, IndexStatus, InspectResult,
-    ResponseStatus, RpcRequest, SyncData, ToolName, VerifiedBrief,
+    codes, DiagnoseResult, DocsResult, DoctorResult, EmbedResult, ImpactResult, IndexData,
+    IndexStatus, InspectResult, MetricsResult, ResponseStatus, RpcRequest, SyncData, ToolName,
+    VerifiedBrief,
 };
 use intel_server::{
     EvalParams, IntelServer, LiveBackend, ServerConfig, UnixRpcClient, WarmCacheParams,
@@ -1037,4 +1038,317 @@ SQLite WAL details.
     );
 
     handle.shutdown().expect("shutdown reg server");
+}
+
+#[test]
+fn e2e_embed_metrics_and_doctor_over_unix_socket() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+
+    let tmp = make_temp_base();
+    let repo_dir = tmp.path().join("repo-embed");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("intel.sock");
+    let metrics_path = tmp.path().join("intel-metrics.jsonl");
+    let installs_path = tmp.path().join("installs.json");
+
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    // Start mock OpenAI-compatible localhost /v1/models + /v1/embeddings server.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock embed server");
+    let embed_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_srv);
+    let embed_http_calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&embed_http_calls);
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if raw.len().saturating_sub(hend) >= content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_head = header_end
+                        .map(|h| String::from_utf8_lossy(&raw[..h]).into_owned())
+                        .unwrap_or_default();
+                    let req_body = header_end
+                        .map(|h| String::from_utf8_lossy(&raw[h..]).into_owned())
+                        .unwrap_or_default();
+
+                    let resp_body = if req_head.starts_with("GET /v1/models ") {
+                        json!({
+                            "object": "list",
+                            "data": [{ "id": "mock-embed-v1" }]
+                        })
+                        .to_string()
+                    } else {
+                        calls_bg.fetch_add(1, Ordering::AcqRel);
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&req_body).unwrap_or_default();
+                        let n_inputs = parsed["input"].as_array().map(Vec::len).unwrap_or(0);
+                        let data: Vec<_> = (0..n_inputs)
+                            .map(|idx| {
+                                json!({
+                                    "index": idx,
+                                    "embedding": [1.0, 2.0, 2.0]
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "model": "mock-embed-v1",
+                            "data": data
+                        })
+                        .to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Initialize git repository with docs, code, and `.aira/config` pointing at mock embed server.
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "AIRA E2E"]);
+    run_git(&repo_dir, &["config", "user.email", "e2e@aira.local"]);
+    write_file(
+        &repo_dir,
+        ".aira/config",
+        &serde_json::to_string_pretty(&json!({
+            "schema": 2,
+            "project": { "slug": "embed-demo" },
+            "intel": {
+                "gpu": {
+                    "embed_url": format!("http://127.0.0.1:{embed_port}/v1")
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &repo_dir,
+        "docs/arch.md",
+        "# Architecture\n\nOverview of the retrieval pipeline.\n\n## Embeddings\n\nIncremental f16 vector storage.\n",
+    );
+    write_file(&repo_dir, "src/engine.py", &make_engine_source(2));
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "initial commit"]);
+
+    fs::write(
+        &installs_path,
+        json!({
+            "version": 1,
+            "projects": [{ "root": repo_dir.display().to_string() }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let common_str = fs::canonicalize(repo_dir.join(".git"))
+        .unwrap()
+        .display()
+        .to_string();
+    let wt_str = fs::canonicalize(&repo_dir).unwrap().display().to_string();
+
+    let mut cfg = ServerConfig::new(&sock_path);
+    cfg.metrics_path = Some(metrics_path.clone());
+    cfg.installs_path = Some(installs_path);
+
+    let backend = Arc::new(LiveBackend::with_cache_dir(&cache_dir));
+    let server = Arc::new(IntelServer::new(cfg, backend));
+    let handle = server.spawn().expect("spawn server");
+
+    // 1. Sync base index first.
+    let sync_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new("e2e-sync", &common_str, &wt_str, ToolName::Sync, json!({})),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc sync");
+    assert!(sync_resp.ok, "sync failed: {sync_resp:?}");
+
+    // 2. Doctor while mock embed server is alive -> daemon ok, socket ok, scope ready, gpu.embed_url ok.
+    let doc_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new("e2e-doc", &common_str, &wt_str, ToolName::Doctor, json!({})),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc doctor");
+    assert!(doc_resp.ok, "doctor failed: {doc_resp:?}");
+    let doc_res: DoctorResult = serde_json::from_value(doc_resp.data.unwrap()).unwrap();
+    assert!(doc_res
+        .checks
+        .iter()
+        .any(|c| c.name == "daemon" && c.status == "ok"));
+    assert!(doc_res
+        .checks
+        .iter()
+        .any(|c| c.name == "socket" && c.status == "ok"));
+    assert!(doc_res
+        .checks
+        .iter()
+        .any(|c| c.name == "scope.index" && c.status == "ready"));
+    assert!(doc_res
+        .checks
+        .iter()
+        .any(|c| c.name == "gpu.embed_url" && c.status == "ok"));
+    assert!(doc_res
+        .checks
+        .iter()
+        .any(|c| c.name == "project:repo-embed" && c.status == "ready"));
+
+    // 3. Fresh embed -> embeds doc sections + commit chunks.
+    let emb1_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "e2e-emb-1",
+            &common_str,
+            &wt_str,
+            ToolName::Embed,
+            json!({ "scope": "docs", "force": false, "batch_size": 2 }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc embed 1");
+    assert!(emb1_resp.ok, "embed 1 failed: {emb1_resp:?}");
+    let emb1: EmbedResult = serde_json::from_value(emb1_resp.data.unwrap()).unwrap();
+    assert_eq!(emb1.model, "mock-embed-v1");
+    assert!(
+        emb1.chunks_embedded >= 2,
+        "expected >=2 embedded chunks: {emb1:?}"
+    );
+    assert_eq!(emb1.chunks_skipped, 0);
+    assert_eq!(emb1.total_embeddings, emb1.chunks_embedded);
+    let calls_after_first = embed_http_calls.load(Ordering::Acquire);
+    assert!(calls_after_first >= 1);
+
+    // 4. Incremental second embed -> skips all chunks, 0 newly embedded, 0 new HTTP embed calls!
+    let emb2_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "e2e-emb-2",
+            &common_str,
+            &wt_str,
+            ToolName::Embed,
+            json!({ "scope": "docs", "force": false }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc embed 2");
+    assert!(emb2_resp.ok, "embed 2 failed: {emb2_resp:?}");
+    let emb2: EmbedResult = serde_json::from_value(emb2_resp.data.unwrap()).unwrap();
+    assert_eq!(emb2.chunks_embedded, 0);
+    assert_eq!(emb2.chunks_skipped, emb1.chunks_embedded);
+    assert_eq!(embed_http_calls.load(Ordering::Acquire), calls_after_first);
+
+    // 5. Force re-embed -> re-embeds all chunks!
+    let emb3_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "e2e-emb-3",
+            &common_str,
+            &wt_str,
+            ToolName::Embed,
+            json!({ "scope": "docs", "force": true }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc embed 3");
+    assert!(emb3_resp.ok, "embed 3 failed: {emb3_resp:?}");
+    let emb3: EmbedResult = serde_json::from_value(emb3_resp.data.unwrap()).unwrap();
+    assert_eq!(emb3.chunks_embedded, emb1.chunks_embedded);
+    assert_eq!(emb3.chunks_skipped, 0);
+
+    // 6. Stop mock embed server -> embed returns explicit unevaluated (U_INTEL_UNAVAILABLE).
+    stop_srv.store(true, Ordering::Release);
+    srv_handle.join().expect("join mock embed server");
+
+    let emb4_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "e2e-emb-4",
+            &common_str,
+            &wt_str,
+            ToolName::Embed,
+            json!({ "scope": "docs" }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc embed 4");
+    assert!(!emb4_resp.ok);
+    assert_eq!(emb4_resp.status, ResponseStatus::Unevaluated);
+    assert_eq!(emb4_resp.code.as_deref(), Some(codes::U_INTEL_UNAVAILABLE));
+
+    // 7. Query ToolName::Metrics -> sees sync, doctor, and 4 embed calls (3 ok + 1 unevaluated).
+    let met_resp = UnixRpcClient::call(
+        &sock_path,
+        &RpcRequest::new(
+            "e2e-met",
+            "",
+            "",
+            ToolName::Metrics,
+            json!({ "since_hours": 24 }),
+        ),
+        RPC_TIMEOUT,
+    )
+    .expect("rpc metrics");
+    assert!(met_resp.ok, "metrics failed: {met_resp:?}");
+    let met: MetricsResult = serde_json::from_value(met_resp.data.unwrap()).unwrap();
+    assert_eq!(met.since_hours, 24);
+    assert!(met.total_calls >= 6, "expected >=6 recorded RPCs: {met:?}");
+    let embed_summary = met
+        .by_tool
+        .iter()
+        .find(|t| t.tool == "embed")
+        .expect("embed tool in metrics");
+    assert_eq!(embed_summary.calls, 4);
+    assert_eq!(embed_summary.ok, 3);
+    assert_eq!(embed_summary.unevaluated, 1);
+    assert_eq!(met.log_path, metrics_path.display().to_string());
+
+    handle
+        .shutdown()
+        .expect("shutdown e2e embed/metrics/doctor server");
 }

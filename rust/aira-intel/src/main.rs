@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intel_proto::{
-    codes, resolve_socket_path, DiagnoseParams, DocsOperation, DocsParams, ImpactOperation,
-    ImpactParams, IndexParams, IndexState, InspectOperation, InspectParams, RpcRequest,
-    RpcResponse, ScoutParams, SyncParams, ToolName, DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET,
-    ENV_AIRA_INTEL_SOCKET, MAX_BUDGET_TOKENS,
+    codes, resolve_socket_path, DiagnoseParams, DocsOperation, DocsParams, DoctorParams,
+    EmbedParams, EmbedScope, ImpactOperation, ImpactParams, IndexParams, IndexState,
+    InspectOperation, InspectParams, MetricsParams, RpcRequest, RpcResponse, ScoutParams,
+    SyncParams, ToolName, DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET, ENV_AIRA_INTEL_SOCKET,
+    MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
 };
 use intel_server::{
     default_fast_workers, exit_code_for_response, EvalParams, IntelServer, LiveBackend,
@@ -17,6 +18,7 @@ use intel_server::{
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const EMBED_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,6 +51,9 @@ fn run_cli(args: &[String]) -> i32 {
         "impact" => cmd_impact(&args[1..]),
         "diagnose" => cmd_diagnose(&args[1..]),
         "scout" => cmd_scout(&args[1..]),
+        "embed" => cmd_embed(&args[1..]),
+        "metrics" => cmd_metrics(&args[1..]),
+        "doctor" => cmd_doctor(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "warm-cache" => cmd_warm_cache(&args[1..]),
         "gpu-cmd" => cmd_gpu_cmd(&args[1..]),
@@ -74,9 +79,9 @@ SUBCOMMANDS:\n\
   ping        [--socket PATH] [--direct]\n\
   index       [--repo PATH] [--scip PATH] [--force] [--socket PATH] [--direct]\n\
   sync        [--repo PATH] [--force] [--socket PATH] [--direct]\n\
-  inspect     <TARGET> [--op target|symbol|outline] [--names A,B] [--include-slices]\n\
+  inspect     <TARGET> [--targets A,B,C] [--op target|symbol|outline] [--names A,B] [--include-slices]\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
-  docs        --op section|toc|ledger|search|index_hint [--path PATH] [--section SEC]\n\
+  docs        --op section|toc|ledger|search|index_hint|map [--path PATH] [--section SEC]\n\
               [--ids ID1,ID2] [--query Q] [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   impact      --op preflight|diff_diagnostics|pr_snapshot|query_structured\n\
               [--targets T1,T2] [--base REF] [--checkers C1,C2] [--path PATH]\n\
@@ -84,6 +89,9 @@ SUBCOMMANDS:\n\
   diagnose    [--log-path PATH] [--job-name NAME] [--include-slices|--no-slices]\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   scout       <QUESTION> [--scope GLOB] [--max-tokens N] [--repo PATH] [--socket PATH] [--direct]\n\
+  embed       [--scope docs|code|all] [--force] [--batch-size N] [--repo PATH] [--socket PATH] [--direct]\n\
+  metrics     [--since-hours N | --since 7d|24h] [--socket PATH] [--direct]\n\
+  doctor      [--repo PATH] [--socket PATH] [--direct]\n\
   eval        [--repo PATH] [--limit N] [--base REF]\n\
   warm-cache  [--repo PATH] [--scope GLOB] [--force] [--socket PATH]\n\
   gpu-cmd     [--model PATH] [--port PORT] [--vram BUDGET] [--slots N]\n\
@@ -281,12 +289,21 @@ fn build_server(socket_override: Option<&str>) -> IntelServer {
 /// - `--socket PATH` or `$AIRA_INTEL_SOCKET` set: always sends over that socket (fail-closed `U_INTEL_UNAVAILABLE` if unreachable).
 /// - Otherwise: uses default socket if it exists on disk, else executes directly in-process.
 fn dispatch_cli_request(req: &RpcRequest, socket_flag: Option<&str>, direct: bool) -> RpcResponse {
+    dispatch_cli_request_with_timeout(req, socket_flag, direct, DEFAULT_RPC_TIMEOUT)
+}
+
+fn dispatch_cli_request_with_timeout(
+    req: &RpcRequest,
+    socket_flag: Option<&str>,
+    direct: bool,
+    timeout: Duration,
+) -> RpcResponse {
     if direct {
         return build_server(socket_flag).dispatch(req);
     }
 
     if let Some(sock) = socket_flag {
-        return UnixRpcClient::call_or_response(Path::new(sock), req, DEFAULT_RPC_TIMEOUT);
+        return UnixRpcClient::call_or_response(Path::new(sock), req, timeout);
     }
 
     let env_socket_set = std::env::var(ENV_AIRA_INTEL_SOCKET)
@@ -294,7 +311,7 @@ fn dispatch_cli_request(req: &RpcRequest, socket_flag: Option<&str>, direct: boo
         .unwrap_or(false);
     if let Some(sock) = resolve_socket_path() {
         if env_socket_set || sock.exists() {
-            return UnixRpcClient::call_or_response(&sock, req, DEFAULT_RPC_TIMEOUT);
+            return UnixRpcClient::call_or_response(&sock, req, timeout);
         }
     }
 
@@ -483,6 +500,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
     };
     if let Err(e) = parsed.validate_allowed(&[
         "target",
+        "targets",
         "op",
         "operation",
         "names",
@@ -495,18 +513,31 @@ fn cmd_inspect(args: &[String]) -> i32 {
         return emit_error("cli-inspect", codes::E_ARGUMENT_INVALID, e);
     }
 
-    let Some(target) = parsed
+    let target = parsed
         .get("target")
         .or_else(|| parsed.positionals.first().map(String::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
+        .map(ToOwned::to_owned);
+    let targets = parse_csv_opt(&parsed, "targets").unwrap_or_default();
+
+    if target.is_none() && targets.is_empty() {
         return emit_error(
             "cli-inspect",
             codes::E_ARGUMENT_INVALID,
-            "inspect requires a <target> positional argument or --target",
+            "inspect requires a <target> positional argument, --target, or --targets",
         );
-    };
+    }
+    if targets.len() > MAX_INSPECT_BATCH {
+        return emit_error(
+            "cli-inspect",
+            codes::E_ARGUMENT_INVALID,
+            format!(
+                "--targets accepts at most {MAX_INSPECT_BATCH} targets (got {})",
+                targets.len()
+            ),
+        );
+    }
 
     let operation = match parsed.get("op").or_else(|| parsed.get("operation")) {
         None | Some("target") => InspectOperation::Target,
@@ -535,8 +566,8 @@ fn cmd_inspect(args: &[String]) -> i32 {
     };
 
     let params = InspectParams {
-        target: target.to_string(),
-        targets: Vec::new(),
+        target: target.unwrap_or_default(),
+        targets,
         operation,
         names: parse_csv_opt(&parsed, "names"),
         include_slices: if parsed.has("include-slices") {
@@ -590,12 +621,13 @@ fn cmd_docs(args: &[String]) -> i32 {
         Some("ledger") => DocsOperation::Ledger,
         Some("search") => DocsOperation::Search,
         Some("index_hint") | Some("index-hint") => DocsOperation::IndexHint,
+        Some("map") => DocsOperation::Map,
         Some(other) => {
             return emit_error(
                 "cli-docs",
                 codes::E_ARGUMENT_INVALID,
                 format!(
-                    "unknown docs operation {other:?} (expected section|toc|ledger|search|index_hint)"
+                    "unknown docs operation {other:?} (expected section|toc|ledger|search|index_hint|map)"
                 ),
             );
         }
@@ -603,7 +635,7 @@ fn cmd_docs(args: &[String]) -> i32 {
             return emit_error(
                 "cli-docs",
                 codes::E_ARGUMENT_INVALID,
-                "docs requires --op section|toc|ledger|search|index_hint",
+                "docs requires --op section|toc|ledger|search|index_hint|map",
             );
         }
     };
@@ -907,6 +939,160 @@ fn cmd_scout(args: &[String]) -> i32 {
     emit_response(&resp)
 }
 
+fn cmd_embed(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, &["force", "direct"]) {
+        Ok(p) => p,
+        Err(e) => return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e),
+    };
+    if let Err(e) =
+        parsed.validate_allowed(&["scope", "force", "batch-size", "repo", "socket", "direct"])
+    {
+        return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e);
+    }
+
+    let embed_scope = match parsed.get("scope") {
+        None | Some("docs") => EmbedScope::Docs,
+        Some("code") => EmbedScope::Code,
+        Some("all") => EmbedScope::All,
+        Some(other) => {
+            return emit_error(
+                "cli-embed",
+                codes::E_ARGUMENT_INVALID,
+                format!("unknown embed scope {other:?} (expected docs|code|all)"),
+            );
+        }
+    };
+
+    let batch_size = match parse_usize_opt(&parsed, "batch-size") {
+        Ok(Some(0)) => {
+            return emit_error(
+                "cli-embed",
+                codes::E_ARGUMENT_INVALID,
+                "--batch-size must be >= 1",
+            );
+        }
+        Ok(v) => v,
+        Err(e) => return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e),
+    };
+
+    let scope = match resolve_git_scope(parsed.get("repo")) {
+        Ok(s) => s,
+        Err((code, msg)) => return emit_error("cli-embed", &code, msg),
+    };
+
+    let params = EmbedParams {
+        scope: embed_scope,
+        force: parsed.has("force"),
+        batch_size,
+    };
+
+    let req = RpcRequest::new(
+        "cli-embed",
+        scope.repo_common_dir,
+        scope.worktree_dir,
+        ToolName::Embed,
+        serde_json::to_value(params).expect("serialize EmbedParams"),
+    );
+    let resp = dispatch_cli_request_with_timeout(
+        &req,
+        parsed.get("socket"),
+        parsed.has("direct"),
+        EMBED_RPC_TIMEOUT,
+    );
+    emit_response(&resp)
+}
+
+fn parse_since_hours(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(days) = trimmed.strip_suffix('d') {
+        let n = days
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --since duration {raw:?}"))?;
+        return Ok(n.saturating_mul(24));
+    }
+    if let Some(hours) = trimmed.strip_suffix('h') {
+        return hours
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --since duration {raw:?}"));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --since / --since-hours value {raw:?}"))
+}
+
+fn cmd_metrics(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, &["direct"]) {
+        Ok(p) => p,
+        Err(e) => return emit_error("cli-metrics", codes::E_ARGUMENT_INVALID, e),
+    };
+    if let Err(e) = parsed.validate_allowed(&["since-hours", "since", "socket", "direct"]) {
+        return emit_error("cli-metrics", codes::E_ARGUMENT_INVALID, e);
+    }
+
+    let since_hours = if let Some(raw) = parsed.get("since-hours") {
+        match raw.parse::<u64>() {
+            Ok(h) => Some(h),
+            Err(_) => {
+                return emit_error(
+                    "cli-metrics",
+                    codes::E_ARGUMENT_INVALID,
+                    format!("--since-hours must be an unsigned integer (got {raw:?})"),
+                );
+            }
+        }
+    } else if let Some(raw) = parsed.get("since") {
+        match parse_since_hours(raw) {
+            Ok(h) => Some(h),
+            Err(e) => return emit_error("cli-metrics", codes::E_ARGUMENT_INVALID, e),
+        }
+    } else {
+        None
+    };
+
+    let params = MetricsParams { since_hours };
+    let req = RpcRequest::new(
+        "cli-metrics",
+        "",
+        "",
+        ToolName::Metrics,
+        serde_json::to_value(params).expect("serialize MetricsParams"),
+    );
+    let resp = dispatch_cli_request(&req, parsed.get("socket"), parsed.has("direct"));
+    emit_response(&resp)
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, &["direct"]) {
+        Ok(p) => p,
+        Err(e) => return emit_error("cli-doctor", codes::E_ARGUMENT_INVALID, e),
+    };
+    if let Err(e) = parsed.validate_allowed(&["repo", "socket", "direct"]) {
+        return emit_error("cli-doctor", codes::E_ARGUMENT_INVALID, e);
+    }
+
+    let (common_dir, worktree_dir) = if let Some(repo) = parsed.get("repo") {
+        match resolve_git_scope(Some(repo)) {
+            Ok(s) => (s.repo_common_dir, s.worktree_dir),
+            Err((code, msg)) => return emit_error("cli-doctor", &code, msg),
+        }
+    } else {
+        match resolve_git_scope(None) {
+            Ok(s) => (s.repo_common_dir, s.worktree_dir),
+            Err(_) => (String::new(), String::new()),
+        }
+    };
+
+    let req = RpcRequest::new(
+        "cli-doctor",
+        common_dir,
+        worktree_dir,
+        ToolName::Doctor,
+        serde_json::to_value(DoctorParams::default()).expect("serialize DoctorParams"),
+    );
+    let resp = dispatch_cli_request(&req, parsed.get("socket"), parsed.has("direct"));
+    emit_response(&resp)
+}
+
 fn cmd_eval(args: &[String]) -> i32 {
     let parsed = match parse_args(args, &[]) {
         Ok(p) => p,
@@ -1107,6 +1293,41 @@ mod tests {
         );
         assert_eq!(run_cli(&["diagnose".to_string()]), 2);
         assert_eq!(run_cli(&["scout".to_string()]), 2);
+        assert_eq!(
+            run_cli(&[
+                "embed".to_string(),
+                "--scope".to_string(),
+                "invalid".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "embed".to_string(),
+                "--batch-size".to_string(),
+                "0".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "metrics".to_string(),
+                "--since-hours".to_string(),
+                "abc".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "metrics".to_string(),
+                "--since".to_string(),
+                "bogus".to_string()
+            ]),
+            2
+        );
+        assert_eq!(parse_since_hours("7d").unwrap(), 168);
+        assert_eq!(parse_since_hours("24h").unwrap(), 24);
+        assert_eq!(parse_since_hours("48").unwrap(), 48);
     }
 
     #[test]
@@ -1261,6 +1482,56 @@ mod tests {
                 sock_str.clone(),
             ]),
             3
+        );
+        assert_eq!(
+            run_cli(&[
+                "inspect".to_string(),
+                "--targets".to_string(),
+                "src/main.rs,Cargo.toml".to_string(),
+                "--socket".to_string(),
+                sock_str.clone(),
+            ]),
+            3
+        );
+        assert_eq!(
+            run_cli(&[
+                "docs".to_string(),
+                "--op".to_string(),
+                "map".to_string(),
+                "--socket".to_string(),
+                sock_str.clone(),
+            ]),
+            3
+        );
+        assert_eq!(
+            run_cli(&[
+                "embed".to_string(),
+                "--scope".to_string(),
+                "docs".to_string(),
+                "--batch-size".to_string(),
+                "16".to_string(),
+                "--socket".to_string(),
+                sock_str.clone(),
+            ]),
+            3
+        );
+        assert_eq!(
+            run_cli(&[
+                "metrics".to_string(),
+                "--since".to_string(),
+                "7d".to_string(),
+                "--socket".to_string(),
+                sock_str.clone(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "doctor".to_string(),
+                "--socket".to_string(),
+                sock_str.clone(),
+            ]),
+            0
         );
         // Non-existent repo path must exit 2 (`E_NOT_PROJECT`) for eval, warm-cache, and inspect.
         assert_eq!(

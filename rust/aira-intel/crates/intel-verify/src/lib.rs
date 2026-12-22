@@ -4,8 +4,6 @@
 //! test target, retirement status, secret hygiene invariant, and token budget
 //! against an [`IndexStore`] and the caller's live worktree in `< 5 ms`.
 
-pub mod glob;
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +16,7 @@ use intel_proto::{
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 use thiserror::Error;
 
-pub use crate::glob::{glob_matches, normalize_rel_path};
+pub use intel_proto::{glob_matches, normalize_rel_path};
 
 /// Maximum character length of verifier-attached citation snippets before compacting.
 const MAX_SNIPPET_CHARS: usize = 320;
