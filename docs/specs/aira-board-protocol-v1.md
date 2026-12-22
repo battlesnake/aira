@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS board_idempotency (
     created_at      TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_board_idempotency_msg_id
+    ON board_idempotency (msg_id);
+
 CREATE TABLE IF NOT EXISTS board_receipts (
     msg_id     TEXT NOT NULL,
     by_agent   TEXT NOT NULL,
@@ -115,6 +118,9 @@ CREATE TABLE IF NOT EXISTS board_events (
     target_agent TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_board_events_msg_id
+    ON board_events (msg_id);
 ```
 
 ### Column & Retention Notes
@@ -136,16 +142,21 @@ Board identities reuse `runner.ValidateConfineIdentity`'s exact alphabet (`[A-Za
 ### Resolution Precedence (CLI)
 
 1. Explicit `--as <agent>` flag.
-2. Environment variable `AIRA_CONFINE_OWNER` (if non-empty and valid under `ValidateConfineIdentity`; strips leading `@`? **No** — inferred `@...` owners fail `ValidateConfineIdentity` and fall through).
-3. Environment variable `CLAUDE_CODE_SESSION_ID` -> formatted as `cc-<sanitized-id>` (truncated to `<= 100` bytes and validated).
-4. CLI-only unambiguous project worktree identity: `<project_slug>.<worktree_id>` (when standing inside an adopted AIRA worktree and valid under `ValidateConfineIdentity`).
-5. Otherwise refuse with `E_MSG_AGENT_REQUIRED` (exit `2`).
+2. Environment variable `AIRA_AGENT` (if non-empty and valid under `ValidateConfineIdentity`).
+3. Environment variable `AIRA_CONFINE_OWNER` (if non-empty and valid under `ValidateConfineIdentity`; inferred `@...` owners fail `ValidateConfineIdentity` and fall through).
+4. Attested harness session identity:
+   - `CLAUDE_CODE_SESSION_ID` -> `cc-<id>`
+   - `ANTIGRAVITY_CONVERSATION_ID` -> `agy-<id>`
+   - `CODEX_THREAD_ID` / `CODEX_SESSION_ID` -> `codex-<id>`
+   - `OPENCODE_SESSION_ID` -> `oc-<id>`
+5. CLI-only unambiguous project worktree identity: `<project_slug>.<worktree_id>` (when standing inside an adopted AIRA worktree and valid under `ValidateConfineIdentity`).
+6. Otherwise refuse with `E_MSG_AGENT_REQUIRED` (exit `2`).
 
 ### Resolution Rules (MCP `aira_msg`)
 
 MCP servers share one working directory across sessions, so cwd/worktree inference is forbidden:
 1. Explicit `agent` argument.
-2. Attested `AIRA_CONFINE_OWNER` or `CLAUDE_CODE_SESSION_ID` (`cc-<id>`) environment variable.
+2. Attested `AIRA_AGENT`, `AIRA_CONFINE_OWNER`, or harness session env var (`CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`/`CODEX_SESSION_ID`, `OPENCODE_SESSION_ID`).
 3. Otherwise refuse with `E_MSG_AGENT_REQUIRED` (exit `2`) — **never** guess `@cwd-...`.
 
 ### Project Auto-Inference
@@ -237,7 +248,7 @@ Full fields when non-empty / gap / pending:
 
 All `msg-*` verbs are routed projectlessly (valid outside any repo; empty project allowed):
 - `msg-post` -> `PostInput` -> `PostResult`
-- `msg-receipt` -> `ReceiptInput` (or batch `[]ReceiptInput` -> `[]ReceiptResult`) -> `ReceiptResult`
+- `msg-receipt` -> single `ReceiptInput` -> `ReceiptResult`, OR atomic batch `{"items": []ReceiptInput}` / `{"msg_ids": []string, "by": ..., "state": ..., "reason": ...}` -> `{"results": []ReceiptResult}` (all-or-nothing in a single SQLite `IMMEDIATE` transaction)
 - `msg-poll` -> `PollInput` -> `PollResult`
 - `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`) -> `PollResult` (`eof: true` on daemon shutdown drain; `U_MSG_WAIT_TIMEOUT` on timeout)
 - `msg-commit` -> `CommitCursorInput` -> `CommitCursorResult`
@@ -390,6 +401,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 `internal/domain/msg_types.go` freezes `BoardStore` for parallel Wave 1 implementation:
 - `PostMessage(ctx, PostInput) (PostResult, error)`
 - `RecordReceipt(ctx, ReceiptInput) (ReceiptResult, error)`
+- `RecordReceiptBatch(ctx, []ReceiptInput) ([]ReceiptResult, error)`
 - `PollBoard(ctx, PollInput) (PollResult, error)`
 - `CommitCursor(ctx, CommitCursorInput) (CommitCursorResult, error)`
 - `Subscribe(ctx, SubscribeInput) (SubscriptionRecord, error)`

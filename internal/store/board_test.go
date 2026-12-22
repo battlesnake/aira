@@ -944,3 +944,161 @@ func TestBoardConcurrentMultiAgentStress(t *testing.T) {
 		t.Fatalf("retained event seq %d <= floor_seq %d", minEventSeq.Int64, floorSeq)
 	}
 }
+
+// Round-2 adversarial regression tests for P1-1, P1-2, P2-1, P2-2, P2-3, P2-9, and P3.
+func TestBoardStoreRound2Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("P1-1 scoped poll never advances cursor past unrelated unread messages", func(t *testing.T) {
+		db := openBoardTestDB(t)
+		m1, err := db.PostMessage(ctx, domain.PostInput{From: "agent-a", To: "agent-b", Body: "direct unread"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2, err := db.PostMessage(ctx, domain.PostInput{From: "agent-b", To: "agent-c", Channel: "ch1", Body: "other"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Empty and non-empty ReceiptsFor, ad-hoc Filters, and explicit Since must NOT mutate CursorSM.
+		if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", ReceiptsFor: m2.Message.ID}); err != nil {
+			t.Fatalf("empty ReceiptsFor poll: %v", err)
+		}
+		if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: m2.Message.ID, By: "agent-c", State: domain.ReceiptStateAcked}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", ReceiptsFor: m2.Message.ID}); err != nil || len(res.Receipts) != 1 {
+			t.Fatalf("non-empty ReceiptsFor poll: res=%+v err=%v", res, err)
+		}
+		adHoc := domain.SubscriptionFilters{Channels: []string{"ch1"}, IncludeDirect: false, IncludeReceipts: false}
+		if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Filters: &adHoc}); err != nil {
+			t.Fatalf("filtered poll: %v", err)
+		}
+		sinceZero := int64(0)
+		if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Since: &sinceZero}); err != nil {
+			t.Fatalf("explicit since poll: %v", err)
+		}
+
+		// AutoCommit on any scoped view is refused.
+		if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", ReceiptsFor: m2.Message.ID, AutoCommit: true}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
+			t.Fatalf("AutoCommit+ReceiptsFor err=%v, want E_MSG_INVALID", err)
+		}
+
+		// Unscoped poll still receives m1 (never discarded!).
+		got, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Inbox) != 1 || got.Inbox[0].ID != m1.Message.ID {
+			t.Fatalf("unread direct msg lost after scoped polls: inbox=%+v", got.Inbox)
+		}
+	})
+
+	t.Run("P1-2 pending cursor with smaller auto-commit page preserves undelivered tail", func(t *testing.T) {
+		db := openBoardTestDB(t)
+		for i := 1; i <= 3; i++ {
+			if _, err := db.PostMessage(ctx, domain.PostInput{
+				From: "agent-a", To: "agent-b", Body: fmt.Sprintf("msg %d", i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Poll 3 messages -> Pending(0, 3), then crash before commit.
+		p1, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 3})
+		if err != nil || p1.CursorState != domain.CursorStatePending || len(p1.Inbox) != 3 {
+			t.Fatalf("p1=%+v err=%v", p1, err)
+		}
+		// Retry with smaller Limit:1 + AutoCommit:true -> must commit ONLY seq 1, keeping Pending(1, 3)!
+		p2, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 1, AutoCommit: true})
+		if err != nil {
+			t.Fatalf("p2 err=%v", err)
+		}
+		if len(p2.Inbox) != 1 || p2.Inbox[0].ID != "MSG-1" || !p2.HasMore {
+			t.Fatalf("p2=%+v, want MSG-1 with HasMore", p2)
+		}
+		if p2.CursorState != domain.CursorStatePending || p2.CommittedSeq != 1 || p2.DeliveredSeq != 3 {
+			t.Fatalf("cursor after smaller auto-commit = (%s, c=%d, d=%d), want (pending, 1, 3)", p2.CursorState, p2.CommittedSeq, p2.DeliveredSeq)
+		}
+		// Next poll delivers remaining MSG-2 and MSG-3.
+		p3, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", AutoCommit: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p3.Inbox) != 2 || p3.Inbox[0].ID != "MSG-2" || p3.Inbox[1].ID != "MSG-3" {
+			t.Fatalf("lost tail messages: p3=%+v", p3.Inbox)
+		}
+	})
+
+	t.Run("P2-1 initDB refuses user_version > 3 without downgrade", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "future.db")
+		regPath := filepath.Join(dir, "reg.json")
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`PRAGMA user_version = 99`); err != nil {
+			t.Fatal(err)
+		}
+		_ = raw.Close()
+
+		if _, err := OpenDB(dbPath, regPath); err == nil || ErrorCode(err) != "E_SCHEMA_INVALID" {
+			t.Fatalf("OpenDB on future schema err=%v, want E_SCHEMA_INVALID", err)
+		}
+		// Verify user_version was NOT downgraded.
+		check, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer check.Close()
+		var ver int
+		if err := check.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 99 {
+			t.Fatalf("user_version=%d (err=%v), want preserved 99", ver, err)
+		}
+	})
+
+	t.Run("P2-2 compaction indexes exist in sqlite_master", func(t *testing.T) {
+		db := openBoardTestDB(t)
+		for _, idx := range []string{"idx_board_events_msg_id", "idx_board_idempotency_msg_id"} {
+			var name string
+			if err := db.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&name); err != nil {
+				t.Fatalf("missing index %s: %v", idx, err)
+			}
+		}
+	})
+
+	t.Run("P2-9 RecordReceiptBatch is atomic (rolls back all on error)", func(t *testing.T) {
+		db := openBoardTestDB(t)
+		m1, err := db.PostMessage(ctx, domain.PostInput{From: "agent-a", To: "agent-b", Body: "one"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2, err := db.PostMessage(ctx, domain.PostInput{From: "agent-a", To: "agent-c", Body: "two (not for b)"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Item 1 is valid for agent-b, item 2 fails E_MSG_NOT_RECIPIENT -> entire batch must roll back!
+		_, err = db.RecordReceiptBatch(ctx, []domain.ReceiptInput{
+			{MsgID: m1.Message.ID, By: "agent-b", State: domain.ReceiptStateAcked},
+			{MsgID: m2.Message.ID, By: "agent-b", State: domain.ReceiptStateAcked},
+		})
+		if domain.BoardErrorCode(err) != domain.CodeMsgNotRecipient {
+			t.Fatalf("batch err=%v, want E_MSG_NOT_RECIPIENT", err)
+		}
+		// Confirm m1 has ZERO receipts committed.
+		got, err := db.GetMessage(ctx, m1.Message.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.ReceiptItems) != 0 {
+			t.Fatalf("partial batch committed receipt on %s: %+v", m1.Message.ID, got.ReceiptItems)
+		}
+	})
+
+	t.Run("P3 ListMessages --since > next_seq fails closed E_MSG_CURSOR_AHEAD", func(t *testing.T) {
+		db := openBoardTestDB(t)
+		if _, err := db.ListMessages(ctx, domain.ListMessagesInput{Since: 10}); domain.BoardErrorCode(err) != domain.CodeMsgCursorAhead {
+			t.Fatalf("ListMessages(Since:10) err=%v, want E_MSG_CURSOR_AHEAD", err)
+		}
+	})
+}

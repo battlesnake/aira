@@ -694,15 +694,16 @@ func compactBoardInTx(ctx context.Context, conn *sql.Conn, logSM *domain.BoardLo
 	// Clean up messages (and their receipts/idempotency rows) whose creation seq
 	// is <= newFloor and that have zero remaining retained events in board_events.
 	for _, msgID := range candidateMsgIDs {
-		var remainingEvents int
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_events WHERE msg_id = ?`, msgID).Scan(&remainingEvents); err != nil {
-			return err
-		}
-		if remainingEvents > 0 {
+		var one int
+		err := conn.QueryRowContext(ctx, `SELECT 1 FROM board_events WHERE msg_id = ? LIMIT 1`, msgID).Scan(&one)
+		if err == nil {
 			continue
 		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		var msgSeq int64
-		err := conn.QueryRowContext(ctx, `SELECT seq FROM board_messages WHERE id = ?`, msgID).Scan(&msgSeq)
+		err = conn.QueryRowContext(ctx, `SELECT seq FROM board_messages WHERE id = ?`, msgID).Scan(&msgSeq)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -734,12 +735,6 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 	if err != nil {
 		return domain.PostResult{}, err
 	}
-	now := db.boardNowUTC()
-	nowStr := formatBoardTime(now)
-	expiresAt, err := norm.ResolveExpiresAt(now)
-	if err != nil {
-		return domain.PostResult{}, err
-	}
 	digest := ""
 	if norm.IdempotencyKey != "" {
 		digest = norm.CanonicalDigest()
@@ -752,6 +747,13 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 
 	var result domain.PostResult
 	err = db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		nowStr := formatBoardTime(now)
+		expiresAt, expErr := norm.ResolveExpiresAt(now)
+		if expErr != nil {
+			return expErr
+		}
+
 		var gateSM domain.IdempotencyGateSM
 		if norm.IdempotencyKey != "" {
 			var loadErr error
@@ -866,14 +868,15 @@ func (db *DB) RecordReceipt(ctx context.Context, input domain.ReceiptInput) (dom
 	if err != nil {
 		return domain.ReceiptResult{}, err
 	}
-	now := db.boardNowUTC()
-	nowStr := formatBoardTime(now)
 
 	var (
 		result    domain.ReceiptResult
 		domainErr error
 	)
 	err = db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		nowStr := formatBoardTime(now)
+
 		_, msgSM, loadErr := loadMessageRow(ctx, conn, msgID)
 		if loadErr != nil {
 			return loadErr
@@ -941,6 +944,108 @@ func (db *DB) RecordReceipt(ctx context.Context, input domain.ReceiptInput) (dom
 	return result, nil
 }
 
+// RecordReceiptBatch validates and applies all items atomically inside a single
+// IMMEDIATE SQLite transaction. Any validation or SM refusal rolls back the
+// entire batch so no partial receipts are ever committed.
+func (db *DB) RecordReceiptBatch(ctx context.Context, items []domain.ReceiptInput) ([]domain.ReceiptResult, error) {
+	if len(items) == 0 {
+		return nil, &domain.BoardError{
+			Code:    domain.CodeMsgInvalid,
+			Message: "receipt batch must contain at least one item",
+		}
+	}
+	type preparedItem struct {
+		msgID  string
+		by     string
+		reason string
+		evKind domain.ReceiptEventKind
+	}
+	prepared := make([]preparedItem, len(items))
+	for i, input := range items {
+		if err := input.Validate(); err != nil {
+			return nil, err
+		}
+		evKind, err := domain.ReceiptEventKindFromState(input.State)
+		if err != nil {
+			return nil, err
+		}
+		prepared[i] = preparedItem{
+			msgID:  strings.TrimSpace(input.MsgID),
+			by:     strings.TrimSpace(input.By),
+			reason: strings.TrimSpace(input.Reason),
+			evKind: evKind,
+		}
+	}
+
+	results := make([]domain.ReceiptResult, len(prepared))
+	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		nowStr := formatBoardTime(now)
+		logSM, nextMsgNum, logErr := loadBoardLogSM(ctx, conn)
+		if logErr != nil {
+			return logErr
+		}
+		logDirty := false
+
+		for i, item := range prepared {
+			_, msgSM, loadErr := loadMessageRow(ctx, conn, item.msgID)
+			if loadErr != nil {
+				return loadErr
+			}
+			if _, matErr := materializeExpiryInTx(ctx, conn, &msgSM, now); matErr != nil {
+				return matErr
+			}
+			receiptSM, rLoadErr := loadReceiptSM(ctx, conn, item.msgID, item.by)
+			if rLoadErr != nil {
+				return rLoadErr
+			}
+			tr, trErr := receiptSM.Transition(&msgSM, domain.ReceiptEvent{
+				Kind:   item.evKind,
+				By:     item.by,
+				Reason: item.reason,
+				Now:    now,
+			})
+			if trErr != nil {
+				return trErr
+			}
+			if !tr.Changed {
+				results[i] = domain.ReceiptResult{
+					Receipt:    receiptSM.Receipt(),
+					Idempotent: true,
+				}
+				continue
+			}
+
+			seq := logSM.AllocateSeq()
+			if attErr := receiptSM.AttachSeq(seq); attErr != nil {
+				return attErr
+			}
+			if saveErr := saveReceiptSM(ctx, conn, &receiptSM); saveErr != nil {
+				return saveErr
+			}
+			if evErr := appendBoardEvent(ctx, conn, seq, domain.BoardEventReceipt, item.msgID, item.by, tr.Target, nowStr); evErr != nil {
+				return evErr
+			}
+			logDirty = true
+			results[i] = domain.ReceiptResult{
+				Receipt:    receiptSM.Receipt(),
+				Idempotent: false,
+			}
+		}
+
+		if logDirty {
+			if saveErr := saveBoardLogSM(ctx, conn, &logSM, nextMsgNum); saveErr != nil {
+				return saveErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 // PollBoard performs one unified indexed board_events range scan returning
 // {inbox, receipts, cursor, gap, floor_seq} while driving BoardLogSM, CursorSM,
 // SubscriptionSM, MessageSM.Resolve(now), and ReceiptSummary read-only projection.
@@ -954,11 +1059,12 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 	if limit == 0 {
 		limit = domain.DefaultMsgPollLimit
 	}
-	now := db.boardNowUTC()
-	nowStr := formatBoardTime(now)
+	scopedView := input.Filters != nil || receiptsFor != "" || input.Since != nil
 
 	var result domain.PollResult
 	run := func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		nowStr := formatBoardTime(now)
 		logSM, _, err := loadBoardLogSM(ctx, conn)
 		if err != nil {
 			return err
@@ -1164,10 +1270,22 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		}
 
 		// Drive CursorSM transitions according to poll mode.
-		if !input.Peek {
+		// Scoped views (ad-hoc filters, --receipts-for, or explicit --since)
+		// must NEVER advance CursorSM, so unrelated unread messages are never
+		// silently skipped.
+		if !input.Peek && !scopedView {
 			switch {
 			case input.AutoCommit:
-				res, trErr := cursorSM.DeliverAndCommit(scanEndSeq, &logSM)
+				var (
+					res   domain.CursorTransitionResult
+					trErr error
+				)
+				if cursorSM.State() == domain.CursorStatePending && scanEndSeq < cursorSM.DeliveredSeq() {
+					// Preserve undelivered remainder of an earlier larger Pending batch.
+					res, trErr = cursorSM.Commit(scanEndSeq, &logSM)
+				} else {
+					res, trErr = cursorSM.DeliverAndCommit(scanEndSeq, &logSM)
+				}
 				if trErr != nil {
 					return trErr
 				}
@@ -1188,7 +1306,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 				}
 				cursorDirty = cursorDirty || res.Changed
 
-			case cursorSM.State() != domain.CursorStatePending && input.Filters == nil && receiptsFor == "" && input.Since == nil:
+			case cursorSM.State() != domain.CursorStatePending:
 				// Clean empty auto poll with no gap: advance clean cursor past unrelated
 				// events so subsequent empty polls stay clean and ultra-compact.
 				if scanEndSeq > 0 || cursorSM.State() == domain.CursorStateClean {
@@ -1226,7 +1344,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		return nil
 	}
 
-	if input.Peek && input.CommitSeq == nil {
+	if (input.Peek || scopedView) && input.CommitSeq == nil {
 		if err := db.withBoardRead(ctx, run); err != nil {
 			return domain.PollResult{}, err
 		}
@@ -1244,10 +1362,10 @@ func (db *DB) CommitCursor(ctx context.Context, input domain.CommitCursorInput) 
 		return domain.CommitCursorResult{}, err
 	}
 	agent := strings.TrimSpace(input.Agent)
-	nowStr := formatBoardTime(db.boardNowUTC())
 
 	var result domain.CommitCursorResult
 	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		nowStr := formatBoardTime(db.boardNowUTC())
 		logSM, _, err := loadBoardLogSM(ctx, conn)
 		if err != nil {
 			return err
@@ -1290,10 +1408,10 @@ func (db *DB) Subscribe(ctx context.Context, input domain.SubscribeInput) (domai
 		return domain.SubscriptionRecord{}, err
 	}
 	agent := strings.TrimSpace(input.Agent)
-	nowStr := formatBoardTime(db.boardNowUTC())
 
 	var rec domain.SubscriptionRecord
 	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		nowStr := formatBoardTime(db.boardNowUTC())
 		subSM, updatedAt, err := loadSubscriptionSM(ctx, conn, agent)
 		if err != nil {
 			return err
@@ -1442,6 +1560,15 @@ func (db *DB) ListMessages(ctx context.Context, input domain.ListMessagesInput) 
 
 	out := make([]domain.Message, 0)
 	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
+		if input.Since > 0 {
+			logSM, _, logErr := loadBoardLogSM(ctx, conn)
+			if logErr != nil {
+				return logErr
+			}
+			if _, chkErr := logSM.CheckCursor(input.Since); chkErr != nil {
+				return chkErr
+			}
+		}
 		rows, err := conn.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
@@ -1547,14 +1674,15 @@ func (db *DB) CloseMessage(ctx context.Context, input domain.CloseInput) (domain
 	}
 	msgID := strings.TrimSpace(input.MsgID)
 	by := strings.TrimSpace(input.By)
-	now := db.boardNowUTC()
-	nowStr := formatBoardTime(now)
 
 	var (
 		result    domain.CloseResult
 		domainErr error
 	)
 	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		nowStr := formatBoardTime(now)
+
 		row, msgSM, err := loadMessageRow(ctx, conn, msgID)
 		if err != nil {
 			return err
@@ -1630,11 +1758,12 @@ func (db *DB) RedactMessage(ctx context.Context, input domain.RedactInput) (doma
 	}
 	msgID := strings.TrimSpace(input.MsgID)
 	by := strings.TrimSpace(input.By)
-	now := db.boardNowUTC()
-	nowStr := formatBoardTime(now)
 
 	var result domain.RedactResult
 	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		nowStr := formatBoardTime(now)
+
 		row, msgSM, err := loadMessageRow(ctx, conn, msgID)
 		if err != nil {
 			return err
@@ -1653,7 +1782,7 @@ func (db *DB) RedactMessage(ctx context.Context, input domain.RedactInput) (doma
 		if tr.Changed {
 			if _, execErr := conn.ExecContext(ctx, `
 				UPDATE board_messages
-				SET state = ?, body = ?
+				SET state = ?, body = ?, closed_at = '', closed_by = ''
 				WHERE id = ?`,
 				string(msgSM.StoredState()), domain.RedactedMsgBody, msgSM.ID(),
 			); execErr != nil {

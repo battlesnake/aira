@@ -897,3 +897,101 @@ console.log(JSON.stringify(calls));
 		t.Fatalf("unexpected call modes: %s", out)
 	}
 }
+
+// Round-2 P1-3 regression: user-modified Agy and OpenCode plugin files are
+// refused on reinstall (SHA-256 mismatch) and preserved (with metadata kept) on
+// --board-hooks=off.
+func TestBoardHooksPreserveUserModifiedPlugins(t *testing.T) {
+	d, state, _ := newBoardHooksTestDeps(t, nil)
+	if err := installBoardHooks(d, installOpts{boardHooks: "agy,opencode"}); err != nil {
+		t.Fatalf("initial install: %v", err)
+	}
+
+	agyHooksPath := filepath.Join(agyPluginDir(state.home), "hooks.json")
+	customAgy := []byte(`{"user-edit": true}` + "\n")
+	if err := os.WriteFile(agyHooksPath, customAgy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ocPath := opencodePluginPath(d, state.home)
+	customOC := []byte("// user replaced plugin\nexport const UserPlugin = () => ({});\n")
+	if err := os.WriteFile(ocPath, customOC, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reinstall must refuse to overwrite modified files.
+	if err := installBoardHooks(d, installOpts{boardHooks: "agy"}); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("reinstall modified agy err=%v, want sha256 refusal", err)
+	}
+	if err := installBoardHooks(d, installOpts{boardHooks: "opencode"}); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("reinstall modified opencode err=%v, want sha256 refusal", err)
+	}
+
+	// Uninstall (--board-hooks=off) must preserve modified files AND retain metadata/manifest.
+	if err := installBoardHooks(d, installOpts{boardHooks: boardHooksOff}); err != nil {
+		t.Fatalf("uninstall with modified plugins: %v", err)
+	}
+	if got, err := os.ReadFile(agyHooksPath); err != nil || string(got) != string(customAgy) {
+		t.Fatalf("modified agy hooks.json was not preserved: got=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(agyPluginDir(state.home), agyBoardMarkerName)); err != nil {
+		t.Fatalf("agy ownership marker should be preserved when modified file remains: %v", err)
+	}
+	if got, err := os.ReadFile(ocPath); err != nil || string(got) != string(customOC) {
+		t.Fatalf("modified opencode plugin was not preserved: got=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(boardHooksManifestPath(d, state.home)); err != nil {
+		t.Fatalf("central manifest should retain preserved modified harnesses: %v", err)
+	}
+}
+
+// Round-2 P1-4 regression: Claude/Codex hook matching must never match,
+// overwrite, or delete arbitrary user executables sharing the hook-check suffix.
+func TestBoardHooksIgnoreArbitraryUserExecutable(t *testing.T) {
+	d, state, fakeBin := newBoardHooksTestDeps(t, nil)
+	userCmd := "/home/mark/bin/custom-notifier msg hook-check --harness claude"
+	if isManagedBoardHookCommand(userCmd, HarnessClaude, "") {
+		t.Fatalf("isManagedBoardHookCommand matched arbitrary executable %q without manifest", userCmd)
+	}
+	if isManagedBoardHookCommand(userCmd, HarnessClaude, "/opt/aira/bin/aira msg hook-check --harness claude") {
+		t.Fatalf("isManagedBoardHookCommand matched non-recorded executable %q with manifest", userCmd)
+	}
+	if !isManagedBoardHookCommand("/opt/aira/bin/aira msg hook-check --harness claude", HarnessClaude, "") {
+		t.Fatalf("expected exact basename aira to match without manifest")
+	}
+
+	// Seed Claude settings.json with user's custom-notifier hook.
+	if err := os.MkdirAll(claudeConfigRoot(state.home), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initial := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"` + userCmd + `","timeout":5}]}]}}` + "\n"
+	if err := os.WriteFile(claudeSettingsPath(state.home), []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install AIRA board hook alongside user's custom hook -> user hook stays intact.
+	if err := installBoardHooks(d, installOpts{boardHooks: "claude"}); err != nil {
+		t.Fatalf("install claude: %v", err)
+	}
+	afterInstall, err := os.ReadFile(claudeSettingsPath(state.home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterInstall), userCmd) {
+		t.Fatalf("install clobbered user custom-notifier hook: %s", afterInstall)
+	}
+
+	// Uninstall (--board-hooks=off) removes ONLY AIRA's hook, leaving user's intact.
+	if err := installBoardHooks(d, installOpts{boardHooks: boardHooksOff}); err != nil {
+		t.Fatalf("uninstall claude: %v", err)
+	}
+	afterOff, err := os.ReadFile(claudeSettingsPath(state.home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterOff), userCmd) {
+		t.Fatalf("uninstall deleted user custom-notifier hook: %s", afterOff)
+	}
+	if strings.Contains(string(afterOff), fakeBin) {
+		t.Fatalf("uninstall left AIRA hook behind: %s", afterOff)
+	}
+}

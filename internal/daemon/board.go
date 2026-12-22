@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -25,23 +26,7 @@ type MsgReceiptBatchResponse struct {
 }
 
 func isBoardVerb(verb string) bool {
-	switch verb {
-	case "msg-post",
-		"msg-receipt",
-		"msg-poll",
-		"msg-wait",
-		"msg-commit",
-		"msg-subscribe",
-		"msg-unsubscribe",
-		"msg-ls",
-		"msg-show",
-		"msg-close",
-		"msg-redact",
-		"msg-ticket-summary":
-		return true
-	default:
-		return false
-	}
+	return core.IsMsgDaemonVerb(verb)
 }
 
 func boardVerbNeedsPeerCancel(verb string, args map[string]any) bool {
@@ -191,16 +176,15 @@ func (s *Server) executeReceiptBatch(ctx context.Context, bs domain.BoardStore, 
 			return boardStoreErrorResponse(err)
 		}
 	}
-	results := make([]domain.ReceiptResult, 0, len(items))
-	for _, item := range items {
-		res, err := bs.RecordReceipt(ctx, item)
-		if err != nil {
-			return boardStoreErrorResponse(err)
-		}
+	results, err := bs.RecordReceiptBatch(ctx, items)
+	if err != nil {
+		return boardStoreErrorResponse(err)
+	}
+	for _, res := range results {
 		if !res.Idempotent {
 			s.boardNotifier.Notify()
+			break
 		}
-		results = append(results, res)
 	}
 	return core.Response{OK: true, Code: "OK", Data: MsgReceiptBatchResponse{Results: results}}
 }
@@ -247,6 +231,9 @@ func (s *Server) handleBoardWait(ctx context.Context, bs domain.BoardStore, args
 	if timeoutMS < 0 {
 		return boardErrorResponse(domain.CodeMsgInvalid, fmt.Sprintf("wait timeout_ms %d must be non-negative", timeoutMS))
 	}
+	if timeoutMS > math.MaxInt64/int64(time.Millisecond) {
+		return boardErrorResponse(domain.CodeMsgInvalid, fmt.Sprintf("wait timeout_ms %d overflows duration", timeoutMS))
+	}
 	if err := req.PollInput.Validate(); err != nil {
 		return boardStoreErrorResponse(err)
 	}
@@ -265,11 +252,16 @@ func (s *Server) handleBoardCommit(ctx context.Context, bs domain.BoardStore, ar
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
+	if input.Reset {
+		s.boardNotifier.Notify()
+	}
 	return core.Response{OK: true, Code: "OK", Data: res}
 }
 
 func (s *Server) handleBoardSubscribe(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
-	var input domain.SubscribeInput
+	input := domain.SubscribeInput{
+		Filters: domain.DefaultSubscriptionFilters(),
+	}
 	if _, hasFilters := args["filters"]; hasFilters {
 		if err := decodeBoardArgs(args, &input); err != nil {
 			return boardStoreErrorResponse(err)
@@ -296,6 +288,7 @@ func (s *Server) handleBoardSubscribe(ctx context.Context, bs domain.BoardStore,
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
+	s.boardNotifier.Notify()
 	return core.Response{OK: true, Code: "OK", Data: res}
 }
 
@@ -314,6 +307,7 @@ func (s *Server) handleBoardUnsubscribe(ctx context.Context, bs domain.BoardStor
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
+	s.boardNotifier.Notify()
 	return core.Response{OK: true, Code: "OK", Data: res}
 }
 

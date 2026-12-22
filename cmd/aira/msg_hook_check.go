@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"aira/internal/core"
@@ -23,12 +24,13 @@ import (
 )
 
 const (
-	hookCheckDefaultLimit   = 5
-	hookCheckMaxLimit       = 20
-	hookCheckPollPageLimit  = 20
-	hookCheckDefaultTimeout = 250 * time.Millisecond
-	hookCheckMaxStdinBytes  = 64 * 1024
-	hookCheckMaxNudgeBytes  = 1024
+	hookCheckDefaultLimit     = 5
+	hookCheckMaxLimit         = 20
+	hookCheckPollPageLimit    = 20
+	hookCheckMaxFollowUpPages = 5
+	hookCheckDefaultTimeout   = 250 * time.Millisecond
+	hookCheckMaxStdinBytes    = 64 * 1024
+	hookCheckMaxNudgeBytes    = 1024
 )
 
 type hookCheckStdin struct {
@@ -148,11 +150,16 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("arg parse: %v", err)
 	}
 
-	// Read optional stdin JSON (bounded <= 64 KiB when not a tty).
+	// Start the end-to-end hook timeout immediately so slow stdin reads,
+	// worktree discovery, and daemon polls are all strictly bounded.
+	hookCtx, cancel := context.WithTimeout(ctx, opts.timeout)
+	defer cancel()
+
+	// Read optional stdin JSON (bounded <= 64 KiB and bounded by hookCtx when not a tty).
 	var payload hookCheckStdin
 	var hasStdinPayload bool
 	if stdin != nil && !deps.stdinIsTTY(stdin) {
-		raw, readErr := io.ReadAll(io.LimitReader(stdin, hookCheckMaxStdinBytes+1))
+		raw, readErr := readBoundedWithContext(hookCtx, stdin, hookCheckMaxStdinBytes+1)
 		if readErr != nil {
 			return failOpen("read stdin: %v", readErr)
 		}
@@ -190,7 +197,8 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("daemon socket unavailable: %v", err)
 	}
 
-	// Unified identity resolution (never guesses @cwd-...).
+	// Unified identity resolution (never guesses @cwd-...). Defer git worktree
+	// discovery until higher-priority explicit/env/stdin sources are exhausted.
 	stdinSessionID := ""
 	switch opts.harness {
 	case "claude", "codex":
@@ -200,26 +208,35 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	case "opencode":
 		stdinSessionID = payload.OpenCodeSessionID
 	}
-	cwdDir := strings.TrimSpace(payload.CWD)
-	if cwdDir == "" {
-		cwdDir = strings.TrimSpace(opts.cwd)
-	}
-	if cwdDir == "" {
-		cwdDir = "."
-	}
-	wtID := deps.discoverWT(ctx, cwdDir)
 	agent, err := core.ResolveBoardIdentity(core.BoardIdentityInput{
-		Explicit:   opts.as,
-		Env:        deps.getenv,
-		Harness:    opts.harness,
-		StdinID:    stdinSessionID,
-		WorktreeID: wtID,
+		Explicit: opts.as,
+		Env:      deps.getenv,
+		Harness:  opts.harness,
+		StdinID:  stdinSessionID,
 	})
+	if err != nil && domain.BoardErrorCode(err) == domain.CodeMsgAgentRequired {
+		cwdDir := strings.TrimSpace(payload.CWD)
+		if cwdDir == "" {
+			cwdDir = strings.TrimSpace(opts.cwd)
+		}
+		if cwdDir == "" {
+			cwdDir = "."
+		}
+		wtID := deps.discoverWT(hookCtx, cwdDir)
+		agent, err = core.ResolveBoardIdentity(core.BoardIdentityInput{
+			Explicit:   opts.as,
+			Env:        deps.getenv,
+			Harness:    opts.harness,
+			StdinID:    stdinSessionID,
+			WorktreeID: wtID,
+		})
+	}
 	if err != nil {
 		return failOpen("identity unresolved: %v", err)
 	}
 
-	// Layer-2 watermark file.
+	// Layer-2 watermark file, guarded by a non-blocking per-agent flock so
+	// concurrent hook-check invocations never race or emit duplicate nudges.
 	wmDir := opts.watermarkDir
 	if wmDir == "" {
 		wmDir = defaultHookWatermarkDir(deps.getenv)
@@ -228,10 +245,13 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("watermark dir unavailable")
 	}
 	wmPath := hookWatermarkPath(wmDir, agent)
-	wm, _ := readHookWatermark(wmPath)
+	unlock, lockErr := tryLockHookWatermark(wmPath)
+	if lockErr != nil {
+		return failOpen("watermark lock busy/unavailable: %v", lockErr)
+	}
+	defer unlock()
 
-	pollCtx, cancel := context.WithTimeout(ctx, opts.timeout)
-	defer cancel()
+	wm, _ := readHookWatermark(wmPath)
 
 	pollOnce := func(since *int64, limit int) (domain.PollResult, string, error) {
 		req, reqErr := core.BuildMsgPollRequest(domain.PollInput{
@@ -243,7 +263,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		if reqErr != nil {
 			return domain.PollResult{}, domain.BoardErrorCode(reqErr), reqErr
 		}
-		frame, exErr := deps.exchange(pollCtx, sockPath, daemon.RequestFrame{
+		frame, exErr := deps.exchange(hookCtx, sockPath, daemon.RequestFrame{
 			Proto:   daemon.ProtocolVersion,
 			Scope:   daemon.WorktreeScope{},
 			Request: req,
@@ -262,55 +282,82 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return res, "", nil
 	}
 
+	resetWatermark := func() {
+		wm.LastNudgedSeq = 0
+		_ = writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
+			Agent:         agent,
+			LastNudgedSeq: 0,
+			NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
+		})
+	}
+
 	// Step 1: msg-poll(since: "auto", peek: true, limit: 20).
 	res, code, err := pollOnce(nil, hookCheckPollPageLimit)
 	if err != nil {
 		if code == domain.CodeMsgCursorAhead {
-			_ = writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
-				Agent:         agent,
-				LastNudgedSeq: 0,
-				NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
-			})
+			resetWatermark()
 		}
 		return failOpen("poll error (%s): %v", code, err)
 	}
-	totalReturned := len(res.Inbox) + len(res.Receipts)
-	if totalReturned == 0 {
+
+	// Detect stale watermark after DB reset (watermark > board head seq).
+	headSeq := res.NextSeq
+	if headSeq == 0 && !res.HasMore {
+		headSeq = res.Cursor
+	}
+	if wm.LastNudgedSeq > 0 && (res.NextSeq > 0 || !res.HasMore) && wm.LastNudgedSeq > headSeq {
+		resetWatermark()
+	}
+
+	if len(res.Inbox) == 0 && len(res.Receipts) == 0 && !res.HasMore {
 		return failOpen("")
 	}
 
 	filtered := collectHookEventsAbove(res, wm.LastNudgedSeq)
+	advanceCursor := res.Cursor
 
-	// Step 4: rare overflow (>20 deferred uncommitted items): 1 follow-up poll from last_nudged_seq.
-	if len(filtered) == 0 && totalReturned >= hookCheckPollPageLimit {
-		sinceSeq := wm.LastNudgedSeq
-		followLimit := hookCheckPollPageLimit
-		if opts.limit > followLimit {
-			followLimit = opts.limit
+	// Bounded follow-up pagination when earlier pages only carried already-nudged
+	// items or non-inbox events (e.g. >=20 deferred items or close/redact updates).
+	if len(filtered) == 0 && (res.HasMore || len(res.Inbox)+len(res.Receipts) >= hookCheckPollPageLimit) {
+		nextSince := advanceCursor
+		if wm.LastNudgedSeq > nextSince && (headSeq == 0 || wm.LastNudgedSeq <= headSeq) {
+			nextSince = wm.LastNudgedSeq
 		}
-		res2, code2, err2 := pollOnce(&sinceSeq, followLimit)
-		if err2 != nil {
-			if code2 == domain.CodeMsgCursorAhead {
-				_ = writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
-					Agent:         agent,
-					LastNudgedSeq: 0,
-					NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
-				})
+		for page := 0; page < hookCheckMaxFollowUpPages; page++ {
+			sinceArg := nextSince
+			res2, code2, err2 := pollOnce(&sinceArg, hookCheckPollPageLimit)
+			if err2 != nil {
+				if code2 == domain.CodeMsgCursorAhead {
+					resetWatermark()
+				}
+				return failOpen("follow-up poll error (%s): %v", code2, err2)
 			}
-			return failOpen("follow-up poll error (%s): %v", code2, err2)
+			if res2.NextSeq > 0 && wm.LastNudgedSeq > res2.NextSeq {
+				resetWatermark()
+			}
+			filtered = collectHookEventsAbove(res2, wm.LastNudgedSeq)
+			if res2.Cursor > advanceCursor {
+				advanceCursor = res2.Cursor
+			}
+			if len(filtered) > 0 || !res2.HasMore || res2.Cursor <= nextSince {
+				break
+			}
+			nextSince = res2.Cursor
 		}
-		filtered = collectHookEventsAbove(res2, wm.LastNudgedSeq)
 	}
 
 	if len(filtered) == 0 {
 		return failOpen("")
 	}
 
-	maxSeq := filtered[len(filtered)-1].seq
-	// Atomically write last_nudged_seq = max(seq) BEFORE printing nudge!
+	newWatermark := filtered[len(filtered)-1].seq
+	if advanceCursor > newWatermark {
+		newWatermark = advanceCursor
+	}
+	// Atomically write last_nudged_seq BEFORE printing nudge!
 	if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
 		Agent:         agent,
-		LastNudgedSeq: maxSeq,
+		LastNudgedSeq: newWatermark,
 		NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
 	}); err != nil {
 		return failOpen("write watermark: %v", err)
@@ -319,6 +366,44 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	nudge := formatHookCheckNudge(agent, filtered, opts.limit, hookCheckMaxNudgeBytes)
 	writeHookCheckNudge(opts.harness, nudge, stdout)
 	return 0
+}
+
+func readBoundedWithContext(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(r, limit))
+		ch <- readResult{data: data, err: err}
+	}()
+	select {
+	case res := <-ch:
+		return res.data, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func tryLockHookWatermark(wmPath string) (func(), error) {
+	dir := filepath.Dir(wmPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := wmPath + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 type hookCheckOpts struct {

@@ -1139,3 +1139,39 @@ func TestSubscriptionSM(t *testing.T) {
 		t.Fatalf("after Unsubscribe, broadcasts must no longer match")
 	}
 }
+
+func TestBoardRound2Regressions(t *testing.T) {
+	// P2-4 & P1-1: PollInput refuses --peek --commit and --auto-commit with scoped views.
+	seq := int64(3)
+	filters := DefaultSubscriptionFilters()
+	assertBoardErrCode(t, (PollInput{Agent: "a", Peek: true, CommitSeq: &seq}).Validate(), CodeMsgInvalid)
+	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, Filters: &filters}).Validate(), CodeMsgInvalid)
+	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, ReceiptsFor: "MSG-1"}).Validate(), CodeMsgInvalid)
+	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, Since: &seq}).Validate(), CodeMsgInvalid)
+
+	// P3: TTLSeconds duration overflow refused.
+	_, err := (PostInput{From: "a", Body: "hi", TTLSeconds: (1 << 62)}).Normalised()
+	assertBoardErrCode(t, err, CodeMsgInvalid)
+
+	// P3: MessageSM.Transition(Redact) requires non-zero Now when expires_at is set and clears closed metadata.
+	t0 := time.Date(2026, 12, 22, 22, 0, 0, 0, time.UTC)
+	exp := t0.Add(time.Hour)
+	sm, err := NewMessageSM("MSG-9", "a", "", &exp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sm.Transition(MessageEvent{Kind: MessageEventRedact, By: "a"})
+	assertBoardErrCode(t, err, CodeMsgInvalid)
+	if _, err := sm.Transition(MessageEvent{Kind: MessageEventClose, By: "a", Now: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if sm.ClosedBy() != "a" || sm.ClosedAt() == nil {
+		t.Fatalf("expected closed metadata before redact")
+	}
+	if _, err := sm.Transition(MessageEvent{Kind: MessageEventRedact, By: "a", Now: t0.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if sm.ClosedBy() != "" || sm.ClosedAt() != nil {
+		t.Fatalf("redact should clear closed metadata, got by=%q at=%v", sm.ClosedBy(), sm.ClosedAt())
+	}
+}

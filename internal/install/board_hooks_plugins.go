@@ -145,6 +145,13 @@ func checkAgyPluginTargets(d installDeps, dir string, shipped map[string][]byte)
 		if previous == nil || previous.Files[rel] == "" {
 			return nil, unavailable(fmt.Errorf("board hooks (agy): %s exists and aira did not write it (marker does not list it); refusing to overwrite", target))
 		}
+		data, readErr := d.readFile(target)
+		if readErr != nil {
+			return nil, unavailable(fmt.Errorf("board hooks (agy): read %s: %w", target, readErr))
+		}
+		if sha256Hex(data) != previous.Files[rel] {
+			return nil, unavailable(fmt.Errorf("board hooks (agy): %s was modified since aira wrote it (sha256 mismatch); refusing to overwrite", target))
+		}
 	}
 	return previous, nil
 }
@@ -194,38 +201,36 @@ func installAgyBoardPlugin(d installDeps, home, executable string) (boardHookHar
 	}, nil
 }
 
-func removeAgyBoardPlugin(d installDeps, home string, dryRun bool) error {
+func removeAgyBoardPlugin(d installDeps, home string, dryRun bool) (bool, error) {
 	dir := agyPluginDir(home)
 	if err := checkNoSymlinkChain(d, agyConfigRoot(home), dir, true); err != nil {
 		d.logf("board hooks (agy): %s left alone (%v)", dir, err)
-		return nil
+		return false, nil
 	}
 	info, err := d.lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return unavailable(fmt.Errorf("board hooks (agy): inspect %s: %w", dir, err))
+		return false, unavailable(fmt.Errorf("board hooks (agy): inspect %s: %w", dir, err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		d.logf("board hooks (agy): %s is not a plain directory aira wrote; left alone", dir)
-		return nil
+		return false, nil
 	}
 	marker, present, markerErr := readAgyBoardMarker(d, dir)
 	if markerErr != nil || !present {
 		d.logf("board hooks (agy): %s has no aira marker I can trust; left alone", dir)
-		return nil
+		return false, nil
 	}
 	shipped, err := agyShippedTemplates()
 	if err != nil {
-		return unavailable(err)
+		return false, unavailable(err)
 	}
-	if dryRun {
-		d.logf("planned: board hooks (agy): remove managed plugin files from %s", dir)
-		return nil
-	}
+	preserved := false
 	for _, rel := range sortedKeys(shipped) {
-		if marker.Files[rel] == "" {
+		wantHash := marker.Files[rel]
+		if wantHash == "" {
 			continue
 		}
 		target := filepath.Join(dir, rel)
@@ -235,14 +240,38 @@ func removeAgyBoardPlugin(d installDeps, home string, dryRun bool) error {
 		}
 		if fileErr != nil || fileInfo.Mode()&os.ModeSymlink != 0 || !fileInfo.Mode().IsRegular() {
 			d.logf("board hooks (agy): left %s (no longer a regular file aira wrote)", target)
+			preserved = true
+			continue
+		}
+		data, readErr := d.readFile(target)
+		if readErr != nil {
+			return false, unavailable(fmt.Errorf("board hooks (agy): read %s: %w", target, readErr))
+		}
+		if sha256Hex(data) != wantHash {
+			d.logf("board hooks (agy): left %s untouched (modified since aira wrote it)", target)
+			preserved = true
+			continue
+		}
+		if dryRun {
+			d.logf("planned: board hooks (agy): remove %s", target)
 			continue
 		}
 		if err := d.remove(target); err != nil {
-			return unavailable(fmt.Errorf("board hooks (agy): remove %s: %w", target, err))
+			return false, unavailable(fmt.Errorf("board hooks (agy): remove %s: %w", target, err))
 		}
 	}
+	if dryRun {
+		if !preserved {
+			d.logf("planned: board hooks (agy): remove managed plugin files from %s", dir)
+		}
+		return preserved, nil
+	}
+	if preserved {
+		d.logf("board hooks (agy): kept marker %s because modified file(s) were preserved", filepath.Join(dir, agyBoardMarkerName))
+		return true, nil
+	}
 	if err := d.remove(filepath.Join(dir, agyBoardMarkerName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return unavailable(fmt.Errorf("board hooks (agy): remove marker: %w", err))
+		return false, unavailable(fmt.Errorf("board hooks (agy): remove marker: %w", err))
 	}
 	_ = d.remove(dir)
 	var left []string
@@ -261,7 +290,7 @@ func removeAgyBoardPlugin(d installDeps, home string, dryRun bool) error {
 	} else {
 		d.logf("removed: board hook (agy) plugin %s", dir)
 	}
-	return nil
+	return false, nil
 }
 
 func statusAgyBoardPlugin(d installDeps, home string, rec boardHookHarnessRecord, tracked bool) boardHookStatus {
@@ -375,7 +404,13 @@ func preflightOpenCodePluginInstall(d installDeps, home string, prev boardHookHa
 	if err != nil {
 		return unavailable(fmt.Errorf("board hooks (opencode): inspect %s: %w", path, err))
 	}
-	if !prev.Installed && !isManagedOpenCodeBytes(data) {
+	if prev.Installed {
+		if prev.SHA256 == "" || sha256Hex(data) != prev.SHA256 {
+			return unavailable(fmt.Errorf("board hooks (opencode): %s was modified since aira wrote it (sha256 mismatch); refusing to overwrite", path))
+		}
+		return nil
+	}
+	if !isManagedOpenCodeBytes(data) {
 		return unavailable(fmt.Errorf("board hooks (opencode): %s exists and aira did not write it; refusing to overwrite", path))
 	}
 	return nil
@@ -406,40 +441,45 @@ func installOpenCodeBoardPlugin(d installDeps, home, executable string, prev boa
 	}, nil
 }
 
-func removeOpenCodeBoardPlugin(d installDeps, home string, prev boardHookHarnessRecord, dryRun bool) error {
+func removeOpenCodeBoardPlugin(d installDeps, home string, prev boardHookHarnessRecord, dryRun bool) (bool, error) {
 	path := opencodePluginPath(d, home)
 	if err := checkNoSymlinkChain(d, opencodeConfigRoot(d, home), path, false); err != nil {
 		d.logf("board hooks (opencode): %s left alone (%v)", path, err)
-		return nil
+		return prev.Installed, nil
 	}
 	info, err := d.lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return unavailable(fmt.Errorf("board hooks (opencode): inspect %s: %w", path, err))
+		return false, unavailable(fmt.Errorf("board hooks (opencode): inspect %s: %w", path, err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		d.logf("board hooks (opencode): %s is not a regular file aira wrote; left alone", path)
-		return nil
+		return prev.Installed, nil
 	}
 	data, err := d.readFile(path)
 	if err != nil {
-		return unavailable(fmt.Errorf("board hooks (opencode): read %s: %w", path, err))
+		return false, unavailable(fmt.Errorf("board hooks (opencode): read %s: %w", path, err))
 	}
-	if !prev.Installed && !isManagedOpenCodeBytes(data) {
+	if prev.Installed {
+		if prev.SHA256 == "" || sha256Hex(data) != prev.SHA256 {
+			d.logf("board hooks (opencode): left %s untouched (modified since aira wrote it)", path)
+			return true, nil
+		}
+	} else if !isManagedOpenCodeBytes(data) {
 		d.logf("board hooks (opencode): %s is not aira-managed; left alone", path)
-		return nil
+		return false, nil
 	}
 	if dryRun {
 		d.logf("planned: board hooks (opencode): remove %s", path)
-		return nil
+		return false, nil
 	}
 	if err := d.remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return unavailable(fmt.Errorf("board hooks (opencode): remove %s: %w", path, err))
+		return false, unavailable(fmt.Errorf("board hooks (opencode): remove %s: %w", path, err))
 	}
 	d.logf("removed: board hook (opencode) plugin %s", path)
-	return nil
+	return false, nil
 }
 
 func statusOpenCodeBoardPlugin(d installDeps, home string, rec boardHookHarnessRecord, tracked bool) boardHookStatus {

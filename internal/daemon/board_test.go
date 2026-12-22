@@ -262,6 +262,102 @@ func (m *memBoardStore) RecordReceipt(_ context.Context, input domain.ReceiptInp
 	}, nil
 }
 
+func (m *memBoardStore) RecordReceiptBatch(_ context.Context, items []domain.ReceiptInput) ([]domain.ReceiptResult, error) {
+	if len(items) == 0 {
+		return nil, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: "receipt batch must contain at least one item"}
+	}
+	for _, input := range items {
+		if err := input.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	// Two-phase validate/stage against cloned SMs so failure leaves mock state untouched (atomic).
+	type staged struct {
+		msgID  string
+		by     string
+		rsm    domain.ReceiptSM
+		target string
+		change bool
+	}
+	stagedList := make([]staged, len(items))
+	working := map[string]*domain.ReceiptSM{}
+	for i, input := range items {
+		rec, ok := m.messages[input.MsgID]
+		if !ok {
+			return nil, &domain.BoardError{Code: domain.CodeMsgNotFound, Message: fmt.Sprintf("message %s not found", input.MsgID)}
+		}
+		evKind, err := domain.ReceiptEventKindFromState(input.State)
+		if err != nil {
+			return nil, err
+		}
+		key := input.MsgID + "\x00" + input.By
+		rsmPtr := working[key]
+		if rsmPtr == nil {
+			if byMap := m.receipts[input.MsgID]; byMap != nil && byMap[input.By] != nil {
+				cp := *byMap[input.By]
+				rsmPtr = &cp
+			} else {
+				fresh, err := domain.NewReceiptSM(input.MsgID, input.By)
+				if err != nil {
+					return nil, err
+				}
+				rsmPtr = &fresh
+			}
+			working[key] = rsmPtr
+		}
+		parentCopy := rec.sm
+		parentCopy.MaterializeExpiry(now)
+		res, err := rsmPtr.Transition(&parentCopy, domain.ReceiptEvent{
+			Kind:   evKind,
+			By:     input.By,
+			Reason: input.Reason,
+			Now:    now,
+		})
+		if err != nil {
+			return nil, err
+		}
+		stagedList[i] = staged{
+			msgID:  input.MsgID,
+			by:     input.By,
+			rsm:    *rsmPtr,
+			target: res.Target,
+			change: res.Changed,
+		}
+	}
+	results := make([]domain.ReceiptResult, len(stagedList))
+	for i, st := range stagedList {
+		rsm := st.rsm
+		if st.change {
+			seq := m.log.AllocateSeq()
+			if err := rsm.AttachSeq(seq); err != nil {
+				return nil, err
+			}
+			if m.receipts[st.msgID] == nil {
+				m.receipts[st.msgID] = map[string]*domain.ReceiptSM{}
+			}
+			cp := rsm
+			m.receipts[st.msgID][st.by] = &cp
+			m.events = append(m.events, domain.BoardEvent{
+				Seq:         seq,
+				EventKind:   domain.BoardEventReceipt,
+				MsgID:       st.msgID,
+				By:          st.by,
+				TargetAgent: st.target,
+				CreatedAt:   now.Format(time.RFC3339Nano),
+			})
+		}
+		results[i] = domain.ReceiptResult{
+			Receipt:    rsm.Receipt(),
+			Idempotent: !st.change,
+		}
+	}
+	return results, nil
+}
+
 func (m *memBoardStore) PollBoard(ctx context.Context, input domain.PollInput) (domain.PollResult, error) {
 	m.hookMu.Lock()
 	onPoll := m.onPoll
@@ -1887,4 +1983,119 @@ func TestBoardUnavailableWhenBoardStoreNil(t *testing.T) {
 	if resp.OK || resp.Code != CodeUnavailable || resp.Exit != 4 {
 		t.Fatalf("expected E_DAEMON_UNAVAILABLE exit 4 when BoardStore is nil, got %+v", resp)
 	}
+}
+
+// Round-2 adversarial regression tests for P2-7, P2-8, P2-9, P2-10, and P3.
+func TestDaemonBoardRound2Regressions(t *testing.T) {
+	t.Run("P2-7 InitialScan bounded by wait timeout", func(t *testing.T) {
+		ms := newMemBoardStore()
+		ms.setOnPoll(func(ctx context.Context, input domain.PollInput, next func(context.Context, domain.PollInput) (domain.PollResult, error)) (domain.PollResult, error) {
+			<-ctx.Done()
+			return domain.PollResult{}, ctx.Err()
+		})
+		s := NewServer(testPaths(t))
+		s.BoardStore = ms
+		start := time.Now()
+		resp := s.handleBoardWait(context.Background(), ms, map[string]any{
+			"agent":      "agent-a",
+			"timeout_ms": 60,
+		})
+		elapsed := time.Since(start)
+		if resp.OK || resp.Code != domain.CodeMsgWaitTimeout || resp.Exit != 3 {
+			t.Fatalf("slow InitialScan resp=%+v, want U_MSG_WAIT_TIMEOUT exit 3", resp)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("InitialScan wait exceeded timeout: %v", elapsed)
+		}
+	})
+
+	t.Run("P2-8 commit reset, subscribe, and unsubscribe notify boardNotifier", func(t *testing.T) {
+		ms := newMemBoardStore()
+		s := NewServer(testPaths(t))
+		s.BoardStore = ms
+		_, _ = ms.PostMessage(context.Background(), domain.PostInput{From: "a", To: "b", Body: "hi"})
+
+		ch := s.boardNotifier.Current()
+		if resp := s.handleBoardCommit(context.Background(), ms, map[string]any{"agent": "b", "seq": 0, "reset": true}); !resp.OK {
+			t.Fatalf("reset commit failed: %+v", resp)
+		}
+		select {
+		case <-ch:
+		default:
+			t.Fatal("reset commit did not notify boardNotifier")
+		}
+
+		ch = s.boardNotifier.Current()
+		if resp := s.handleBoardSubscribe(context.Background(), ms, map[string]any{"agent": "b", "projects": []string{"aira"}}); !resp.OK {
+			t.Fatalf("subscribe failed: %+v", resp)
+		}
+		select {
+		case <-ch:
+		default:
+			t.Fatal("subscribe did not notify boardNotifier")
+		}
+
+		ch = s.boardNotifier.Current()
+		if resp := s.handleBoardUnsubscribe(context.Background(), ms, map[string]any{"agent": "b"}); !resp.OK {
+			t.Fatalf("unsubscribe failed: %+v", resp)
+		}
+		select {
+		case <-ch:
+		default:
+			t.Fatal("unsubscribe did not notify boardNotifier")
+		}
+	})
+
+	t.Run("P2-9 daemon receipt batch is atomic", func(t *testing.T) {
+		ms := newMemBoardStore()
+		s := NewServer(testPaths(t))
+		s.BoardStore = ms
+		m1, _ := ms.PostMessage(context.Background(), domain.PostInput{From: "a", To: "b", Body: "ok"})
+		m2, _ := ms.PostMessage(context.Background(), domain.PostInput{From: "a", To: "c", Body: "other"})
+		resp := s.handleBoardReceipt(context.Background(), ms, map[string]any{
+			"items": []domain.ReceiptInput{
+				{MsgID: m1.Message.ID, By: "b", State: domain.ReceiptStateAcked},
+				{MsgID: m2.Message.ID, By: "b", State: domain.ReceiptStateAcked},
+			},
+		})
+		if resp.OK || resp.Code != domain.CodeMsgNotRecipient {
+			t.Fatalf("atomic batch resp=%+v, want E_MSG_NOT_RECIPIENT", resp)
+		}
+		got, _ := ms.GetMessage(context.Background(), m1.Message.ID, true)
+		if len(got.ReceiptItems) != 0 {
+			t.Fatalf("partial receipt committed on %s: %+v", m1.Message.ID, got.ReceiptItems)
+		}
+	})
+
+	t.Run("P2-10 nested subscribe filters preserve true defaults", func(t *testing.T) {
+		ms := newMemBoardStore()
+		s := NewServer(testPaths(t))
+		s.BoardStore = ms
+		resp := s.handleBoardSubscribe(context.Background(), ms, map[string]any{
+			"agent": "b",
+			"filters": map[string]any{
+				"projects": []string{"aira"},
+			},
+		})
+		if !resp.OK {
+			t.Fatalf("nested subscribe failed: %+v", resp)
+		}
+		rec := resp.Data.(domain.SubscriptionRecord)
+		if !rec.Filters.IncludeDirect || !rec.Filters.IncludeReceipts {
+			t.Fatalf("nested subscribe zeroed defaults: %+v", rec.Filters)
+		}
+	})
+
+	t.Run("P3 wait timeout_ms overflow refused", func(t *testing.T) {
+		ms := newMemBoardStore()
+		s := NewServer(testPaths(t))
+		s.BoardStore = ms
+		resp := s.handleBoardWait(context.Background(), ms, map[string]any{
+			"agent":      "b",
+			"timeout_ms": int64(1 << 60),
+		})
+		if resp.OK || resp.Code != domain.CodeMsgInvalid || resp.Exit != 2 {
+			t.Fatalf("overflow wait resp=%+v, want E_MSG_INVALID exit 2", resp)
+		}
+	})
 }

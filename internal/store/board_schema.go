@@ -51,6 +51,8 @@ func boardSchemaDDL() []string {
             msg_id          TEXT NOT NULL,
             created_at      TEXT NOT NULL
         )`,
+		`CREATE INDEX IF NOT EXISTS idx_board_idempotency_msg_id
+            ON board_idempotency (msg_id)`,
 		`CREATE TABLE IF NOT EXISTS board_receipts (
             msg_id     TEXT NOT NULL,
             by_agent   TEXT NOT NULL,
@@ -82,6 +84,8 @@ func boardSchemaDDL() []string {
             target_agent TEXT NOT NULL DEFAULT '',
             created_at   TEXT NOT NULL
         )`,
+		`CREATE INDEX IF NOT EXISTS idx_board_events_msg_id
+            ON board_events (msg_id)`,
 	}
 }
 

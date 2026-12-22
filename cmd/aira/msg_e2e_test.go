@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -789,4 +790,133 @@ func TestBoardE2E_MCPAiraMsgRoundTrip(t *testing.T) {
 
 func int64Str(v int64) string {
 	return strconv.FormatInt(v, 10)
+}
+
+// Round-2 E2E regressions against real daemon + real SQLite:
+//   - P2-15: ReceiptSM guard precedence (closed/not-recipient wins over nack empty reason).
+//   - P2-11: Stale hook watermark > head seq on fresh DB resets and nudges immediately.
+//   - P2-16: Read-only MCP aira_msg (poll + peek:true + wait_ms) runs asynchronously and
+//     never blocks pipelined JSON-RPC ping.
+func TestBoardE2E_Round2Regressions(t *testing.T) {
+	t.Run("P2-15 ReceiptSM guard precedence preserved end-to-end", func(t *testing.T) {
+		setupRealBoardDaemon(t)
+		p, exit := runMsgCLIJSON(t, "post", "guard order", "--as", "agent-a", "--to", "agent-b")
+		if exit != 0 || !p.OK {
+			t.Fatalf("post exit=%d resp=%+v", exit, p)
+		}
+		msgID := decodeRespData[domain.PostResult](t, p).Message.ID
+
+		// Non-recipient calling `nack` without `--reason` must get E_MSG_NOT_RECIPIENT (Guard 3 before Guard 4).
+		rNotRecip, exit := runMsgCLIJSON(t, "nack", msgID, "--as", "agent-c")
+		if exit != 2 || rNotRecip.Code != domain.CodeMsgNotRecipient {
+			t.Fatalf("non-recipient nack exit=%d resp=%+v, want E_MSG_NOT_RECIPIENT", exit, rNotRecip)
+		}
+
+		// Close the message, then addressed recipient calling `nack` without `--reason` must get E_MSG_CLOSED (Guard 1 before Guard 4).
+		if cResp, cExit := runMsgCLIJSON(t, "close", msgID, "--as", "agent-a"); cExit != 0 || !cResp.OK {
+			t.Fatalf("close exit=%d resp=%+v", cExit, cResp)
+		}
+		rClosed, exit := runMsgCLIJSON(t, "nack", msgID, "--as", "agent-b")
+		if exit != 1 || rClosed.Code != domain.CodeMsgClosed {
+			t.Fatalf("closed nack exit=%d resp=%+v, want exit=1 E_MSG_CLOSED", exit, rClosed)
+		}
+	})
+
+	t.Run("P2-11 stale watermark resets automatically against real fresh DB", func(t *testing.T) {
+		setupRealBoardDaemon(t)
+		wmDir := t.TempDir()
+		wmPath := hookWatermarkPath(wmDir, "agent-fresh")
+		// Simulate stale watermark from a previous DB that had reached seq 500.
+		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: "agent-fresh", LastNudgedSeq: 500}); err != nil {
+			t.Fatal(err)
+		}
+		// Fresh DB only has 1 message at seq 1 (<20 items!).
+		if p, exit := runMsgCLIJSON(t, "post", "hello fresh db", "--as", "agent-a", "--to", "agent-fresh"); exit != 0 || !p.OK {
+			t.Fatalf("post exit=%d resp=%+v", exit, p)
+		}
+		var out, errBuf bytes.Buffer
+		exit := runWithInput([]string{"msg", "hook-check", "--harness", "claude", "--as", "agent-fresh", "--watermark-dir", wmDir}, &out, &errBuf, nonTTYReader{strings.NewReader(`{}`)})
+		if exit != 0 || !strings.Contains(out.String(), "MSG-1") {
+			t.Fatalf("stale watermark hook-check exit=%d out=%q err=%q, want nudge for MSG-1", exit, out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("P2-16 read-only MCP aira_msg poll+peek+wait_ms does not block pipelined ping", func(t *testing.T) {
+		setupRealBoardDaemon(t)
+		t.Chdir(t.TempDir())
+
+		// Pipeline a 3s waiting read-only peek poll followed immediately by a ping.
+		// Ping MUST return well before the 3s wait finishes!
+		req1 := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_msg","arguments":{"operation":"poll","agent":"mcp-waiter","peek":true,"wait_ms":3000}}}`
+		req2 := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		var outBuf safeBuffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runMCPWithDispatcher(ctx, pr, &outBuf, bytes.NewBuffer(nil), nil)
+		}()
+
+		start := time.Now()
+		_, _ = pw.WriteString(req1 + "\n" + req2 + "\n")
+
+		// Wait up to 1s for ping response (id:2) while id:1 is still waiting for 3s!
+		deadline := time.Now().Add(time.Second)
+		gotPing := false
+		for time.Now().Before(deadline) {
+			if strings.Contains(outBuf.String(), `"id":2`) {
+				gotPing = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !gotPing {
+			t.Fatalf("pipelined ping blocked behind waiting aira_msg poll (elapsed=%v, out=%q)", time.Since(start), outBuf.String())
+		}
+		if strings.Contains(outBuf.String(), `"id":1`) {
+			t.Fatalf("expected ping (id:2) to arrive before 3s wait (id:1): %q", outBuf.String())
+		}
+		// Wake the waiting poll by posting a message to mcp-waiter, then close stdin.
+		if p, exit := runMsgCLIJSON(t, "post", "wake mcp", "--as", "agent-a", "--to", "mcp-waiter"); exit != 0 || !p.OK {
+			t.Fatalf("wake post exit=%d resp=%+v", exit, p)
+		}
+		_ = pw.Close()
+		select {
+		case exit := <-done:
+			if exit != 0 {
+				t.Fatalf("MCP server exit=%d out=%q", exit, outBuf.String())
+			}
+		case <-testdeadline.After(5 * time.Second):
+			t.Fatal("MCP server did not exit after wake + EOF")
+		}
+		if !strings.Contains(outBuf.String(), "wake mcp") {
+			t.Fatalf("waiting MCP poll did not receive wake message: %q", outBuf.String())
+		}
+	})
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

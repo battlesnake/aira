@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -638,6 +639,9 @@ func (in PostInput) Normalised() (PostInput, error) {
 	if in.TTLSeconds < 0 {
 		return PostInput{}, newBoardError(CodeMsgInvalid, "ttl_seconds must be non-negative")
 	}
+	if in.TTLSeconds > math.MaxInt64/int64(time.Second) {
+		return PostInput{}, newBoardError(CodeMsgInvalid, "ttl_seconds %d overflows duration", in.TTLSeconds)
+	}
 	in.ExpiresAt = strings.TrimSpace(in.ExpiresAt)
 	if in.TTLSeconds > 0 && in.ExpiresAt != "" {
 		return PostInput{}, newBoardError(CodeMsgInvalid, "specify at most one of ttl_seconds or expires_at")
@@ -770,6 +774,12 @@ func (in PollInput) Validate() error {
 	}
 	if in.Peek && in.AutoCommit {
 		return newBoardError(CodeMsgInvalid, "poll --peek and --auto-commit are mutually exclusive")
+	}
+	if in.Peek && in.CommitSeq != nil {
+		return newBoardError(CodeMsgInvalid, "poll --peek and --commit are mutually exclusive")
+	}
+	if in.AutoCommit && (in.Filters != nil || strings.TrimSpace(in.ReceiptsFor) != "" || in.Since != nil) {
+		return newBoardError(CodeMsgInvalid, "poll --auto-commit cannot be combined with ad-hoc filters, --receipts-for, or explicit --since")
 	}
 	if in.Limit < 0 || in.Limit > MaxMsgPollLimit {
 		return newBoardError(CodeMsgInvalid, "poll --limit %d is out of range; allowed: 1..%d", in.Limit, MaxMsgPollLimit)
@@ -952,6 +962,7 @@ type TicketThreadSummary struct {
 type BoardStore interface {
 	PostMessage(ctx context.Context, input PostInput) (PostResult, error)
 	RecordReceipt(ctx context.Context, input ReceiptInput) (ReceiptResult, error)
+	RecordReceiptBatch(ctx context.Context, items []ReceiptInput) ([]ReceiptResult, error)
 	PollBoard(ctx context.Context, input PollInput) (PollResult, error)
 	CommitCursor(ctx context.Context, input CommitCursorInput) (CommitCursorResult, error)
 	Subscribe(ctx context.Context, input SubscribeInput) (SubscriptionRecord, error)

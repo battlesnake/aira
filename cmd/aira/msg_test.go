@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -269,10 +270,22 @@ func TestMsgCLISubverbs(t *testing.T) {
 				}
 				return core.Response{OK: true, Code: "OK", Data: map[string]any{"results": results}}
 			}
+			msgID := fmt.Sprint(req.Args["msg_id"])
+			by := fmt.Sprint(req.Args["by"])
+			state := domain.ReceiptState(fmt.Sprint(req.Args["state"]))
+			reason, _ := req.Args["reason"].(string)
+			parent, _ := domain.NewMessageSM(msgID, "agent-a", "", nil)
+			rsm, _ := domain.NewReceiptSM(msgID, by)
+			evKind, _ := domain.ReceiptEventKindFromState(state)
+			if _, trErr := rsm.Transition(&parent, domain.ReceiptEvent{
+				Kind: evKind, By: by, Reason: reason, Now: time.Now().UTC(),
+			}); trErr != nil {
+				return boardErrorResponse(trErr)
+			}
 			return core.Response{OK: true, Code: "OK", Data: domain.ReceiptResult{
 				Receipt: domain.Receipt{
-					MsgID: fmt.Sprint(req.Args["msg_id"]), Seq: 2,
-					By: fmt.Sprint(req.Args["by"]), State: domain.ReceiptState(fmt.Sprint(req.Args["state"])),
+					MsgID: msgID, Seq: 2,
+					By: by, State: state, Reason: reason,
 				},
 			}}
 		case core.VerbMsgPoll:
@@ -911,6 +924,226 @@ func TestShowTicketBoardMessagesBadgeAndFlag(t *testing.T) {
 		raw, _ := json.Marshal(resp.Data)
 		if strings.Contains(string(raw), `"messages"`) {
 			t.Fatalf("expected graceful omit, got %s", raw)
+		}
+	})
+}
+
+// Round-2 adversarial regression tests for P1-5, P2-6, P2-7, P2-12, P2-13, P2-14.
+func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
+	t.Run("P1-5 RequestOutcomeUnknownError fails closed on --auto-commit", func(t *testing.T) {
+		var calls int
+		var out, errBuf bytes.Buffer
+		exit := runMsgWaitLoop(
+			context.Background(),
+			domain.PollInput{Agent: "agent-b", AutoCommit: true},
+			5*time.Second,
+			true,
+			&out,
+			&errBuf,
+			nil,
+			msgWaitDeps{
+				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+					calls++
+					return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
+				},
+				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+			},
+		)
+		if exit != 3 || calls != 1 || !strings.Contains(out.String(), "U_DAEMON_OUTCOME_UNKNOWN") {
+			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 U_DAEMON_OUTCOME_UNKNOWN", exit, calls, out.String())
+		}
+	})
+
+	t.Run("P2-6 WaitClientSM clears CommitSeq after daemon EOF before reconnect", func(t *testing.T) {
+		commitSeq := int64(4)
+		var seenCommits []bool
+		var out, errBuf bytes.Buffer
+		exit := runMsgWaitLoop(
+			context.Background(),
+			domain.PollInput{Agent: "agent-b", CommitSeq: &commitSeq},
+			5*time.Second,
+			true,
+			&out,
+			&errBuf,
+			nil,
+			msgWaitDeps{
+				exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
+					_, hasCommit := frame.Request.Args["commit_seq"]
+					seenCommits = append(seenCommits, hasCommit)
+					if len(seenCommits) == 1 {
+						raw, _ := json.Marshal(msgWaitWireResult{
+							PollResult: domain.PollResult{Cursor: 4, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}},
+							EOF:        true,
+						})
+						return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+					}
+					raw, _ := json.Marshal(msgWaitWireResult{
+						PollResult: domain.PollResult{
+							Cursor: 5,
+							Inbox:  []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "hi"}},
+						},
+					})
+					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+				},
+				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+			},
+		)
+		if exit != 0 || len(seenCommits) != 2 || !seenCommits[0] || seenCommits[1] {
+			t.Fatalf("exit=%d seenCommits=%v, want exit=0 [true, false]", exit, seenCommits)
+		}
+	})
+
+	t.Run("P2-7 WaitClientSM fails fast on E_DAEMON_BUSY (exit 4, no retry)", func(t *testing.T) {
+		var calls int
+		var out, errBuf bytes.Buffer
+		exit := runMsgWaitLoop(
+			context.Background(),
+			domain.PollInput{Agent: "agent-b"},
+			5*time.Second,
+			true,
+			&out,
+			&errBuf,
+			nil,
+			msgWaitDeps{
+				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+					calls++
+					return daemon.ResponseFrame{OK: false, Code: daemon.CodeBusy, Error: "E_DAEMON_BUSY: full", Exit: 4}, nil
+				},
+				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+			},
+		)
+		if exit != 4 || calls != 1 || !strings.Contains(out.String(), daemon.CodeBusy) {
+			t.Fatalf("exit=%d calls=%d out=%q, want exit=4 calls=1 E_DAEMON_BUSY", exit, calls, out.String())
+		}
+	})
+
+	t.Run("P2-12 hook-check paginates via res.Cursor past >=20 close/redact updates", func(t *testing.T) {
+		wmDir := t.TempDir()
+		wmPath := hookWatermarkPath(wmDir, "agent-b")
+		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: "agent-b", LastNudgedSeq: 20}); err != nil {
+			t.Fatal(err)
+		}
+		var sinceHistory []int64
+		deps := hookCheckDeps{
+			getenv:     func(string) string { return "" },
+			socketPath: func() (string, error) { return "/tmp/fake.sock", nil },
+			statSocket: func(string) error { return nil },
+			discoverWT: func(context.Context, string) string { return "" },
+			now:        time.Now,
+			stdinIsTTY: func(io.Reader) bool { return true },
+			exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
+				var since int64
+				if raw, ok := frame.Request.Args["since"]; ok && raw != nil {
+					since = int64(raw.(float64))
+				}
+				sinceHistory = append(sinceHistory, since)
+				if len(sinceHistory) == 1 {
+					// First page: 20 older closed/redacted messages with creation seq <= 20, HasMore=true, Cursor=40.
+					inbox := make([]domain.Message, 20)
+					for i := range inbox {
+						inbox[i] = domain.Message{ID: fmt.Sprintf("MSG-%d", i+1), Seq: int64(i + 1), From: "a", Body: "old"}
+					}
+					raw, _ := json.Marshal(domain.PollResult{Cursor: 40, NextSeq: 41, HasMore: true, Inbox: inbox, Receipts: []domain.Receipt{}})
+					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+				}
+				// Second page starting at Cursor=40 returns new message at seq 41!
+				raw, _ := json.Marshal(domain.PollResult{
+					Cursor: 41, NextSeq: 41, HasMore: false,
+					Inbox:    []domain.Message{{ID: "MSG-41", Seq: 41, From: "a", Kind: domain.MessageKindRequest, Body: "fresh after closes"}},
+					Receipts: []domain.Receipt{},
+				})
+				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-b", "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
+		if code != 0 || !strings.Contains(out.String(), "MSG-41") {
+			t.Fatalf("code=%d out=%q sinceHistory=%v, want nudge containing MSG-41", code, out.String(), sinceHistory)
+		}
+	})
+
+	t.Run("P2-13 concurrent hook-check flock emits at most one nudge", func(t *testing.T) {
+		wmDir := t.TempDir()
+		gate := make(chan struct{})
+		deps := hookCheckDeps{
+			getenv:     func(string) string { return "" },
+			socketPath: func() (string, error) { return "/tmp/fake.sock", nil },
+			statSocket: func(string) error { return nil },
+			discoverWT: func(context.Context, string) string { return "" },
+			now:        time.Now,
+			stdinIsTTY: func(io.Reader) bool { return true },
+			exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+				<-gate
+				raw, _ := json.Marshal(domain.PollResult{
+					Cursor: 5, NextSeq: 5,
+					Inbox:    []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "once"}},
+					Receipts: []domain.Receipt{},
+				})
+				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+			},
+		}
+		var wg sync.WaitGroup
+		nudges := make(chan string, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var out, errBuf bytes.Buffer
+				_ = runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-race", "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
+				if strings.TrimSpace(out.String()) != "" {
+					nudges <- out.String()
+				}
+			}()
+		}
+		time.Sleep(25 * time.Millisecond)
+		close(gate)
+		wg.Wait()
+		close(nudges)
+		count := 0
+		for range nudges {
+			count++
+		}
+		if count != 1 {
+			t.Fatalf("concurrent hook-check emitted %d nudges, want exactly 1", count)
+		}
+	})
+
+	t.Run("P2-14 hook-check bounds blocking stdin by timeout and skips discoverWT when --as is set", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pw.Close()
+		defer pr.Close()
+
+		var discovered int
+		deps := hookCheckDeps{
+			getenv:     func(string) string { return "" },
+			socketPath: func() (string, error) { return "/tmp/fake.sock", nil },
+			statSocket: func(string) error { return nil },
+			discoverWT: func(context.Context, string) string { discovered++; return "wt" },
+			now:        time.Now,
+			stdinIsTTY: func(io.Reader) bool { return false },
+			exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+				raw, _ := json.Marshal(domain.PollResult{Cursor: 0, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}})
+				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+			},
+		}
+		start := time.Now()
+		var out, errBuf bytes.Buffer
+		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-fast", "--timeout", "40ms", "--watermark-dir", t.TempDir()}, pr, &out, &errBuf, deps)
+		elapsed := time.Since(start)
+		if code != 0 || out.Len() != 0 {
+			t.Fatalf("blocking stdin code=%d out=%q", code, out.String())
+		}
+		if elapsed > time.Second {
+			t.Fatalf("blocking stdin exceeded hook timeout: %v", elapsed)
+		}
+
+		// With fast stdin and explicit --as, discoverWT must never be called.
+		code = runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-fast", "--watermark-dir", t.TempDir()}, nonTTYReader{strings.NewReader(`{}`)}, &out, &errBuf, deps)
+		if code != 0 || discovered != 0 {
+			t.Fatalf("code=%d discovered=%d, want 0 git worktree lookups when --as is set", code, discovered)
 		}
 	})
 }

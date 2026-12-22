@@ -324,10 +324,15 @@ func (sm *MessageSM) transitionRedact(ev MessageEvent) (MessageTransitionResult,
 	if err := RequireBoardAgent(by); err != nil {
 		return MessageTransitionResult{}, err
 	}
+	if sm.expiresAt != nil && ev.Now.IsZero() {
+		return MessageTransitionResult{}, newBoardError(CodeMsgInvalid, "redact requires non-zero timestamp for message with expires_at")
+	}
 	eff := sm.Resolve(ev.Now)
 	switch eff {
 	case MessageStateOpen, MessageStateClosed, MessageStateExpired:
 		sm.state = MessageStateRedacted
+		sm.closedAt = nil
+		sm.closedBy = ""
 		return MessageTransitionResult{
 			Previous:     eff,
 			Current:      MessageStateRedacted,

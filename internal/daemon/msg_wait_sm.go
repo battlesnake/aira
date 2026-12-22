@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -353,15 +354,8 @@ func (s *Server) runBoardWait(
 		return resp
 	}
 
-	slotReleased := false
-	releaseSlot := func() {
-		if !slotReleased {
-			slotReleased = true
-			<-slots
-		}
-	}
 	defer func() {
-		releaseSlot()
+		<-slots
 		if sm.State() == WaitStateReplying {
 			_ = sm.TransitionClose()
 		} else if sm.State() != WaitStateClosed {
@@ -371,7 +365,6 @@ func (s *Server) runBoardWait(
 
 	if connCtx.Err() != nil {
 		_ = sm.TransitionPeerEOF()
-		releaseSlot()
 		resp, _ := sm.Response()
 		return resp
 	}
@@ -379,13 +372,42 @@ func (s *Server) runBoardWait(
 		return s.finishBoardTerminalDrain(connCtx, bs, sm, input)
 	}
 
+	hasDeadline := timeout > 0
+	var deadline time.Time
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+
+	pollWithDeadline := func(scanIn domain.PollInput) (domain.PollResult, error, bool) {
+		if !hasDeadline {
+			res, err := bs.PollBoard(connCtx, scanIn)
+			return res, err, false
+		}
+		scanCtx, cancel := context.WithDeadline(connCtx, deadline)
+		defer cancel()
+		res, err := bs.PollBoard(scanCtx, scanIn)
+		if err != nil && connCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return domain.PollResult{}, nil, true
+		}
+		return res, err, false
+	}
+
 	scanInput := input
 	// LOST-WAKEUP INVARIANT: capture the broadcast channel BEFORE scanning.
 	notifyCh := s.boardNotifier.Current()
-	res, err := bs.PollBoard(connCtx, scanInput)
+	res, err, timedOut := pollWithDeadline(scanInput)
+	if timedOut {
+		if _, transErr := sm.TransitionScanResult(domain.PollResult{}, nil); transErr != nil {
+			return boardStoreErrorResponse(transErr)
+		}
+		if tErr := sm.TransitionTimeout(); tErr != nil {
+			return boardStoreErrorResponse(tErr)
+		}
+		resp, _ := sm.Response()
+		return resp
+	}
 	if err != nil && connCtx.Err() != nil {
 		_ = sm.TransitionPeerEOF()
-		releaseSlot()
 		resp, _ := sm.Response()
 		return resp
 	}
@@ -401,16 +423,9 @@ func (s *Server) runBoardWait(
 	// never regress a cursor advanced during InitialScan.
 	scanInput.CommitSeq = nil
 
-	hasDeadline := timeout > 0
-	var deadline time.Time
-	if hasDeadline {
-		deadline = time.Now().Add(timeout)
-	}
-
 	for {
 		if connCtx.Err() != nil {
 			_ = sm.TransitionPeerEOF()
-			releaseSlot()
 			resp, _ := sm.Response()
 			return resp
 		}
@@ -449,7 +464,6 @@ func (s *Server) runBoardWait(
 		// On coincident wakes, prioritize peer disconnect and daemon stopping.
 		if wake == waitWakePeerEOF || connCtx.Err() != nil {
 			_ = sm.TransitionPeerEOF()
-			releaseSlot()
 			resp, _ := sm.Response()
 			return resp
 		}
@@ -469,10 +483,19 @@ func (s *Server) runBoardWait(
 		}
 		// LOST-WAKEUP INVARIANT: always capture Current() BEFORE re-scanning.
 		notifyCh = s.boardNotifier.Current()
-		res, err = bs.PollBoard(connCtx, scanInput)
+		res, err, timedOut = pollWithDeadline(scanInput)
+		if timedOut {
+			if _, transErr := sm.TransitionScanResult(domain.PollResult{}, nil); transErr != nil {
+				return boardStoreErrorResponse(transErr)
+			}
+			if tErr := sm.TransitionTimeout(); tErr != nil {
+				return boardStoreErrorResponse(tErr)
+			}
+			resp, _ := sm.Response()
+			return resp
+		}
 		if err != nil && connCtx.Err() != nil {
 			_ = sm.TransitionPeerEOF()
-			releaseSlot()
 			resp, _ := sm.Response()
 			return resp
 		}

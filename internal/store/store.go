@@ -912,6 +912,9 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return translateDBError(err)
 	}
+	if version > stateSchemaVersion {
+		return fmt.Errorf("E_SCHEMA_INVALID: state database schema version %d is newer than supported version %d", version, stateSchemaVersion)
+	}
 	if version == stateSchemaVersion {
 		return nil
 	}
@@ -919,22 +922,29 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 		if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 			return err
 		}
+		if version > stateSchemaVersion {
+			return fmt.Errorf("E_SCHEMA_INVALID: state database schema version %d is newer than supported version %d", version, stateSchemaVersion)
+		}
 		if version == stateSchemaVersion {
 			return nil
 		}
-		for _, statement := range stateSchemaDDL() {
-			if _, err := conn.ExecContext(ctx, statement); err != nil {
+		if version < 2 {
+			for _, statement := range stateSchemaDDL() {
+				if _, err := conn.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+			}
+			if err := migrateLegacyProjectCounters(ctx, conn); err != nil {
+				return err
+			}
+			if err := migrateLegacyConfineTables(ctx, conn, ownerDB); err != nil {
 				return err
 			}
 		}
-		if err := migrateLegacyProjectCounters(ctx, conn); err != nil {
-			return err
-		}
-		if err := migrateLegacyConfineTables(ctx, conn, ownerDB); err != nil {
-			return err
-		}
-		if err := migrateBoardV3(ctx, conn); err != nil {
-			return err
+		if version < 3 {
+			if err := migrateBoardV3(ctx, conn); err != nil {
+				return err
+			}
 		}
 		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, stateSchemaVersion))
 		return err

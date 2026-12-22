@@ -288,25 +288,16 @@ func BuildMsgPostRequest(in domain.PostInput) (Request, error) {
 	return Request{Verb: VerbMsgPost, Args: args}, nil
 }
 
-// BuildMsgReceiptRequest validates and builds a single `msg-receipt` daemon request.
+// BuildMsgReceiptRequest validates structural shape and builds a single
+// `msg-receipt` daemon request. Semantic guards (parent open, self-receipt,
+// recipient check, and nack/seen reason rules) are owned exclusively by
+// domain.ReceiptSM.Transition so guard precedence is never inverted.
 func BuildMsgReceiptRequest(in domain.ReceiptInput) (Request, error) {
 	in.MsgID = strings.TrimSpace(in.MsgID)
 	in.By = strings.TrimSpace(in.By)
 	in.Reason = strings.TrimSpace(in.Reason)
 	if err := in.Validate(); err != nil {
 		return Request{}, err
-	}
-	if in.State == domain.ReceiptStateNacked && in.Reason == "" {
-		return Request{}, &domain.BoardError{
-			Code:    domain.CodeMsgReasonRequired,
-			Message: "nack requires a non-empty --reason",
-		}
-	}
-	if in.State == domain.ReceiptStateSeen && in.Reason != "" {
-		return Request{}, &domain.BoardError{
-			Code:    domain.CodeMsgInvalid,
-			Message: "seen does not accept --reason",
-		}
 	}
 	args, err := structToRequestArgs(in)
 	if err != nil {
@@ -315,9 +306,9 @@ func BuildMsgReceiptRequest(in domain.ReceiptInput) (Request, error) {
 	return Request{Verb: VerbMsgReceipt, Args: args}, nil
 }
 
-// BuildMsgBatchReceiptRequest validates and builds a single or batched `msg-receipt`
-// daemon request. A 1-element slice produces a standard single-receipt request;
-// >1 elements encode `{"items": [...]}`.
+// BuildMsgBatchReceiptRequest validates structural shape and builds a single or
+// batched `msg-receipt` daemon request. A 1-element slice produces a standard
+// single-receipt request; >1 elements encode `{"items": [...]}`.
 func BuildMsgBatchReceiptRequest(items []domain.ReceiptInput) (Request, error) {
 	if len(items) == 0 {
 		return Request{}, &domain.BoardError{
@@ -335,18 +326,6 @@ func BuildMsgBatchReceiptRequest(items []domain.ReceiptInput) (Request, error) {
 		item.Reason = strings.TrimSpace(item.Reason)
 		if err := item.Validate(); err != nil {
 			return Request{}, err
-		}
-		if item.State == domain.ReceiptStateNacked && item.Reason == "" {
-			return Request{}, &domain.BoardError{
-				Code:    domain.CodeMsgReasonRequired,
-				Message: "nack requires a non-empty --reason",
-			}
-		}
-		if item.State == domain.ReceiptStateSeen && item.Reason != "" {
-			return Request{}, &domain.BoardError{
-				Code:    domain.CodeMsgInvalid,
-				Message: "seen does not accept --reason",
-			}
 		}
 		normalised[i] = item
 	}

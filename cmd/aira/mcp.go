@@ -415,6 +415,8 @@ type preparedMCPCall struct {
 	scopeDir     string
 	intelHandler intelMCPHandler
 	intelArgs    map[string]json.RawMessage
+	msgHandler   msgMCPHandler
+	msgArgs      map[string]json.RawMessage
 }
 
 func isToolsCallLine(line []byte) bool {
@@ -437,7 +439,28 @@ func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool)
 		return preparedMCPCall{}, false
 	}
 	binding, ok := s.byName[params.Name]
-	if !ok || !binding.tool.Annotations.ReadOnlyHint {
+	if !ok {
+		return preparedMCPCall{}, false
+	}
+	if binding.msgHandler != nil {
+		if !isReadOnlyMsgMCPCall(params.Arguments) {
+			return preparedMCPCall{}, false
+		}
+		schema, ok := binding.tool.InputSchema.(mcpInputSchema)
+		if !ok {
+			return preparedMCPCall{}, false
+		}
+		if err := validateMsgMCPArguments(schema, params.Arguments); err != nil {
+			return preparedMCPCall{}, false
+		}
+		return preparedMCPCall{
+			id:         requestID(request.ID),
+			respond:    hasRequestID(request.ID),
+			msgHandler: binding.msgHandler,
+			msgArgs:    params.Arguments,
+		}, true
+	}
+	if !binding.tool.Annotations.ReadOnlyHint {
 		return preparedMCPCall{}, false
 	}
 	if binding.intelHandler != nil {
@@ -469,6 +492,30 @@ func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool)
 	}, true
 }
 
+func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
+	rawOp, ok := values["operation"]
+	if !ok {
+		return false
+	}
+	var op string
+	if err := json.Unmarshal(rawOp, &op); err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "ls", "show":
+		return true
+	case "poll":
+		rawPeek, ok := values["peek"]
+		if !ok {
+			return false
+		}
+		var peek bool
+		return json.Unmarshal(rawPeek, &peek) == nil && peek
+	default:
+		return false
+	}
+}
+
 func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCall) mcpResponse {
 	if call.intelHandler != nil {
 		resp, err := call.intelHandler(ctx, call.intelArgs, call.scopeDir)
@@ -476,6 +523,27 @@ func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCal
 			return protocolResponse(call.id, -32602, err.Error(), stableArgumentData(err.Error()))
 		}
 		return intelMCPResponse(call.id, resp)
+	}
+	if call.msgHandler != nil {
+		dispatchFn := func(reqCtx context.Context, req core.Request) core.Response {
+			if s.dispatch != nil {
+				return s.dispatch(reqCtx, req, "")
+			}
+			dispatcher, closeFn, err := s.provider(reqCtx, req)
+			if err != nil {
+				code := store.ErrorCode(err)
+				return core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
+			}
+			if closeFn != nil {
+				defer closeFn()
+			}
+			return dispatcher.Do(reqCtx, req)
+		}
+		resp, err := call.msgHandler(ctx, call.msgArgs, dispatchFn)
+		if err != nil {
+			return protocolResponse(call.id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		return toolResponse(call.id, resp)
 	}
 	if s.dispatch != nil {
 		return toolResponse(call.id, s.dispatch(ctx, call.request, call.scopeDir))

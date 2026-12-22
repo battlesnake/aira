@@ -305,7 +305,7 @@ func (sm *WaitClientSM) advanceBackoff() {
 
 func isMsgWaitTransientCode(code string) bool {
 	switch code {
-	case daemon.CodeUnavailable, daemon.CodeBusy, daemon.CodeTimeout, "U_DAEMON_OUTCOME_UNKNOWN", "E_DB_BUSY":
+	case daemon.CodeUnavailable, daemon.CodeTimeout, "U_DAEMON_OUTCOME_UNKNOWN", "E_DB_BUSY":
 		return true
 	default:
 		return false
@@ -419,12 +419,16 @@ func runMsgWaitLoop(
 				if err != nil {
 					return err
 				}
-				// Lightweight version probe through exchangeOrStart ensures the daemon is running.
-				resp := disp.Dispatch(ctx, daemon.WorktreeScope{}, core.Request{Verb: "version"})
-				if !resp.OK && resp.Code == daemon.CodeUnavailable {
-					return errors.New(resp.Error)
+				probeReq, err := core.BuildMsgLsRequest(domain.ListMessagesInput{Limit: 1})
+				if err != nil {
+					return err
 				}
-				return nil
+				_, err = disp.exchangeOrStart(ctx, daemon.RequestFrame{
+					Proto:   daemon.ProtocolVersion,
+					Scope:   daemon.WorktreeScope{},
+					Request: probeReq,
+				})
+				return err
 			}
 		}
 	}
@@ -505,6 +509,15 @@ func runMsgWaitLoop(
 					continue
 				}
 				if exErr != nil {
+					if daemon.IsRequestOutcomeUnknown(exErr) && pollIn.AutoCommit {
+						unknownResp := core.Response{
+							Code:  "U_DAEMON_OUTCOME_UNKNOWN",
+							Error: "U_DAEMON_OUTCOME_UNKNOWN: daemon disconnected during --auto-commit wait; outcome unknown",
+							Exit:  codes.ExitForCode("U_DAEMON_OUTCOME_UNKNOWN"),
+						}
+						action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &unknownResp}, nowFn())
+						continue
+					}
 					if ensureFn != nil && (daemon.IsRequestNotSent(exErr) || store.ErrorCode(exErr) == daemon.CodeUnavailable) {
 						_ = ensureFn(ctx)
 					}
@@ -529,6 +542,8 @@ func runMsgWaitLoop(
 				switch {
 				case coreResp.Code == domain.CodeMsgWaitTimeout:
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventTimedOut, resp: &coreResp}, nowFn())
+				case coreResp.Code == "U_DAEMON_OUTCOME_UNKNOWN" && pollIn.AutoCommit:
+					action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &coreResp}, nowFn())
 				case isMsgWaitTransientCode(coreResp.Code):
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventTransient, resp: &coreResp}, nowFn())
 				default:
@@ -536,6 +551,10 @@ func runMsgWaitLoop(
 				}
 				continue
 			}
+
+			// Daemon acknowledged this exchange (OK or terminal-drain EOF), so any
+			// inline --commit has already been applied; never replay it on reconnect.
+			pollIn.CommitSeq = nil
 
 			wireRes, decErr := decodeMsgWaitWireResult(coreResp)
 			if decErr != nil {

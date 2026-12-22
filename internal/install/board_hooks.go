@@ -288,6 +288,7 @@ func removeBoardHooks(d installDeps, home string, dryRun bool) error {
 	if manifestErr != nil {
 		d.logf("warning: board hooks manifest %s is unreadable (%v); proceeding with safe per-harness cleanup", boardHooksManifestPath(d, home), manifestErr)
 	}
+	retained := map[string]boardHookHarnessRecord{}
 	for _, h := range allBoardHookHarnesses {
 		prev := manifest.Harnesses[h]
 		switch h {
@@ -300,20 +301,37 @@ func removeBoardHooks(d installDeps, home string, dryRun bool) error {
 				return err
 			}
 		case HarnessAgy:
-			if err := removeAgyBoardPlugin(d, home, dryRun); err != nil {
+			preserved, err := removeAgyBoardPlugin(d, home, dryRun)
+			if err != nil {
 				return err
 			}
+			if preserved && prev.Installed {
+				retained[HarnessAgy] = prev
+			}
 		case HarnessOpenCode:
-			if err := removeOpenCodeBoardPlugin(d, home, prev, dryRun); err != nil {
+			preserved, err := removeOpenCodeBoardPlugin(d, home, prev, dryRun)
+			if err != nil {
 				return err
+			}
+			if preserved && prev.Installed {
+				retained[HarnessOpenCode] = prev
 			}
 		}
 	}
 	if dryRun {
-		if _, err := d.lstat(boardHooksManifestPath(d, home)); err == nil {
-			d.logf("planned: remove board hooks manifest %s", boardHooksManifestPath(d, home))
+		if len(retained) == 0 {
+			if _, err := d.lstat(boardHooksManifestPath(d, home)); err == nil {
+				d.logf("planned: remove board hooks manifest %s", boardHooksManifestPath(d, home))
+			}
 		}
 		return nil
+	}
+	if len(retained) > 0 {
+		updated := boardHooksManifest{
+			Schema:    boardHooksManifestSchema,
+			Harnesses: retained,
+		}
+		return saveBoardHooksManifest(d, home, updated)
 	}
 	return removeBoardHooksManifest(d, home)
 }
@@ -487,15 +505,17 @@ func shellQuotePOSIX(s string) string {
 }
 
 // isManagedBoardHookCommand returns true when cmd is an AIRA-managed board
-// hook invocation for harness (either exact match to recordedCmd or a bare
-// `<executable> msg hook-check --harness <harness>` with no shell chaining).
+// hook invocation for harness. When recordedCmd is present in the manifest,
+// only an exact match is accepted so user-supplied commands with the same
+// suffix are never clobbered. Without a manifest, only an unchained invocation
+// whose executable basename is literally "aira" matches.
 func isManagedBoardHookCommand(cmd, harness, recordedCmd string) bool {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
 		return false
 	}
-	if recordedCmd != "" && trimmed == recordedCmd {
-		return true
+	if recordedCmd != "" {
+		return trimmed == strings.TrimSpace(recordedCmd)
 	}
 	suffix := " msg hook-check --harness " + harness
 	if !strings.HasSuffix(trimmed, suffix) {
@@ -505,14 +525,23 @@ func isManagedBoardHookCommand(cmd, harness, recordedCmd string) bool {
 	if prefix == "" {
 		return false
 	}
+	var execPath string
 	if strings.HasPrefix(prefix, "'") && strings.HasSuffix(prefix, "'") && len(prefix) >= 2 {
 		// Validate POSIX single-quoted token: only `'\''` may appear between quotes.
 		inner := prefix[1 : len(prefix)-1]
 		cleaned := strings.ReplaceAll(inner, `'\''`, "")
-		return !strings.Contains(cleaned, "'")
+		if strings.Contains(cleaned, "'") {
+			return false
+		}
+		execPath = strings.ReplaceAll(inner, `'\''`, "'")
+	} else {
+		// Unquoted single binary path: must contain no whitespace or shell operators.
+		if strings.ContainsAny(prefix, " \t\r\n;|&$`()<>\"'\\") {
+			return false
+		}
+		execPath = prefix
 	}
-	// Unquoted single binary path: must contain no whitespace or shell operators.
-	return !strings.ContainsAny(prefix, " \t\r\n;|&$`()<>\"'\\")
+	return filepath.Base(execPath) == "aira"
 }
 
 // checkNoSymlinkChain inspects every existing path component from root
