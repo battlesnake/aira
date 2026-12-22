@@ -17,6 +17,15 @@ import (
 func TestMCPIntelToolsRegisteredReadOnlyAndRespectScopeDir(t *testing.T) {
 	server := newMCPServer(nil)
 	wantTools := []string{"aira_inspect", "aira_docs", "aira_impact", "aira_diagnose", "aira_scout"}
+	intelCount := 0
+	for _, b := range server.byName {
+		if b.intelHandler != nil {
+			intelCount++
+		}
+	}
+	if intelCount != 5 {
+		t.Fatalf("registered %d intel MCP tools, want exactly 5", intelCount)
+	}
 	for _, name := range wantTools {
 		binding, ok := server.byName[name]
 		if !ok {
@@ -32,6 +41,27 @@ func TestMCPIntelToolsRegisteredReadOnlyAndRespectScopeDir(t *testing.T) {
 		if prop, exists := schema.Properties[scopeDirArgument]; !exists || prop.Type != "string" {
 			t.Fatalf("%s missing scope_dir schema property: %+v", name, prop)
 		}
+	}
+
+	// Verify v2 additive schema updates on aira_inspect and aira_docs.
+	inspectSchema := server.byName["aira_inspect"].tool.InputSchema.(mcpInputSchema)
+	if prop, ok := inspectSchema.Properties["targets"]; !ok || prop.Type != "array" {
+		t.Fatalf("aira_inspect missing array targets property: %+v", prop)
+	}
+	for _, req := range inspectSchema.Required {
+		if req == "target" {
+			t.Fatalf("aira_inspect must keep target optional when targets[] is supported, required=%v", inspectSchema.Required)
+		}
+	}
+	docsSchema := server.byName["aira_docs"].tool.InputSchema.(mcpInputSchema)
+	hasMap := false
+	for _, op := range docsSchema.Properties["operation"].Enum {
+		if op == "map" {
+			hasMap = true
+		}
+	}
+	if !hasMap {
+		t.Fatalf("aira_docs operation enum missing map: %v", docsSchema.Properties["operation"].Enum)
 	}
 }
 
@@ -147,5 +177,105 @@ func TestMCPIntelToolUnavailableReturnsUnevaluated(t *testing.T) {
 	}
 	if !result.IsError || result.StructuredContent.Status != intelclient.StatusUnevaluated || result.StructuredContent.Code != intelclient.CodeIntelUnavailable {
 		t.Fatalf("expected unevaluated result, got %+v", result)
+	}
+}
+
+func TestMCPIntelBatchInspectAndDocsMap(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	var mu sync.Mutex
+	var gotReqs []intelclient.Request
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		mu.Lock()
+		gotReqs = append(gotReqs, req)
+		mu.Unlock()
+		return intelclient.Response{
+			ProtocolVersion: intelclient.ProtocolVersion,
+			RequestID:       req.RequestID,
+			OK:              true,
+			Status:          intelclient.StatusOK,
+			IndexState:      &intelclient.IndexState{Complete: true, Status: intelclient.IndexStatusReady},
+			ElapsedMS:       2,
+		}
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	server := newMCPServer(nil)
+	callOne := func(msg string) mcpResponse {
+		t.Helper()
+		var out bytes.Buffer
+		if err := server.Serve(context.Background(), strings.NewReader(msg+"\n"), &out, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		var resp mcpResponse
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %q: %v", out.String(), err)
+		}
+		return resp
+	}
+
+	// Empty target and empty targets rejected with E_ARGUMENT_INVALID.
+	resp := callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"outline","scope_dir":%q}}}`, repo))
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "E_ARGUMENT_INVALID") {
+		t.Fatalf("expected E_ARGUMENT_INVALID when target and targets omitted, got %+v", resp)
+	}
+
+	// Empty item inside targets[] rejected.
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"outline","targets":["a.go",""],"scope_dir":%q}}}`, repo))
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "E_ARGUMENT_INVALID") {
+		t.Fatalf("expected E_ARGUMENT_INVALID for blank item in targets, got %+v", resp)
+	}
+
+	// More than 16 targets rejected with E_ARGUMENT_INVALID.
+	tooMany := make([]string, intelclient.MaxInspectBatch+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("f%d.go", i)
+	}
+	tooManyJSON, _ := json.Marshal(tooMany)
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"outline","targets":%s,"scope_dir":%q}}}`, tooManyJSON, repo))
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "E_ARGUMENT_INVALID") {
+		t.Fatalf("expected E_ARGUMENT_INVALID for >16 targets, got %+v", resp)
+	}
+
+	// Exactly 16 targets succeeds.
+	exactMaxJSON, _ := json.Marshal(tooMany[:intelclient.MaxInspectBatch])
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"outline","targets":%s,"scope_dir":%q}}}`, exactMaxJSON, repo))
+	if resp.Error != nil {
+		t.Fatalf("expected 16 targets to succeed, got error %+v", resp.Error)
+	}
+
+	// Valid batch targets[] without target succeeds and forwards exact wire JSON.
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"target","targets":["cmd/aira/intel.go","cmd/aira/mcp_intel.go"],"scope_dir":%q}}}`, repo))
+	if resp.Error != nil {
+		t.Fatalf("batch inspect error: %+v", resp.Error)
+	}
+
+	// aira_docs with operation "map" succeeds.
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aira_docs","arguments":{"operation":"map","scope_dir":%q}}}`, repo))
+	if resp.Error != nil {
+		t.Fatalf("docs map error: %+v", resp.Error)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotReqs) != 3 {
+		t.Fatalf("got %d requests, want 3", len(gotReqs))
+	}
+	var p intelclient.InspectParams
+	if err := json.Unmarshal(gotReqs[1].Params, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Target != "" || len(p.Targets) != 2 || p.Targets[0] != "cmd/aira/intel.go" || p.Targets[1] != "cmd/aira/mcp_intel.go" {
+		t.Fatalf("unexpected batch InspectParams: %+v", p)
+	}
+	var dp intelclient.DocsParams
+	if err := json.Unmarshal(gotReqs[2].Params, &dp); err != nil {
+		t.Fatal(err)
+	}
+	if dp.Operation != "map" {
+		t.Fatalf("unexpected DocsParams: %+v", dp)
 	}
 }

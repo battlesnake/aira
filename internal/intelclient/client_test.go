@@ -305,3 +305,70 @@ func TestResolveRepoScopeForLinkedWorktree(t *testing.T) {
 		t.Fatalf("target worktree = %q, want %q", gotWT2, wtResolved)
 	}
 }
+
+func TestClientV2WireParamsAndTools(t *testing.T) {
+	sock := shortSocketPath(t)
+	var mu sync.Mutex
+	var got []Request
+	startFakeIntelServer(t, sock, func(req Request) Response {
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		return Response{
+			ProtocolVersion: ProtocolVersion,
+			RequestID:       req.RequestID,
+			OK:              true,
+			Status:          StatusOK,
+			ElapsedMS:       1,
+		}
+	})
+
+	client := &Client{SocketPath: sock, Timeout: 5 * time.Second}
+	scope := RepoScope{RepoCommonDir: "/repo/.git", WorktreeDir: "/repo"}
+
+	batchSize := uint32(32)
+	sinceHours := uint64(168)
+	if resp := client.Inspect(context.Background(), scope, InspectParams{
+		Targets:   []string{"a.go", "b.go"},
+		Operation: "outline",
+	}); !resp.OK {
+		t.Fatalf("batch inspect failed: %+v", resp)
+	}
+	if resp := client.Docs(context.Background(), scope, DocsParams{Operation: "map"}); !resp.OK {
+		t.Fatalf("docs map failed: %+v", resp)
+	}
+	if resp := client.Embed(context.Background(), scope, EmbedParams{
+		Scope:     "all",
+		Force:     true,
+		BatchSize: &batchSize,
+	}); !resp.OK {
+		t.Fatalf("embed failed: %+v", resp)
+	}
+	if resp := client.Metrics(context.Background(), scope, MetricsParams{SinceHours: &sinceHours}); !resp.OK {
+		t.Fatalf("metrics failed: %+v", resp)
+	}
+	if resp := client.Doctor(context.Background(), scope); !resp.OK {
+		t.Fatalf("doctor failed: %+v", resp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 5 {
+		t.Fatalf("captured %d requests, want 5", len(got))
+	}
+	if got[0].Tool != ToolInspect || !strings.Contains(string(got[0].Params), `"targets":["a.go","b.go"]`) || strings.Contains(string(got[0].Params), `"target":`) {
+		t.Fatalf("inspect batch wire = %s %s", got[0].Tool, string(got[0].Params))
+	}
+	if got[1].Tool != ToolDocs || !strings.Contains(string(got[1].Params), `"operation":"map"`) {
+		t.Fatalf("docs map wire = %s %s", got[1].Tool, string(got[1].Params))
+	}
+	if got[2].Tool != ToolEmbed || !strings.Contains(string(got[2].Params), `"scope":"all"`) || !strings.Contains(string(got[2].Params), `"force":true`) || !strings.Contains(string(got[2].Params), `"batch_size":32`) {
+		t.Fatalf("embed wire = %s %s", got[2].Tool, string(got[2].Params))
+	}
+	if got[3].Tool != ToolMetrics || !strings.Contains(string(got[3].Params), `"since_hours":168`) {
+		t.Fatalf("metrics wire = %s %s", got[3].Tool, string(got[3].Params))
+	}
+	if got[4].Tool != ToolDoctor || string(got[4].Params) != "{}" {
+		t.Fatalf("doctor wire = %s %s", got[4].Tool, string(got[4].Params))
+	}
+}

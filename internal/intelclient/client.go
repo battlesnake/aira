@@ -468,6 +468,18 @@ func (c *Client) Index(ctx context.Context, scope RepoScope, params SyncParams) 
 	return c.CallTool(ctx, scope, ToolIndex, params, nil)
 }
 
+func (c *Client) Embed(ctx context.Context, scope RepoScope, params EmbedParams) Response {
+	return c.CallTool(ctx, scope, ToolEmbed, params, nil)
+}
+
+func (c *Client) Metrics(ctx context.Context, scope RepoScope, params MetricsParams) Response {
+	return c.CallTool(ctx, scope, ToolMetrics, params, nil)
+}
+
+func (c *Client) Doctor(ctx context.Context, scope RepoScope) Response {
+	return c.CallTool(ctx, scope, ToolDoctor, DoctorParams{}, nil)
+}
+
 func (c *Client) Inspect(ctx context.Context, scope RepoScope, params InspectParams) Response {
 	return c.CallTool(ctx, scope, ToolInspect, params, params.BudgetTokens)
 }

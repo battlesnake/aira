@@ -128,4 +128,23 @@ func TestGuideTopicSectionsCarryRuntimeFormattedText(t *testing.T) {
 			t.Errorf("topic %s carries an unformatted verb", topic.Name)
 		}
 	}
+
+	intel, ok := GuideTopicSection(guide, "intel")
+	if !ok {
+		t.Fatal("no intel topic")
+	}
+	for _, want := range []string{
+		"targets[]",
+		"--targets",
+		"index_hint|map",
+		"--op map",
+		"aira intel embed",
+		"aira intel metrics",
+		"aira intel doctor",
+		"aira-intel gpu-cmd",
+	} {
+		if !strings.Contains(intel, want) {
+			t.Errorf("intel topic lacks %q", want)
+		}
+	}
 }
