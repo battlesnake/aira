@@ -3140,7 +3140,17 @@ func (s *Store) withImmediate(ctx context.Context, fn func(*sql.Conn) error) err
 	if s.beforeCommit != nil {
 		s.beforeCommit()
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	// Check cancellation BEFORE entering COMMIT so an expired caller rolls back
+	// cleanly; once COMMIT starts, run it with context.Background() so SQLite
+	// never commits a transaction while returning a spurious DeadlineExceeded.
+	if err := ctx.Err(); err != nil {
+		if rollbackErr := rollbackConn(conn); rollbackErr != nil {
+			discardConn(conn)
+			return translateDBError(fmt.Errorf("%w; rollback failed: %v", err, rollbackErr))
+		}
+		return translateDBError(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		if rollbackErr := rollbackConn(conn); rollbackErr != nil {
 			discardConn(conn)
 			return translateDBError(fmt.Errorf("%w; rollback failed: %v", err, rollbackErr))

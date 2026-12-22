@@ -728,7 +728,8 @@ type ReceiptInput struct {
 	Reason string       `json:"reason,omitempty"`
 }
 
-// Validate checks basic shape of ReceiptInput before SM guards run.
+// Validate checks structural identity/state shape of ReceiptInput before
+// ReceiptSM.Transition evaluates Guards 1->2->3->4 in strict frozen order.
 func (in ReceiptInput) Validate() error {
 	if err := ValidateMessageID(strings.TrimSpace(in.MsgID)); err != nil {
 		return err
@@ -736,10 +737,7 @@ func (in ReceiptInput) Validate() error {
 	if err := RequireBoardAgent(in.By); err != nil {
 		return err
 	}
-	if err := ValidateReceiptState(in.State); err != nil {
-		return err
-	}
-	return ValidateMessageReason(strings.TrimSpace(in.Reason))
+	return ValidateReceiptState(in.State)
 }
 
 // ReceiptResult is returned by BoardStore.RecordReceipt.

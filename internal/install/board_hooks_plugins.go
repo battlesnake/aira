@@ -389,7 +389,31 @@ func renderOpenCodePlugin(executable string) ([]byte, error) {
 }
 
 func isManagedOpenCodeBytes(data []byte) bool {
-	return bytes.Contains(data, []byte(opencodeBoardManageMarker))
+	if !bytes.Contains(data, []byte(opencodeBoardManageMarker)) {
+		return false
+	}
+	// Without a manifest SHA-256, verify full-file equality against the rendered
+	// template for the embedded AIRA_BIN literal so any user modification is
+	// preserved rather than overwritten or deleted.
+	const prefix = "const AIRA_BIN = "
+	idx := bytes.Index(data, []byte(prefix))
+	if idx < 0 {
+		return false
+	}
+	rest := data[idx+len(prefix):]
+	semi := bytes.IndexByte(rest, ';')
+	if semi <= 0 {
+		return false
+	}
+	var extractedBin string
+	if err := json.Unmarshal(bytes.TrimSpace(rest[:semi]), &extractedBin); err != nil || extractedBin == "" {
+		return false
+	}
+	rendered, err := renderOpenCodePlugin(extractedBin)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(data, rendered)
 }
 
 func preflightOpenCodePluginInstall(d installDeps, home string, prev boardHookHarnessRecord) error {

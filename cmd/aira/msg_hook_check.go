@@ -329,6 +329,13 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 			if err2 != nil {
 				if code2 == domain.CodeMsgCursorAhead {
 					resetWatermark()
+				} else if advanceCursor > wm.LastNudgedSeq {
+					// Preserve forward scan progress made by earlier completed pages.
+					_ = writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
+						Agent:         agent,
+						LastNudgedSeq: advanceCursor,
+						NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
+					})
 				}
 				return failOpen("follow-up poll error (%s): %v", code2, err2)
 			}
@@ -347,6 +354,15 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	}
 
 	if len(filtered) == 0 {
+		// Persist scan progress past non-inbox/already-nudged lifecycle events
+		// so >100 close/redact events never starve future invocations.
+		if advanceCursor > wm.LastNudgedSeq {
+			_ = writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
+				Agent:         agent,
+				LastNudgedSeq: advanceCursor,
+				NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
+			})
+		}
 		return failOpen("")
 	}
 

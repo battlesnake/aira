@@ -211,6 +211,36 @@ func (sm *WaitExchangeSM) TransitionTimeout() error {
 	return nil
 }
 
+// TransitionScanTimeout moves InitialScan or ScanLoop -> Replying when a
+// deadline-bounded PollBoard scan expires before returning. On WaitTimeoutEmptyOK
+// it preserves sm.lastResult when at least one scan completed (scans > 0), and
+// returns E_DAEMON_TIMEOUT if the initial scan itself timed out (never
+// fabricating a synthetic cursor: 0 OK).
+func (sm *WaitExchangeSM) TransitionScanTimeout() error {
+	if sm == nil {
+		return &domain.BoardError{Code: domain.CodeMsgInvalid, Message: "wait exchange state machine is nil"}
+	}
+	if sm.state != WaitStateInitialScan && sm.state != WaitStateScanLoop {
+		return waitTransitionError(sm.state, "scan_timeout")
+	}
+	sm.state = WaitStateReplying
+	sm.hasResponse = true
+	if sm.timeoutMode == WaitTimeoutEmptyOK {
+		if sm.scans > 0 {
+			sm.response = core.Response{
+				OK:   true,
+				Code: "OK",
+				Data: normalizePollResult(sm.lastResult),
+			}
+			return nil
+		}
+		sm.response = boardErrorResponse(CodeTimeout, CodeTimeout+": initial board scan timed out")
+		return nil
+	}
+	sm.response = boardErrorResponse(domain.CodeMsgWaitTimeout, domain.CodeMsgWaitTimeout+": timed out waiting for board events")
+	return nil
+}
+
 // TransitionDaemonStopping moves an active scan/wait state into TerminalDrain.
 func (sm *WaitExchangeSM) TransitionDaemonStopping() error {
 	if sm == nil {
@@ -397,10 +427,7 @@ func (s *Server) runBoardWait(
 	notifyCh := s.boardNotifier.Current()
 	res, err, timedOut := pollWithDeadline(scanInput)
 	if timedOut {
-		if _, transErr := sm.TransitionScanResult(domain.PollResult{}, nil); transErr != nil {
-			return boardStoreErrorResponse(transErr)
-		}
-		if tErr := sm.TransitionTimeout(); tErr != nil {
+		if tErr := sm.TransitionScanTimeout(); tErr != nil {
 			return boardStoreErrorResponse(tErr)
 		}
 		resp, _ := sm.Response()
@@ -485,10 +512,7 @@ func (s *Server) runBoardWait(
 		notifyCh = s.boardNotifier.Current()
 		res, err, timedOut = pollWithDeadline(scanInput)
 		if timedOut {
-			if _, transErr := sm.TransitionScanResult(domain.PollResult{}, nil); transErr != nil {
-				return boardStoreErrorResponse(transErr)
-			}
-			if tErr := sm.TransitionTimeout(); tErr != nil {
+			if tErr := sm.TransitionScanTimeout(); tErr != nil {
 				return boardStoreErrorResponse(tErr)
 			}
 			resp, _ := sm.Response()

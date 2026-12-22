@@ -2098,4 +2098,36 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 			t.Fatalf("overflow wait resp=%+v, want E_MSG_INVALID exit 2", resp)
 		}
 	})
+
+	t.Run("P2-8 TransitionScanTimeout preserves real cursor and never fabricates cursor 0", func(t *testing.T) {
+		// Case 1: InitialScan times out before any scan completes (scans == 0) -> E_DAEMON_TIMEOUT (never cursor: 0 OK).
+		sm0 := NewWaitExchangeSM(WaitTimeoutEmptyOK)
+		if err := sm0.TransitionAdmit(true); err != nil {
+			t.Fatal(err)
+		}
+		if err := sm0.TransitionScanTimeout(); err != nil {
+			t.Fatal(err)
+		}
+		resp0, ok := sm0.Response()
+		if !ok || resp0.OK || resp0.Code != CodeTimeout {
+			t.Fatalf("initial scan timeout resp=%+v, want E_DAEMON_TIMEOUT (not fabricated cursor 0)", resp0)
+		}
+
+		// Case 2: ScanLoop times out after InitialScan established cursor=42 (scans == 1) -> OK preserving cursor=42!
+		sm1 := NewWaitExchangeSM(WaitTimeoutEmptyOK)
+		_ = sm1.TransitionAdmit(true)
+		_, _ = sm1.TransitionScanResult(domain.PollResult{Cursor: 42, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}}, nil)
+		_ = sm1.TransitionBoardNotified()
+		if err := sm1.TransitionScanTimeout(); err != nil {
+			t.Fatal(err)
+		}
+		resp1, ok := sm1.Response()
+		if !ok || !resp1.OK {
+			t.Fatalf("scanloop timeout resp=%+v, want OK with preserved cursor", resp1)
+		}
+		pr, ok := resp1.Data.(domain.PollResult)
+		if !ok || pr.Cursor != 42 {
+			t.Fatalf("preserved poll result = %#v, want cursor=42", resp1.Data)
+		}
+	})
 }

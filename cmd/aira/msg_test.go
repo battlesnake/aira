@@ -1146,4 +1146,64 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 			t.Fatalf("code=%d discovered=%d, want 0 git worktree lookups when --as is set", code, discovered)
 		}
 	})
+
+	t.Run("P2-7 RequestOutcomeUnknownError fails closed on inline --commit", func(t *testing.T) {
+		cSeq := int64(5)
+		var calls int
+		var out, errBuf bytes.Buffer
+		exit := runMsgWaitLoop(
+			context.Background(),
+			domain.PollInput{Agent: "agent-b", CommitSeq: &cSeq},
+			5*time.Second,
+			true,
+			&out,
+			&errBuf,
+			nil,
+			msgWaitDeps{
+				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+					calls++
+					return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
+				},
+				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+			},
+		)
+		if exit != 3 || calls != 1 || !strings.Contains(out.String(), "U_DAEMON_OUTCOME_UNKNOWN") {
+			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 U_DAEMON_OUTCOME_UNKNOWN", exit, calls, out.String())
+		}
+	})
+
+	t.Run("P2-9 ensureDaemon probe is bounded by remaining wait timeout", func(t *testing.T) {
+		var hasDeadline bool
+		var out, errBuf bytes.Buffer
+		start := time.Now()
+		exit := runMsgWaitLoop(
+			context.Background(),
+			domain.PollInput{Agent: "agent-b"},
+			80*time.Millisecond,
+			true,
+			&out,
+			&errBuf,
+			nil,
+			msgWaitDeps{
+				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
+					return daemon.ResponseFrame{}, errors.New("E_DAEMON_UNAVAILABLE: dial failed")
+				},
+				ensureDaemon: func(ctx context.Context) error {
+					_, hasDeadline = ctx.Deadline()
+					<-ctx.Done()
+					return ctx.Err()
+				},
+				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+			},
+		)
+		elapsed := time.Since(start)
+		if !hasDeadline {
+			t.Fatal("ensureDaemon did not receive a deadline-bounded context")
+		}
+		// Daemon was never reached within the 80ms budget, so WaitClientSM finishes
+		// promptly with E_DAEMON_UNAVAILABLE (exit 4) without escaping --timeout.
+		if exit != 4 || !strings.Contains(out.String(), daemon.CodeUnavailable) || elapsed > time.Second {
+			t.Fatalf("exit=%d elapsed=%v out=%q, want exit=4 E_DAEMON_UNAVAILABLE within budget", exit, elapsed, out.String())
+		}
+	})
 }

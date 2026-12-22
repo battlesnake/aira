@@ -820,6 +820,117 @@ func TestBoardE2E_Round2Regressions(t *testing.T) {
 		if exit != 1 || rClosed.Code != domain.CodeMsgClosed {
 			t.Fatalf("closed nack exit=%d resp=%+v, want exit=1 E_MSG_CLOSED", exit, rClosed)
 		}
+		// P2-5: oversized 513B reason on closed message must still return E_MSG_CLOSED (Guard 1 before Guard 4).
+		rClosedLong, exit := runMsgCLIJSON(t, "nack", msgID, "--as", "agent-b", "--reason", strings.Repeat("x", domain.MaxMsgReasonBytes+1))
+		if exit != 1 || rClosedLong.Code != domain.CodeMsgClosed {
+			t.Fatalf("closed nack 513B reason exit=%d resp=%+v, want exit=1 E_MSG_CLOSED", exit, rClosedLong)
+		}
+	})
+
+	t.Run("P2-6 hook-check advances watermark past >100 closed msgs against real SQLite", func(t *testing.T) {
+		setupRealBoardDaemon(t)
+		wmDir := t.TempDir()
+		// Post 105 direct messages and close all 105 so >100 lifecycle events sit after seq 105.
+		for i := 1; i <= 105; i++ {
+			p, exit := runMsgCLIJSON(t, "post", "old "+int64Str(int64(i)), "--as", "agent-a", "--to", "agent-many")
+			if exit != 0 || !p.OK {
+				t.Fatalf("post %d exit=%d resp=%+v", i, exit, p)
+			}
+		}
+		// Seed watermark at 105 (simulating user already nudged on initial posts, before closes).
+		wmPath := hookWatermarkPath(wmDir, "agent-many")
+		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: "agent-many", LastNudgedSeq: 105}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 105; i++ {
+			id := "MSG-" + int64Str(int64(i))
+			if c, exit := runMsgCLIJSON(t, "close", id, "--as", "agent-a"); exit != 0 || !c.OK {
+				t.Fatalf("close %s exit=%d resp=%+v", id, exit, c)
+			}
+		}
+		// Post 1 fresh message after the 105 closes (MSG-106).
+		fresh, exit := runMsgCLIJSON(t, "post", "brand new after 105 closes", "--as", "agent-a", "--to", "agent-many")
+		if exit != 0 || !fresh.OK {
+			t.Fatalf("fresh post exit=%d resp=%+v", exit, fresh)
+		}
+		freshID := decodeRespData[domain.PostResult](t, fresh).Message.ID
+
+		// Run up to 4 hook-check invocations; watermark progress must persist across empty runs and reach freshID!
+		nudged := false
+		for attempt := 0; attempt < 4; attempt++ {
+			var out, errBuf bytes.Buffer
+			exit := runWithInput([]string{"msg", "hook-check", "--harness", "claude", "--as", "agent-many", "--timeout", "2s", "--watermark-dir", wmDir}, &out, &errBuf, nonTTYReader{strings.NewReader(`{}`)})
+			if exit != 0 {
+				t.Fatalf("attempt %d exit=%d err=%q", attempt, exit, errBuf.String())
+			}
+			if strings.Contains(out.String(), freshID) {
+				nudged = true
+				break
+			}
+		}
+		if !nudged {
+			t.Fatalf("hook-check starved behind >100 closed events and never nudged %s", freshID)
+		}
+	})
+
+	t.Run("P2-10 discoverBoardWorktreeID includes project_slug prefix", func(t *testing.T) {
+		repo := makeAiraProjectRepo(t, "demo-proj", "DEMO")
+		got := discoverBoardWorktreeID(context.Background(), repo)
+		if !strings.HasPrefix(got, "demo-proj.") || domain.ValidateBoardIdentity(got) != nil {
+			t.Fatalf("discoverBoardWorktreeID = %q, want demo-proj.<worktree_id>", got)
+		}
+	})
+
+	t.Run("P2-11 scoped read-only MCP aira_msg poll (since:0, wait_ms) does not block pipelined ping", func(t *testing.T) {
+		setupRealBoardDaemon(t)
+		t.Chdir(t.TempDir())
+
+		req1 := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aira_msg","arguments":{"operation":"poll","agent":"mcp-scoped","since":0,"wait_ms":3000}}}`
+		req2 := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		var outBuf safeBuffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runMCPWithDispatcher(ctx, pr, &outBuf, bytes.NewBuffer(nil), nil)
+		}()
+
+		_, _ = pw.WriteString(req1 + "\n" + req2 + "\n")
+		deadline := time.Now().Add(time.Second)
+		gotPing := false
+		for time.Now().Before(deadline) {
+			if strings.Contains(outBuf.String(), `"id":2`) {
+				gotPing = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !gotPing {
+			t.Fatalf("pipelined ping blocked behind scoped aira_msg poll (out=%q)", outBuf.String())
+		}
+		if p, exit := runMsgCLIJSON(t, "post", "wake scoped mcp", "--as", "agent-a", "--to", "mcp-scoped"); exit != 0 || !p.OK {
+			t.Fatalf("wake post exit=%d resp=%+v", exit, p)
+		}
+		_ = pw.Close()
+		select {
+		case exit := <-done:
+			if exit != 0 {
+				t.Fatalf("MCP exit=%d out=%q", exit, outBuf.String())
+			}
+		case <-testdeadline.After(5 * time.Second):
+			t.Fatal("MCP server did not exit")
+		}
+		if !strings.Contains(outBuf.String(), "wake scoped mcp") {
+			t.Fatalf("scoped MCP poll missed wake message: %q", outBuf.String())
+		}
 	})
 
 	t.Run("P2-11 stale watermark resets automatically against real fresh DB", func(t *testing.T) {

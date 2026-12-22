@@ -488,6 +488,7 @@ func runMsgWaitLoop(
 			}
 
 			var coreResp core.Response
+			attemptStart := nowFn()
 			if exchangeFn != nil {
 				exCtx := ctx
 				var cancel context.CancelFunc
@@ -509,17 +510,33 @@ func runMsgWaitLoop(
 					continue
 				}
 				if exErr != nil {
-					if daemon.IsRequestOutcomeUnknown(exErr) && pollIn.AutoCommit {
+					if daemon.IsRequestOutcomeUnknown(exErr) && (pollIn.AutoCommit || pollIn.CommitSeq != nil) {
 						unknownResp := core.Response{
 							Code:  "U_DAEMON_OUTCOME_UNKNOWN",
-							Error: "U_DAEMON_OUTCOME_UNKNOWN: daemon disconnected during --auto-commit wait; outcome unknown",
+							Error: "U_DAEMON_OUTCOME_UNKNOWN: daemon disconnected during mutating wait; outcome unknown",
 							Exit:  codes.ExitForCode("U_DAEMON_OUTCOME_UNKNOWN"),
 						}
 						action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &unknownResp}, nowFn())
 						continue
 					}
 					if ensureFn != nil && (daemon.IsRequestNotSent(exErr) || store.ErrorCode(exErr) == daemon.CodeUnavailable) {
-						_ = ensureFn(ctx)
+						func() {
+							if action.hasBudget {
+								rem := action.timeout - nowFn().Sub(attemptStart)
+								if rem <= 0 {
+									return
+								}
+								ensureCtx, ensureCancel := context.WithTimeout(ctx, rem)
+								defer ensureCancel()
+								_ = ensureFn(ensureCtx)
+								return
+							}
+							_ = ensureFn(ctx)
+						}()
+					}
+					if ctx.Err() != nil {
+						action, _ = sm.Transition(waitClientEvent{kind: waitEventSignal}, nowFn())
+						continue
 					}
 					tResp := transportErrorResponse(exErr)
 					if isMsgWaitTransientCode(tResp.Code) {
@@ -542,7 +559,7 @@ func runMsgWaitLoop(
 				switch {
 				case coreResp.Code == domain.CodeMsgWaitTimeout:
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventTimedOut, resp: &coreResp}, nowFn())
-				case coreResp.Code == "U_DAEMON_OUTCOME_UNKNOWN" && pollIn.AutoCommit:
+				case coreResp.Code == "U_DAEMON_OUTCOME_UNKNOWN" && (pollIn.AutoCommit || pollIn.CommitSeq != nil):
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventFatal, resp: &coreResp}, nowFn())
 				case isMsgWaitTransientCode(coreResp.Code):
 					action, _ = sm.Transition(waitClientEvent{kind: waitEventTransient, resp: &coreResp}, nowFn())

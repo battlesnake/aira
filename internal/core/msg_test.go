@@ -178,11 +178,23 @@ func TestBuildMsgRequestsValidation(t *testing.T) {
 		t.Fatalf("unexpected post request: %+v", req)
 	}
 
-	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateNacked}); domain.BoardErrorCode(err) != domain.CodeMsgReasonRequired {
-		t.Fatalf("nack without reason: err=%v, want %s", err, domain.CodeMsgReasonRequired)
+	// Semantic receipt guards (nack reason required, seen reason forbidden) are
+	// owned exclusively by domain.ReceiptSM.Transition so guard precedence
+	// (closed/expired/redacted -> self -> recipient -> reason) is never inverted.
+	nackReq, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateNacked})
+	if err != nil || nackReq.Verb != VerbMsgReceipt || nackReq.Args["state"] != "nack" {
+		t.Fatalf("nack without reason builder: req=%+v err=%v", nackReq, err)
 	}
-	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateSeen, Reason: "hi"}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
-		t.Fatalf("seen with reason: err=%v, want %s", err, domain.CodeMsgInvalid)
+	seenReq, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateSeen, Reason: "hi"})
+	if err != nil || seenReq.Verb != VerbMsgReceipt || seenReq.Args["reason"] != "hi" {
+		t.Fatalf("seen with reason builder: req=%+v err=%v", seenReq, err)
+	}
+	// Structural shape errors are still refused by the builder.
+	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "BAD-1", By: "agent-b", State: domain.ReceiptStateAcked}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
+		t.Fatalf("bad msg_id: err=%v, want %s", err, domain.CodeMsgInvalid)
+	}
+	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "", State: domain.ReceiptStateAcked}); domain.BoardErrorCode(err) != domain.CodeMsgAgentRequired {
+		t.Fatalf("missing agent: err=%v, want %s", err, domain.CodeMsgAgentRequired)
 	}
 
 	batchReq, err := BuildMsgBatchReceiptRequest([]domain.ReceiptInput{

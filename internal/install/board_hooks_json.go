@@ -81,7 +81,7 @@ func installJSONBoardHook(d installDeps, root, path, harness, executable, prevCm
 	}, nil
 }
 
-func removeJSONBoardHook(d installDeps, root, path, harness, recordedCmd string, dryRun bool) error {
+func removeJSONBoardHook(d installDeps, root, path, harness, recordedCmd string, allowFallback, dryRun bool) error {
 	if err := checkNoSymlinkChain(d, root, path, false); err != nil {
 		d.logf("board hooks (%s): %s left alone (%v)", harness, path, err)
 		return nil
@@ -98,7 +98,7 @@ func removeJSONBoardHook(d installDeps, root, path, harness, recordedCmd string,
 		d.logf("board hooks (%s): %s is not valid JSON (%v); left alone", harness, path, err)
 		return nil
 	}
-	updated, removed, err := pruneJSONStopHook(rootObj, harness, recordedCmd)
+	updated, removed, err := pruneJSONStopHook(rootObj, harness, recordedCmd, allowFallback)
 	if err != nil {
 		d.logf("board hooks (%s): %s has unexpected hooks structure (%v); left alone", harness, path, err)
 		return nil
@@ -278,7 +278,7 @@ func mergeJSONStopHook(rootObj map[string]json.RawMessage, harness, desiredCmd, 
 		newHandlers := make([]json.RawMessage, 0, len(handlers))
 		groupTouched := false
 		for _, hRaw := range handlers {
-			if handlerMatchesManaged(hRaw, harness, prevCmd) {
+			if prevCmd != "" && handlerMatchesManaged(hRaw, harness, prevCmd, false) {
 				groupTouched = true
 				if !replaced {
 					newHandlers = append(newHandlers, json.RawMessage(desiredHandlerRaw))
@@ -335,7 +335,7 @@ func mergeJSONStopHook(rootObj map[string]json.RawMessage, harness, desiredCmd, 
 
 // pruneJSONStopHook surgically removes AIRA-managed Stop hook handler(s) for
 // harness, preserving all other handlers, hook events, and top-level keys.
-func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd string) (map[string]json.RawMessage, bool, error) {
+func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd string, allowFallback bool) (map[string]json.RawMessage, bool, error) {
 	hooksMap, stopArr, err := extractHooksStop(rootObj)
 	if err != nil {
 		return nil, false, err
@@ -365,7 +365,7 @@ func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd 
 		newHandlers := make([]json.RawMessage, 0, len(handlers))
 		groupRemoved := false
 		for _, hRaw := range handlers {
-			if handlerMatchesManaged(hRaw, harness, recordedCmd) {
+			if handlerMatchesManaged(hRaw, harness, recordedCmd, allowFallback) {
 				groupRemoved = true
 				removedAny = true
 				continue
@@ -420,10 +420,11 @@ func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd 
 	return outRoot, true, nil
 }
 
-func handlerMatchesManaged(raw json.RawMessage, harness, recordedCmd string) bool {
+func handlerMatchesManaged(raw json.RawMessage, harness, recordedCmd string, allowFallback bool) bool {
 	var h struct {
 		Type    string `json:"type"`
 		Command string `json:"command"`
+		Timeout int    `json:"timeout"`
 	}
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return false
@@ -431,7 +432,18 @@ func handlerMatchesManaged(raw json.RawMessage, harness, recordedCmd string) boo
 	if h.Type != "" && h.Type != "command" {
 		return false
 	}
-	return isManagedBoardHookCommand(h.Command, harness, recordedCmd)
+	if recordedCmd != "" {
+		return strings.TrimSpace(h.Command) == strings.TrimSpace(recordedCmd)
+	}
+	if !allowFallback {
+		return false
+	}
+	// Manifest-absent fallback: require exact canonical command shape AND
+	// canonical AIRA timeout so user-authored manual hooks are left intact.
+	if h.Type != "command" || h.Timeout != boardHookTimeoutSeconds {
+		return false
+	}
+	return isManagedBoardHookCommand(h.Command, harness, "")
 }
 
 func inspectJSONStopHooks(stopArr []json.RawMessage, harness, expectedCmd string) (exactCount, managedCount int) {
@@ -443,7 +455,7 @@ func inspectJSONStopHooks(stopArr []json.RawMessage, harness, expectedCmd string
 			continue
 		}
 		for _, hRaw := range group.Hooks {
-			if !handlerMatchesManaged(hRaw, harness, expectedCmd) {
+			if !handlerMatchesManaged(hRaw, harness, expectedCmd, expectedCmd == "") {
 				continue
 			}
 			managedCount++

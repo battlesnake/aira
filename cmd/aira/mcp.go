@@ -505,12 +505,28 @@ func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
 	case "ls", "show":
 		return true
 	case "poll":
-		rawPeek, ok := values["peek"]
-		if !ok {
+		// Match internal/store/board.go's exact read-only predicate:
+		// never async if commit_seq or auto_commit is requested; async if
+		// peek=true OR any scoped view (since, receipts_for, or ad-hoc filters).
+		if commitSeq, err := decodeOptInt64(values, "commit_seq"); err != nil || commitSeq != nil {
 			return false
 		}
-		var peek bool
-		return json.Unmarshal(rawPeek, &peek) == nil && peek
+		if autoCommit, err := decodeOptBool(values, "auto_commit"); err != nil || (autoCommit != nil && *autoCommit) {
+			return false
+		}
+		if peek, err := decodeOptBool(values, "peek"); err == nil && peek != nil && *peek {
+			return true
+		}
+		if since, err := decodeOptInt64(values, "since"); err == nil && since != nil {
+			return true
+		}
+		if rf, err := decodeOptString(values, "receipts_for"); err == nil && strings.TrimSpace(rf) != "" {
+			return true
+		}
+		if _, hasFilters, err := decodeMCPFilters(values); err == nil && hasFilters {
+			return true
+		}
+		return false
 	default:
 		return false
 	}

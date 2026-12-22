@@ -262,13 +262,17 @@ func preflightBoardHookInstall(d installDeps, home, harness string, prev boardHo
 }
 
 func installSingleBoardHook(d installDeps, home, harness, executable string, prev boardHookHarnessRecord) (boardHookHarnessRecord, error) {
+	recordedCmd := ""
+	if prev.Installed {
+		recordedCmd = prev.Command
+	}
 	switch harness {
 	case HarnessClaude:
-		return installJSONBoardHook(d, claudeConfigRoot(home), claudeSettingsPath(home), HarnessClaude, executable, prev.Command)
+		return installJSONBoardHook(d, claudeConfigRoot(home), claudeSettingsPath(home), HarnessClaude, executable, recordedCmd)
 	case HarnessCodex:
 		codexRoot := codexConfigRoot(d, home)
 		checkCodexConfigTOML(d, codexRoot)
-		rec, err := installJSONBoardHook(d, codexRoot, codexHooksPath(d, home), HarnessCodex, executable, prev.Command)
+		rec, err := installJSONBoardHook(d, codexRoot, codexHooksPath(d, home), HarnessCodex, executable, recordedCmd)
 		if err != nil {
 			return boardHookHarnessRecord{}, err
 		}
@@ -284,20 +288,24 @@ func installSingleBoardHook(d installDeps, home, harness, executable string, pre
 }
 
 func removeBoardHooks(d installDeps, home string, dryRun bool) error {
-	manifest, _, manifestErr := loadBoardHooksManifest(d, home)
+	manifest, manifestPresent, manifestErr := loadBoardHooksManifest(d, home)
 	if manifestErr != nil {
 		d.logf("warning: board hooks manifest %s is unreadable (%v); proceeding with safe per-harness cleanup", boardHooksManifestPath(d, home), manifestErr)
 	}
+	trustManifest := manifestPresent && manifestErr == nil
 	retained := map[string]boardHookHarnessRecord{}
 	for _, h := range allBoardHookHarnesses {
 		prev := manifest.Harnesses[h]
+		if trustManifest && !prev.Installed {
+			continue
+		}
 		switch h {
 		case HarnessClaude:
-			if err := removeJSONBoardHook(d, claudeConfigRoot(home), claudeSettingsPath(home), HarnessClaude, prev.Command, dryRun); err != nil {
+			if err := removeJSONBoardHook(d, claudeConfigRoot(home), claudeSettingsPath(home), HarnessClaude, prev.Command, !trustManifest, dryRun); err != nil {
 				return err
 			}
 		case HarnessCodex:
-			if err := removeJSONBoardHook(d, codexConfigRoot(d, home), codexHooksPath(d, home), HarnessCodex, prev.Command, dryRun); err != nil {
+			if err := removeJSONBoardHook(d, codexConfigRoot(d, home), codexHooksPath(d, home), HarnessCodex, prev.Command, !trustManifest, dryRun); err != nil {
 				return err
 			}
 		case HarnessAgy:

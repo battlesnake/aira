@@ -995,3 +995,75 @@ func TestBoardHooksIgnoreArbitraryUserExecutable(t *testing.T) {
 		t.Fatalf("uninstall left AIRA hook behind: %s", afterOff)
 	}
 }
+
+// Round-3 P1-2 & P1-3 regressions:
+//   - Installing only Agy then running --board-hooks=off does not delete a manual
+//     `aira msg hook-check --harness claude` handler in ~/.claude/settings.json.
+//   - First-time Claude install preserves a user's manual aira hook rather than overwriting it.
+//   - Without a manifest, a user-edited OpenCode plugin keeping the marker header
+//     is refused on install and preserved on --board-hooks=off.
+func TestBoardHooksRound3ManifestAndOpenCodeIntegrity(t *testing.T) {
+	t.Run("P1-2 manual aira hook untouched by unrelated harness uninstall and first-time install", func(t *testing.T) {
+		d, state, fakeBin := newBoardHooksTestDeps(t, nil)
+		manualCmd := "/usr/local/bin/aira msg hook-check --harness claude"
+		if err := os.MkdirAll(claudeConfigRoot(state.home), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initial := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"` + manualCmd + `","timeout":10}]}]}}` + "\n"
+		if err := os.WriteFile(claudeSettingsPath(state.home), []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Install ONLY agy, then run --board-hooks=off -> Claude must remain untouched!
+		if err := installBoardHooks(d, installOpts{boardHooks: "agy"}); err != nil {
+			t.Fatalf("install agy: %v", err)
+		}
+		if err := installBoardHooks(d, installOpts{boardHooks: boardHooksOff}); err != nil {
+			t.Fatalf("uninstall after agy-only: %v", err)
+		}
+		got, err := os.ReadFile(claudeSettingsPath(state.home))
+		if err != nil || !strings.Contains(string(got), manualCmd) {
+			t.Fatalf("agy-only uninstall deleted user manual claude hook: %s (err=%v)", got, err)
+		}
+
+		// First-time Claude install appends AIRA's hook without overwriting manualCmd.
+		if err := installBoardHooks(d, installOpts{boardHooks: "claude"}); err != nil {
+			t.Fatalf("install claude: %v", err)
+		}
+		got, err = os.ReadFile(claudeSettingsPath(state.home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), manualCmd) || !strings.Contains(string(got), fakeBin) {
+			t.Fatalf("first-time install should preserve manual hook and append AIRA hook: %s", got)
+		}
+	})
+
+	t.Run("P1-3 modified opencode plugin with marker preserved even when manifest is absent", func(t *testing.T) {
+		d, state, fakeBin := newBoardHooksTestDeps(t, nil)
+		rendered, err := renderOpenCodePlugin(fakeBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := append(append([]byte(nil), rendered...), []byte("\n// user custom extension\n")...)
+		ocPath := opencodePluginPath(d, state.home)
+		if err := os.MkdirAll(filepath.Dir(ocPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ocPath, edited, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// No manifest exists: install must refuse overwrite, --board-hooks=off must preserve it!
+		if err := installBoardHooks(d, installOpts{boardHooks: "opencode"}); err == nil {
+			t.Fatal("expected install to refuse overwriting user-edited opencode plugin when manifest is absent")
+		}
+		if err := installBoardHooks(d, installOpts{boardHooks: boardHooksOff}); err != nil {
+			t.Fatalf("uninstall opencode: %v", err)
+		}
+		got, err := os.ReadFile(ocPath)
+		if err != nil || string(got) != string(edited) {
+			t.Fatalf("modified opencode plugin was not preserved without manifest: got=%q err=%v", got, err)
+		}
+	})
+}
