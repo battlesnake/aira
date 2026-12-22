@@ -4,13 +4,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use intel_proto::{decode_f16_le, encode_f16_le, split_identifier_tokens};
+use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
 use crate::traits::VectorEncoding;
 use crate::StoreError;
 
-pub const SCHEMA_VERSION: i32 = 1;
+pub use intel_proto::cosine_similarity;
+
+pub const SCHEMA_VERSION: i32 = 2;
 pub const DEFAULT_MMAP_BYTES: i64 = 64 * 1024 * 1024; // 64 MiB shared mmap (bounds daemon VmHWM)
 pub const DEFAULT_CACHE_SIZE_KIB: i64 = -16_000; // 16 MiB cap per SQLite connection
 pub const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000;
@@ -59,11 +62,11 @@ pub fn open_and_migrate(db_path: &Path) -> Result<Connection, StoreError> {
             fs::create_dir_all(parent)?;
         }
     }
-    let conn = Connection::open(db_path)
+    let mut conn = Connection::open(db_path)
         .map_err(|e| StoreError::Backend(format!("open sqlite {}: {e}", db_path.display())))?;
 
     configure_pragmas(&conn)?;
-    migrate(&conn)?;
+    migrate(&mut conn)?;
     Ok(conn)
 }
 
@@ -81,7 +84,7 @@ fn configure_pragmas(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn migrate(conn: &Connection) -> Result<(), StoreError> {
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let version: i32 = conn
         .query_row("PRAGMA user_version;", [], |row| row.get(0))
         .map_err(|e| StoreError::Backend(format!("read user_version: {e}")))?;
@@ -90,14 +93,204 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         return Ok(());
     }
 
-    conn.execute_batch(SCHEMA_V1_SQL)
-        .map_err(|e| StoreError::Backend(format!("apply schema v1: {e}")))?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+    let tx = conn
+        .transaction()
+        .map_err(|e| StoreError::Backend(format!("begin schema migration tx: {e}")))?;
+
+    tx.execute_batch(SCHEMA_V2_BASE_SQL)
+        .map_err(|e| StoreError::Backend(format!("apply schema v2 base tables: {e}")))?;
+
+    ensure_embeddings_blob_sha_column(&tx)?;
+
+    // Drop unused legacy `citations` table (covers/verifies live in `edges`).
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_citations_ledger;
+         DROP INDEX IF EXISTS idx_citations_file;
+         DROP TABLE IF EXISTS citations;",
+    )
+    .map_err(|e| StoreError::Backend(format!("drop legacy citations table: {e}")))?;
+
+    // Drop and recreate FTS5 tables with v2 identifier/path/heading token columns,
+    // then populate them in-place from existing base rows so v1 DBs upgrade
+    // instantaneously without requiring a full re-parse.
+    tx.execute_batch(SCHEMA_V2_FTS_RESET_SQL)
+        .map_err(|e| StoreError::Backend(format!("recreate v2 FTS5 tables: {e}")))?;
+
+    rebuild_fts_symbols(&tx)?;
+    rebuild_fts_docs(&tx)?;
+    rebuild_fts_files(&tx)?;
+
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| StoreError::Backend(format!("set user_version: {e}")))?;
+
+    tx.commit()
+        .map_err(|e| StoreError::Backend(format!("commit schema migration tx: {e}")))?;
     Ok(())
 }
 
-const SCHEMA_V1_SQL: &str = r#"
+fn ensure_embeddings_blob_sha_column(tx: &Connection) -> Result<(), StoreError> {
+    let mut stmt = tx
+        .prepare("PRAGMA table_info(embeddings);")
+        .map_err(|e| StoreError::Backend(format!("inspect embeddings columns: {e}")))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| StoreError::Backend(format!("read embeddings columns: {e}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| StoreError::Backend(format!("collect embeddings columns: {e}")))?;
+    drop(stmt);
+
+    if !cols.iter().any(|c| c == "blob_sha") {
+        tx.execute("ALTER TABLE embeddings ADD COLUMN blob_sha TEXT;", [])
+            .map_err(|e| StoreError::Backend(format!("add embeddings.blob_sha column: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Computes `ident_tokens` for a symbol row from `name` and `qualified_name`.
+pub(crate) fn compute_symbol_ident_tokens(name: &str, qualified_name: &str) -> String {
+    if qualified_name == name || qualified_name.is_empty() {
+        split_identifier_tokens(name)
+    } else {
+        split_identifier_tokens(&format!("{name} {qualified_name}"))
+    }
+}
+
+/// Rebuilds `fts_symbols` in-place from `symbols`, populating `ident_tokens`
+/// and `path_tokens` via [`split_identifier_tokens`].
+pub(crate) fn rebuild_fts_symbols(tx: &Connection) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM fts_symbols", [])
+        .map_err(|e| StoreError::Backend(format!("clear fts_symbols: {e}")))?;
+
+    let rows: Vec<(String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, name, qualified_name, file, COALESCE(signature, '') FROM symbols")
+            .map_err(|e| StoreError::Backend(format!("prepare symbols scan: {e}")))?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| StoreError::Backend(format!("scan symbols for fts: {e}")))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(format!("collect symbols for fts: {e}")))?
+    };
+
+    let mut ins = tx
+        .prepare(
+            "INSERT INTO fts_symbols
+             (symbol_id, name, ident_tokens, qualified_name, file, path_tokens, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(|e| StoreError::Backend(format!("prepare fts_symbols insert: {e}")))?;
+
+    for (id, name, qualified_name, file, signature) in rows {
+        let ident_tokens = compute_symbol_ident_tokens(&name, &qualified_name);
+        let path_tokens = split_identifier_tokens(&file);
+        ins.execute(params![
+            id,
+            name,
+            ident_tokens,
+            qualified_name,
+            file,
+            path_tokens,
+            signature
+        ])
+        .map_err(|e| StoreError::Backend(format!("insert fts_symbols row: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `fts_docs` in-place from `doc_sections`, populating `path_tokens`
+/// and `heading_tokens` via [`split_identifier_tokens`].
+pub(crate) fn rebuild_fts_docs(tx: &Connection) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM fts_docs", [])
+        .map_err(|e| StoreError::Backend(format!("clear fts_docs: {e}")))?;
+
+    let rows: Vec<(i64, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, path, heading, slug, body_text FROM doc_sections")
+            .map_err(|e| StoreError::Backend(format!("prepare doc_sections scan: {e}")))?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| StoreError::Backend(format!("scan doc_sections for fts: {e}")))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(format!("collect doc_sections for fts: {e}")))?
+    };
+
+    let mut ins = tx
+        .prepare(
+            "INSERT INTO fts_docs
+             (section_id, path, path_tokens, heading, heading_tokens, slug, body_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(|e| StoreError::Backend(format!("prepare fts_docs insert: {e}")))?;
+
+    for (id, path, heading, slug, body_text) in rows {
+        let path_tokens = split_identifier_tokens(&path);
+        let heading_tokens = split_identifier_tokens(&heading);
+        ins.execute(params![
+            id,
+            path,
+            path_tokens,
+            heading,
+            heading_tokens,
+            slug,
+            body_text
+        ])
+        .map_err(|e| StoreError::Backend(format!("insert fts_docs row: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `fts_files` in-place from `files`, populating `path_tokens` via
+/// [`split_identifier_tokens`].
+pub(crate) fn rebuild_fts_files(tx: &Connection) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM fts_files", [])
+        .map_err(|e| StoreError::Backend(format!("clear fts_files: {e}")))?;
+
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT path, language FROM files")
+            .map_err(|e| StoreError::Backend(format!("prepare files scan: {e}")))?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| StoreError::Backend(format!("scan files for fts: {e}")))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(format!("collect files for fts: {e}")))?
+    };
+
+    let mut ins = tx
+        .prepare(
+            "INSERT INTO fts_files (path, path_exact, path_tokens, language)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|e| StoreError::Backend(format!("prepare fts_files insert: {e}")))?;
+
+    for (path, language) in rows {
+        let path_tokens = split_identifier_tokens(&path);
+        ins.execute(params![path, path, path_tokens, language])
+            .map_err(|e| StoreError::Backend(format!("insert fts_files row: {e}")))?;
+    }
+    Ok(())
+}
+
+const SCHEMA_V2_BASE_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -145,17 +338,6 @@ CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
 CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file);
 CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
-
-CREATE TABLE IF NOT EXISTS citations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ledger_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    file TEXT NOT NULL,
-    line INTEGER NOT NULL,
-    symbol TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_citations_ledger ON citations(ledger_id);
-CREATE INDEX IF NOT EXISTS idx_citations_file ON citations(file);
 
 CREATE TABLE IF NOT EXISTS doc_sections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,6 +401,7 @@ CREATE TABLE IF NOT EXISTS embeddings (
 );
 CREATE INDEX IF NOT EXISTS idx_embeddings_kind ON embeddings(kind);
 CREATE INDEX IF NOT EXISTS idx_embeddings_path ON embeddings(path);
+CREATE INDEX IF NOT EXISTS idx_embeddings_model ON embeddings(model);
 
 CREATE TABLE IF NOT EXISTS verified_cache (
     key TEXT PRIMARY KEY,
@@ -227,28 +410,45 @@ CREATE TABLE IF NOT EXISTS verified_cache (
     created_at INTEGER NOT NULL
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
-    symbol_id UNINDEXED,
-    name,
-    qualified_name,
-    file,
-    signature
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(
-    section_id UNINDEXED,
-    path,
-    heading,
-    slug,
-    body_text
-);
-
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_commits USING fts5(
     sha UNINDEXED,
     subject,
     author,
     files,
     ledger_ids
+);
+"#;
+
+const SCHEMA_V2_FTS_RESET_SQL: &str = r#"
+DROP TABLE IF EXISTS fts_symbols;
+DROP TABLE IF EXISTS fts_docs;
+DROP TABLE IF EXISTS fts_files;
+
+CREATE VIRTUAL TABLE fts_symbols USING fts5(
+    symbol_id UNINDEXED,
+    name,
+    ident_tokens,
+    qualified_name,
+    file,
+    path_tokens,
+    signature
+);
+
+CREATE VIRTUAL TABLE fts_docs USING fts5(
+    section_id UNINDEXED,
+    path,
+    path_tokens,
+    heading,
+    heading_tokens,
+    slug,
+    body_text
+);
+
+CREATE VIRTUAL TABLE fts_files USING fts5(
+    path UNINDEXED,
+    path_exact,
+    path_tokens,
+    language
 );
 "#;
 
@@ -262,13 +462,7 @@ pub fn encode_vector(vec: &[f32], encoding: VectorEncoding) -> Vec<u8> {
             }
             out
         }
-        VectorEncoding::F16 => {
-            let mut out = Vec::with_capacity(vec.len() * 2);
-            for &v in vec {
-                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-            }
-            out
-        }
+        VectorEncoding::F16 => encode_f16_le(vec),
     }
 }
 
@@ -279,104 +473,8 @@ pub fn decode_vector(bytes: &[u8], encoding: VectorEncoding) -> Vec<f32> {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
-        VectorEncoding::F16 => bytes
-            .chunks_exact(2)
-            .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
-            .collect(),
+        VectorEncoding::F16 => decode_f16_le(bytes),
     }
-}
-
-/// Computes cosine similarity between two equal-length vectors (returns `0.0` if
-/// mismatched or zero-norm).
-pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    let mut dot = 0.0f64;
-    let mut norm_a = 0.0f64;
-    let mut norm_b = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = f64::from(x);
-        let yf = f64::from(y);
-        dot += xf * yf;
-        norm_a += xf * xf;
-        norm_b += yf * yf;
-    }
-    let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom == 0.0 {
-        0.0
-    } else {
-        (dot / denom) as f32
-    }
-}
-
-/// IEEE 754 binary32 -> binary16 (round-to-nearest-even) without external crates.
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 0xff {
-        // Inf or NaN
-        return if mant == 0 {
-            sign | 0x7c00
-        } else {
-            sign | 0x7e00 | ((mant >> 13) as u16)
-        };
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7c00; // overflow -> Inf
-    }
-    if unbiased < -24 {
-        return sign; // underflow -> 0
-    }
-    if unbiased < -14 {
-        // Subnormal f16
-        let shift = (-14 - unbiased) as u32;
-        let sub = (mant | 0x0080_0000) >> (shift + 13);
-        return sign | (sub as u16);
-    }
-
-    let f16_exp = ((unbiased + 15) as u16) << 10;
-    let f16_mant = (mant >> 13) as u16;
-    let round_bit = (mant >> 12) & 1;
-    let sticky = mant & 0x0fff;
-    let mut res = sign | f16_exp | f16_mant;
-    if round_bit != 0 && (sticky != 0 || (f16_mant & 1) != 0) {
-        res = res.wrapping_add(1);
-    }
-    res
-}
-
-/// IEEE 754 binary16 -> binary32.
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        // Subnormal
-        let mut m = mant;
-        let mut e: i32 = -14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03ff;
-        let f32_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f32_exp | (m << 13));
-    }
-    if exp == 0x1f {
-        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
-    }
-    let f32_exp = (exp + 112) << 23;
-    f32::from_bits(sign | f32_exp | (mant << 13))
 }
 
 #[cfg(test)]
@@ -406,11 +504,15 @@ mod tests {
         let mmap_size: i64 = conn
             .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
             .expect("mmap_size");
+        let user_version: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("user_version");
 
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(busy_timeout, DEFAULT_BUSY_TIMEOUT_MS);
         assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
         assert_eq!(mmap_size, DEFAULT_MMAP_BYTES);
+        assert_eq!(user_version, SCHEMA_VERSION);
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);

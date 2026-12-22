@@ -1,8 +1,6 @@
-//! Additive storage traits and types for citations, embeddings, and verified scout cache.
+//! Additive storage traits and types for embeddings and verified scout cache.
 
 use std::collections::BTreeMap;
-
-use intel_proto::CitationSite;
 
 use crate::{StoreError, WorktreeScope};
 
@@ -28,6 +26,16 @@ impl VectorEncoding {
             _ => Self::F32,
         }
     }
+}
+
+/// Redacted text chunk eligible for incremental vector embedding into SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedChunk {
+    pub item_id: String,
+    pub kind: String,
+    pub path: String,
+    pub blob_sha: String,
+    pub text: String,
 }
 
 /// Persisted vector embedding keyed by symbol/doc/commit ID.
@@ -61,21 +69,6 @@ pub struct VerifiedCacheEntry {
     pub cited_blobs: BTreeMap<String, String>,
     pub brief_json: String,
     pub created_at: i64,
-}
-
-/// Traceability (`covers:` / `verifies:`) query surface.
-pub trait CitationStore: Send + Sync {
-    fn citations_for_ledger(
-        &self,
-        scope: &WorktreeScope,
-        ledger_id: &str,
-    ) -> Result<Vec<CitationSite>, StoreError>;
-
-    fn citations_in_file(
-        &self,
-        scope: &WorktreeScope,
-        path: &str,
-    ) -> Result<Vec<CitationSite>, StoreError>;
 }
 
 /// Vector embedding read/write/cosine-search surface consumed by `intel-scout`.

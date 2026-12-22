@@ -1,5 +1,5 @@
 //! Shared SQLite index store (`SqliteIndexStore`) implementing `IndexStore`,
-//! `IndexWriter`, `CitationStore`, `EmbeddingStore`, and `VerifiedCacheStore`.
+//! `IndexWriter`, `EmbeddingStore`, and `VerifiedCacheStore`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,8 +13,10 @@ use intel_parse::{
     ParsedFile, ParserRegistry, ScipIngester,
 };
 use intel_proto::{
-    redact_secrets, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, IndexState,
-    IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind, SymbolRecord, SyncData,
+    escape_fts5_term, expand_fts_or_query, normalize_rel_path, redact_secrets,
+    split_identifier_tokens, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, EmbedScope,
+    IndexState, IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind, SymbolRecord,
+    SyncData,
 };
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -26,16 +28,19 @@ use crate::overlay::{
     run_edges_plugin, OverlayCache, OverlaySnapshot,
 };
 use crate::schema::{
-    cosine_similarity, decode_vector, encode_vector, open_and_migrate, resolve_db_path,
+    compute_symbol_ident_tokens, cosine_similarity, decode_vector, encode_vector, open_and_migrate,
+    rebuild_fts_docs, rebuild_fts_files, rebuild_fts_symbols, resolve_db_path,
 };
 use crate::traits::{
-    CitationStore, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
+    EmbedChunk, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
     VerifiedCacheEntry, VerifiedCacheStore,
 };
-use crate::{IndexStore, IndexWriter, StoreError, WorktreeScope};
+use crate::{IndexStore, IndexWriter, RepoMapStats, StoreError, WorktreeScope};
 
 const MAX_INDEXED_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COMMIT_HISTORY_LIMIT: usize = 500;
+const EMBED_COMMIT_HISTORY_LIMIT: i64 = 200;
+const MAX_EMBED_CHUNK_BYTES: usize = 8192;
 pub const ENV_AIRA_INTEL_THREADS: &str = "AIRA_INTEL_THREADS";
 
 /// Resolves the bounded Rayon worker thread count used during `sync`/`index`.
@@ -427,9 +432,11 @@ impl SqliteIndexStore {
         for item in &parsed_items {
             paths_to_purge.push(item.path.as_str());
         }
-        let (deleted_syms, deleted_docs) = purge_paths_without_fts(&tx, &paths_to_purge)?;
-        let rebuild_fts_symbols = deleted_syms > 0;
-        let rebuild_fts_docs = deleted_docs > 0;
+        let (deleted_syms, deleted_docs, deleted_files) =
+            purge_paths_without_fts(&tx, &paths_to_purge)?;
+        let rebuild_fts_syms = deleted_syms > 0;
+        let rebuild_fts_doc = deleted_docs > 0;
+        let rebuild_fts_file = deleted_files > 0;
 
         let mut symbols_indexed = 0usize;
         let mut edges_indexed = 0usize;
@@ -448,23 +455,18 @@ impl SqliteIndexStore {
                 ],
             )
             .map_err(sql_err)?;
+            if !rebuild_fts_file {
+                insert_file_fts(&tx, &item.path, &item.language)?;
+            }
 
             if let Some(ref parsed) = item.code {
                 for sym in &parsed.symbols {
-                    insert_symbol_row(&tx, sym, !rebuild_fts_symbols)?;
+                    insert_symbol_row(&tx, sym, !rebuild_fts_syms)?;
                     symbols_indexed += 1;
                 }
                 for edge in &parsed.edges {
                     insert_edge_row(&tx, edge)?;
                     edges_indexed += 1;
-                }
-                for cite in &parsed.citations {
-                    tx.execute(
-                        "INSERT INTO citations (ledger_id, kind, file, line, symbol)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![cite.ledger_id, cite.kind, cite.file, cite.line, cite.symbol],
-                    )
-                    .map_err(sql_err)?;
                 }
             }
 
@@ -489,14 +491,9 @@ impl SqliteIndexStore {
                     ],
                 )
                 .map_err(sql_err)?;
-                if !rebuild_fts_docs {
+                if !rebuild_fts_doc {
                     let sec_id = tx.last_insert_rowid();
-                    tx.execute(
-                        "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![sec_id, sec.path, sec.heading, sec.slug, body],
-                    )
-                    .map_err(sql_err)?;
+                    insert_doc_fts(&tx, sec_id, &sec.path, &sec.heading, &sec.slug, body)?;
                 }
             }
 
@@ -523,25 +520,16 @@ impl SqliteIndexStore {
             }
         }
 
-        // Rebuild FTS5 indexes once per sync when any symbol/doc rows were purged,
+        // Rebuild FTS5 indexes once per sync when any symbol/doc/file rows were purged,
         // avoiding O(N_deleted * N_fts_rows) full-table scans on UNINDEXED FTS columns.
-        if rebuild_fts_symbols {
-            tx.execute("DELETE FROM fts_symbols", []).map_err(sql_err)?;
-            tx.execute(
-                "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
-                 SELECT id, name, qualified_name, file, COALESCE(signature, '') FROM symbols",
-                [],
-            )
-            .map_err(sql_err)?;
+        if rebuild_fts_syms {
+            rebuild_fts_symbols(&tx)?;
         }
-        if rebuild_fts_docs {
-            tx.execute("DELETE FROM fts_docs", []).map_err(sql_err)?;
-            tx.execute(
-                "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
-                 SELECT id, path, heading, slug, body_text FROM doc_sections",
-                [],
-            )
-            .map_err(sql_err)?;
+        if rebuild_fts_doc {
+            rebuild_fts_docs(&tx)?;
+        }
+        if rebuild_fts_file {
+            rebuild_fts_files(&tx)?;
         }
 
         // Refresh commits index.
@@ -787,18 +775,7 @@ impl SqliteIndexStore {
                 )
                 .map_err(sql_err)?;
             if inserted > 0 {
-                tx.execute(
-                    "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        sym.id,
-                        sym.name,
-                        sym.qualified_name,
-                        sym.file,
-                        sym.signature.as_deref().unwrap_or("")
-                    ],
-                )
-                .map_err(sql_err)?;
+                insert_symbol_fts(&tx, sym)?;
             }
         }
 
@@ -860,6 +837,273 @@ impl SqliteIndexStore {
         tx.commit()
             .map_err(|e| StoreError::Backend(format!("commit scip tx: {e}")))?;
         Ok(ingested)
+    }
+
+    /// Lists redacted chunks eligible for incremental vector embedding under `embed_scope`.
+    /// - `EmbedScope::Docs`: non-retired `doc_sections` (`doc:<id>`), `ledger_entries`
+    ///   (`ledger:<id>`), and recent `commits` (`commit:<sha>`, limit 200).
+    /// - `EmbedScope::Code`: top-level `symbols` (`sym:<symbol_id>`).
+    /// - `EmbedScope::All`: both `Docs` and `Code`.
+    pub fn list_embeddable_chunks(
+        &self,
+        scope: &WorktreeScope,
+        embed_scope: EmbedScope,
+    ) -> Result<Vec<EmbedChunk>, StoreError> {
+        let (conn_arc, _base_sha) = self.require_ready_base(scope)?;
+        let conn = lock_conn(&conn_arc)?;
+        let mut chunks = Vec::new();
+
+        let include_docs = matches!(embed_scope, EmbedScope::Docs | EmbedScope::All);
+        let include_code = matches!(embed_scope, EmbedScope::Code | EmbedScope::All);
+
+        if include_docs {
+            // 1. Non-retired doc_sections
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, path, heading, COALESCE(blob_sha, ''), body_text
+                         FROM doc_sections
+                         WHERE retired = 0
+                         ORDER BY id ASC",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(sql_err)?;
+                for row in rows {
+                    let (id, path, heading, blob_sha, body_text) = row.map_err(sql_err)?;
+                    let raw = format!("{path} — {heading}\n{body_text}");
+                    let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                    if !text.is_empty() {
+                        chunks.push(EmbedChunk {
+                            item_id: format!("doc:{id}"),
+                            kind: "doc".to_string(),
+                            path,
+                            blob_sha,
+                            text,
+                        });
+                    }
+                }
+            }
+
+            // 2. Ledger entries
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, status, title, file, COALESCE(body_excerpt, ''), COALESCE(blob_sha, '')
+                         FROM ledger_entries
+                         ORDER BY id ASC",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(sql_err)?;
+                for row in rows {
+                    let (id, status, title, file, excerpt, blob_sha) = row.map_err(sql_err)?;
+                    let raw = if excerpt.trim().is_empty() {
+                        format!("{id} [{status}] {title}")
+                    } else {
+                        format!("{id} [{status}] {title}\n{excerpt}")
+                    };
+                    let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                    if !text.is_empty() {
+                        chunks.push(EmbedChunk {
+                            item_id: format!("ledger:{id}"),
+                            kind: "ledger".to_string(),
+                            path: file,
+                            blob_sha,
+                            text,
+                        });
+                    }
+                }
+            }
+
+            // 3. Recent commits (limit 200)
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT sha, short_sha, subject, files_json, ledger_ids_json
+                         FROM commits
+                         ORDER BY timestamp DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(params![EMBED_COMMIT_HISTORY_LIMIT], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(sql_err)?;
+                for row in rows {
+                    let (sha, short_sha, subject, files_json, ledger_json) =
+                        row.map_err(sql_err)?;
+                    let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                    let ledgers: Vec<String> =
+                        serde_json::from_str(&ledger_json).unwrap_or_default();
+                    let mut raw = format!("{short_sha} {subject}");
+                    if !files.is_empty() {
+                        raw.push_str("\nfiles: ");
+                        raw.push_str(&files.join(", "));
+                    }
+                    if !ledgers.is_empty() {
+                        raw.push_str("\nledgers: ");
+                        raw.push_str(&ledgers.join(", "));
+                    }
+                    let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                    if !text.is_empty() {
+                        chunks.push(EmbedChunk {
+                            item_id: format!("commit:{sha}"),
+                            kind: "commit".to_string(),
+                            path: files.first().cloned().unwrap_or_default(),
+                            blob_sha: sha,
+                            text,
+                        });
+                    }
+                }
+            }
+        }
+
+        if include_code {
+            // 4. Top-level symbols
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, qualified_name, file, COALESCE(signature, ''), COALESCE(blob_sha, '')
+                     FROM symbols
+                     WHERE parent_symbol IS NULL OR parent_symbol = ''
+                     ORDER BY file ASC, start_line ASC, id ASC",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(sql_err)?;
+            for row in rows {
+                let (id, qualified_name, file, signature, blob_sha) = row.map_err(sql_err)?;
+                let raw = if signature.trim().is_empty() {
+                    format!("{file} :: {qualified_name}")
+                } else {
+                    format!("{file} :: {qualified_name}\n{signature}")
+                };
+                let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                if !text.is_empty() {
+                    chunks.push(EmbedChunk {
+                        item_id: format!("sym:{id}"),
+                        kind: "symbol".to_string(),
+                        path: file,
+                        blob_sha,
+                        text,
+                    });
+                }
+            }
+        }
+
+        Ok(chunks)
+    }
+
+    /// Returns a map of `item_id -> blob_sha` for all persisted embeddings belonging to `model`.
+    pub fn list_embedding_blobs(
+        &self,
+        scope: &WorktreeScope,
+        model: &str,
+    ) -> Result<HashMap<String, String>, StoreError> {
+        let conn_arc = self.connection_for_scope(scope)?;
+        let conn = lock_conn(&conn_arc)?;
+        let mut stmt = conn
+            .prepare("SELECT key, COALESCE(blob_sha, '') FROM embeddings WHERE model = ?1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![model], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (k, sha) = row.map_err(sql_err)?;
+            out.insert(k, sha);
+        }
+        Ok(out)
+    }
+
+    /// Deletes embeddings for `model` whose `key` is not in `keep_ids`, returning
+    /// the number of rows deleted.
+    pub fn prune_stale_embeddings(
+        &self,
+        scope: &WorktreeScope,
+        model: &str,
+        keep_ids: &HashSet<String>,
+    ) -> Result<usize, StoreError> {
+        let conn_arc = self.connection_for_scope(scope)?;
+        let mut conn = lock_conn(&conn_arc)?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let stale_keys: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT key FROM embeddings WHERE model = ?1")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![model], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            let mut doomed = Vec::new();
+            for row in rows {
+                let k = row.map_err(sql_err)?;
+                if !keep_ids.contains(&k) {
+                    doomed.push(k);
+                }
+            }
+            doomed
+        };
+        if !stale_keys.is_empty() {
+            let mut del = tx
+                .prepare("DELETE FROM embeddings WHERE key = ?1 AND model = ?2")
+                .map_err(sql_err)?;
+            for key in &stale_keys {
+                del.execute(params![key, model]).map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(stale_keys.len())
+    }
+
+    /// Returns total persisted embeddings in SQLite for `scope` (0 if DB does not exist yet).
+    pub fn count_embeddings(&self, scope: &WorktreeScope) -> Result<usize, StoreError> {
+        let path = self.db_path_for_scope(scope);
+        if !path.exists() {
+            return Ok(0);
+        }
+        let conn_arc = self.connection_for_scope(scope)?;
+        let conn = lock_conn(&conn_arc)?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+            .map_err(sql_err)?;
+        Ok(count.max(0) as usize)
     }
 }
 
@@ -986,9 +1230,11 @@ impl IndexStore for SqliteIndexStore {
         let conn = lock_conn(&conn_arc)?;
 
         let q_lower = trimmed.to_ascii_lowercase();
-        let fetch_cap = (limit * 4).max(40) as i64;
+        let fts_terms = build_symbol_fts_terms(trimmed);
+        let unquoted_terms = unquote_fts_terms(&fts_terms);
+        let fetch_cap = (limit * 4).clamp(40, 200) as i64;
         let mut seen_ids = HashSet::new();
-        let mut candidates: Vec<(i32, SymbolRecord)> = Vec::new();
+        let mut candidates: Vec<(f64, SymbolRecord)> = Vec::new();
 
         // 1. Indexed exact match on name / qualified_name (O(log N) via B-tree indexes).
         {
@@ -1005,19 +1251,22 @@ impl IndexStore for SqliteIndexStore {
                 .map_err(sql_err)?;
             for sym in rows.flatten() {
                 if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
-                    let score = score_symbol_match(&sym, &q_lower);
+                    let score = symbol_exact_or_suffix_bonus(&sym, &q_lower).max(1_000_000.0);
                     candidates.push((score, sym));
                 }
             }
         }
 
-        // 2. Subquery-bounded FTS5 search so SQLite ranks inside the inverted index
-        //    and performs at most `fetch_cap` primary-key lookups into `symbols`.
-        if let Some(fts_q) = build_fts5_query(trimmed) {
+        // 2. Identifier-aware weighted-OR FTS5 search ranked by column-weighted BM25:
+        //    (symbol_id=0.0, name=10.0, ident_tokens=6.0, qualified_name=5.0,
+        //     file=3.0, path_tokens=4.0, signature=1.5).
+        if !fts_terms.is_empty() {
+            let fts_q = fts_terms.join(" OR ");
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT s.id, s.name, s.qualified_name, s.kind, s.language, s.file, s.start_line, s.end_line, s.signature, s.parent_symbol, s.is_test, s.blob_sha
+                "SELECT s.id, s.name, s.qualified_name, s.kind, s.language, s.file, s.start_line,
+                        s.end_line, s.signature, s.parent_symbol, s.is_test, s.blob_sha, f.r
                  FROM (
-                     SELECT symbol_id, bm25(fts_symbols) AS r
+                     SELECT symbol_id, bm25(fts_symbols, 0.0, 10.0, 6.0, 5.0, 3.0, 4.0, 1.5) AS r
                      FROM fts_symbols
                      WHERE fts_symbols MATCH ?1
                      ORDER BY r
@@ -1026,11 +1275,16 @@ impl IndexStore for SqliteIndexStore {
                  JOIN symbols s ON s.id = f.symbol_id
                  ORDER BY f.r",
             ) {
-                if let Ok(rows) = stmt.query_map(params![fts_q, fetch_cap], row_to_symbol) {
-                    for sym in rows.flatten() {
+                if let Ok(rows) = stmt.query_map(params![fts_q, fetch_cap], |row| {
+                    let sym = row_to_symbol(row)?;
+                    let bm25: f64 = row.get(12).unwrap_or(0.0);
+                    Ok((sym, bm25))
+                }) {
+                    for (sym, bm25) in rows.flatten() {
                         if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
-                            let score = score_symbol_match(&sym, &q_lower).max(10);
-                            candidates.push((score, sym));
+                            let tier = symbol_exact_or_suffix_bonus(&sym, &q_lower);
+                            let bm25_pos = (-bm25).max(0.0);
+                            candidates.push((tier + bm25_pos, sym));
                         }
                     }
                 }
@@ -1038,8 +1292,7 @@ impl IndexStore for SqliteIndexStore {
         }
 
         // 3. Substring LIKE fallback ONLY for single-token identifier queries when
-        //    indexed exact + FTS5 hits are insufficient (avoids repeated full-table
-        //    scans on large repositories during multi-word scout queries).
+        //    indexed exact + FTS5 hits are insufficient.
         if candidates.len() < limit && !trimmed.contains(char::is_whitespace) && trimmed.len() >= 2
         {
             let like_pat = format!("%{trimmed}%");
@@ -1056,27 +1309,29 @@ impl IndexStore for SqliteIndexStore {
                 .map_err(sql_err)?;
             for sym in rows.flatten() {
                 if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
-                    let score = score_symbol_match(&sym, &q_lower);
+                    let score = symbol_exact_or_suffix_bonus(&sym, &q_lower)
+                        + score_symbol_substring(&sym, &q_lower);
                     candidates.push((score, sym));
                 }
             }
         }
         drop(conn);
 
-        // 3. Overlay symbols.
+        // 4. Live worktree overlay symbols (with identifier-token splitting).
         for pf in overlay.code_files.values() {
             for sym in &pf.symbols {
-                let score = score_symbol_match(sym, &q_lower);
-                if score > 0 && seen_ids.insert(sym.id.clone()) {
+                let score = score_overlay_symbol(sym, &q_lower, &unquoted_terms);
+                if score > 0.0 && seen_ids.insert(sym.id.clone()) {
                     candidates.push((score, sym.clone()));
                 }
             }
         }
 
         candidates.sort_by(|a, b| {
-            b.0.cmp(&a.0)
+            b.0.total_cmp(&a.0)
                 .then_with(|| a.1.file.cmp(&b.1.file))
                 .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+                .then_with(|| a.1.id.cmp(&b.1.id))
         });
         candidates.truncate(limit);
         Ok(candidates.into_iter().map(|(_, s)| s).collect())
@@ -1211,26 +1466,30 @@ impl IndexStore for SqliteIndexStore {
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
         let conn = lock_conn(&conn_arc)?;
 
-        let fetch_cap = (limit * 4).max(40) as i64;
+        let fts_terms = expand_fts_or_query(trimmed);
+        let unquoted_terms = unquote_fts_terms(&fts_terms);
+        let fetch_cap = (limit * 4).clamp(40, 200) as i64;
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut hits: Vec<(i64, DocSection)> = Vec::new();
 
-        // 1. Subquery-bounded FTS5 search on `fts_docs` so SQLite scores in the
-        //    inverted index and performs at most `fts_cap` PK lookups into `doc_sections`.
+        // 1. Subquery-bounded weighted-OR FTS5 search on `fts_docs`:
+        //    (section_id=0.0, path=3.0, path_tokens=4.0, heading=8.0,
+        //     heading_tokens=6.0, slug=4.0, body_text=1.0).
         let fts_cap = (limit * 8).clamp(64, 200) as i64;
-        if let Some(fts_q) = build_fts5_query(trimmed) {
+        if !fts_terms.is_empty() {
+            let fts_q = fts_terms.join(" OR ");
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT d.path, d.heading, d.level, d.section_num, d.slug, d.start_line, d.end_line,
                         d.token_estimate, d.weight, d.retired, d.blob_sha, f.r
                  FROM (
-                     SELECT section_id, bm25(fts_docs) AS r
+                     SELECT section_id, bm25(fts_docs, 0.0, 3.0, 4.0, 8.0, 6.0, 4.0, 1.0) AS r
                      FROM fts_docs
                      WHERE fts_docs MATCH ?1
                      ORDER BY r
                      LIMIT ?2
                  ) f
                  JOIN doc_sections d ON d.id = f.section_id
-                 ORDER BY d.retired ASC, d.weight DESC, f.r ASC",
+                 ORDER BY d.retired ASC, (d.weight * 10 - CAST(f.r * 100 AS INTEGER)) DESC",
             ) {
                 if let Ok(rows) = stmt.query_map(params![fts_q, fts_cap], |row| {
                     let sec = row_to_doc_section(row)?;
@@ -1241,7 +1500,7 @@ impl IndexStore for SqliteIndexStore {
                         if !overlay.shadows_path(&sec.path)
                             && seen.insert((sec.path.clone(), sec.slug.clone()))
                         {
-                            let rank = score_doc_hit(&sec, (-bm25 * 100.0) as i64);
+                            let rank = score_doc_hit(&sec, ((-bm25).max(0.0) * 100.0) as i64);
                             hits.push((rank, sec));
                         }
                     }
@@ -1276,26 +1535,20 @@ impl IndexStore for SqliteIndexStore {
         }
         drop(conn);
 
-        // 3. Live overlay docs.
+        // 3. Live overlay docs (identifier-aware weighted-OR matching).
         let q_lower = trimmed.to_ascii_lowercase();
-        let terms: Vec<&str> = q_lower.split_whitespace().collect();
         for (path, sections) in &overlay.doc_files {
+            let path_tok_str = split_identifier_tokens(path);
+            let path_toks: HashSet<&str> = path_tok_str.split_whitespace().collect();
             for sec in sections {
                 let body = overlay
                     .doc_bodies
                     .get(&(path.clone(), sec.slug.clone()))
                     .map(String::as_str)
                     .unwrap_or("");
-                let hay = format!("{} {} {}", sec.heading, sec.slug, body).to_ascii_lowercase();
-                if terms.iter().all(|t| hay.contains(t))
-                    && seen.insert((sec.path.clone(), sec.slug.clone()))
-                {
-                    let bonus = if sec.heading.to_ascii_lowercase().contains(&q_lower) {
-                        200
-                    } else {
-                        80
-                    };
-                    hits.push((score_doc_hit(sec, bonus), sec.clone()));
+                let score = score_overlay_doc(sec, &path_toks, body, &q_lower, &unquoted_terms);
+                if score > 0 && seen.insert((sec.path.clone(), sec.slug.clone())) {
+                    hits.push((score_doc_hit(sec, score), sec.clone()));
                 }
             }
         }
@@ -1455,96 +1708,245 @@ impl IndexStore for SqliteIndexStore {
             redacted: redacted.redacted,
         })
     }
-}
 
-impl CitationStore for SqliteIndexStore {
-    fn citations_for_ledger(
+    fn find_files(
         &self,
         scope: &WorktreeScope,
-        ledger_id: &str,
-    ) -> Result<Vec<CitationSite>, StoreError> {
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
         let (conn_arc, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-        let mut out: Vec<CitationSite> = {
-            let conn = lock_conn(&conn_arc)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT ledger_id, kind, file, line, symbol
-                     FROM citations WHERE ledger_id = ?1
-                     ORDER BY file ASC, line ASC",
-                )
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(params![ledger_id], |row| {
-                    Ok(CitationSite {
-                        ledger_id: row.get(0)?,
-                        kind: row.get(1)?,
-                        file: row.get(2)?,
-                        line: row.get(3)?,
-                        symbol: row.get(4)?,
-                    })
-                })
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?;
-            rows.into_iter()
-                .filter(|c| !overlay.shadows_path(&c.file))
-                .collect()
-        };
+        let conn = lock_conn(&conn_arc)?;
 
-        for pf in overlay.code_files.values() {
-            for cite in &pf.citations {
-                if cite.ledger_id == ledger_id {
-                    out.push(cite.clone());
+        let q_lower = trimmed.to_ascii_lowercase();
+        let fts_terms = build_symbol_fts_terms(trimmed);
+        let unquoted_terms = unquote_fts_terms(&fts_terms);
+        let fetch_cap = (limit * 4).clamp(40, 200) as i64;
+        let mut seen = HashSet::new();
+        let mut candidates: Vec<(f64, String)> = Vec::new();
+
+        // 1. Weighted-OR FTS5 query over `fts_files`:
+        //    (path=0.0, path_exact=8.0, path_tokens=5.0, language=1.0).
+        if !fts_terms.is_empty() {
+            let fts_q = fts_terms.join(" OR ");
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT path, bm25(fts_files, 0.0, 8.0, 5.0, 1.0) AS r
+                 FROM fts_files
+                 WHERE fts_files MATCH ?1
+                 ORDER BY r
+                 LIMIT ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_q, fetch_cap], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                }) {
+                    for (path, bm25) in rows.flatten() {
+                        if !overlay.shadows_path(&path) && seen.insert(path.clone()) {
+                            let tier = file_exact_or_suffix_bonus(&path, &q_lower);
+                            candidates.push((tier + (-bm25).max(0.0), path));
+                        }
+                    }
                 }
             }
         }
 
-        out.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
-        Ok(out)
+        // 2. Single-token substring LIKE fallback when FTS5 returned fewer than `limit` hits.
+        if candidates.len() < limit && !trimmed.contains(char::is_whitespace) && trimmed.len() >= 2
+        {
+            let like_pat = format!("%{trimmed}%");
+            let mut stmt = conn
+                .prepare("SELECT path FROM files WHERE path LIKE ?1 LIMIT ?2")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![like_pat, fetch_cap], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for path in rows.flatten() {
+                if !overlay.shadows_path(&path) && seen.insert(path.clone()) {
+                    let tier = file_exact_or_suffix_bonus(&path, &q_lower);
+                    candidates.push((tier + 2.0, path));
+                }
+            }
+        }
+        drop(conn);
+
+        // 3. Live worktree overlay files (added/modified files shadow base; deleted suppressed).
+        for path in &overlay.modified_paths {
+            if overlay.deleted_paths.contains(path) {
+                continue;
+            }
+            let lang = overlay
+                .code_files
+                .get(path)
+                .map(|pf| pf.language.as_str())
+                .unwrap_or_else(|| {
+                    if is_markdown_path(path) {
+                        "markdown"
+                    } else {
+                        "text"
+                    }
+                });
+            let score = score_overlay_file(path, lang, &q_lower, &unquoted_terms);
+            if score > 0.0 && seen.insert(path.clone()) {
+                candidates.push((score, path.clone()));
+            }
+        }
+
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(limit);
+        Ok(candidates.into_iter().map(|(_, p)| p).collect())
     }
 
-    fn citations_in_file(
-        &self,
-        scope: &WorktreeScope,
-        path: &str,
-    ) -> Result<Vec<CitationSite>, StoreError> {
-        let norm = normalize_rel_path(path);
+    fn repo_map_stats(&self, scope: &WorktreeScope) -> Result<RepoMapStats, StoreError> {
         let (conn_arc, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-
-        if overlay.deleted_paths.contains(&norm) {
-            return Ok(Vec::new());
-        }
-        if overlay.modified_paths.contains(&norm) {
-            return Ok(overlay
-                .code_files
-                .get(&norm)
-                .map(|pf| pf.citations.clone())
-                .unwrap_or_default());
-        }
-
         let conn = lock_conn(&conn_arc)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT ledger_id, kind, file, line, symbol
-                 FROM citations WHERE file = ?1 ORDER BY line ASC",
-            )
+
+        // 1. Files & language breakdown (applying overlay shadows/additions).
+        let mut file_langs: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT path, language FROM files")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql_err)?;
+            for row in rows {
+                let (path, lang) = row.map_err(sql_err)?;
+                if !overlay.shadows_path(&path) {
+                    file_langs.insert(path, lang);
+                }
+            }
+        }
+        let overlay_ledger_files: HashSet<&str> = overlay
+            .ledger_entries
+            .values()
+            .map(|l| l.file.as_str())
+            .collect();
+        for path in &overlay.modified_paths {
+            if overlay.deleted_paths.contains(path) {
+                continue;
+            }
+            if let Some(pf) = overlay.code_files.get(path) {
+                file_langs.insert(path.clone(), pf.language.clone());
+            } else if overlay.doc_files.contains_key(path)
+                || is_markdown_path(path)
+                || overlay_ledger_files.contains(path.as_str())
+            {
+                file_langs.insert(path.clone(), "markdown".to_string());
+            } else if path == ".aira/config" {
+                file_langs.insert(path.clone(), "text".to_string());
+            }
+        }
+
+        let files_total = file_langs.len();
+        let mut lang_counts_map: HashMap<String, usize> = HashMap::new();
+        for lang in file_langs.values() {
+            *lang_counts_map.entry(lang.clone()).or_insert(0) += 1;
+        }
+        let mut languages: Vec<(String, usize)> = lang_counts_map.into_iter().collect();
+        languages.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // 2. Per-file symbol counts & symbols_total (include 0-symbol indexed files so
+        //    unit aggregation can derive both file and symbol totals from one map).
+        let mut file_sym_map: HashMap<String, usize> =
+            file_langs.keys().map(|p| (p.clone(), 0usize)).collect();
+        {
+            let mut stmt = conn
+                .prepare("SELECT file, COUNT(*) FROM symbols GROUP BY file")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(sql_err)?;
+            for row in rows {
+                let (file, cnt) = row.map_err(sql_err)?;
+                if !overlay.shadows_path(&file) {
+                    file_sym_map.insert(file, cnt.max(0) as usize);
+                }
+            }
+        }
+        for (path, pf) in &overlay.code_files {
+            if !overlay.deleted_paths.contains(path) {
+                file_sym_map.insert(path.clone(), pf.symbols.len());
+            }
+        }
+        let symbols_total: usize = file_sym_map.values().sum();
+        let mut file_symbol_counts: Vec<(String, usize)> = file_sym_map.into_iter().collect();
+        file_symbol_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // 3. Edges total (fast COUNT(*) when overlay is clean; grouped delta when dirty).
+        let edges_total: usize = if overlay.overlay_files() == 0 {
+            let cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))
+                .map_err(sql_err)?;
+            cnt.max(0) as usize
+        } else {
+            let mut base_edges = 0usize;
+            let mut stmt = conn
+                .prepare("SELECT file, COUNT(*) FROM edges GROUP BY file")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(sql_err)?;
+            for row in rows {
+                let (file, cnt) = row.map_err(sql_err)?;
+                if !overlay.shadows_path(&file) {
+                    base_edges += cnt.max(0) as usize;
+                }
+            }
+            let overlay_code_edges: usize = overlay
+                .code_files
+                .iter()
+                .filter(|(p, _)| !overlay.deleted_paths.contains(*p))
+                .map(|(_, pf)| pf.edges.len())
+                .sum();
+            base_edges + overlay_code_edges + overlay.plugin_edges.len()
+        };
+
+        // 4. Doc section counts & doc_sections_total.
+        let mut doc_map: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT path, COUNT(*) FROM doc_sections GROUP BY path")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(sql_err)?;
+            for row in rows {
+                let (path, cnt) = row.map_err(sql_err)?;
+                if !overlay.shadows_path(&path) {
+                    doc_map.insert(path, cnt.max(0) as usize);
+                }
+            }
+        }
+        for (path, sections) in &overlay.doc_files {
+            if !overlay.deleted_paths.contains(path) && !sections.is_empty() {
+                doc_map.insert(path.clone(), sections.len());
+            }
+        }
+        let doc_sections_total: usize = doc_map.values().sum();
+        let mut doc_section_counts: Vec<(String, usize)> = doc_map.into_iter().collect();
+        doc_section_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // 5. Embeddings total.
+        let emb_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
             .map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![norm], |row| {
-                Ok(CitationSite {
-                    ledger_id: row.get(0)?,
-                    kind: row.get(1)?,
-                    file: row.get(2)?,
-                    line: row.get(3)?,
-                    symbol: row.get(4)?,
-                })
-            })
-            .map_err(sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql_err)?;
-        Ok(rows)
+        let embeddings_total = emb_cnt.max(0) as usize;
+
+        Ok(RepoMapStats {
+            files_total,
+            symbols_total,
+            edges_total,
+            doc_sections_total,
+            embeddings_total,
+            languages,
+            file_symbol_counts,
+            doc_section_counts,
+        })
     }
 }
 
@@ -1910,18 +2312,18 @@ fn should_index_path(
         || path == ".aira/config"
 }
 
-fn purge_paths_without_fts(tx: &Connection, paths: &[&str]) -> Result<(usize, usize), StoreError> {
+fn purge_paths_without_fts(
+    tx: &Connection,
+    paths: &[&str],
+) -> Result<(usize, usize, usize), StoreError> {
     if paths.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
     let mut del_symbols = tx
         .prepare("DELETE FROM symbols WHERE file = ?1")
         .map_err(sql_err)?;
     let mut del_edges = tx
         .prepare("DELETE FROM edges WHERE file = ?1")
-        .map_err(sql_err)?;
-    let mut del_citations = tx
-        .prepare("DELETE FROM citations WHERE file = ?1")
         .map_err(sql_err)?;
     let mut del_docs = tx
         .prepare("DELETE FROM doc_sections WHERE path = ?1")
@@ -1935,15 +2337,15 @@ fn purge_paths_without_fts(tx: &Connection, paths: &[&str]) -> Result<(usize, us
 
     let mut total_syms = 0usize;
     let mut total_docs = 0usize;
+    let mut total_files = 0usize;
     for path in paths {
         total_syms += del_symbols.execute(params![path]).map_err(sql_err)?;
         del_edges.execute(params![path]).map_err(sql_err)?;
-        del_citations.execute(params![path]).map_err(sql_err)?;
         total_docs += del_docs.execute(params![path]).map_err(sql_err)?;
         del_ledger.execute(params![path]).map_err(sql_err)?;
-        del_files.execute(params![path]).map_err(sql_err)?;
+        total_files += del_files.execute(params![path]).map_err(sql_err)?;
     }
-    Ok((total_syms, total_docs))
+    Ok((total_syms, total_docs, total_files))
 }
 
 fn insert_symbol_row(
@@ -1972,20 +2374,83 @@ fn insert_symbol_row(
     )
     .map_err(sql_err)?;
     if insert_fts {
-        tx.execute(
-            "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                sym.id,
-                sym.name,
-                sym.qualified_name,
-                sym.file,
-                sym.signature.as_deref().unwrap_or("")
-            ],
-        )
-        .map_err(sql_err)?;
+        insert_symbol_fts(tx, sym)?;
     }
     Ok(())
+}
+
+fn insert_symbol_fts(tx: &Connection, sym: &SymbolRecord) -> Result<(), StoreError> {
+    let ident_tokens = compute_symbol_ident_tokens(&sym.name, &sym.qualified_name);
+    let path_tokens = split_identifier_tokens(&sym.file);
+    tx.execute(
+        "INSERT INTO fts_symbols
+         (symbol_id, name, ident_tokens, qualified_name, file, path_tokens, signature)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            sym.id,
+            sym.name,
+            ident_tokens,
+            sym.qualified_name,
+            sym.file,
+            path_tokens,
+            sym.signature.as_deref().unwrap_or("")
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn insert_doc_fts(
+    tx: &Connection,
+    section_id: i64,
+    path: &str,
+    heading: &str,
+    slug: &str,
+    body: &str,
+) -> Result<(), StoreError> {
+    let path_tokens = split_identifier_tokens(path);
+    let heading_tokens = split_identifier_tokens(heading);
+    tx.execute(
+        "INSERT INTO fts_docs
+         (section_id, path, path_tokens, heading, heading_tokens, slug, body_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            section_id,
+            path,
+            path_tokens,
+            heading,
+            heading_tokens,
+            slug,
+            body
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn insert_file_fts(tx: &Connection, path: &str, language: &str) -> Result<(), StoreError> {
+    let path_tokens = split_identifier_tokens(path);
+    tx.execute(
+        "INSERT INTO fts_files (path, path_exact, path_tokens, language)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![path, path, path_tokens, language],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn redact_and_clamp(raw: &str, max_bytes: usize) -> String {
+    let redacted = redact_secrets(raw).text;
+    let trimmed = redacted.trim();
+    if trimmed.len() <= max_bytes {
+        trimmed.to_string()
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_string()
+    }
 }
 
 fn insert_edge_row(tx: &Connection, edge: &EdgeRecord) -> Result<(), StoreError> {
@@ -2196,43 +2661,175 @@ fn confidence_rank(c: EdgeConfidence) -> u8 {
     }
 }
 
-fn score_symbol_match(sym: &SymbolRecord, q_lower: &str) -> i32 {
+fn build_symbol_fts_terms(trimmed: &str) -> Vec<String> {
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        vec![escape_fts5_term(&trimmed.to_ascii_lowercase())]
+    } else {
+        expand_fts_or_query(trimmed)
+    }
+}
+
+fn unquote_fts_terms(fts_terms: &[String]) -> Vec<String> {
+    fts_terms
+        .iter()
+        .map(|t| {
+            t.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(t)
+                .replace("\"\"", "\"")
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn symbol_exact_or_suffix_bonus(sym: &SymbolRecord, q_lower: &str) -> f64 {
     let name_l = sym.name.to_ascii_lowercase();
     let qual_l = sym.qualified_name.to_ascii_lowercase();
     if name_l == q_lower || qual_l == q_lower {
-        100
-    } else if name_l.starts_with(q_lower) || qual_l.starts_with(q_lower) {
-        75
+        1_000_000.0
+    } else if qual_l.ends_with(&format!(".{q_lower}")) || qual_l.ends_with(&format!("::{q_lower}"))
+    {
+        500_000.0
+    } else {
+        0.0
+    }
+}
+
+fn score_symbol_substring(sym: &SymbolRecord, q_lower: &str) -> f64 {
+    let name_l = sym.name.to_ascii_lowercase();
+    let qual_l = sym.qualified_name.to_ascii_lowercase();
+    if name_l.starts_with(q_lower) || qual_l.starts_with(q_lower) {
+        8.0
     } else if name_l.contains(q_lower) || qual_l.contains(q_lower) {
-        50
+        4.0
     } else if sym
         .signature
         .as_deref()
         .map(|s| s.to_ascii_lowercase().contains(q_lower))
         .unwrap_or(false)
     {
-        25
+        1.5
     } else {
-        0
+        0.0
     }
+}
+
+fn score_overlay_symbol(sym: &SymbolRecord, q_lower: &str, query_terms: &[String]) -> f64 {
+    let mut score = symbol_exact_or_suffix_bonus(sym, q_lower);
+    let name_l = sym.name.to_ascii_lowercase();
+    let ident_str = compute_symbol_ident_tokens(&sym.name, &sym.qualified_name);
+    let ident_set: HashSet<&str> = ident_str.split_whitespace().collect();
+    let qual_str = split_identifier_tokens(&sym.qualified_name);
+    let qual_set: HashSet<&str> = qual_str.split_whitespace().collect();
+    let path_str = split_identifier_tokens(&sym.file);
+    let path_set: HashSet<&str> = path_str.split_whitespace().collect();
+    let sig_str = sym
+        .signature
+        .as_deref()
+        .map(split_identifier_tokens)
+        .unwrap_or_default();
+    let sig_set: HashSet<&str> = sig_str.split_whitespace().collect();
+
+    for term in query_terms {
+        let t = term.as_str();
+        if name_l == t {
+            score += 10.0;
+        }
+        if ident_set.contains(t) {
+            score += 6.0;
+        }
+        if qual_set.contains(t) {
+            score += 5.0;
+        }
+        if path_set.contains(t) {
+            score += 4.0;
+        }
+        if sig_set.contains(t) {
+            score += 1.5;
+        }
+    }
+
+    if !q_lower.contains(char::is_whitespace) && q_lower.len() >= 2 {
+        score += score_symbol_substring(sym, q_lower);
+    }
+    score
+}
+
+fn score_overlay_doc(
+    sec: &DocSection,
+    path_toks: &HashSet<&str>,
+    body: &str,
+    q_lower: &str,
+    query_terms: &[String],
+) -> i64 {
+    let heading_tok_str = split_identifier_tokens(&sec.heading);
+    let heading_toks: HashSet<&str> = heading_tok_str.split_whitespace().collect();
+    let slug_tok_str = split_identifier_tokens(&sec.slug);
+    let slug_toks: HashSet<&str> = slug_tok_str.split_whitespace().collect();
+    let body_lower = body.to_ascii_lowercase();
+
+    let mut score = 0i64;
+    for term in query_terms {
+        let t = term.as_str();
+        if heading_toks.contains(t) {
+            score += 600;
+        }
+        if path_toks.contains(t) {
+            score += 400;
+        }
+        if slug_toks.contains(t) {
+            score += 400;
+        }
+        if body_lower.contains(t) {
+            score += 100;
+        }
+    }
+    if !q_lower.is_empty() && sec.heading.to_ascii_lowercase().contains(q_lower) {
+        score += 800;
+    }
+    score
+}
+
+fn file_exact_or_suffix_bonus(path: &str, q_lower: &str) -> f64 {
+    let p_lower = path.to_ascii_lowercase();
+    if p_lower == q_lower {
+        1_000_000.0
+    } else if p_lower.ends_with(&format!("/{q_lower}")) {
+        500_000.0
+    } else {
+        0.0
+    }
+}
+
+fn score_overlay_file(path: &str, language: &str, q_lower: &str, query_terms: &[String]) -> f64 {
+    let mut score = file_exact_or_suffix_bonus(path, q_lower);
+    let p_lower = path.to_ascii_lowercase();
+    let lang_lower = language.to_ascii_lowercase();
+    let path_tok_str = split_identifier_tokens(path);
+    let path_toks: HashSet<&str> = path_tok_str.split_whitespace().collect();
+
+    for term in query_terms {
+        let t = term.as_str();
+        if p_lower.split('/').any(|seg| seg == t) {
+            score += 8.0;
+        }
+        if path_toks.contains(t) {
+            score += 5.0;
+        }
+        if lang_lower == t {
+            score += 1.0;
+        }
+    }
+
+    if !q_lower.contains(char::is_whitespace) && q_lower.len() >= 2 && p_lower.contains(q_lower) {
+        score += 2.0;
+    }
+    score
 }
 
 fn score_doc_hit(sec: &DocSection, base_score: i64) -> i64 {
-    let retired_penalty = if sec.retired { -10_000 } else { 0 };
+    let retired_penalty = if sec.retired { -1_000_000 } else { 0 };
     retired_penalty + i64::from(sec.weight) * 10 + i64::from(sec.level) * 5 + base_score
-}
-
-fn build_fts5_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" AND "))
-    }
 }
 
 fn expand_edge_dst_targets(dst: &str) -> Vec<String> {
@@ -2270,10 +2867,6 @@ fn dedup_and_sort_edges(edges: &mut Vec<EdgeRecord>) {
             e.line,
         ))
     });
-}
-
-fn normalize_rel_path(path: &str) -> String {
-    path.trim().trim_start_matches("./").replace('\\', "/")
 }
 
 fn resolve_safe_worktree_path(worktree_dir: &Path, rel_path: &str) -> Result<PathBuf, StoreError> {

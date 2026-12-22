@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use intel_proto::{estimate_tokens, DocSection, DocsConfig, DEFAULT_DOC_WEIGHT};
+use intel_proto::{estimate_tokens, glob_matches, DocSection, DocsConfig, DEFAULT_DOC_WEIGHT};
 use regex::Regex;
 
 use crate::{MarkdownExtractor, ParseError};
@@ -98,7 +98,7 @@ pub fn resolve_doc_metadata(path: &str, docs: &DocsConfig) -> (u32, bool) {
     let mut retired = norm.starts_with("docs/retired/") || norm.contains("/retired/");
 
     for rule in &docs.weights {
-        if simple_glob_match(&rule.glob, norm) {
+        if glob_matches(&rule.glob, norm) {
             weight = rule.weight;
             retired = rule.retired || retired;
             break;
@@ -239,41 +239,8 @@ fn disambiguate_slug(base: &str, counts: &mut HashMap<String, usize>) -> String 
     }
 }
 
-/// Lightweight gitignore-style glob matcher (`*`, `?`, `**`) for doc weight rules.
+/// Lightweight gitignore-style glob matcher (`*`, `?`, `**`) delegating to
+/// the canonical [`intel_proto::glob_matches`] implementation.
 pub fn simple_glob_match(pattern: &str, path: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = path.chars().collect();
-    glob_match_rec(&pat, &txt)
-}
-
-fn glob_match_rec(pat: &[char], txt: &[char]) -> bool {
-    if pat.is_empty() {
-        return txt.is_empty();
-    }
-    if pat.len() >= 2 && pat[0] == '*' && pat[1] == '*' {
-        let mut rest = &pat[2..];
-        if rest.first() == Some(&'/') {
-            rest = &rest[1..];
-        }
-        if glob_match_rec(rest, txt) {
-            return true;
-        }
-        if !txt.is_empty() {
-            return glob_match_rec(pat, &txt[1..]);
-        }
-        return false;
-    }
-    if pat[0] == '*' {
-        if glob_match_rec(&pat[1..], txt) {
-            return true;
-        }
-        if !txt.is_empty() && txt[0] != '/' {
-            return glob_match_rec(pat, &txt[1..]);
-        }
-        return false;
-    }
-    if pat[0] == '?' {
-        return !txt.is_empty() && txt[0] != '/' && glob_match_rec(&pat[1..], &txt[1..]);
-    }
-    !txt.is_empty() && pat[0] == txt[0] && glob_match_rec(&pat[1..], &txt[1..])
+    glob_matches(pattern, path)
 }

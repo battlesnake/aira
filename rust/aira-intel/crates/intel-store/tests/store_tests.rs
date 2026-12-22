@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use intel_parse::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role};
-use intel_proto::{edge_kind, EdgeConfidence, IndexStatus, SymbolKind};
+use intel_proto::{
+    edge_kind, split_identifier_tokens, EdgeConfidence, EmbedScope, IndexStatus, SymbolKind,
+};
 use intel_store::{
-    CitationStore, EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore,
-    StoreError, VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
+    EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
+    VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
 };
 use tempfile::TempDir;
 
@@ -411,15 +413,14 @@ fn incremental_blob_sync_exclude_globs_docs_ledger_citations_and_commits() {
     assert_eq!(vr100.status, "superseded");
     assert!(vr100.is_dead);
 
-    // Citations (`covers:` and `verifies:`).
-    let cites = store.citations_for_ledger(&scope, "VR-207").unwrap();
-    assert_eq!(cites.len(), 2);
-    assert!(cites
+    // Citations (`covers:` and `verifies:`) persisted as graph edges.
+    let cite_edges = store.edges_to(&scope, "VR-207").unwrap();
+    assert!(cite_edges
         .iter()
-        .any(|c| c.kind == "covers" && c.file == "src/router.py"));
-    assert!(cites
+        .any(|e| e.kind == edge_kind::COVERS && e.file == "src/router.py"));
+    assert!(cite_edges
         .iter()
-        .any(|c| c.kind == "verifies" && c.file == "tests/test_router.py"));
+        .any(|e| e.kind == edge_kind::VERIFIES && e.file == "tests/test_router.py"));
 
     // Docs search ranks high-weight active doc ahead of retired doc.
     let docs = store.search_docs(&scope, "mesh routing", 10).unwrap();
@@ -974,20 +975,31 @@ fn large_index_find_symbols_and_search_docs_stay_subsecond() {
                 .unwrap();
             let mut ins_fts_sym = tx
                 .prepare(
-                    "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO fts_symbols
+                     (symbol_id, name, ident_tokens, qualified_name, file, path_tokens, signature)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .unwrap();
             for i in 0..12_000 {
                 let id = format!("src/gen_{i}.py::verify_item_{i}");
                 let name = format!("verify_item_{i}");
+                let ident_tokens = split_identifier_tokens(&name);
                 let file = format!("src/gen_{i}.py");
+                let path_tokens = split_identifier_tokens(&file);
                 let sig = format!("def verify_item_{i}(ctx, payload)");
                 ins_sym
                     .execute(rusqlite::params![id, name, name, file, sig])
                     .unwrap();
                 ins_fts_sym
-                    .execute(rusqlite::params![id, name, name, file, sig])
+                    .execute(rusqlite::params![
+                        id,
+                        name,
+                        ident_tokens,
+                        name,
+                        file,
+                        path_tokens,
+                        sig
+                    ])
                     .unwrap();
             }
             let mut ins_doc = tx
@@ -998,20 +1010,31 @@ fn large_index_find_symbols_and_search_docs_stay_subsecond() {
                 .unwrap();
             let mut ins_fts_doc = tx
                 .prepare(
-                    "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO fts_docs
+                     (section_id, path, path_tokens, heading, heading_tokens, slug, body_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .unwrap();
             for i in 0..1_500 {
                 let path = format!("docs/gen_{i}.md");
+                let path_tokens = split_identifier_tokens(&path);
                 let heading = format!("Pipeline Verification Section {i}");
+                let heading_tokens = split_identifier_tokens(&heading);
                 let slug = format!("pipeline-verification-section-{i}");
                 ins_doc
                     .execute(rusqlite::params![path, heading, slug, filler_body])
                     .unwrap();
                 let row_id = tx.last_insert_rowid();
                 ins_fts_doc
-                    .execute(rusqlite::params![row_id, path, heading, slug, filler_body])
+                    .execute(rusqlite::params![
+                        row_id,
+                        path,
+                        path_tokens,
+                        heading,
+                        heading_tokens,
+                        slug,
+                        filler_body
+                    ])
                     .unwrap();
             }
         }
@@ -1039,11 +1062,722 @@ fn large_index_find_symbols_and_search_docs_stay_subsecond() {
         "large-index scout retrieval queries took {:?} (want <1000ms)",
         elapsed
     );
+    assert_eq!(syms_multi[0].name, "verify_stripe_webhook_signature");
     assert!(syms_stripe
         .iter()
         .any(|s| s.name == "verify_stripe_webhook_signature"));
     assert!(!syms_verify.is_empty());
+    assert_eq!(docs_multi[0].path, "docs/webhooks.md");
     assert!(docs_stripe.iter().any(|d| d.path == "docs/webhooks.md"));
     assert!(!docs_verify.is_empty());
-    let _ = (syms_multi, docs_multi);
+}
+
+#[test]
+fn v2_identifier_aware_find_symbols_matches_snake_pascal_and_overlay() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "services/billing/webhook.py",
+        "def verify_webhook_signature(payload, sig):\n    return True\n\ndef unrelated_helper():\n    return False\n",
+    );
+    write_rel(
+        &repo,
+        "internal/codes/codes.go",
+        "package codes\n\nfunc ExitForCode(code string) int {\n\treturn 2\n}\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed symbols"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // snake_case identifier splitting
+    let webhook_hits = store.find_symbols(&scope, "webhook signature", 5).unwrap();
+    assert!(!webhook_hits.is_empty());
+    assert_eq!(webhook_hits[0].name, "verify_webhook_signature");
+
+    // PascalCase identifier splitting
+    let exit_hits = store.find_symbols(&scope, "exit code", 5).unwrap();
+    assert!(!exit_hits.is_empty());
+    assert_eq!(exit_hits[0].name, "ExitForCode");
+
+    // Live worktree overlay with identifier splitting (dirty + untracked files)
+    write_rel(
+        &repo,
+        "services/billing/overlay_check.py",
+        "def validate_payment_token(tok):\n    return tok != ''\n",
+    );
+    let overlay_hits = store.find_symbols(&scope, "payment token", 5).unwrap();
+    assert!(!overlay_hits.is_empty());
+    assert_eq!(overlay_hits[0].name, "validate_payment_token");
+}
+
+#[test]
+fn v2_find_files_bm25_and_overlay_semantics() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "internal/daemon/confine_wait.go",
+        "package daemon\n\nfunc WaitConfine() {}\n",
+    );
+    write_rel(
+        &repo,
+        "internal/daemon/server.go",
+        "package daemon\n\nfunc Serve() {}\n",
+    );
+    write_rel(
+        &repo,
+        "services/auth/oauth_callback.py",
+        "def handle_callback():\n    pass\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed files"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // Base FTS5 path token search
+    let files = store.find_files(&scope, "confine wait", 5).unwrap();
+    assert!(!files.is_empty());
+    assert_eq!(files[0], "internal/daemon/confine_wait.go");
+
+    // Untracked file appears immediately via overlay
+    write_rel(
+        &repo,
+        "services/billing/stripe_invoice.py",
+        "def build_invoice():\n    return {}\n",
+    );
+    let inv = store.find_files(&scope, "stripe invoice", 5).unwrap();
+    assert!(!inv.is_empty());
+    assert_eq!(inv[0], "services/billing/stripe_invoice.py");
+
+    // Modified file appears once without duplication
+    write_rel(
+        &repo,
+        "internal/daemon/confine_wait.go",
+        "package daemon\n\nfunc WaitConfineUpdated() {}\n",
+    );
+    let mod_files = store.find_files(&scope, "confine wait", 5).unwrap();
+    assert_eq!(
+        mod_files
+            .iter()
+            .filter(|p| p.as_str() == "internal/daemon/confine_wait.go")
+            .count(),
+        1
+    );
+
+    // Deleted file is immediately suppressed by overlay
+    fs::remove_file(repo.join("internal/daemon/confine_wait.go")).unwrap();
+    let after_del = store.find_files(&scope, "confine wait", 5).unwrap();
+    assert!(after_del
+        .iter()
+        .all(|p| p != "internal/daemon/confine_wait.go"));
+}
+
+#[test]
+fn v2_natural_language_or_query_with_missing_word_avoids_zero_result_trap() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "docs": {
+      "weights": [
+        { "glob": "docs/active/**", "weight": 100 },
+        { "glob": "docs/retired/**", "weight": 10, "retired": true }
+      ]
+    }
+  }
+}"#,
+    );
+    write_rel(
+        &repo,
+        "services/stripe_webhook.py",
+        "def verify_stripe_webhook_signature(payload, header):\n    return True\n",
+    );
+    write_rel(
+        &repo,
+        "docs/active/stripe_webhooks.md",
+        "# Stripe Webhook Signature Verification\n\nValidate payload HMAC header before dispatch.\n",
+    );
+    write_rel(
+        &repo,
+        "docs/retired/old_webhooks.md",
+        "# Stripe Webhook Signature Verification\n\nValidate payload header nonexistentword legacy.\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed nl query repo"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // 6-word natural-language query with 1 word completely absent from active code/docs
+    let query = "verify stripe webhook signature payload nonexistentword";
+
+    let syms = store.find_symbols(&scope, query, 5).unwrap();
+    assert!(
+        !syms.is_empty(),
+        "OR query with 1 missing word must not return 0 symbol hits"
+    );
+    assert_eq!(syms[0].name, "verify_stripe_webhook_signature");
+
+    let files = store.find_files(&scope, query, 5).unwrap();
+    assert!(
+        !files.is_empty(),
+        "OR query with 1 missing word must not return 0 file hits"
+    );
+    assert_eq!(files[0], "services/stripe_webhook.py");
+
+    let docs = store.search_docs(&scope, query, 5).unwrap();
+    assert!(
+        !docs.is_empty(),
+        "OR query with 1 missing word must not return 0 doc hits"
+    );
+    // Even though retired doc literally contains `nonexistentword`, active doc must outrank it!
+    assert_eq!(docs[0].path, "docs/active/stripe_webhooks.md");
+    assert!(!docs[0].retired);
+}
+
+#[test]
+fn v2_schema_migration_v1_to_v2_preserves_rows_and_populates_fts_in_place() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let db_path = tmp.path().join("v1_legacy.sqlite");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "internal/daemon/confine_wait.go",
+        "package daemon\n\nfunc ExitForCode() int { return 0 }\n",
+    );
+    write_rel(
+        &repo,
+        "services/webhook.py",
+        "def verify_webhook_signature():\n    return True\n",
+    );
+    write_rel(
+        &repo,
+        "docs/webhooks.md",
+        "# Webhook Verification\n\nCheck webhook signatures.\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "v1 base"]);
+    let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Construct an authentic SCHEMA_VERSION=1 SQLite database manually.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                blob_sha TEXT NOT NULL,
+                language TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                line_count INTEGER NOT NULL,
+                indexed_at INTEGER NOT NULL
+            );
+            CREATE TABLE symbols (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                qualified_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                language TEXT NOT NULL,
+                file TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                signature TEXT,
+                parent_symbol TEXT,
+                is_test INTEGER NOT NULL,
+                blob_sha TEXT
+            );
+            CREATE TABLE edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                src TEXT NOT NULL,
+                dst TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                file TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                confidence TEXT NOT NULL,
+                meta_json TEXT
+            );
+            CREATE TABLE citations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ledger_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                file TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                symbol TEXT
+            );
+            CREATE TABLE doc_sections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL,
+                heading TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                section_num TEXT,
+                slug TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                token_estimate INTEGER NOT NULL,
+                weight INTEGER NOT NULL,
+                retired INTEGER NOT NULL,
+                blob_sha TEXT,
+                body_text TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE ledger_entries (
+                id TEXT PRIMARY KEY,
+                class TEXT,
+                status TEXT NOT NULL,
+                is_dead INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                file TEXT NOT NULL,
+                fields_json TEXT NOT NULL,
+                body_excerpt TEXT,
+                blob_sha TEXT
+            );
+            CREATE TABLE commits (
+                sha TEXT PRIMARY KEY,
+                short_sha TEXT NOT NULL,
+                author TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                subject TEXT NOT NULL,
+                files_json TEXT NOT NULL,
+                ledger_ids_json TEXT NOT NULL
+            );
+            CREATE TABLE commit_files (
+                sha TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (sha, path)
+            );
+            CREATE TABLE embeddings (
+                key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                path TEXT,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                encoding TEXT NOT NULL,
+                vector_blob BLOB NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE verified_cache (
+                key TEXT PRIMARY KEY,
+                cited_blobs_json TEXT NOT NULL,
+                brief_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE VIRTUAL TABLE fts_symbols USING fts5(
+                symbol_id UNINDEXED, name, qualified_name, file, signature
+            );
+            CREATE VIRTUAL TABLE fts_docs USING fts5(
+                section_id UNINDEXED, path, heading, slug, body_text
+            );
+            CREATE VIRTUAL TABLE fts_commits USING fts5(
+                sha UNINDEXED, subject, author, files, ledger_ids
+            );
+            PRAGMA user_version = 1;
+            "#,
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('status', 'ready')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO meta (key, value) VALUES ('complete', '1')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('base_sha', ?1)",
+            rusqlite::params![head_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (path, blob_sha, language, kind, line_count, indexed_at)
+             VALUES ('internal/daemon/confine_wait.go', 'b1', 'go', 'code', 3, 1),
+                    ('services/webhook.py', 'b2', 'python', 'code', 2, 1),
+                    ('docs/webhooks.md', 'b3', 'markdown', 'doc', 3, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha)
+             VALUES ('internal/daemon/confine_wait.go::ExitForCode', 'ExitForCode', 'ExitForCode', 'function', 'go', 'internal/daemon/confine_wait.go', 3, 3, 'func ExitForCode() int', NULL, 0, 'b1'),
+                    ('services/webhook.py::verify_webhook_signature', 'verify_webhook_signature', 'verify_webhook_signature', 'function', 'python', 'services/webhook.py', 1, 2, 'def verify_webhook_signature():', NULL, 0, 'b2')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO citations (ledger_id, kind, file, line, symbol)
+             VALUES ('AIRA-1', 'covers', 'services/webhook.py', 1, 'verify_webhook_signature')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO doc_sections (path, heading, level, section_num, slug, start_line, end_line, token_estimate, weight, retired, blob_sha, body_text)
+             VALUES ('docs/webhooks.md', 'Webhook Verification', 1, '§1', 'webhook-verification', 1, 3, 20, 80, 0, 'b3', 'Check webhook signatures.')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO embeddings (key, kind, path, model, dim, encoding, vector_blob, updated_at)
+             VALUES ('doc:1', 'doc', 'docs/webhooks.md', 'legacy', 2, 'f32', X'0000803F00000000', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Open the v1 DB directly via SqliteIndexStore WITHOUT re-syncing!
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let store = SqliteIndexStore::with_db_path(&db_path);
+
+    // Queries immediately work on migrated FTS5 tables (`ident_tokens`, `fts_files`, `fts_docs`).
+    let sym_webhook = store.find_symbols(&scope, "webhook signature", 5).unwrap();
+    assert_eq!(sym_webhook.len(), 1);
+    assert_eq!(sym_webhook[0].name, "verify_webhook_signature");
+
+    let sym_exit = store.find_symbols(&scope, "exit code", 5).unwrap();
+    assert_eq!(sym_exit.len(), 1);
+    assert_eq!(sym_exit[0].name, "ExitForCode");
+
+    let files = store.find_files(&scope, "confine wait", 5).unwrap();
+    assert_eq!(files, vec!["internal/daemon/confine_wait.go".to_string()]);
+
+    let docs = store
+        .search_docs(&scope, "webhook verification", 5)
+        .unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].path, "docs/webhooks.md");
+
+    // Verify schema version, dropped `citations` table, added `embeddings.blob_sha`, and preserved rows.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let ver: i32 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 2);
+    let citations_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='citations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(citations_exists, 0);
+    let emb_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(emb_count, 1);
+    // `blob_sha` column was added cleanly during v1->v2 migration.
+    let blobs = store.list_embedding_blobs(&scope, "legacy").unwrap();
+    assert_eq!(blobs.get("doc:1").map(String::as_str), Some(""));
+}
+
+#[test]
+fn v2_repo_map_stats_returns_accurate_aggregates_with_overlay_deltas() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "src/app.py",
+        "def run():\n    return helper()\n\ndef helper():\n    return 1\n",
+    );
+    write_rel(
+        &repo,
+        "pkg/util.go",
+        "package pkg\n\nfunc Util() int { return 1 }\n",
+    );
+    write_rel(
+        &repo,
+        "docs/arch.md",
+        "# Arch\n\n## Overview\nText.\n\n## Details\nMore.\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base map"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:1".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/arch.md".to_string()),
+                blob_sha: Some("sha1".to_string()),
+                model: "test-model".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0],
+            },
+        )
+        .unwrap();
+
+    let stats = store.repo_map_stats(&scope).unwrap();
+    assert_eq!(stats.files_total, 3);
+    assert_eq!(stats.symbols_total, 3); // run, helper, Util
+    assert!(stats.edges_total >= 1); // run -> helper
+    assert_eq!(stats.doc_sections_total, 3); // Arch, Overview, Details
+    assert_eq!(stats.embeddings_total, 1);
+    assert_eq!(stats.languages.len(), 3);
+    assert!(stats
+        .file_symbol_counts
+        .iter()
+        .any(|(p, c)| p == "src/app.py" && *c == 2));
+    assert!(stats
+        .doc_section_counts
+        .iter()
+        .any(|(p, c)| p == "docs/arch.md" && *c == 3));
+
+    // Apply live overlay: delete pkg/util.go, add src/extra.rs (2 symbols), add docs/new.md (1 section).
+    fs::remove_file(repo.join("pkg/util.go")).unwrap();
+    write_rel(
+        &repo,
+        "src/extra.rs",
+        "pub fn one() {}\npub fn two() { one(); }\n",
+    );
+    write_rel(&repo, "docs/new.md", "# New Doc\n\nBody.\n");
+
+    let live = store.repo_map_stats(&scope).unwrap();
+    assert_eq!(live.files_total, 4); // app.py, arch.md, extra.rs, new.md
+    assert_eq!(live.symbols_total, 4); // run, helper, one, two
+    assert_eq!(live.doc_sections_total, 4); // 3 in arch.md + 1 in new.md
+    assert!(live.languages.iter().all(|(l, _)| l != "go"));
+    assert!(live.languages.iter().any(|(l, c)| l == "rust" && *c == 1));
+    assert!(live
+        .languages
+        .iter()
+        .any(|(l, c)| l == "markdown" && *c == 2));
+    assert!(live
+        .file_symbol_counts
+        .iter()
+        .all(|(p, _)| p != "pkg/util.go"));
+    assert!(live
+        .file_symbol_counts
+        .iter()
+        .any(|(p, c)| p == "src/extra.rs" && *c == 2));
+}
+
+#[test]
+fn v2_incremental_embed_helpers_list_skip_retired_redact_and_prune() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "docs": {
+      "weights": [
+        { "glob": "docs/active/**", "weight": 100 },
+        { "glob": "docs/retired/**", "weight": 5, "retired": true }
+      ]
+    }
+  }
+}"#,
+    );
+    write_rel(
+        &repo,
+        "docs/active/spec.md",
+        "# Active Spec\n\nToken sample: ghp_1234567890abcdef1234567890abcdef\n",
+    );
+    write_rel(
+        &repo,
+        "docs/retired/old.md",
+        "# Retired Spec\n\nShould never be embedded.\n",
+    );
+    write_rel(
+        &repo,
+        ".aira/tickets/AIRA-42.md",
+        "---\n{\"schema\":1,\"id\":\"AIRA-42\",\"title\":\"Embed pipeline\",\"status\":\"open\"}\n---\nTrack incremental embeddings.\n",
+    );
+    write_rel(
+        &repo,
+        "src/engine.py",
+        "class Engine:\n    def nested_method(self):\n        return 1\n\ndef top_level_fn(x):\n    return x\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(
+        &repo,
+        &["commit", "-m", "feat(embed): seed embeddable repo"],
+    );
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    assert_eq!(store.count_embeddings(&scope).unwrap(), 0);
+    store.sync(&scope, false).unwrap();
+
+    let doc_chunks = store
+        .list_embeddable_chunks(&scope, EmbedScope::Docs)
+        .unwrap();
+    assert!(doc_chunks.iter().any(|c| c.item_id.starts_with("doc:")
+        && c.kind == "doc"
+        && c.path == "docs/active/spec.md"));
+    assert!(
+        doc_chunks.iter().all(|c| c.path != "docs/retired/old.md"),
+        "retired doc sections must be skipped"
+    );
+    assert!(doc_chunks
+        .iter()
+        .any(|c| c.item_id == "ledger:AIRA-42" && c.kind == "ledger"));
+    assert!(doc_chunks
+        .iter()
+        .any(|c| c.item_id.starts_with("commit:") && c.kind == "commit"));
+    assert!(doc_chunks.iter().all(|c| c.kind != "symbol"));
+
+    // Secret redaction applied to embed chunk text
+    let spec_chunk = doc_chunks
+        .iter()
+        .find(|c| c.path == "docs/active/spec.md")
+        .unwrap();
+    assert!(spec_chunk.text.contains("[REDACTED]"));
+    assert!(!spec_chunk.text.contains("ghp_1234567890"));
+
+    // Code scope includes ONLY top-level symbols (not nested methods)
+    let code_chunks = store
+        .list_embeddable_chunks(&scope, EmbedScope::Code)
+        .unwrap();
+    assert!(code_chunks
+        .iter()
+        .any(|c| c.item_id == "sym:src/engine.py::Engine" && c.kind == "symbol"));
+    assert!(code_chunks
+        .iter()
+        .any(|c| c.item_id == "sym:src/engine.py::top_level_fn" && c.kind == "symbol"));
+    assert!(
+        code_chunks
+            .iter()
+            .all(|c| !c.item_id.contains("nested_method")),
+        "nested methods should be excluded from top-level code chunks"
+    );
+    assert!(code_chunks.iter().all(|c| c.kind == "symbol"));
+
+    // All scope is the union of Docs + Code
+    let all_chunks = store
+        .list_embeddable_chunks(&scope, EmbedScope::All)
+        .unwrap();
+    assert_eq!(all_chunks.len(), doc_chunks.len() + code_chunks.len());
+
+    // Upsert embeddings for two models, verify list_embedding_blobs, count_embeddings, prune_stale_embeddings
+    for chunk in &doc_chunks {
+        store
+            .upsert_embedding(
+                &scope,
+                &EmbeddingRecord {
+                    key: chunk.item_id.clone(),
+                    kind: chunk.kind.clone(),
+                    path: Some(chunk.path.clone()),
+                    blob_sha: Some(chunk.blob_sha.clone()),
+                    model: "bge-m3".to_string(),
+                    encoding: VectorEncoding::F16,
+                    vector: vec![0.25, 0.75, 0.5],
+                },
+            )
+            .unwrap();
+    }
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:stale-removed".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/gone.md".to_string()),
+                blob_sha: Some("oldsha".to_string()),
+                model: "bge-m3".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![0.1, 0.2, 0.3],
+            },
+        )
+        .unwrap();
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "other:model-entry".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/active/spec.md".to_string()),
+                blob_sha: Some("other".to_string()),
+                model: "qwen3-embed".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![0.9, 0.1, 0.0],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.count_embeddings(&scope).unwrap(),
+        doc_chunks.len() + 2
+    );
+    let bge_blobs = store.list_embedding_blobs(&scope, "bge-m3").unwrap();
+    assert_eq!(bge_blobs.len(), doc_chunks.len() + 1);
+    assert_eq!(
+        bge_blobs.get("doc:stale-removed").map(String::as_str),
+        Some("oldsha")
+    );
+
+    let keep_ids: HashSet<String> = doc_chunks.iter().map(|c| c.item_id.clone()).collect();
+    let pruned = store
+        .prune_stale_embeddings(&scope, "bge-m3", &keep_ids)
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        store.count_embeddings(&scope).unwrap(),
+        doc_chunks.len() + 1
+    );
+    // Other model's embedding was untouched
+    assert!(store
+        .get_embedding(&scope, "other:model-entry")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_embedding(&scope, "doc:stale-removed")
+        .unwrap()
+        .is_none());
 }

@@ -19,7 +19,7 @@ pub use schema::{
 };
 pub use sqlite::{RpcOverlayGuard, SqliteIndexStore};
 pub use traits::{
-    CitationStore, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
+    EmbedChunk, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
     VerifiedCacheEntry, VerifiedCacheStore,
 };
 
