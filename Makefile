@@ -170,6 +170,8 @@ CARGO ?= cargo
 BINDIR ?= $(HOME)/.local/bin
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
 AIRA_INSTALL_INTEL ?= 1
+AIRA_INSTALL_BOARD_HOOKS ?= 1
+AIRA_INSTALL_BOARD_HOOKS_FLAG := $(if $(filter 0,$(AIRA_INSTALL_BOARD_HOOKS)),,--board-hooks)
 INTEL_MANIFEST := rust/aira-intel/Cargo.toml
 INTEL_DIST_ARCH := $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 
@@ -221,7 +223,7 @@ install-intel-service:
 	systemctl --user restart aira-intel.service
 
 install-no-intel: install-aira
-	$(BINDIR)/aira install
+	$(strip $(BINDIR)/aira install $(AIRA_INSTALL_BOARD_HOOKS_FLAG))
 
 install: install-aira
 	@if [ "$(AIRA_INSTALL_INTEL)" != "0" ]; then \
@@ -230,7 +232,7 @@ install: install-aira
 			$(MAKE) install-intel-service; \
 		fi; \
 	fi
-	$(BINDIR)/aira install
+	$(strip $(BINDIR)/aira install $(AIRA_INSTALL_BOARD_HOOKS_FLAG))
 
 test-intel:
 	$(CARGO) test --manifest-path $(INTEL_MANIFEST) --all-targets
