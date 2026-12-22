@@ -1231,6 +1231,9 @@ fn collect_pr_eval_cases(
     let output = Command::new("git")
         .arg("-C")
         .arg(&scope.worktree_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .args([
             "log",
             rev,

@@ -105,6 +105,10 @@ func enclosingDirIfExists(targetPath string) string {
 	return ""
 }
 
+func readOnlyGitEnv() []string {
+	return append(gitcontext.ScrubbedEnvironment(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+}
+
 func gitRepoScope(ctx context.Context, dir string) (RepoScope, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -113,7 +117,7 @@ func gitRepoScope(ctx context.Context, dir string) (RepoScope, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "git", "-C", absDir, "rev-parse", "--show-toplevel", "--git-common-dir")
-	cmd.Env = gitcontext.ScrubbedEnvironment()
+	cmd.Env = readOnlyGitEnv()
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.Output()
 	if err != nil {

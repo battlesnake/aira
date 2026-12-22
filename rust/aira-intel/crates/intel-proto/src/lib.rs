@@ -14,8 +14,9 @@ pub use budget::{estimate_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET
 pub use config::{
     AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig, EntryClassConfig, EntryKeyConfig,
     EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig, ProjectConfigSubset, UnitGlob,
-    DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS,
-    DEFAULT_VERIFIES_REGEX, DEFAULT_VRAM_BUDGET,
+    DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT, DEFAULT_MAX_INPUT_PROMPT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS, DEFAULT_VERIFIES_REGEX,
+    DEFAULT_VRAM_BUDGET,
 };
 pub use domain::{
     edge_kind, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,

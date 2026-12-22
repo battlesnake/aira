@@ -9,8 +9,10 @@ pub const DEFAULT_COVERS_REGEX: &str = r"\bcovers:\s*([A-Z]+-\d+(?:\s*,\s*[A-Z]+
 pub const DEFAULT_VERIFIES_REGEX: &str = r"\bverifies:\s*([A-Z]+-\d+(?:\s*,\s*[A-Z]+-\d+)*)";
 pub const DEFAULT_DOC_WEIGHT: u32 = 50;
 pub const DEFAULT_VRAM_BUDGET: &str = "9G";
-pub const DEFAULT_MAX_SLOTS: usize = 3;
+pub const DEFAULT_MAX_SLOTS: usize = 2;
 pub const DEFAULT_SCOUT_TIMEOUT_MS: u64 = 9_000;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 1024;
+pub const DEFAULT_MAX_INPUT_PROMPT_TOKENS: u32 = 4096;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -117,6 +119,14 @@ impl IntelConfig {
                 return Err(ConfigError::Invalid(
                     "intel.gpu.scout_timeout_ms must be >= 1".to_string(),
                 ));
+            }
+        }
+        if let Some(tok) = self.gpu.max_output_tokens {
+            if tok == 0 || tok > crate::budget::MAX_BUDGET_TOKENS {
+                return Err(ConfigError::Invalid(format!(
+                    "intel.gpu.max_output_tokens must be between 1 and {} (got {tok})",
+                    crate::budget::MAX_BUDGET_TOKENS
+                )));
             }
         }
         Ok(())
@@ -254,6 +264,8 @@ pub struct GpuConfig {
     pub max_slots: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scout_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
 }
 
 impl GpuConfig {
@@ -263,6 +275,7 @@ impl GpuConfig {
             && self.vram_budget.is_none()
             && self.max_slots.is_none()
             && self.scout_timeout_ms.is_none()
+            && self.max_output_tokens.is_none()
     }
 
     pub fn effective_max_slots(&self) -> usize {
@@ -275,6 +288,12 @@ impl GpuConfig {
 
     pub fn effective_vram_budget(&self) -> &str {
         self.vram_budget.as_deref().unwrap_or(DEFAULT_VRAM_BUDGET)
+    }
+
+    pub fn effective_max_output_tokens(&self) -> u32 {
+        self.max_output_tokens
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+            .clamp(1, crate::budget::MAX_BUDGET_TOKENS)
     }
 }
 

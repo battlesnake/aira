@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use intel_proto::DEFAULT_MAX_OUTPUT_TOKENS;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -627,6 +628,7 @@ pub struct LocalGpuClient {
     pub llm_model: String,
     pub embed_model: String,
     pub rerank_model: String,
+    pub max_output_tokens: u32,
 }
 
 impl LocalGpuClient {
@@ -645,7 +647,13 @@ impl LocalGpuClient {
             llm_model: "local-scout".to_string(),
             embed_model: "local-embed".to_string(),
             rerank_model: "local-rerank".to_string(),
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         })
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u32) -> Self {
+        self.max_output_tokens = max_output_tokens.max(1);
+        self
     }
 
     pub fn has_llm(&self) -> bool {
@@ -667,11 +675,12 @@ impl LocalGpuClient {
             .llm
             .as_ref()
             .ok_or_else(|| HttpError::InvalidUrl("llm_url is not configured".to_string()))?;
+        let effective_max_tokens = max_tokens.clamp(1, self.max_output_tokens.max(1));
         let req = ChatCompletionsRequest {
             model: self.llm_model.clone(),
             messages,
             temperature: 0.0,
-            max_tokens,
+            max_tokens: effective_max_tokens,
             tools,
         };
         let resp: ChatCompletionsResponse =
@@ -777,5 +786,78 @@ mod tests {
         let raw = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         let decoded = decode_chunked(raw).expect("chunked decode");
         assert_eq!(decoded, b"Wikipedia");
+    }
+
+    #[test]
+    fn chat_completions_clamps_max_output_tokens_and_uses_zero_temperature() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(hend) = find_header_end(&raw) {
+                    let headers = String::from_utf8_lossy(&raw[..hend]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= hend + content_len {
+                        let body =
+                            String::from_utf8_lossy(&raw[hend..hend + content_len]).into_owned();
+                        *captured_srv.lock().expect("lock") = body;
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"{}"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        });
+
+        let client = LocalGpuClient::from_urls(Some(&format!("http://127.0.0.1:{port}/v1")), None)
+            .expect("client");
+        assert_eq!(client.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
+
+        let _ = client
+            .chat_completions(
+                vec![ChatMessage::user("hi")],
+                Vec::new(),
+                8192,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("chat completion");
+        srv.join().expect("join server");
+
+        let body_json: Value =
+            serde_json::from_str(&captured.lock().expect("lock")).expect("parse request json");
+        assert_eq!(
+            body_json["max_tokens"].as_u64(),
+            Some(u64::from(DEFAULT_MAX_OUTPUT_TOKENS))
+        );
+        assert_eq!(body_json["temperature"].as_f64(), Some(0.0));
     }
 }

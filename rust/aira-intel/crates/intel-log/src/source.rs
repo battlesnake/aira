@@ -313,6 +313,9 @@ fn resolve_via_confine_cli(
 fn run_short_command(bin: &Path, args: &[&str], timeout_ms: u64) -> Option<String> {
     let mut child = Command::new(bin)
         .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

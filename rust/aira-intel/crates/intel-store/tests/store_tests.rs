@@ -929,3 +929,121 @@ fn bulk_purge_avoids_fts_full_scans_and_skips_unparseable_files() {
         "surviving symbol should remain searchable in FTS"
     );
 }
+
+#[test]
+fn large_index_find_symbols_and_search_docs_stay_subsecond() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "src/stripe_webhook.py",
+        "def verify_stripe_webhook_signature(payload, sig):\n    return True\n",
+    );
+    write_rel(
+        &repo,
+        "docs/webhooks.md",
+        "# Webhooks\n\n## Stripe Signature Verification\nHow to verify Stripe webhook signatures via HMAC-SHA256.\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed stripe webhook"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // Inflate the SQLite DB to simulate a large repo (12,000 symbols + 1,500 multi-KB doc sections).
+    let db_path = store.db_path_for_scope(&scope);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let filler_body =
+        "Lorem ipsum dolor sit amet webhook verification pipeline metadata. ".repeat(40);
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut ins_sym = tx
+                .prepare(
+                    "INSERT INTO symbols (id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha)
+                     VALUES (?1, ?2, ?3, 'function', 'python', ?4, 1, 5, ?5, NULL, 0, 'sha')",
+                )
+                .unwrap();
+            let mut ins_fts_sym = tx
+                .prepare(
+                    "INSERT INTO fts_symbols (symbol_id, name, qualified_name, file, signature)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .unwrap();
+            for i in 0..12_000 {
+                let id = format!("src/gen_{i}.py::verify_item_{i}");
+                let name = format!("verify_item_{i}");
+                let file = format!("src/gen_{i}.py");
+                let sig = format!("def verify_item_{i}(ctx, payload)");
+                ins_sym
+                    .execute(rusqlite::params![id, name, name, file, sig])
+                    .unwrap();
+                ins_fts_sym
+                    .execute(rusqlite::params![id, name, name, file, sig])
+                    .unwrap();
+            }
+            let mut ins_doc = tx
+                .prepare(
+                    "INSERT INTO doc_sections (path, heading, level, section_num, slug, start_line, end_line, token_estimate, weight, retired, blob_sha, body_text)
+                     VALUES (?1, ?2, 2, NULL, ?3, 1, 20, 400, 50, 0, 'sha', ?4)",
+                )
+                .unwrap();
+            let mut ins_fts_doc = tx
+                .prepare(
+                    "INSERT INTO fts_docs (section_id, path, heading, slug, body_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .unwrap();
+            for i in 0..1_500 {
+                let path = format!("docs/gen_{i}.md");
+                let heading = format!("Pipeline Verification Section {i}");
+                let slug = format!("pipeline-verification-section-{i}");
+                ins_doc
+                    .execute(rusqlite::params![path, heading, slug, filler_body])
+                    .unwrap();
+                let row_id = tx.last_insert_rowid();
+                ins_fts_doc
+                    .execute(rusqlite::params![row_id, path, heading, slug, filler_body])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    drop(conn);
+
+    // Run a realistic scout query sequence under an RPC overlay scope and assert sub-second latency.
+    let _guard = store.begin_rpc_overlay_scope();
+    let start = std::time::Instant::now();
+    let syms_multi = store
+        .find_symbols(&scope, "stripe webhook verify signatures", 15)
+        .unwrap();
+    let syms_stripe = store.find_symbols(&scope, "stripe", 8).unwrap();
+    let syms_verify = store.find_symbols(&scope, "verify", 8).unwrap();
+    let docs_multi = store
+        .search_docs(&scope, "stripe webhook verify signatures", 12)
+        .unwrap();
+    let docs_stripe = store.search_docs(&scope, "stripe", 6).unwrap();
+    let docs_verify = store.search_docs(&scope, "verify", 6).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed.as_millis() < 1000,
+        "large-index scout retrieval queries took {:?} (want <1000ms)",
+        elapsed
+    );
+    assert!(syms_stripe
+        .iter()
+        .any(|s| s.name == "verify_stripe_webhook_signature"));
+    assert!(!syms_verify.is_empty());
+    assert!(docs_stripe.iter().any(|d| d.path == "docs/webhooks.md"));
+    assert!(!docs_verify.is_empty());
+    let _ = (syms_multi, docs_multi);
+}

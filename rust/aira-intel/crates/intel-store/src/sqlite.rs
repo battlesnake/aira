@@ -36,6 +36,29 @@ use crate::{IndexStore, IndexWriter, StoreError, WorktreeScope};
 
 const MAX_INDEXED_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COMMIT_HISTORY_LIMIT: usize = 500;
+pub const ENV_AIRA_INTEL_THREADS: &str = "AIRA_INTEL_THREADS";
+
+/// Resolves the bounded Rayon worker thread count used during `sync`/`index`.
+/// Defaults to `(available_parallelism / 2).clamp(2, 6)` to prevent vCPU starvation
+/// on dev workstations and WSL2 hosts, overridable via `AIRA_INTEL_THREADS`.
+pub fn resolve_sync_threads() -> usize {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let env_override = std::env::var(ENV_AIRA_INTEL_THREADS).ok();
+    resolve_sync_threads_from(available, env_override.as_deref())
+}
+
+pub fn resolve_sync_threads_from(available: usize, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = raw.parse::<usize>() {
+            if parsed >= 1 {
+                return parsed;
+            }
+        }
+    }
+    (available / 2).clamp(2, 6)
+}
 
 #[derive(Debug, Clone)]
 enum StoreLocation {
@@ -302,77 +325,94 @@ impl SqliteIndexStore {
         let shas_to_read: Vec<String> = to_index.iter().map(|(_, sha)| sha.clone()).collect();
         let blob_bytes = git::read_blobs_batch(wt, &shas_to_read)?;
 
-        // Parse changed files in parallel with rayon.
+        // Parse changed files in parallel on a dedicated bounded Rayon thread pool
+        // so background indexing never starves the host UI / WSL2 vCPU scheduler.
         let md_extractor = DefaultMarkdownExtractor;
-        let parsed_items: Vec<IndexedFileBundle> = to_index
-            .par_iter()
-            .filter_map(|(path, blob_sha)| {
-                let bytes = blob_bytes.get(blob_sha)?;
-                if bytes.len() > MAX_INDEXED_FILE_BYTES || bytes.iter().take(8192).any(|&b| b == 0)
-                {
-                    return None;
-                }
-
-                let source = String::from_utf8_lossy(bytes);
-                let line_count = source.lines().count() as u32;
-
-                let code = if registry.supports_path(path) {
-                    registry.parse_file(path, &source, Some(blob_sha)).ok()
-                } else {
-                    None
-                };
-
-                let mut docs = Vec::new();
-                let mut doc_bodies = Vec::new();
-                if is_markdown_path(path) {
-                    let (weight, retired) = resolve_doc_metadata(path, &intel_cfg.docs);
-                    if let Ok(sections) =
-                        md_extractor.parse_markdown(path, &source, weight, retired, Some(blob_sha))
+        let parse_all = || -> Vec<IndexedFileBundle> {
+            to_index
+                .par_iter()
+                .filter_map(|(path, blob_sha)| {
+                    let bytes = blob_bytes.get(blob_sha)?;
+                    if bytes.len() > MAX_INDEXED_FILE_BYTES
+                        || bytes.iter().take(8192).any(|&b| b == 0)
                     {
-                        let lines: Vec<&str> = source.lines().collect();
-                        for sec in &sections {
-                            let start = sec.start_line.saturating_sub(1) as usize;
-                            let end = (sec.end_line as usize).min(lines.len());
-                            let body = if start < end {
-                                lines[start..end].join("\n")
-                            } else {
-                                String::new()
-                            };
-                            doc_bodies.push(body);
-                        }
-                        docs = sections;
+                        return None;
                     }
-                }
 
-                let ledger = if is_ledger_path(path, &cfg) {
-                    parse_ledger_file(path, &source, &cfg)
-                } else {
-                    None
-                };
+                    let source = String::from_utf8_lossy(bytes);
+                    let line_count = source.lines().count() as u32;
 
-                let (language, kind) = if let Some(ref c) = code {
-                    (c.language.clone(), "code".to_string())
-                } else if ledger.is_some() {
-                    ("markdown".to_string(), "ledger".to_string())
-                } else if is_markdown_path(path) {
-                    ("markdown".to_string(), "doc".to_string())
-                } else {
-                    ("text".to_string(), "other".to_string())
-                };
+                    let code = if registry.supports_path(path) {
+                        registry.parse_file(path, &source, Some(blob_sha)).ok()
+                    } else {
+                        None
+                    };
 
-                Some(IndexedFileBundle {
-                    path: path.clone(),
-                    blob_sha: blob_sha.clone(),
-                    language,
-                    kind,
-                    line_count,
-                    code,
-                    docs,
-                    doc_bodies,
-                    ledger,
+                    let mut docs = Vec::new();
+                    let mut doc_bodies = Vec::new();
+                    if is_markdown_path(path) {
+                        let (weight, retired) = resolve_doc_metadata(path, &intel_cfg.docs);
+                        if let Ok(sections) = md_extractor.parse_markdown(
+                            path,
+                            &source,
+                            weight,
+                            retired,
+                            Some(blob_sha),
+                        ) {
+                            let lines: Vec<&str> = source.lines().collect();
+                            for sec in &sections {
+                                let start = sec.start_line.saturating_sub(1) as usize;
+                                let end = (sec.end_line as usize).min(lines.len());
+                                let body = if start < end {
+                                    lines[start..end].join("\n")
+                                } else {
+                                    String::new()
+                                };
+                                doc_bodies.push(body);
+                            }
+                            docs = sections;
+                        }
+                    }
+
+                    let ledger = if is_ledger_path(path, &cfg) {
+                        parse_ledger_file(path, &source, &cfg)
+                    } else {
+                        None
+                    };
+
+                    let (language, kind) = if let Some(ref c) = code {
+                        (c.language.clone(), "code".to_string())
+                    } else if ledger.is_some() {
+                        ("markdown".to_string(), "ledger".to_string())
+                    } else if is_markdown_path(path) {
+                        ("markdown".to_string(), "doc".to_string())
+                    } else {
+                        ("text".to_string(), "other".to_string())
+                    };
+
+                    Some(IndexedFileBundle {
+                        path: path.clone(),
+                        blob_sha: blob_sha.clone(),
+                        language,
+                        kind,
+                        line_count,
+                        code,
+                        docs,
+                        doc_bodies,
+                        ledger,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
+        let sync_threads = resolve_sync_threads();
+        let parsed_items: Vec<IndexedFileBundle> = match rayon::ThreadPoolBuilder::new()
+            .num_threads(sync_threads)
+            .thread_name(|idx| format!("intel-sync-{idx}"))
+            .build()
+        {
+            Ok(pool) => pool.install(parse_all),
+            Err(_) => parse_all(),
+        };
 
         let commits = git::recent_commits(wt, None, DEFAULT_COMMIT_HISTORY_LIMIT)?;
         let now_ts = unix_now();
@@ -950,9 +990,59 @@ impl IndexStore for SqliteIndexStore {
         let mut seen_ids = HashSet::new();
         let mut candidates: Vec<(i32, SymbolRecord)> = Vec::new();
 
-        // 1. Exact & prefix/substring SQL query (handles exact symbol names & qualified names).
-        let like_pat = format!("%{trimmed}%");
+        // 1. Indexed exact match on name / qualified_name (O(log N) via B-tree indexes).
         {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha
+                     FROM symbols
+                     WHERE name = ?1 OR qualified_name = ?1
+                     LIMIT ?2",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![trimmed, fetch_cap], row_to_symbol)
+                .map_err(sql_err)?;
+            for sym in rows.flatten() {
+                if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
+                    let score = score_symbol_match(&sym, &q_lower);
+                    candidates.push((score, sym));
+                }
+            }
+        }
+
+        // 2. Subquery-bounded FTS5 search so SQLite ranks inside the inverted index
+        //    and performs at most `fetch_cap` primary-key lookups into `symbols`.
+        if let Some(fts_q) = build_fts5_query(trimmed) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT s.id, s.name, s.qualified_name, s.kind, s.language, s.file, s.start_line, s.end_line, s.signature, s.parent_symbol, s.is_test, s.blob_sha
+                 FROM (
+                     SELECT symbol_id, bm25(fts_symbols) AS r
+                     FROM fts_symbols
+                     WHERE fts_symbols MATCH ?1
+                     ORDER BY r
+                     LIMIT ?2
+                 ) f
+                 JOIN symbols s ON s.id = f.symbol_id
+                 ORDER BY f.r",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_q, fetch_cap], row_to_symbol) {
+                    for sym in rows.flatten() {
+                        if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
+                            let score = score_symbol_match(&sym, &q_lower).max(10);
+                            candidates.push((score, sym));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Substring LIKE fallback ONLY for single-token identifier queries when
+        //    indexed exact + FTS5 hits are insufficient (avoids repeated full-table
+        //    scans on large repositories during multi-word scout queries).
+        if candidates.len() < limit && !trimmed.contains(char::is_whitespace) && trimmed.len() >= 2
+        {
+            let like_pat = format!("%{trimmed}%");
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha
@@ -968,27 +1058,6 @@ impl IndexStore for SqliteIndexStore {
                 if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
                     let score = score_symbol_match(&sym, &q_lower);
                     candidates.push((score, sym));
-                }
-            }
-        }
-
-        // 2. FTS5 search for multi-token or signature queries.
-        if let Some(fts_q) = build_fts5_query(trimmed) {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT s.id, s.name, s.qualified_name, s.kind, s.language, s.file, s.start_line, s.end_line, s.signature, s.parent_symbol, s.is_test, s.blob_sha
-                 FROM fts_symbols f
-                 JOIN symbols s ON s.id = f.symbol_id
-                 WHERE fts_symbols MATCH ?1
-                 ORDER BY bm25(fts_symbols)
-                 LIMIT ?2",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![fts_q, fetch_cap], row_to_symbol) {
-                    for sym in rows.flatten() {
-                        if !overlay.shadows_path(&sym.file) && seen_ids.insert(sym.id.clone()) {
-                            let score = score_symbol_match(&sym, &q_lower).max(10);
-                            candidates.push((score, sym));
-                        }
-                    }
                 }
             }
         }
@@ -1146,18 +1215,24 @@ impl IndexStore for SqliteIndexStore {
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut hits: Vec<(i64, DocSection)> = Vec::new();
 
-        // 1. FTS5 search on fts_docs joined with doc_sections.
+        // 1. Subquery-bounded FTS5 search on `fts_docs` so SQLite scores in the
+        //    inverted index and performs at most `fts_cap` PK lookups into `doc_sections`.
+        let fts_cap = (limit * 8).clamp(64, 200) as i64;
         if let Some(fts_q) = build_fts5_query(trimmed) {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT d.path, d.heading, d.level, d.section_num, d.slug, d.start_line, d.end_line,
-                        d.token_estimate, d.weight, d.retired, d.blob_sha, bm25(fts_docs)
-                 FROM fts_docs
-                 JOIN doc_sections d ON d.id = fts_docs.section_id
-                 WHERE fts_docs MATCH ?1
-                 ORDER BY d.retired ASC, d.weight DESC, bm25(fts_docs) ASC
-                 LIMIT ?2",
+                        d.token_estimate, d.weight, d.retired, d.blob_sha, f.r
+                 FROM (
+                     SELECT section_id, bm25(fts_docs) AS r
+                     FROM fts_docs
+                     WHERE fts_docs MATCH ?1
+                     ORDER BY r
+                     LIMIT ?2
+                 ) f
+                 JOIN doc_sections d ON d.id = f.section_id
+                 ORDER BY d.retired ASC, d.weight DESC, f.r ASC",
             ) {
-                if let Ok(rows) = stmt.query_map(params![fts_q, fetch_cap], |row| {
+                if let Ok(rows) = stmt.query_map(params![fts_q, fts_cap], |row| {
                     let sec = row_to_doc_section(row)?;
                     let bm25: f64 = row.get(11).unwrap_or(0.0);
                     Ok((sec, bm25))
@@ -1174,14 +1249,15 @@ impl IndexStore for SqliteIndexStore {
             }
         }
 
-        // 2. Substring fallback on heading/slug/body.
-        let like_pat = format!("%{trimmed}%");
-        {
+        // 2. Bounded heading/slug fallback ONLY when FTS5 produced fewer than `limit`
+        //    results (never full-scans multi-megabyte `body_text` columns with LIKE).
+        if hits.len() < limit {
+            let like_pat = format!("%{trimmed}%");
             let mut stmt = conn
                 .prepare(
                     "SELECT path, heading, level, section_num, slug, start_line, end_line, token_estimate, weight, retired, blob_sha
                      FROM doc_sections
-                     WHERE heading LIKE ?1 OR slug LIKE ?1 OR body_text LIKE ?1
+                     WHERE heading LIKE ?1 OR slug LIKE ?1
                      ORDER BY retired ASC, weight DESC
                      LIMIT ?2",
                 )
@@ -2218,4 +2294,28 @@ fn resolve_safe_worktree_path(worktree_dir: &Path, rel_path: &str) -> Result<Pat
         }
     }
     Ok(worktree_dir.join(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_sync_threads_bounds_default_and_honors_env_override() {
+        assert_eq!(resolve_sync_threads_from(1, None), 2);
+        assert_eq!(resolve_sync_threads_from(2, None), 2);
+        assert_eq!(resolve_sync_threads_from(4, None), 2);
+        assert_eq!(resolve_sync_threads_from(8, None), 4);
+        assert_eq!(resolve_sync_threads_from(12, None), 6);
+        assert_eq!(resolve_sync_threads_from(24, None), 6);
+        assert_eq!(resolve_sync_threads_from(64, None), 6);
+
+        // Explicit AIRA_INTEL_THREADS override
+        assert_eq!(resolve_sync_threads_from(16, Some("1")), 1);
+        assert_eq!(resolve_sync_threads_from(16, Some("10")), 10);
+        // Invalid/zero/empty values fall back safely to default clamp
+        assert_eq!(resolve_sync_threads_from(16, Some("0")), 6);
+        assert_eq!(resolve_sync_threads_from(16, Some("abc")), 6);
+        assert_eq!(resolve_sync_threads_from(8, Some("  ")), 4);
+    }
 }

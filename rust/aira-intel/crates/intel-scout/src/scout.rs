@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use intel_proto::{
     estimate_tokens, redact_secrets_str, IntelConfig, ResponseStatus, ScoutDraft, ScoutParams,
-    VerifiedBrief, VerifiedCitation, MAX_BUDGET_TOKENS, MAX_SCOUT_RETRIES,
+    VerifiedBrief, VerifiedCitation, DEFAULT_MAX_INPUT_PROMPT_TOKENS, MAX_BUDGET_TOKENS,
+    MAX_SCOUT_RETRIES,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use intel_verify::{
@@ -23,7 +24,8 @@ use serde_json::{json, Value};
 use crate::cache::VerifiedBriefCache;
 use crate::http::{ChatMessage, GpuSlotPool, HttpError, LocalGpuClient, ToolCall};
 use crate::prompt::{
-    build_repair_prompt, build_stable_system_prompt, scout_tool_definitions, RepoMapPrefix,
+    build_repair_prompt, build_stable_system_prompt, scout_tool_definitions,
+    trim_messages_to_input_budget, RepoMapPrefix,
 };
 use crate::retrieval::{
     read_redacted_slice, retrieve_hybrid, EmbeddingProvider, HttpEmbeddingProvider, RerankProvider,
@@ -68,7 +70,8 @@ impl LocalScoutEngine {
         let gpu_client = LocalGpuClient::from_urls(
             config.gpu.llm_url.as_deref(),
             config.gpu.embed_url.as_deref(),
-        )?;
+        )?
+        .with_max_output_tokens(config.gpu.effective_max_output_tokens());
         let slot_pool = GpuSlotPool::new(config.gpu.effective_max_slots());
         let http_embed: Option<Arc<HttpEmbeddingProvider>> = if gpu_client.has_embed() {
             Some(Arc::new(HttpEmbeddingProvider::new(gpu_client.clone())))
@@ -291,6 +294,7 @@ impl LocalScoutEngine {
                 ));
             }
 
+            trim_messages_to_input_budget(&mut messages, DEFAULT_MAX_INPUT_PROMPT_TOKENS);
             let resp = match self.gpu_client.chat_completions(
                 messages.clone(),
                 tools.clone(),
@@ -354,6 +358,7 @@ impl LocalScoutEngine {
                     vec!["scout wall-clock timeout reached after tool iterations".to_string()],
                 ));
             }
+            trim_messages_to_input_budget(&mut messages, DEFAULT_MAX_INPUT_PROMPT_TOKENS);
             match self.gpu_client.chat_completions(
                 messages.clone(),
                 Vec::new(),
@@ -416,6 +421,7 @@ impl LocalScoutEngine {
                     let repair_msg = build_repair_prompt(&errors, max_tokens);
                     messages.push(ChatMessage::user(repair_msg));
 
+                    trim_messages_to_input_budget(&mut messages, DEFAULT_MAX_INPUT_PROMPT_TOKENS);
                     let resp = match self.gpu_client.chat_completions(
                         messages.clone(),
                         Vec::new(),

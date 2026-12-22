@@ -58,8 +58,9 @@ The optional top-level `"intel"` object is accepted in both schema-1 and schema-
       "llm_url": "http://127.0.0.1:18421/v1",
       "embed_url": "http://127.0.0.1:18422/v1",
       "vram_budget": "9G",
-      "max_slots": 3,
-      "scout_timeout_ms": 9000
+      "max_slots": 2,
+      "scout_timeout_ms": 9000,
+      "max_output_tokens": 1024
     }
   }
 }
@@ -83,8 +84,19 @@ The optional top-level `"intel"` object is accepted in both schema-1 and schema-
 | `intel.gpu.llm_url` | `string?` | Localhost OpenAI-compatible chat/completions base URL (`127.0.0.1` / `localhost` only) |
 | `intel.gpu.embed_url` | `string?` | Localhost embeddings/reranker base URL |
 | `intel.gpu.vram_budget` | `string?` | `"9G"` (passed to `aira confine --vram`) |
-| `intel.gpu.max_slots` | `usize?` | `3` (concurrent GPU scout slots) |
+| `intel.gpu.max_slots` | `usize?` | `2` (concurrent GPU scout slots; keeps KV cache lean on WSL2/WDDM) |
 | `intel.gpu.scout_timeout_ms` | `uint64?` | `9000` (hard wall-clock cap per `aira_scout` call) |
+| `intel.gpu.max_output_tokens` | `uint32?` | `1024` (hard generation cap per `/chat/completions` call; `temperature: 0.0`, input prompt capped `<= 4096` tokens) |
+
+#### Recommended Local GPU Sidecar Command (`aira-intel gpu-cmd`)
+GPU inference is **off by default** (`llm_url` / `embed_url` unset). When enabling a local `llama-server` on WSL2/Win10 or a dev workstation, run `aira-intel gpu-cmd` to emit the stutter-free defaults (store GGUF models on WSL2 ext4 `~/models/`, never `/mnt/c/`):
+
+```bash
+aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
+  llama-server --model ~/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf \
+  --host 127.0.0.1 --port 18421 -ngl 99 --ctx-size 12288 --parallel 2 \
+  -b 512 -ub 256 --poll 0 -t 4 --flash-attn
+```
 
 ---
 

@@ -61,11 +61,12 @@ type IntelPluginsConfig struct {
 // IntelGPUConfig configures the optional localhost GPU inference/embedding
 // sidecar used by aira_scout.
 type IntelGPUConfig struct {
-	LLMURL         string `json:"llm_url,omitempty"`
-	EmbedURL       string `json:"embed_url,omitempty"`
-	VRAMBudget     string `json:"vram_budget,omitempty"`
-	MaxSlots       int    `json:"max_slots,omitempty"`
-	ScoutTimeoutMS uint64 `json:"scout_timeout_ms,omitempty"`
+	LLMURL          string `json:"llm_url,omitempty"`
+	EmbedURL        string `json:"embed_url,omitempty"`
+	VRAMBudget      string `json:"vram_budget,omitempty"`
+	MaxSlots        int    `json:"max_slots,omitempty"`
+	ScoutTimeoutMS  uint64 `json:"scout_timeout_ms,omitempty"`
+	MaxOutputTokens uint32 `json:"max_output_tokens,omitempty"`
 }
 
 func validateIntelRaw(raw json.RawMessage) error {
@@ -231,11 +232,12 @@ func validateIntelRaw(raw json.RawMessage) error {
 			return errors.New("E_CONFIG_INVALID: intel.gpu must be a JSON object")
 		}
 		if err := rejectUnknownJSONFields(m, "intel.gpu", map[string]bool{
-			"llm_url":          true,
-			"embed_url":        true,
-			"vram_budget":      true,
-			"max_slots":        true,
-			"scout_timeout_ms": true,
+			"llm_url":           true,
+			"embed_url":         true,
+			"vram_budget":       true,
+			"max_slots":         true,
+			"scout_timeout_ms":  true,
+			"max_output_tokens": true,
 		}); err != nil {
 			return err
 		}
@@ -334,6 +336,9 @@ func validateIntelConfig(cfg *IntelConfig) error {
 		}
 		if cfg.GPU.MaxSlots < 0 {
 			return errors.New("E_CONFIG_INVALID: intel.gpu.max_slots must be non-negative")
+		}
+		if cfg.GPU.MaxOutputTokens > 8192 {
+			return fmt.Errorf("E_CONFIG_INVALID: intel.gpu.max_output_tokens must be <= 8192 (got %d)", cfg.GPU.MaxOutputTokens)
 		}
 	}
 	return nil

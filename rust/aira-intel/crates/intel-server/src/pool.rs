@@ -13,6 +13,19 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+/// Default fast-pool worker count: `(available_parallelism / 2).clamp(2, 4)`
+/// so background daemon queries never starve interactive host/WSL2 workloads.
+pub fn default_fast_workers() -> usize {
+    let available = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    default_fast_workers_for(available)
+}
+
+pub fn default_fast_workers_for(available: usize) -> usize {
+    (available / 2).clamp(2, 4)
+}
+
 type BoxedJob = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Debug, Error)]
@@ -167,5 +180,21 @@ impl WorkerPool {
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_fast_workers_clamps_to_2_through_4() {
+        assert_eq!(default_fast_workers_for(1), 2);
+        assert_eq!(default_fast_workers_for(2), 2);
+        assert_eq!(default_fast_workers_for(4), 2);
+        assert_eq!(default_fast_workers_for(6), 3);
+        assert_eq!(default_fast_workers_for(8), 4);
+        assert_eq!(default_fast_workers_for(16), 4);
+        assert_eq!(default_fast_workers_for(32), 4);
     }
 }

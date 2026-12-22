@@ -682,6 +682,9 @@ pub fn run_command_with_timeout(
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin_bytes.is_some() {
@@ -766,6 +769,8 @@ pub fn run_git(worktree_dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -1037,5 +1042,18 @@ Deep text.
         assert_eq!(covers[1].ledger_id, "VR-102");
         assert_eq!(verifies.len(), 1);
         assert_eq!(verifies[0].ledger_id, "AIRA-55");
+    }
+
+    #[test]
+    fn subprocess_helper_sets_safe_git_and_python_env_defaults() {
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"printf '%s,%s,%s' "$GIT_OPTIONAL_LOCKS" "$GIT_TERMINAL_PROMPT" "$PYTHONDONTWRITEBYTECODE""#.to_string(),
+        ];
+        let out = run_command_with_timeout(&argv, Path::new("."), None, 2_000).expect("run sh");
+        assert!(!out.timed_out);
+        assert_eq!(out.status_code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0,0,1");
     }
 }

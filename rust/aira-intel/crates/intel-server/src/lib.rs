@@ -25,10 +25,10 @@ pub use backend::{
 };
 pub use client::{ClientError, UnixRpcClient};
 pub use intel_store::WorktreeScope;
-pub use pool::{PoolError, WorkerPool};
+pub use pool::{default_fast_workers, default_fast_workers_for, PoolError, WorkerPool};
 pub use socket::{bind_unix_socket, install_signal_handlers, ServerHandle, SocketGuard};
 
-pub const DEFAULT_FAST_WORKERS: usize = 8;
+pub const DEFAULT_FAST_WORKERS: usize = 4;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Error)]
@@ -59,7 +59,7 @@ impl ServerConfig {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
-            fast_workers: DEFAULT_FAST_WORKERS,
+            fast_workers: default_fast_workers(),
             gpu_slots: DEFAULT_MAX_SLOTS,
             scout_timeout_ms: DEFAULT_SCOUT_TIMEOUT_MS,
             max_frame_bytes: MAX_FRAME_BYTES,

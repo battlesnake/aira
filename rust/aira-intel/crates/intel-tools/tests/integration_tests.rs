@@ -1452,6 +1452,79 @@ sys.exit(1 if diags else 0)
 }
 
 #[test]
+fn impact_diff_diagnostics_filters_polyglot_targets_by_checker_language() {
+    let wt = TempGitWorktree::new("impact-polyglot");
+    // Mock ruff that fails loudly if passed any non-Python file!
+    wt.write_file(
+        "scripts/strict_ruff.py",
+        r#"import json, sys, pathlib
+out = []
+for f in sys.argv[1:]:
+    if not f.endswith((".py", ".pyi")):
+        out.append({"filename": f, "code": "E999", "message": f"SyntaxError: non-python file {f}", "location": {"row": 1, "column": 1}})
+    else:
+        for idx, line in enumerate(pathlib.Path(f).read_text().splitlines(), 1):
+            if "BAD_PY" in line:
+                out.append({"filename": f, "code": "F401", "message": "unused import", "location": {"row": idx, "column": 1}})
+print(json.dumps(out))
+sys.exit(1 if out else 0)
+"#,
+    );
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 1,
+  "intel": {
+    "checkers": {
+      "ruff": ["python3", "scripts/strict_ruff.py"]
+    }
+  }
+}"#,
+    );
+    wt.write_file("src/app.py", "x = 1\n");
+    wt.write_file("src/lib.rs", "pub fn ok() {}\n");
+    wt.write_file("README.md", "# Docs\n");
+    wt.commit_all("base");
+
+    wt.git(&["checkout", "-b", "feat/polyglot"]);
+    wt.write_file("src/lib.rs", "pub fn ok() -> i32 { 42 }\n");
+    wt.write_file("README.md", "# Updated Docs\n");
+
+    let engine = ToolsEngine::default();
+    let store = MockIndexStore::ready();
+    let params = ImpactParams {
+        operation: ImpactOperation::DiffDiagnostics,
+        targets: None,
+        base: Some("main".into()),
+        checkers: None,
+        path: None,
+        selector: None,
+        budget_tokens: Some(1500),
+        scope_dir: None,
+    };
+
+    // Only .rs and .md changed: ruff must be skipped completely (no false syntax errors).
+    let out_non_py = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("diff_diagnostics non-py only");
+    let diag_non_py = out_non_py.data.diagnostics.expect("diagnostics");
+    assert!(diag_non_py.checkers_run.is_empty());
+    assert!(diag_non_py.new_findings.is_empty());
+    assert!(diag_non_py.warnings.is_empty());
+
+    // Now also edit a .py file: ruff runs ONLY on src/app.py, never on src/lib.rs or README.md.
+    wt.write_file("src/app.py", "import os  # BAD_PY\n");
+    let out_mixed = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("diff_diagnostics mixed");
+    let diag_mixed = out_mixed.data.diagnostics.expect("diagnostics");
+    assert_eq!(diag_mixed.checkers_run, vec!["ruff"]);
+    assert_eq!(diag_mixed.new_findings.len(), 1);
+    assert_eq!(diag_mixed.new_findings[0].file, "src/app.py");
+    assert_eq!(diag_mixed.new_findings[0].rule.as_deref(), Some("F401"));
+}
+
+#[test]
 fn impact_pr_snapshot_ahead_behind_and_conflict_hunks() {
     let wt = TempGitWorktree::new("impact-pr");
     wt.write_file(

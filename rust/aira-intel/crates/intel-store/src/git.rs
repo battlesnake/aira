@@ -73,9 +73,7 @@ pub fn read_blobs_batch(
         set.into_iter().cloned().collect()
     };
 
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(worktree_dir)
+    let mut child = git_command(worktree_dir)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -294,12 +292,18 @@ fn extract_ledger_ids(text: &str) -> Vec<String> {
     seen.into_iter().collect()
 }
 
-fn run_git(worktree_dir: &Path, args: &[&str]) -> Result<Vec<u8>, StoreError> {
-    let output = Command::new("git")
-        .arg("-C")
+fn git_command(worktree_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(worktree_dir)
-        .args(args)
-        .output()?;
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run_git(worktree_dir: &Path, args: &[&str]) -> Result<Vec<u8>, StoreError> {
+    let output = git_command(worktree_dir).args(args).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(StoreError::Backend(format!(
@@ -310,4 +314,27 @@ fn run_git(worktree_dir: &Path, args: &[&str]) -> Result<Vec<u8>, StoreError> {
         )));
     }
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_command_disables_optional_locks_and_terminal_prompt() {
+        let cmd = git_command(Path::new("."));
+        let envs: HashMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_OPTIONAL_LOCKS"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("0"))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("0"))
+        );
+    }
 }

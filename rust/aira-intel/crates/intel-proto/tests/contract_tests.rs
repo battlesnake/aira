@@ -93,8 +93,27 @@ fn intel_config_roundtrip_and_validation() {
 fn intel_config_defaults_and_rejects_invalid_and_unknown_fields() {
     let empty: IntelConfig = serde_json::from_str("{}").expect("empty intel config");
     empty.validate().expect("empty intel config is valid");
-    assert_eq!(empty.gpu.effective_max_slots(), 3);
+    assert!(empty.gpu.llm_url.is_none());
+    assert!(empty.gpu.embed_url.is_none());
+    assert_eq!(empty.gpu.effective_max_slots(), 2);
     assert_eq!(empty.gpu.effective_vram_budget(), "9G");
+    assert_eq!(empty.gpu.effective_scout_timeout_ms(), 9000);
+    assert_eq!(empty.gpu.effective_max_output_tokens(), 1024);
+
+    // Invalid max_output_tokens (0 or > MAX_BUDGET_TOKENS) must be rejected
+    for bad_tok in [0u32, MAX_BUDGET_TOKENS + 1] {
+        let bad_gpu = IntelConfig {
+            gpu: GpuConfig {
+                max_output_tokens: Some(bad_tok),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            bad_gpu.validate().is_err(),
+            "must reject max_output_tokens={bad_tok}"
+        );
+    }
 
     // Unknown field inside intel must be rejected
     let unknown = serde_json::from_str::<IntelConfig>(r#"{"unknown_key": true}"#);

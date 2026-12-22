@@ -87,6 +87,26 @@ func TestDefaultSocketPathPrecedence(t *testing.T) {
 	}
 }
 
+func TestReadOnlyGitEnvDisablesOptionalLocksAndTerminalPrompt(t *testing.T) {
+	t.Setenv("GIT_DIR", "/decoy/.git")
+	env := readOnlyGitEnv()
+	var hasNoLocks, hasNoPrompt bool
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_DIR=") {
+			t.Fatalf("readOnlyGitEnv kept GIT_DIR: %q", entry)
+		}
+		if entry == "GIT_OPTIONAL_LOCKS=0" {
+			hasNoLocks = true
+		}
+		if entry == "GIT_TERMINAL_PROMPT=0" {
+			hasNoPrompt = true
+		}
+	}
+	if !hasNoLocks || !hasNoPrompt {
+		t.Fatalf("readOnlyGitEnv missing defaults: locks=%v prompt=%v", hasNoLocks, hasNoPrompt)
+	}
+}
+
 func TestClientRoundTripAndConcurrency(t *testing.T) {
 	sock := shortSocketPath(t)
 	startFakeIntelServer(t, sock, func(req Request) Response {

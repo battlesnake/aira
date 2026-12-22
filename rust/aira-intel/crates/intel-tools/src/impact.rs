@@ -569,6 +569,11 @@ fn handle_diff_diagnostics(
     let mut all_new_findings: Vec<DiagnosticFinding> = Vec::new();
 
     for (checker_name, checker_argv) in selected_checkers {
+        let checker_targets =
+            filter_targets_for_checker(&checker_name, &checker_argv, &existing_targets);
+        if checker_targets.is_empty() {
+            continue;
+        }
         report.checkers_run.push(checker_name.clone());
         let argv_refs: Vec<&str> = checker_argv.iter().map(String::as_str).collect();
         let argv_hash = fnv1a_hash_hex(&argv_refs);
@@ -579,7 +584,7 @@ fn handle_diff_diagnostics(
             &checker_argv,
             worktree_dir,
             worktree_dir,
-            &existing_targets,
+            &checker_targets,
         ) {
             Ok(f) => f,
             Err(warn) => {
@@ -593,7 +598,7 @@ fn handle_diff_diagnostics(
         let mut uncached_base_files: Vec<(String, String, String)> = Vec::new();
 
         if let Some(ref bsha) = base_sha {
-            for rel in &existing_targets {
+            for rel in &checker_targets {
                 if let Some(blob_sha) = git_blob_sha(worktree_dir, bsha, rel) {
                     if let Some(cached) = checker_cache.get(&checker_name, &argv_hash, &blob_sha) {
                         base_findings_by_file.insert(rel.clone(), cached);
@@ -721,6 +726,69 @@ fn handle_diff_diagnostics(
         truncated,
         index_state,
     })
+}
+
+/// Filters target file paths by checker language when `checker_name` or
+/// `checker_argv` identifies a known single-language tool so polyglot repos
+/// never get false syntax errors when unrelated files (e.g. `.rs`, `.go`, `.md`) change.
+pub fn filter_targets_for_checker(
+    checker_name: &str,
+    checker_argv: &[String],
+    targets: &[String],
+) -> Vec<String> {
+    let Some(allowed_exts) = known_checker_extensions(checker_name, checker_argv) else {
+        return targets.to_vec();
+    };
+    targets
+        .iter()
+        .filter(|path| {
+            Path::new(path.as_str())
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| {
+                    let lower = ext.to_ascii_lowercase();
+                    allowed_exts.contains(&lower.as_str())
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+fn known_checker_extensions(
+    checker_name: &str,
+    checker_argv: &[String],
+) -> Option<&'static [&'static str]> {
+    const PYTHON_EXTS: &[&str] = &["py", "pyi"];
+    const JS_TS_EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs"];
+
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    candidates.push(checker_name.trim().to_ascii_lowercase());
+    if let Some(bin) = checker_argv.first() {
+        let stem = Path::new(bin)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(bin.as_str())
+            .trim()
+            .to_ascii_lowercase();
+        let stem = stem.strip_suffix(".exe").unwrap_or(&stem).to_string();
+        candidates.push(stem);
+    }
+    // Also inspect `python -m <tool>` / `npx <tool>` invocation shapes.
+    for win in checker_argv.windows(2) {
+        if win[0] == "-m" {
+            candidates.push(win[1].trim().to_ascii_lowercase());
+        }
+    }
+
+    for cand in &candidates {
+        match cand.as_str() {
+            "ruff" | "pyright" | "mypy" | "flake8" => return Some(PYTHON_EXTS),
+            "eslint" | "tsc" => return Some(JS_TS_EXTS),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn absolutize_checker_argv(argv: &[String], worktree_dir: &Path) -> Vec<String> {
@@ -1455,5 +1523,68 @@ fn redact_json_value(val: Value) -> Value {
                 .collect(),
         ),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_targets_for_known_language_checkers() {
+        let targets: Vec<String> = vec![
+            "src/app.py".into(),
+            "src/types.pyi".into(),
+            "web/index.ts".into(),
+            "web/App.tsx".into(),
+            "web/util.mjs".into(),
+            "web/legacy.cjs".into(),
+            "web/script.js".into(),
+            "web/view.jsx".into(),
+            "crates/core/lib.rs".into(),
+            "cmd/main.go".into(),
+            "README.md".into(),
+        ];
+
+        for py_tool in ["ruff", "pyright", "mypy", "flake8"] {
+            let filtered = filter_targets_for_checker(py_tool, &[py_tool.into()], &targets);
+            assert_eq!(
+                filtered,
+                vec!["src/app.py", "src/types.pyi"],
+                "python checker {py_tool}"
+            );
+        }
+
+        // Also detects tool from argv binary path even with custom checker name
+        let by_path = filter_targets_for_checker(
+            "py_lint",
+            &[
+                "fastest_ee/libs/engine/.venv/bin/ruff".into(),
+                "check".into(),
+            ],
+            &targets,
+        );
+        assert_eq!(by_path, vec!["src/app.py", "src/types.pyi"]);
+
+        for js_tool in ["eslint", "tsc"] {
+            let filtered = filter_targets_for_checker(js_tool, &[js_tool.into()], &targets);
+            assert_eq!(
+                filtered,
+                vec![
+                    "web/index.ts",
+                    "web/App.tsx",
+                    "web/util.mjs",
+                    "web/legacy.cjs",
+                    "web/script.js",
+                    "web/view.jsx",
+                ],
+                "js/ts checker {js_tool}"
+            );
+        }
+
+        // Unknown/custom checkers keep all targets untouched
+        let custom =
+            filter_targets_for_checker("custom_audit", &["scripts/audit.sh".into()], &targets);
+        assert_eq!(custom, targets);
     }
 }

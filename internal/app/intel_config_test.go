@@ -36,11 +36,12 @@ func fullIntelConfigBlock() map[string]any {
 			"pyright": []string{"pyright", "--outputjson"},
 		},
 		"gpu": map[string]any{
-			"llm_url":          "http://127.0.0.1:18421/v1",
-			"embed_url":        "http://127.0.0.1:18422/v1",
-			"vram_budget":      "9G",
-			"max_slots":        3,
-			"scout_timeout_ms": 9000,
+			"llm_url":           "http://127.0.0.1:18421/v1",
+			"embed_url":         "http://127.0.0.1:18422/v1",
+			"vram_budget":       "9G",
+			"max_slots":         2,
+			"scout_timeout_ms":  9000,
+			"max_output_tokens": 1024,
 		},
 	}
 }
@@ -76,7 +77,7 @@ func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
 		if cfg.Intel.Docs == nil || len(cfg.Intel.Docs.Weights) != 2 || !cfg.Intel.Docs.Weights[1].Retired {
 			t.Fatalf("docs = %+v", cfg.Intel.Docs)
 		}
-		if cfg.Intel.GPU == nil || cfg.Intel.GPU.MaxSlots != 3 || cfg.Intel.GPU.ScoutTimeoutMS != 9000 {
+		if cfg.Intel.GPU == nil || cfg.Intel.GPU.MaxSlots != 2 || cfg.Intel.GPU.ScoutTimeoutMS != 9000 || cfg.Intel.GPU.MaxOutputTokens != 1024 {
 			t.Fatalf("gpu = %+v", cfg.Intel.GPU)
 		}
 		if len(cfg.Intel.Checkers["ruff"]) != 3 {
@@ -189,6 +190,13 @@ func TestIntelConfigStrictValidationAndUnknownFields(t *testing.T) {
 				doc["intel"] = map[string]any{"gpu": map[string]any{"max_slots": -1}}
 			},
 			want: "intel.gpu.max_slots",
+		},
+		{
+			name: "excessive-max-output-tokens-rejected",
+			mutate: func(doc map[string]any) {
+				doc["intel"] = map[string]any{"gpu": map[string]any{"max_output_tokens": 9000}}
+			},
+			want: "intel.gpu.max_output_tokens",
 		},
 		{
 			name: "non-loopback-llm-url-rejected",

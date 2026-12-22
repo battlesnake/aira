@@ -34,6 +34,9 @@ pub fn run_log_parser_plugin(
 
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -178,6 +181,21 @@ mod tests {
         assert_eq!(out.tool.as_deref(), Some("custom-gate"));
         assert_eq!(out.failures.len(), 1);
         assert_eq!(out.failures[0].id, "f1");
+    }
+
+    #[test]
+    fn plugin_sets_safe_child_env_defaults() {
+        let input = LogParserPluginInput {
+            log_path: "/nonexistent/run.log".to_string(),
+            worktree_dir: String::new(),
+        };
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"cat >/dev/null; printf '{"handled":true,"tool":"%s,%s,%s","failures":[]}' "$GIT_OPTIONAL_LOCKS" "$GIT_TERMINAL_PROMPT" "$PYTHONDONTWRITEBYTECODE""#.to_string(),
+        ];
+        let out = run_log_parser_plugin(&argv, &input, 2_000).expect("plugin env check");
+        assert_eq!(out.tool.as_deref(), Some("0,0,1"));
     }
 
     #[test]

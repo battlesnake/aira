@@ -201,6 +201,11 @@ install-intel-service:
 		'[Service]' \
 		'ExecStart=$(BINDIR)/aira-intel serve' \
 		'Environment=PATH=$(BINDIR):$(HOME)/.cargo/bin:$(GO_BIN):/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+		'Nice=10' \
+		'IOSchedulingClass=best-effort' \
+		'IOSchedulingPriority=6' \
+		'CPUWeight=50' \
+		'IOWeight=50' \
 		'MemoryAccounting=yes' \
 		'MemoryMax=2G' \
 		'MemoryHigh=1536M' \

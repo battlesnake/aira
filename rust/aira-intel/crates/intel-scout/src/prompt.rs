@@ -4,8 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use intel_proto::{IntelConfig, VerificationError};
+use intel_proto::{estimate_tokens, IntelConfig, VerificationError};
 use serde_json::{json, Value};
+
+use crate::http::ChatMessage;
 
 /// Deterministic repo-map snapshot compiled into the shared KV cache prefix.
 /// Every collection is stored sorted (`BTreeSet`) so identical repositories
@@ -228,6 +230,81 @@ pub fn build_repair_prompt(errors: &[VerificationError], max_tokens: u32) -> Str
     )
 }
 
+/// Estimates total prompt tokens across all chat messages.
+pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
+    messages
+        .iter()
+        .map(|m| {
+            let content_toks = m.content.as_deref().map(estimate_tokens).unwrap_or(0);
+            let tool_toks: u32 = m
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    estimate_tokens(&tc.function.name) + estimate_tokens(&tc.function.arguments) + 4
+                })
+                .sum();
+            content_toks + tool_toks + 4
+        })
+        .sum()
+}
+
+/// Enforces a hard input prompt token cap (default `4096` tokens) before every
+/// `/chat/completions` call so single prefill micro-batches stay lean and never
+/// risk Win10's 2 s WDDM TDR. Preserves `messages[0]` (byte-for-byte stable
+/// system prompt for shared KV prefix caching) and the latest message.
+pub fn trim_messages_to_input_budget(messages: &mut Vec<ChatMessage>, max_input_tokens: u32) {
+    let cap = max_input_tokens.max(64);
+    if estimate_messages_tokens(messages) <= cap {
+        return;
+    }
+
+    // 1. Drop oldest intermediate tool/assistant messages (indices 2..len-1) first.
+    while messages.len() > 3 && estimate_messages_tokens(messages) > cap {
+        messages.remove(2);
+    }
+
+    // 2. Truncate initial user evidence message (index 1) if still over budget.
+    if messages.len() >= 2 && estimate_messages_tokens(messages) > cap {
+        let other_tokens = estimate_messages_tokens(messages).saturating_sub(
+            messages[1]
+                .content
+                .as_deref()
+                .map(estimate_tokens)
+                .unwrap_or(0),
+        );
+        let allowed_for_user = cap.saturating_sub(other_tokens).max(32);
+        if let Some(ref mut content) = messages[1].content {
+            *content = truncate_str_to_tokens(content, allowed_for_user);
+        }
+    }
+
+    // 3. If still over budget (e.g. huge repair message at tail), truncate the last non-system message.
+    if messages.len() >= 2 && estimate_messages_tokens(messages) > cap {
+        let last_idx = messages.len() - 1;
+        let other_tokens = estimate_messages_tokens(messages).saturating_sub(
+            messages[last_idx]
+                .content
+                .as_deref()
+                .map(estimate_tokens)
+                .unwrap_or(0),
+        );
+        let allowed = cap.saturating_sub(other_tokens).max(32);
+        if let Some(ref mut content) = messages[last_idx].content {
+            *content = truncate_str_to_tokens(content, allowed);
+        }
+    }
+}
+
+fn truncate_str_to_tokens(text: &str, max_tokens: u32) -> String {
+    if estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let max_chars = (max_tokens as usize).saturating_mul(4).saturating_sub(16);
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("\n...[truncated]");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +367,32 @@ mod tests {
             vec!["a.py".to_string(), "b.py".to_string()],
         ));
         assert_eq!(p1.as_bytes(), p2.as_bytes());
+    }
+
+    #[test]
+    fn trim_messages_caps_input_prompt_to_4096_and_preserves_system_prefix() {
+        let sys = build_stable_system_prompt(&RepoMapPrefix::default());
+        let big_user = "evidence ".repeat(5000);
+        let mut msgs = vec![
+            ChatMessage::system(sys.clone()),
+            ChatMessage::user(big_user),
+            ChatMessage::assistant("tool_call_1".repeat(400)),
+            ChatMessage::tool_result("c1", "result_payload ".repeat(1200)),
+            ChatMessage::user("emit final ScoutDraft JSON"),
+        ];
+        assert!(estimate_messages_tokens(&msgs) > 4096);
+
+        trim_messages_to_input_budget(&mut msgs, 4096);
+        assert!(
+            estimate_messages_tokens(&msgs) <= 4096,
+            "trimmed prompt tokens={} must be <= 4096",
+            estimate_messages_tokens(&msgs)
+        );
+        // Byte-for-byte stable system prompt prefix must remain intact
+        assert_eq!(msgs[0].content.as_deref(), Some(sys.as_str()));
+        assert_eq!(
+            msgs.last().and_then(|m| m.content.as_deref()),
+            Some("emit final ScoutDraft JSON")
+        );
     }
 }

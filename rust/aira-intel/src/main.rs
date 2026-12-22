@@ -8,12 +8,12 @@ use std::time::Duration;
 use intel_proto::{
     codes, resolve_socket_path, DiagnoseParams, DocsOperation, DocsParams, ImpactOperation,
     ImpactParams, IndexParams, IndexState, InspectOperation, InspectParams, RpcRequest,
-    RpcResponse, ScoutParams, SyncParams, ToolName, DEFAULT_MAX_SLOTS, ENV_AIRA_INTEL_SOCKET,
-    MAX_BUDGET_TOKENS,
+    RpcResponse, ScoutParams, SyncParams, ToolName, DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET,
+    ENV_AIRA_INTEL_SOCKET, MAX_BUDGET_TOKENS,
 };
 use intel_server::{
-    exit_code_for_response, EvalParams, IntelServer, LiveBackend, ServerConfig, UnixRpcClient,
-    WarmCacheParams, WorktreeScope, DEFAULT_FAST_WORKERS,
+    default_fast_workers, exit_code_for_response, EvalParams, IntelServer, LiveBackend,
+    ServerConfig, UnixRpcClient, WarmCacheParams, WorktreeScope,
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -51,6 +51,7 @@ fn run_cli(args: &[String]) -> i32 {
         "scout" => cmd_scout(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "warm-cache" => cmd_warm_cache(&args[1..]),
+        "gpu-cmd" => cmd_gpu_cmd(&args[1..]),
         other => emit_error(
             "cli",
             codes::E_ARGUMENT_INVALID,
@@ -84,7 +85,9 @@ SUBCOMMANDS:\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   scout       <QUESTION> [--scope GLOB] [--max-tokens N] [--repo PATH] [--socket PATH] [--direct]\n\
   eval        [--repo PATH] [--limit N] [--base REF]\n\
-  warm-cache  [--repo PATH] [--scope GLOB] [--force] [--socket PATH]\n",
+  warm-cache  [--repo PATH] [--scope GLOB] [--force] [--socket PATH]\n\
+  gpu-cmd     [--model PATH] [--port PORT] [--vram BUDGET] [--slots N]\n\
+              [--ctx-size N] [--threads N]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -210,6 +213,9 @@ fn resolve_git_scope(repo_arg: Option<&str>) -> Result<WorktreeScope, (String, S
     let output = Command::new("git")
         .arg("-C")
         .arg(&dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .args(["rev-parse", "--git-common-dir", "--show-toplevel"])
         .output()
         .map_err(|e| {
@@ -347,7 +353,7 @@ fn cmd_serve(args: &[String]) -> i32 {
                 "--fast-workers must be >= 1",
             );
         }
-        Ok(v) => v.unwrap_or(DEFAULT_FAST_WORKERS),
+        Ok(v) => v.unwrap_or_else(default_fast_workers),
         Err(e) => return emit_error("cli-serve", codes::E_ARGUMENT_INVALID, e),
     };
 
@@ -961,6 +967,110 @@ fn cmd_warm_cache(args: &[String]) -> i32 {
     emit_response(&resp)
 }
 
+const DEFAULT_GPU_MODEL_PATH: &str = "~/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf";
+const DEFAULT_GPU_PORT: u16 = 18421;
+const DEFAULT_GPU_CTX_SIZE: u32 = 12288;
+const DEFAULT_GPU_THREADS: usize = 4;
+
+fn format_gpu_cmd(
+    model: &str,
+    port: u16,
+    vram: &str,
+    slots: usize,
+    ctx_size: u32,
+    threads: usize,
+) -> String {
+    format!(
+        "aira confine --service --name aira-intel-llm --vram {vram} -- nice -n 10 llama-server --model {model} --host 127.0.0.1 --port {port} -ngl 99 --ctx-size {ctx_size} --parallel {slots} -b 512 -ub 256 --poll 0 -t {threads} --flash-attn"
+    )
+}
+
+fn cmd_gpu_cmd(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, &[]) {
+        Ok(p) => p,
+        Err(e) => return emit_error("cli-gpu-cmd", codes::E_ARGUMENT_INVALID, e),
+    };
+    if let Err(e) =
+        parsed.validate_allowed(&["model", "port", "vram", "slots", "ctx-size", "threads"])
+    {
+        return emit_error("cli-gpu-cmd", codes::E_ARGUMENT_INVALID, e);
+    }
+    if !parsed.positionals.is_empty() {
+        return emit_error(
+            "cli-gpu-cmd",
+            codes::E_ARGUMENT_INVALID,
+            format!("unexpected positional argument: {}", parsed.positionals[0]),
+        );
+    }
+
+    let model = parsed
+        .get("model")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GPU_MODEL_PATH);
+    let vram = parsed
+        .get("vram")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_VRAM_BUDGET);
+
+    let port = match parsed.get("port") {
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                return emit_error(
+                    "cli-gpu-cmd",
+                    codes::E_ARGUMENT_INVALID,
+                    format!("--port must be between 1 and 65535 (got {raw:?})"),
+                );
+            }
+        },
+        None => DEFAULT_GPU_PORT,
+    };
+
+    let slots = match parse_usize_opt(&parsed, "slots") {
+        Ok(Some(0)) => {
+            return emit_error(
+                "cli-gpu-cmd",
+                codes::E_ARGUMENT_INVALID,
+                "--slots must be >= 1",
+            );
+        }
+        Ok(v) => v.unwrap_or(DEFAULT_MAX_SLOTS),
+        Err(e) => return emit_error("cli-gpu-cmd", codes::E_ARGUMENT_INVALID, e),
+    };
+
+    let ctx_size = match parse_u32_opt(&parsed, "ctx-size") {
+        Ok(Some(0)) => {
+            return emit_error(
+                "cli-gpu-cmd",
+                codes::E_ARGUMENT_INVALID,
+                "--ctx-size must be >= 1",
+            );
+        }
+        Ok(v) => v.unwrap_or(DEFAULT_GPU_CTX_SIZE),
+        Err(e) => return emit_error("cli-gpu-cmd", codes::E_ARGUMENT_INVALID, e),
+    };
+
+    let threads = match parse_usize_opt(&parsed, "threads") {
+        Ok(Some(0)) => {
+            return emit_error(
+                "cli-gpu-cmd",
+                codes::E_ARGUMENT_INVALID,
+                "--threads must be >= 1",
+            );
+        }
+        Ok(v) => v.unwrap_or(DEFAULT_GPU_THREADS),
+        Err(e) => return emit_error("cli-gpu-cmd", codes::E_ARGUMENT_INVALID, e),
+    };
+
+    println!(
+        "{}",
+        format_gpu_cmd(model, port, vram, slots, ctx_size, threads)
+    );
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,6 +1112,38 @@ mod tests {
     fn cli_ping_direct_and_version_exit_0() {
         assert_eq!(run_cli(&["--version".to_string()]), 0);
         assert_eq!(run_cli(&["ping".to_string(), "--direct".to_string()]), 0);
+        assert_eq!(run_cli(&["gpu-cmd".to_string()]), 0);
+        assert_eq!(
+            run_cli(&["gpu-cmd".to_string(), "--port".to_string(), "0".to_string()]),
+            2
+        );
+    }
+
+    #[test]
+    fn gpu_cmd_emits_wsl2_stutter_free_defaults() {
+        let cmd = format_gpu_cmd(
+            DEFAULT_GPU_MODEL_PATH,
+            DEFAULT_GPU_PORT,
+            DEFAULT_VRAM_BUDGET,
+            DEFAULT_MAX_SLOTS,
+            DEFAULT_GPU_CTX_SIZE,
+            DEFAULT_GPU_THREADS,
+        );
+        for required in [
+            "aira confine --service --name aira-intel-llm --vram 9G",
+            "nice -n 10 llama-server",
+            "--model ~/models/",
+            "--host 127.0.0.1 --port 18421",
+            "-ngl 99",
+            "--ctx-size 12288",
+            "--parallel 2",
+            "-b 512 -ub 256",
+            "--poll 0",
+            "-t 4",
+            "--flash-attn",
+        ] {
+            assert!(cmd.contains(required), "missing {required:?} in {cmd}");
+        }
     }
 
     #[test]

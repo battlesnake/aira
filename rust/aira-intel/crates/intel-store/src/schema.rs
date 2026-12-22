@@ -12,6 +12,8 @@ use crate::StoreError;
 
 pub const SCHEMA_VERSION: i32 = 1;
 pub const DEFAULT_MMAP_BYTES: i64 = 64 * 1024 * 1024; // 64 MiB shared mmap (bounds daemon VmHWM)
+pub const DEFAULT_CACHE_SIZE_KIB: i64 = -16_000; // 16 MiB cap per SQLite connection
+pub const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000;
 
 /// Resolves the shared SQLite DB path for `repo_common_dir`:
 /// `<cache_root>/<sha256(repo_common_dir)[..32]>.sqlite`
@@ -69,9 +71,10 @@ fn configure_pragmas(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;
+         PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
          PRAGMA foreign_keys = ON;
          PRAGMA mmap_size = {DEFAULT_MMAP_BYTES};
+         PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};
          PRAGMA temp_store = MEMORY;"
     ))
     .map_err(|e| StoreError::Backend(format!("configure sqlite pragmas: {e}")))?;
@@ -374,4 +377,42 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     }
     let f32_exp = (exp + 112) << 23;
     f32::from_bits(sign | f32_exp | (mant << 13))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_and_migrate_applies_bounded_memory_and_lock_pragmas() {
+        let dir = env::temp_dir().join(format!(
+            "aira-intel-schema-pragmas-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = dir.join("test.sqlite");
+
+        let conn = open_and_migrate(&db_path).expect("open_and_migrate");
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .expect("journal_mode");
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .expect("busy_timeout");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .expect("cache_size");
+        let mmap_size: i64 = conn
+            .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+            .expect("mmap_size");
+
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(busy_timeout, DEFAULT_BUSY_TIMEOUT_MS);
+        assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
+        assert_eq!(mmap_size, DEFAULT_MMAP_BYTES);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

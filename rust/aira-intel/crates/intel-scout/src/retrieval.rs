@@ -413,10 +413,13 @@ pub fn retrieve_hybrid(
     let mut bundle = RetrievalBundle::default();
     let query_terms = extract_search_terms(question);
 
-    // 1. FTS5 symbol search (full question + top extracted identifiers).
+    // 1. FTS5 symbol search (stop-word-stripped multi-term query + top extracted identifiers).
     let mut symbol_map: BTreeMap<String, SymbolRecord> = BTreeMap::new();
     let mut symbol_rank_keys: Vec<String> = Vec::new();
     let mut collect_symbols = |q: &str, limit: usize| -> Result<(), RetrievalError> {
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
         for sym in store.find_symbols(scope, q, limit)? {
             if !path_in_scope(&sym.file, scope_glob) {
                 continue;
@@ -429,15 +432,25 @@ pub fn retrieve_hybrid(
         }
         Ok(())
     };
-    collect_symbols(question, 15)?;
-    for term in query_terms.iter().take(5) {
-        collect_symbols(term, 8)?;
+    if query_terms.is_empty() {
+        collect_symbols(question, 15)?;
+    } else if query_terms.len() == 1 {
+        collect_symbols(&query_terms[0], 15)?;
+    } else {
+        let combined = query_terms.join(" ");
+        collect_symbols(&combined, 15)?;
+        for term in query_terms.iter().take(4) {
+            collect_symbols(term, 8)?;
+        }
     }
 
     // 2. FTS5 doc search.
     let mut doc_map: BTreeMap<String, DocSection> = BTreeMap::new();
     let mut doc_rank_keys: Vec<String> = Vec::new();
     let mut collect_docs = |q: &str, limit: usize| -> Result<(), RetrievalError> {
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
         for sec in store.search_docs(scope, q, limit)? {
             if !path_in_scope(&sec.path, scope_glob) {
                 continue;
@@ -450,9 +463,16 @@ pub fn retrieve_hybrid(
         }
         Ok(())
     };
-    collect_docs(question, 12)?;
-    for term in query_terms.iter().take(4) {
-        collect_docs(term, 6)?;
+    if query_terms.is_empty() {
+        collect_docs(question, 12)?;
+    } else if query_terms.len() == 1 {
+        collect_docs(&query_terms[0], 12)?;
+    } else {
+        let combined = query_terms.join(" ");
+        collect_docs(&combined, 12)?;
+        for term in query_terms.iter().take(4) {
+            collect_docs(term, 6)?;
+        }
     }
 
     // 3. Recent commits.
@@ -514,7 +534,11 @@ pub fn retrieve_hybrid(
     let mut seen_ledger_ids: HashSet<String> = HashSet::new();
     let mut test_targets: HashSet<String> = HashSet::new();
 
+    const MAX_BUNDLE_EDGES: usize = 64;
     for (key, rrf_score) in fused_keys.into_iter().take(24) {
+        if Instant::now() >= deadline {
+            break;
+        }
         if let Some(sym) = symbol_map.get(&key) {
             let slice_text = read_redacted_slice(
                 store,
@@ -529,17 +553,28 @@ pub fn retrieve_hybrid(
             {
                 test_targets.insert(normalize_rel_path(&sym.file));
             }
-            for e in store.edges_from(scope, &sym.qualified_name)? {
-                let triple = (e.src.clone(), e.dst.clone(), e.kind.clone());
-                if seen_edges.insert(triple) {
-                    bundle.edges.push(e);
+            if bundle.edges.len() < MAX_BUNDLE_EDGES {
+                for e in store.edges_from(scope, &sym.qualified_name)? {
+                    let triple = (e.src.clone(), e.dst.clone(), e.kind.clone());
+                    if seen_edges.insert(triple) {
+                        bundle.edges.push(e);
+                        if bundle.edges.len() >= MAX_BUNDLE_EDGES {
+                            break;
+                        }
+                    }
                 }
             }
-            if !sym.id.is_empty() && sym.id != sym.qualified_name {
+            if bundle.edges.len() < MAX_BUNDLE_EDGES
+                && !sym.id.is_empty()
+                && sym.id != sym.qualified_name
+            {
                 for e in store.edges_from(scope, &sym.id)? {
                     let triple = (e.src.clone(), e.dst.clone(), e.kind.clone());
                     if seen_edges.insert(triple) {
                         bundle.edges.push(e);
+                        if bundle.edges.len() >= MAX_BUNDLE_EDGES {
+                            break;
+                        }
                     }
                 }
             }

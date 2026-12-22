@@ -172,6 +172,9 @@ pub fn run_edges_plugin(
     let Ok(mut child) = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(worktree_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -462,4 +465,23 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
     arr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_plugin_sets_safe_child_env_defaults() {
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"cat >/dev/null; printf '{"src":"%s","dst":"%s","kind":"%s","file":"a.py","line":1}\n' "$GIT_OPTIONAL_LOCKS" "$GIT_TERMINAL_PROMPT" "$PYTHONDONTWRITEBYTECODE""#.to_string(),
+        ];
+        let edges = run_edges_plugin(&argv, Path::new("."), &[], PluginMode::Delta);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].src, "0");
+        assert_eq!(edges[0].dst, "0");
+        assert_eq!(edges[0].kind, "1");
+    }
 }

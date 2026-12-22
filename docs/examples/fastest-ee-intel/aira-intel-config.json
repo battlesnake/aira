@@ -48,7 +48,7 @@
       "llm_url": "http://127.0.0.1:18421/v1",
       "embed_url": "http://127.0.0.1:18422/v1",
       "vram_budget": "9G",
-      "max_slots": 3,
+      "max_slots": 2,
       "scout_timeout_ms": 9000
     }
   }

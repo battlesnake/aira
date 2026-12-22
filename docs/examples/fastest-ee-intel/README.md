@@ -59,6 +59,17 @@ All three plugins strictly implement the frozen contract in
    aira-intel index --repo /path/to/fastest-ee
    ```
 
+6. (Optional) Start a local GPU sidecar for `aira_scout` with WSL2/Win10
+   stutter-free defaults (store GGUF models on WSL2 ext4 `~/models/`, never
+   `/mnt/c/`). Print the exact command with `aira-intel gpu-cmd`:
+
+   ```bash
+   aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
+     llama-server --model ~/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf \
+     --host 127.0.0.1 --port 18421 -ngl 99 --ctx-size 12288 --parallel 2 \
+     -b 512 -ub 256 --poll 0 -t 4 --flash-attn
+   ```
+
 ## Running Adapter Tests
 
 ```bash
