@@ -1,25 +1,32 @@
 //! Deterministic `aira_docs` handler: Markdown `section` & `toc` readers,
 //! `entry-v1` `ledger` lookup with git history & citation sites, weighted doc
-//! `search` with `docs/retired/` flagging, and strictly read-only `index_hint`.
+//! `search` with `docs/retired/` flagging, strictly read-only `index_hint`,
+//! and compact structural repository `map`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use intel_parse::{github_slug, DefaultMarkdownExtractor, MarkdownExtractor};
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, CitationSite, CommitRecord, DocSection, DocsConfig,
-    DocsOperation, DocsParams, DocsResult, IndexHint, IndexState, LedgerClassSchema, LedgerDetail,
-    LedgerRecord, TokenBudget,
+    codes, edge_kind, estimate_tokens, glob_matches, CitationSite, CommitRecord, DocSection,
+    DocsConfig, DocsOperation, DocsParams, DocsResult, ExclusionsSummary, GpuMapSummary, IndexHint,
+    IndexState, IntelConfig, LanguageCount, LedgerClassSchema, LedgerDetail, LedgerRecord,
+    RepoMapResult, TokenBudget, TopDocSummary, UnitCount,
 };
-use intel_store::{IndexStore, WorktreeScope};
+use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
-    doc_weight_and_retired, git_recent_commits, github_slug, load_aira_config, normalize_rel_path,
-    parse_markdown_sections, read_redacted_slice, require_complete_index, resolve_worktree_path,
+    doc_weight_and_retired, git_recent_commits, load_aira_config, normalize_rel_path,
+    read_redacted_slice, require_complete_index, resolve_worktree_path, unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
 const DEFAULT_DOCS_BUDGET_TOKENS: u32 = 600;
+const DEFAULT_MAP_BUDGET_TOKENS: u32 = 350;
 const MAX_LEDGER_COMMITS: usize = 5;
+const MAX_MAP_UNITS: usize = 24;
+const MAX_MAP_TOP_DOCS: usize = 10;
+const MAX_MAP_NOTABLE_EXCLUSIONS: usize = 8;
 const DEFAULT_INDEX_FILES: &[&str] = &["docs/README.md", "docs/plans/README.md"];
 
 /// Built-in fallback dead/retired ledger statuses in addition to `.aira/config` `dead` list.
@@ -80,7 +87,11 @@ pub fn handle_docs(
             &mut budget,
             index_state,
         ),
-        DocsOperation::Map => Err(ToolError::Unimplemented("docs operation 'map'")),
+        DocsOperation::Map => {
+            let mut map_budget =
+                TokenBudget::from_optional(params.budget_tokens, DEFAULT_MAP_BUDGET_TOKENS);
+            handle_map(store, scope, worktree_dir, &intel_cfg, &mut map_budget)
+        }
     }
 }
 
@@ -102,7 +113,9 @@ fn load_doc_sections(
                 ToolError::Io(e)
             }
         })?;
-        sections = parse_markdown_sections(rel_path, &content, weight, retired);
+        sections = DefaultMarkdownExtractor
+            .parse_markdown(rel_path, &content, weight, retired, None)
+            .map_err(StoreError::from)?;
     } else {
         for sec in &mut sections {
             sec.weight = weight;
@@ -960,4 +973,322 @@ fn analyze_index_file(index_file: &str, content: &str, target_doc: Option<&str>)
         insert_after_line: lines.len() as u32,
         suggested_line: format!("- [{title}]({link_target}) — <summary>"),
     }
+}
+
+/// Compact structural repository overview (`aira_docs --op map`).
+fn handle_map(
+    store: &dyn IndexStore,
+    scope: &WorktreeScope,
+    worktree_dir: &Path,
+    intel_cfg: &IntelConfig,
+    budget: &mut TokenBudget,
+) -> Result<ToolOutcome<DocsResult>, ToolError> {
+    let index_state = require_complete_index(store, scope)?;
+    let stats = store.repo_map_stats(scope)?;
+
+    // 1. Group `file_symbol_counts` by `unit_globs` (or top-level directory when unconfigured).
+    let mut unit_buckets: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
+    for (raw_path, sym_count) in &stats.file_symbol_counts {
+        let norm = intel_proto::normalize_rel_path(raw_path);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = if intel_cfg.unit_globs.is_empty() {
+            let prefix = norm
+                .split_once('/')
+                .map(|(top, _)| top.to_string())
+                .unwrap_or_else(|| ".".to_string());
+            Some(("dir".to_string(), prefix))
+        } else {
+            intel_cfg
+                .unit_globs
+                .iter()
+                .find(|u| glob_matches(&u.glob, &norm))
+                .map(|u| (u.kind.clone(), unit_prefix_from_glob(&norm, &u.glob)))
+        };
+        if let Some(k) = key {
+            let entry = unit_buckets.entry(k).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += *sym_count;
+        }
+    }
+
+    let mut all_units: Vec<UnitCount> = unit_buckets
+        .into_iter()
+        .map(|((kind, prefix), (files, symbols))| UnitCount {
+            kind,
+            prefix,
+            files,
+            symbols,
+        })
+        .collect();
+    all_units.sort_by(|a, b| {
+        b.symbols
+            .cmp(&a.symbols)
+            .then_with(|| b.files.cmp(&a.files))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.prefix.cmp(&b.prefix))
+    });
+
+    let mut truncated = false;
+    if all_units.len() > MAX_MAP_UNITS {
+        all_units.truncate(MAX_MAP_UNITS);
+        truncated = true;
+    }
+
+    // 2. Languages sorted by file count descending.
+    let mut all_languages: Vec<LanguageCount> = stats
+        .languages
+        .iter()
+        .map(|(language, files)| LanguageCount {
+            language: language.clone(),
+            files: *files,
+        })
+        .collect();
+    all_languages.sort_by(|a, b| {
+        b.files
+            .cmp(&a.files)
+            .then_with(|| a.language.cmp(&b.language))
+    });
+
+    // 3. Top weighted docs (`weight >= 80`, or fallback top 10 non-retired docs).
+    let mut non_retired_docs: Vec<TopDocSummary> = stats
+        .doc_section_counts
+        .iter()
+        .filter_map(|(raw_path, sections)| {
+            let norm = intel_proto::normalize_rel_path(raw_path);
+            let (weight, retired) = doc_weight_and_retired(&norm, &intel_cfg.docs);
+            if retired {
+                return None;
+            }
+            Some(TopDocSummary {
+                path: norm,
+                weight,
+                sections: *sections,
+            })
+        })
+        .collect();
+    non_retired_docs.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| b.sections.cmp(&a.sections))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let high_weight_docs: Vec<TopDocSummary> = non_retired_docs
+        .iter()
+        .filter(|d| d.weight >= 80)
+        .take(MAX_MAP_TOP_DOCS)
+        .cloned()
+        .collect();
+    let all_top_docs = if !high_weight_docs.is_empty() {
+        high_weight_docs
+    } else {
+        non_retired_docs
+            .into_iter()
+            .take(MAX_MAP_TOP_DOCS)
+            .collect()
+    };
+
+    // 4. Configured index files, plugins, checkers.
+    let mut all_index_files: Vec<String> = if !intel_cfg.docs.index_files.is_empty() {
+        intel_cfg.docs.index_files.clone()
+    } else {
+        DEFAULT_INDEX_FILES
+            .iter()
+            .filter(|f| worktree_dir.join(f).is_file())
+            .map(|f| (*f).to_string())
+            .collect()
+    };
+    let mut seen_idx = HashSet::new();
+    all_index_files.retain(|f| seen_idx.insert(f.clone()));
+
+    let mut all_plugins = Vec::new();
+    if intel_cfg.plugins.edges.is_some() {
+        all_plugins.push("edges".to_string());
+    }
+    if intel_cfg.plugins.impact.is_some() {
+        all_plugins.push("impact".to_string());
+    }
+    if intel_cfg.plugins.log_parsers.is_some() {
+        all_plugins.push("log_parsers".to_string());
+    }
+
+    let mut all_checkers: Vec<String> = intel_cfg.checkers.keys().cloned().collect();
+    all_checkers.sort();
+
+    // 5. Exclusions summary (exclude_globs + retired doc globs).
+    let mut seen_excl = HashSet::new();
+    let mut all_exclusions = Vec::new();
+    for g in &intel_cfg.exclude_globs {
+        let trimmed = g.trim();
+        if !trimmed.is_empty() && seen_excl.insert(trimmed.to_string()) {
+            all_exclusions.push(trimmed.to_string());
+        }
+    }
+    for rule in &intel_cfg.docs.weights {
+        if rule.retired {
+            let trimmed = rule.glob.trim();
+            if !trimmed.is_empty() && seen_excl.insert(trimmed.to_string()) {
+                all_exclusions.push(trimmed.to_string());
+            }
+        }
+    }
+    let total_globs = all_exclusions.len();
+    let mut notable_exclusions: Vec<String> = all_exclusions
+        .iter()
+        .filter(|g| is_notable_exclusion_glob(g))
+        .take(MAX_MAP_NOTABLE_EXCLUSIONS)
+        .cloned()
+        .collect();
+    if notable_exclusions.is_empty() {
+        notable_exclusions = all_exclusions
+            .into_iter()
+            .take(MAX_MAP_NOTABLE_EXCLUSIONS)
+            .collect();
+    }
+
+    // 6. GPU summary.
+    let gpu = GpuMapSummary {
+        llm_configured: intel_cfg
+            .gpu
+            .llm_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty()),
+        embed_configured: intel_cfg
+            .gpu
+            .embed_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty()),
+        embeddings_count: stats.embeddings_total,
+    };
+
+    // 7. Apply token budget across variable-length lists.
+    let _ = budget.try_consume(20); // scalar totals + gpu + exclusions count
+
+    let mut languages = Vec::new();
+    for lang in all_languages {
+        let cost = estimate_tokens(&lang.language) + 3;
+        if budget.try_consume(cost) {
+            languages.push(lang);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let mut units = Vec::new();
+    for unit in all_units {
+        let cost = estimate_tokens(&unit.kind) + estimate_tokens(&unit.prefix) + 5;
+        if budget.try_consume(cost) {
+            units.push(unit);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let mut top_docs = Vec::new();
+    for doc in all_top_docs {
+        let cost = estimate_tokens(&doc.path) + 4;
+        if budget.try_consume(cost) {
+            top_docs.push(doc);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let mut index_files = Vec::new();
+    for f in all_index_files {
+        let cost = estimate_tokens(&f) + 2;
+        if budget.try_consume(cost) {
+            index_files.push(f);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let mut plugins = Vec::new();
+    for p in all_plugins {
+        let cost = estimate_tokens(&p) + 2;
+        if budget.try_consume(cost) {
+            plugins.push(p);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let mut checkers = Vec::new();
+    for c in all_checkers {
+        let cost = estimate_tokens(&c) + 2;
+        if budget.try_consume(cost) {
+            checkers.push(c);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let mut notable = Vec::new();
+    for g in notable_exclusions {
+        let cost = estimate_tokens(&g) + 2;
+        if budget.try_consume(cost) {
+            notable.push(g);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    let repo_map = RepoMapResult {
+        files_total: stats.files_total,
+        symbols_total: stats.symbols_total,
+        edges_total: stats.edges_total,
+        doc_sections_total: stats.doc_sections_total,
+        units,
+        languages,
+        top_docs,
+        index_files,
+        plugins,
+        checkers,
+        exclusions: ExclusionsSummary {
+            total_globs,
+            notable,
+        },
+        gpu,
+    };
+
+    Ok(ToolOutcome {
+        data: DocsResult {
+            operation: DocsOperation::Map,
+            sections: Vec::new(),
+            slices: Vec::new(),
+            ledger_entries: Vec::new(),
+            index_hints: Vec::new(),
+            retired_warnings: Vec::new(),
+            repo_map: Some(repo_map),
+        },
+        truncated,
+        index_state,
+    })
+}
+
+fn is_notable_exclusion_glob(glob: &str) -> bool {
+    let lower = glob.to_ascii_lowercase();
+    [
+        "retired",
+        "corpus",
+        "clean",
+        "ohw",
+        "archive",
+        "legacy",
+        "deprecated",
+        "vendor",
+        "third_party",
+        "third-party",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }

@@ -666,9 +666,12 @@ fn handle_diff_diagnostics(
         }
 
         // 3. Diff head findings against base findings per file (multiset comparison by (rule, message)).
+        let target_set: HashSet<&str> = checker_targets.iter().map(String::as_str).collect();
         let mut head_by_file: HashMap<String, Vec<DiagnosticFinding>> = HashMap::new();
         for f in head_findings {
-            head_by_file.entry(f.file.clone()).or_default().push(f);
+            if target_set.contains(f.file.as_str()) {
+                head_by_file.entry(f.file.clone()).or_default().push(f);
+            }
         }
 
         let mut all_files: BTreeSet<String> = BTreeSet::new();
@@ -761,23 +764,23 @@ fn known_checker_extensions(
 ) -> Option<&'static [&'static str]> {
     const PYTHON_EXTS: &[&str] = &["py", "pyi"];
     const JS_TS_EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs"];
+    const RUST_EXTS: &[&str] = &["rs"];
+    const GO_EXTS: &[&str] = &["go"];
 
-    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
     candidates.push(checker_name.trim().to_ascii_lowercase());
     if let Some(bin) = checker_argv.first() {
-        let stem = Path::new(bin)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(bin.as_str())
-            .trim()
-            .to_ascii_lowercase();
-        let stem = stem.strip_suffix(".exe").unwrap_or(&stem).to_string();
+        let stem = binary_stem(bin);
         candidates.push(stem);
     }
-    // Also inspect `python -m <tool>` / `npx <tool>` invocation shapes.
+    // Also inspect `python -m <tool>` / `cargo clippy` / `go vet` invocation shapes.
     for win in checker_argv.windows(2) {
         if win[0] == "-m" {
             candidates.push(win[1].trim().to_ascii_lowercase());
+        } else if binary_stem(&win[0]) == "cargo" && win[1] == "clippy" {
+            candidates.push("clippy".to_string());
+        } else if binary_stem(&win[0]) == "go" && win[1] == "vet" {
+            candidates.push("govet".to_string());
         }
     }
 
@@ -785,10 +788,34 @@ fn known_checker_extensions(
         match cand.as_str() {
             "ruff" | "pyright" | "mypy" | "flake8" => return Some(PYTHON_EXTS),
             "eslint" | "tsc" => return Some(JS_TS_EXTS),
+            "cargo" | "clippy" | "cargo-clippy" | "cargo_clippy" | "rustc" => {
+                return Some(RUST_EXTS)
+            }
+            "go" | "govet" | "go-vet" | "go_vet" | "staticcheck" | "golangci-lint" => {
+                return Some(GO_EXTS)
+            }
             _ => {}
         }
     }
     None
+}
+
+fn binary_stem(bin: &str) -> String {
+    let stem = Path::new(bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin)
+        .trim()
+        .to_ascii_lowercase();
+    stem.strip_suffix(".exe").unwrap_or(&stem).to_string()
+}
+
+fn is_go_checker_name(checker_name: &str) -> bool {
+    let lower = checker_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "go" | "govet" | "go-vet" | "go_vet" | "go vet" | "vet"
+    )
 }
 
 fn absolutize_checker_argv(argv: &[String], worktree_dir: &Path) -> Vec<String> {
@@ -807,6 +834,43 @@ fn absolutize_checker_argv(argv: &[String], worktree_dir: &Path) -> Vec<String> 
         .collect()
 }
 
+fn build_checker_argv(base_argv: &[String], target_files: &[String]) -> Vec<String> {
+    let mut full_argv = base_argv.to_vec();
+    let bin = base_argv
+        .first()
+        .map(|b| binary_stem(b))
+        .unwrap_or_default();
+    if bin == "cargo" {
+        // `cargo clippy` / `cargo check` operate on crates/workspaces and do not accept file paths.
+        return full_argv;
+    }
+    if bin == "go" {
+        // `go vet` accepts package specs (e.g. `./...` or `./pkg`), not arbitrary mixed file paths.
+        let has_pkg_spec = base_argv
+            .iter()
+            .skip(2)
+            .any(|a| !a.starts_with('-') && (a == "." || a.starts_with("./") || a.contains("...")));
+        if !has_pkg_spec {
+            let mut pkg_dirs = BTreeSet::new();
+            for rel in target_files {
+                let dir = Path::new(rel)
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if dir.is_empty() || dir == "." {
+                    pkg_dirs.insert(".".to_string());
+                } else {
+                    pkg_dirs.insert(format!("./{dir}"));
+                }
+            }
+            full_argv.extend(pkg_dirs);
+        }
+        return full_argv;
+    }
+    full_argv.extend(target_files.iter().cloned());
+    full_argv
+}
+
 fn run_checker(
     checker_name: &str,
     base_argv: &[String],
@@ -814,8 +878,7 @@ fn run_checker(
     rel_root: &Path,
     target_files: &[String],
 ) -> Result<Vec<DiagnosticFinding>, String> {
-    let mut full_argv = base_argv.to_vec();
-    full_argv.extend(target_files.iter().cloned());
+    let full_argv = build_checker_argv(base_argv, target_files);
 
     let out = run_command_with_timeout(&full_argv, cwd, None, DEFAULT_CHECKER_TIMEOUT_MS)
         .map_err(|e| format!("checker `{checker_name}` spawn failed: {e}"))?;
@@ -825,131 +888,465 @@ fn run_checker(
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        if out.status_code == Some(0) {
-            return Ok(Vec::new());
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "checker `{checker_name}` exited with {:?} and empty stdout: {}",
-            out.status_code,
-            stderr.trim()
-        ));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed_out = stdout.trim();
+    let trimmed_err = stderr.trim();
+
+    if !trimmed_out.is_empty() {
+        return parse_checker_json(checker_name, trimmed_out, rel_root);
     }
-    parse_checker_json(checker_name, trimmed, rel_root)
+
+    // Tools like `go vet -json` and plain `go vet` emit their diagnostics on stderr.
+    if !trimmed_err.is_empty() {
+        if let Ok(findings) = parse_checker_json(checker_name, trimmed_err, rel_root) {
+            return Ok(findings);
+        }
+    }
+
+    if out.status_code == Some(0) {
+        return Ok(Vec::new());
+    }
+    Err(format!(
+        "checker `{checker_name}` exited with {:?} and empty stdout: {}",
+        out.status_code, trimmed_err
+    ))
 }
 
-/// Parse JSON output from `ruff --output-format=json`, `pyright --outputjson`,
-/// or generic JSON checker arrays / `{"findings": [...]}`.
+/// Parse diagnostic output from:
+/// - `cargo clippy --message-format=json` (NDJSON lines with `"reason": "compiler-message"`)
+/// - `go vet -json` (JSON object(s) mapping `pkg -> analyzer -> [{posn, message}]`) + plain text fallback
+/// - `ruff --output-format=json`
+/// - `pyright --outputjson`
+/// - generic JSON checker arrays / `{"findings": [...]}` / `{"diagnostics": [...]}`
 pub fn parse_checker_json(
     checker_name: &str,
     raw_json: &str,
     rel_root: &Path,
 ) -> Result<Vec<DiagnosticFinding>, String> {
-    let val: Value = serde_json::from_str(raw_json)
-        .map_err(|e| format!("checker `{checker_name}` emitted invalid JSON: {e}"))?;
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let mut findings = Vec::new();
-
-    // Case 1: Pyright format `{"generalDiagnostics": [...]}`
-    if let Some(arr) = val.get("generalDiagnostics").and_then(Value::as_array) {
-        for item in arr {
-            let file_raw = item.get("file").and_then(Value::as_str).unwrap_or("");
-            let file = normalize_rel_path(rel_root, file_raw);
-            let range_start = item.get("range").and_then(|r| r.get("start"));
-            // Pyright uses 0-indexed lines and columns.
-            let line = range_start
-                .and_then(|s| s.get("line"))
-                .and_then(Value::as_u64)
-                .map(|n| n as u32 + 1)
-                .unwrap_or(1);
-            let column = range_start
-                .and_then(|s| s.get("character"))
-                .and_then(Value::as_u64)
-                .map(|n| n as u32 + 1);
-            let severity = item
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("error")
-                .to_string();
-            let rule = item.get("rule").and_then(Value::as_str).map(str::to_string);
-            let message = item
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            findings.push(DiagnosticFinding {
-                checker: checker_name.to_string(),
-                file,
-                line,
-                column,
-                severity,
-                rule,
-                message: redact_secrets_str(&message),
-            });
-        }
+    // Case 0: `cargo clippy --message-format=json` NDJSON stream.
+    if let Some(findings) = try_parse_cargo_clippy_ndjson(checker_name, trimmed, rel_root) {
         return Ok(findings);
     }
 
-    // Case 2: Ruff array OR generic array OR `{"findings": [...]}` / `{"diagnostics": [...]}`
-    let list_opt = val
-        .as_array()
-        .or_else(|| val.get("findings").and_then(Value::as_array))
-        .or_else(|| val.get("diagnostics").and_then(Value::as_array));
+    // Try single JSON document first (Pyright, Ruff, generic arrays, single-package `go vet -json`).
+    let single_err = match serde_json::from_str::<Value>(trimmed) {
+        Ok(val) => {
+            // Case 1: Pyright format `{"generalDiagnostics": [...]}`
+            if let Some(arr) = val.get("generalDiagnostics").and_then(Value::as_array) {
+                return Ok(parse_pyright_diagnostics(checker_name, arr, rel_root));
+            }
 
-    if let Some(arr) = list_opt {
-        for item in arr {
-            let file_raw = item
-                .get("filename")
-                .or_else(|| item.get("file"))
-                .or_else(|| item.get("path"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let file = normalize_rel_path(rel_root, file_raw);
+            // Case 2: Ruff array OR generic array OR `{"findings": [...]}` / `{"diagnostics": [...]}`
+            let list_opt = val
+                .as_array()
+                .or_else(|| val.get("findings").and_then(Value::as_array))
+                .or_else(|| val.get("diagnostics").and_then(Value::as_array));
+            if let Some(arr) = list_opt {
+                return Ok(parse_generic_diagnostics(checker_name, arr, rel_root));
+            }
 
-            let (line, column) = if let Some(loc) = item.get("location") {
-                let row = loc.get("row").and_then(Value::as_u64).unwrap_or(1) as u32;
-                let col = loc.get("column").and_then(Value::as_u64).map(|c| c as u32);
-                (row, col)
-            } else {
-                let l = item.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
-                let c = item.get("column").and_then(Value::as_u64).map(|v| v as u32);
-                (l, c)
-            };
+            // Case 3: Single-package `go vet -json` object `{"pkg": {"analyzer": [{"posn": ..., "message": ...}]}}`
+            if let Some(findings) = try_parse_go_vet_object(
+                checker_name,
+                &val,
+                rel_root,
+                is_go_checker_name(checker_name),
+            ) {
+                return Ok(findings);
+            }
 
-            let rule = item
-                .get("code")
-                .or_else(|| item.get("rule"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let severity = item
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("error")
-                .to_string();
-            let message = item
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-
-            findings.push(DiagnosticFinding {
-                checker: checker_name.to_string(),
-                file,
-                line,
-                column,
-                severity,
-                rule,
-                message: redact_secrets_str(&message),
-            });
+            return Err(format!(
+                "checker `{checker_name}` JSON format unrecognized (expected array, generalDiagnostics, findings, cargo clippy NDJSON, or go vet JSON)"
+            ));
         }
+        Err(e) => e,
+    };
+
+    // Case 4: Multi-package `go vet -json` output (optionally prefixed with `# pkg` header lines).
+    if let Some(findings) = try_parse_go_vet_stream(checker_name, trimmed, rel_root) {
+        return Ok(findings);
+    }
+
+    // Case 5: Plain `go vet` text fallback (`file.go:line:col: message` or `file.go:line: message`).
+    if let Some(findings) = try_parse_go_vet_text(checker_name, trimmed, rel_root) {
         return Ok(findings);
     }
 
     Err(format!(
-        "checker `{checker_name}` JSON format unrecognized (expected array, generalDiagnostics, or findings)"
+        "checker `{checker_name}` emitted invalid JSON: {single_err}"
     ))
+}
+
+fn parse_pyright_diagnostics(
+    checker_name: &str,
+    arr: &[Value],
+    rel_root: &Path,
+) -> Vec<DiagnosticFinding> {
+    let mut findings = Vec::new();
+    for item in arr {
+        let file_raw = item.get("file").and_then(Value::as_str).unwrap_or("");
+        let file = normalize_rel_path(rel_root, file_raw);
+        let range_start = item.get("range").and_then(|r| r.get("start"));
+        // Pyright uses 0-indexed lines and columns.
+        let line = range_start
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32 + 1)
+            .unwrap_or(1);
+        let column = range_start
+            .and_then(|s| s.get("character"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32 + 1);
+        let severity = item
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("error")
+            .to_string();
+        let rule = item.get("rule").and_then(Value::as_str).map(str::to_string);
+        let message = item
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        findings.push(DiagnosticFinding {
+            checker: checker_name.to_string(),
+            file,
+            line,
+            column,
+            severity,
+            rule,
+            message: redact_secrets_str(&message),
+        });
+    }
+    findings
+}
+
+fn parse_generic_diagnostics(
+    checker_name: &str,
+    arr: &[Value],
+    rel_root: &Path,
+) -> Vec<DiagnosticFinding> {
+    let mut findings = Vec::new();
+    for item in arr {
+        let file_raw = item
+            .get("filename")
+            .or_else(|| item.get("file"))
+            .or_else(|| item.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let file = normalize_rel_path(rel_root, file_raw);
+
+        let (line, column) = if let Some(loc) = item.get("location") {
+            let row = loc.get("row").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let col = loc.get("column").and_then(Value::as_u64).map(|c| c as u32);
+            (row, col)
+        } else {
+            let l = item.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let c = item.get("column").and_then(Value::as_u64).map(|v| v as u32);
+            (l, c)
+        };
+
+        let rule = item
+            .get("code")
+            .or_else(|| item.get("rule"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let severity = item
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("error")
+            .to_string();
+        let message = item
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        findings.push(DiagnosticFinding {
+            checker: checker_name.to_string(),
+            file,
+            line,
+            column,
+            severity,
+            rule,
+            message: redact_secrets_str(&message),
+        });
+    }
+    findings
+}
+
+/// Parses `cargo clippy --message-format=json` NDJSON output.
+/// Returns `Some(findings)` when every non-empty line is a JSON object and at least
+/// one object carries Cargo's `"reason"` discriminator.
+fn try_parse_cargo_clippy_ndjson(
+    checker_name: &str,
+    raw: &str,
+    rel_root: &Path,
+) -> Option<Vec<DiagnosticFinding>> {
+    let mut objects = Vec::new();
+    let mut saw_reason = false;
+
+    for line in raw.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(l).ok()?;
+        let obj = val.as_object()?;
+        if obj.get("reason").and_then(Value::as_str).is_some() {
+            saw_reason = true;
+        }
+        objects.push(val);
+    }
+
+    if !saw_reason {
+        return None;
+    }
+
+    let mut findings = Vec::new();
+    for val in objects {
+        if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = val.get("message").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(spans) = msg.get("spans").and_then(Value::as_array) else {
+            continue;
+        };
+        let primary = spans
+            .iter()
+            .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+            .or_else(|| spans.first());
+        let Some(span) = primary else {
+            // Skip summary/aborting messages without source spans.
+            continue;
+        };
+
+        let file_raw = span.get("file_name").and_then(Value::as_str).unwrap_or("");
+        if file_raw.is_empty() {
+            continue;
+        }
+        let manifest_path = val.get("manifest_path").and_then(Value::as_str);
+        let file = resolve_cargo_span_file(rel_root, file_raw, manifest_path);
+
+        let line = span
+            .get("line_start")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .unwrap_or(1);
+        let column = span
+            .get("column_start")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+        let severity = msg
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("warning")
+            .to_string();
+        let rule = msg
+            .get("code")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("code"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let message = msg
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        findings.push(DiagnosticFinding {
+            checker: checker_name.to_string(),
+            file,
+            line,
+            column,
+            severity,
+            rule,
+            message: redact_secrets_str(&message),
+        });
+    }
+
+    Some(findings)
+}
+
+fn resolve_cargo_span_file(rel_root: &Path, file_raw: &str, manifest_path: Option<&str>) -> String {
+    let direct = normalize_rel_path(rel_root, file_raw);
+    if Path::new(file_raw).is_absolute() || rel_root.join(&direct).is_file() {
+        return direct;
+    }
+    if let Some(mp) = manifest_path {
+        let mut dir = Path::new(mp).parent();
+        for _ in 0..4 {
+            let Some(anc) = dir else {
+                break;
+            };
+            let candidate = anc.join(file_raw);
+            if candidate.is_file() {
+                if let Ok(stripped) = candidate.strip_prefix(rel_root) {
+                    return normalize_rel_path(rel_root, &stripped.to_string_lossy());
+                }
+            }
+            dir = anc.parent();
+        }
+    }
+    direct
+}
+
+/// Parses a single `go vet -json` JSON object:
+/// `{ "pkg/path": { "analyzer": [ { "posn": "file.go:12:4", "message": "..." } ] } }`.
+fn try_parse_go_vet_object(
+    checker_name: &str,
+    val: &Value,
+    rel_root: &Path,
+    allow_empty: bool,
+) -> Option<Vec<DiagnosticFinding>> {
+    let top = val.as_object()?;
+    if top.is_empty() {
+        return allow_empty.then(Vec::new);
+    }
+
+    let mut findings = Vec::new();
+    for (_pkg, analyzers_val) in top {
+        let analyzers = analyzers_val.as_object()?;
+        for (analyzer_name, items_val) in analyzers {
+            let items = items_val.as_array()?;
+            for item in items {
+                let obj = item.as_object()?;
+                let posn = obj.get("posn").and_then(Value::as_str)?;
+                let message = obj.get("message").and_then(Value::as_str)?;
+                let (file, line, column) = parse_go_posn(posn, rel_root)?;
+                findings.push(DiagnosticFinding {
+                    checker: checker_name.to_string(),
+                    file,
+                    line,
+                    column,
+                    severity: "warning".to_string(),
+                    rule: Some(analyzer_name.clone()),
+                    message: redact_secrets_str(message),
+                });
+            }
+        }
+    }
+    Some(findings)
+}
+
+/// Parses multi-object `go vet -json` streams (with optional `# <pkg>` comment headers).
+fn try_parse_go_vet_stream(
+    checker_name: &str,
+    raw: &str,
+    rel_root: &Path,
+) -> Option<Vec<DiagnosticFinding>> {
+    let mut saw_hash_header = false;
+    let mut cleaned = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            saw_hash_header = true;
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+    }
+    let cleaned_trimmed = cleaned.trim();
+    if cleaned_trimmed.is_empty() {
+        return None;
+    }
+
+    let allow_empty = saw_hash_header || is_go_checker_name(checker_name);
+    let mut findings = Vec::new();
+    let mut parsed_any = false;
+
+    for item in serde_json::Deserializer::from_str(cleaned_trimmed).into_iter::<Value>() {
+        let val = item.ok()?;
+        let chunk = try_parse_go_vet_object(checker_name, &val, rel_root, allow_empty)?;
+        findings.extend(chunk);
+        parsed_any = true;
+    }
+
+    parsed_any.then_some(findings)
+}
+
+/// Plain-text fallback parser for `go vet` lines (`file.go:line:col: message` or `file.go:line: message`).
+fn try_parse_go_vet_text(
+    checker_name: &str,
+    raw: &str,
+    rel_root: &Path,
+) -> Option<Vec<DiagnosticFinding>> {
+    let mut findings = Vec::new();
+    let mut saw_hash_header = false;
+    let mut non_header_lines = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            saw_hash_header = true;
+            continue;
+        }
+        non_header_lines += 1;
+        if let Some(finding) = parse_go_vet_text_line(checker_name, trimmed, rel_root) {
+            findings.push(finding);
+        } else if trimmed.starts_with("vet:") {
+            // Summary line occasionally emitted by go vet; ignore if other lines matched.
+            continue;
+        } else {
+            return None;
+        }
+    }
+
+    if !findings.is_empty() || (non_header_lines == 0 && saw_hash_header) {
+        Some(findings)
+    } else {
+        None
+    }
+}
+
+fn parse_go_vet_text_line(
+    checker_name: &str,
+    line: &str,
+    rel_root: &Path,
+) -> Option<DiagnosticFinding> {
+    let (posn, msg) = line.split_once(": ")?;
+    let (file, line_no, col_no) = parse_go_posn(posn, rel_root)?;
+    if !file.to_ascii_lowercase().ends_with(".go") {
+        return None;
+    }
+    Some(DiagnosticFinding {
+        checker: checker_name.to_string(),
+        file,
+        line: line_no,
+        column: col_no,
+        severity: "warning".to_string(),
+        rule: None,
+        message: redact_secrets_str(msg.trim()),
+    })
+}
+
+/// Parse `file.go:line:col` or `file.go:line` from right to left (safe with Windows drive letters).
+fn parse_go_posn(posn: &str, rel_root: &Path) -> Option<(String, u32, Option<u32>)> {
+    let (prefix, last) = posn.trim().rsplit_once(':')?;
+    let last_num = last.parse::<u32>().ok()?;
+    if let Some((file_part, mid)) = prefix.rsplit_once(':') {
+        if let Ok(line_num) = mid.parse::<u32>() {
+            let file = normalize_rel_path(rel_root, file_part);
+            if !file.is_empty() {
+                return Some((file, line_num.max(1), Some(last_num)));
+            }
+        }
+    }
+    let file = normalize_rel_path(rel_root, prefix);
+    if file.is_empty() {
+        return None;
+    }
+    Some((file, last_num.max(1), None))
 }
 
 /// Compare head findings against base findings for one file.
@@ -1582,9 +1979,151 @@ mod tests {
             );
         }
 
+        for rs_tool in ["cargo", "clippy", "cargo-clippy"] {
+            let filtered = filter_targets_for_checker(rs_tool, &[rs_tool.into()], &targets);
+            assert_eq!(
+                filtered,
+                vec!["crates/core/lib.rs"],
+                "rust checker {rs_tool}"
+            );
+        }
+
+        let rs_by_argv = filter_targets_for_checker(
+            "rust_lint",
+            &[
+                "/usr/bin/cargo".into(),
+                "clippy".into(),
+                "--message-format=json".into(),
+            ],
+            &targets,
+        );
+        assert_eq!(rs_by_argv, vec!["crates/core/lib.rs"]);
+
+        for go_tool in ["go", "govet", "go-vet"] {
+            let filtered = filter_targets_for_checker(go_tool, &[go_tool.into()], &targets);
+            assert_eq!(filtered, vec!["cmd/main.go"], "go checker {go_tool}");
+        }
+
+        let go_by_argv = filter_targets_for_checker(
+            "go_lint",
+            &["/usr/local/go/bin/go".into(), "vet".into(), "-json".into()],
+            &targets,
+        );
+        assert_eq!(go_by_argv, vec!["cmd/main.go"]);
+
         // Unknown/custom checkers keep all targets untouched
         let custom =
             filter_targets_for_checker("custom_audit", &["scripts/audit.sh".into()], &targets);
         assert_eq!(custom, targets);
+    }
+
+    #[test]
+    fn parse_cargo_clippy_ndjson_fixture() {
+        let ndjson = r#"{"reason":"compiler-artifact","package_id":"path+file:///repo/crates/foo#0.1.0","manifest_path":"/repo/crates/foo/Cargo.toml","target":{"kind":["lib"],"name":"foo"}}
+{"reason":"compiler-message","package_id":"path+file:///repo/crates/foo#0.1.0","manifest_path":"/repo/crates/foo/Cargo.toml","message":{"rendered":"warning: unneeded return","children":[],"code":{"code":"clippy::needless_return","explanation":null},"level":"warning","message":"unneeded `return` statement","spans":[{"file_name":"crates/foo/src/other.rs","line_start":3,"column_start":1,"is_primary":false},{"file_name":"crates/foo/src/lib.rs","line_start":42,"column_start":5,"is_primary":true}]}}
+{"reason":"compiler-message","package_id":"path+file:///repo/crates/foo#0.1.0","manifest_path":"/repo/crates/foo/Cargo.toml","message":{"rendered":"error: mismatched types","children":[],"code":{"code":"E0308","explanation":null},"level":"error","message":"mismatched types with key AKIA1234567890ABCDEF","spans":[{"file_name":"/repo/crates/foo/src/main.rs","line_start":10,"column_start":12,"is_primary":true}]}}
+{"reason":"compiler-message","package_id":"path+file:///repo/crates/foo#0.1.0","manifest_path":"/repo/crates/foo/Cargo.toml","message":{"rendered":"warning: 1 warning emitted","children":[],"code":null,"level":"warning","message":"`foo` (lib) generated 1 warning","spans":[]}}
+{"reason":"build-finished","success":false}"#;
+
+        let findings = parse_checker_json("clippy", ndjson, Path::new("/repo"))
+            .expect("parse cargo clippy NDJSON");
+        assert_eq!(findings.len(), 2);
+
+        assert_eq!(findings[0].checker, "clippy");
+        assert_eq!(findings[0].file, "crates/foo/src/lib.rs");
+        assert_eq!(findings[0].line, 42);
+        assert_eq!(findings[0].column, Some(5));
+        assert_eq!(findings[0].severity, "warning");
+        assert_eq!(findings[0].rule.as_deref(), Some("clippy::needless_return"));
+        assert_eq!(findings[0].message, "unneeded `return` statement");
+
+        assert_eq!(findings[1].file, "crates/foo/src/main.rs");
+        assert_eq!(findings[1].line, 10);
+        assert_eq!(findings[1].column, Some(12));
+        assert_eq!(findings[1].severity, "error");
+        assert_eq!(findings[1].rule.as_deref(), Some("E0308"));
+        assert!(findings[1].message.contains("[REDACTED]"));
+        assert!(!findings[1].message.contains("AKIA1234567890ABCDEF"));
+
+        // Clean cargo clippy run (no compiler-message lines) returns empty Ok!
+        let clean = r#"{"reason":"compiler-artifact","package_id":"foo#0.1.0"}
+{"reason":"build-finished","success":true}"#;
+        let clean_findings =
+            parse_checker_json("clippy", clean, Path::new("/repo")).expect("clean clippy");
+        assert!(clean_findings.is_empty());
+    }
+
+    #[test]
+    fn parse_go_vet_json_stream_and_plain_text_fallback() {
+        // 1. Multi-package `go vet -json` stream with `# pkg` headers and empty `{}` package.
+        let govet_json = r#"# aira/internal/codes
+# [aira/internal/codes]
+{}
+# aira/internal/store
+{
+  "aira/internal/store": {
+    "printf": [
+      {
+        "posn": "/repo/internal/store/sync.go:84:15",
+        "message": "fmt.Errorf format %d has arg name of wrong type string"
+      }
+    ],
+    "unreachable": [
+      {
+        "posn": "./internal/store/db.go:29",
+        "message": "unreachable code"
+      }
+    ]
+  }
+}
+"#;
+        let findings = parse_checker_json("govet", govet_json, Path::new("/repo"))
+            .expect("parse go vet json stream");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].checker, "govet");
+        assert_eq!(findings[0].file, "internal/store/sync.go");
+        assert_eq!(findings[0].line, 84);
+        assert_eq!(findings[0].column, Some(15));
+        assert_eq!(findings[0].rule.as_deref(), Some("printf"));
+        assert_eq!(
+            findings[0].message,
+            "fmt.Errorf format %d has arg name of wrong type string"
+        );
+
+        assert_eq!(findings[1].file, "internal/store/db.go");
+        assert_eq!(findings[1].line, 29);
+        assert_eq!(findings[1].column, None);
+        assert_eq!(findings[1].rule.as_deref(), Some("unreachable"));
+
+        // 2. Single-package JSON object directly.
+        let single_pkg = r#"{"aira/cmd/aira":{"shadow":[{"posn":"cmd/aira/main.go:12:4","message":"declaration of err shadows declaration"}]}}"#;
+        let single_findings = parse_checker_json("go", single_pkg, Path::new("/repo"))
+            .expect("parse single go vet json");
+        assert_eq!(single_findings.len(), 1);
+        assert_eq!(single_findings[0].file, "cmd/aira/main.go");
+        assert_eq!(single_findings[0].line, 12);
+        assert_eq!(single_findings[0].column, Some(4));
+        assert_eq!(single_findings[0].rule.as_deref(), Some("shadow"));
+
+        // 3. Plain-text `go vet` fallback (`file.go:line:col: message`).
+        let plain_text = "\
+# aira/internal/store
+./internal/store/sync.go:84:15: fmt.Errorf format %d has arg name of wrong type string
+/repo/cmd/aira/main.go:19: unreachable code
+";
+        let text_findings = parse_checker_json("govet", plain_text, Path::new("/repo"))
+            .expect("parse go vet text fallback");
+        assert_eq!(text_findings.len(), 2);
+        assert_eq!(text_findings[0].file, "internal/store/sync.go");
+        assert_eq!(text_findings[0].line, 84);
+        assert_eq!(text_findings[0].column, Some(15));
+        assert_eq!(text_findings[1].file, "cmd/aira/main.go");
+        assert_eq!(text_findings[1].line, 19);
+        assert_eq!(text_findings[1].column, None);
+
+        // 4. Garbage input still errors loudly.
+        assert!(
+            parse_checker_json("govet", "not valid json or go vet", Path::new("/repo")).is_err()
+        );
     }
 }

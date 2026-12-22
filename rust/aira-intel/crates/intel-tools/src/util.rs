@@ -1,5 +1,5 @@
-//! Shared helpers: config loading, glob matching, git queries, Markdown heading
-//! parsing, secret-redacted slicing, citation scanning, and timeout-bounded subprocesses.
+//! Shared helpers: config loading, git queries, secret-redacted slicing,
+//! citation scanning, and timeout-bounded subprocesses.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -9,9 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, estimate_tokens, redact_secrets, AiraConfigSubset, CitationSite, CommitRecord,
-    DocSection, DocsConfig, IndexState, IndexStatus, IntelConfig, SourceSlice, TestCoverageKind,
-    UnitGlob, DEFAULT_DOC_WEIGHT,
+    codes, glob_matches, redact_secrets, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig,
+    IndexState, IndexStatus, IntelConfig, SourceSlice, TestCoverageKind, UnitGlob,
+    DEFAULT_DOC_WEIGHT,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 use regex::Regex;
@@ -123,127 +123,6 @@ pub fn require_complete_index(
     })
 }
 
-/// Deterministic glob matcher supporting `**`, `*`, `?`, and `[...]` classes on `/` paths.
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pat = pattern
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string();
-    let p = path
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string();
-    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-    let trailing_globstar_requires_child = pat_segs.len() > 1 && pat_segs.last() == Some(&"**");
-    match_segments(&pat_segs, &path_segs, trailing_globstar_requires_child)
-}
-
-fn match_segments(pat: &[&str], path: &[&str], trailing_globstar_requires_child: bool) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            // Trailing `prefix/**` matches 1+ segments inside `prefix/`;
-            // leading/middle `**/rest` matches 0+ segments.
-            let is_trailing = pat.len() == 1 && trailing_globstar_requires_child;
-            if !is_trailing && match_segments(&pat[1..], path, trailing_globstar_requires_child) {
-                return true;
-            }
-            if !path.is_empty() {
-                if is_trailing {
-                    return true;
-                }
-                return match_segments(pat, &path[1..], trailing_globstar_requires_child);
-            }
-            false
-        }
-        (Some(p), Some(s)) if match_segment_chars(p, s) => {
-            match_segments(&pat[1..], &path[1..], trailing_globstar_requires_child)
-        }
-        _ => false,
-    }
-}
-
-fn match_segment_chars(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '?' {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_char_class(&p, pi, t[ti]) {
-                if matched {
-                    pi = next_pi;
-                    ti += 1;
-                    continue;
-                }
-            }
-            if let Some(sp) = star_pi {
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp + 1;
-            } else {
-                return false;
-            }
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
-    let mut i = start + 1;
-    if i >= p.len() {
-        return None;
-    }
-    let negate = p[i] == '!' || p[i] == '^';
-    if negate {
-        i += 1;
-    }
-    let mut found = false;
-    while i < p.len() && p[i] != ']' {
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            if ch >= p[i] && ch <= p[i + 2] {
-                found = true;
-            }
-            i += 3;
-        } else {
-            if ch == p[i] {
-                found = true;
-            }
-            i += 1;
-        }
-    }
-    if i < p.len() && p[i] == ']' {
-        Some((if negate { !found } else { found }, i + 1))
-    } else {
-        None
-    }
-}
-
 /// Classify a file path using configured `intel.unit_globs`.
 pub fn classify_unit(path: &str, unit_globs: &[UnitGlob]) -> Option<String> {
     unit_globs
@@ -252,26 +131,37 @@ pub fn classify_unit(path: &str, unit_globs: &[UnitGlob]) -> Option<String> {
         .map(|u| u.kind.clone())
 }
 
+/// Extract the unit directory prefix for a path that matched `glob`.
+pub fn unit_prefix_from_glob(path: &str, glob: &str) -> String {
+    let norm = intel_proto::normalize_rel_path(path);
+    let norm_glob = intel_proto::normalize_rel_path(glob);
+    let glob_parts: Vec<&str> = norm_glob.split('/').filter(|s| !s.is_empty()).collect();
+    let path_parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let mut key_parts = Vec::new();
+    for (idx, gp) in glob_parts.iter().enumerate() {
+        if *gp == "**" {
+            break;
+        }
+        if let Some(pp) = path_parts.get(idx) {
+            key_parts.push(*pp);
+        }
+    }
+    if !key_parts.is_empty() {
+        return key_parts.join("/");
+    }
+    if path_parts.len() > 1 {
+        path_parts[0].to_string()
+    } else {
+        ".".to_string()
+    }
+}
+
 /// Determine architectural package/unit key for `same_pkg` vs `cross_tree` grouping.
 pub fn package_group_key(path: &str, unit_globs: &[UnitGlob]) -> String {
-    let norm = path.replace('\\', "/");
+    let norm = intel_proto::normalize_rel_path(path);
     for u in unit_globs {
         if glob_matches(&u.glob, &norm) {
-            // If glob has a wildcard directory segment like `services/*/**`, extract up to that segment.
-            let glob_parts: Vec<&str> = u.glob.split('/').filter(|s| !s.is_empty()).collect();
-            let path_parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-            let mut key_parts = Vec::new();
-            for (idx, gp) in glob_parts.iter().enumerate() {
-                if *gp == "**" {
-                    break;
-                }
-                if let Some(pp) = path_parts.get(idx) {
-                    key_parts.push(*pp);
-                }
-            }
-            if !key_parts.is_empty() {
-                return key_parts.join("/");
-            }
+            return unit_prefix_from_glob(&norm, &u.glob);
         }
     }
     // Fallback: parent directory of the file.
@@ -506,137 +396,6 @@ pub fn extract_citation_id_sets(
         c.into_iter().map(|x| x.ledger_id).collect(),
         v.into_iter().map(|x| x.ledger_id).collect(),
     )
-}
-
-/// Generate a GitHub-compatible Markdown heading slug.
-pub fn github_slug(heading: &str) -> String {
-    let mut out = String::new();
-    let mut prev_hyphen = false;
-    for ch in heading.trim().chars() {
-        if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-            prev_hyphen = false;
-        } else if ch == '-' || ch == '_' || ch.is_whitespace() {
-            if ch == '_' {
-                out.push('_');
-                prev_hyphen = false;
-            } else if !out.is_empty() && !prev_hyphen {
-                out.push('-');
-                prev_hyphen = true;
-            }
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
-}
-
-/// Extract leading section number like `§2.3`, `2.3`, `1.2.3`, `4.` from a heading string.
-pub fn extract_section_num(heading: &str) -> Option<String> {
-    let trimmed = heading.trim().trim_start_matches('§').trim();
-    let token = trimmed.split_whitespace().next()?;
-    let clean = token.trim_end_matches(&['.', ':', ')'][..]);
-    if clean.is_empty() {
-        return None;
-    }
-    if clean
-        .split('.')
-        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
-    {
-        Some(clean.to_string())
-    } else {
-        None
-    }
-}
-
-/// Deterministic Markdown ATX heading-tree parser used as fallback when a file is
-/// not yet present in `IndexStore::doc_sections`.
-pub fn parse_markdown_sections(
-    path: &str,
-    content: &str,
-    weight: u32,
-    retired: bool,
-) -> Vec<DocSection> {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    let mut headings: Vec<(u32, u8, String)> = Vec::new();
-    let mut in_fence = false;
-    let mut fence_char = '`';
-
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fc = trimmed.chars().next().unwrap_or('`');
-            if !in_fence {
-                in_fence = true;
-                fence_char = fc;
-            } else if fc == fence_char {
-                in_fence = false;
-            }
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
-            let rest = &trimmed[hashes..];
-            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                let text = rest.trim().trim_end_matches('#').trim().to_string();
-                if !text.is_empty() {
-                    headings.push(((idx + 1) as u32, hashes as u8, text));
-                }
-            }
-        }
-    }
-
-    let total_lines = lines.len() as u32;
-    let mut slug_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut sections = Vec::with_capacity(headings.len());
-
-    for (i, (start_line, level, heading)) in headings.iter().enumerate() {
-        let mut end_line = total_lines;
-        for (next_start, next_level, _) in headings.iter().skip(i + 1) {
-            if *next_level <= *level {
-                end_line = next_start.saturating_sub(1).max(*start_line);
-                break;
-            }
-        }
-        let base_slug = github_slug(heading);
-        let count = slug_counts.entry(base_slug.clone()).or_insert(0);
-        let slug = if *count == 0 {
-            base_slug
-        } else {
-            format!("{base_slug}-{}", *count)
-        };
-        *count += 1;
-
-        let slice_text = lines[(*start_line as usize - 1)..=(end_line as usize - 1)].join("\n");
-        let token_estimate = estimate_tokens(&slice_text);
-        let section_num = extract_section_num(heading);
-
-        sections.push(DocSection {
-            path: path.to_string(),
-            heading: heading.clone(),
-            level: *level,
-            section_num,
-            slug,
-            start_line: *start_line,
-            end_line,
-            token_estimate,
-            weight,
-            retired,
-            blob_sha: None,
-        });
-    }
-
-    sections
 }
 
 /// Deterministic 64-bit FNV-1a hex digest for cache keys.
@@ -1000,54 +759,6 @@ pub fn git_recent_commits(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn glob_matches_single_double_and_classes() {
-        assert!(glob_matches("docs/MAP.md", "docs/MAP.md"));
-        assert!(!glob_matches("docs/MAP.md", "docs/other.md"));
-        assert!(glob_matches("docs/retired/**", "docs/retired/old.md"));
-        assert!(glob_matches("docs/retired/**", "docs/retired/a/b/c.md"));
-        assert!(!glob_matches("docs/retired/**", "docs/retired2/old.md"));
-        assert!(glob_matches("services/*/**", "services/auth/main.py"));
-        assert!(glob_matches("services/*/**", "services/auth/sub/mod.py"));
-        assert!(!glob_matches("services/*/**", "services/main.py"));
-        assert!(glob_matches("**/*.py", "root.py"));
-        assert!(glob_matches("**/*.py", "a/b/c.py"));
-        assert!(glob_matches("file_[0-9].txt", "file_7.txt"));
-        assert!(!glob_matches("file_[0-9].txt", "file_a.txt"));
-    }
-
-    #[test]
-    fn markdown_parser_handles_fences_slugs_and_section_nums() {
-        let md = "\
-# 1. Overview
-Intro text.
-```python
-# not a heading
-```
-## §1.1 Design Goals
-Details here.
-## 1.2 Architecture & Flow
-More text.
-### Sub-detail
-Deep text.
-";
-        let secs = parse_markdown_sections("docs/guide.md", md, 80, false);
-        assert_eq!(secs.len(), 4);
-        assert_eq!(secs[0].section_num.as_deref(), Some("1"));
-        assert_eq!(secs[0].start_line, 1);
-        assert_eq!(secs[0].end_line, 11);
-        assert_eq!(secs[1].section_num.as_deref(), Some("1.1"));
-        assert_eq!(secs[1].start_line, 6);
-        assert_eq!(secs[1].end_line, 7);
-        assert_eq!(secs[2].section_num.as_deref(), Some("1.2"));
-        assert_eq!(secs[2].slug, "12-architecture-flow");
-        assert_eq!(secs[2].start_line, 8);
-        assert_eq!(secs[2].end_line, 11);
-        assert_eq!(secs[3].heading, "Sub-detail");
-        assert_eq!(secs[3].start_line, 10);
-        assert_eq!(secs[3].end_line, 11);
-    }
 
     #[test]
     fn citation_extraction_handles_comma_lists() {

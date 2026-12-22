@@ -7,11 +7,11 @@ use std::path::Path;
 
 use intel_proto::{
     edge_kind, estimate_tokens, CallerGroups, CommitRecord, EdgeConfidence, EdgeRecord,
-    EdgesPluginInput, InspectOperation, InspectParams, InspectResult, IntelConfig, PluginMode,
-    SourceSlice, SymbolRecord, TestCoverageItem, TestCoverageKind, TokenBudget,
-    DEFAULT_BUDGET_TOKENS,
+    EdgesPluginInput, InspectBatchItem, InspectOperation, InspectParams, InspectResult,
+    IntelConfig, PluginMode, SourceSlice, SymbolRecord, TestCoverageItem, TestCoverageKind,
+    TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
 };
-use intel_store::{IndexStore, WorktreeScope};
+use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::plugin_runner::PluginRunner;
 use crate::util::{
@@ -23,6 +23,7 @@ use crate::{ToolError, ToolOutcome};
 
 const MAX_TEST_CLOSURE_HOPS: u8 = 3;
 const MAX_RECENT_COMMITS: usize = 3;
+const DEFAULT_BATCH_BUDGET_TOKENS: u32 = 900;
 
 /// Execute `aira_inspect` using a fresh (ephemeral) `PluginRunner`.
 pub fn handle_inspect(
@@ -44,17 +45,151 @@ pub fn handle_inspect_with_runner(
     // 1. Tri-state honesty: refuse partial/unestablished caller lists when index is incomplete.
     let index_state = require_complete_index(store, scope)?;
 
+    let worktree_dir = Path::new(&scope.worktree_dir);
+    let aira_cfg = load_aira_config(worktree_dir)?;
+    let intel_cfg = aira_cfg.intel.unwrap_or_default();
+
+    // Batch multi-target mode when `params.targets` is non-empty.
+    if !params.targets.is_empty() {
+        if params.targets.len() > MAX_INSPECT_BATCH {
+            return Err(ToolError::InvalidArgument(format!(
+                "inspect `targets` exceeds maximum batch size of {MAX_INSPECT_BATCH} (got {})",
+                params.targets.len()
+            )));
+        }
+
+        let mut seen = HashSet::new();
+        let mut combined: Vec<String> = Vec::new();
+        let primary = params.target.trim();
+        if !primary.is_empty() && seen.insert(primary.to_string()) {
+            combined.push(primary.to_string());
+        }
+        for raw in &params.targets {
+            let t = raw.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                combined.push(t.to_string());
+            }
+        }
+        if combined.is_empty() {
+            return Err(ToolError::InvalidArgument(
+                "inspect requires non-empty `target` or `targets`".to_string(),
+            ));
+        }
+        if combined.len() > MAX_INSPECT_BATCH {
+            return Err(ToolError::InvalidArgument(format!(
+                "inspect combined targets exceed maximum batch size of {MAX_INSPECT_BATCH} (got {})",
+                combined.len()
+            )));
+        }
+
+        let total_budget = params
+            .budget_tokens
+            .unwrap_or(DEFAULT_BATCH_BUDGET_TOKENS)
+            .min(MAX_BUDGET_TOKENS);
+        let mut remaining_budget = total_budget;
+        let mut batch = Vec::with_capacity(combined.len());
+        let mut any_truncated = false;
+
+        for (idx, raw_target) in combined.iter().enumerate() {
+            let remaining_targets = (combined.len() - idx) as u32;
+            let item_budget = remaining_budget / remaining_targets;
+            match inspect_single_target(
+                store,
+                scope,
+                worktree_dir,
+                &intel_cfg,
+                plugin_runner,
+                params,
+                raw_target,
+                item_budget,
+            ) {
+                Ok((res, item_truncated, tokens_used)) => {
+                    remaining_budget = remaining_budget.saturating_sub(tokens_used);
+                    any_truncated |= item_truncated;
+                    batch.push(InspectBatchItem {
+                        target: raw_target.clone(),
+                        ok: true,
+                        code: None,
+                        message: None,
+                        result: Some(Box::new(res)),
+                    });
+                }
+                Err(
+                    e @ (ToolError::NotFound(_)
+                    | ToolError::InvalidArgument(_)
+                    | ToolError::Store(StoreError::NotFound(_))),
+                ) => {
+                    batch.push(InspectBatchItem {
+                        target: raw_target.clone(),
+                        ok: false,
+                        code: Some(e.aira_code().to_string()),
+                        message: Some(e.to_string()),
+                        result: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        return Ok(ToolOutcome {
+            data: InspectResult {
+                target: String::new(),
+                operation: params.operation,
+                resolved_path: None,
+                symbols: Vec::new(),
+                slices: Vec::new(),
+                callers: CallerGroups::default(),
+                callees: Vec::new(),
+                tests: Vec::new(),
+                covers_ids: Vec::new(),
+                verifies_ids: Vec::new(),
+                test_command: None,
+                recent_commits: Vec::new(),
+                warnings: Vec::new(),
+                batch,
+            },
+            truncated: any_truncated,
+            index_state,
+        });
+    }
+
+    // Single-target mode: retains exact fail-closed behavior.
     let raw_target = params.target.trim();
     if raw_target.is_empty() {
         return Err(ToolError::InvalidArgument(
             "inspect `target` must not be empty".to_string(),
         ));
     }
+    let budget_limit = params.budget_tokens.unwrap_or(DEFAULT_BUDGET_TOKENS);
+    let (mut data, truncated, _used) = inspect_single_target(
+        store,
+        scope,
+        worktree_dir,
+        &intel_cfg,
+        plugin_runner,
+        params,
+        raw_target,
+        budget_limit,
+    )?;
+    data.target = params.target.clone();
+    Ok(ToolOutcome {
+        data,
+        truncated,
+        index_state,
+    })
+}
 
-    let worktree_dir = Path::new(&scope.worktree_dir);
-    let aira_cfg = load_aira_config(worktree_dir)?;
-    let intel_cfg = aira_cfg.intel.unwrap_or_default();
-
+#[allow(clippy::too_many_arguments)]
+fn inspect_single_target(
+    store: &dyn IndexStore,
+    scope: &WorktreeScope,
+    worktree_dir: &Path,
+    intel_cfg: &IntelConfig,
+    plugin_runner: &PluginRunner,
+    params: &InspectParams,
+    raw_target: &str,
+    budget_limit: u32,
+) -> Result<(InspectResult, bool, u32), ToolError> {
     // 2. Resolve target to file path and symbols.
     let ResolvedTarget {
         path: resolved_path,
@@ -63,7 +198,7 @@ pub fn handle_inspect_with_runner(
     } = resolve_target(store, scope, worktree_dir, raw_target)?;
 
     let mut warnings: Vec<String> = Vec::new();
-    let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT_BUDGET_TOKENS);
+    let mut budget = TokenBudget::new(budget_limit);
     let mut truncated = false;
 
     // Reserve minimal overhead for envelope metadata.
@@ -162,7 +297,7 @@ pub fn handle_inspect_with_runner(
             worktree_dir,
             resolved_path.as_deref(),
             &selected_symbols,
-            &intel_cfg,
+            intel_cfg,
         );
 
         if truncated {
@@ -172,9 +307,9 @@ pub fn handle_inspect_with_runner(
             ));
         }
 
-        return Ok(ToolOutcome {
-            data: InspectResult {
-                target: params.target.clone(),
+        return Ok((
+            InspectResult {
+                target: raw_target.to_string(),
                 operation: params.operation,
                 resolved_path,
                 symbols: out_symbols,
@@ -190,8 +325,8 @@ pub fn handle_inspect_with_runner(
                 batch: Vec::new(),
             },
             truncated,
-            index_state,
-        });
+            budget.used(),
+        ));
     }
 
     // 5. Reserve symbol metadata first so requested symbols are never dropped when
@@ -277,7 +412,7 @@ pub fn handle_inspect_with_runner(
         scope,
         &dep_callers,
         &target_pkg_key,
-        &intel_cfg,
+        intel_cfg,
         &mut sym_test_cache,
     );
 
@@ -298,7 +433,7 @@ pub fn handle_inspect_with_runner(
             worktree_dir,
             resolved_path.as_deref(),
             &selected_symbols,
-            &intel_cfg,
+            intel_cfg,
         );
         (
             c.into_iter().collect::<BTreeSet<_>>(),
@@ -357,9 +492,9 @@ pub fn handle_inspect_with_runner(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: InspectResult {
-            target: params.target.clone(),
+    Ok((
+        InspectResult {
+            target: raw_target.to_string(),
             operation: params.operation,
             resolved_path,
             symbols: out_symbols,
@@ -375,8 +510,8 @@ pub fn handle_inspect_with_runner(
             batch: Vec::new(),
         },
         truncated,
-        index_state,
-    })
+        budget.used(),
+    ))
 }
 
 struct ResolvedTarget {
