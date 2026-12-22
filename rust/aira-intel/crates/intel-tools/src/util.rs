@@ -791,7 +791,12 @@ pub fn is_git_worktree(worktree_dir: &Path) -> bool {
 
 /// Returns dirty/untracked file paths in `worktree_dir` via `git status --porcelain`.
 pub fn git_dirty_files(worktree_dir: &Path, pathspecs: &[String]) -> Option<Vec<String>> {
-    let mut args = vec!["status", "--porcelain", "--untracked-files=all"];
+    let mut args = vec![
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ];
     if !pathspecs.is_empty() {
         args.push("--");
         for p in pathspecs {
@@ -870,7 +875,10 @@ pub fn git_resolve_base(
 pub fn git_changed_files(worktree_dir: &Path, base_sha: Option<&str>) -> Vec<String> {
     let mut set = BTreeSet::new();
     if let Some(base) = base_sha {
-        if let Some(diff_out) = run_git(worktree_dir, &["diff", "--name-only", base]) {
+        if let Some(diff_out) = run_git(
+            worktree_dir,
+            &["diff", "--name-only", "--ignore-submodules=all", base],
+        ) {
             for line in diff_out.lines() {
                 let p = line.trim();
                 if !p.is_empty() {
@@ -921,15 +929,23 @@ pub fn git_ahead_behind(worktree_dir: &Path, base_ref: &str) -> (usize, usize) {
 
 /// Return unmerged files from `git diff --name-only --diff-filter=U`.
 pub fn git_unmerged_files(worktree_dir: &Path) -> Vec<String> {
-    run_git(worktree_dir, &["diff", "--name-only", "--diff-filter=U"])
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    run_git(
+        worktree_dir,
+        &[
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+            "--ignore-submodules=all",
+        ],
+    )
+    .map(|s| {
+        s.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Fallback git log reader for recent commits touching an optional path or matching a grep query.

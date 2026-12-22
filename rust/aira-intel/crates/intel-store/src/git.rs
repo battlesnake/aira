@@ -146,7 +146,18 @@ pub fn worktree_changes_against_base(
     let mut deleted = BTreeSet::new();
 
     // 1. Compare base_sha directly to live working tree (catches branch commits + dirty edits + deletes).
-    let diff_out = run_git(worktree_dir, &["diff", "--name-status", "-z", base_sha])?;
+    // `--ignore-submodules=all` prevents multi-second recursive scans of huge submodules (which
+    // `list_tracked_blobs` already skips).
+    let diff_out = run_git(
+        worktree_dir,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--ignore-submodules=all",
+            base_sha,
+        ],
+    )?;
     let tokens: Vec<&[u8]> = diff_out
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -191,9 +202,16 @@ pub fn worktree_changes_against_base(
     }
 
     // 2. Discover untracked non-ignored files via git status --porcelain=v1 -z.
+    // `--ignore-submodules=all` avoids scanning submodule worktrees (cuts 4-12s -> ~100ms on large repos).
     let status_out = run_git(
         worktree_dir,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
     )?;
     let st_tokens: Vec<&[u8]> = status_out
         .split(|&b| b == 0)
