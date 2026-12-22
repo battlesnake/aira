@@ -2,6 +2,9 @@
 
 pub mod backend;
 pub mod client;
+pub mod doctor;
+pub mod embed;
+pub mod metrics;
 pub mod pool;
 pub mod socket;
 
@@ -11,20 +14,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, resolve_socket_path, DiagnoseParams, DocsParams, HealthData, ImpactParams, IndexParams,
-    IndexState, InspectParams, PingData, ResponseStatus, RpcRequest, RpcResponse, ScoutParams,
-    SyncParams, ToolName, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS, MAX_BUDGET_TOKENS,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    codes, resolve_socket_path, DiagnoseParams, DocsParams, DoctorParams, EmbedParams, HealthData,
+    ImpactParams, IndexParams, IndexState, InspectParams, MetricsParams, PingData, ResponseStatus,
+    RpcRequest, RpcResponse, ScoutParams, SyncParams, ToolName, DEFAULT_MAX_SLOTS,
+    DEFAULT_SCOUT_TIMEOUT_MS, MAX_BUDGET_TOKENS, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use thiserror::Error;
 
 pub use backend::{
-    exit_code_for_response, BackendError, BackendOutput, EvalParams, LiveBackend, ToolBackend,
-    WarmCacheParams, WorkspaceBackend,
+    exit_code_for_response, AutoSyncController, AutoSyncState, BackendError, BackendOutput,
+    EvalParams, LiveBackend, ToolBackend, WarmCacheParams, WorkspaceBackend,
+    AUTO_SYNC_DEBOUNCE_SECS, AUTO_SYNC_OVERLAY_THRESHOLD, ENV_AIRA_INTEL_AUTO_SYNC,
 };
 pub use client::{ClientError, UnixRpcClient};
+pub use doctor::{
+    resolve_installs_path, run_doctor, DoctorContext, DEFAULT_GPU_PROBE_TIMEOUT,
+    ENV_AIRA_INSTALLS_PATH,
+};
+pub use embed::{
+    l2_normalize, run_embed, EmbedChunk, EmbedChunkSource, SqliteEmbedSource,
+    DEFAULT_EMBED_BATCH_SIZE, INTER_BATCH_SLEEP_MS, MAX_EMBED_BATCH_SIZE, MIN_EMBED_BATCH_SIZE,
+};
 pub use intel_store::WorktreeScope;
+pub use metrics::{
+    append_metrics_record, build_metrics_record, resolve_metrics_path, summarize_metrics,
+    MetricsRecord, DEFAULT_METRICS_SINCE_HOURS, ENV_AIRA_INTEL_METRICS_PATH,
+    MAX_METRICS_FILE_BYTES,
+};
 pub use pool::{default_fast_workers, default_fast_workers_for, PoolError, WorkerPool};
 pub use socket::{bind_unix_socket, install_signal_handlers, ServerHandle, SocketGuard};
 
@@ -53,6 +70,8 @@ pub struct ServerConfig {
     pub scout_timeout_ms: u64,
     pub max_frame_bytes: usize,
     pub max_connections: usize,
+    pub metrics_path: Option<PathBuf>,
+    pub installs_path: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -64,6 +83,8 @@ impl ServerConfig {
             scout_timeout_ms: DEFAULT_SCOUT_TIMEOUT_MS,
             max_frame_bytes: MAX_FRAME_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            metrics_path: None,
+            installs_path: None,
         }
     }
 }
@@ -156,93 +177,191 @@ impl IntelServer {
     /// Synchronous direct dispatch (useful for in-process CLI calls and unit tests).
     pub fn dispatch(&self, req: &RpcRequest) -> RpcResponse {
         let start = Instant::now();
-        if let Some(err_resp) = self.validate_envelope(req, start) {
-            return err_resp;
-        }
-        match req.tool {
-            ToolName::Ping => self.handle_ping(req, start),
-            ToolName::Health => self.handle_health(req, start),
-            _ => Self::execute_tool(Arc::clone(&self.backend), req, start),
-        }
+        let resp = if let Some(err_resp) = self.validate_envelope(req, start) {
+            err_resp
+        } else {
+            match req.tool {
+                ToolName::Ping => self.handle_ping(req, start),
+                ToolName::Health => self.handle_health(req, start),
+                ToolName::Metrics => self.handle_metrics(req, start),
+                ToolName::Doctor => self.handle_doctor(req, start),
+                _ => Self::execute_tool(Arc::clone(&self.backend), req, start),
+            }
+        };
+        self.record_metrics(req, &resp);
+        resp
     }
 
     /// Pool-isolated dispatch used by the Unix socket daemon:
     /// - `Ping` / `Health`: immediate inline execution (never queued).
     /// - Deterministic tools (`AiraInspect`, `AiraDocs`, `AiraImpact`, `AiraDiagnose`,
-    ///   `Sync`, `Index`): executed on `fast_pool`.
-    /// - GPU `AiraScout`: executed on `scout_pool` with `scout_timeout_ms` cap.
+    ///   `Sync`, `Index`, `Metrics`, `Doctor`): executed on `fast_pool`.
+    /// - GPU `AiraScout` / `Embed`: executed on `scout_pool` (`AiraScout` bounded by `scout_timeout_ms`).
     pub fn dispatch_routed(&self, req: &RpcRequest) -> RpcResponse {
         let start = Instant::now();
-        if let Some(err_resp) = self.validate_envelope(req, start) {
-            return err_resp;
-        }
+        let resp = if let Some(err_resp) = self.validate_envelope(req, start) {
+            err_resp
+        } else {
+            match req.tool {
+                ToolName::Ping => self.handle_ping(req, start),
+                ToolName::Health => self.handle_health(req, start),
+                ToolName::Metrics => {
+                    let metrics_path = self.effective_metrics_path();
+                    let req_owned = req.clone();
+                    match self.fast_pool.execute(None, move || {
+                        Self::execute_metrics(metrics_path.as_deref(), &req_owned, start)
+                    }) {
+                        Ok(r) => r,
+                        Err(e) => pool_error_response(&req.request_id, "metrics", e, start),
+                    }
+                }
+                ToolName::Doctor => {
+                    let ctx = self.doctor_context();
+                    let backend = Arc::clone(&self.backend);
+                    let req_owned = req.clone();
+                    match self.fast_pool.execute(None, move || {
+                        Self::execute_doctor(&ctx, backend.as_ref(), &req_owned, start)
+                    }) {
+                        Ok(r) => r,
+                        Err(e) => pool_error_response(&req.request_id, "doctor", e, start),
+                    }
+                }
+                ToolName::AiraScout => {
+                    let backend = Arc::clone(&self.backend);
+                    let req_owned = req.clone();
+                    let timeout = Duration::from_millis(self.config.scout_timeout_ms.max(1));
+                    match self.scout_pool.execute(Some(timeout), move || {
+                        Self::execute_tool(backend, &req_owned, start)
+                    }) {
+                        Ok(resp) => resp,
+                        Err(e) => pool_error_response(&req.request_id, "aira_scout", e, start),
+                    }
+                }
+                ToolName::Embed => {
+                    let backend = Arc::clone(&self.backend);
+                    let req_owned = req.clone();
+                    match self
+                        .scout_pool
+                        .execute(None, move || Self::execute_tool(backend, &req_owned, start))
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => pool_error_response(&req.request_id, "embed", e, start),
+                    }
+                }
+                _ => {
+                    let backend = Arc::clone(&self.backend);
+                    let req_owned = req.clone();
+                    match self
+                        .fast_pool
+                        .execute(None, move || Self::execute_tool(backend, &req_owned, start))
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => pool_error_response(&req.request_id, "worker", e, start),
+                    }
+                }
+            }
+        };
+        self.record_metrics(req, &resp);
+        resp
+    }
 
-        match req.tool {
-            ToolName::Ping => self.handle_ping(req, start),
-            ToolName::Health => self.handle_health(req, start),
-            ToolName::AiraScout => {
-                let backend = Arc::clone(&self.backend);
-                let req_owned = req.clone();
-                let timeout = Duration::from_millis(self.config.scout_timeout_ms.max(1));
-                match self.scout_pool.execute(Some(timeout), move || {
-                    Self::execute_tool(backend, &req_owned, start)
-                }) {
-                    Ok(resp) => resp,
-                    Err(PoolError::Timeout(ms)) => RpcResponse::unevaluated(
-                        &req.request_id,
-                        codes::U_INTEL_TIMEOUT,
-                        format!("aira_scout exceeded timeout of {ms} ms"),
-                        IndexState::missing(),
-                        start.elapsed().as_millis() as u64,
-                    ),
-                    Err(PoolError::Closed) => RpcResponse::unevaluated(
-                        &req.request_id,
-                        codes::U_INTEL_UNAVAILABLE,
-                        "server is shutting down",
-                        IndexState::missing(),
-                        start.elapsed().as_millis() as u64,
-                    ),
-                    Err(PoolError::Panicked(msg)) => RpcResponse::error(
-                        &req.request_id,
-                        codes::E_INTEL_INTERNAL,
-                        format!("aira_scout worker panicked: {msg}"),
-                        IndexState::error(),
-                        start.elapsed().as_millis() as u64,
-                    ),
-                }
-            }
-            _ => {
-                let backend = Arc::clone(&self.backend);
-                let req_owned = req.clone();
-                match self
-                    .fast_pool
-                    .execute(None, move || Self::execute_tool(backend, &req_owned, start))
-                {
-                    Ok(resp) => resp,
-                    Err(PoolError::Closed) => RpcResponse::unevaluated(
-                        &req.request_id,
-                        codes::U_INTEL_UNAVAILABLE,
-                        "server is shutting down",
-                        IndexState::missing(),
-                        start.elapsed().as_millis() as u64,
-                    ),
-                    Err(PoolError::Timeout(ms)) => RpcResponse::unevaluated(
-                        &req.request_id,
-                        codes::U_INTEL_TIMEOUT,
-                        format!("request timed out after {ms} ms"),
-                        IndexState::missing(),
-                        start.elapsed().as_millis() as u64,
-                    ),
-                    Err(PoolError::Panicked(msg)) => RpcResponse::error(
-                        &req.request_id,
-                        codes::E_INTEL_INTERNAL,
-                        format!("worker panicked: {msg}"),
-                        IndexState::error(),
-                        start.elapsed().as_millis() as u64,
-                    ),
-                }
-            }
+    fn effective_metrics_path(&self) -> Option<PathBuf> {
+        self.config
+            .metrics_path
+            .clone()
+            .or_else(metrics::resolve_metrics_path)
+    }
+
+    fn record_metrics(&self, req: &RpcRequest, resp: &RpcResponse) {
+        if let Some(path) = self.effective_metrics_path() {
+            let rec = metrics::build_metrics_record(req, resp);
+            metrics::append_metrics_record(&path, &rec);
         }
+    }
+
+    fn doctor_context(&self) -> DoctorContext {
+        DoctorContext {
+            daemon_pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: self.config.socket_path.clone(),
+            fast_workers: self.fast_pool.size(),
+            gpu_slots_total: self.scout_pool.size(),
+            gpu_slots_in_use: self.scout_pool.in_use(),
+            installs_path: self.config.installs_path.clone(),
+            gpu_probe_timeout: DEFAULT_GPU_PROBE_TIMEOUT,
+        }
+    }
+
+    fn handle_metrics(&self, req: &RpcRequest, start: Instant) -> RpcResponse {
+        let path = self.effective_metrics_path();
+        Self::execute_metrics(path.as_deref(), req, start)
+    }
+
+    fn handle_doctor(&self, req: &RpcRequest, start: Instant) -> RpcResponse {
+        let ctx = self.doctor_context();
+        Self::execute_doctor(&ctx, self.backend.as_ref(), req, start)
+    }
+
+    fn execute_metrics(
+        metrics_path: Option<&std::path::Path>,
+        req: &RpcRequest,
+        start: Instant,
+    ) -> RpcResponse {
+        let params = match serde_json::from_value::<MetricsParams>(req.params.clone()) {
+            Ok(p) => p,
+            Err(e) => return bad_params_response(&req.request_id, "metrics", e, start),
+        };
+        let Some(path) = metrics_path else {
+            return RpcResponse::unevaluated(
+                &req.request_id,
+                codes::U_INTEL_UNAVAILABLE,
+                "could not resolve intel-metrics.jsonl path (XDG_STATE_HOME/HOME unset)",
+                IndexState::missing(),
+                start.elapsed().as_millis() as u64,
+            );
+        };
+        let summary = metrics::summarize_metrics(path, params.since_hours, None);
+        let data = serde_json::to_value(summary).expect("serialize MetricsResult");
+        RpcResponse::ok(
+            &req.request_id,
+            IndexState::missing(),
+            data,
+            false,
+            start.elapsed().as_millis() as u64,
+        )
+    }
+
+    fn execute_doctor(
+        ctx: &DoctorContext,
+        backend: &dyn ToolBackend,
+        req: &RpcRequest,
+        start: Instant,
+    ) -> RpcResponse {
+        if let Err(e) = serde_json::from_value::<DoctorParams>(req.params.clone()) {
+            return bad_params_response(&req.request_id, "doctor", e, start);
+        }
+        let scope = if !req.repo_common_dir.trim().is_empty() && !req.worktree_dir.trim().is_empty()
+        {
+            Some(WorktreeScope::new(
+                req.repo_common_dir.clone(),
+                req.worktree_dir.clone(),
+            ))
+        } else {
+            None
+        };
+        let index_state = scope
+            .as_ref()
+            .and_then(|s| backend.index_state(s).ok())
+            .unwrap_or_else(IndexState::missing);
+        let result = doctor::run_doctor(ctx, backend, scope.as_ref());
+        let data = serde_json::to_value(result).expect("serialize DoctorResult");
+        RpcResponse::ok(
+            &req.request_id,
+            index_state,
+            data,
+            false,
+            start.elapsed().as_millis() as u64,
+        )
     }
 
     /// Direct helper for CLI `eval` subcommand.
@@ -449,21 +568,56 @@ impl IntelServer {
                     Err(e) => bad_params_response(&req.request_id, "aira_scout", e, start),
                 }
             }
-            ToolName::Embed | ToolName::Metrics | ToolName::Doctor => RpcResponse::error(
-                &req.request_id,
-                codes::E_INTEL_INTERNAL,
-                format!("tool {} is not yet implemented", req.tool.as_str()),
-                IndexState::missing(),
-                start.elapsed().as_millis() as u64,
-            ),
-            ToolName::Ping | ToolName::Health => RpcResponse::error(
-                &req.request_id,
-                codes::E_INTEL_INTERNAL,
-                "unreachable lifecycle tool in execute_tool",
-                IndexState::error(),
-                start.elapsed().as_millis() as u64,
-            ),
+            ToolName::Embed => match serde_json::from_value::<EmbedParams>(req.params.clone()) {
+                Ok(params) => value_output_to_response(
+                    &req.request_id,
+                    serialize_output(backend.embed(&scope, &params), serde_json::to_value),
+                    start,
+                ),
+                Err(e) => bad_params_response(&req.request_id, "embed", e, start),
+            },
+            ToolName::Ping | ToolName::Health | ToolName::Metrics | ToolName::Doctor => {
+                RpcResponse::error(
+                    &req.request_id,
+                    codes::E_INTEL_INTERNAL,
+                    "unreachable server-handled tool in execute_tool",
+                    IndexState::error(),
+                    start.elapsed().as_millis() as u64,
+                )
+            }
         }
+    }
+}
+
+fn pool_error_response(
+    request_id: &str,
+    label: &str,
+    err: PoolError,
+    start: Instant,
+) -> RpcResponse {
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    match err {
+        PoolError::Timeout(ms) => RpcResponse::unevaluated(
+            request_id,
+            codes::U_INTEL_TIMEOUT,
+            format!("{label} exceeded timeout of {ms} ms"),
+            IndexState::missing(),
+            elapsed_ms,
+        ),
+        PoolError::Closed => RpcResponse::unevaluated(
+            request_id,
+            codes::U_INTEL_UNAVAILABLE,
+            "server is shutting down",
+            IndexState::missing(),
+            elapsed_ms,
+        ),
+        PoolError::Panicked(msg) => RpcResponse::error(
+            request_id,
+            codes::E_INTEL_INTERNAL,
+            format!("{label} worker panicked: {msg}"),
+            IndexState::error(),
+            elapsed_ms,
+        ),
     }
 }
 

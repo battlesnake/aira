@@ -2,19 +2,21 @@
 //! `LiveBackend`), error-to-envelope mapping, and protocol v1 exit codes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use intel_log::{handle_diagnose, LogDiagnoser, LogError, StubDiagnoser};
 use intel_proto::{
-    codes, AiraConfigSubset, DiagnoseParams, DiagnoseResult, DocsParams, DocsResult, ImpactParams,
-    ImpactResult, IndexData, IndexParams, IndexState, IndexStatus, InspectParams, InspectResult,
-    IntelConfig, ResponseStatus, RpcResponse, ScoutParams, SyncData, SyncParams, VerifiedBrief,
-    MAX_BUDGET_TOKENS,
+    codes, AiraConfigSubset, DiagnoseParams, DiagnoseResult, DocsParams, DocsResult, EmbedParams,
+    EmbedResult, ImpactParams, ImpactResult, IndexData, IndexParams, IndexState, IndexStatus,
+    InspectParams, InspectResult, IntelConfig, ResponseStatus, RpcResponse, ScoutParams, SyncData,
+    SyncParams, VerifiedBrief, MAX_BUDGET_TOKENS,
 };
 use intel_scout::{
     compute_cited_blobs, git_blob_sha, run_pr_eval, warm_cache, GpuSlotPool, LocalScoutEngine,
@@ -22,13 +24,189 @@ use intel_scout::{
     VerifiedBriefCache, WarmCacheReport, WarmTarget, DEFAULT_SCOUT_MAX_TOKENS,
 };
 use intel_store::{
-    EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
+    git, EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
     StubStore, VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
 };
 use intel_tools::{DeterministicTools, StubTools, ToolError, ToolsEngine};
 use intel_verify::{DraftVerifier, MechanicalVerifier, StubVerifier};
 use serde_json::Value;
 use thiserror::Error;
+
+use crate::embed::{run_embed, EmbedChunkSource, SqliteEmbedSource};
+
+/// Minimum overlay file count that triggers a debounced background auto-sync.
+pub const AUTO_SYNC_OVERLAY_THRESHOLD: usize = 25;
+
+/// Minimum seconds between background auto-sync triggers for the same repo.
+pub const AUTO_SYNC_DEBOUNCE_SECS: u64 = 120;
+
+/// Set `AIRA_INTEL_AUTO_SYNC=0` to disable debounced background auto-sync.
+pub const ENV_AIRA_INTEL_AUTO_SYNC: &str = "AIRA_INTEL_AUTO_SYNC";
+
+/// Per-`repo_common_dir` debounce and in-flight tracking state for background auto-sync.
+#[derive(Debug, Clone)]
+pub struct AutoSyncState {
+    pub last_triggered: Instant,
+    pub in_flight: Arc<AtomicBool>,
+}
+
+/// Coordinates debounced, non-blocking background auto-sync per `repo_common_dir`.
+#[derive(Debug)]
+pub struct AutoSyncController {
+    debounce: Duration,
+    states: Mutex<HashMap<String, AutoSyncState>>,
+}
+
+impl Default for AutoSyncController {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(AUTO_SYNC_DEBOUNCE_SECS))
+    }
+}
+
+impl AutoSyncController {
+    pub fn new(debounce: Duration) -> Self {
+        Self {
+            debounce,
+            states: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns whether background auto-sync is enabled by the given env value.
+    pub fn is_enabled_for_env(env_val: Option<&str>) -> bool {
+        !matches!(
+            env_val.map(str::trim),
+            Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+        )
+    }
+
+    /// Returns whether background auto-sync is enabled via `AIRA_INTEL_AUTO_SYNC`.
+    pub fn is_enabled() -> bool {
+        Self::is_enabled_for_env(env::var(ENV_AIRA_INTEL_AUTO_SYNC).ok().as_deref())
+    }
+
+    /// Evaluates trigger conditions and, if eligible, atomically acquires the repo's
+    /// `in_flight` guard and spawns `sync_fn` on a detached background thread.
+    ///
+    /// Returns `true` if a background sync thread was spawned, `false` otherwise.
+    pub fn maybe_spawn<F>(
+        &self,
+        repo_common_dir: &str,
+        index_state: &IndexState,
+        wt_head_lookup: impl FnOnce() -> Option<String>,
+        enabled: bool,
+        sync_fn: F,
+    ) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if !enabled || !index_state.complete || repo_common_dir.trim().is_empty() {
+            return false;
+        }
+
+        let now = Instant::now();
+        let needs_overlay_sync = index_state.overlay_files >= AUTO_SYNC_OVERLAY_THRESHOLD;
+
+        // Fast-path pre-check under lock before invoking `wt_head_lookup`.
+        {
+            let Ok(guard) = self.states.lock() else {
+                return false;
+            };
+            if let Some(st) = guard.get(repo_common_dir) {
+                if st.in_flight.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !needs_overlay_sync
+                    && now.saturating_duration_since(st.last_triggered) < self.debounce
+                {
+                    return false;
+                }
+            }
+        }
+
+        let should_sync = if needs_overlay_sync {
+            true
+        } else {
+            match (index_state.base_sha.as_deref(), wt_head_lookup()) {
+                (Some(base), Some(head)) => !base.is_empty() && !head.is_empty() && base != head,
+                _ => false,
+            }
+        };
+
+        if !should_sync {
+            return false;
+        }
+
+        let in_flight = {
+            let Ok(mut guard) = self.states.lock() else {
+                return false;
+            };
+            if let Some(st) = guard.get_mut(repo_common_dir) {
+                if st.in_flight.load(Ordering::Acquire) {
+                    return false;
+                }
+                if now.saturating_duration_since(st.last_triggered) < self.debounce {
+                    return false;
+                }
+                if st
+                    .in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return false;
+                }
+                st.last_triggered = now;
+                Arc::clone(&st.in_flight)
+            } else {
+                let flag = Arc::new(AtomicBool::new(true));
+                guard.insert(
+                    repo_common_dir.to_string(),
+                    AutoSyncState {
+                        last_triggered: now,
+                        in_flight: Arc::clone(&flag),
+                    },
+                );
+                flag
+            }
+        };
+
+        struct InFlightResetGuard {
+            flag: Arc<AtomicBool>,
+        }
+        impl Drop for InFlightResetGuard {
+            fn drop(&mut self) {
+                self.flag.store(false, Ordering::Release);
+            }
+        }
+
+        let spawn_res = thread::Builder::new()
+            .name("intel-autosync".to_string())
+            .spawn(move || {
+                let _reset = InFlightResetGuard { flag: in_flight };
+                sync_fn();
+            });
+        if spawn_res.is_err() {
+            if let Ok(guard) = self.states.lock() {
+                if let Some(st) = guard.get(repo_common_dir) {
+                    st.in_flight.store(false, Ordering::Release);
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Returns whether an auto-sync is currently in flight for `repo_common_dir`.
+    pub fn is_in_flight(&self, repo_common_dir: &str) -> bool {
+        self.states
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.get(repo_common_dir)
+                    .map(|s| s.in_flight.load(Ordering::Acquire))
+            })
+            .unwrap_or(false)
+    }
+}
 
 /// CLI parameters for `aira-intel eval` (PR-replay evaluation runner).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -235,6 +413,18 @@ pub trait ToolBackend: Send + Sync {
         params: &ScoutParams,
         budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<VerifiedBrief>, BackendError>;
+
+    fn embed(
+        &self,
+        _scope: &WorktreeScope,
+        _params: &EmbedParams,
+    ) -> Result<BackendOutput<EmbedResult>, BackendError> {
+        Err(BackendError::Unevaluated {
+            code: codes::U_INTEL_UNAVAILABLE.to_string(),
+            message: "embedding pipeline is not available in this backend".to_string(),
+            index_state: IndexState::missing(),
+        })
+    }
 
     fn eval(
         &self,
@@ -697,9 +887,11 @@ impl VectorIndex for SqliteVectorIndexAdapter {
 /// persistence and shared `GpuSlotPool`), `run_pr_eval`, and `warm_cache`.
 pub struct LiveBackend {
     store: Arc<SqliteIndexStore>,
+    embed_source: Arc<dyn EmbedChunkSource>,
     tools: ToolsEngine,
     verified_cache: Arc<VerifiedBriefCache>,
     slot_pools: Mutex<HashMap<usize, Arc<GpuSlotPool>>>,
+    auto_sync: Arc<AutoSyncController>,
     gpu_configured: AtomicBool,
 }
 
@@ -748,35 +940,55 @@ impl LiveBackend {
     /// Creates a production backend storing per-repo SQLite DBs under the
     /// default XDG cache directory (`$XDG_CACHE_HOME/aira/intel/`).
     pub fn new() -> Self {
+        let store = Arc::new(SqliteIndexStore::new());
+        let embed_source: Arc<dyn EmbedChunkSource> =
+            Arc::new(SqliteEmbedSource::new(Arc::clone(&store)));
         Self {
-            store: Arc::new(SqliteIndexStore::new()),
+            store,
+            embed_source,
             tools: ToolsEngine::default(),
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
+            auto_sync: Arc::new(AutoSyncController::default()),
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
 
     /// Creates a backend storing per-repo SQLite DBs under `cache_dir`.
     pub fn with_cache_dir(cache_dir: impl Into<PathBuf>) -> Self {
+        let store = Arc::new(SqliteIndexStore::with_cache_dir(cache_dir));
+        let embed_source: Arc<dyn EmbedChunkSource> =
+            Arc::new(SqliteEmbedSource::new(Arc::clone(&store)));
         Self {
-            store: Arc::new(SqliteIndexStore::with_cache_dir(cache_dir)),
+            store,
+            embed_source,
             tools: ToolsEngine::default(),
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
+            auto_sync: Arc::new(AutoSyncController::default()),
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
 
     /// Creates a backend backed by a single explicit SQLite file path.
     pub fn with_db_path(db_path: impl Into<PathBuf>) -> Self {
+        let store = Arc::new(SqliteIndexStore::with_db_path(db_path));
+        let embed_source: Arc<dyn EmbedChunkSource> =
+            Arc::new(SqliteEmbedSource::new(Arc::clone(&store)));
         Self {
-            store: Arc::new(SqliteIndexStore::with_db_path(db_path)),
+            store,
+            embed_source,
             tools: ToolsEngine::default(),
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
+            auto_sync: Arc::new(AutoSyncController::default()),
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
+    }
+
+    pub fn with_embed_source(mut self, source: Arc<dyn EmbedChunkSource>) -> Self {
+        self.embed_source = source;
+        self
     }
 
     pub fn with_gpu_configured(self, configured: bool) -> Self {
@@ -786,6 +998,25 @@ impl LiveBackend {
 
     pub fn store(&self) -> &Arc<SqliteIndexStore> {
         &self.store
+    }
+
+    pub fn auto_sync_controller(&self) -> &Arc<AutoSyncController> {
+        &self.auto_sync
+    }
+
+    fn maybe_trigger_auto_sync(&self, scope: &WorktreeScope, index_state: &IndexState) {
+        let store = Arc::clone(&self.store);
+        let scope_owned = scope.clone();
+        let wt_dir = PathBuf::from(&scope.worktree_dir);
+        self.auto_sync.maybe_spawn(
+            &scope.repo_common_dir,
+            index_state,
+            || git::head_sha(&wt_dir).ok(),
+            AutoSyncController::is_enabled(),
+            move || {
+                let _ = store.sync_with_report_shared(&scope_owned, false);
+            },
+        );
     }
 
     fn shared_slot_pool(&self, max_slots: usize) -> Arc<GpuSlotPool> {
@@ -976,6 +1207,7 @@ impl ToolBackend for LiveBackend {
             .tools
             .inspect_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
+        self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         Ok(BackendOutput::ok(
             outcome.data,
             outcome.index_state,
@@ -998,6 +1230,7 @@ impl ToolBackend for LiveBackend {
             .tools
             .docs_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
+        self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         Ok(BackendOutput::ok(
             outcome.data,
             outcome.index_state,
@@ -1020,6 +1253,7 @@ impl ToolBackend for LiveBackend {
             .tools
             .impact_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
+        self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         Ok(BackendOutput::ok(
             outcome.data,
             outcome.index_state,
@@ -1042,6 +1276,7 @@ impl ToolBackend for LiveBackend {
         let resp = handle_diagnose(self.store.as_ref(), scope, &config, effective)
             .map_err(|e| map_log_error(self.store.as_ref(), scope, e))?;
         let state = self.current_index_state(scope);
+        self.maybe_trigger_auto_sync(scope, &state);
         Ok(BackendOutput::ok(resp.result, state, resp.truncated))
     }
 
@@ -1107,7 +1342,26 @@ impl ToolBackend for LiveBackend {
             )
             .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
         self.persist_verified_brief(scope, &cache_key, &brief);
+        self.maybe_trigger_auto_sync(scope, &state);
         map_scout_brief(brief, state)
+    }
+
+    fn embed(
+        &self,
+        scope: &WorktreeScope,
+        params: &EmbedParams,
+    ) -> Result<BackendOutput<EmbedResult>, BackendError> {
+        let _overlay_guard = self.store.begin_rpc_overlay_scope();
+        let state = self.require_ready_index(scope)?;
+        let config = self.load_worktree_config(scope)?;
+        let result = run_embed(
+            self.embed_source.as_ref(),
+            scope,
+            &config,
+            params,
+            state.clone(),
+        )?;
+        Ok(BackendOutput::ok(result, state, false))
     }
 
     fn eval(
@@ -1352,5 +1606,131 @@ pub fn exit_code_for_response(resp: &RpcResponse) -> i32 {
             Some(codes::E_INTEL_INTERNAL | codes::E_INTEL_PLUGIN_FAILED) => 4,
             _ => 4,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    #[test]
+    fn auto_sync_debounce_and_in_flight_prevent_duplicate_concurrent_syncs() {
+        let ctrl = AutoSyncController::new(Duration::from_secs(120));
+        let state = IndexState::ready("sha-base", AUTO_SYNC_OVERLAY_THRESHOLD);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. First trigger spawns one background sync thread.
+        let calls_1 = Arc::clone(&sync_calls);
+        let spawned_1 = ctrl.maybe_spawn(
+            "/repo/.git",
+            &state,
+            || None,
+            true,
+            move || {
+                calls_1.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            },
+        );
+        assert!(spawned_1, "first eligible trigger should spawn sync");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background sync started");
+        assert!(ctrl.is_in_flight("/repo/.git"));
+
+        // 2. Concurrent trigger while in_flight == true MUST NOT spawn a second sync.
+        let calls_2 = Arc::clone(&sync_calls);
+        let spawned_2 = ctrl.maybe_spawn(
+            "/repo/.git",
+            &state,
+            || None,
+            true,
+            move || {
+                calls_2.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert!(
+            !spawned_2,
+            "in_flight must prevent duplicate concurrent sync"
+        );
+
+        // Release first sync and wait for in_flight to reset.
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctrl.is_in_flight("/repo/.git") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ctrl.is_in_flight("/repo/.git"));
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Immediate re-trigger inside 120s debounce window is skipped.
+        let calls_3 = Arc::clone(&sync_calls);
+        let spawned_3 = ctrl.maybe_spawn(
+            "/repo/.git",
+            &state,
+            || None,
+            true,
+            move || {
+                calls_3.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert!(!spawned_3, "debounce window must skip immediate re-trigger");
+
+        // 4. Separate repo with wt_head != base_sha triggers independently.
+        let low_overlay = IndexState::ready("sha-old", 1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let spawned_other = ctrl.maybe_spawn(
+            "/other/.git",
+            &low_overlay,
+            || Some("sha-new".to_string()),
+            true,
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+        assert!(spawned_other, "head drift on new repo should trigger sync");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("other repo sync ran");
+
+        // 5. Incomplete index never triggers auto-sync.
+        let building = IndexState::building(Some("sha-old".to_string()));
+        assert!(!ctrl.maybe_spawn(
+            "/building/.git",
+            &building,
+            || Some("sha-new".to_string()),
+            true,
+            || {}
+        ));
+    }
+
+    #[test]
+    fn auto_sync_env_opt_out_disables_sync() {
+        assert!(!AutoSyncController::is_enabled_for_env(Some("0")));
+        assert!(!AutoSyncController::is_enabled_for_env(Some(" 0 ")));
+        assert!(!AutoSyncController::is_enabled_for_env(Some("false")));
+        assert!(AutoSyncController::is_enabled_for_env(Some("1")));
+        assert!(AutoSyncController::is_enabled_for_env(None));
+
+        let ctrl = AutoSyncController::new(Duration::from_secs(0));
+        let state = IndexState::ready("sha-base", 50);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        let spawned = ctrl.maybe_spawn(
+            "/repo-optout/.git",
+            &state,
+            || Some("sha-new".to_string()),
+            AutoSyncController::is_enabled_for_env(Some("0")),
+            move || {
+                ran_clone.store(true, Ordering::SeqCst);
+            },
+        );
+        assert!(!spawned, "AIRA_INTEL_AUTO_SYNC=0 must suppress auto-sync");
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }

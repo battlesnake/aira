@@ -9,13 +9,15 @@ use std::sync::RwLock;
 use std::time::Instant;
 
 use intel_proto::{
-    redact_secrets_str, CommitRecord, DocSection, EdgeRecord, IntelConfig, LedgerRecord,
-    SourceSlice, SymbolRecord,
+    cosine_similarity, glob_matches, normalize_rel_path, redact_secrets_str, CommitRecord,
+    DocSection, EdgeRecord, IntelConfig, LedgerRecord, SourceSlice, SymbolRecord,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
-use intel_verify::{glob_matches, normalize_rel_path, resolve_worktree_path};
+use intel_verify::resolve_worktree_path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use intel_proto::{f16_to_f32, f32_to_f16};
 
 use crate::http::{HttpError, LocalGpuClient};
 
@@ -31,123 +33,19 @@ pub enum RetrievalError {
 }
 
 // ---------------------------------------------------------------------------
-// IEEE 754 binary16 (f16) <-> f32 conversion & cosine similarity
+// Cosine similarity helpers delegating to canonical `intel_proto` math
 // ---------------------------------------------------------------------------
 
-/// Converts an `f32` to IEEE 754 binary16 (`u16` bits).
-pub fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 255 {
-        // Inf or NaN
-        return if mant == 0 {
-            sign | 0x7c00
-        } else {
-            sign | 0x7c00 | ((mant >> 13) as u16).max(1)
-        };
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        // Overflow to +/- Inf
-        return sign | 0x7c00;
-    }
-    if unbiased < -14 {
-        // Subnormal or underflow to zero
-        if unbiased < -24 {
-            return sign;
-        }
-        let full_mant = mant | 0x0080_0000;
-        let shift = (-14 - unbiased) as u32 + 13;
-        let rounded = (full_mant + (1u32 << (shift - 1))) >> shift;
-        return sign | (rounded as u16);
-    }
-
-    let h_exp = ((unbiased + 15) as u16) << 10;
-    let round_bit = 0x1000u32;
-    let rounded_mant = mant + round_bit;
-    if rounded_mant >= 0x0080_0000 {
-        let next_exp = ((unbiased + 16) as u16) << 10;
-        if unbiased + 16 >= 31 {
-            return sign | 0x7c00;
-        }
-        return sign | next_exp;
-    }
-    sign | h_exp | ((rounded_mant >> 13) as u16)
-}
-
-/// Converts IEEE 754 binary16 (`u16` bits) back to `f32`.
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x03ff) as u32;
-
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        // Subnormal
-        let mut m = mant;
-        let mut e: i32 = -14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03ff;
-        let f_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f_exp | (m << 13));
-    }
-    if exp == 31 {
-        let f_exp = 0xffu32 << 23;
-        return f32::from_bits(sign | f_exp | (mant << 13));
-    }
-
-    let f_exp = (exp + 112) << 23;
-    f32::from_bits(sign | f_exp | (mant << 13))
-}
-
 pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 || !denom.is_finite() {
-        0.0
-    } else {
-        dot / denom
-    }
+    cosine_similarity(a, b)
 }
 
 pub fn cosine_similarity_f16(query_f32: &[f32], doc_f16: &[u16]) -> f32 {
     if query_f32.is_empty() || query_f32.len() != doc_f16.len() {
         return 0.0;
     }
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (&x, &yb) in query_f32.iter().zip(doc_f16.iter()) {
-        let y = f16_to_f32(yb);
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 || !denom.is_finite() {
-        0.0
-    } else {
-        dot / denom
-    }
+    let decoded: Vec<f32> = doc_f16.iter().copied().map(f16_to_f32).collect();
+    cosine_similarity(query_f32, &decoded)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +116,23 @@ pub struct HttpEmbeddingProvider {
 impl HttpEmbeddingProvider {
     pub fn new(client: LocalGpuClient) -> Self {
         Self { client }
+    }
+
+    pub fn client(&self) -> &LocalGpuClient {
+        &self.client
+    }
+
+    pub fn resolve_embed_model(&self, deadline: Instant) -> Result<String, RetrievalError> {
+        Ok(self.client.resolve_embed_model(deadline)?)
+    }
+
+    pub fn embed_with_model(
+        &self,
+        model: &str,
+        texts: &[String],
+        deadline: Instant,
+    ) -> Result<(Vec<Vec<f32>>, String), RetrievalError> {
+        Ok(self.client.embeddings_with_model(model, texts, deadline)?)
     }
 }
 
@@ -475,6 +390,38 @@ pub fn retrieve_hybrid(
         }
     }
 
+    // 2b. File-path lane (`IndexStore::find_files`) fused into RRF alongside symbols & docs.
+    let mut file_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut file_rank_keys: Vec<String> = Vec::new();
+    let mut collect_files = |q: &str, limit: usize| -> Result<(), RetrievalError> {
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        for raw_path in store.find_files(scope, q, limit)? {
+            let norm = normalize_rel_path(&raw_path);
+            if norm.is_empty() || !path_in_scope(&norm, scope_glob) {
+                continue;
+            }
+            let key = format!("file:{norm}");
+            if let std::collections::btree_map::Entry::Vacant(e) = file_map.entry(key) {
+                file_rank_keys.push(e.key().clone());
+                e.insert(norm);
+            }
+        }
+        Ok(())
+    };
+    if query_terms.is_empty() {
+        collect_files(question, 12)?;
+    } else if query_terms.len() == 1 {
+        collect_files(&query_terms[0], 12)?;
+    } else {
+        let combined = query_terms.join(" ");
+        collect_files(&combined, 12)?;
+        for term in query_terms.iter().take(4) {
+            collect_files(term, 6)?;
+        }
+    }
+
     // 3. Recent commits.
     let commits = store.recent_commits(scope, None, 10)?;
     let mut commit_rank_keys: Vec<String> = Vec::new();
@@ -523,6 +470,7 @@ pub fn retrieve_hybrid(
     let ranked_lists = vec![
         symbol_rank_keys,
         doc_rank_keys,
+        file_rank_keys,
         commit_rank_keys,
         vector_rank_keys,
     ];
@@ -631,6 +579,34 @@ pub fn retrieve_hybrid(
                 end_line: doc.end_line.max(doc.start_line.max(1)),
                 source_kind: "doc".to_string(),
                 title: redact_secrets_str(&doc.heading),
+                snippet,
+                rrf_score,
+                retired,
+            });
+        } else if let Some(file_path) = file_map.get(&key) {
+            let retired = is_path_retired_by_config(config, file_path);
+            if retired {
+                bundle
+                    .retired_warnings
+                    .push(format!("file {} is marked retired", file_path));
+            }
+            let slice_text = read_redacted_slice(store, scope, worktree_root, file_path, 1, 20);
+            let (end_line, snippet) = match slice_text {
+                Some(sl) => {
+                    let end = sl.end_line.max(1);
+                    let content = sl.content.clone();
+                    bundle.slices.push(sl);
+                    (end, content)
+                }
+                None => (1, file_path.clone()),
+            };
+            candidates.push(FusedCandidate {
+                key,
+                path: file_path.clone(),
+                start_line: 1,
+                end_line,
+                source_kind: "file".to_string(),
+                title: file_path.clone(),
                 snippet,
                 rrf_score,
                 retired,

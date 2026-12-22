@@ -46,8 +46,10 @@ pub struct PrEvalCaseResult {
     pub status: ResponseStatus,
     pub retrieved_files: Vec<String>,
     pub file_recall: RecallAtK,
-    pub test_recall: RecallAtK,
-    pub ledger_recall: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_recall: Option<RecallAtK>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_recall: Option<f64>,
     pub first_pass_verified: bool,
     pub post_repair_verified: bool,
     pub retries_used: u8,
@@ -58,6 +60,8 @@ pub struct PrEvalCaseResult {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PrEvalSummary {
     pub total_cases: usize,
+    pub test_cases_with_gt: usize,
+    pub ledger_cases_with_gt: usize,
     pub file_recall: RecallAtK,
     pub test_recall: RecallAtK,
     pub ledger_recall: f64,
@@ -71,6 +75,8 @@ pub struct PrEvalSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrEvalReport {
     pub summary: PrEvalSummary,
+    pub test_cases_with_gt: usize,
+    pub ledger_cases_with_gt: usize,
     pub cases: Vec<PrEvalCaseResult>,
     pub markdown: String,
 }
@@ -171,7 +177,8 @@ pub fn run_pr_eval_with_engine(
             }
         }
 
-        let file_recall = compute_recall_at_k(&ranked_files, &case.ground_truth_files);
+        let file_recall =
+            compute_recall_at_k(&ranked_files, &case.ground_truth_files).unwrap_or_default();
         let test_recall = compute_recall_at_k(&ranked_tests, &case.ground_truth_tests);
 
         let found_ledgers: HashSet<String> = brief
@@ -180,15 +187,20 @@ pub fn run_pr_eval_with_engine(
             .chain(retrieval.ledger_entries.iter())
             .map(|l| l.id.clone())
             .collect();
-        let ledger_recall = if case.ground_truth_ledger_ids.is_empty() {
-            1.0
+        let ledger_gt: HashSet<&str> = case
+            .ground_truth_ledger_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let ledger_recall = if ledger_gt.is_empty() {
+            None
         } else {
-            let hits = case
-                .ground_truth_ledger_ids
+            let hits = ledger_gt
                 .iter()
-                .filter(|id| found_ledgers.contains(*id))
+                .filter(|id| found_ledgers.contains(**id))
                 .count();
-            hits as f64 / case.ground_truth_ledger_ids.len() as f64
+            Some(hits as f64 / ledger_gt.len() as f64)
         };
 
         let post_repair_verified = brief.status == ResponseStatus::Ok;
@@ -213,19 +225,17 @@ pub fn run_pr_eval_with_engine(
     let summary = summarize_cases(&results);
     let markdown = render_markdown_report(&summary, &results);
     Ok(PrEvalReport {
+        test_cases_with_gt: summary.test_cases_with_gt,
+        ledger_cases_with_gt: summary.ledger_cases_with_gt,
         summary,
         cases: results,
         markdown,
     })
 }
 
-fn compute_recall_at_k(ranked: &[String], ground_truth: &[String]) -> RecallAtK {
+fn compute_recall_at_k(ranked: &[String], ground_truth: &[String]) -> Option<RecallAtK> {
     if ground_truth.is_empty() {
-        return RecallAtK {
-            recall_at_5: 1.0,
-            recall_at_10: 1.0,
-            recall_at_20: 1.0,
-        };
+        return None;
     }
     let truth: HashSet<String> = ground_truth
         .iter()
@@ -233,22 +243,18 @@ fn compute_recall_at_k(ranked: &[String], ground_truth: &[String]) -> RecallAtK 
         .filter(|p| !p.is_empty())
         .collect();
     if truth.is_empty() {
-        return RecallAtK {
-            recall_at_5: 1.0,
-            recall_at_10: 1.0,
-            recall_at_20: 1.0,
-        };
+        return None;
     }
     let recall_for = |k: usize| -> f64 {
         let top: HashSet<&str> = ranked.iter().take(k).map(String::as_str).collect();
         let hits = truth.iter().filter(|gt| top.contains(gt.as_str())).count();
         hits as f64 / truth.len() as f64
     };
-    RecallAtK {
+    Some(RecallAtK {
         recall_at_5: recall_for(5),
         recall_at_10: recall_for(10),
         recall_at_20: recall_for(20),
-    }
+    })
 }
 
 fn summarize_cases(cases: &[PrEvalCaseResult]) -> PrEvalSummary {
@@ -257,6 +263,27 @@ fn summarize_cases(cases: &[PrEvalCaseResult]) -> PrEvalSummary {
     }
     let n = cases.len() as f64;
     let mean = |f: fn(&PrEvalCaseResult) -> f64| -> f64 { cases.iter().map(f).sum::<f64>() / n };
+
+    let test_gt_cases: Vec<RecallAtK> = cases.iter().filter_map(|c| c.test_recall).collect();
+    let test_cases_with_gt = test_gt_cases.len();
+    let test_recall = if test_cases_with_gt == 0 {
+        RecallAtK::default()
+    } else {
+        let tn = test_cases_with_gt as f64;
+        RecallAtK {
+            recall_at_5: test_gt_cases.iter().map(|r| r.recall_at_5).sum::<f64>() / tn,
+            recall_at_10: test_gt_cases.iter().map(|r| r.recall_at_10).sum::<f64>() / tn,
+            recall_at_20: test_gt_cases.iter().map(|r| r.recall_at_20).sum::<f64>() / tn,
+        }
+    };
+
+    let ledger_gt_cases: Vec<f64> = cases.iter().filter_map(|c| c.ledger_recall).collect();
+    let ledger_cases_with_gt = ledger_gt_cases.len();
+    let ledger_recall = if ledger_cases_with_gt == 0 {
+        0.0
+    } else {
+        ledger_gt_cases.iter().sum::<f64>() / ledger_cases_with_gt as f64
+    };
 
     let mut latencies: Vec<u64> = cases.iter().map(|c| c.latency_ms).collect();
     latencies.sort_unstable();
@@ -269,17 +296,15 @@ fn summarize_cases(cases: &[PrEvalCaseResult]) -> PrEvalSummary {
 
     PrEvalSummary {
         total_cases: cases.len(),
+        test_cases_with_gt,
+        ledger_cases_with_gt,
         file_recall: RecallAtK {
             recall_at_5: mean(|c| c.file_recall.recall_at_5),
             recall_at_10: mean(|c| c.file_recall.recall_at_10),
             recall_at_20: mean(|c| c.file_recall.recall_at_20),
         },
-        test_recall: RecallAtK {
-            recall_at_5: mean(|c| c.test_recall.recall_at_5),
-            recall_at_10: mean(|c| c.test_recall.recall_at_10),
-            recall_at_20: mean(|c| c.test_recall.recall_at_20),
-        },
-        ledger_recall: mean(|c| c.ledger_recall),
+        test_recall,
+        ledger_recall,
         first_pass_rate: first_pass_count / n,
         post_repair_pass_rate: post_repair_count / n,
         p50_latency_ms: p50,
@@ -309,16 +334,26 @@ fn render_markdown_report(summary: &PrEvalSummary, cases: &[PrEvalCaseResult]) -
         summary.file_recall.recall_at_10 * 100.0,
         summary.file_recall.recall_at_20 * 100.0
     ));
-    md.push_str(&format!(
-        "| Test Recall@5 / @10 / @20 | {:.2}% / {:.2}% / {:.2}% |\n",
-        summary.test_recall.recall_at_5 * 100.0,
-        summary.test_recall.recall_at_10 * 100.0,
-        summary.test_recall.recall_at_20 * 100.0
-    ));
-    md.push_str(&format!(
-        "| Ledger Recall | {:.2}% |\n",
-        summary.ledger_recall * 100.0
-    ));
+    if summary.test_cases_with_gt == 0 {
+        md.push_str("| Test Recall@5 / @10 / @20 | n/a (0 cases with GT) |\n");
+    } else {
+        md.push_str(&format!(
+            "| Test Recall@5 / @10 / @20 (n={}) | {:.2}% / {:.2}% / {:.2}% |\n",
+            summary.test_cases_with_gt,
+            summary.test_recall.recall_at_5 * 100.0,
+            summary.test_recall.recall_at_10 * 100.0,
+            summary.test_recall.recall_at_20 * 100.0
+        ));
+    }
+    if summary.ledger_cases_with_gt == 0 {
+        md.push_str("| Ledger Recall | n/a (0 cases with GT) |\n");
+    } else {
+        md.push_str(&format!(
+            "| Ledger Recall (n={}) | {:.2}% |\n",
+            summary.ledger_cases_with_gt,
+            summary.ledger_recall * 100.0
+        ));
+    }
     md.push_str(&format!(
         "| Verifier First-Pass Rate | {:.2}% |\n",
         summary.first_pass_rate * 100.0
@@ -344,14 +379,22 @@ fn render_markdown_report(summary: &PrEvalSummary, cases: &[PrEvalCaseResult]) -
         md.push_str("|---|---|---|---|---|---|---|---|---|\n");
         for c in cases {
             let short_sha: String = c.parent_sha.chars().take(8).collect();
+            let test_r5 = c
+                .test_recall
+                .map(|r| format!("{:.2}", r.recall_at_5))
+                .unwrap_or_else(|| "n/a".to_string());
+            let ledger_r = c
+                .ledger_recall
+                .map(|r| format!("{r:.2}"))
+                .unwrap_or_else(|| "n/a".to_string());
             md.push_str(&format!(
-                "| {} | `{}` | {:?} | {:.2} | {:.2} | {:.2} | {} | {} | {} |\n",
+                "| {} | `{}` | {:?} | {:.2} | {} | {} | {} | {} | {} |\n",
                 c.pr_id,
                 short_sha,
                 c.status,
                 c.file_recall.recall_at_5,
-                c.test_recall.recall_at_5,
-                c.ledger_recall,
+                test_r5,
+                ledger_r,
                 c.retries_used,
                 c.latency_ms,
                 c.output_tokens

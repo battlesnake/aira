@@ -142,6 +142,7 @@ mod tests {
         symbols: Vec<SymbolRecord>,
         edges: Vec<EdgeRecord>,
         docs: Vec<DocSection>,
+        files: Vec<String>,
         ledger: HashMap<String, LedgerRecord>,
         commits: Vec<CommitRecord>,
     }
@@ -287,6 +288,26 @@ mod tests {
             _end_line: u32,
         ) -> Result<SourceSlice, StoreError> {
             Err(StoreError::NotFound(path.to_string()))
+        }
+
+        fn find_files(
+            &self,
+            _scope: &WorktreeScope,
+            query: &str,
+            limit: usize,
+        ) -> Result<Vec<String>, StoreError> {
+            let q = query.to_ascii_lowercase();
+            let mut out: Vec<String> = self
+                .files
+                .iter()
+                .filter(|p| {
+                    let pl = p.to_ascii_lowercase();
+                    pl.contains(&q) || q.split_whitespace().any(|w| w.len() >= 3 && pl.contains(w))
+                })
+                .cloned()
+                .collect();
+            out.truncate(limit);
+            Ok(out)
         }
     }
 
@@ -1138,5 +1159,107 @@ mod tests {
 
         assert!(bundle.candidates.len() >= 2);
         assert_eq!(embed_server.calls(), 2, "expected /embeddings + /rerank");
+    }
+
+    #[test]
+    fn retrieval_fuses_find_files_lane_into_rrf() {
+        let (wt, mut store) = build_fixture("find-files-rrf");
+        wt.write(
+            "payments/stripe_webhook.py",
+            "def verify_sig(payload):\n    return True\n",
+        );
+        store.files.push("payments/stripe_webhook.py".to_string());
+
+        let engine = LocalScoutEngine::new(IntelConfig::default()).unwrap();
+        let bundle = engine
+            .retrieve(&store, &wt.scope(), "stripe webhook signature", None)
+            .expect("retrieve with file lane");
+
+        assert!(
+            bundle
+                .candidates
+                .iter()
+                .any(|c| c.source_kind == "file" && c.path == "payments/stripe_webhook.py"),
+            "expected find_files candidate in RRF bundle: {:?}",
+            bundle.candidates
+        );
+    }
+
+    #[test]
+    fn pr_eval_empty_ground_truth_does_not_inflate_test_or_ledger_recall() {
+        let (wt, store) = build_fixture("eval-empty-gt");
+        let cfg = IntelConfig::default();
+
+        // Case 1 has non-empty test GT (miss -> 0.0) and empty ledger GT (None).
+        // Case 2 has empty test GT (None) and non-empty ledger GT (hit -> 1.0).
+        // Case 3 has BOTH empty test GT and empty ledger GT.
+        let cases = vec![
+            PrEvalCase {
+                pr_id: "PR-1".to_string(),
+                parent_sha: "aaaa1111".to_string(),
+                title: "Touch call_b".to_string(),
+                body: String::new(),
+                scope: None,
+                max_tokens: Some(400),
+                ground_truth_files: vec!["services/a/client.py".to_string()],
+                ground_truth_tests: vec!["tests/nonexistent_test.py".to_string()],
+                ground_truth_ledger_ids: vec![],
+            },
+            PrEvalCase {
+                pr_id: "PR-2".to_string(),
+                parent_sha: "bbbb2222".to_string(),
+                title: "Fix VR-207 in call_b".to_string(),
+                body: String::new(),
+                scope: None,
+                max_tokens: Some(400),
+                ground_truth_files: vec!["services/a/client.py".to_string()],
+                ground_truth_tests: vec![],
+                ground_truth_ledger_ids: vec!["VR-207".to_string()],
+            },
+            PrEvalCase {
+                pr_id: "PR-3".to_string(),
+                parent_sha: "cccc3333".to_string(),
+                title: "Docs tweak for call_b".to_string(),
+                body: String::new(),
+                scope: None,
+                max_tokens: Some(400),
+                ground_truth_files: vec!["services/a/client.py".to_string()],
+                ground_truth_tests: vec![],
+                ground_truth_ledger_ids: vec![],
+            },
+        ];
+
+        let report = run_pr_eval(&store, &wt.scope(), &cfg, &cases).expect("eval runs");
+        assert_eq!(report.summary.total_cases, 3);
+        assert_eq!(report.test_cases_with_gt, 1);
+        assert_eq!(report.summary.test_cases_with_gt, 1);
+        assert_eq!(report.ledger_cases_with_gt, 1);
+        assert_eq!(report.summary.ledger_cases_with_gt, 1);
+
+        // PR-1 missed its test GT (0.0); PR-2 & PR-3 had empty test GT so they MUST NOT
+        // inflate test_recall to 0.67! Mean strictly over test_cases_with_gt == 0.0.
+        assert!(
+            report.summary.test_recall.recall_at_5.abs() < 1e-6,
+            "expected honest 0.0 test recall, got {}",
+            report.summary.test_recall.recall_at_5
+        );
+        assert!(report.cases[0].test_recall.is_some());
+        assert!(report.cases[1].test_recall.is_none());
+        assert!(report.cases[2].test_recall.is_none());
+
+        // PR-2 hit VR-207 (1.0); PR-1 & PR-3 had empty ledger GT.
+        assert!((report.summary.ledger_recall - 1.0).abs() < 1e-6);
+        assert!(report.cases[0].ledger_recall.is_none());
+        assert_eq!(report.cases[1].ledger_recall, Some(1.0));
+        assert!(report.cases[2].ledger_recall.is_none());
+        assert!(report.markdown.contains("| n/a |"));
+
+        // When zero cases have test or ledger GT, recall must be 0.0 (never 1.0) and markdown says n/a.
+        let all_empty = run_pr_eval(&store, &wt.scope(), &cfg, &cases[2..3]).expect("eval empty");
+        assert_eq!(all_empty.test_cases_with_gt, 0);
+        assert_eq!(all_empty.ledger_cases_with_gt, 0);
+        assert_eq!(all_empty.summary.test_recall.recall_at_5, 0.0);
+        assert_eq!(all_empty.summary.ledger_recall, 0.0);
+        assert!(all_empty.markdown.contains("n/a (0 cases with GT)"));
     }
 }

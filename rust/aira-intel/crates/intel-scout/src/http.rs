@@ -165,6 +165,56 @@ impl LoopbackEndpoint {
         Ok(parsed)
     }
 
+    /// Sends a JSON HTTP/1.1 GET request strictly within `deadline`.
+    pub fn get_json<Resp: for<'de> Deserialize<'de>>(
+        &self,
+        suffix: &str,
+        deadline: Instant,
+    ) -> Result<Resp, HttpError> {
+        let raw_resp = self.get_raw(&self.full_path(suffix), deadline)?;
+        let parsed: Resp = serde_json::from_slice(&raw_resp)?;
+        Ok(parsed)
+    }
+
+    /// Probes loopback reachability within `timeout` by checking `GET <base>/models`
+    /// first (OpenAI-compatible `llama-server` / `ollama`) and falling back to
+    /// `GET /health` at the host root. Returns `Ok(Some(model_id))` when `/models`
+    /// advertises a model, `Ok(None)` when reachable without model metadata, or `Err`
+    /// when unreachable.
+    pub fn probe_reachable(&self, timeout: Duration) -> Result<Option<String>, HttpError> {
+        let deadline = Instant::now() + timeout;
+        match self.get_raw(&self.full_path("models"), deadline) {
+            Ok(bytes) => {
+                let model = serde_json::from_slice::<ModelsResponse>(&bytes)
+                    .ok()
+                    .and_then(|r| r.first_model_id());
+                return Ok(model);
+            }
+            Err(HttpError::HttpStatus { .. }) => {
+                // Server responded to /models with non-2xx (e.g. 404); try /health.
+            }
+            Err(err) => return Err(err),
+        }
+
+        let _ = self.get_raw("/health", deadline)?;
+        Ok(None)
+    }
+
+    fn get_raw(&self, path: &str, deadline: Instant) -> Result<Vec<u8>, HttpError> {
+        let mut stream = self.connect_within(deadline)?;
+        let req_head = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            self.host_header()
+        );
+        let write_rem = remaining_or_timeout(deadline)?;
+        stream.set_write_timeout(Some(write_rem))?;
+        stream
+            .write_all(req_head.as_bytes())
+            .map_err(map_timeout_io)?;
+        stream.flush().map_err(map_timeout_io)?;
+        read_http_response(&mut stream, deadline)
+    }
+
     fn post_raw(
         &self,
         suffix: &str,
@@ -582,6 +632,27 @@ pub struct ChatChoice {
     pub message: ChatMessage,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelsResponse {
+    #[serde(default)]
+    pub data: Vec<ModelEntry>,
+}
+
+impl ModelsResponse {
+    pub fn first_model_id(&self) -> Option<String> {
+        self.data
+            .iter()
+            .map(|m| m.id.trim())
+            .find(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EmbeddingsRequest {
     pub model: String,
@@ -592,10 +663,13 @@ pub struct EmbeddingsRequest {
 pub struct EmbeddingsResponse {
     #[serde(default)]
     pub data: Vec<EmbeddingDatum>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddingDatum {
+    #[serde(default)]
     pub index: usize,
     pub embedding: Vec<f32>,
 }
@@ -641,14 +715,30 @@ impl LocalGpuClient {
             Some(u) if !u.trim().is_empty() => Some(LoopbackEndpoint::parse(u)?),
             _ => None,
         };
+        let env_embed_model = std::env::var("AIRA_INTEL_EMBED_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             llm,
             embed,
             llm_model: "local-scout".to_string(),
-            embed_model: "local-embed".to_string(),
+            embed_model: env_embed_model.unwrap_or_else(|| "default".to_string()),
             rerank_model: "local-rerank".to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         })
+    }
+
+    pub fn with_embed_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        if !m.trim().is_empty() {
+            self.embed_model = m.trim().to_string();
+        }
+        self
+    }
+
+    pub fn embed_model(&self) -> &str {
+        &self.embed_model
     }
 
     pub fn with_max_output_tokens(mut self, max_output_tokens: u32) -> Self {
@@ -662,6 +752,40 @@ impl LocalGpuClient {
 
     pub fn has_embed(&self) -> bool {
         self.embed.is_some()
+    }
+
+    /// Resolves the effective embedding model name for `embed_url`:
+    /// - If `embed_model` is explicitly configured (not `"default"`), returns it directly
+    ///   after verifying `/models` or `/health` reachability if requested, or uses `/models`
+    ///   auto-discovery when `embed_model == "default"`.
+    /// - Works seamlessly with both `llama-server` and `ollama` OpenAI-compatible `/v1/models`.
+    /// - Fails immediately on TCP/timeout errors so callers can surface `U_INTEL_UNAVAILABLE`.
+    pub fn resolve_embed_model(&self, deadline: Instant) -> Result<String, HttpError> {
+        let endpoint = self
+            .embed
+            .as_ref()
+            .ok_or_else(|| HttpError::InvalidUrl("embed_url is not configured".to_string()))?;
+
+        if self.embed_model != "default" {
+            // Verify reachability without failing on 404 from minimal mock servers.
+            match endpoint.get_raw(&endpoint.full_path("models"), deadline) {
+                Ok(_) | Err(HttpError::HttpStatus { .. }) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(self.embed_model.clone());
+        }
+
+        match endpoint.get_raw(&endpoint.full_path("models"), deadline) {
+            Ok(bytes) => {
+                let discovered = serde_json::from_slice::<ModelsResponse>(&bytes)
+                    .ok()
+                    .and_then(|r| r.first_model_id())
+                    .unwrap_or_else(|| "default".to_string());
+                Ok(discovered)
+            }
+            Err(HttpError::HttpStatus { .. }) => Ok("default".to_string()),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn chat_completions(
@@ -699,17 +823,46 @@ impl LocalGpuClient {
         inputs: &[String],
         deadline: Instant,
     ) -> Result<Vec<Vec<f32>>, HttpError> {
+        let (vecs, _) = self.embeddings_with_model(&self.embed_model, inputs, deadline)?;
+        Ok(vecs)
+    }
+
+    /// Calls `POST <embed_url>/embeddings` with an explicit `model` name and returns
+    /// `(ordered_vectors, effective_model_name)`.
+    pub fn embeddings_with_model(
+        &self,
+        model: &str,
+        inputs: &[String],
+        deadline: Instant,
+    ) -> Result<(Vec<Vec<f32>>, String), HttpError> {
         let endpoint = self
             .embed
             .as_ref()
             .ok_or_else(|| HttpError::InvalidUrl("embed_url is not configured".to_string()))?;
+        if inputs.is_empty() {
+            return Ok((Vec::new(), model.to_string()));
+        }
         let req = EmbeddingsRequest {
-            model: self.embed_model.clone(),
+            model: model.to_string(),
             input: inputs.to_vec(),
         };
         let mut resp: EmbeddingsResponse = endpoint.post_json("embeddings", &req, deadline)?;
         resp.data.sort_by_key(|d| d.index);
-        Ok(resp.data.into_iter().map(|d| d.embedding).collect())
+        if resp.data.len() != inputs.len() {
+            return Err(HttpError::MalformedResponse(format!(
+                "embeddings response count mismatch: expected {}, got {}",
+                inputs.len(),
+                resp.data.len()
+            )));
+        }
+        let effective_model = resp
+            .model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| model.to_string());
+        Ok((
+            resp.data.into_iter().map(|d| d.embedding).collect(),
+            effective_model,
+        ))
     }
 
     pub fn rerank(
@@ -859,5 +1012,83 @@ mod tests {
             Some(u64::from(DEFAULT_MAX_OUTPUT_TOKENS))
         );
         assert_eq!(body_json["temperature"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn resolve_embed_model_discovers_via_models_and_falls_back_on_404() {
+        use std::net::TcpListener;
+
+        // 1. Server serving OpenAI-compatible /v1/models (llama-server / ollama).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models ") {
+                    r#"{"object":"list","data":[{"id":"nomic-embed-text:latest"}]}"#
+                } else {
+                    r#"{"model":"nomic-embed-text:latest","data":[{"index":1,"embedding":[0.0,1.0]},{"index":0,"embedding":[1.0,0.0]}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let client = LocalGpuClient::from_urls(None, Some(&format!("http://127.0.0.1:{port}/v1")))
+            .expect("client")
+            .with_embed_model("default");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let model = client.resolve_embed_model(deadline).expect("resolve model");
+        assert_eq!(model, "nomic-embed-text:latest");
+
+        let (vecs, used_model) = client
+            .embeddings_with_model(&model, &["a".to_string(), "b".to_string()], deadline)
+            .expect("embeddings");
+        assert_eq!(used_model, "nomic-embed-text:latest");
+        assert_eq!(vecs, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        srv.join().expect("join server");
+
+        // 2. Minimal server returning 404 on /v1/models falls back to "default" and /health probe succeeds.
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind loopback 2");
+        let port2 = listener2.local_addr().expect("addr 2").port();
+        let srv2 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener2.accept().expect("accept 2");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read 2");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /health ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                };
+                stream.write_all(resp.as_bytes()).expect("write 2");
+            }
+        });
+
+        let ep = LoopbackEndpoint::parse(&format!("http://127.0.0.1:{port2}/v1")).expect("ep");
+        assert_eq!(
+            ep.probe_reachable(Duration::from_secs(2))
+                .expect("probe via /health fallback"),
+            None
+        );
+        let client2 =
+            LocalGpuClient::from_urls(None, Some(&format!("http://127.0.0.1:{port2}/v1")))
+                .expect("client2")
+                .with_embed_model("default");
+        assert_eq!(
+            client2
+                .resolve_embed_model(Instant::now() + Duration::from_secs(2))
+                .expect("fallback model"),
+            "default"
+        );
+        srv2.join().expect("join server 2");
     }
 }
