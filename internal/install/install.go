@@ -204,6 +204,11 @@ type installOpts struct {
 	// mod is left exactly as it is), claudeModOn (bare flag: install it) or
 	// claudeModOff (=off: remove the files aira wrote).
 	claudeUsageMod string
+	// boardHooks is --board-hooks: "" (not given: preserve existing hooks),
+	// boardHooksAuto (bare flag: auto-detect harnesses), boardHooksAll (=all),
+	// boardHooksOff (=off: remove AIRA-managed hooks), or a normalized
+	// comma-separated harness subset (claude,agy,codex,opencode).
+	boardHooks string
 	// registerProject records a project root in $XDG_CONFIG_HOME/aira/installs.json.
 	registerProject string
 }
@@ -450,6 +455,16 @@ func parseInstallArgs(args []string) (installOpts, error) {
 			default:
 				return opts, argumentInvalid("--claude-usage-mod takes no value, or =off to remove the mod")
 			}
+		case "board-hooks":
+			if !hasValue {
+				opts.boardHooks = boardHooksAuto
+			} else {
+				parsed, parseErr := parseBoardHooksValue(value)
+				if parseErr != nil {
+					return opts, parseErr
+				}
+				opts.boardHooks = parsed
+			}
 		case "allow-overcommit", "dry-run", "status":
 			if hasValue {
 				return opts, argumentInvalid(fmt.Sprintf("option --%s does not take a value", name))
@@ -584,13 +599,13 @@ func parseInstallArgs(args []string) (installOpts, error) {
 	}
 	if opts.status && (opts.memoryMax != "" || opts.memoryHigh != "" || opts.allowOvercommit || opts.dryRun || opts.ci ||
 		opts.ciValue != "" || opts.stage != "" || opts.registerProject != "" ||
-		seen["watchdog"] || seen["watchdog-interval"] || seen["slice-ceiling"] || seen["cpu-slots-per-core"] || seen["claude-usage-mod"] ||
+		seen["watchdog"] || seen["watchdog-interval"] || seen["slice-ceiling"] || seen["cpu-slots-per-core"] || seen["claude-usage-mod"] || seen["board-hooks"] ||
 		seen["pin-charge"] || seen["pin-charge-factor"] || seen["small-lane"] || seen["small-lane-job-max"]) {
 		return opts, argumentInvalid("--status cannot be combined with mutation options")
 	}
 	if opts.registerProject != "" && (opts.memoryMax != "" || opts.memoryHigh != "" || opts.allowOvercommit || opts.ci ||
 		opts.ciValue != "" || opts.stage != "" ||
-		seen["watchdog"] || seen["watchdog-interval"] || seen["slice-ceiling"] || seen["cpu-slots-per-core"] || seen["claude-usage-mod"] ||
+		seen["watchdog"] || seen["watchdog-interval"] || seen["slice-ceiling"] || seen["cpu-slots-per-core"] || seen["claude-usage-mod"] || seen["board-hooks"] ||
 		seen["pin-charge"] || seen["pin-charge-factor"] || seen["small-lane"] || seen["small-lane-job-max"]) {
 		return opts, argumentInvalid("--register-project cannot be combined with slice or daemon install options (only --dry-run is permitted)")
 	}
@@ -603,6 +618,9 @@ func parseInstallArgs(args []string) (installOpts, error) {
 	// there would be silently ignored: refuse it rather than lie.
 	if opts.stage == installStageStart && seen["claude-usage-mod"] {
 		return opts, argumentInvalid("--claude-usage-mod cannot be combined with --stage=start: the start stage installs no files; pass it at --stage=build (or with no --stage)")
+	}
+	if opts.stage == installStageStart && seen["board-hooks"] {
+		return opts, argumentInvalid("--board-hooks cannot be combined with --stage=start: the start stage installs no files; pass it at --stage=build (or with no --stage)")
 	}
 	return opts, nil
 }
@@ -958,6 +976,13 @@ func reexecRequestFor(executable string, target installTarget, opts installOpts)
 	case claudeModOff:
 		args = append(args, "--claude-usage-mod=off")
 	}
+	switch opts.boardHooks {
+	case "":
+	case boardHooksAuto:
+		args = append(args, "--board-hooks")
+	default:
+		args = append(args, "--board-hooks="+opts.boardHooks)
+	}
 	// AIRA-106. Each daemon-mode option is forwarded ONLY when it was given
 	// explicitly. Forwarding them unconditionally (as this did) meant the
 	// re-exec'd unprivileged process always saw an explicit flag, so the
@@ -1024,13 +1049,19 @@ func runInstall(d installDeps, opts installOpts) error {
 		if err := runShimInstall(d, opts, report, resolvedBy); err != nil {
 			return err
 		}
-		return installClaudeUsageMod(d, opts)
+		if err := installClaudeUsageMod(d, opts); err != nil {
+			return err
+		}
+		return installBoardHooks(d, opts)
 	}
 	if direct {
 		if err := runDirectInstall(d, opts, report, resolvedBy); err != nil {
 			return err
 		}
-		return installClaudeUsageMod(d, opts)
+		if err := installClaudeUsageMod(d, opts); err != nil {
+			return err
+		}
+		return installBoardHooks(d, opts)
 	}
 	// --ci=auto that resolved to the real path IS the --ci path from here on: one
 	// code path, one MemAvailable snapshot, and the resolution is reported either
@@ -1048,7 +1079,10 @@ func runInstall(d installDeps, opts installOpts) error {
 	if err := runUserInstall(d, opts); err != nil {
 		return err
 	}
-	return installClaudeUsageMod(d, opts)
+	if err := installClaudeUsageMod(d, opts); err != nil {
+		return err
+	}
+	return installBoardHooks(d, opts)
 }
 
 func runUserInstall(d installDeps, opts installOpts) error {
@@ -2457,6 +2491,7 @@ func runStatus(d installDeps) error {
 	reportInstallMode(d)
 	reportCPUSlotsPerCoreStatus(d)
 	reportClaudeUsageModStatus(d)
+	reportBoardHooksStatus(d)
 	if paths, pErr := d.daemonPaths(); pErr == nil {
 		if record, ok := runner.ReadInstallModeRecord(runner.InstallModePathFor(paths.StateHome)); ok &&
 			record.Mode != runner.ConfineModeShim && record.Capability["direct_slice_path"] != "" {
