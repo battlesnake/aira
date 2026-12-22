@@ -512,6 +512,7 @@ fn inspect_honest_unevaluated_when_index_incomplete() {
 
     let params = InspectParams {
         target: "src/app.py".into(),
+        targets: Vec::new(),
         operation: InspectOperation::Target,
         names: None,
         include_slices: None,
@@ -676,6 +677,7 @@ print(json.dumps({
         &scope,
         &InspectParams {
             target: "services/auth/core.py".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
@@ -729,6 +731,7 @@ print(json.dumps({
         &scope,
         &InspectParams {
             target: "services/auth/core.py".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Symbol,
             names: Some(vec!["verify_token".into()]),
             include_slices: None, // defaults to true for Symbol
@@ -751,6 +754,7 @@ print(json.dumps({
         &scope,
         &InspectParams {
             target: "services/auth/core.py".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Outline,
             names: None,
             include_slices: None,
@@ -769,6 +773,7 @@ print(json.dumps({
         &scope,
         &InspectParams {
             target: "services/auth/core.py".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(true),
@@ -1807,6 +1812,7 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
         &wt.scope(),
         &InspectParams {
             target: "calc".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
@@ -1835,6 +1841,7 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
         &wt.scope(),
         &InspectParams {
             target: "internal/pkg/foo.go".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
@@ -1854,6 +1861,7 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
         &wt.scope(),
         &InspectParams {
             target: "does/not/exist.rs".into(),
+            targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,

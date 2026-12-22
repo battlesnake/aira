@@ -4,10 +4,13 @@
 pub mod budget;
 pub mod config;
 pub mod domain;
+pub mod glob;
+pub mod ident;
 pub mod plugin;
 pub mod redact;
 pub mod rpc;
 pub mod tools;
+pub mod vector;
 pub mod verify;
 
 pub use budget::{estimate_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS};
@@ -22,22 +25,30 @@ pub use domain::{
     edge_kind, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
     LedgerClassSchema, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
 };
+pub use glob::{glob_matches, normalize_rel_path};
+pub use ident::{escape_fts5_term, expand_fts_or_query, split_identifier_tokens, MAX_FTS_OR_TERMS};
 pub use plugin::{
     EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput, LogParserPluginInput,
     LogParserPluginOutput, PluginLogFailure, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 pub use redact::{contains_secret, redact_secrets, redact_secrets_str, RedactionResult};
 pub use rpc::{
-    resolve_socket_path, resolve_socket_path_from, HealthData, IndexData, IndexParams, IndexState,
-    IndexStatus, PingData, ResponseStatus, RpcRequest, RpcResponse, SyncData, SyncParams, ToolName,
-    ENV_AIRA_INTEL_SOCKET, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    resolve_socket_path, resolve_socket_path_from, DoctorCheck, DoctorParams, DoctorResult,
+    EmbedParams, EmbedResult, EmbedScope, HealthData, IndexData, IndexParams, IndexState,
+    IndexStatus, MetricsParams, MetricsResult, MetricsToolSummary, PingData, ResponseStatus,
+    RpcRequest, RpcResponse, SyncData, SyncParams, ToolName, ENV_AIRA_INTEL_SOCKET,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use tools::{
     CallerGroups, CitationDiff, ConflictHunk, DiagnoseParams, DiagnoseResult, DiagnosticFinding,
-    DiffDiagnosticsReport, DocsOperation, DocsParams, DocsResult, ImpactNode, ImpactOperation,
-    ImpactParams, ImpactResult, IndexHint, InspectOperation, InspectParams, InspectResult,
-    LedgerDetail, PrSnapshotReport, PreflightReport, ScoutParams, StructuredQueryResult,
-    TestCoverageItem, TestCoverageKind,
+    DiffDiagnosticsReport, DocsOperation, DocsParams, DocsResult, ExclusionsSummary, GpuMapSummary,
+    ImpactNode, ImpactOperation, ImpactParams, ImpactResult, IndexHint, InspectBatchItem,
+    InspectOperation, InspectParams, InspectResult, LanguageCount, LedgerDetail, PrSnapshotReport,
+    PreflightReport, RepoMapResult, ScoutParams, StructuredQueryResult, TestCoverageItem,
+    TestCoverageKind, TopDocSummary, UnitCount, MAX_INSPECT_BATCH,
+};
+pub use vector::{
+    cosine_similarity, cosine_similarity_f16, decode_f16_le, encode_f16_le, f16_to_f32, f32_to_f16,
 };
 pub use verify::{
     DraftCitation, DraftClaim, DraftEdge, ScoutDraft, VerificationError, VerificationErrorKind,

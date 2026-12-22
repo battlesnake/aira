@@ -1,17 +1,22 @@
 use std::collections::{BTreeMap, HashMap};
 
 use intel_proto::{
-    codes, contains_secret, edge_kind, estimate_tokens, redact_secrets, AiraConfigSubset,
-    CallerGroups, CitationsConfig, CommitRecord, DiagnoseParams, DiagnoseResult,
-    DiffDiagnosticsReport, DocSection, DocWeightRule, DocsConfig, DocsOperation, DocsParams,
-    DocsResult, DraftCitation, DraftClaim, DraftEdge, EdgeConfidence, EdgeRecord, EdgesPluginInput,
-    EdgesPluginLine, FailureCluster, GpuConfig, HealthData, ImpactOperation, ImpactParams,
-    ImpactPluginInput, ImpactPluginOutput, ImpactResult, IndexState, IndexStatus, InspectOperation,
-    InspectParams, InspectResult, IntelConfig, LedgerRecord, LogParserPluginInput,
-    LogParserPluginOutput, PingData, PluginLogFailure, PluginMode, PluginsConfig, PreflightReport,
-    ResponseStatus, RpcRequest, RpcResponse, ScoutDraft, ScoutParams, SourceSlice, SymbolKind,
-    SymbolRecord, TokenBudget, ToolName, UnitGlob, VerificationError, VerificationErrorKind,
-    VerifiedBrief, VerifiedCitation, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, PROTOCOL_VERSION,
+    codes, contains_secret, cosine_similarity, decode_f16_le, edge_kind, encode_f16_le,
+    estimate_tokens, expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, redact_secrets,
+    split_identifier_tokens, AiraConfigSubset, CallerGroups, CitationsConfig, CommitRecord,
+    DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport, DocSection, DocWeightRule, DocsConfig,
+    DocsOperation, DocsParams, DocsResult, DoctorCheck, DoctorParams, DoctorResult, DraftCitation,
+    DraftClaim, DraftEdge, EdgeConfidence, EdgeRecord, EdgesPluginInput, EdgesPluginLine,
+    EmbedParams, EmbedResult, EmbedScope, ExclusionsSummary, FailureCluster, GpuConfig,
+    GpuMapSummary, HealthData, ImpactOperation, ImpactParams, ImpactPluginInput,
+    ImpactPluginOutput, ImpactResult, IndexState, IndexStatus, InspectBatchItem, InspectOperation,
+    InspectParams, InspectResult, IntelConfig, LanguageCount, LedgerRecord, LogParserPluginInput,
+    LogParserPluginOutput, MetricsParams, MetricsResult, MetricsToolSummary, PingData,
+    PluginLogFailure, PluginMode, PluginsConfig, PreflightReport, RepoMapResult, ResponseStatus,
+    RpcRequest, RpcResponse, ScoutDraft, ScoutParams, SourceSlice, SymbolKind, SymbolRecord,
+    TokenBudget, ToolName, TopDocSummary, UnitCount, UnitGlob, VerificationError,
+    VerificationErrorKind, VerifiedBrief, VerifiedCitation, DEFAULT_BUDGET_TOKENS,
+    MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, PROTOCOL_VERSION,
 };
 use serde_json::json;
 
@@ -327,8 +332,10 @@ fn five_mcp_tools_payloads_roundtrip() {
             ledger_ids: vec!["AIRA-1".into()],
         }],
         warnings: vec![],
+        batch: vec![],
     };
     let s = serde_json::to_string(&inspect_res).unwrap();
+    assert!(!s.contains("\"batch\""));
     assert_eq!(
         serde_json::from_str::<InspectResult>(&s).unwrap(),
         inspect_res
@@ -360,9 +367,12 @@ fn five_mcp_tools_payloads_roundtrip() {
         ledger_entries: vec![],
         index_hints: vec![],
         retired_warnings: vec![],
+        repo_map: None,
     };
+    let docs_wire = serde_json::to_string(&docs_res).unwrap();
+    assert!(!docs_wire.contains("\"repo_map\""));
     assert_eq!(
-        serde_json::from_str::<DocsResult>(&serde_json::to_string(&docs_res).unwrap()).unwrap(),
+        serde_json::from_str::<DocsResult>(&docs_wire).unwrap(),
         docs_res
     );
 
@@ -668,4 +678,239 @@ fn socket_path_precedence_matches_spec() {
         Some(PathBuf::from("/home/u/.local/state/aira/intel.sock"))
     );
     assert_eq!(resolve_socket_path_from(None, None, None, None), None);
+}
+
+#[test]
+fn v1_1_additive_wire_contracts_roundtrip() {
+    assert_eq!(MAX_INSPECT_BATCH, 16);
+
+    // New ToolName variants and repo-scope rules
+    assert_eq!(ToolName::Embed.as_str(), "embed");
+    assert_eq!(ToolName::Metrics.as_str(), "metrics");
+    assert_eq!(ToolName::Doctor.as_str(), "doctor");
+    assert!(ToolName::Embed.requires_repo_scope());
+    assert!(!ToolName::Metrics.requires_repo_scope());
+    assert!(!ToolName::Doctor.requires_repo_scope());
+    for (tool, wire) in [
+        (ToolName::Embed, "\"embed\""),
+        (ToolName::Metrics, "\"metrics\""),
+        (ToolName::Doctor, "\"doctor\""),
+    ] {
+        assert_eq!(serde_json::to_string(&tool).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<ToolName>(wire).unwrap(), tool);
+    }
+
+    // Batch InspectParams without `target` field (v1.1) and legacy single `target` (v1)
+    let batch_params: InspectParams = serde_json::from_value(json!({
+        "targets": ["src/a.rs", "src/b.rs"],
+        "operation": "outline"
+    }))
+    .expect("batch InspectParams");
+    assert!(batch_params.target.is_empty());
+    assert_eq!(batch_params.targets, vec!["src/a.rs", "src/b.rs"]);
+    assert_eq!(batch_params.operation, InspectOperation::Outline);
+
+    let legacy_params: InspectParams = serde_json::from_value(json!({
+        "target": "src/a.rs"
+    }))
+    .expect("legacy single InspectParams");
+    assert_eq!(legacy_params.target, "src/a.rs");
+    assert!(legacy_params.targets.is_empty());
+    assert!(!serde_json::to_string(&legacy_params)
+        .unwrap()
+        .contains("\"targets\""));
+
+    // InspectResult with batch items
+    let child_res = InspectResult {
+        target: "src/a.rs".into(),
+        operation: InspectOperation::Target,
+        resolved_path: Some("src/a.rs".into()),
+        symbols: vec![],
+        slices: vec![],
+        callers: CallerGroups::default(),
+        callees: vec![],
+        tests: vec![],
+        covers_ids: vec![],
+        verifies_ids: vec![],
+        test_command: None,
+        recent_commits: vec![],
+        warnings: vec![],
+        batch: vec![],
+    };
+    let batch_res = InspectResult {
+        target: String::new(),
+        operation: InspectOperation::Target,
+        resolved_path: None,
+        symbols: vec![],
+        slices: vec![],
+        callers: CallerGroups::default(),
+        callees: vec![],
+        tests: vec![],
+        covers_ids: vec![],
+        verifies_ids: vec![],
+        test_command: None,
+        recent_commits: vec![],
+        warnings: vec![],
+        batch: vec![
+            InspectBatchItem {
+                target: "src/a.rs".into(),
+                ok: true,
+                code: None,
+                message: None,
+                result: Some(Box::new(child_res)),
+            },
+            InspectBatchItem {
+                target: "src/missing.rs".into(),
+                ok: false,
+                code: Some(codes::E_NOT_FOUND.into()),
+                message: Some("not found".into()),
+                result: None,
+            },
+        ],
+    };
+    let batch_wire = serde_json::to_string(&batch_res).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InspectResult>(&batch_wire).unwrap(),
+        batch_res
+    );
+
+    // DocsOperation::Map + RepoMapResult
+    let map_params: DocsParams = serde_json::from_value(json!({
+        "operation": "map"
+    }))
+    .expect("docs map params");
+    assert_eq!(map_params.operation, DocsOperation::Map);
+
+    let map_res = DocsResult {
+        operation: DocsOperation::Map,
+        sections: vec![],
+        slices: vec![],
+        ledger_entries: vec![],
+        index_hints: vec![],
+        retired_warnings: vec![],
+        repo_map: Some(RepoMapResult {
+            files_total: 120,
+            symbols_total: 980,
+            edges_total: 2400,
+            doc_sections_total: 65,
+            units: vec![UnitCount {
+                kind: "crate".into(),
+                prefix: "crates/intel-proto".into(),
+                files: 12,
+                symbols: 110,
+            }],
+            languages: vec![LanguageCount {
+                language: "rust".into(),
+                files: 45,
+            }],
+            top_docs: vec![TopDocSummary {
+                path: "docs/MAP.md".into(),
+                weight: 120,
+                sections: 8,
+            }],
+            index_files: vec!["docs/README.md".into()],
+            plugins: vec!["edges".into()],
+            checkers: vec!["ruff".into()],
+            exclusions: ExclusionsSummary {
+                total_globs: 3,
+                notable: vec!["docs/retired/**".into()],
+            },
+            gpu: GpuMapSummary {
+                llm_configured: false,
+                embed_configured: true,
+                embeddings_count: 512,
+            },
+        }),
+    };
+    let map_wire = serde_json::to_string(&map_res).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DocsResult>(&map_wire).unwrap(),
+        map_res
+    );
+
+    // EmbedParams & EmbedResult
+    let default_embed: EmbedParams = serde_json::from_str("{}").expect("default EmbedParams");
+    assert_eq!(default_embed.scope, EmbedScope::Docs);
+    assert!(!default_embed.force);
+    assert!(default_embed.batch_size.is_none());
+
+    let embed_params: EmbedParams = serde_json::from_value(json!({
+        "scope": "all",
+        "force": true,
+        "batch_size": 32
+    }))
+    .expect("EmbedParams");
+    assert_eq!(embed_params.scope, EmbedScope::All);
+    assert_eq!(embed_params.scope.as_str(), "all");
+    let embed_res = EmbedResult {
+        scope: EmbedScope::All,
+        model: "qwen3-embedding-0.6b".into(),
+        chunks_embedded: 120,
+        chunks_skipped: 80,
+        chunks_deleted: 4,
+        total_embeddings: 200,
+        elapsed_ms: 420,
+    };
+    assert_eq!(
+        serde_json::from_str::<EmbedResult>(&serde_json::to_string(&embed_res).unwrap()).unwrap(),
+        embed_res
+    );
+
+    // MetricsParams & MetricsResult
+    let metrics_params: MetricsParams = serde_json::from_value(json!({
+        "since_hours": 168
+    }))
+    .expect("MetricsParams");
+    assert_eq!(metrics_params.since_hours, Some(168));
+    let metrics_res = MetricsResult {
+        since_hours: 168,
+        total_calls: 42,
+        by_tool: vec![MetricsToolSummary {
+            tool: "aira_inspect".into(),
+            calls: 42,
+            ok: 40,
+            partial: 0,
+            unevaluated: 1,
+            error: 1,
+            p50_ms: 12,
+            p95_ms: 48,
+            mean_tokens: 310.5,
+        }],
+        log_path: "/home/u/.local/state/aira/intel-metrics.jsonl".into(),
+    };
+    assert_eq!(
+        serde_json::from_str::<MetricsResult>(&serde_json::to_string(&metrics_res).unwrap())
+            .unwrap(),
+        metrics_res
+    );
+
+    // DoctorParams & DoctorResult
+    let _doctor_params: DoctorParams = serde_json::from_str("{}").expect("DoctorParams");
+    let doctor_res = DoctorResult {
+        daemon_pid: 1234,
+        version: "0.1.0".into(),
+        socket_path: "/run/user/1000/aira/intel.sock".into(),
+        checks: vec![DoctorCheck {
+            name: "daemon".into(),
+            status: "ok".into(),
+            detail: "responding".into(),
+        }],
+    };
+    assert_eq!(
+        serde_json::from_str::<DoctorResult>(&serde_json::to_string(&doctor_res).unwrap()).unwrap(),
+        doctor_res
+    );
+
+    // Public re-exports smoke check for ident, glob, vector modules
+    assert_eq!(
+        split_identifier_tokens("parseJSON2HTML"),
+        "parsejson2html parse json 2 html"
+    );
+    assert!(!expand_fts_or_query("ExitForCode error").is_empty());
+    assert!(glob_matches("services/*/**", "services/auth/main.py"));
+    let encoded = encode_f16_le(&[0.5, -1.0]);
+    let decoded = decode_f16_le(&encoded);
+    assert_eq!(decoded, vec![0.5, -1.0]);
+    assert_eq!(f16_to_f32(f32_to_f16(1.5)), 1.5);
+    assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
 }

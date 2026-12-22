@@ -12,6 +12,9 @@ use crate::domain::{
 // 1. aira_inspect
 // ---------------------------------------------------------------------------
 
+/// Maximum number of targets accepted in a single batch `aira_inspect` request.
+pub const MAX_INSPECT_BATCH: usize = 16;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectOperation {
@@ -21,9 +24,12 @@ pub enum InspectOperation {
     Outline,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectParams {
+    #[serde(default)]
     pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     #[serde(default)]
     pub operation: InspectOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +72,18 @@ pub struct TestCoverageItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectBatchItem {
+    pub target: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Box<InspectResult>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectResult {
     pub target: String,
     pub operation: InspectOperation,
@@ -91,6 +109,8 @@ pub struct InspectResult {
     pub recent_commits: Vec<CommitRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch: Vec<InspectBatchItem>,
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +125,7 @@ pub enum DocsOperation {
     Ledger,
     Search,
     IndexHint,
+    Map,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +166,69 @@ pub struct IndexHint {
     pub suggested_line: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitCount {
+    pub kind: String,
+    pub prefix: String,
+    pub files: usize,
+    pub symbols: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageCount {
+    pub language: String,
+    pub files: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopDocSummary {
+    pub path: String,
+    pub weight: u32,
+    pub sections: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionsSummary {
+    pub total_globs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notable: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuMapSummary {
+    pub llm_configured: bool,
+    pub embed_configured: bool,
+    pub embeddings_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoMapResult {
+    #[serde(default)]
+    pub files_total: usize,
+    #[serde(default)]
+    pub symbols_total: usize,
+    #[serde(default)]
+    pub edges_total: usize,
+    #[serde(default)]
+    pub doc_sections_total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<UnitCount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<LanguageCount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_docs: Vec<TopDocSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkers: Vec<String>,
+    #[serde(default)]
+    pub exclusions: ExclusionsSummary,
+    #[serde(default)]
+    pub gpu: GpuMapSummary,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocsResult {
     pub operation: DocsOperation,
@@ -158,6 +242,8 @@ pub struct DocsResult {
     pub index_hints: Vec<IndexHint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_map: Option<RepoMapResult>,
 }
 
 // ---------------------------------------------------------------------------

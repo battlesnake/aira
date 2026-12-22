@@ -449,6 +449,13 @@ impl IntelServer {
                     Err(e) => bad_params_response(&req.request_id, "aira_scout", e, start),
                 }
             }
+            ToolName::Embed | ToolName::Metrics | ToolName::Doctor => RpcResponse::error(
+                &req.request_id,
+                codes::E_INTEL_INTERNAL,
+                format!("tool {} is not yet implemented", req.tool.as_str()),
+                IndexState::missing(),
+                start.elapsed().as_millis() as u64,
+            ),
             ToolName::Ping | ToolName::Health => RpcResponse::error(
                 &req.request_id,
                 codes::E_INTEL_INTERNAL,

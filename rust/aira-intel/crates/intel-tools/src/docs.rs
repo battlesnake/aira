@@ -80,6 +80,7 @@ pub fn handle_docs(
             &mut budget,
             index_state,
         ),
+        DocsOperation::Map => Err(ToolError::Unimplemented("docs operation 'map'")),
     }
 }
 
@@ -172,6 +173,7 @@ fn handle_section(
             ledger_entries: Vec::new(),
             index_hints: Vec::new(),
             retired_warnings,
+            repo_map: None,
         },
         truncated,
         index_state,
@@ -325,6 +327,7 @@ fn handle_toc(
             ledger_entries: Vec::new(),
             index_hints: Vec::new(),
             retired_warnings,
+            repo_map: None,
         },
         truncated,
         index_state,
@@ -542,6 +545,7 @@ fn handle_ledger(
             ledger_entries: entries,
             index_hints: Vec::new(),
             retired_warnings,
+            repo_map: None,
         },
         truncated,
         index_state,
@@ -703,6 +707,7 @@ fn handle_search(
             ledger_entries: Vec::new(),
             index_hints: Vec::new(),
             retired_warnings,
+            repo_map: None,
         },
         truncated,
         index_state,
@@ -787,6 +792,7 @@ fn handle_index_hint(
             ledger_entries: Vec::new(),
             index_hints: hints,
             retired_warnings: Vec::new(),
+            repo_map: None,
         },
         truncated,
         index_state,

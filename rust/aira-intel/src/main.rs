@@ -536,6 +536,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
 
     let params = InspectParams {
         target: target.to_string(),
+        targets: Vec::new(),
         operation,
         names: parse_csv_opt(&parsed, "names"),
         include_slices: if parsed.has("include-slices") {

@@ -183,6 +183,7 @@ impl ToolBackend for MockBackend {
                 test_command: Some("pytest -q".to_string()),
                 recent_commits: Vec::new(),
                 warnings: Vec::new(),
+                batch: Vec::new(),
             },
             IndexState::ready("deadbeef", 1),
             false,
@@ -203,6 +204,7 @@ impl ToolBackend for MockBackend {
                 ledger_entries: Vec::new(),
                 index_hints: Vec::new(),
                 retired_warnings: Vec::new(),
+                repo_map: None,
             },
             IndexState::ready("deadbeef", 0),
             false,
@@ -474,6 +476,7 @@ fn tri_state_envelopes_and_exit_codes() {
         ToolName::AiraInspect,
         serde_json::to_value(InspectParams {
             target: "src/app.py".to_string(),
+            targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,

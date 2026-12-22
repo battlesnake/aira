@@ -64,6 +64,9 @@ pub enum ToolName {
     Ping,
     Sync,
     Index,
+    Embed,
+    Metrics,
+    Doctor,
 }
 
 impl ToolName {
@@ -78,12 +81,18 @@ impl ToolName {
             Self::Ping => "ping",
             Self::Sync => "sync",
             Self::Index => "index",
+            Self::Embed => "embed",
+            Self::Metrics => "metrics",
+            Self::Doctor => "doctor",
         }
     }
 
     /// Returns true if the tool requires `repo_common_dir` and `worktree_dir`.
     pub fn requires_repo_scope(&self) -> bool {
-        !matches!(self, Self::Health | Self::Ping)
+        !matches!(
+            self,
+            Self::Health | Self::Ping | Self::Metrics | Self::Doctor
+        )
     }
 }
 
@@ -357,4 +366,91 @@ pub struct IndexData {
     pub edges_indexed: usize,
     #[serde(default)]
     pub scip_edges_ingested: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedScope {
+    #[default]
+    Docs,
+    Code,
+    All,
+}
+
+impl EmbedScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Docs => "docs",
+            Self::Code => "code",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedParams {
+    #[serde(default)]
+    pub scope: EmbedScope,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedResult {
+    pub scope: EmbedScope,
+    pub model: String,
+    pub chunks_embedded: usize,
+    pub chunks_skipped: usize,
+    pub chunks_deleted: usize,
+    pub total_embeddings: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_hours: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricsToolSummary {
+    pub tool: String,
+    pub calls: u64,
+    pub ok: u64,
+    pub partial: u64,
+    pub unevaluated: u64,
+    pub error: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub mean_tokens: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricsResult {
+    pub since_hours: u64,
+    pub total_calls: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_tool: Vec<MetricsToolSummary>,
+    pub log_path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorParams {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorResult {
+    pub daemon_pid: u32,
+    pub version: String,
+    pub socket_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<DoctorCheck>,
 }

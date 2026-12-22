@@ -1,7 +1,7 @@
 # AIRA Code & Repo Intelligence Protocol v1 (`aira-intel-protocol-v1`)
 
-**Status:** Frozen (Wave 0 Contract)  
-**Protocol Version:** `1`  
+**Status:** Frozen (Wave 0 Contract + Additive v1.1 Extensions)  
+**Protocol Version:** `1` (additive v1.1 fields remain wire-compatible with v1 clients/servers)  
 **Scope:** Wire, configuration, MCP tool, repo-plugin, verifier, and shared domain contracts between `aira` (Go, `CGO_ENABLED=0`) and `aira-intel` (Rust, `rust/aira-intel/`).
 
 ---
@@ -128,9 +128,9 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 |---|---|---|---|
 | `protocol_version` | `uint32` | yes | Must be `1`. Mismatches return `status: "error"`, `code: "E_INTEL_PROTOCOL"`. |
 | `request_id` | `string` | yes | Echoed verbatim in `RpcResponse.request_id`. |
-| `repo_common_dir` | `string` | repo tools | Canonical path from `git rev-parse --git-common-dir`. May be empty for `health`/`ping`. |
-| `worktree_dir` | `string` | repo tools | Canonical path of the caller's git worktree (`--show-toplevel`). May be empty for `health`/`ping`. |
-| `tool` | `string` | yes | One of: `"aira_inspect"`, `"aira_docs"`, `"aira_impact"`, `"aira_diagnose"`, `"aira_scout"`, `"health"`, `"ping"`, `"sync"`, `"index"`. |
+| `repo_common_dir` | `string` | repo tools | Canonical path from `git rev-parse --git-common-dir`. May be empty for `health`/`ping`/`metrics`/`doctor`. |
+| `worktree_dir` | `string` | repo tools | Canonical path of the caller's git worktree (`--show-toplevel`). May be empty for `health`/`ping`/`metrics`/`doctor`. |
+| `tool` | `string` | yes | One of: `"aira_inspect"`, `"aira_docs"`, `"aira_impact"`, `"aira_diagnose"`, `"aira_scout"`, `"health"`, `"ping"`, `"sync"`, `"index"`, `"embed"`, `"metrics"`, `"doctor"`. |
 | `params` | `object` | yes | Tool-specific payload (`{}` if no parameters). |
 | `budget_tokens` | `uint32?` | no | Optional token cap override (defaults per tool, typically `500`, max `8192`). |
 
@@ -184,11 +184,14 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 | `E_INTEL_INTERNAL` | `error` | `false` | `4` | Internal daemon/store/I/O error. |
 | `E_INTEL_PLUGIN_FAILED` | `error` | `false` | `4` | Repo plugin exited non-zero, timed out, or emitted invalid JSON. |
 
-### 3.5 Daemon Lifecycle Tools (`health`, `ping`, `sync`, `index`)
+### 3.5 Daemon Lifecycle & Ops Tools (`health`, `ping`, `sync`, `index`, `embed`, `metrics`, `doctor`)
 - **`ping`**: `params: {}` -> `data: {"pong": true, "protocol_version": 1, "version": "<semver>"}`.
 - **`health`**: `params: {}` -> `data: {"version": "<semver>", "pid": <u32>, "uptime_ms": <u64>, "socket_path": "<path>", "gpu_configured": <bool>, "gpu_slots_total": <usize>, "gpu_slots_in_use": <usize>}`.
 - **`sync`**: `params: {"force": false}` -> updates base index to current HEAD (incremental by blob SHA) and returns `data: {"base_sha": "<sha>", "files_indexed": <usize>, "files_skipped": <usize>, "symbols_indexed": <usize>, "edges_indexed": <usize>}` plus updated `index_state`.
 - **`index`**: `params: {"force": false, "scip_path": "<optional path>"}` -> full rebuild or SCIP ingestion; returns same `IndexData` shape as `sync` plus `scip_edges_ingested: usize`.
+- **`embed`** *(v1.1, repo-scoped)*: `params: {"scope": "docs"|"code"|"all", "force": false, "batch_size": <usize?>}` (`scope` defaults to `"docs"`) -> incrementally embeds chunks into SQLite and returns `EmbedResult`: `{"scope": "docs", "model": "<name>", "chunks_embedded": <usize>, "chunks_skipped": <usize>, "chunks_deleted": <usize>, "total_embeddings": <usize>, "elapsed_ms": <u64>}`.
+- **`metrics`** *(v1.1, repo scope optional)*: `params: {"since_hours": <u64?>}` -> aggregates local RPC telemetry and returns `MetricsResult`: `{"since_hours": <u64>, "total_calls": <u64>, "by_tool": [{"tool", "calls", "ok", "partial", "unevaluated", "error", "p50_ms", "p95_ms", "mean_tokens"}], "log_path": "<path>"}`.
+- **`doctor`** *(v1.1, repo scope optional)*: `params: {}` -> inspects daemon, registered repos, indexes, and optional GPU sidecars, returning `DoctorResult`: `{"daemon_pid": <u32>, "version": "<semver>", "socket_path": "<path>", "checks": [{"name", "status", "detail"}]}`.
 
 ---
 
@@ -200,7 +203,8 @@ All five tools are exposed via `aira mcp` with `readOnlyHint: true`, `destructiv
 Inspects a file or symbol: outline, exact AST symbol body slices, grouped callers/callees, covering tests/helpers, traceability IDs, local test command, and recent commits.
 
 - **Params (`InspectParams`):**
-  - `target: string` (required — relative/absolute file path or symbol name)
+  - `target?: string` (relative/absolute file path or symbol name; required unless `targets` is non-empty)
+  - `targets?: string[]` *(v1.1)* (batch multi-target inspect, capped at `MAX_INSPECT_BATCH = 16`; single-target requests remain 100% backwards-compatible)
   - `operation: "target" | "symbol" | "outline"` (required on MCP; defaults to `"target"` on CLI/RPC if omitted)
   - `names?: string[]` (symbol names to fetch for `operation: "symbol"`)
   - `include_slices?: bool` (include source slices; default `false` for `target`/`outline`, `true` for `symbol`)
@@ -217,12 +221,13 @@ Inspects a file or symbol: outline, exact AST symbol body slices, grouped caller
   - `test_command?: string`
   - `recent_commits: CommitRecord[]` (up to 3)
   - `warnings: string[]`
+  - `batch?: InspectBatchItem[]` *(v1.1, omitted when empty)* (`{target, ok, code?, message?, result?}`)
 
 ### 4.2 `aira_docs`
-Deterministic Markdown section/ToC reader, `entry-v1` ledger lookup, weighted doc search, and index insertion hints.
+Deterministic Markdown section/ToC reader, `entry-v1` ledger lookup, weighted doc search, index insertion hints, and compact structural repo map.
 
 - **Params (`DocsParams`):**
-  - `operation: "section" | "toc" | "ledger" | "search" | "index_hint"` (required)
+  - `operation: "section" | "toc" | "ledger" | "search" | "index_hint" | "map"` (required; `"map"` is additive v1.1)
   - `path?: string` (required for `section`, `toc`; optional for `index_hint`)
   - `section?: string` (`§N.M`, `#slug`, or heading substring; used by `section`)
   - `ids?: string[]` (entry IDs, e.g. `["VR-207"]`; used by `ledger`)
@@ -236,6 +241,7 @@ Deterministic Markdown section/ToC reader, `entry-v1` ledger lookup, weighted do
   - `ledger_entries: LedgerDetail[]` (`record: LedgerRecord`, `recent_commits: CommitRecord[]` up to 5, `covers_sites: CitationSite[]`, `verifies_sites: CitationSite[]`, `class_schema?: LedgerClassSchema`)
   - `index_hints: {index_file: string, suggested_section: string, insert_after_line: u32, suggested_line: string}[]`
   - `retired_warnings: string[]`
+  - `repo_map?: RepoMapResult` *(v1.1, omitted when null)* (`files_total`, `symbols_total`, `edges_total`, `doc_sections_total`, `units: UnitCount[]`, `languages: LanguageCount[]`, `top_docs: TopDocSummary[]`, `index_files: string[]`, `plugins: string[]`, `checkers: string[]`, `exclusions: {total_globs, notable}`, `gpu: {llm_configured, embed_configured, embeddings_count}`)
 
 ### 4.3 `aira_impact`
 Blast-radius preflight, merge-base differential checker findings, worktree/PR snapshot, and structured TOML/JSON/JSONL queries.

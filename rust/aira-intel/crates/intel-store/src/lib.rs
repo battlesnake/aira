@@ -54,6 +54,19 @@ impl WorktreeScope {
     }
 }
 
+/// Aggregated structural repository statistics used by `aira_docs --op map`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoMapStats {
+    pub files_total: usize,
+    pub symbols_total: usize,
+    pub edges_total: usize,
+    pub doc_sections_total: usize,
+    pub embeddings_total: usize,
+    pub languages: Vec<(String, usize)>,
+    pub file_symbol_counts: Vec<(String, usize)>,
+    pub doc_section_counts: Vec<(String, usize)>,
+}
+
 /// Read-only query surface consumed by `intel-tools`, `intel-log`, `intel-verify`,
 /// and `intel-scout`. Implementations must apply the caller worktree's live overlay
 /// synchronously before returning rows.
@@ -110,6 +123,21 @@ pub trait IndexStore: Send + Sync {
         start_line: u32,
         end_line: u32,
     ) -> Result<SourceSlice, StoreError>;
+
+    /// Finds matching file paths for a natural-language or path query.
+    fn find_files(
+        &self,
+        _scope: &WorktreeScope,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns aggregated file, symbol, edge, doc, and embedding counts for `docs --op map`.
+    fn repo_map_stats(&self, _scope: &WorktreeScope) -> Result<RepoMapStats, StoreError> {
+        Ok(RepoMapStats::default())
+    }
 }
 
 /// Write/sync surface for building and refreshing the shared base index.
