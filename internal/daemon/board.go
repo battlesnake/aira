@@ -61,9 +61,7 @@ func (s *Server) boardStore() (domain.BoardStore, bool) {
 		return s.BoardStore, true
 	}
 	if s.db != nil {
-		if bs, ok := any(s.db).(domain.BoardStore); ok {
-			return bs, true
-		}
+		return s.db, true
 	}
 	return nil, false
 }
@@ -449,37 +447,10 @@ func decodeBoardArgs(args map[string]any, target any) error {
 	return nil
 }
 
-// boardExitForCode maps a stable error code to its process exit bucket.
-// Once internal/codes/codes.go catalogues E_MSG_* and U_MSG_WAIT_TIMEOUT,
-// codes.ExitCodes is consulted first; the explicit fallback keeps Wave 1
-// tests aligned with docs/specs/aira-board-protocol-v1.md §5.
+// boardExitForCode maps a stable error code to its process exit bucket via the
+// authoritative codes.ExitForCode catalogue.
 func boardExitForCode(code string) int {
-	if exit, ok := codes.ExitCodes[code]; ok {
-		return exit
-	}
-	switch code {
-	case domain.CodeMsgIdempotencyConflict,
-		domain.CodeMsgTransitionInvalid,
-		domain.CodeMsgReceiptConflict,
-		domain.CodeMsgClosed,
-		domain.CodeMsgExpired,
-		domain.CodeMsgRedacted,
-		domain.CodeMsgCursorRegression:
-		return 1
-	case domain.CodeMsgInvalid,
-		domain.CodeMsgNotFound,
-		domain.CodeMsgTooLarge,
-		domain.CodeMsgAgentRequired,
-		domain.CodeMsgSelfReceipt,
-		domain.CodeMsgNotRecipient,
-		domain.CodeMsgReasonRequired,
-		domain.CodeMsgCursorAhead:
-		return 2
-	case domain.CodeMsgWaitTimeout:
-		return 3
-	default:
-		return codes.ExitForCode(code)
-	}
+	return codes.ExitForCode(code)
 }
 
 func boardErrorResponse(code, message string) core.Response {

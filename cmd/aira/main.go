@@ -1012,6 +1012,15 @@ func parseInstallDescriptorArgs(argv []string) ([]string, map[string]string, err
 			if hasValue {
 				options[name] = value
 			}
+		case "board-hooks":
+			if !hasValue {
+				options[name] = "true"
+			} else {
+				if err := validateInstallBoardHooksArg(value); err != nil {
+					return nil, nil, err
+				}
+				options[name] = value
+			}
 		case "memory-max", "memory-high", "watchdog", "watchdog-interval", "slice-ceiling", "cpu-slots-per-core", "pin-charge", "pin-charge-factor", "small-lane", "small-lane-job-max", "register-project":
 			if !hasValue {
 				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
@@ -1029,6 +1038,23 @@ func parseInstallDescriptorArgs(argv []string) ([]string, map[string]string, err
 		}
 	}
 	return nil, options, nil
+}
+
+func validateInstallBoardHooksArg(value string) error {
+	if value == "" {
+		return fmt.Errorf("E_INSTALL_ARGUMENT_INVALID: option --board-hooks takes no value, =all, =off, or a comma-separated list of claude,agy,codex,opencode")
+	}
+	if value == "all" || value == "off" {
+		return nil
+	}
+	for _, part := range strings.Split(value, ",") {
+		switch strings.TrimSpace(part) {
+		case "claude", "agy", "codex", "opencode":
+		default:
+			return fmt.Errorf("E_INSTALL_ARGUMENT_INVALID: option --board-hooks=%q contains invalid harness %q; expected all, off, or claude,agy,codex,opencode", value, part)
+		}
+	}
+	return nil
 }
 
 // summaryFileAbsolutePath makes a --summary-file path absolute WITHOUT

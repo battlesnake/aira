@@ -88,7 +88,7 @@ type Server struct {
 	// handler. It is set before Serve starts and is primarily a test seam.
 	OnRequest func(WorktreeScope, core.Request)
 	// BoardStore serves projectless `msg-*` global messageboard verbs. When nil
-	// in Serve, it is wired from s.db if *store.DB implements domain.BoardStore.
+	// in Serve, it is wired directly from s.db.
 	BoardStore domain.BoardStore
 
 	mu     sync.Mutex
@@ -535,9 +535,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	}
 	s.db = db
 	if s.BoardStore == nil {
-		if bs, ok := any(s.db).(domain.BoardStore); ok {
-			s.BoardStore = bs
-		}
+		s.BoardStore = s.db
 	}
 	defer func() {
 		if retainInstance {
