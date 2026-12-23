@@ -209,7 +209,7 @@ func (s *Server) readVRAMSnapshot() *vramSnapshot {
 		return nil
 	}
 	total, free, ok, launched := s.readNvidiaSmiGated()
-	if !launched && prev != nil {
+	if !launched {
 		return nil
 	}
 	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}

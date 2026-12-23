@@ -157,6 +157,9 @@ func TestHungNvidiaSmiNeverStacks(t *testing.T) {
 	if call == nil {
 		t.Fatal("the hung launch is not tracked")
 	}
+	if _, _, _, launched := s.readNvidiaSmiGated(); launched {
+		t.Fatal("a read right after the timeout waited on the hung launch again")
+	}
 	clock.advance(11 * time.Minute)
 	s.vramSampleOnce()
 	if got := launches.Load(); got != 1 {
