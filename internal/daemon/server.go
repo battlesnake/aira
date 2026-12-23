@@ -22,6 +22,7 @@ import (
 	"aira/internal/buildid"
 	"aira/internal/codes"
 	"aira/internal/core"
+	"aira/internal/domain"
 	"aira/internal/runner"
 	"aira/internal/store"
 
@@ -86,6 +87,9 @@ type Server struct {
 	// OnRequest observes accepted routed requests without replacing the normal
 	// handler. It is set before Serve starts and is primarily a test seam.
 	OnRequest func(WorktreeScope, core.Request)
+	// BoardStore serves projectless `msg-*` global messageboard verbs. When nil
+	// in Serve, it is wired directly from s.db.
+	BoardStore domain.BoardStore
 
 	mu     sync.Mutex
 	db     *store.DB
@@ -115,6 +119,8 @@ type Server struct {
 	stopping           chan struct{}
 	watchSlots         chan struct{}
 	watchPollInterval  time.Duration
+	boardNotifier      boardNotifier
+	msgWaitSlots       chan struct{}
 	admitSlots         chan struct{}
 	admitPollInterval  time.Duration
 	admitFreezeMaxHold time.Duration
@@ -327,7 +333,8 @@ func NewServer(paths Paths) *Server {
 		Paths: paths, DrainTimeout: 10 * time.Second, scopes: map[string]*scopeEntry{}, ejecting: map[string]struct{}{}, coveredWorktrees: map[string]struct{}{}, discoveryFailed: map[string]struct{}{},
 		projectUses: map[string]int{},
 		watchSlots:  make(chan struct{}, watchMaxConcurrent), watchPollInterval: defaultWatchPollInterval,
-		admitSlots: make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
+		msgWaitSlots: make(chan struct{}, domain.MaxMsgWaitSlots),
+		admitSlots:   make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
 		admitFreezeMaxHold:           defaultAdmitFreezeMaxHold,
 		restartFreeze:                defaultRestartFreeze,
 		admitSliceHeadroomBase:       admitSliceHeadroomBaseDefault,
@@ -527,6 +534,9 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		return err
 	}
 	s.db = db
+	if s.BoardStore == nil {
+		s.BoardStore = s.db
+	}
 	defer func() {
 		if retainInstance {
 			return
@@ -1076,6 +1086,25 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		// touch this connection again.
 		wrote = true
 		s.workerAdmitConnection(conn, request.Request.Args)
+		return
+	}
+	if isBoardVerb(verb) {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		if boardVerbNeedsPeerCancel(verb, request.Request.Args) {
+			connCtx, cancelConn := context.WithCancel(ctx)
+			go func() {
+				var one [1]byte
+				_, _ = conn.Read(one[:])
+				cancelConn()
+			}()
+			response := s.handleBoardRequest(connCtx, verb, request.Request.Args)
+			cancelConn()
+			wrote = s.reply(conn, responseFrame(response))
+			return
+		}
+		wrote = s.reply(conn, responseFrame(s.handleBoardRequest(ctx, verb, request.Request.Args)))
 		return
 	}
 	if scope.ProjectID != "" {

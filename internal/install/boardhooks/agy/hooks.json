@@ -1,0 +1,11 @@
+{
+  "aira-board-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "@@AIRA_COMMAND@@",
+        "timeout": 5
+      }
+    ]
+  }
+}

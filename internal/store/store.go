@@ -138,6 +138,10 @@ type DB struct {
 	confineMu     sync.Mutex
 	confineDB     *sql.DB
 	confineReadDB *sql.DB
+
+	boardMu        sync.RWMutex
+	boardNow       func() time.Time
+	boardRetention *BoardRetentionConfig
 }
 
 // ConfineDBPath returns the path to the dedicated confine.db owned by db.
@@ -899,7 +903,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 }
 
 const (
-	stateSchemaVersion   = 2
+	stateSchemaVersion   = 3
 	confineSchemaVersion = 1
 )
 
@@ -908,6 +912,9 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return translateDBError(err)
 	}
+	if version > stateSchemaVersion {
+		return fmt.Errorf("E_SCHEMA_INVALID: state database schema version %d is newer than supported version %d", version, stateSchemaVersion)
+	}
 	if version == stateSchemaVersion {
 		return nil
 	}
@@ -915,19 +922,29 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 		if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 			return err
 		}
+		if version > stateSchemaVersion {
+			return fmt.Errorf("E_SCHEMA_INVALID: state database schema version %d is newer than supported version %d", version, stateSchemaVersion)
+		}
 		if version == stateSchemaVersion {
 			return nil
 		}
-		for _, statement := range stateSchemaDDL() {
-			if _, err := conn.ExecContext(ctx, statement); err != nil {
+		if version < 2 {
+			for _, statement := range stateSchemaDDL() {
+				if _, err := conn.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+			}
+			if err := migrateLegacyProjectCounters(ctx, conn); err != nil {
+				return err
+			}
+			if err := migrateLegacyConfineTables(ctx, conn, ownerDB); err != nil {
 				return err
 			}
 		}
-		if err := migrateLegacyProjectCounters(ctx, conn); err != nil {
-			return err
-		}
-		if err := migrateLegacyConfineTables(ctx, conn, ownerDB); err != nil {
-			return err
+		if version < 3 {
+			if err := migrateBoardV3(ctx, conn); err != nil {
+				return err
+			}
 		}
 		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, stateSchemaVersion))
 		return err
@@ -3123,7 +3140,17 @@ func (s *Store) withImmediate(ctx context.Context, fn func(*sql.Conn) error) err
 	if s.beforeCommit != nil {
 		s.beforeCommit()
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	// Check cancellation BEFORE entering COMMIT so an expired caller rolls back
+	// cleanly; once COMMIT starts, run it with context.Background() so SQLite
+	// never commits a transaction while returning a spurious DeadlineExceeded.
+	if err := ctx.Err(); err != nil {
+		if rollbackErr := rollbackConn(conn); rollbackErr != nil {
+			discardConn(conn)
+			return translateDBError(fmt.Errorf("%w; rollback failed: %v", err, rollbackErr))
+		}
+		return translateDBError(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		if rollbackErr := rollbackConn(conn); rollbackErr != nil {
 			discardConn(conn)
 			return translateDBError(fmt.Errorf("%w; rollback failed: %v", err, rollbackErr))

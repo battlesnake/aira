@@ -34,7 +34,7 @@ var mcpServerInstructions = "AIRA rules for every agent here:\n\n" +
 	"3. Read `confine:` stderr lines: `terminated-by=" + runner.ConfineTerminatedOOM + "` is a memory kill, not a test result; do what its advisory line says (re-run, raise your pin, or `aira confine --budget`). By default omit `--memory-reserve`; leave `--priority` unset.\n" +
 	"4. Schema-1 project: start only tickets `aira ready` reports `ready:true`; backlog with `aira create <title> --hold`; clear a hold only on the owner's word. Schema 2: no readiness claim; follow project rules.\n" +
 	"5. `unevaluated` (not established) is not a pass, not zero.\n\n" +
-	"More: `aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
+	"`aira skill guide <topic>`. Topics: " + strings.Join(core.GuideTopicNames(), ", ") + "."
 
 type mcpProvider func(context.Context, core.Request) (*core.Core, func(), error)
 
@@ -74,6 +74,8 @@ type mcpToolBinding struct {
 	// intelHandler handles the 5 read-only code/repo intelligence tools routed
 	// to the companion `aira-intel` Unix-socket daemon.
 	intelHandler intelMCPHandler
+	// msgHandler handles the single folded projectless `aira_msg` board tool.
+	msgHandler msgMCPHandler
 }
 
 type mcpOperation struct {
@@ -140,6 +142,7 @@ func newMCPServer(provider mcpProvider) *mcpServer {
 		server.byName[name] = binding
 	}
 	registerIntelMCPTools(server)
+	registerMsgMCPTool(server)
 	server.toolsJSON, _ = json.Marshal(map[string]any{"tools": server.tools})
 	return server
 }
@@ -412,6 +415,8 @@ type preparedMCPCall struct {
 	scopeDir     string
 	intelHandler intelMCPHandler
 	intelArgs    map[string]json.RawMessage
+	msgHandler   msgMCPHandler
+	msgArgs      map[string]json.RawMessage
 }
 
 func isToolsCallLine(line []byte) bool {
@@ -434,7 +439,28 @@ func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool)
 		return preparedMCPCall{}, false
 	}
 	binding, ok := s.byName[params.Name]
-	if !ok || !binding.tool.Annotations.ReadOnlyHint {
+	if !ok {
+		return preparedMCPCall{}, false
+	}
+	if binding.msgHandler != nil {
+		if !isReadOnlyMsgMCPCall(params.Arguments) {
+			return preparedMCPCall{}, false
+		}
+		schema, ok := binding.tool.InputSchema.(mcpInputSchema)
+		if !ok {
+			return preparedMCPCall{}, false
+		}
+		if err := validateMsgMCPArguments(schema, params.Arguments); err != nil {
+			return preparedMCPCall{}, false
+		}
+		return preparedMCPCall{
+			id:         requestID(request.ID),
+			respond:    hasRequestID(request.ID),
+			msgHandler: binding.msgHandler,
+			msgArgs:    params.Arguments,
+		}, true
+	}
+	if !binding.tool.Annotations.ReadOnlyHint {
 		return preparedMCPCall{}, false
 	}
 	if binding.intelHandler != nil {
@@ -466,6 +492,46 @@ func (s *mcpServer) tryPrepareAsyncReadCall(line []byte) (preparedMCPCall, bool)
 	}, true
 }
 
+func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
+	rawOp, ok := values["operation"]
+	if !ok {
+		return false
+	}
+	var op string
+	if err := json.Unmarshal(rawOp, &op); err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "ls", "show":
+		return true
+	case "poll":
+		// Match internal/store/board.go's exact read-only predicate:
+		// never async if commit_seq or auto_commit is requested; async if
+		// peek=true OR any scoped view (since, receipts_for, or ad-hoc filters).
+		if commitSeq, err := decodeOptInt64(values, "commit_seq"); err != nil || commitSeq != nil {
+			return false
+		}
+		if autoCommit, err := decodeOptBool(values, "auto_commit"); err != nil || (autoCommit != nil && *autoCommit) {
+			return false
+		}
+		if peek, err := decodeOptBool(values, "peek"); err == nil && peek != nil && *peek {
+			return true
+		}
+		if since, err := decodeOptInt64(values, "since"); err == nil && since != nil {
+			return true
+		}
+		if rf, err := decodeOptString(values, "receipts_for"); err == nil && strings.TrimSpace(rf) != "" {
+			return true
+		}
+		if _, hasFilters, err := decodeMCPFilters(values); err == nil && hasFilters {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCall) mcpResponse {
 	if call.intelHandler != nil {
 		resp, err := call.intelHandler(ctx, call.intelArgs, call.scopeDir)
@@ -473,6 +539,27 @@ func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCal
 			return protocolResponse(call.id, -32602, err.Error(), stableArgumentData(err.Error()))
 		}
 		return intelMCPResponse(call.id, resp)
+	}
+	if call.msgHandler != nil {
+		dispatchFn := func(reqCtx context.Context, req core.Request) core.Response {
+			if s.dispatch != nil {
+				return s.dispatch(reqCtx, req, "")
+			}
+			dispatcher, closeFn, err := s.provider(reqCtx, req)
+			if err != nil {
+				code := store.ErrorCode(err)
+				return core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
+			}
+			if closeFn != nil {
+				defer closeFn()
+			}
+			return dispatcher.Do(reqCtx, req)
+		}
+		resp, err := call.msgHandler(ctx, call.msgArgs, dispatchFn)
+		if err != nil {
+			return protocolResponse(call.id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		return toolResponse(call.id, resp)
 	}
 	if s.dispatch != nil {
 		return toolResponse(call.id, s.dispatch(ctx, call.request, call.scopeDir))
@@ -562,6 +649,34 @@ func (s *mcpServer) call(ctx context.Context, id any, raw json.RawMessage) mcpRe
 			intelHandler: binding.intelHandler,
 			intelArgs:    params.Arguments,
 		})
+	}
+	if binding.msgHandler != nil {
+		schema, ok := binding.tool.InputSchema.(mcpInputSchema)
+		if !ok {
+			return protocolResponse(id, -32602, "invalid tool schema", stableArgumentData("invalid tool schema"))
+		}
+		if err := validateMsgMCPArguments(schema, params.Arguments); err != nil {
+			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		dispatchFn := func(reqCtx context.Context, req core.Request) core.Response {
+			if s.dispatch != nil {
+				return s.dispatch(reqCtx, req, "")
+			}
+			dispatcher, closeFn, err := s.provider(reqCtx, req)
+			if err != nil {
+				code := store.ErrorCode(err)
+				return core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
+			}
+			if closeFn != nil {
+				defer closeFn()
+			}
+			return dispatcher.Do(reqCtx, req)
+		}
+		resp, err := binding.msgHandler(ctx, params.Arguments, dispatchFn)
+		if err != nil {
+			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
+		}
+		return toolResponse(id, resp)
 	}
 	request, scopeDir, err := decodeMCPRequest(binding, params.Arguments)
 	if err != nil {
