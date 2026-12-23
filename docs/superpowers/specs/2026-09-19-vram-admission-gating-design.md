@@ -132,7 +132,7 @@ Rules (owner):
 2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running). The backoff is kept in `nvidia-smi-backoff` beside `state.db`, so a daemon restart does not clear it. A damaged record counts as a full backoff, and a launch that cannot be recorded is not made.
 3. A daemon runs at most one `nvidia-smi` at a time. Concurrent readers share it, and a hung one is never waited on for more than 5 s.
 
-These rules only decide launches. Admission is unchanged (a sysmon reading at most 6 s old, any snapshot at most 10 s): letting a 5-minute-old reading admit work was built and dropped in review, because a lease released, or re-declared late after a restart, inside that window could over-book the GPU. So while sysmon is stalled or a backoff runs, `--vram` jobs are refused or held as `vram-unavailable`.
+These rules only decide launches. Admission is unchanged (a sysmon reading at most 6 s old, any snapshot at most 10 s), except that a lease granted as the reading expires is now booked in full until the next one, like a re-declared lease: letting a 5-minute-old reading admit work was built and dropped in review, because a lease released, or re-declared late after a restart, inside that window could over-book the GPU. So while sysmon is stalled or a backoff runs, `--vram` jobs are refused or held as `vram-unavailable`.
 
 Accepted gaps: a restart forgets a sysmon reading whose file has since gone (sysmon is then not available), and a daemon that dies during a hang longer than 10 minutes can be followed by one that launches beside it.
 

@@ -316,6 +316,34 @@ func TestRacingReadersStartOneNvidiaSmi(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-406 — a lease granted just as the reading expires keeps its memory
+// booked past the ramp window until a later reading shows it in use.
+func TestGrantWithExpiredReadingKeepsVRAMBooked(t *testing.T) {
+	const G = vramTestGiB
+	s, clock, _ := newSmiGateServer(t)
+	lease := &admitWaiter{seq: 1, vram: 8 * G, state: admitGranted, accounted: true, grantedAt: clock.now()}
+	queue := &sliceQueue{path: "/slice", server: s}
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	s.vramSnap.Store(&vramSnapshot{})
+	s.recordVRAMGrantFloorLocked(queue, lease, clock.now())
+	queue.waiters = []*admitWaiter{lease}
+	ramp := func(free int64) int64 {
+		s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: free, evaluated: true, sampledAt: clock.now()})
+		_, _, _, vramRamp := s.effectiveRampLocked(queue, clock.now(), 0)
+		return vramRamp
+	}
+	clock.advance(vramRampWindow + time.Second)
+	for range 2 {
+		if got := ramp(14 * G); got != 8*G {
+			t.Fatalf("ramp = %d with nothing allocated yet, want the full 8G", got)
+		}
+	}
+	if got := ramp(6 * G); got != 0 {
+		t.Fatalf("ramp = %d once the 8G is in use, want 0", got)
+	}
+}
+
 // verifies: AIRA-406 — a reader that finds a launch in progress takes its result.
 func TestReaderJoinsRunningNvidiaSmi(t *testing.T) {
 	const G = vramTestGiB

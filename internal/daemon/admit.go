@@ -2788,9 +2788,6 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 			waiter := newEstablishedWaiter(queue.seq, reserve, request.cpu, basis, request, now)
 			if waiter.vram > 0 {
 				s.recordVRAMGrantFloorLocked(queue, waiter, now)
-				if !waiter.vramGrantSet {
-					waiter.vramConservative = true
-				}
 			}
 			anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 			queue.waiters = append(queue.waiters, waiter)
@@ -3201,7 +3198,11 @@ func (s *Server) recordVRAMGrantFloorLocked(queue *sliceQueue, waiter *admitWait
 		_, _, _, priorVRAMRamp := s.effectiveRampLocked(queue, now, 0)
 		waiter.vramGrantSet = true
 		waiter.vramGrantFloor = addClamp(subtractFloor(snap.total, snap.free), priorVRAMRamp)
+		return
 	}
+	// The reading expired after the fit check (AIRA-406). Book the lease in full until
+	// the next reading gives it a floor, as for a re-declared one.
+	waiter.vramConservative = true
 }
 
 func (s *Server) reAnchorBooking(existing *admitWaiter, reserve int64) int64 {
