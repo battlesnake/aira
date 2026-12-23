@@ -13,7 +13,9 @@ import (
 const (
 	sysmonSchemaVersion = 1
 	sysmonEnvOutputFile = "SYSMON_FILE"
+	sysmonEnvMaxAge     = "AIRA_SYSMON_MAX_AGE"
 	sysmonMaxFutureSkew = 2 * time.Second
+	defaultSysmonMaxAge = 6 * time.Second
 )
 
 type sysmonSnapshot struct {
@@ -36,6 +38,19 @@ type sysmonGPUDevice struct {
 	MemTotalBytes uint64 `json:"mem_total_bytes"`
 	MemFreeBytes  uint64 `json:"mem_free_bytes"`
 	MemUsedBytes  uint64 `json:"mem_used_bytes"`
+}
+
+func sysmonMaxAgeFromEnv(capDur time.Duration) time.Duration {
+	maxAge := defaultSysmonMaxAge
+	if raw := strings.TrimSpace(os.Getenv(sysmonEnvMaxAge)); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+			maxAge = parsed
+		}
+	}
+	if capDur > 0 && maxAge > capDur {
+		maxAge = capDur
+	}
+	return maxAge
 }
 
 func sysmonCandidatePaths() []string {
@@ -135,4 +150,23 @@ func readSysmonVRAMFromPaths(paths []string, now time.Time, maxAge time.Duration
 		return 0, 0, time.Time{}, false
 	}
 	return bestTotal, bestFree, bestSampledAt, true
+}
+
+func readSysmonVRAM(now time.Time, maxAge time.Duration) (total, free int64, sampledAt time.Time, ok bool) {
+	return readSysmonVRAMFromPaths(sysmonCandidatePaths(), now, maxAge)
+}
+
+// newestSysmonReading is the latest GPU collection time in paths within maxAge. It
+// only decides whether nvidia-smi may be launched, never what is admitted.
+func newestSysmonReading(paths []string, now time.Time, maxAge time.Duration) (newest time.Time) {
+	for _, p := range paths {
+		snap, valid := parseSysmonVRAMFile(p)
+		if !valid {
+			continue
+		}
+		if _, _, at, ok := extractFreshSysmonVRAM(snap, now, maxAge); ok && at.After(newest) {
+			newest = at
+		}
+	}
+	return newest
 }

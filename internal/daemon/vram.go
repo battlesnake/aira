@@ -65,6 +65,14 @@ type nvidiaSmiGate struct {
 	loaded       bool
 }
 
+func (g *nvidiaSmiGate) noteSysmon(at time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if at.After(g.sysmonAt) {
+		g.sysmonAt = at
+	}
+}
+
 func (g *nvidiaSmiGate) loadLocked(now time.Time) {
 	if g.loaded {
 		return
@@ -74,30 +82,28 @@ func (g *nvidiaSmiGate) loadLocked(now time.Time) {
 		return
 	}
 	raw, err := os.ReadFile(g.backoffPath)
-	if err != nil {
+	if os.IsNotExist(err) {
 		return
 	}
-	until, err := time.Parse(time.RFC3339Nano, string(raw))
-	if err == nil && !until.After(now.Add(nvidiaSmiBackoff)) {
-		g.blockedUntil = until
+	// An unreadable, torn or far-future record still means a launch went wrong.
+	limit := now.Add(nvidiaSmiBackoff)
+	until, parseErr := time.Parse(time.RFC3339Nano, string(raw))
+	if err != nil || parseErr != nil || until.After(limit) {
+		until = limit
 	}
+	g.blockedUntil = until
 }
 
-// saveLocked is best effort: without the file the backoff still holds in memory.
-func (g *nvidiaSmiGate) saveLocked(until time.Time) {
+func (g *nvidiaSmiGate) saveLocked(until time.Time) error {
 	if g.backoffPath == "" {
-		return
+		return nil
 	}
-	if until.IsZero() {
-		_ = os.Remove(g.backoffPath)
-		return
-	}
-	_ = os.WriteFile(g.backoffPath, []byte(until.Format(time.RFC3339Nano)), 0o600)
+	return os.WriteFile(g.backoffPath, []byte(until.Format(time.RFC3339Nano)), 0o600)
 }
 
 func (g *nvidiaSmiGate) blockLocked(now time.Time) {
 	g.blockedUntil = now.Add(nvidiaSmiBackoff)
-	g.saveLocked(g.blockedUntil)
+	_ = g.saveLocked(g.blockedUntil) // the pre-launch record stands if this fails
 }
 
 // vramAdmitAvailable computes signed VRAM availability without double-counting
@@ -182,9 +188,12 @@ func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
 	}
 	call := gate.call
 	if call == nil {
+		if gate.saveLocked(now.Add(nvidiaSmiBackoff)) != nil {
+			gate.mu.Unlock()
+			return 0, 0, false, false // a launch that cannot be recorded is not made
+		}
 		call = &nvidiaSmiCall{done: make(chan struct{})}
 		gate.call = call
-		gate.saveLocked(now.Add(nvidiaSmiBackoff))
 		read := s.vramNvidiaSmiReader
 		if read == nil {
 			read = readNvidiaSmiVRAM
@@ -197,8 +206,8 @@ func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
 			call.total, call.free, call.ok = t, f, good
 			if !good || ended.Sub(started) > nvidiaSmiSlow {
 				gate.blockLocked(ended)
-			} else {
-				gate.saveLocked(time.Time{})
+			} else if gate.backoffPath != "" {
+				_ = os.Remove(gate.backoffPath)
 			}
 			gate.call = nil
 			gate.mu.Unlock()
@@ -238,20 +247,21 @@ func (s *Server) readVRAMSnapshot() *vramSnapshot {
 	if paths == nil {
 		paths = sysmonCandidatePaths()
 	}
-	if total, free, sampledAt, ok := readSysmonVRAMFromPaths(paths, now, sysmonSuppressesSmi); ok {
-		s.vramSmiGate.mu.Lock()
-		if sampledAt.After(s.vramSmiGate.sysmonAt) {
-			s.vramSmiGate.sysmonAt = sampledAt
-		}
-		s.vramSmiGate.mu.Unlock()
-		// vramCurrent refuses to admit on it once it is older than vramStalenessDur.
+	if total, free, sampledAt, ok := readSysmonVRAMFromPaths(paths, now, s.vramSysmonMaxAgeDur()); ok {
+		s.vramSmiGate.noteSysmon(sampledAt)
 		return &vramSnapshot{total: total, free: free, evaluated: true, sampledAt: sampledAt}
 	}
+	s.vramSmiGate.noteSysmon(newestSysmonReading(paths, now, sysmonSuppressesSmi))
 	total, free, ok, launched := s.readNvidiaSmiGated()
-	if !launched {
-		return nil
+	prev := s.vramSnap.Load()
+	if prev != nil && (!launched || (prev.evaluated && prev.sampledAt.After(now))) {
+		return nil // nothing learned, or a newer reading was published meanwhile
 	}
 	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}
+}
+
+func (s *Server) vramSysmonMaxAgeDur() time.Duration {
+	return sysmonMaxAgeFromEnv(s.vramStalenessDur())
 }
 
 func (s *Server) vramHeadroomBytes() int64 {

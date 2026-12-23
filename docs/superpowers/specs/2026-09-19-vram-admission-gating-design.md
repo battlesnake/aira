@@ -129,11 +129,11 @@ Measured on the owner's WSL2 box: each `nvidia-smi` launch leaves about 17 alloc
 Rules (owner):
 
 1. Within 5 minutes of a sysmon reading, `nvidia-smi` is not launched, even if the sysmon file has since gone missing, stale or reports an error.
-2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running). The backoff is kept in `nvidia-smi-backoff` beside `state.db`, so a daemon restart does not clear it.
+2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running). The backoff is kept in `nvidia-smi-backoff` beside `state.db`, so a daemon restart does not clear it. A damaged record counts as a full backoff, and a launch that cannot be recorded is not made.
 3. A daemon runs at most one `nvidia-smi` at a time. Concurrent readers share it, and a hung one is never waited on for more than 5 s.
 
-These rules only decide launches. Admission still needs a reading at most 10 s old: letting a 5-minute-old reading admit work was built and dropped in review, because a lease released, or re-declared late after a restart, inside that window could over-book the GPU. So while sysmon is stalled or a backoff runs, `--vram` jobs are refused or held as `vram-unavailable`.
+These rules only decide launches. Admission is unchanged (a sysmon reading at most 6 s old, any snapshot at most 10 s): letting a 5-minute-old reading admit work was built and dropped in review, because a lease released, or re-declared late after a restart, inside that window could over-book the GPU. So while sysmon is stalled or a backoff runs, `--vram` jobs are refused or held as `vram-unavailable`.
 
-`AIRA_SYSMON_MAX_AGE` is removed: the 10 s admission bound does its job, and as an override it could defeat rule 1.
+Accepted gaps: a restart forgets a sysmon reading whose file has since gone (sysmon is then not available), and a daemon that dies during a hang longer than 10 minutes can be followed by one that launches beside it.
 
 Deferred: with no sysmon and a healthy `nvidia-smi`, the fallback still launches every 2 s.

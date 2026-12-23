@@ -26,7 +26,7 @@ func newSmiGateServer(t *testing.T) (*Server, *smiGateClock, string) {
 
 // verifies: AIRA-406 — within 5 minutes of a sysmon reading nvidia-smi is not
 // launched, even when sysmon then reports an error or its file goes. The reading
-// admits work only for its first 10 seconds.
+// admits work only as long as before these rules (6 seconds).
 func TestSysmonReadingWithinFiveMinutesSuppressesNvidiaSmi(t *testing.T) {
 	G := uint64(vramTestGiB)
 	for _, tc := range []struct {
@@ -50,13 +50,13 @@ func TestSysmonReadingWithinFiveMinutesSuppressesNvidiaSmi(t *testing.T) {
 			start := clock.now()
 			writeSysmonJSON(t, filepath.Dir(path), "metrics.json", makeSysmonPayload(
 				1, start, start, "", []sysmonGPUDevice{{MemTotalBytes: 16 * G, MemFreeBytes: 12 * G}}))
-			clock.advance(10 * time.Second)
+			clock.advance(6 * time.Second)
 			s.vramSampleOnce()
 			if snap := s.vramCurrent(); !snap.evaluated || snap.free != int64(12*G) {
-				t.Fatalf("at 10s: snap=%+v, want the 12G sysmon reading", snap)
+				t.Fatalf("at 6s: snap=%+v, want the 12G sysmon reading", snap)
 			}
 			tc.then(t, path, start)
-			for _, step := range []time.Duration{time.Millisecond, 5*time.Minute - 10*time.Second - time.Millisecond} {
+			for _, step := range []time.Duration{5 * time.Second, 5*time.Minute - 11*time.Second} {
 				clock.advance(step)
 				s.vramSampleOnce()
 				if launches != 0 || s.vramCurrent().evaluated {
@@ -84,6 +84,16 @@ func TestOldSysmonFileSuppressesOnFirstRead(t *testing.T) {
 	s.vramSampleOnce()
 	if s.vramCurrent().evaluated {
 		t.Fatal("a 4-minute-old reading admits work")
+	}
+	if s.vramSnap.Load() == nil {
+		t.Fatal("no unevaluated snapshot was published")
+	}
+	at = clock.now().Add(-7 * time.Second)
+	writeSysmonJSON(t, filepath.Dir(path), "metrics.json", makeSysmonPayload(
+		1, at, at, "", []sysmonGPUDevice{{MemTotalBytes: 16 * G, MemFreeBytes: 12 * G}}))
+	s.vramSampleOnce()
+	if s.vramCurrent().evaluated {
+		t.Fatal("a 7-second-old sysmon reading admits work; the bound is 6 seconds")
 	}
 }
 
@@ -234,6 +244,75 @@ func TestHungNvidiaSmiNeverStacks(t *testing.T) {
 	s.vramSampleOnce()
 	if got := launches.Load(); got != 2 || !s.vramCurrent().evaluated {
 		t.Fatalf("launches = %d after the backoff, want 2 and a reading", got)
+	}
+}
+
+// verifies: AIRA-406 — a damaged, far-future or unwritable backoff record refuses the
+// launch, for at most 10 minutes when the record can be replaced.
+func TestNvidiaSmiBackoffRecordFailsClosed(t *testing.T) {
+	const G = vramTestGiB
+	for _, record := range []string{"", "2023-11-1", "2999-01-01T00:00:00Z"} {
+		s, clock, path := newSmiGateServer(t)
+		s.vramSmiGate.backoffPath = filepath.Join(filepath.Dir(path), "nvidia-smi-backoff")
+		if err := os.WriteFile(s.vramSmiGate.backoffPath, []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launches := 0
+		s.vramNvidiaSmiReader = func() (int64, int64, bool) { launches++; return 16 * G, 7 * G, true }
+		s.vramSampleOnce()
+		if launches != 0 {
+			t.Fatalf("record %q: launched", record)
+		}
+		clock.advance(10 * time.Minute)
+		s.vramSampleOnce()
+		if launches != 1 {
+			t.Fatalf("record %q: launches = %d after 10m, want 1", record, launches)
+		}
+	}
+	s, _, path := newSmiGateServer(t)
+	s.vramSmiGate.backoffPath = filepath.Join(filepath.Dir(path), "missing-dir", "nvidia-smi-backoff")
+	s.vramNvidiaSmiReader = func() (int64, int64, bool) { t.Error("launched without a record"); return 0, 0, false }
+	s.vramSampleOnce()
+}
+
+// verifies: AIRA-406 — a launch that times out does not replace a sysmon reading
+// published while it was waited on.
+func TestTimedOutNvidiaSmiKeepsNewerReading(t *testing.T) {
+	const G = vramTestGiB
+	s, clock, _ := newSmiGateServer(t)
+	s.vramSmiTimeout = 20 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	s.vramNvidiaSmiReader = func() (int64, int64, bool) {
+		clock.advance(time.Second)
+		s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: 12 * G, evaluated: true, sampledAt: clock.now()})
+		<-release
+		return 0, 0, false
+	}
+	s.vramSampleOnce()
+	if snap := s.vramCurrent(); !snap.evaluated || snap.free != 12*G {
+		t.Fatalf("snap = %+v, want the newer 12G reading", snap)
+	}
+}
+
+// verifies: AIRA-406 — callers racing on a hung nvidia-smi start it once.
+func TestRacingReadersStartOneNvidiaSmi(t *testing.T) {
+	s, _, _ := newSmiGateServer(t)
+	s.vramSmiTimeout = 50 * time.Millisecond
+	release, gun := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var launches atomic.Int32
+	s.vramNvidiaSmiReader = func() (int64, int64, bool) { launches.Add(1); <-release; return 0, 0, false }
+	done := make(chan struct{})
+	for range 8 {
+		go func() { <-gun; s.vramSampleOnce(); done <- struct{}{} }()
+	}
+	close(gun)
+	for range 8 {
+		<-done
+	}
+	if got := launches.Load(); got != 1 {
+		t.Fatalf("launches = %d, want 1", got)
 	}
 }
 
