@@ -261,7 +261,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"[dry-run] env_overrides={json.dumps(overrides)}")
         for name, repo_path in repos.items():
             if embed_scope != "none":
-                print(f"  {aira_intel} embed --repo {repo_path} --scope {embed_scope}")
+                print(f"  {aira_intel} embed --direct --repo {repo_path} --scope {embed_scope}")
             print(f"  {aira_intel} eval --repo {repo_path} --limit {args.limit} > {out_dir / (name + '.json')}")
         return 0
 
@@ -288,7 +288,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if embed_scope != "none":
             t0 = time.monotonic()
             eproc = run_cmd(
-                [aira_intel, "embed", "--repo", str(repo_path), "--scope", embed_scope],
+                [aira_intel, "embed", "--direct", "--repo", str(repo_path), "--scope", embed_scope],
                 env=env,
                 timeout=600,
             )

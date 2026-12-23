@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use intel_parse::{
@@ -28,8 +28,8 @@ use crate::overlay::{
     run_edges_plugin, OverlayCache, OverlaySnapshot,
 };
 use crate::schema::{
-    compute_symbol_ident_tokens, cosine_similarity, decode_vector, encode_vector, open_and_migrate,
-    rebuild_fts_docs, rebuild_fts_files, rebuild_fts_symbols, resolve_db_path,
+    compute_symbol_ident_tokens, decode_vector, encode_vector, open_and_migrate, rebuild_fts_docs,
+    rebuild_fts_files, rebuild_fts_symbols, resolve_db_path,
 };
 use crate::traits::{
     EmbedChunk, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
@@ -125,6 +125,43 @@ fn clear_thread_local_overlay_scope() {
     });
 }
 
+/// 65,536-entry IEEE 754 binary16 -> binary32 lookup table (256 KiB, L2-resident)
+/// used by the contiguous in-memory vector scan cache.
+fn f16_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = intel_proto::f16_to_f32(i as u16);
+        }
+        table
+            .try_into()
+            .expect("boxed f16 LUT slice has exact length 65536")
+    })
+}
+
+#[derive(Debug)]
+struct CachedEmbeddingRow {
+    key: String,
+    kind: String,
+    path: Option<String>,
+    blob_sha: Option<String>,
+    dim: usize,
+    offset: usize,
+    is_f16: bool,
+    inv_norm: f64,
+}
+
+#[derive(Debug)]
+struct EmbeddingMatrixCache {
+    /// `(COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(rowid), 0))`
+    /// invalidates automatically on both in-process and cross-process mutations.
+    fingerprint: (i64, i64, i64),
+    rows: Vec<CachedEmbeddingRow>,
+    f16_pool: Vec<u16>,
+    f32_pool: Vec<f32>,
+}
+
 /// Production SQLite-backed code/doc/ledger/commit/vector index with
 /// synchronous per-worktree live overlay.
 #[derive(Debug)]
@@ -132,6 +169,7 @@ pub struct SqliteIndexStore {
     location: StoreLocation,
     conns: RwLock<HashMap<PathBuf, Arc<Mutex<Connection>>>>,
     overlay_cache: OverlayCache,
+    embedding_caches: Mutex<HashMap<PathBuf, Arc<EmbeddingMatrixCache>>>,
     sync_lock: Mutex<()>,
 }
 
@@ -149,6 +187,7 @@ impl SqliteIndexStore {
             location: StoreLocation::CacheDir(None),
             conns: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
+            embedding_caches: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
         }
     }
@@ -159,6 +198,7 @@ impl SqliteIndexStore {
             location: StoreLocation::CacheDir(Some(cache_dir.into())),
             conns: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
+            embedding_caches: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
         }
     }
@@ -169,8 +209,142 @@ impl SqliteIndexStore {
             location: StoreLocation::ExplicitPath(db_path.into()),
             conns: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
+            embedding_caches: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
         }
+    }
+
+    fn invalidate_embedding_cache(&self, db_path: &Path) {
+        if let Ok(mut guard) = self.embedding_caches.lock() {
+            guard.remove(db_path);
+        }
+    }
+
+    fn load_embedding_matrix_cache(
+        &self,
+        scope: &WorktreeScope,
+    ) -> Result<Arc<EmbeddingMatrixCache>, StoreError> {
+        let db_path = self.db_path_for_scope(scope);
+        let conn_arc = self.connection_for_scope(scope)?;
+        let conn = lock_conn(&conn_arc)?;
+
+        let fingerprint: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(rowid), 0)
+                 FROM embeddings",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(sql_err)?;
+
+        if let Ok(guard) = self.embedding_caches.lock() {
+            if let Some(cached) = guard.get(&db_path) {
+                if cached.fingerprint == fingerprint {
+                    return Ok(Arc::clone(cached));
+                }
+            }
+        }
+
+        let row_cap = fingerprint.0.max(0) as usize;
+        let mut rows = Vec::with_capacity(row_cap);
+        let mut f16_pool = Vec::new();
+        let mut f32_pool = Vec::new();
+        let lut = f16_lut();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT key, kind, path, blob_sha, encoding, vector_blob
+                 FROM embeddings",
+            )
+            .map_err(sql_err)?;
+
+        let mut q = stmt.query([]).map_err(sql_err)?;
+        while let Some(r) = q.next().map_err(sql_err)? {
+            let key: String = r.get(0).map_err(sql_err)?;
+            let row_kind: String = r.get(1).map_err(sql_err)?;
+            let path: Option<String> = r.get(2).map_err(sql_err)?;
+            let blob_sha: Option<String> = r.get(3).map_err(sql_err)?;
+            let enc_str = r.get_ref(4).map_err(sql_err)?.as_str().unwrap_or("f16");
+            let blob = r
+                .get_ref(5)
+                .map_err(sql_err)?
+                .as_blob()
+                .map_err(|e| StoreError::Backend(format!("embedding blob: {e}")))?;
+            let encoding = VectorEncoding::from_str_lossy(enc_str);
+
+            match encoding {
+                VectorEncoding::F16 => {
+                    let offset = f16_pool.len();
+                    let dim = blob.len() / 2;
+                    f16_pool.reserve(dim);
+                    let mut norm_sq = 0.0f64;
+                    for chunk in blob.chunks_exact(2) {
+                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        f16_pool.push(bits);
+                        let v = f64::from(lut[bits as usize]);
+                        norm_sq += v * v;
+                    }
+                    let norm = norm_sq.sqrt();
+                    let inv_norm = if norm > 0.0 && norm.is_finite() {
+                        1.0 / norm
+                    } else {
+                        0.0
+                    };
+                    rows.push(CachedEmbeddingRow {
+                        key,
+                        kind: row_kind,
+                        path,
+                        blob_sha,
+                        dim,
+                        offset,
+                        is_f16: true,
+                        inv_norm,
+                    });
+                }
+                VectorEncoding::F32 => {
+                    let offset = f32_pool.len();
+                    let dim = blob.len() / 4;
+                    f32_pool.reserve(dim);
+                    let mut norm_sq = 0.0f64;
+                    for chunk in blob.chunks_exact(4) {
+                        let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        f32_pool.push(val);
+                        let v = f64::from(val);
+                        norm_sq += v * v;
+                    }
+                    let norm = norm_sq.sqrt();
+                    let inv_norm = if norm > 0.0 && norm.is_finite() {
+                        1.0 / norm
+                    } else {
+                        0.0
+                    };
+                    rows.push(CachedEmbeddingRow {
+                        key,
+                        kind: row_kind,
+                        path,
+                        blob_sha,
+                        dim,
+                        offset,
+                        is_f16: false,
+                        inv_norm,
+                    });
+                }
+            }
+        }
+        drop(q);
+        drop(stmt);
+        drop(conn);
+
+        let built = Arc::new(EmbeddingMatrixCache {
+            fingerprint,
+            rows,
+            f16_pool,
+            f32_pool,
+        });
+        if let Ok(mut guard) = self.embedding_caches.lock() {
+            guard.insert(db_path, Arc::clone(&built));
+        }
+        Ok(built)
     }
 
     /// Begins a thread-local per-RPC overlay snapshot scope so repeated
@@ -857,14 +1031,16 @@ impl SqliteIndexStore {
         let include_code = matches!(embed_scope, EmbedScope::Code | EmbedScope::All);
 
         if include_docs {
-            // 1. Non-retired doc_sections
+            // 1. Non-retired doc_sections (skip paths already represented in ledger_entries
+            //    so ledger files such as `docs/ledger/*.md` are never double-embedded).
             {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, path, heading, COALESCE(blob_sha, ''), body_text
-                         FROM doc_sections
-                         WHERE retired = 0
-                         ORDER BY id ASC",
+                        "SELECT d.id, d.path, d.heading, COALESCE(d.blob_sha, ''), d.body_text
+                         FROM doc_sections d
+                         WHERE d.retired = 0
+                           AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.file = d.path)
+                         ORDER BY d.id ASC",
                     )
                     .map_err(sql_err)?;
                 let rows = stmt
@@ -1089,6 +1265,11 @@ impl SqliteIndexStore {
             }
         }
         tx.commit().map_err(sql_err)?;
+        drop(conn);
+        if !stale_keys.is_empty() {
+            let db_path = self.db_path_for_scope(scope);
+            self.invalidate_embedding_cache(&db_path);
+        }
         Ok(stale_keys.len())
     }
 
@@ -1976,6 +2157,9 @@ impl EmbeddingStore for SqliteIndexStore {
             ],
         )
         .map_err(sql_err)?;
+        drop(conn);
+        let db_path = self.db_path_for_scope(scope);
+        self.invalidate_embedding_cache(&db_path);
         Ok(())
     }
 
@@ -2021,63 +2205,85 @@ impl EmbeddingStore for SqliteIndexStore {
         if query_vec.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
-
-        let mut scored: Vec<EmbeddingMatch> = Vec::new();
-        let sql = if kind.is_some() {
-            "SELECT key, kind, path, blob_sha, encoding, vector_blob
-             FROM embeddings WHERE kind = ?1 AND dim = ?2"
-        } else {
-            "SELECT key, kind, path, blob_sha, encoding, vector_blob
-             FROM embeddings WHERE dim = ?1"
-        };
-
-        let mut stmt = conn.prepare(sql).map_err(sql_err)?;
-        let dim = query_vec.len() as i64;
-
-        let mapper = |r: &rusqlite::Row<'_>| {
-            let key: String = r.get(0)?;
-            let row_kind: String = r.get(1)?;
-            let path: Option<String> = r.get(2)?;
-            let blob_sha: Option<String> = r.get(3)?;
-            let enc_str: String = r.get(4)?;
-            let blob: Vec<u8> = r.get(5)?;
-            let vec = decode_vector(&blob, VectorEncoding::from_str_lossy(&enc_str));
-            Ok((key, row_kind, path, blob_sha, vec))
-        };
-
-        let rows: Vec<_> = if let Some(k) = kind {
-            stmt.query_map(params![k, dim], mapper)
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?
-        } else {
-            stmt.query_map(params![dim], mapper)
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?
-        };
-
-        for (key, row_kind, path, blob_sha, vec) in rows {
-            let score = cosine_similarity(query_vec, &vec);
-            scored.push(EmbeddingMatch {
-                key,
-                kind: row_kind,
-                path,
-                blob_sha,
-                score,
-            });
+        let cache = self.load_embedding_matrix_cache(scope)?;
+        if cache.rows.is_empty() {
+            return Ok(Vec::new());
         }
 
-        scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
+        let dim = query_vec.len();
+        let mut q_norm_sq = 0.0f64;
+        for &v in query_vec {
+            let vf = f64::from(v);
+            q_norm_sq += vf * vf;
+        }
+        let q_norm = q_norm_sq.sqrt();
+        let q_inv_norm = if q_norm > 0.0 && q_norm.is_finite() {
+            1.0 / q_norm
+        } else {
+            0.0
+        };
+
+        let lut = f16_lut();
+        let mut scored_indices: Vec<(f32, usize)> = Vec::new();
+        for (idx, row) in cache.rows.iter().enumerate() {
+            if row.dim != dim {
+                continue;
+            }
+            if let Some(k) = kind {
+                if row.kind != k {
+                    continue;
+                }
+            }
+            let score = if q_inv_norm == 0.0 || row.inv_norm == 0.0 {
+                0.0f32
+            } else if row.is_f16 {
+                let slice = &cache.f16_pool[row.offset..row.offset + dim];
+                let mut dot = 0.0f64;
+                for (&q, &bits) in query_vec.iter().zip(slice.iter()) {
+                    dot += f64::from(q) * f64::from(lut[bits as usize]);
+                }
+                let raw = dot * q_inv_norm * row.inv_norm;
+                if raw.is_finite() {
+                    raw as f32
+                } else {
+                    0.0
+                }
+            } else {
+                let slice = &cache.f32_pool[row.offset..row.offset + dim];
+                let mut dot = 0.0f64;
+                for (&q, &v) in query_vec.iter().zip(slice.iter()) {
+                    dot += f64::from(q) * f64::from(v);
+                }
+                let raw = dot * q_inv_norm * row.inv_norm;
+                if raw.is_finite() {
+                    raw as f32
+                } else {
+                    0.0
+                }
+            };
+            scored_indices.push((score, idx));
+        }
+
+        scored_indices.sort_by(|(sa, ia), (sb, ib)| {
+            sb.partial_cmp(sa)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| cache.rows[*ia].key.cmp(&cache.rows[*ib].key))
         });
-        scored.truncate(limit);
-        Ok(scored)
+        scored_indices.truncate(limit);
+
+        Ok(scored_indices
+            .into_iter()
+            .map(|(score, idx)| {
+                let row = &cache.rows[idx];
+                EmbeddingMatch {
+                    key: row.key.clone(),
+                    kind: row.kind.clone(),
+                    path: row.path.clone(),
+                    blob_sha: row.blob_sha.clone(),
+                    score,
+                }
+            })
+            .collect())
     }
 
     fn delete_embeddings_for_path(
@@ -2090,6 +2296,11 @@ impl EmbeddingStore for SqliteIndexStore {
         let n = conn
             .execute("DELETE FROM embeddings WHERE path = ?1", params![path])
             .map_err(sql_err)?;
+        drop(conn);
+        if n > 0 {
+            let db_path = self.db_path_for_scope(scope);
+            self.invalidate_embedding_cache(&db_path);
+        }
         Ok(n)
     }
 }
@@ -2144,6 +2355,9 @@ impl VerifiedCacheStore for SqliteIndexStore {
             params![entry.key, cited_json, entry.brief_json, created_at],
         )
         .map_err(sql_err)?;
+        drop(conn);
+        let db_path = self.db_path_for_scope(scope);
+        self.invalidate_embedding_cache(&db_path);
         Ok(())
     }
 
@@ -2910,5 +3124,217 @@ mod tests {
         assert_eq!(resolve_sync_threads_from(16, Some("0")), 6);
         assert_eq!(resolve_sync_threads_from(16, Some("abc")), 6);
         assert_eq!(resolve_sync_threads_from(8, Some("  ")), 4);
+    }
+
+    #[test]
+    fn embedding_matrix_cache_matches_cosine_parity_and_invalidates_on_mutations() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-intel-vec-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("vec.sqlite");
+        let store = SqliteIndexStore::with_db_path(&db_path);
+        let scope = WorktreeScope::new("/repo/.git", "/repo");
+
+        let v_a = vec![1.0f32, 0.25, -0.5, 0.75];
+        let v_b = vec![-0.5f32, 0.5, 1.0, 0.0];
+        let v_c = vec![0.25f32, 0.75, 0.5, -0.25];
+        let query = vec![0.9f32, 0.2, -0.4, 0.8];
+
+        for (key, kind, path, enc, vec) in [
+            ("doc:a", "doc", "docs/a.md", VectorEncoding::F16, &v_a),
+            ("doc:b", "doc", "docs/b.md", VectorEncoding::F32, &v_b),
+            ("sym:c", "symbol", "src/c.rs", VectorEncoding::F16, &v_c),
+        ] {
+            store
+                .upsert_embedding(
+                    &scope,
+                    &EmbeddingRecord {
+                        key: key.into(),
+                        kind: kind.into(),
+                        path: Some(path.into()),
+                        blob_sha: Some("sha1".into()),
+                        model: "qwen3-embedding:0.6b".into(),
+                        encoding: enc,
+                        vector: vec.clone(),
+                    },
+                )
+                .expect("upsert");
+        }
+
+        // First call populates cache; second call hits cache with identical parity.
+        let hits1 = store
+            .search_embeddings(&scope, &query, None, 10)
+            .expect("search 1");
+        let hits2 = store
+            .search_embeddings(&scope, &query, None, 10)
+            .expect("search 2");
+        assert_eq!(hits1.len(), 3);
+        assert_eq!(hits1[0].key, "doc:a");
+        for (h1, h2) in hits1.iter().zip(hits2.iter()) {
+            assert_eq!(h1.key, h2.key);
+            assert!((h1.score - h2.score).abs() < 1e-6);
+        }
+        let expected_a = intel_proto::cosine_similarity(
+            &query,
+            &intel_proto::decode_f16_le(&intel_proto::encode_f16_le(&v_a)),
+        );
+        let expected_b = intel_proto::cosine_similarity(&query, &v_b);
+        assert!((hits1[0].score - expected_a).abs() < 1e-5);
+        let hit_b = hits1.iter().find(|h| h.key == "doc:b").unwrap();
+        assert!((hit_b.score - expected_b).abs() < 1e-5);
+
+        // Kind filter works from cached matrix.
+        let sym_only = store
+            .search_embeddings(&scope, &query, Some("symbol"), 10)
+            .expect("search symbol");
+        assert_eq!(sym_only.len(), 1);
+        assert_eq!(sym_only[0].key, "sym:c");
+
+        // In-place update invalidates cache and changes ranking.
+        store
+            .upsert_embedding(
+                &scope,
+                &EmbeddingRecord {
+                    key: "doc:b".into(),
+                    kind: "doc".into(),
+                    path: Some("docs/b.md".into()),
+                    blob_sha: Some("sha2".into()),
+                    model: "qwen3-embedding:0.6b".into(),
+                    encoding: VectorEncoding::F16,
+                    vector: query.clone(),
+                },
+            )
+            .expect("update doc:b");
+        let hits_updated = store
+            .search_embeddings(&scope, &query, None, 10)
+            .expect("search updated");
+        assert_eq!(hits_updated[0].key, "doc:b");
+        assert!((hits_updated[0].score - 1.0).abs() < 1e-3);
+
+        // delete_embeddings_for_path invalidates cache.
+        assert_eq!(
+            store
+                .delete_embeddings_for_path(&scope, "docs/b.md")
+                .expect("delete"),
+            1
+        );
+        let hits_after_del = store
+            .search_embeddings(&scope, &query, None, 10)
+            .expect("search after del");
+        assert_eq!(hits_after_del.len(), 2);
+        assert!(hits_after_del.iter().all(|h| h.key != "doc:b"));
+
+        // prune_stale_embeddings invalidates cache.
+        let keep: HashSet<String> = ["doc:a".to_string()].into_iter().collect();
+        assert_eq!(
+            store
+                .prune_stale_embeddings(&scope, "qwen3-embedding:0.6b", &keep)
+                .expect("prune"),
+            1
+        );
+        let hits_after_prune = store
+            .search_embeddings(&scope, &query, None, 10)
+            .expect("search after prune");
+        assert_eq!(hits_after_prune.len(), 1);
+        assert_eq!(hits_after_prune[0].key, "doc:a");
+
+        // External SQLite write (simulating another process) invalidates via fingerprint!
+        {
+            let ext_conn = Connection::open(&db_path).expect("ext conn");
+            let ext_blob = encode_vector(&query, VectorEncoding::F16);
+            ext_conn
+                .execute(
+                    "INSERT OR REPLACE INTO embeddings
+                     (key, kind, path, blob_sha, model, dim, encoding, vector_blob, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        "doc:ext",
+                        "doc",
+                        "docs/ext.md",
+                        "sha-ext",
+                        "qwen3-embedding:0.6b",
+                        query.len() as i64,
+                        "f16",
+                        ext_blob,
+                        unix_now()
+                    ],
+                )
+                .expect("ext insert");
+        }
+        let hits_after_ext = store
+            .search_embeddings(&scope, &query, None, 10)
+            .expect("search after ext");
+        assert_eq!(hits_after_ext.len(), 2);
+        assert_eq!(hits_after_ext[0].key, "doc:ext");
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_embeddable_chunks_skips_doc_sections_already_in_ledger_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-intel-dedup-ledger-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("dedup.sqlite");
+        let store = SqliteIndexStore::with_db_path(&db_path);
+        let scope = WorktreeScope::new("/repo/.git", "/repo");
+
+        {
+            let conn_arc = store.connection_for_scope(&scope).expect("conn");
+            let conn = lock_conn(&conn_arc).expect("lock");
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('status', 'ready'), ('complete', '1'), ('base_sha', 'abc123')",
+                [],
+            )
+            .expect("meta");
+            conn.execute(
+                "INSERT INTO doc_sections (path, heading, level, slug, start_line, end_line, token_estimate, weight, retired, blob_sha, body_text)
+                 VALUES
+                   ('docs/GUIDE.md', 'Guide', 1, 'guide', 1, 10, 20, 100, 0, 'sha-guide', 'Normal guide content'),
+                   ('docs/ledger/VR-101.md', 'VR-101', 1, 'vr-101', 1, 10, 20, 50, 0, 'sha-vr', 'Ledger body duplicated as doc')",
+                [],
+            )
+            .expect("doc_sections");
+            conn.execute(
+                "INSERT INTO ledger_entries (id, class, status, is_dead, title, file, fields_json, body_excerpt, blob_sha)
+                 VALUES ('VR-101', 'tickets', 'open', 0, 'Verify rule', 'docs/ledger/VR-101.md', '{}', 'Ledger excerpt', 'sha-vr')",
+                [],
+            )
+            .expect("ledger_entries");
+        }
+
+        let chunks = store
+            .list_embeddable_chunks(&scope, EmbedScope::Docs)
+            .expect("list_embeddable_chunks");
+        let ids: Vec<&str> = chunks.iter().map(|c| c.item_id.as_str()).collect();
+        assert_eq!(
+            chunks.len(),
+            2,
+            "expected 1 normal doc + 1 ledger, got {ids:?}"
+        );
+        assert!(chunks
+            .iter()
+            .any(|c| c.kind == "doc" && c.path == "docs/GUIDE.md"));
+        assert!(chunks
+            .iter()
+            .any(|c| c.kind == "ledger" && c.item_id == "ledger:VR-101"));
+        assert!(
+            !chunks
+                .iter()
+                .any(|c| c.kind == "doc" && c.path == "docs/ledger/VR-101.md"),
+            "ledger file must not be double-embedded as a doc chunk: {chunks:?}"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

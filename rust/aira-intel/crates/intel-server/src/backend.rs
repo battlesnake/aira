@@ -888,12 +888,14 @@ pub struct LiveBackend {
     verified_cache: Arc<VerifiedBriefCache>,
     slot_pools: Mutex<HashMap<usize, Arc<GpuSlotPool>>>,
     auto_sync: Arc<AutoSyncController>,
+    enable_auto_sync: bool,
     gpu_configured: AtomicBool,
 }
 
 impl std::fmt::Debug for LiveBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveBackend")
+            .field("enable_auto_sync", &self.enable_auto_sync)
             .field(
                 "gpu_configured",
                 &self.gpu_configured.load(Ordering::Relaxed),
@@ -978,6 +980,7 @@ impl LiveBackend {
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
             auto_sync: Arc::new(AutoSyncController::default()),
+            enable_auto_sync: false,
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
@@ -994,6 +997,7 @@ impl LiveBackend {
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
             auto_sync: Arc::new(AutoSyncController::default()),
+            enable_auto_sync: false,
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
@@ -1010,8 +1014,24 @@ impl LiveBackend {
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
             auto_sync: Arc::new(AutoSyncController::default()),
+            enable_auto_sync: false,
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
+    }
+
+    /// Enables or disables debounced background auto-sync on read RPCs.
+    ///
+    /// Defaults to `false` so one-shot `--direct` CLI invocations never spawn
+    /// a background sync thread that could be terminated mid-flight on process
+    /// exit (leaving `meta.status = 'building'`). Long-lived `aira-intel serve`
+    /// daemons explicitly opt in with `.with_auto_sync(true)`.
+    pub fn with_auto_sync(mut self, enabled: bool) -> Self {
+        self.enable_auto_sync = enabled;
+        self
+    }
+
+    pub fn is_auto_sync_enabled(&self) -> bool {
+        self.enable_auto_sync
     }
 
     pub fn with_embed_source(mut self, source: Arc<dyn EmbedChunkSource>) -> Self {
@@ -1033,6 +1053,9 @@ impl LiveBackend {
     }
 
     fn maybe_trigger_auto_sync(&self, scope: &WorktreeScope, index_state: &IndexState) {
+        if !self.enable_auto_sync {
+            return;
+        }
         let store = Arc::clone(&self.store);
         let scope_owned = scope.clone();
         let wt_dir = PathBuf::from(&scope.worktree_dir);
@@ -1885,5 +1908,33 @@ mod tests {
             loaded.gpu.embed_model.as_deref(),
             Some("qwen3-embedding:0.6b")
         );
+    }
+
+    #[test]
+    fn direct_mode_default_backend_disables_auto_sync_and_preserves_ready_status() {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-direct-no-autosync-")
+            .tempdir()
+            .expect("tempdir");
+        let backend = LiveBackend::with_cache_dir(tmp.path());
+        assert!(!backend.is_auto_sync_enabled());
+        assert!(LiveBackend::with_cache_dir(tmp.path())
+            .with_auto_sync(true)
+            .is_auto_sync_enabled());
+
+        // Even with a drifted/heavy-overlay ready IndexState, calling
+        // maybe_trigger_auto_sync on a default (--direct) backend must be a no-op
+        // so one-shot CLI calls never spawn a sync thread or leave status='building'.
+        let scope = WorktreeScope::new("/repo/.git", "/repo");
+        let heavy_overlay_state = IndexState::ready("0000000000000000", 50);
+        backend.maybe_trigger_auto_sync(&scope, &heavy_overlay_state);
+
+        assert!(!backend.auto_sync_controller().is_in_flight("/repo/.git"));
+        assert!(backend
+            .auto_sync_controller()
+            .states
+            .lock()
+            .unwrap()
+            .is_empty());
     }
 }

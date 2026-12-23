@@ -390,7 +390,10 @@ fn cmd_serve(args: &[String]) -> i32 {
     cfg.fast_workers = fast_workers;
     cfg.gpu_slots = gpu_slots;
 
-    let server = Arc::new(IntelServer::new(cfg, Arc::new(LiveBackend::new())));
+    let server = Arc::new(IntelServer::new(
+        cfg,
+        Arc::new(LiveBackend::new().with_auto_sync(true)),
+    ));
     match server.serve_until_signal() {
         Ok(()) => 0,
         Err(e) => emit_error("cli-serve", codes::E_INTEL_INTERNAL, e.to_string()),
