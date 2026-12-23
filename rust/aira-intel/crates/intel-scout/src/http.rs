@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use intel_proto::DEFAULT_MAX_OUTPUT_TOKENS;
+use intel_proto::{
+    GpuConfig, DEFAULT_MAX_OUTPUT_TOKENS, ENV_AIRA_INTEL_EMBED_MODEL, ENV_AIRA_INTEL_LLM_MODEL,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -715,18 +717,48 @@ impl LocalGpuClient {
             Some(u) if !u.trim().is_empty() => Some(LoopbackEndpoint::parse(u)?),
             _ => None,
         };
-        let env_embed_model = std::env::var("AIRA_INTEL_EMBED_MODEL")
+        let env_embed_model = std::env::var(ENV_AIRA_INTEL_EMBED_MODEL)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let env_llm_model = std::env::var(ENV_AIRA_INTEL_LLM_MODEL)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Ok(Self {
             llm,
             embed,
-            llm_model: "local-scout".to_string(),
+            llm_model: env_llm_model.unwrap_or_else(|| "local-scout".to_string()),
             embed_model: env_embed_model.unwrap_or_else(|| "default".to_string()),
             rerank_model: "local-rerank".to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         })
+    }
+
+    /// Constructs a loopback-validated [`LocalGpuClient`] from [`GpuConfig`],
+    /// propagating any runtime `llm_model`, `embed_model`, and `max_output_tokens`.
+    pub fn from_gpu_config(gpu: &GpuConfig) -> Result<Self, HttpError> {
+        let mut client = Self::from_urls(gpu.llm_url.as_deref(), gpu.embed_url.as_deref())?
+            .with_max_output_tokens(gpu.effective_max_output_tokens());
+        if let Some(ref model) = gpu.llm_model {
+            client = client.with_llm_model(model.as_str());
+        }
+        if let Some(ref model) = gpu.embed_model {
+            client = client.with_embed_model(model.as_str());
+        }
+        Ok(client)
+    }
+
+    pub fn with_llm_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        if !m.trim().is_empty() {
+            self.llm_model = m.trim().to_string();
+        }
+        self
+    }
+
+    pub fn llm_model(&self) -> &str {
+        &self.llm_model
     }
 
     pub fn with_embed_model(mut self, model: impl Into<String>) -> Self {
@@ -1090,5 +1122,112 @@ mod tests {
             "default"
         );
         srv2.join().expect("join server 2");
+    }
+
+    #[test]
+    fn gpu_config_propagates_llm_and_embed_models_into_http_payloads() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hend = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hend.is_none() {
+                        if let Some(pos) = find_header_end(&raw) {
+                            hend = Some(pos);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            content_len = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                        }
+                    }
+                    if let Some(pos) = hend {
+                        if raw.len() >= pos + content_len {
+                            break;
+                        }
+                    }
+                }
+                let pos = hend.expect("headers");
+                let req_line = String::from_utf8_lossy(&raw[..pos])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body_val: Value =
+                    serde_json::from_slice(&raw[pos..pos + content_len]).expect("json req");
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push((req_line.clone(), body_val));
+
+                let resp_body = if req_line.contains("/embeddings") {
+                    r#"{"model":"qwen3-embedding:0.6b","data":[{"index":0,"embedding":[1.0,0.0]}]}"#
+                } else {
+                    r#"{"choices":[{"message":{"role":"assistant","content":"{}"}}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let gpu = GpuConfig {
+            embed_url: Some(base_url.clone()),
+            embed_model: Some("qwen3-embedding:0.6b".to_string()),
+            llm_url: Some(base_url),
+            llm_model: Some("qwen2.5-coder:7b-instruct-q4_K_M".to_string()),
+            ..GpuConfig::default()
+        };
+        let client = LocalGpuClient::from_gpu_config(&gpu).expect("from_gpu_config");
+        assert_eq!(client.embed_model(), "qwen3-embedding:0.6b");
+        assert_eq!(client.llm_model(), "qwen2.5-coder:7b-instruct-q4_K_M");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let vecs = client
+            .embeddings(&["hello world".to_string()], deadline)
+            .expect("embeddings");
+        assert_eq!(vecs, vec![vec![1.0, 0.0]]);
+
+        let _ = client
+            .chat_completions(vec![ChatMessage::user("hi")], Vec::new(), 128, deadline)
+            .expect("chat completions");
+        srv.join().expect("join server");
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].0.starts_with("POST /v1/embeddings "));
+        assert_eq!(reqs[0].1["model"].as_str(), Some("qwen3-embedding:0.6b"));
+        assert!(reqs[1].0.starts_with("POST /v1/chat/completions "));
+        assert_eq!(
+            reqs[1].1["model"].as_str(),
+            Some("qwen2.5-coder:7b-instruct-q4_K_M")
+        );
     }
 }

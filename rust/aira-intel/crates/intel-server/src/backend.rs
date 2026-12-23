@@ -19,9 +19,9 @@ use intel_proto::{
     SyncParams, VerifiedBrief, MAX_BUDGET_TOKENS,
 };
 use intel_scout::{
-    compute_cited_blobs, git_blob_sha, run_pr_eval, warm_cache, GpuSlotPool, LocalScoutEngine,
-    PrEvalCase, ScoredVectorHit, ScoutEngine, ScoutError, StubScout, VectorIndex, VectorItem,
-    VerifiedBriefCache, WarmCacheReport, WarmTarget, DEFAULT_SCOUT_MAX_TOKENS,
+    compute_cited_blobs, git_blob_sha, run_pr_eval_with_engine, warm_cache, GpuSlotPool,
+    LocalScoutEngine, PrEvalCase, ScoredVectorHit, ScoutEngine, ScoutError, StubScout, VectorIndex,
+    VectorItem, VerifiedBriefCache, WarmCacheReport, WarmTarget, DEFAULT_SCOUT_MAX_TOKENS,
 };
 use intel_store::{
     git, EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
@@ -873,11 +873,7 @@ impl VectorIndex for SqliteVectorIndexAdapter {
     }
 
     fn len(&self) -> usize {
-        // Count via zero-allocation check is not required by hybrid retrieval;
-        // returning 1 when embeddings exist or 0 otherwise is cheap if needed.
-        // We probe with a 1-element dummy only if empty check is invoked; safer
-        // to report non-zero so `retrieve_hybrid` delegates to `search(...)`.
-        1
+        self.store.count_embeddings(&self.scope).unwrap_or(0)
     }
 }
 
@@ -912,28 +908,60 @@ impl Default for LiveBackend {
     }
 }
 
-fn probe_cwd_gpu_configured() -> bool {
-    let Ok(cwd) = std::env::current_dir() else {
-        return false;
+fn load_intel_config_from_dir_with_env<F>(
+    worktree_dir: &Path,
+    get_env: F,
+) -> Result<IntelConfig, BackendError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let cfg_path = worktree_dir.join(".aira").join("config");
+    let mut intel = if cfg_path.is_file() {
+        let raw = fs::read_to_string(&cfg_path).map_err(|e| {
+            BackendError::ConfigInvalid(format!("failed to read {}: {e}", cfg_path.display()))
+        })?;
+        let subset: AiraConfigSubset = serde_json::from_str(&raw).map_err(|e| {
+            BackendError::ConfigInvalid(format!("invalid {}: {e}", cfg_path.display()))
+        })?;
+        subset.intel.unwrap_or_default()
+    } else {
+        IntelConfig::default()
     };
-    let mut cur = cwd.as_path();
-    loop {
-        let cfg_path = cur.join(".aira").join("config");
-        if cfg_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&cfg_path) {
-                if let Ok(subset) = serde_json::from_str::<AiraConfigSubset>(&raw) {
-                    if let Some(intel) = subset.intel {
-                        return intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some();
+    intel
+        .apply_gpu_env_overrides_from(get_env)
+        .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
+    intel
+        .validate()
+        .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
+    Ok(intel)
+}
+
+fn probe_cwd_gpu_configured() -> bool {
+    let mut intel = IntelConfig::default();
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = cwd.as_path();
+        loop {
+            let cfg_path = cur.join(".aira").join("config");
+            if cfg_path.is_file() {
+                if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                    if let Ok(subset) = serde_json::from_str::<AiraConfigSubset>(&raw) {
+                        if let Some(cfg) = subset.intel {
+                            intel = cfg;
+                        }
                     }
                 }
+                break;
             }
-            return false;
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
         }
-        let Some(parent) = cur.parent() else {
-            return false;
-        };
-        cur = parent;
     }
+    if intel.apply_gpu_env_overrides().is_err() {
+        return false;
+    }
+    intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some()
 }
 
 impl LiveBackend {
@@ -1030,23 +1058,13 @@ impl LiveBackend {
     }
 
     fn load_worktree_config(&self, scope: &WorktreeScope) -> Result<IntelConfig, BackendError> {
-        let cfg_path = Path::new(&scope.worktree_dir).join(".aira").join("config");
-        if !cfg_path.is_file() {
-            return Ok(IntelConfig::default());
-        }
-        let raw = fs::read_to_string(&cfg_path).map_err(|e| {
-            BackendError::ConfigInvalid(format!("failed to read {}: {e}", cfg_path.display()))
+        let intel = load_intel_config_from_dir_with_env(Path::new(&scope.worktree_dir), |k| {
+            env::var(k).ok()
         })?;
-        let subset: AiraConfigSubset = serde_json::from_str(&raw).map_err(|e| {
-            BackendError::ConfigInvalid(format!("invalid {}: {e}", cfg_path.display()))
-        })?;
-        let intel = subset.intel.unwrap_or_default();
-        intel
-            .validate()
-            .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
-        if intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some() {
-            self.gpu_configured.store(true, Ordering::Relaxed);
-        }
+        self.gpu_configured.store(
+            intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some(),
+            Ordering::Relaxed,
+        );
         Ok(intel)
     }
 
@@ -1374,8 +1392,19 @@ impl ToolBackend for LiveBackend {
         let config = self.load_worktree_config(scope)?;
         let limit = params.limit.unwrap_or(10).clamp(1, 200);
         let cases = collect_pr_eval_cases(scope, params.base_ref.as_deref(), limit)?;
-        let report = run_pr_eval(self.store.as_ref(), scope, &config, &cases)
-            .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
+        let verifier = MechanicalVerifier::new(config.clone());
+        let adapter: Arc<dyn VectorIndex> = Arc::new(SqliteVectorIndexAdapter {
+            store: Arc::clone(&self.store),
+            scope: scope.clone(),
+        });
+        let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
+        let engine = LocalScoutEngine::new(config)
+            .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?
+            .with_vector_index(adapter)
+            .with_slot_pool(slot_pool);
+        let report =
+            run_pr_eval_with_engine(&engine, self.store.as_ref(), &verifier, scope, &cases)
+                .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
         let value = serde_json::to_value(&report)
             .map_err(|e| BackendError::Internal(format!("serialize eval report: {e}")))?;
         Ok(BackendOutput::ok(value, state, false))
@@ -1732,5 +1761,129 @@ mod tests {
         );
         assert!(!spawned, "AIRA_INTEL_AUTO_SYNC=0 must suppress auto-sync");
         assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn load_worktree_config_applies_gpu_env_overrides_without_editing_aira_config() {
+        use intel_proto::{
+            ENV_AIRA_INTEL_EMBED_MODEL, ENV_AIRA_INTEL_EMBED_URL, ENV_AIRA_INTEL_LLM_MODEL,
+            ENV_AIRA_INTEL_LLM_URL,
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-gpu-env-")
+            .tempdir()
+            .expect("tempdir");
+        let aira_dir = tmp.path().join(".aira");
+        fs::create_dir_all(&aira_dir).unwrap();
+        let raw_cfg = serde_json::json!({
+            "schema": 2,
+            "project": { "slug": "demo" },
+            "intel": {
+                "gpu": {
+                    "embed_url": "http://127.0.0.1:19001/v1",
+                    "llm_url": "http://127.0.0.1:19002/v1"
+                }
+            }
+        })
+        .to_string();
+        fs::write(aira_dir.join("config"), &raw_cfg).unwrap();
+
+        let mk_env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // Arm 1: both explicitly disabled via empty env strings.
+        let arm1 = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[(ENV_AIRA_INTEL_EMBED_URL, ""), (ENV_AIRA_INTEL_LLM_URL, "")]),
+        )
+        .expect("arm1");
+        assert_eq!(arm1.gpu.embed_url, None);
+        assert_eq!(arm1.gpu.llm_url, None);
+
+        // Arm 2: embed enabled + model, llm explicitly disabled.
+        let arm2 = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, "http://127.0.0.1:18422/v1"),
+                (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+                (ENV_AIRA_INTEL_LLM_URL, ""),
+            ]),
+        )
+        .expect("arm2");
+        assert_eq!(
+            arm2.gpu.embed_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm2.gpu.embed_model.as_deref(),
+            Some("qwen3-embedding:0.6b")
+        );
+        assert_eq!(arm2.gpu.llm_url, None);
+
+        // Arm 3: both enabled with models.
+        let arm3 = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, "http://127.0.0.1:18422/v1"),
+                (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+                (ENV_AIRA_INTEL_LLM_URL, "http://127.0.0.1:18422/v1"),
+                (ENV_AIRA_INTEL_LLM_MODEL, "qwen2.5-coder:7b-instruct-q4_K_M"),
+            ]),
+        )
+        .expect("arm3");
+        assert_eq!(
+            arm3.gpu.embed_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm3.gpu.llm_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm3.gpu.llm_model.as_deref(),
+            Some("qwen2.5-coder:7b-instruct-q4_K_M")
+        );
+
+        // Non-loopback env URL fails closed with ConfigInvalid.
+        let bad = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[(ENV_AIRA_INTEL_EMBED_URL, "https://api.example.com/v1")]),
+        )
+        .unwrap_err();
+        assert!(matches!(bad, BackendError::ConfigInvalid(_)));
+
+        // `.aira/config` remained untouched on disk.
+        assert_eq!(
+            fs::read_to_string(aira_dir.join("config")).unwrap(),
+            raw_cfg
+        );
+
+        // Works even when `.aira/config` does not exist at all.
+        let no_cfg = tempfile::Builder::new()
+            .prefix("ai-gpu-nocfg-")
+            .tempdir()
+            .expect("tempdir");
+        let loaded = load_intel_config_from_dir_with_env(
+            no_cfg.path(),
+            mk_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, "http://localhost:18422/v1"),
+                (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+            ]),
+        )
+        .expect("env without .aira/config");
+        assert_eq!(
+            loaded.gpu.embed_url.as_deref(),
+            Some("http://localhost:18422/v1")
+        );
+        assert_eq!(
+            loaded.gpu.embed_model.as_deref(),
+            Some("qwen3-embedding:0.6b")
+        );
     }
 }

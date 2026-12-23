@@ -15,18 +15,23 @@ pub mod verify;
 
 pub use budget::{estimate_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS};
 pub use config::{
-    AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig, EntryClassConfig, EntryKeyConfig,
-    EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig, ProjectConfigSubset, UnitGlob,
-    DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT, DEFAULT_MAX_INPUT_PROMPT_TOKENS,
-    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS, DEFAULT_VERIFIES_REGEX,
-    DEFAULT_VRAM_BUDGET,
+    is_loopback_http_url, AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig,
+    EntryClassConfig, EntryKeyConfig, EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig,
+    ProjectConfigSubset, UnitGlob, DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT,
+    DEFAULT_MAX_INPUT_PROMPT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_SLOTS,
+    DEFAULT_SCOUT_TIMEOUT_MS, DEFAULT_VERIFIES_REGEX, DEFAULT_VRAM_BUDGET,
+    ENV_AIRA_INTEL_EMBED_MODEL, ENV_AIRA_INTEL_EMBED_URL, ENV_AIRA_INTEL_LLM_MODEL,
+    ENV_AIRA_INTEL_LLM_URL,
 };
 pub use domain::{
     edge_kind, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
     LedgerClassSchema, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
 };
 pub use glob::{glob_matches, normalize_rel_path};
-pub use ident::{escape_fts5_term, expand_fts_or_query, split_identifier_tokens, MAX_FTS_OR_TERMS};
+pub use ident::{
+    escape_fts5_term, expand_fts_or_query, is_fts_stop_word, split_identifier_tokens,
+    MAX_FTS_OR_TERMS,
+};
 pub use plugin::{
     EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput, LogParserPluginInput,
     LogParserPluginOutput, PluginLogFailure, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,

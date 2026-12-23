@@ -5,7 +5,7 @@ GO ?= go
 GO_BIN := $(shell $(GO) env GOROOT 2>/dev/null)/bin
 export PATH := $(GO_BIN):$(HOME)/.local/bin:$(PATH)
 
-.PHONY: fmt fmt-check vet lint build build-aira-bin dist test test-store test-docs race cover fuzz tidy ci ci-steps install-hooks claude-mod-check install-aira install-intel install-intel-service install install-no-intel
+.PHONY: fmt fmt-check vet lint build build-aira-bin dist test test-store test-docs race cover fuzz tidy ci ci-steps install-hooks claude-mod-check install-aira install-intel install-intel-service install-ollama-service install install-no-intel
 
 # AIRA-205. The file set every gofmt-driving target shares, defined ONCE. It was
 # previously spelled out at three sites, and a nested-worktree exclusion added to
@@ -169,6 +169,9 @@ install-hooks:
 CARGO ?= cargo
 BINDIR ?= $(HOME)/.local/bin
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
+OLLAMA_BIN ?= $(shell command -v ollama 2>/dev/null || echo /usr/local/bin/ollama)
+OLLAMA_HOST ?= 127.0.0.1:18422
+OLLAMA_MODELS ?= $(HOME)/models/ollama
 AIRA_INSTALL_INTEL ?= 1
 AIRA_INSTALL_BOARD_HOOKS ?= 1
 AIRA_INSTALL_BOARD_HOOKS_FLAG := $(if $(filter 0,$(AIRA_INSTALL_BOARD_HOOKS)),,--board-hooks)
@@ -221,6 +224,37 @@ install-intel-service:
 	systemctl --user daemon-reload
 	systemctl --user enable --now aira-intel.service
 	systemctl --user restart aira-intel.service
+
+# Opt-in isolated local Ollama GPU sidecar with Win10+WSL2 zero-stutter guardrails.
+# Strictly opt-in: never invoked by `make ci`, `make test`, `make dist`, or default `./install.sh`.
+install-ollama-service:
+	@mkdir -p $(SYSTEMD_USER_DIR) $(OLLAMA_MODELS)
+	@tmp="$(SYSTEMD_USER_DIR)/.aira-ollama.service.tmp.$$$$"; \
+	printf '%s\n' \
+		'[Unit]' \
+		'Description=AIRA Isolated Ollama GPU Sidecar (stutter-free)' \
+		'After=default.target' \
+		'' \
+		'[Service]' \
+		'ExecStart=$(OLLAMA_BIN) serve' \
+		'Environment="OLLAMA_HOST=$(OLLAMA_HOST)"' \
+		'Environment="OLLAMA_MODELS=$(OLLAMA_MODELS)"' \
+		'Environment="OLLAMA_MAX_LOADED_MODELS=2"' \
+		'Environment="OLLAMA_NUM_PARALLEL=2"' \
+		'Environment="OLLAMA_FLASH_ATTENTION=1"' \
+		'Environment="OLLAMA_KV_CACHE_TYPE=q8_0"' \
+		'Environment="OLLAMA_KEEP_ALIVE=10m"' \
+		'Nice=10' \
+		'CPUWeight=50' \
+		'IOWeight=50' \
+		'Restart=on-failure' \
+		'RestartSec=3' \
+		'' \
+		'[Install]' \
+		'WantedBy=default.target' \
+		> "$$tmp" && mv -f "$$tmp" $(SYSTEMD_USER_DIR)/aira-ollama.service
+	systemctl --user daemon-reload
+	systemctl --user enable --now aira-ollama.service
 
 install-no-intel: install-aira
 	$(strip $(BINDIR)/aira install $(AIRA_INSTALL_BOARD_HOOKS_FLAG))

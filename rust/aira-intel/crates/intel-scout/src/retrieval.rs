@@ -9,8 +9,8 @@ use std::sync::RwLock;
 use std::time::Instant;
 
 use intel_proto::{
-    cosine_similarity, glob_matches, normalize_rel_path, redact_secrets_str, CommitRecord,
-    DocSection, EdgeRecord, IntelConfig, LedgerRecord, SourceSlice, SymbolRecord,
+    cosine_similarity, glob_matches, is_fts_stop_word, normalize_rel_path, redact_secrets_str,
+    CommitRecord, DocSection, EdgeRecord, IntelConfig, LedgerRecord, SourceSlice, SymbolRecord,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 use intel_verify::resolve_worktree_path;
@@ -352,9 +352,8 @@ pub fn retrieve_hybrid(
     } else if query_terms.len() == 1 {
         collect_symbols(&query_terms[0], 15)?;
     } else {
-        let combined = query_terms.join(" ");
-        collect_symbols(&combined, 15)?;
-        for term in query_terms.iter().take(4) {
+        collect_symbols(question, 15)?;
+        for term in query_terms.iter().take(3) {
             collect_symbols(term, 8)?;
         }
     }
@@ -383,9 +382,8 @@ pub fn retrieve_hybrid(
     } else if query_terms.len() == 1 {
         collect_docs(&query_terms[0], 12)?;
     } else {
-        let combined = query_terms.join(" ");
-        collect_docs(&combined, 12)?;
-        for term in query_terms.iter().take(4) {
+        collect_docs(question, 12)?;
+        for term in query_terms.iter().take(3) {
             collect_docs(term, 6)?;
         }
     }
@@ -415,9 +413,8 @@ pub fn retrieve_hybrid(
     } else if query_terms.len() == 1 {
         collect_files(&query_terms[0], 12)?;
     } else {
-        let combined = query_terms.join(" ");
-        collect_files(&combined, 12)?;
-        for term in query_terms.iter().take(4) {
+        collect_files(question, 12)?;
+        for term in query_terms.iter().take(3) {
             collect_files(term, 6)?;
         }
     }
@@ -817,26 +814,42 @@ fn is_path_retired_by_config(config: &IntelConfig, norm_path: &str) -> bool {
 }
 
 pub fn extract_search_terms(text: &str) -> Vec<String> {
-    const STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "how", "does", "what", "where",
-        "when", "why", "into", "about", "are", "was", "were", "can", "will", "should", "have",
-    ];
+    let (first_line, rest) = match text.split_once('\n') {
+        Some((head, tail)) => (head, tail),
+        None => (text, ""),
+    };
     let mut seen = HashSet::new();
-    let mut terms = Vec::new();
-    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
-        let trimmed = raw.trim_matches('-');
-        if trimmed.len() < 3 {
-            continue;
+    let mut ranked: Vec<(usize, bool, String)> = Vec::new();
+    let mut push_segment = |segment: &str, in_title: bool| {
+        for raw in segment.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+            let trimmed = raw.trim_matches(|c| c == '-' || c == '_');
+            if trimmed.len() < 3 || trimmed.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if is_fts_stop_word(&lower) {
+                continue;
+            }
+            if seen.insert(lower) {
+                let idx = ranked.len();
+                ranked.push((idx, in_title, trimmed.to_string()));
+            }
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if STOP.contains(&lower.as_str()) {
-            continue;
-        }
-        if seen.insert(lower) {
-            terms.push(trimmed.to_string());
-        }
+    };
+    push_segment(first_line, true);
+    if !rest.is_empty() {
+        push_segment(rest, false);
     }
-    terms
+    ranked.sort_by(|(idx_a, title_a, a), (idx_b, title_b, b)| {
+        let compound_a = a.contains('_') || a.contains('-');
+        let compound_b = b.contains('_') || b.contains('-');
+        title_b
+            .cmp(title_a)
+            .then_with(|| compound_b.cmp(&compound_a))
+            .then_with(|| b.len().cmp(&a.len()))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+    ranked.into_iter().map(|(_, _, term)| term).collect()
 }
 
 pub fn extract_ledger_ids(text: &str) -> Vec<String> {

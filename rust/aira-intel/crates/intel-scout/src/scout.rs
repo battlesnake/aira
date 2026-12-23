@@ -67,11 +67,7 @@ impl LocalScoutEngine {
     /// Creates a new [`LocalScoutEngine`], validating that any configured GPU
     /// URLs (`llm_url`, `embed_url`) are strictly loopback-only (`127.0.0.1` / `localhost` / `::1`).
     pub fn new(config: IntelConfig) -> Result<Self, ScoutError> {
-        let gpu_client = LocalGpuClient::from_urls(
-            config.gpu.llm_url.as_deref(),
-            config.gpu.embed_url.as_deref(),
-        )?
-        .with_max_output_tokens(config.gpu.effective_max_output_tokens());
+        let gpu_client = LocalGpuClient::from_gpu_config(&config.gpu)?;
         let slot_pool = GpuSlotPool::new(config.gpu.effective_max_slots());
         let http_embed: Option<Arc<HttpEmbeddingProvider>> = if gpu_client.has_embed() {
             Some(Arc::new(HttpEmbeddingProvider::new(gpu_client.clone())))

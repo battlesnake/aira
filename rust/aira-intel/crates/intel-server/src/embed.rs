@@ -243,9 +243,12 @@ pub fn run_embed(
         });
     };
 
-    let client = LocalGpuClient::from_urls(None, Some(embed_url)).map_err(|err| {
+    let mut client = LocalGpuClient::from_urls(None, Some(embed_url)).map_err(|err| {
         BackendError::ConfigInvalid(format!("invalid intel.gpu.embed_url {embed_url:?}: {err}"))
     })?;
+    if let Some(ref model) = config.gpu.embed_model {
+        client = client.with_embed_model(model.as_str());
+    }
     let provider = HttpEmbeddingProvider::new(client);
 
     let mut effective_model = provider
@@ -722,5 +725,45 @@ mod tests {
             err_down,
             BackendError::Unevaluated { ref code, .. } if code == codes::U_INTEL_UNAVAILABLE
         ));
+    }
+
+    #[test]
+    fn embed_propagates_explicit_gpu_embed_model_override() {
+        let srv = MockEmbedServer::start("server-advertised-model");
+        let scope = WorktreeScope::new("/repo/.git", "/repo");
+        let idx_state = IndexState::ready("abc123", 0);
+        let cfg = IntelConfig {
+            gpu: GpuConfig {
+                embed_url: Some(srv.url.clone()),
+                embed_model: Some("qwen3-embedding:0.6b".to_string()),
+                ..GpuConfig::default()
+            },
+            ..IntelConfig::default()
+        };
+        let source = InMemoryEmbedSource::new(vec![EmbedChunk {
+            item_id: "doc:README.md:intro".to_string(),
+            kind: "doc".to_string(),
+            path: Some("README.md".to_string()),
+            blob_sha: Some("sha1".to_string()),
+            text: "Hello embeddings".to_string(),
+        }]);
+
+        let res = run_embed(
+            &source,
+            &scope,
+            &cfg,
+            &EmbedParams {
+                scope: EmbedScope::Docs,
+                force: false,
+                batch_size: Some(8),
+            },
+            idx_state,
+        )
+        .expect("embed with explicit model");
+        assert_eq!(res.model, "qwen3-embedding:0.6b");
+        let bodies = srv.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        let req_json: serde_json::Value = serde_json::from_str(&bodies[0]).expect("json req");
+        assert_eq!(req_json["model"].as_str(), Some("qwen3-embedding:0.6b"));
     }
 }
