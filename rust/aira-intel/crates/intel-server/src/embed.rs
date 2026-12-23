@@ -5,9 +5,8 @@
 //! can wire `SqliteIndexStore`'s fast bulk methods (`list_embeddable_chunks`,
 //! `list_embedding_blobs`, `prune_stale_embeddings`, `count_embeddings`) in ~10 lines.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,8 +15,7 @@ use intel_proto::{
 };
 use intel_scout::{HttpEmbeddingProvider, LocalGpuClient};
 use intel_store::{
-    git, EmbeddingRecord, EmbeddingStore, IndexStore, SqliteIndexStore, StoreError, VectorEncoding,
-    WorktreeScope,
+    EmbeddingRecord, EmbeddingStore, SqliteIndexStore, StoreError, VectorEncoding, WorktreeScope,
 };
 
 use crate::backend::BackendError;
@@ -58,6 +56,7 @@ pub trait EmbedChunkSource: Send + Sync {
         &self,
         scope: &WorktreeScope,
         chunk_ids: &[String],
+        model: &str,
     ) -> Result<HashMap<String, (Option<String>, String)>, BackendError>;
 
     /// Persists one normalized `f16` embedding record.
@@ -81,24 +80,16 @@ pub trait EmbedChunkSource: Send + Sync {
     fn count_embeddings(&self, scope: &WorktreeScope) -> Result<usize, BackendError>;
 }
 
-type RepoKnownKeys = HashMap<String, (String, Option<String>)>;
-
-/// Default [`EmbedChunkSource`] backed by [`SqliteIndexStore`] using the frozen
-/// `IndexStore` + `EmbeddingStore` APIs.
+/// [`EmbedChunkSource`] backed directly by [`SqliteIndexStore`]'s bulk SQLite
+/// helpers (`list_embeddable_chunks`, `list_embedding_blobs`,
+/// `prune_stale_embeddings`, `count_embeddings`).
 pub struct SqliteEmbedSource {
     store: Arc<SqliteIndexStore>,
-    /// Tracks persisted `(item_id -> (kind, path))` per `repo_common_dir` so
-    /// `prune_stale` and `count_embeddings` work accurately prior to Wave A's
-    /// bulk SQLite helpers.
-    known_keys: Mutex<HashMap<String, RepoKnownKeys>>,
 }
 
 impl SqliteEmbedSource {
     pub fn new(store: Arc<SqliteIndexStore>) -> Self {
-        Self {
-            store,
-            known_keys: Mutex::new(HashMap::new()),
-        }
+        Self { store }
     }
 
     fn map_err(&self, scope: &WorktreeScope, err: StoreError) -> BackendError {
@@ -119,170 +110,39 @@ impl EmbedChunkSource for SqliteEmbedSource {
         scope: &WorktreeScope,
         embed_scope: EmbedScope,
     ) -> Result<Vec<EmbedChunk>, BackendError> {
-        let wt_dir = Path::new(&scope.worktree_dir);
-        let tracked = git::list_tracked_blobs(wt_dir).map_err(|e| self.map_err(scope, e))?;
-        let mut chunks = Vec::new();
-        let mut seen_ids = HashSet::new();
-        let mut ledger_ids = BTreeSet::new();
-
-        let include_docs = matches!(embed_scope, EmbedScope::Docs | EmbedScope::All);
-        let include_code = matches!(embed_scope, EmbedScope::Code | EmbedScope::All);
-
-        if include_docs {
-            for (path, blob_sha) in &tracked {
-                if is_doc_path(path) {
-                    let sections = self
-                        .store
-                        .doc_sections(scope, path)
-                        .map_err(|e| self.map_err(scope, e))?;
-                    for sec in sections {
-                        if sec.retired {
-                            continue;
-                        }
-                        let item_id = format!("doc:{}:{}", sec.path, sec.slug);
-                        if !seen_ids.insert(item_id.clone()) {
-                            continue;
-                        }
-                        let body = self
-                            .store
-                            .read_worktree_lines(
-                                scope,
-                                &sec.path,
-                                sec.start_line.max(1),
-                                sec.end_line
-                                    .max(sec.start_line.max(1))
-                                    .min(sec.start_line + 40),
-                            )
-                            .map(|s| s.content)
-                            .unwrap_or_default();
-                        let text = if body.trim().is_empty() {
-                            format!("{} — {}", sec.path, sec.heading)
-                        } else {
-                            format!("{} — {}\n{}", sec.path, sec.heading, body)
-                        };
-                        chunks.push(EmbedChunk {
-                            item_id,
-                            kind: "doc".to_string(),
-                            path: Some(sec.path),
-                            blob_sha: sec.blob_sha.or_else(|| Some(blob_sha.clone())),
-                            text,
-                        });
-                    }
-                }
-            }
-
-            let commits = self
-                .store
-                .recent_commits(scope, None, 200)
-                .map_err(|e| self.map_err(scope, e))?;
-            for c in commits {
-                for lid in &c.ledger_ids {
-                    ledger_ids.insert(lid.clone());
-                }
-                let item_id = format!("commit:{}", c.sha);
-                if !seen_ids.insert(item_id.clone()) {
-                    continue;
-                }
-                let files_preview: Vec<&str> =
-                    c.files.iter().take(12).map(String::as_str).collect();
-                let text = format!(
-                    "commit {}: {} [files: {}]",
-                    c.short_sha,
-                    c.subject,
-                    files_preview.join(", ")
-                );
-                chunks.push(EmbedChunk {
-                    item_id,
-                    kind: "commit".to_string(),
-                    path: c.files.first().cloned(),
-                    blob_sha: Some(c.sha),
-                    text,
-                });
-            }
-
-            for lid in ledger_ids {
-                if let Ok(Some(rec)) = self.store.ledger_entry(scope, &lid) {
-                    let item_id = format!("ledger:{}", rec.id);
-                    if !seen_ids.insert(item_id.clone()) {
-                        continue;
-                    }
-                    let file_sha = tracked
-                        .iter()
-                        .find(|(p, _)| p == &rec.file)
-                        .map(|(_, sha)| sha.clone())
-                        .unwrap_or_else(|| format!("{}:{}", rec.status, rec.title));
-                    let text = format!(
-                        "{} [{}] {}\n{}",
-                        rec.id,
-                        rec.status,
-                        rec.title,
-                        rec.body_excerpt.unwrap_or_default()
-                    );
-                    chunks.push(EmbedChunk {
-                        item_id,
-                        kind: "ledger".to_string(),
-                        path: Some(rec.file),
-                        blob_sha: Some(file_sha),
-                        text,
-                    });
-                }
-            }
-        }
-
-        if include_code {
-            for (path, blob_sha) in &tracked {
-                if is_doc_path(path) {
-                    continue;
-                }
-                let syms = self
-                    .store
-                    .symbols_in_file(scope, path)
-                    .map_err(|e| self.map_err(scope, e))?;
-                for sym in syms {
-                    let item_id = format!("sym:{}", sym.id);
-                    if !seen_ids.insert(item_id.clone()) {
-                        continue;
-                    }
-                    let sig = sym.signature.as_deref().unwrap_or("");
-                    let text = format!(
-                        "{} {} ({}:{}-{}) {}",
-                        sym.language,
-                        sym.qualified_name,
-                        sym.file,
-                        sym.start_line,
-                        sym.end_line,
-                        sig
-                    );
-                    chunks.push(EmbedChunk {
-                        item_id,
-                        kind: "symbol".to_string(),
-                        path: Some(sym.file),
-                        blob_sha: sym.blob_sha.or_else(|| Some(blob_sha.clone())),
-                        text,
-                    });
-                }
-            }
-        }
-
-        Ok(chunks)
+        let rows = self
+            .store
+            .list_embeddable_chunks(scope, embed_scope)
+            .map_err(|e| self.map_err(scope, e))?;
+        Ok(rows
+            .into_iter()
+            .map(|c| EmbedChunk {
+                item_id: c.item_id,
+                kind: c.kind,
+                path: (!c.path.is_empty()).then_some(c.path),
+                blob_sha: (!c.blob_sha.is_empty()).then_some(c.blob_sha),
+                text: c.text,
+            })
+            .collect())
     }
 
     fn existing_embeddings(
         &self,
         scope: &WorktreeScope,
-        chunk_ids: &[String],
+        _chunk_ids: &[String],
+        model: &str,
     ) -> Result<HashMap<String, (Option<String>, String)>, BackendError> {
-        let mut out = HashMap::new();
-        for id in chunk_ids {
-            if let Some(rec) = self
-                .store
-                .get_embedding(scope, id)
-                .map_err(|e| self.map_err(scope, e))?
-            {
-                out.insert(rec.key, (rec.blob_sha, rec.model));
-            }
-        }
-        Ok(out)
+        let blobs = self
+            .store
+            .list_embedding_blobs(scope, model)
+            .map_err(|e| self.map_err(scope, e))?;
+        Ok(blobs
+            .into_iter()
+            .map(|(k, sha)| {
+                let sha_opt = (!sha.is_empty()).then_some(sha);
+                (k, (sha_opt, model.to_string()))
+            })
+            .collect())
     }
 
     fn upsert_embedding(
@@ -292,17 +152,7 @@ impl EmbedChunkSource for SqliteEmbedSource {
     ) -> Result<(), BackendError> {
         self.store
             .upsert_embedding(scope, record)
-            .map_err(|e| self.map_err(scope, e))?;
-        if let Ok(mut guard) = self.known_keys.lock() {
-            guard
-                .entry(scope.repo_common_dir.clone())
-                .or_default()
-                .insert(
-                    record.key.clone(),
-                    (record.kind.clone(), record.path.clone()),
-                );
-        }
-        Ok(())
+            .map_err(|e| self.map_err(scope, e))
     }
 
     fn prune_stale(
@@ -310,68 +160,43 @@ impl EmbedChunkSource for SqliteEmbedSource {
         scope: &WorktreeScope,
         live_ids: &HashSet<String>,
         embed_scope: EmbedScope,
-        _model: &str,
+        model: &str,
     ) -> Result<usize, BackendError> {
-        let stale_paths: Vec<(String, Option<String>)> = {
-            let Ok(mut guard) = self.known_keys.lock() else {
-                return Ok(0);
-            };
-            let Some(repo_map) = guard.get_mut(&scope.repo_common_dir) else {
-                return Ok(0);
-            };
-            let stale_keys: Vec<String> = repo_map
-                .iter()
-                .filter(|(k, (kind, _))| kind_in_scope(kind, embed_scope) && !live_ids.contains(*k))
-                .map(|(k, _)| k.clone())
-                .collect();
-            let mut removed = Vec::with_capacity(stale_keys.len());
-            for k in stale_keys {
-                if let Some((_, p)) = repo_map.remove(&k) {
-                    removed.push((k, p));
-                }
-            }
-            removed
-        };
+        if embed_scope == EmbedScope::All {
+            return self
+                .store
+                .prune_stale_embeddings(scope, model, live_ids)
+                .map_err(|e| self.map_err(scope, e));
+        }
 
-        let mut deleted_paths = HashSet::new();
-        let mut deleted_rows = 0usize;
-        for (_, path_opt) in stale_paths {
-            if let Some(path) = path_opt {
-                // Only bulk-delete by path when no remaining live chunk shares this path.
-                let still_live_for_path = self
-                    .known_keys
-                    .lock()
-                    .ok()
-                    .and_then(|g| {
-                        g.get(&scope.repo_common_dir)
-                            .map(|m| m.values().any(|(_, p)| p.as_deref() == Some(path.as_str())))
-                    })
-                    .unwrap_or(false);
-                if !still_live_for_path && deleted_paths.insert(path.clone()) {
-                    deleted_rows += self
-                        .store
-                        .delete_embeddings_for_path(scope, &path)
-                        .map_err(|e| self.map_err(scope, e))?;
-                }
+        // Preserve existing rows belonging to other scopes while pruning stale
+        // rows within `embed_scope`.
+        let mut keep_ids = live_ids.clone();
+        let existing = self
+            .store
+            .list_embedding_blobs(scope, model)
+            .map_err(|e| self.map_err(scope, e))?;
+        for key in existing.into_keys() {
+            let is_code_key = key.starts_with("sym:");
+            let in_scope = match embed_scope {
+                EmbedScope::Docs => !is_code_key,
+                EmbedScope::Code => is_code_key,
+                EmbedScope::All => true,
+            };
+            if !in_scope {
+                keep_ids.insert(key);
             }
         }
-        Ok(deleted_rows)
+        self.store
+            .prune_stale_embeddings(scope, model, &keep_ids)
+            .map_err(|e| self.map_err(scope, e))
     }
 
     fn count_embeddings(&self, scope: &WorktreeScope) -> Result<usize, BackendError> {
-        let count = self
-            .known_keys
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&scope.repo_common_dir).map(HashMap::len))
-            .unwrap_or(0);
-        Ok(count)
+        self.store
+            .count_embeddings(scope)
+            .map_err(|e| self.map_err(scope, e))
     }
-}
-
-fn is_doc_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".rst")
 }
 
 pub fn kind_in_scope(kind: &str, scope: EmbedScope) -> bool {
@@ -434,7 +259,7 @@ pub fn run_embed(
     let chunks = source.list_chunks(scope, params.scope)?;
     let all_ids: Vec<String> = chunks.iter().map(|c| c.item_id.clone()).collect();
     let live_ids: HashSet<String> = all_ids.iter().cloned().collect();
-    let existing = source.existing_embeddings(scope, &all_ids)?;
+    let existing = source.existing_embeddings(scope, &all_ids, &effective_model)?;
 
     let mut to_embed: Vec<EmbedChunk> = Vec::new();
     let mut chunks_skipped = 0usize;
@@ -520,6 +345,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use intel_proto::GpuConfig;
 
@@ -561,6 +387,7 @@ mod tests {
             &self,
             _scope: &WorktreeScope,
             chunk_ids: &[String],
+            _model: &str,
         ) -> Result<HashMap<String, (Option<String>, String)>, BackendError> {
             let guard = self.stored.lock().unwrap();
             let mut out = HashMap::new();

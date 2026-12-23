@@ -99,8 +99,12 @@ func TestGoRustIntelLiveUnixSocketE2E(t *testing.T) {
 
 	sockPath := filepath.Join(sockDir, "intel.sock")
 	cacheDir := filepath.Join(sockDir, "cache")
+	stateDir := filepath.Join(sockDir, "state")
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		t.Fatalf("mkdir cache: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
 	}
 
 	// Build a temporary git repository + linked worktree.
@@ -141,6 +145,13 @@ func TestGoRustIntelLiveUnixSocketE2E(t *testing.T) {
 `)
 	// `def compute_score` at line 31 on main.
 	writeFixtureFile(t, mainRepo, "src/engine.py", makePythonEngineFixture(30))
+	writeFixtureFile(t, mainRepo, "src/webhook.py", `def verify_webhook_signature(payload: bytes) -> bool:
+    return len(payload) > 0
+
+class ExitForCode:
+    def resolve(self, code: int) -> int:
+        return code
+`)
 	writeFixtureFile(t, mainRepo, "tests/test_engine.py", `from src.engine import compute_score
 
 # verifies: VR-207
@@ -178,7 +189,11 @@ Never put scratch files in /tmp; use ~/tmp instead.
 	daemonCmd := exec.CommandContext(ctx, intelBin, "serve", "--socket", sockPath)
 	var daemonStderr bytes.Buffer
 	daemonCmd.Stderr = &daemonStderr
-	daemonCmd.Env = append(os.Environ(), "XDG_CACHE_HOME="+cacheDir)
+	daemonCmd.Env = append(os.Environ(),
+		"XDG_CACHE_HOME="+cacheDir,
+		"XDG_STATE_HOME="+stateDir,
+		"AIRA_INTEL_AUTO_SYNC=0",
+	)
 	if err := daemonCmd.Start(); err != nil {
 		t.Fatalf("start aira-intel serve: %v", err)
 	}
@@ -403,11 +418,147 @@ FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
 		t.Fatalf("MCP aira_scout mismatch: isErr=%v resp=%+v data=%s", isErr, scoutResp, string(scoutResp.Data))
 	}
 
+	// 4e2. v1.1 batch `aira_inspect` (`targets[]`) via MCP & CLI.
+	isErr, batchResp := mcpCall(7, "aira_inspect", map[string]any{
+		"targets":   []string{"src/engine.py", "src/webhook.py", "src/does_not_exist.py"},
+		"operation": "outline",
+		"scope_dir": wtCanon,
+	})
+	if isErr || !batchResp.OK {
+		t.Fatalf("MCP batch aira_inspect failed: isErr=%v resp=%+v", isErr, batchResp)
+	}
+	var batchData struct {
+		Batch []struct {
+			Target string `json:"target"`
+			OK     bool   `json:"ok"`
+			Code   string `json:"code"`
+		} `json:"batch"`
+	}
+	if err := json.Unmarshal(batchResp.Data, &batchData); err != nil {
+		t.Fatalf("decode batch inspect data: %v (%s)", err, string(batchResp.Data))
+	}
+	if len(batchData.Batch) != 3 || !batchData.Batch[0].OK || !batchData.Batch[1].OK || batchData.Batch[2].OK || batchData.Batch[2].Code != "E_NOT_FOUND" {
+		t.Fatalf("unexpected batch inspect items: %+v", batchData.Batch)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", wtCanon, "intel", "inspect", "--targets", "src/engine.py,src/webhook.py", "--op", "outline"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("CLI batch inspect exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	// 4e3. v1.1 `aira_docs --op map` via MCP & CLI.
+	isErr, mapResp := mcpCall(8, "aira_docs", map[string]any{
+		"operation": "map",
+		"scope_dir": wtCanon,
+	})
+	if isErr || !mapResp.OK {
+		t.Fatalf("MCP aira_docs map failed: isErr=%v resp=%+v", isErr, mapResp)
+	}
+	var mapData struct {
+		RepoMap *struct {
+			FilesTotal   int `json:"files_total"`
+			SymbolsTotal int `json:"symbols_total"`
+			Languages    []struct {
+				Language string `json:"language"`
+				Files    int    `json:"files"`
+			} `json:"languages"`
+			TopDocs []struct {
+				Path string `json:"path"`
+			} `json:"top_docs"`
+			GPU struct {
+				EmbedConfigured bool `json:"embed_configured"`
+			} `json:"gpu"`
+		} `json:"repo_map"`
+	}
+	if err := json.Unmarshal(mapResp.Data, &mapData); err != nil || mapData.RepoMap == nil {
+		t.Fatalf("decode repo_map: err=%v data=%s", err, string(mapResp.Data))
+	}
+	if mapData.RepoMap.FilesTotal < 4 || mapData.RepoMap.SymbolsTotal < 3 || mapData.RepoMap.GPU.EmbedConfigured {
+		t.Fatalf("unexpected repo_map: %+v", mapData.RepoMap)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", wtCanon, "intel", "docs", "--op", "map"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("CLI docs map exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	// 4e4. v1.1 identifier-split queries (`"exit code"` and `"webhook signature"`).
+	isErr, splitSymResp := mcpCall(9, "aira_inspect", map[string]any{
+		"target":    "webhook signature",
+		"operation": "target",
+		"scope_dir": wtCanon,
+	})
+	if isErr || !splitSymResp.OK || !strings.Contains(string(splitSymResp.Data), "verify_webhook_signature") {
+		t.Fatalf("identifier-split inspect('webhook signature') failed: isErr=%v resp=%+v data=%s", isErr, splitSymResp, string(splitSymResp.Data))
+	}
+	isErr, splitScoutResp := mcpCall(10, "aira_scout", map[string]any{
+		"question":   "Where is exit code handled in the webhook module?",
+		"max_tokens": 500,
+		"scope_dir":  wtCanon,
+	})
+	if isErr || !splitScoutResp.OK || !strings.Contains(string(splitScoutResp.Data), "src/webhook.py") {
+		t.Fatalf("identifier-split scout('exit code') failed: isErr=%v resp=%+v data=%s", isErr, splitScoutResp, string(splitScoutResp.Data))
+	}
+
+	// 4e5. v1.1 `aira intel metrics`, `aira intel doctor`, and `aira intel embed` (U_INTEL_UNAVAILABLE when unset).
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", wtCanon, "intel", "metrics", "--since-hours", "1"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("CLI metrics exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var metricsResp intelclient.Response
+	if err := json.Unmarshal(stdout.Bytes(), &metricsResp); err != nil {
+		t.Fatalf("decode metrics response: %v", err)
+	}
+	var metricsData struct {
+		TotalCalls uint64 `json:"total_calls"`
+		ByTool     []struct {
+			Tool  string `json:"tool"`
+			Calls uint64 `json:"calls"`
+		} `json:"by_tool"`
+	}
+	if err := json.Unmarshal(metricsResp.Data, &metricsData); err != nil {
+		t.Fatalf("decode metrics data: %v (%s)", err, string(metricsResp.Data))
+	}
+	if !metricsResp.OK || metricsData.TotalCalls < 5 || len(metricsData.ByTool) == 0 {
+		t.Fatalf("unexpected metrics result: resp=%+v data=%+v", metricsResp, metricsData)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", wtCanon, "intel", "doctor", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("CLI doctor --json exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var doctorResp intelclient.Response
+	if err := json.Unmarshal(stdout.Bytes(), &doctorResp); err != nil {
+		t.Fatalf("decode doctor response: %v", err)
+	}
+	var doctorData intelclient.DoctorResult
+	if err := json.Unmarshal(doctorResp.Data, &doctorData); err != nil {
+		t.Fatalf("decode doctor data: %v (%s)", err, string(doctorResp.Data))
+	}
+	if !doctorResp.OK || doctorData.DaemonPID == 0 || len(doctorData.Checks) == 0 {
+		t.Fatalf("unexpected doctor result: resp=%+v data=%+v", doctorResp, doctorData)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", wtCanon, "intel", "embed", "--scope", "docs"}, &stdout, &stderr); code != 3 {
+		t.Fatalf("CLI embed (unset embed_url) exit=%d, want 3; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var embedResp intelclient.Response
+	if err := json.Unmarshal(stdout.Bytes(), &embedResp); err != nil {
+		t.Fatalf("decode embed response: %v", err)
+	}
+	if embedResp.OK || embedResp.Status != intelclient.StatusUnevaluated || embedResp.Code != "U_INTEL_UNAVAILABLE" {
+		t.Fatalf("unexpected embed response: %+v", embedResp)
+	}
+
 	// 4f. Deleting `src/engine.py` in linked worktree fails closed with `E_NOT_FOUND`.
 	if err := os.Remove(filepath.Join(wtCanon, "src", "engine.py")); err != nil {
 		t.Fatalf("remove wt src/engine.py: %v", err)
 	}
-	isErr, delResp := mcpCall(7, "aira_inspect", map[string]any{
+	isErr, delResp := mcpCall(11, "aira_inspect", map[string]any{
 		"target":    "src/engine.py",
 		"operation": "outline",
 		"scope_dir": wtCanon,
