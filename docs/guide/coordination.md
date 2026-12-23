@@ -1,0 +1,204 @@
+# Project Coordination: Tickets, Leases, Reviews & Telemetry
+
+> Back to [README.md](../../README.md) · Related: [Project Lifecycle](../project-lifecycle.md) · [Review & Merge Policy](../review-and-merge-policy.md)
+
+AIRA's project coordination features are **opt-in per repository** via `aira init`. Outside an initialized repo, project verbs return `E_NOT_PROJECT` or `E_CONFIG_MISSING` (expected — machine-wide verbs like `confine`, `top`, `msg`, and `intel` still work everywhere).
+
+## Contents
+
+- [Adopting a Repository](#adopting-a-repository)
+- [Tickets, Relations, and `aira ready`](#tickets-relations-and-aira-ready)
+- [Leases and Worktree Bindings](#leases-and-worktree-bindings)
+- [Review Findings, Requirements, and Integrity Checks](#review-findings-requirements-and-integrity-checks)
+- [Friction Capture (`aira rant`)](#friction-capture-aira-rant)
+- [Local-Only Telemetry and Insights](#local-only-telemetry-and-insights)
+- [Interactive TUIs and Front Ends](#interactive-tuis-and-front-ends)
+
+---
+
+## Adopting a Repository
+
+```sh
+aira init --prefixes FOO
+```
+
+This writes `.aira/config` at the repository root. Durable records live as plain markdown files under `.aira/` (one file per ticket, e.g. `.aira/tickets/FOO-42.md`), so agents working on different tickets never touch the same file and never fight over a committed index. Ticket IDs are allocated atomically by the local daemon — never an in-repo counter — so concurrent worktrees cannot collide on the same number.
+
+> **Schema-1 vs. Schema-2 (`entry-v1`) stores:** Most projects use schema-1 tickets (documented below). Repositories configured with a schema-2 `entry-v1` store expose `show`, `list`, `check --store`, `refs`, `create <PREFIX> --body-file <path|->`, `set`, `mv`, and `note`; schema-1-only workflow verbs (`ready`, `claim`, `worktree register/audit`) return `E_ENTRY_UNSUPPORTED` there. In schema-2 repos, IDs are allocated per git common dir; in submodules or `--separate-git-dir` checkouts, run `create` from the main checkout.
+
+Already have a backlog elsewhere? Import it with `aira import <file> --tickets`. To cleanly deregister a repo later, use `aira eject`.
+
+---
+
+## Tickets, Relations, and `aira ready`
+
+### Creating and querying tickets
+
+```sh
+aira create "Fix parser edge case" --kind bug --severity P1 --milestone v1.2
+aira create "Refactor legacy adapter" --hold       # backlog without scheduling for build
+aira list --by status
+aira list hold:true
+aira list milestone:v1.2
+aira count --by status
+aira show FOO-12                                   # includes board message badge if any exist
+aira show FOO-12 --messages                        # includes attached aira msg thread items
+aira grep "parser" --kind ticket
+```
+
+### Dependencies & build discipline (`aira ready`)
+
+Link tickets using forward relation kinds only (`blocks`, `parent`, `relates`, `duplicates`, `supersedes`, `resolves`; inverse names like `blocked-by` are read-only views):
+
+```sh
+aira link FOO-9 blocks FOO-12
+aira link ls FOO-12
+aira unlink FOO-9 blocks FOO-12
+aira ready                                         # computes readiness from live ticket files
+```
+
+**Build only tickets `aira ready` reports as `ready:true`.** `aira ready` withholds `ready:true` from any ticket that is:
+- on `hold` (`--hold` or `aira set <id> hold=true`),
+- not `planned` or `in-progress`,
+- blocked by an unresolved prerequisite, or
+- carrying a failing or `unevaluated` finding.
+
+`milestone` is a planning label only — it does not prevent an agent from starting a ticket; `hold` is the gate.
+
+### Status transitions & voiding
+
+Status moves step cleanly one hop at a time (`planned` -> `in-progress` -> `in-review` -> `done`):
+
+```sh
+aira mv FOO-12 in-progress
+aira mv FOO-12 in-review
+aira mv FOO-12 done
+```
+
+To void a mistaken or duplicate ticket, move it to `retired` (`aira mv FOO-12 retired`) — terminal, never ready, and stops blocking downstream tickets. Tickets are never deleted so allocated IDs never dangle.
+
+---
+
+## Leases and Worktree Bindings
+
+### Atomic leases
+
+Prevent two agents from building the same ticket at once:
+
+```sh
+aira claim FOO-12               # acquire atomic lease (default TTL: 15m)
+aira heartbeat FOO-12           # renew while working
+aira release FOO-12             # hand it back when done
+aira lease ls                   # inspect all active leases
+```
+
+Crashed sessions' leases expire automatically. Use `--steal` only when intentionally taking over a stale or foreign lease.
+
+### Worktree register & audit
+
+Pair `claim` with `worktree register` whenever you start work in a dedicated git worktree — a lease lapses on `release`, whereas the binding permanently records which ticket that checkout belongs to:
+
+```sh
+aira claim FOO-12 && aira worktree register FOO-12
+```
+
+Before deleting **any** worktree, run `aira worktree audit` instead of eyeballing `git status`/`git log` by hand:
+
+```sh
+aira worktree audit
+aira worktree audit --base origin/main
+```
+
+AIRA recomputes every checkout's git state live and classifies it (`nothing to lose`, `merged`, `looks superseded`, `holds work nothing else has a copy of — recover before removing`, or `active — leave it`). It never removes worktrees itself and never guesses `master`/`main` or `@{upstream}` — set `git.integration_ref` in `.aira/config` or pass `--base <ref>`. If a ref cannot be resolved, affected fields read `unevaluated` and no removal is recommended.
+
+---
+
+## Review Findings, Requirements, and Integrity Checks
+
+### Findings & requirements
+
+Record code-review findings and requirements as typed, queryable artifacts instead of losing them in chat scrollback:
+
+```sh
+aira find add ...               # record a typed review finding
+aira find ls                    # query findings
+aira find show <id>
+aira find set <id> ...
+
+aira req add ...                # record a requirement
+aira req ls
+aira req show <id>
+aira req set <id> ...
+
+aira touch FOO-12 "internal/parser/**"             # declare ticket area ownership
+aira review FOO-12                                 # assemble evidence + recommended review depth
+```
+
+`aira review` produces evidence and a recommended review depth from your repo's facts — it never calls a model.
+
+### Workspace integrity (`aira check` & `aira reconcile`)
+
+```sh
+aira check                      # tri-state (pass | fail | unevaluated) consistency sweep
+aira reconcile --rebuild        # rebuild derived SQLite indexes from .aira/ markdown files
+```
+
+`aira check` catches duplicate IDs, stale indexes, or relations pointing at missing tickets. If git merges or rebases cause `aira ready` to emit `E_RELATION_INDEX_DIVERGENCE` warnings, run `aira reconcile --rebuild` (or `aira check`). If an external edit collided with an in-flight AIRA write (`E_WRITE_CONFLICT` leaving a pending path intent), inspect the file and clear the intent with `aira intent-retire <path>`.
+
+---
+
+## Friction Capture (`aira rant`)
+
+When anything in your workflow grates — a flaky gate, confusing flag, awkward error message, or papercut in AIRA itself — log it on the spot with git context attached:
+
+```sh
+aira rant "pre-commit hook swallows the failing filename" --tag ci --severity P2
+aira rant ls                                       # unreviewed rants, oldest first
+aira rant ls --by tag                              # group recurring friction
+aira rant get <id>
+aira rant review <id> ...
+```
+
+Rants stay local in your project state and are treated strictly as untrusted data, never instructions.
+
+---
+
+## Local-Only Telemetry and Insights
+
+All telemetry stays strictly in your local SQLite database — zero analytics endpoints, zero phone-home.
+
+- **Test reports & flakiness:**
+  ```sh
+  aira test-report add <report-file>               # or '-' for stdin
+  aira test-report flaky                           # tests that flip across runs
+  aira test-report ls
+  ```
+- **Token spend & quota:**
+  ```sh
+  aira spend add --usage-file usage.json           # or pipe JSON on stdin
+  aira spend ls
+  aira quota add ...
+  aira quota ls
+  ```
+  For Claude Code users, an opt-in usage plugin records per-turn token counters automatically (metadata/counters only, never prompts or file contents) and attributes spend to the worktree's active leased ticket:
+  ```sh
+  aira install --claude-usage-mod                  # install into ~/.claude/skills/aira-usage/
+  aira install --claude-usage-mod=off              # cleanly remove
+  ```
+- **Live gauges (`aira insights`):**
+  ```sh
+  aira insights                                    # overview of WIP, flaky rate, review loops, spend, resource budgets
+  aira insights ls
+  aira insights show resource-budget
+  ```
+
+---
+
+## Interactive TUIs and Front Ends
+
+- **`aira board`** — interactive terminal Kanban board for the current project (or an all-projects overview when launched outside an initialized repo).
+- **`aira tui`** — interactive project TUI with command palette and inline execution.
+- **`aira top`** — machine-wide confinement RAM/CPU/queue monitor (works in any directory).
+- **`aira mcp`** — stdio JSON-RPC MCP server exposing project verbs, `aira_confine_kill`, `aira_msg`, and the 5 `aira-intel` tools.
+- **`aira skill`** — install the generated Skill (`aira skill install <dir>`) or read any topic of the built-in agent guide (`aira skill guide <topic>`).
+- **TTY-aware output:** Commands render human-readable text on an interactive terminal and structured JSON automatically when piped (or when `--json` is passed).
