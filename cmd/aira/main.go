@@ -198,6 +198,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	if verb == "intel" {
 		return runIntelCommand(context.Background(), args[1:], scopeDirOption, renderJSON, stdout, stderr)
 	}
+	if verb == "msg" {
+		return runMsgCommand(context.Background(), args[1:], scopeDir, renderJSON, stdin, stdout, stderr, injected)
+	}
 	// AIRA-176. `aira worktree <subverb>` is spelled as one canonical verb
 	// (`worktree-register` / `worktree-audit`) everywhere below it, exactly as
 	// `confine --list` is spelled `confine-list`. The rewrite happens here, before
@@ -707,7 +710,17 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		defer stopWatch()
 		return runWatchLoop(watchCtx, dispatcher, scope, request, jsonOutput, stdout, stderr)
 	}
+	wantShowMessages := false
+	if verb == "show" || verb == "get" {
+		if v, ok := request.Args["messages"].(bool); ok {
+			wantShowMessages = v
+		}
+		delete(request.Args, "messages")
+	}
 	response := dispatcher.Dispatch(context.Background(), scope, request)
+	if (verb == "show" || verb == "get") && response.OK {
+		attachShowBoardMessages(context.Background(), dispatcher, &response, wantShowMessages, options["fields"])
+	}
 	if verb == "git" && !renderJSON && response.OK && faceStdout.needsSeparator() {
 		_, _ = io.WriteString(stdout, "\n")
 	}
@@ -832,6 +845,10 @@ func parseArgsOptionTables() (map[string]map[string]bool, map[string]map[string]
 			if desc.Name == "ready" {
 				opts["list"] = true
 				bopts["list"] = true
+			}
+			if desc.Name == "show" {
+				opts["messages"] = true
+				bopts["messages"] = true
 			}
 			allowed[desc.Name] = opts
 			if len(bopts) > 0 {
@@ -995,6 +1012,15 @@ func parseInstallDescriptorArgs(argv []string) ([]string, map[string]string, err
 			if hasValue {
 				options[name] = value
 			}
+		case "board-hooks":
+			if !hasValue {
+				options[name] = "true"
+			} else {
+				if err := validateInstallBoardHooksArg(value); err != nil {
+					return nil, nil, err
+				}
+				options[name] = value
+			}
 		case "memory-max", "memory-high", "watchdog", "watchdog-interval", "slice-ceiling", "cpu-slots-per-core", "pin-charge", "pin-charge-factor", "small-lane", "small-lane-job-max", "register-project":
 			if !hasValue {
 				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
@@ -1012,6 +1038,23 @@ func parseInstallDescriptorArgs(argv []string) ([]string, map[string]string, err
 		}
 	}
 	return nil, options, nil
+}
+
+func validateInstallBoardHooksArg(value string) error {
+	if value == "" {
+		return fmt.Errorf("E_INSTALL_ARGUMENT_INVALID: option --board-hooks takes no value, =all, =off, or a comma-separated list of claude,agy,codex,opencode")
+	}
+	if value == "all" || value == "off" {
+		return nil
+	}
+	for _, part := range strings.Split(value, ",") {
+		switch strings.TrimSpace(part) {
+		case "claude", "agy", "codex", "opencode":
+		default:
+			return fmt.Errorf("E_INSTALL_ARGUMENT_INVALID: option --board-hooks=%q contains invalid harness %q; expected all, off, or claude,agy,codex,opencode", value, part)
+		}
+	}
+	return nil
 }
 
 // summaryFileAbsolutePath makes a --summary-file path absolute WITHOUT
@@ -2950,6 +2993,9 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 		args["selector"] = positional[0]
 		if rawFields, provided := options["fields"]; provided {
 			args["fields"] = splitComma(rawFields)
+		}
+		if options["messages"] == "true" {
+			args["messages"] = true
 		}
 	case "review":
 		if len(positional) != 1 {

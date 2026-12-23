@@ -107,8 +107,8 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 			return core.Response{Code: code, Error: scopeDirErr.Error(), Exit: codes.ExitForCode(code)}
 		}
 		canonical := core.CanonicalVerb(request.Verb)
-		switch canonical {
-		case "init":
+		switch {
+		case canonical == "init":
 			scopeCache.invalidate(scopeDir)
 			project, discoverErr := app.DiscoverBootstrap(requestContext, scopeDir)
 			if discoverErr != nil {
@@ -116,10 +116,12 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 			} else {
 				scope = bootstrapScope(project, paths)
 			}
-		case "eject":
+		case canonical == "eject":
 			scopeCache.invalidate(scopeDir)
 			scope = daemon.WorktreeScope{}
-		case "confine-log", "confine-input", "confine-stats":
+		case core.IsMsgDaemonVerb(canonical):
+			scope = daemon.WorktreeScope{}
+		case canonical == "confine-log" || canonical == "confine-input" || canonical == "confine-stats":
 			scope = daemon.WorktreeScope{}
 			owner, ownerErr := resolveConfineOwner(requestContext, stringRequestArg(request.Args, "owner"))
 			if ownerErr != nil {
@@ -130,7 +132,7 @@ func runMCPWithDispatcher(ctx context.Context, input io.Reader, output, diagnost
 				}
 				request.Args["owner"] = owner
 			}
-		case "confine-list", "confine-kill", "confine-front", "confine-resize", "confine-budget":
+		case canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-budget":
 			scope = daemon.WorktreeScope{}
 			owner, ownerErr := resolveConfineOwner(requestContext, stringRequestArg(request.Args, "owner"))
 			if ownerErr != nil {

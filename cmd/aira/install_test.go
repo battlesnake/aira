@@ -164,3 +164,24 @@ func TestInstallParseArgsAcceptsClaudeUsageMod(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallParseArgsAcceptsBoardHooks(t *testing.T) {
+	for argv, want := range map[string]string{
+		"--board-hooks":                "true",
+		"--board-hooks=all":            "all",
+		"--board-hooks=off":            "off",
+		"--board-hooks=claude":         "claude",
+		"--board-hooks=claude,agy":     "claude,agy",
+		"--board-hooks=codex,opencode": "codex,opencode",
+	} {
+		positionals, options, err := parseArgs("install", []string{argv})
+		if err != nil || len(positionals) != 0 || options["board-hooks"] != want {
+			t.Fatalf("%q: positionals=%q options=%q err=%v, want %q", argv, positionals, options, err, want)
+		}
+	}
+	for _, bad := range []string{"--board-hooks=", "--board-hooks=bogus", "--board-hooks=claude,", "--board-hooks=,agy", "--board-hooks=on"} {
+		if _, _, err := parseArgs("install", []string{bad}); err == nil || !strings.Contains(err.Error(), "E_INSTALL_ARGUMENT_INVALID") {
+			t.Fatalf("%s err=%v, want E_INSTALL_ARGUMENT_INVALID", bad, err)
+		}
+	}
+}

@@ -33,6 +33,7 @@ var guideTopics = []GuideTopic{
 	{"worktrees", "Worktrees: register when you start, audit before you remove"},
 	{"honesty", "Honesty contract"},
 	{"intel", "Code and repo intelligence (`aira intel` and MCP intel tools)"},
+	{"board", "Global agent messageboard (`aira msg` and `aira_msg`)"},
 }
 
 // GuideTopics returns the guide topics in guide order.
