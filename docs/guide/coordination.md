@@ -152,7 +152,7 @@ aira reconcile --rebuild        # rebuild derived SQLite indexes from .aira/ mar
 When anything in your workflow grates — a flaky gate, confusing flag, awkward error message, or papercut in AIRA itself — log it on the spot with git context attached:
 
 ```sh
-aira rant "pre-commit hook swallows the failing filename" --tag ci --severity P2
+aira rant "pre-commit hook swallows the failing filename" --tag ci --severity annoyance
 aira rant ls                                       # unreviewed rants, oldest first
 aira rant ls --by tag                              # group recurring friction
 aira rant get <id>

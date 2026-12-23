@@ -54,7 +54,7 @@ Inspect a file or symbol: AST outline, exact symbol bodies, callers/callees spli
 ```sh
 aira intel inspect internal/daemon/board.go --op target
 aira intel inspect internal/daemon/board.go --op outline
-aira intel inspect internal/daemon/board.go --op symbol --names handleMsgPost,handleMsgPoll --slices
+aira intel inspect internal/daemon/board.go --op symbol --names handleBoardPost,handleBoardPoll --slices
 ```
 
 ### 2. `aira_docs` / `aira intel docs`
@@ -138,7 +138,7 @@ Unknown fields inside `"intel"` are strictly rejected (`E_CONFIG_INVALID`). See 
 
 ## Optional Local GPU Sidecar
 
-GPU inference is **off by default** (`intel.gpu.llm_url` and `embed_url` unset) and only accepts localhost URLs (`127.0.0.1` / `localhost`). Defaults are tuned to prevent desktop/WSL2 stutters (`vram_budget: "9G"`, `max_slots: 2`, `scout_timeout_ms: 9000`, `max_output_tokens: 1024`, `temperature: 0.0`, input prompts `<= 4096` tokens, secrets redacted before prompts).
+GPU inference is **off by default** (`intel.gpu.llm_url` and `embed_url` unset) and only accepts localhost URLs (`127.0.0.1` / `localhost`). Config defaults under `intel.gpu` are tuned to prevent desktop/WSL2 stutters (`vram_budget: "9G"`, `max_slots: 2`, `scout_timeout_ms: 9000`, `max_output_tokens: 1024`); at runtime, inference also enforces fixed non-configurable safeguards (temperature hardcoded to `0.0`, input prompts capped at `<= 4096` tokens, and deterministic secret redaction before prompts).
 
 Print the recommended stutter-free `llama-server` command (keep GGUF models on native ext4 `~/models/`, never `/mnt/c/`):
 
