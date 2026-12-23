@@ -235,32 +235,24 @@ func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
 	}
 }
 
-// readVRAMSnapshot returns the next snapshot to publish, or nil to keep the
-// current one, which then ages out on its own.
-func (s *Server) readVRAMSnapshot() *vramSnapshot {
+// readVRAMSnapshot returns the next reading. learned=false means that sysmon had no
+// admissible reading and nvidia-smi was not launched.
+func (s *Server) readVRAMSnapshot(now time.Time) (next *vramSnapshot, learned bool) {
 	if s.vramReader != nil {
 		total, free, ok := s.vramReader()
-		return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}
+		return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}, true
 	}
-	now := s.admitNowTime()
 	paths := s.vramSysmonPaths
 	if paths == nil {
 		paths = sysmonCandidatePaths()
 	}
 	if total, free, sampledAt, ok := readSysmonVRAMFromPaths(paths, now, s.vramSysmonMaxAgeDur()); ok {
 		s.vramSmiGate.noteSysmon(sampledAt)
-		return &vramSnapshot{total: total, free: free, evaluated: true, sampledAt: sampledAt}
+		return &vramSnapshot{total: total, free: free, evaluated: true, sampledAt: sampledAt}, true
 	}
 	s.vramSmiGate.noteSysmon(newestSysmonReading(paths, now, sysmonSuppressesSmi))
 	total, free, ok, launched := s.readNvidiaSmiGated()
-	prev := s.vramSnap.Load()
-	if prev != nil && prev.evaluated {
-		age := now.Sub(prev.sampledAt)
-		if age < 0 || (!launched && age <= s.vramSysmonMaxAgeDur()) {
-			return nil // a newer reading was published meanwhile, or this one still counts
-		}
-	}
-	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}
+	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}, launched
 }
 
 func (s *Server) vramSysmonMaxAgeDur() time.Duration {
@@ -282,16 +274,34 @@ func (s *Server) vramStalenessDur() time.Duration {
 }
 
 func (s *Server) vramSampleOnce() {
-	next := s.readVRAMSnapshot()
-	if next == nil {
-		return
-	}
-	now := s.admitNowTime()
-	prev := s.vramSnap.Swap(next)
-	if prev == nil || prev.evaluated != next.evaluated || prev.free != next.free || prev.total != next.total ||
-		(prev.evaluated && next.evaluated && now.Sub(prev.sampledAt) > s.vramStalenessDur()) {
+	started := s.admitNowTime()
+	next, learned := s.readVRAMSnapshot(started)
+	if s.publishVRAMSnapshot(next, learned, started) {
 		s.kickAdmitQueue()
 	}
+}
+
+// publishVRAMSnapshot publishes under the admission queue's lock, so a reading never
+// changes between a job's fit check and its grant (AIRA-406). It reports whether
+// waiting jobs should be looked at again.
+func (s *Server) publishVRAMSnapshot(next *vramSnapshot, learned bool, started time.Time) bool {
+	s.admitRegistryMu.Lock()
+	queue := s.admitQueue
+	s.admitRegistryMu.Unlock()
+	if queue != nil {
+		queue.mu.Lock()
+		defer queue.mu.Unlock()
+	}
+	prev := s.vramSnap.Load()
+	if !next.evaluated && prev != nil && prev.evaluated {
+		age := started.Sub(prev.sampledAt)
+		if age < 0 || (!learned && age <= s.vramSysmonMaxAgeDur()) {
+			return false // a newer reading was published meanwhile, or this one still counts
+		}
+	}
+	s.vramSnap.Store(next)
+	return prev == nil || prev.evaluated != next.evaluated || prev.free != next.free || prev.total != next.total ||
+		(prev.evaluated && next.evaluated && s.admitNowTime().Sub(prev.sampledAt) > s.vramStalenessDur())
 }
 
 func (s *Server) vramCurrent() vramSnapshot {

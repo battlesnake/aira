@@ -316,31 +316,28 @@ func TestRacingReadersStartOneNvidiaSmi(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-406 — a lease granted just as the reading expires keeps its memory
-// booked past the ramp window until a later reading shows it in use.
-func TestGrantWithExpiredReadingKeepsVRAMBooked(t *testing.T) {
+// verifies: AIRA-406 — a reading cannot change while the admission queue is locked,
+// that is between a job's fit check and its grant.
+func TestVRAMReadingIsPublishedUnderQueueLock(t *testing.T) {
 	const G = vramTestGiB
 	s, clock, _ := newSmiGateServer(t)
-	lease := &admitWaiter{seq: 1, vram: 8 * G, state: admitGranted, accounted: true, grantedAt: clock.now()}
-	queue := &sliceQueue{path: "/slice", server: s}
-	queue.mu.Lock()
-	defer queue.mu.Unlock()
-	s.vramSnap.Store(&vramSnapshot{})
-	s.recordVRAMGrantFloorLocked(queue, lease, clock.now())
-	queue.waiters = []*admitWaiter{lease}
-	ramp := func(free int64) int64 {
-		s.vramSnap.Store(&vramSnapshot{total: 16 * G, free: free, evaluated: true, sampledAt: clock.now()})
-		_, _, _, vramRamp := s.effectiveRampLocked(queue, clock.now(), 0)
-		return vramRamp
+	before := &vramSnapshot{total: 16 * G, free: 12 * G, evaluated: true, sampledAt: clock.now()}
+	s.vramSnap.Store(before)
+	s.admitQueue = &sliceQueue{path: "/slice", server: s, kick: make(chan struct{}, 1)}
+	read, done := make(chan struct{}), make(chan struct{})
+	s.vramReader = func() (int64, int64, bool) { close(read); return 0, 0, false }
+	s.admitQueue.mu.Lock()
+	go func() { defer close(done); s.vramSampleOnce() }()
+	<-read
+	time.Sleep(20 * time.Millisecond) // lets a publication that skips the lock land
+	during := s.vramSnap.Load()
+	s.admitQueue.mu.Unlock()
+	<-done
+	if during != before {
+		t.Fatal("the reading changed while the admission queue was locked")
 	}
-	clock.advance(vramRampWindow + time.Second)
-	for range 2 {
-		if got := ramp(14 * G); got != 8*G {
-			t.Fatalf("ramp = %d with nothing allocated yet, want the full 8G", got)
-		}
-	}
-	if got := ramp(6 * G); got != 0 {
-		t.Fatalf("ramp = %d once the 8G is in use, want 0", got)
+	if s.vramCurrent().evaluated {
+		t.Fatal("the failed reading was not published after the unlock")
 	}
 }
 
