@@ -254,8 +254,11 @@ func (s *Server) readVRAMSnapshot() *vramSnapshot {
 	s.vramSmiGate.noteSysmon(newestSysmonReading(paths, now, sysmonSuppressesSmi))
 	total, free, ok, launched := s.readNvidiaSmiGated()
 	prev := s.vramSnap.Load()
-	if prev != nil && (!launched || (prev.evaluated && prev.sampledAt.After(now))) {
-		return nil // nothing learned, or a newer reading was published meanwhile
+	if prev != nil && prev.evaluated {
+		age := now.Sub(prev.sampledAt)
+		if age < 0 || (!launched && age <= s.vramSysmonMaxAgeDur()) {
+			return nil // a newer reading was published meanwhile, or this one still counts
+		}
 	}
 	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}
 }

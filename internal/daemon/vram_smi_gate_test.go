@@ -56,7 +56,7 @@ func TestSysmonReadingWithinFiveMinutesSuppressesNvidiaSmi(t *testing.T) {
 				t.Fatalf("at 6s: snap=%+v, want the 12G sysmon reading", snap)
 			}
 			tc.then(t, path, start)
-			for _, step := range []time.Duration{5 * time.Second, 5*time.Minute - 11*time.Second} {
+			for _, step := range []time.Duration{time.Millisecond, 5*time.Minute - 6*time.Second - time.Millisecond} {
 				clock.advance(step)
 				s.vramSampleOnce()
 				if launches != 0 || s.vramCurrent().evaluated {
