@@ -121,3 +121,17 @@ Prevents VRAM-exhaustion lockup for honest declarers — the owner's stated prob
 - **GPU-exclusive mode.** Separate feature; collides with the single-`exclusive`-per-slice model (needs a distinct derived axis). Necessity for the lockup problem is unproven once admission exists (the AIRA-224/247 pattern). Decide only if a real need arrives.
 - **`@aira_vram` aitest annotation + worker-admit `VRAMBytes` wiring.** aitest-specific sugar mirroring `@aira_cpu`; add when a test suite needs per-test VRAM (deploy will request it, like `@aira_cpu`). One future coordinated proto bump then.
 - **Per-GPU ledger + multi-GPU placement.** Aggregate scalar now; document the non-fungibility gap. Build the vector fit + placement layer only when a multi-GPU target is real.
+
+## Amendment 2026-12-23 (AIRA-406): when nvidia-smi may be launched
+
+Measured on the owner's WSL2 box: each `nvidia-smi` launch leaves about 17 allocations (6 KB) in Windows' nonpaged pool (tag `NVRM`; 10 launches, +170, not freed), and one launch blocked for 280 s in the uninterruptible `dxgvmb_send_sync_msg`, where neither SIGTERM nor SIGKILL ends it. The old fallback launched every 2 s and waited for the process, so a hang also stopped the sampler.
+
+Rules (owner):
+
+1. With a sysmon reading at most 5 minutes old, `nvidia-smi` is not launched. The reading is used for admission, and the daemon keeps it when a later sysmon file is missing, stale or reports an error.
+2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running).
+3. At most one `nvidia-smi` process exists at a time. Concurrent readers share it, and a hung one is never waited on for more than 5 s.
+
+Why a 5-minute-old reading is safe for AIRA's own jobs: `effBudget - outstanding` books every lease, and a lease granted since the reading stays in the VRAM ramp through `vramGrantFloor` until a newer reading shows its memory in use. Accepted gap: undeclared GPU use that started since the reading is not seen. During a backoff with no reading under 5 minutes old, `--vram` jobs are refused or held as `vram-unavailable`, never admitted on a guess.
+
+Deferred: with no sysmon and a healthy `nvidia-smi`, the fallback still launches every 2 s. The backoff is in memory, so a daemon restart clears it.

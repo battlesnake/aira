@@ -304,11 +304,11 @@ func TestSysmonCandidatePathsOrderAndEnv(t *testing.T) {
 }
 
 func TestSysmonMaxAgeFromEnvAndCap(t *testing.T) {
-	t.Run("default 6s under 10s staleness", func(t *testing.T) {
+	t.Run("default 5m matches default staleness", func(t *testing.T) {
 		t.Setenv(sysmonEnvMaxAge, "")
-		s := &Server{vramStaleness: 10 * time.Second}
-		if got := s.vramSysmonMaxAgeDur(); got != 6*time.Second {
-			t.Fatalf("got %v, want 6s", got)
+		s := &Server{}
+		if got := s.vramSysmonMaxAgeDur(); got != 5*time.Minute {
+			t.Fatalf("got %v, want 5m", got)
 		}
 	})
 
@@ -320,7 +320,7 @@ func TestSysmonMaxAgeFromEnvAndCap(t *testing.T) {
 		}
 	})
 
-	t.Run("default capped when vramStaleness smaller than 6s", func(t *testing.T) {
+	t.Run("default capped when vramStaleness is smaller", func(t *testing.T) {
 		t.Setenv(sysmonEnvMaxAge, "")
 		s := &Server{vramStaleness: 4 * time.Second}
 		if got := s.vramSysmonMaxAgeDur(); got != 4*time.Second {
@@ -338,9 +338,9 @@ func TestSysmonMaxAgeFromEnvAndCap(t *testing.T) {
 
 	t.Run("invalid env falls back to default", func(t *testing.T) {
 		t.Setenv(sysmonEnvMaxAge, "not-a-duration")
-		s := &Server{vramStaleness: 10 * time.Second}
-		if got := s.vramSysmonMaxAgeDur(); got != 6*time.Second {
-			t.Fatalf("got %v, want 6s default", got)
+		s := &Server{}
+		if got := s.vramSysmonMaxAgeDur(); got != 5*time.Minute {
+			t.Fatalf("got %v, want 5m default", got)
 		}
 	})
 }

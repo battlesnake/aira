@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aira/internal/runner"
@@ -18,9 +19,21 @@ import (
 // seam takes precedence in tests).
 
 const (
-	defaultVRAMHeadroom  = int64(1) << 30 // 1 GiB
-	defaultVRAMStaleness = 10 * time.Second
+	defaultVRAMHeadroom = int64(1) << 30 // 1 GiB
+	// defaultVRAMStaleness is how old a reading may be and still admit work
+	// (AIRA-406). An old reading cannot hide AIRA's own leases: the budget term
+	// books every one, and a lease granted after the reading stays in the ramp
+	// (vramGrantFloor) until a newer reading shows its memory in use. Only
+	// undeclared use that started since the reading can be missed.
+	defaultVRAMStaleness = 5 * time.Minute
 	vramSampleCadence    = 2 * time.Second
+	// nvidia-smi normally answers in 30-80 ms. On WSL2 each launch leaks Windows
+	// kernel memory, and one can block for minutes in an uninterruptible call
+	// that no signal ends, so a failed or slow launch stops further launches for
+	// nvidiaSmiBackoff.
+	nvidiaSmiTimeout = 5 * time.Second
+	nvidiaSmiSlow    = 2 * time.Second
+	nvidiaSmiBackoff = 10 * time.Minute
 	// vramRampWindow covers newly granted GPU leases whose allocation may not
 	// yet appear in nvidia-smi free.
 	vramRampWindow = 10 * time.Second
@@ -31,6 +44,23 @@ type vramSnapshot struct {
 	free      int64
 	evaluated bool
 	sampledAt time.Time
+	// fromSysmon marks a sysmon reading. While it is fresh, nvidia-smi is not
+	// launched even if the sysmon file has since gone missing or reports an error.
+	fromSysmon bool
+}
+
+// nvidiaSmiCall is one launch; done closes after its result fields are set.
+type nvidiaSmiCall struct {
+	done        chan struct{}
+	total, free int64
+	ok          bool
+}
+
+// nvidiaSmiGate allows one nvidia-smi process at a time and holds the backoff.
+type nvidiaSmiGate struct {
+	mu           sync.Mutex
+	call         *nvidiaSmiCall // non-nil while a launch has not returned
+	blockedUntil time.Time
 }
 
 // vramAdmitAvailable computes signed VRAM availability without double-counting
@@ -90,7 +120,7 @@ func parseMiBField(field string) (int64, bool) {
 }
 
 func readNvidiaSmiVRAM() (total, free int64, ok bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), nvidiaSmiTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits")
 	out, err := cmd.Output()
@@ -104,32 +134,85 @@ func (s *Server) vramSysmonMaxAgeDur() time.Duration {
 	return sysmonMaxAgeFromEnv(s.vramStalenessDur())
 }
 
-func (s *Server) readVRAMWithTime() (total, free int64, sampledAt time.Time, ok bool) {
-	if s.vramReader != nil {
-		total, free, ok = s.vramReader()
-		return total, free, s.admitNowTime(), ok
+// readNvidiaSmiGated reads through the gate. launched=false means the backoff
+// refused the read, so the caller learned nothing new. Concurrent callers share
+// one launch. The launch runs in its own goroutine because a process stuck in an
+// uninterruptible call outlives its kill, and waiting for it would stop the sampler.
+func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
+	gate := &s.vramSmiGate
+	gate.mu.Lock()
+	if s.admitNowTime().Before(gate.blockedUntil) {
+		gate.mu.Unlock()
+		return 0, 0, false, false
 	}
-	now := s.admitNowTime()
-	maxAge := s.vramSysmonMaxAgeDur()
-	if s.vramSysmonPaths != nil {
-		total, free, sampledAt, ok = readSysmonVRAMFromPaths(s.vramSysmonPaths, now, maxAge)
-	} else {
-		total, free, sampledAt, ok = readSysmonVRAM(now, maxAge)
+	call := gate.call
+	if call == nil {
+		call = &nvidiaSmiCall{done: make(chan struct{})}
+		gate.call = call
+		read := s.vramNvidiaSmiReader
+		if read == nil {
+			read = readNvidiaSmiVRAM
+		}
+		go func() {
+			started := s.admitNowTime()
+			t, f, good := read()
+			ended := s.admitNowTime()
+			gate.mu.Lock()
+			call.total, call.free, call.ok = t, f, good
+			if !good || ended.Sub(started) > nvidiaSmiSlow {
+				gate.blockedUntil = ended.Add(nvidiaSmiBackoff)
+			}
+			gate.call = nil
+			gate.mu.Unlock()
+			close(call.done)
+		}()
 	}
-	if ok {
-		return total, free, sampledAt, true
+	gate.mu.Unlock()
+
+	timeout := s.vramSmiTimeout
+	if timeout <= 0 {
+		timeout = nvidiaSmiTimeout
 	}
-	if s.vramNvidiaSmiReader != nil {
-		total, free, ok = s.vramNvidiaSmiReader()
-	} else {
-		total, free, ok = readNvidiaSmiVRAM()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-call.done:
+		return call.total, call.free, call.ok, true
+	case <-timer.C:
+		gate.mu.Lock()
+		if gate.call == call {
+			gate.blockedUntil = s.admitNowTime().Add(nvidiaSmiBackoff)
+		}
+		gate.mu.Unlock()
+		return 0, 0, false, true
 	}
-	return total, free, s.admitNowTime(), ok
 }
 
-func (s *Server) readVRAM() (total, free int64, ok bool) {
-	total, free, _, ok = s.readVRAMWithTime()
-	return total, free, ok
+// readVRAMSnapshot returns the next snapshot to publish, or nil to keep the
+// current one, which then ages out on its own.
+func (s *Server) readVRAMSnapshot() *vramSnapshot {
+	if s.vramReader != nil {
+		total, free, ok := s.vramReader()
+		return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}
+	}
+	now := s.admitNowTime()
+	paths := s.vramSysmonPaths
+	if paths == nil {
+		paths = sysmonCandidatePaths()
+	}
+	maxAge := s.vramSysmonMaxAgeDur()
+	if total, free, sampledAt, ok := readSysmonVRAMFromPaths(paths, now, maxAge); ok {
+		return &vramSnapshot{total: total, free: free, evaluated: true, sampledAt: sampledAt, fromSysmon: true}
+	}
+	prev := s.vramSnap.Load()
+	if prev != nil && prev.evaluated && prev.fromSysmon && now.Sub(prev.sampledAt) <= maxAge {
+		return nil
+	}
+	total, free, ok, launched := s.readNvidiaSmiGated()
+	if !launched && prev != nil {
+		return nil
+	}
+	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}
 }
 
 func (s *Server) vramHeadroomBytes() int64 {
@@ -147,11 +230,14 @@ func (s *Server) vramStalenessDur() time.Duration {
 }
 
 func (s *Server) vramSampleOnce() {
-	total, free, sampledAt, ok := s.readVRAMWithTime()
+	next := s.readVRAMSnapshot()
+	if next == nil {
+		return
+	}
 	now := s.admitNowTime()
-	prev := s.vramSnap.Swap(&vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: sampledAt})
-	if prev == nil || prev.evaluated != ok || prev.free != free || prev.total != total ||
-		(prev.evaluated && ok && now.Sub(prev.sampledAt) > s.vramStalenessDur()) {
+	prev := s.vramSnap.Swap(next)
+	if prev == nil || prev.evaluated != next.evaluated || prev.free != next.free || prev.total != next.total ||
+		(prev.evaluated && next.evaluated && now.Sub(prev.sampledAt) > s.vramStalenessDur()) {
 		s.kickAdmitQueue()
 	}
 }

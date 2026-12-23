@@ -15,7 +15,7 @@ const (
 	sysmonEnvOutputFile = "SYSMON_FILE"
 	sysmonEnvMaxAge     = "AIRA_SYSMON_MAX_AGE"
 	sysmonMaxFutureSkew = 2 * time.Second
-	defaultSysmonMaxAge = 6 * time.Second
+	defaultSysmonMaxAge = defaultVRAMStaleness
 )
 
 type sysmonSnapshot struct {
@@ -150,8 +150,4 @@ func readSysmonVRAMFromPaths(paths []string, now time.Time, maxAge time.Duration
 		return 0, 0, time.Time{}, false
 	}
 	return bestTotal, bestFree, bestSampledAt, true
-}
-
-func readSysmonVRAM(now time.Time, maxAge time.Duration) (total, free int64, sampledAt time.Time, ok bool) {
-	return readSysmonVRAMFromPaths(sysmonCandidatePaths(), now, maxAge)
 }
