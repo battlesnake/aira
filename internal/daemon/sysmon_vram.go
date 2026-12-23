@@ -13,9 +13,7 @@ import (
 const (
 	sysmonSchemaVersion = 1
 	sysmonEnvOutputFile = "SYSMON_FILE"
-	sysmonEnvMaxAge     = "AIRA_SYSMON_MAX_AGE"
 	sysmonMaxFutureSkew = 2 * time.Second
-	defaultSysmonMaxAge = defaultVRAMStaleness
 )
 
 type sysmonSnapshot struct {
@@ -38,19 +36,6 @@ type sysmonGPUDevice struct {
 	MemTotalBytes uint64 `json:"mem_total_bytes"`
 	MemFreeBytes  uint64 `json:"mem_free_bytes"`
 	MemUsedBytes  uint64 `json:"mem_used_bytes"`
-}
-
-func sysmonMaxAgeFromEnv(capDur time.Duration) time.Duration {
-	maxAge := defaultSysmonMaxAge
-	if raw := strings.TrimSpace(os.Getenv(sysmonEnvMaxAge)); raw != "" {
-		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
-			maxAge = parsed
-		}
-	}
-	if capDur > 0 && maxAge > capDur {
-		maxAge = capDur
-	}
-	return maxAge
 }
 
 func sysmonCandidatePaths() []string {

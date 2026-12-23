@@ -128,10 +128,12 @@ Measured on the owner's WSL2 box: each `nvidia-smi` launch leaves about 17 alloc
 
 Rules (owner):
 
-1. With a sysmon reading at most 5 minutes old, `nvidia-smi` is not launched. The reading is used for admission, and the daemon keeps it when a later sysmon file is missing, stale or reports an error.
-2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running).
-3. At most one `nvidia-smi` process exists at a time. Concurrent readers share it, and a hung one is never waited on for more than 5 s.
+1. Within 5 minutes of a sysmon reading, `nvidia-smi` is not launched, even if the sysmon file has since gone missing, stale or reports an error.
+2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running). The backoff is kept in `nvidia-smi-backoff` beside `state.db`, so a daemon restart does not clear it.
+3. A daemon runs at most one `nvidia-smi` at a time. Concurrent readers share it, and a hung one is never waited on for more than 5 s.
 
-Why a 5-minute-old reading is safe for AIRA's own jobs: `effBudget - outstanding` books every lease, and a lease granted since the reading stays in the VRAM ramp through `vramGrantFloor` until a newer reading shows its memory in use. A daemon restart loses those floors, and the first reading may predate a running lease; `restartFreeze` (2 s) then holds every new grant while live leases re-declare, and a re-declared lease counts in full on top of the reading (`coldVRAM`). A lease that re-declares later than that is the same accepted tail as for RAM. Accepted gap: undeclared GPU use that started since the reading is not seen. During a backoff with no reading under 5 minutes old, `--vram` jobs are refused or held as `vram-unavailable`, never admitted on a guess.
+These rules only decide launches. Admission still needs a reading at most 10 s old: letting a 5-minute-old reading admit work was built and dropped in review, because a lease released, or re-declared late after a restart, inside that window could over-book the GPU. So while sysmon is stalled or a backoff runs, `--vram` jobs are refused or held as `vram-unavailable`.
 
-Deferred: with no sysmon and a healthy `nvidia-smi`, the fallback still launches every 2 s. The backoff is in memory, so a daemon restart clears it.
+`AIRA_SYSMON_MAX_AGE` is removed: the 10 s admission bound does its job, and as an override it could defeat rule 1.
+
+Deferred: with no sysmon and a healthy `nvidia-smi`, the fallback still launches every 2 s.

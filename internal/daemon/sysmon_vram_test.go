@@ -303,48 +303,6 @@ func TestSysmonCandidatePathsOrderAndEnv(t *testing.T) {
 	})
 }
 
-func TestSysmonMaxAgeFromEnvAndCap(t *testing.T) {
-	t.Run("default 5m matches default staleness", func(t *testing.T) {
-		t.Setenv(sysmonEnvMaxAge, "")
-		s := &Server{}
-		if got := s.vramSysmonMaxAgeDur(); got != 5*time.Minute {
-			t.Fatalf("got %v, want 5m", got)
-		}
-	})
-
-	t.Run("capped at vramStalenessDur", func(t *testing.T) {
-		t.Setenv(sysmonEnvMaxAge, "30s")
-		s := &Server{vramStaleness: 10 * time.Second}
-		if got := s.vramSysmonMaxAgeDur(); got != 10*time.Second {
-			t.Fatalf("got %v, want 10s cap", got)
-		}
-	})
-
-	t.Run("default capped when vramStaleness is smaller", func(t *testing.T) {
-		t.Setenv(sysmonEnvMaxAge, "")
-		s := &Server{vramStaleness: 4 * time.Second}
-		if got := s.vramSysmonMaxAgeDur(); got != 4*time.Second {
-			t.Fatalf("got %v, want 4s cap", got)
-		}
-	})
-
-	t.Run("valid env override below cap", func(t *testing.T) {
-		t.Setenv(sysmonEnvMaxAge, "3s")
-		s := &Server{vramStaleness: 10 * time.Second}
-		if got := s.vramSysmonMaxAgeDur(); got != 3*time.Second {
-			t.Fatalf("got %v, want 3s", got)
-		}
-	})
-
-	t.Run("invalid env falls back to default", func(t *testing.T) {
-		t.Setenv(sysmonEnvMaxAge, "not-a-duration")
-		s := &Server{}
-		if got := s.vramSysmonMaxAgeDur(); got != 5*time.Minute {
-			t.Fatalf("got %v, want 5m default", got)
-		}
-	})
-}
-
 func TestVRAMSampleOnceSysmonWithNvidiaSmiFallback(t *testing.T) {
 	G := uint64(vramTestGiB)
 	dir := t.TempDir()
@@ -390,7 +348,8 @@ func TestVRAMSampleOnceSysmonWithNvidiaSmiFallback(t *testing.T) {
 
 	// 2. Stale sysmon snapshot: vramSampleOnce must fall back to nvidia-smi and
 	// stamp sampledAt = admitNowTime().
-	staleNow := now.Add(9 * time.Second)
+	staleNow := now.Add(5 * time.Minute)
+	s.admitNow = func() time.Time { return staleNow }
 	s.vramSampleOnce()
 	if fallbackCalls != 1 {
 		t.Fatalf("fallback calls = %d after stale sysmon, want 1", fallbackCalls)
