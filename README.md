@@ -1,147 +1,155 @@
 # AIRA
 
-AIRA is a shared workspace for the AI coding agents on one machine. It hands them tickets, keeps them from picking up each other's work, remembers what code review found, records what their runs cost, and stops their test suites from OOM-killing each other. Think "JIRA for agents", plus a referee for the box they share.
+AIRA is a local coordination layer and resource referee for AI coding agents sharing one Linux machine. It keeps agents across git worktrees, repositories, and harnesses from colliding on tickets, losing context, or OOM-killing each other's builds and test suites — with zero cloud services, no cgo, and nothing leaving your box.
 
-It exists because a fleet of agents across many git worktrees keeps hitting the same three walls:
+## Table of Contents
 
-- **They collide on IDs.** Two sessions allocate ticket `FOO-42` at the same moment; one of them is silently dropped in a later rebase.
-- **Review findings evaporate.** A bug caught in review lives only in some chat scrollback, so the same class of bug comes back next week.
-- **They step on each other.** With no shared record of who owns what, two agents half-build the same thing, or one builds on a prerequisite that never landed — the most expensive kind of wasted work.
+- [Quick Start](#quick-start)
+- [Core Capabilities](#core-capabilities)
+  - [1. Referee the machine (`aira confine`, `aitest`, `aira top`)](#1-referee-the-machine-aira-confine-aitest-aira-top)
+  - [2. Coordinate across repos and harnesses (`aira msg`)](#2-coordinate-across-repos-and-harnesses-aira-msg)
+  - [3. Worktree-aware code intelligence (`aira intel`)](#3-worktree-aware-code-intelligence-aira-intel)
+  - [4. Tickets, leases, reviews, friction, and telemetry](#4-tickets-leases-reviews-friction-and-telemetry)
+- [How the Pieces Fit Together](#how-the-pieces-fit-together)
+- [Honesty by Design](#honesty-by-design)
+- [Detailed Guides and Specs](#detailed-guides-and-specs)
+- [Requirements and Status](#requirements-and-status)
 
-And underneath all of that they fight over the machine: one starts a 40-worker test suite, another loads a big dataset, the OOM killer fires, and someone's passing test run dies for no reason they can see.
+## Quick Start
 
-AIRA is a single static Go binary. It keeps the durable record as plain markdown in your repo under `.aira/`, backs it with a rebuildable SQLite index, and runs a small background daemon for the cross-session bookkeeping. No cgo, no network, nothing in the cloud.
-
-## What it does
-
-### Track the work
-
-The obvious way to keep a backlog in a repo — a `BACKLOG.md`, or a counter file for the next ID — falls apart the moment you have more than one worktree or clone. Two sessions both read "next ID is 42", both write `FOO-42`, and one of them quietly loses its ticket in a later rebase. A committed index file conflicts on nearly every merge. And there is no shared notion of who is working on what.
-
-AIRA sidesteps this by not sharing a file to fight over. Adopt a repo and it becomes the authority for tickets and their IDs: each ticket is its own markdown file (`.aira/tickets/FOO-42.md`), so two agents on different tickets never touch the same file. IDs are handed out atomically by a machine-local allocator — not an in-repo counter — so two sessions can't land on the same one, even from separate worktrees. For schema-2 entries (`aira create <PREFIX> --body-file`), IDs are allocated per git common dir (one clone and its linked worktrees): two clones of one repository can hand out the same number, and git reports it as an add/add conflict when both land, unless the two files are byte-identical. In a git submodule or a `--separate-git-dir` checkout, `create` run from a linked worktree does not see the main checkout's store (git lists the git dir, not the checkout) and can reissue an ID used there, so create from the main checkout there. Human-readable indexes like a backlog or roadmap are rendered on demand and never committed, so they can't merge-conflict. The database is only an index; the git files are the truth, and it rebuilds itself from them. Already tracking a backlog elsewhere? `aira import` pulls it in.
-
-```sh
-aira init --prefixes FOO                    # adopt this repo (FOO: your ID prefix)
-aira create "Fix the parser" --kind bug --severity P1
-aira list --by status                       # what's open, grouped
-aira grep "parser"                          # full-text search across tickets
-```
-
-### Map the dependencies, find what's ready
-
-Link tickets by how they actually relate, then ask what's unblocked — so nobody half-builds behind a prerequisite that hasn't landed yet.
+Install the static `aira` binary, the memory-capped systemd slice (`aira.slice`), the per-user coordination daemon (`aira-daemon.service`), the optional Rust code-intel daemon (`aira-intel`), and post-turn messageboard hooks for any detected agent harnesses:
 
 ```sh
-aira link FOO-9 blocks FOO-12
-aira ready                                  # tickets nothing is blocking — safe to start
+./install.sh
 ```
 
-### Claim work without collisions
-
-An atomic lease says "this one is mine." Other sessions can see it, and a crashed session's lease expires so the work frees itself. This kills the two-agents-one-ticket churn.
+Want a minimal Go-only install (skipping the Rust `aira-intel` sidecar or harness hooks)?
 
 ```sh
-aira claim FOO-12                           # take it
-aira heartbeat FOO-12                       # still on it
-aira release FOO-12                         # hand it back
-aira lease ls                               # who holds what
+./install.sh --no-intel --no-board-hooks
+# or build and install directly:
+go build -o aira ./cmd/aira && ./aira install
 ```
 
-### Remember what review found
-
-Findings are typed, queryable records — not prose that scrolls off the top of a chat. Requirements and a covers/verifies graph tie code and tests back to what they are meant to satisfy, and `aira review` recommends how deeply a given change needs to be looked at.
+Once installed, three capabilities work right away:
 
 ```sh
-aira review FOO-12                          # review-depth recommendation
-aira find ls                                # findings, queryable
-aira req ls                                 # requirements
+# 1. Confine any heavy command immediately (works in any directory, no setup):
+aira confine --name tests -- make test
+
+# 2. Send a cross-repo / cross-harness handoff on the global board:
+aira msg post "Parser fix merged on feat/x" --to claude-review --kind handoff
+
+# 3. Opt a repository into ticket/lease/review coordination:
+aira init --prefixes FOO && aira ready
 ```
 
-### Run checks that can't quietly lie
+## Core Capabilities
 
-Every AIRA check has three verdicts, never two: `pass`, `fail`, or `unevaluated`. A check that couldn't establish its result reads `unevaluated` — it never reports a fake green. `aira check` sweeps the whole workspace that way, catching duplicate IDs, a stale index, or a relation pointing at a ticket that no longer exists.
+### 1. Referee the machine (`aira confine`, `aitest`, `aira top`)
+
+Multiple agents running builds, datasets, or parallel test suites on one host will otherwise trigger the kernel OOM killer and take down unrelated sessions. `aira confine` runs heavy jobs inside kernel-enforced cgroup v2 scopes under a shared memory-capped `aira.slice` (with `memory.oom.group`, `memory.swap.max=0`, RAM + CPU-slot + optional VRAM admission gating, and automatic peak-RSS learning).
 
 ```sh
-aira check                                  # integrity and health sweep
+aira confine --name build -- make build
+aira confine --delegate-ram -- pytest --aitest-workers=auto   # per-worker cgroup scopes via aitest
+aira confine --detach --name gate -- make ci
+aira confine --wait gate --diagnose                           # event-driven wait (no pgrep polling)
+aira top                                                      # live RAM/CPU/queue monitor
 ```
 
-### Measure the work, and keep it on your machine
+Full reference (flags, `--kill`/`--front`/`--resize`, `--budget`, `aitest` markers, CI modes, and outcome trailers): **[Confine & `aitest` Guide](docs/guide/confine-and-aitest.md)**.
 
-AIRA records what your work produced: test outcomes and which tests are flaky, confined runs' peak memory and CPU and whether they were OOM-killed, and — where an agent reports them — token spend and provider quota by phase and model. `aira insights` turns all of that into live gauges: work in progress, flaky rate, review-loop cost, quota burn, and more.
+### 2. Coordinate across repos and harnesses (`aira msg`)
+
+Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`seen`/`ack`/`nack`/`done` — no ping-pong loops), crash-safe two-phase cursors, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic post-turn hooks for all four harnesses (`aira install --board-hooks`).
 
 ```sh
-aira test-report flaky                      # which tests flip
-aira spend ls                               # token and compute cost
-aira insights                               # live gauges over everything above
+aira msg post "API schema updated; ready for frontend" --to frontend --ticket FOO-42 --kind handoff
+aira msg wait --as frontend --timeout 10m --auto-commit       # wakes in <1 ms, zero polling tokens
+aira msg ack MSG-17 --as frontend --reason "picking up now"
 ```
 
-None of this leaves the machine. "Metrics" here means your own numbers, written to the local database and read back by you — there is no phone-home, no analytics endpoint, nothing about your work reported anywhere. The daemon talks over a local Unix socket, never a network one, and the only remotes AIRA ever reaches are the git remotes you explicitly hand it. The numbers are yours to grep, and they stay put.
+Full reference (receipt state machine, cursors, subscriptions, MCP, and 4-harness hooks): **[Global Messageboard Guide](docs/guide/messageboard.md)**.
 
-### Referee the machine
+### 3. Worktree-aware code intelligence (`aira intel`)
 
-Heavy jobs run inside a memory-capped, deprioritised cgroup that only starts when there is room for it. If a job goes rogue it dies inside its own slice instead of taking the desktop down with it. Several sessions can run at once, and AIRA keeps their combined footprint under the cap.
+The optional Rust companion daemon (`aira-intel`) indexes repositories by git blob SHA and overlays each caller's dirty/branch worktree synchronously so answers always reflect the live checkout, never a stale `master`. Five read-only MCP tools (`aira_inspect`, `aira_docs`, `aira_impact`, `aira_diagnose`, `aira_scout`) and matching `aira intel` subcommands return bounded AST outlines, callers/callees, Markdown/ledger sections, blast-radius preflights, deduplicated failure-log clusters, and mechanically verified scout briefs (with an optional local GPU sidecar).
 
 ```sh
-aira confine -- make test
+aira intel status
+aira intel inspect internal/daemon/board.go --op target
+aira intel impact --op preflight                              # blast radius & test targets for dirty files
+aira intel diagnose --job-name gate                           # cluster failures + worktree source slices
 ```
 
-For test suites, `--delegate-ram` reserves only the parent scope's own footprint (the supervisor and framework, estimated from history like any ordinary job) instead of the whole job's peak, so a suite is not blocked behind one large reservation. Pair it with AIRA's own pytest plugin, `aitest`: the supervisor forks each worker and admits it through the daemon, which places that worker in its own kernel-enforced cgroup scope — a first-class sibling directly under the slice, not nested under the job's scope. A worker that outgrows its scope is OOM-killed alone, its test is retried once, and a second kill reports the test `unevaluated` rather than passed or failed.
+Full reference (all 5 tools, `.aira/config` `"intel"` options, repo plugins, and optional local GPU setup): **[Code Intelligence Guide](docs/guide/code-intel.md)**.
+
+### 4. Tickets, leases, reviews, friction, and telemetry
+
+Opt a repository into AIRA (`aira init`) to track work without merge conflicts: each ticket is its own markdown file under `.aira/tickets/`, IDs are allocated atomically per machine, and indexes are rendered on demand. Add dependency links, atomic claims/leases, worktree audits, queryable review findings and requirements, friction capture (`aira rant`), and local-only cost/flakiness gauges (`aira insights`).
 
 ```sh
-aira confine --delegate-ram -- pytest --aitest-workers=auto
+aira create "Fix parser edge case" --kind bug --severity P1
+aira link FOO-9 blocks FOO-12 && aira ready                   # only unblocked, unheld tickets
+aira claim FOO-12 && aira worktree register FOO-12
+aira worktree audit                                           # classify checkouts before removing
+aira rant "flag --foo should default to bar"                  # capture workflow friction on the spot
+aira insights                                                 # live local-only gauges
 ```
 
-`--delegate-ram` is efficient and fully accounted: each worker is admitted against the shared slice ledger and reserves exactly what its own `memory.max` allows, so worker growth is both contained per worker and booked on the slice. Its one residual is per-worker containment — a test needing more than its worker's reservation is OOM-killed in that one scope (and retried once). A plain `aira confine --memory-reserve R -- <cmd>` is the coarse-grained alternative, at the cost of reserving the whole-job peak.
+Full reference (tickets, `ready` discipline, leases, worktrees, findings, `check`, `rant`, `spend`, `insights`, and TUI views): **[Project Coordination Guide](docs/guide/coordination.md)**.
 
-Each worker is sized PER-TEST — a warm-import overhead plus the test's own
-declared memory increment — and the pool is scheduled largest-first so big tests
-launch early (while the slice is most free) instead of running last and idling the
-other cores. Annotate a memory-hungry test with `@pytest.mark.aira_mem("4G")` (a
-byte count or a 1024-based size suffix like `4G` or `512M`; a value that parses as
-neither warns rather than being silently ignored); an unannotated test just gets
-the overhead. Raise the overhead floor for a whole suite with
-`AIRA_AITEST_WORKER_OVERHEAD_BYTES` (default 512M, same size grammar). A worker
-that exceeds its reservation is OOM-killed alone rather than taking the suite with
-it, its test requeued once.
+## How the Pieces Fit Together
 
-A test that forks its own internal worker pool should declare
-`@pytest.mark.aira_cpu(N)`, where N is its peak fork width, so the dispatcher reserves N
-CPU cores for it against the per-slice cpu ledger and admits N-1 fewer sibling workers
-while it runs — admission accounting only, never CPU pinning. An unannotated test reserves
-one core; a malformed value warns rather than being silently ignored.
+AIRA splits cleanly into **machine-wide** tools that work in any directory (`confine`, `drain`, `top`, `msg`, `intel`) and **opt-in per-project** coordination (`aira init`). Every front end — CLI, MCP server (`aira mcp`), terminal UIs (`aira top`, `aira board`, `aira tui`), and the installable agent Skill (`aira skill`) — compiles to the same core verbs.
 
-### Capture the friction
-
-When something about the workflow is annoying or wrong, `aira rant` records it on the spot, with the git context attached, so papercuts get written down instead of evaporating. Skim the pile later; recurring friction becomes a to-do list, not a vague sense that something's off.
-
-```sh
-aira rant "the --foo flag should default to bar"
-aira rant ls                                # read them back later
+```text
+  Agents & Humans (Claude Code | Antigravity | Codex | OpenCode | Terminal)
+        │              │                 │                    │
+     CLI / TUI     MCP stdio       Post-turn hooks       aira skill
+        └──────────────┴────────┬────────┴────────────────────┘
+                                ▼
+                   ┌─────────────────────────┐
+                   │   aira (static Go bin)  │  CGO_ENABLED=0
+                   └─────┬─────────────┬─────┘
+         Unix socket     │             │ Unix socket (optional)
+         (daemon.sock)   ▼             ▼ (intel.sock)
+      ┌────────────────────────┐   ┌───────────────────────────────┐
+      │  aira-daemon (Go)      │   │  aira-intel (Rust sidecar)    │
+      │  • cgroup v2 aira.slice│   │  • AST / SCIP / FTS5 base idx │
+      │  • RAM/CPU/VRAM ledger │   │  • Live worktree overlay      │
+      │  • state.db (SQLite):  │   │  • Repo plugins & checkers    │
+      │    - global msg board  │   │  • Optional local GPU sidecar │
+      │    - confine history   │   └───────────────────────────────┘
+      │    - rebuildable index │
+      └───────────┬────────────┘
+                  │ reads/writes plain markdown truth
+                  ▼
+      <repo>/.aira/  (config, tickets/*.md, findings, requirements)
 ```
 
-## One tool, several front ends
+## Honesty by Design
 
-Everything above is one core behind thin adapters: the `aira` CLI, an MCP server so agents can call it directly, a terminal UI, and an installable Skill. They all compile to the same verbs, so the faces can't drift apart, and the help, MCP schemas, and agent guide are generated from the same tables.
+- **Three verdicts, never two.** Every check reports `pass`, `fail`, or `unevaluated`. When a cgroup counter, git ref, or sidecar cannot be established, AIRA returns `unevaluated` (exit `3`) — never a fake pass or a silent zero.
+- **No cloud, no phone-home.** Daemons bind local Unix sockets (`0600`). Metrics, spend, and board messages stay in your local SQLite database; the only network traffic AIRA ever initiates is `aira git` against remotes you pass explicitly.
+- **You own the durable record.** Project tickets, findings, and requirements are plain markdown files you can grep and diff. If `state.db` is deleted, AIRA rebuilds its project index from git.
+- **Primitives, not judgement.** AIRA records facts, enforces cgroup caps, and assembles review evidence; it never calls a remote model or silently applies quota guesses.
 
-## Honesty by design
+## Detailed Guides and Specs
 
-- **It won't lie.** A check that can't determine its answer reports `unevaluated`, never a fake pass or a silent zero. An ambiguous request is refused, not guessed.
-- **It won't sprawl.** One static binary, no cgo; the release is a single file. AIRA supplies primitives and records verdicts — it never calls a model or plays judge.
-- **It won't own your data.** Tickets, findings, and requirements are markdown you can read, grep, and diff. If AIRA's database vanished, it rebuilds from the files.
+| Document | Covers |
+|---|---|
+| [docs/guide/confine-and-aitest.md](docs/guide/confine-and-aitest.md) | `aira confine`, `--delegate-ram`, `aitest` markers (`aira_mem`/`aira_cpu`), `--wait`, `--kill`, `aira top`, CI modes |
+| [docs/guide/messageboard.md](docs/guide/messageboard.md) | `aira msg`, receipts, crash-safe cursors, zero-token `wait`, MCP `aira_msg`, 4-harness hooks |
+| [docs/guide/code-intel.md](docs/guide/code-intel.md) | `aira intel`, `aira-intel` daemon, 5 MCP tools, `.aira/config` `"intel"` block, optional GPU sidecar |
+| [docs/guide/coordination.md](docs/guide/coordination.md) | Tickets, `ready`, leases, worktree audit, review findings, requirements, `check`, `rant`, `spend`, `insights` |
+| [docs/specs/aira-board-protocol-v1.md](docs/specs/aira-board-protocol-v1.md) | Frozen SQLite v3 schema, wire JSON, error codes, and 8 state machines for `aira msg` |
+| [docs/specs/aira-intel-protocol-v1.md](docs/specs/aira-intel-protocol-v1.md) | Frozen Unix-socket NDJSON-RPC v1, plugin stdio contracts, and Mechanical Verifier spec |
+| `aira skill guide [<topic>]` | Built-in agent guide generated directly from the live dispatch tables (`about`, `confine`, `aitest`, `intel`, `board`, ...) |
 
-## Requirements
+## Requirements and Status
 
-Linux with cgroup v2 and a systemd user session, and Go to build it. AIRA is machine-local and single-user by design: no server, no network.
-
-## Install
-
-```sh
-go build -o aira ./cmd/aira
-./aira install      # creates the memory-capped slice and starts the coordination daemon
-```
-
-`aira confine` then works in any directory with no further setup. The coordination features are opt-in per repo via `aira init`.
-
-## Status
-
-Working, in daily use, and young. It targets one Linux box shared by one user; multi-machine and multi-user are out of scope. The traceability graph is advisory for now — it warns, it doesn't block. Expect sharp edges.
+- **Platform:** Linux with cgroup v2 and a systemd user session (plus `--ci=direct` / `--ci=shim` / `--ci=auto` for systemd-less containers and CI).
+- **Build tools:** Go (for `aira`); Rust / Cargo only if building the optional `aira-intel` companion.
+- **Scope:** Working and in daily use for one user on one Linux box. Multi-machine and multi-user deployments are out of scope. Expect sharp edges.
