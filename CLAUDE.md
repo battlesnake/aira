@@ -111,6 +111,14 @@ time, aira's own `aira ready` shows only the current release's committed work.
   The migration from an external `make id` allocator to `aira id` is an
   explicit Phase 1 concern. Once `aira id` exists, never hand-pick IDs.
 
+## Human-facing documentation
+
+Follow [`docs/dev/docs-style-guide.md`](docs/dev/docs-style-guide.md) whenever
+landing user-facing features, commands, flags, or workflow changes: keep
+`README.md` crisp (~150–220 lines, Pyramid Principle), push detailed reference
+into `docs/guide/*.md`, verify every documented command/flag against real code,
+check relative links, and confirm `make test-docs` exits `0`.
+
 ## Review and merge
 
 Reviews are durable engineering evidence. A plan records its scope, invariants,

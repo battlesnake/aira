@@ -1,0 +1,203 @@
+# Resource Confinement & `aitest`
+
+> Back to [README.md](../../README.md) · Related: [Code Intelligence](code-intel.md) · [Global Messageboard](messageboard.md)
+
+`aira confine` is AIRA's machine-wide resource referee. It runs memory-heavy commands inside kernel-enforced cgroup v2 scopes under a shared `aira.slice` so concurrent builds, datasets, and test suites cannot OOM-kill your desktop or each other. It works in any directory with no `aira init`.
+
+## Contents
+
+- [Basic Usage and Resource Flags](#basic-usage-and-resource-flags)
+- [Detached Jobs, Logs, and Event-Driven Waits](#detached-jobs-logs-and-event-driven-waits)
+- [Monitoring, Stopping, and Tuning Live Jobs](#monitoring-stopping-and-tuning-live-jobs)
+- [Running `pytest` Suites with `aitest`](#running-pytest-suites-with-aitest)
+- [Reading Outcomes Honestly](#reading-outcomes-honestly)
+- [Containers, Benchmarks, and Deploys](#containers-benchmarks-and-deploys)
+- [CI and Systemd-Less Hosts](#ci-and-systemd-less-hosts)
+
+---
+
+## Basic Usage and Resource Flags
+
+Wrap the outermost heavy command once (nested `aira confine` calls open a separate admission request on the same slice):
+
+```sh
+aira confine -- make test
+aira confine --name build-ui --memory-reserve 4G -- npm run build
+```
+
+Every confined scope runs with:
+- **`memory.oom.group=1`** — a runaway group-kills its own scope rather than taking down neighbours.
+- **`memory.swap.max=0`** — a memory cap is a real bound, not a threshold the job quietly pages past.
+- **Deprioritised scheduling** — nice/ionice/`oom_score_adj`, plus `cpu.weight` aging (`100 -> 10` over 30 minutes) so long jobs yield CPU to newer ones.
+- **Admission gating** — RAM (learned from the command's own peak-RSS history or a 1 GiB default prior on first run), CPU slots (`R × NumCPU`, configured once at install via `aira install --cpu-slots-per-core=R`, default `R=2`), and optional `--vram`.
+
+### Naming sessions vs. tasks
+
+- **Session owner** (`AIRA_CONFINE_OWNER=<name>` or `--owner <name>`): attributes jobs to your session in `aira top` and controls ownership checks for `--kill`/`--front`/`--resize`. Set it inline on a launch command (`AIRA_CONFINE_OWNER=backend make test`) so nested calls inherit it; avoid putting `export AIRA_CONFINE_OWNER=...` in a shared `~/.bashrc`. When unset, AIRA uses your Claude Code session (`cc-<id>`), else the git worktree, else an inferred `@cwd-...` label (inferred owners never grant kill permission without `--steal`).
+- **Task name** (`--name <label>`): identifies a specific job so you can target it by name in `--wait`, `--status`, `--kill`, and `confine-log`.
+
+### Key launch flags
+
+| Flag | Purpose |
+|---|---|
+| `--name N` | Per-job label (shown in `aira top` and `--list`; usable as a selector) |
+| `--owner ID` | Explicit session owner override |
+| `--memory-reserve S` | Pin RAM reservation (e.g. `512M`, `4G`). Omit by default so AIRA estimates from history |
+| `--memory-max S` / `--memory-high S` | Explicit scope hard/soft cap (`--memory-max` also up-charges the admission reserve to `S`) |
+| `--cpus N` | Declare CPU slots needed (admission accounting only; does not pin CPUs) |
+| `--vram S` | Gate admission against GPU VRAM budget |
+| `--timeout D` | Wall-clock deadline starting once admitted (excludes queue wait) |
+| `--cpu-timeout D` | Cumulative subtree CPU-time deadline (`user+sys`), ideal on contended boxes |
+| `--retry-on-oom` | Auto-retry once if attempt 1 is OOM-killed under an auto-estimated cap (`cap-source=auto:daemon-reserve`) |
+| `--priority high\|normal` | Queue order within your session tier (for short automated hooks/Makefiles; never for long builds/suites) |
+| `--delegate-ram` | Reserve only the parent scope's footprint and wire `aitest` per-worker sibling scopes |
+| `--exclusive` | Drain the slice and run alone (fail-closed; ideal for benchmarks) |
+| `--service` | Long-lived background service (0 CPU slots unless `--cpus` is set; opt into coexistence via `--exclusive --allow-services`) |
+| `--require-admission` | Refuse launch (`E_CONFINE_UNAVAILABLE`) if admission is `unevaluated` rather than running ungoverned |
+| `--summary-file PATH` | Append one schema-1 JSON outcome line per job for CI consumers (optional `--summary-tree-hash H`) |
+
+---
+
+## Detached Jobs, Logs, and Event-Driven Waits
+
+Use `--detach` for long runs (gates, corpus runs, sims) so the supervisor runs session-independently and captures stdout/stderr to durable files:
+
+```sh
+aira confine --detach --name ci-gate -- make ci
+```
+
+`--detach` exits `0` once the supervisor launches — **not** when the job finishes. Use AIRA's event-driven waiter and log reader instead of polling `pgrep` (polling `pgrep -f` routinely matches its own shell loop and deadlocks):
+
+```sh
+# Block event-driven on scope exit; on non-zero exit, --diagnose runs aira-intel failure clustering
+aira confine --wait ci-gate --timeout 30m --diagnose
+
+# Point-in-time status (starting | admitting | running | finished | outcome-unknown)
+aira confine --status ci-gate
+
+# Read captured output by job handle (defaults to stdout; stderr is separate)
+aira confine-log ci-gate --tail 100
+aira confine-log ci-gate --stream err --grep FAIL
+aira confine-log ci-gate --follow
+```
+
+If a detached job needs stdin (default is `/dev/null`), launch with `--detach --stdin-connect` and feed bytes with `aira confine-input <selector>` (send EOF with `aira confine-input <selector> --close`).
+
+---
+
+## Monitoring, Stopping, and Tuning Live Jobs
+
+- **Live TUI:** `aira top` shows slice RAM/CPU bars, running scopes, greyed queued jobs with the exact blocking gate (`ram`, `cpu slots`, `vram`, `behind head`, `exclusive`, `lane full`, `kept back`), and interactive hotkeys (`K` twice to kill, `f` to push to front, `e` to lower reserve, `t` to set session tier).
+- **Inspect running & queued jobs:**
+  ```sh
+  aira confine --list
+  aira confine --list --json
+  ```
+- **Stop a running job or cancel a queued one** (ownership-checked; prefer this over `kill`/`pkill`/`killall`, and never stop `aira.slice`):
+  ```sh
+  aira confine --kill ci-gate              # accepts <name|supervisor-pid|scope-id>
+  aira confine --kill ci-gate --steal      # override foreign or inferred @cwd ownership
+  ```
+  Over MCP, `aira_confine_kill` exposes the same ownership-checked kill.
+- **Queue control & live resize:**
+  ```sh
+  aira confine --front <selector>                            # operator tool: push queued job to front
+  aira confine --resize <selector> --memory-reserve 2G       # lower running job's ledger reserve (never below live RSS)
+  aira confine-session-tier <session-owner> high|medium|low  # owner-set session queue tier
+  ```
+- **Small-job lane:** Enabled by default (`aira install --small-lane SIZE|off`, `--small-lane-job-max SIZE`). Jobs booking `<= 1G` bypass larger queued jobs while the lane holds `< 4G`, keeping short checks snappy.
+- **Right-sizing & history:**
+  ```sh
+  aira confine --budget                                      # worst 50 under/over-provisioned subjects (never auto-applies)
+  aira confine --budget --direction all --grep "pytest"
+  aira confine --stats --by command --since 7d               # machine-wide execution history summary
+  aira confine --dump confine-records.jsonl                  # archival dump for CI
+  ```
+
+---
+
+## Running `pytest` Suites with `aitest`
+
+Plain `aira confine -- pytest` reserves the peak of the entire suite in one lump, causing unnecessary queue contention. For Python projects, pair `--delegate-ram` with AIRA's `aitest` pytest plugin instead of `pytest-xdist`:
+
+1. **Register the plugin (guarded)** in the project's `conftest.py` so plain `pytest` outside AIRA keeps working:
+
+   ```python
+   import importlib, os, sys
+
+   _aitest_lib = os.environ.get("AIRA_AITEST_LIB")
+   if _aitest_lib:
+       sys.path.insert(0, _aitest_lib)
+       importlib.import_module("aitest")
+       pytest_plugins = ("aitest",)
+   ```
+
+2. **Launch under `--delegate-ram`:**
+
+   ```sh
+   aira confine --delegate-ram -- pytest --aitest-workers=auto
+   ```
+
+How it works:
+- The parent scope reserves only the supervisor/framework footprint.
+- Each forked worker is admitted individually via the daemon (`worker-admit`) into its own **sibling** cgroup scope directly under `aira.slice`, sized per test (worker overhead floor + test increment) and scheduled largest-first so heavy tests start while the slice is freest.
+- A worker exceeding its reservation is OOM-killed alone without taking down the suite. Its test is retried once; a second OOM reports the test `unevaluated` rather than passed or failed.
+- `--delegate-ram` is mandatory: without it, `AIRA_AITEST_*` coordinates are stripped by design.
+
+### Per-test markers & environment knobs
+
+- `@pytest.mark.aira_mem("4G")` — declares memory increment above the worker overhead (supports byte counts or 1024-based suffixes like `512M`, `4G`, `1GiB`). Unannotated tests get the overhead floor alone.
+- `@pytest.mark.aira_cpu(N)` — reserves `N` CPU admission slots while the test runs (for tests that fork internal pools; admission accounting only, no CPU pinning).
+- `@pytest.mark.aira_failfast` — aborts the whole worker pool on failure/error/double-crash and exits pytest with code `42`.
+- `AIRA_AITEST_WORKER_OVERHEAD_BYTES` — raises the per-worker base overhead floor (default `512M`).
+- `AIRA_AITEST_MEASURE_DIR` — opts into per-worker timing and peak-memory traces.
+
+---
+
+## Reading Outcomes Honestly
+
+Always read the `confine:` stderr trailer before trusting a job's output or exit code (exit codes pass the child's status through verbatim):
+
+- **`confine: ran=no code=<CODE> ... admission=<STATE>`** — your command never executed (`saturated` = retry later; `too_large` = lower reserve; `cancelled` = cancelled via `--kill`; `unevaluated` = host/slice issue).
+- **`terminated-by=oom`** — the kernel group-killed the scope (exit `137`). Any test tally or coverage report printed beforehand is truncated and **not a real result**.
+  - `cap-source=auto:daemon-reserve`: AIRA picked the cap and recorded the OOM peak; re-run the identical command (or pass `--retry-on-oom`) and AIRA admits it higher.
+  - `cap-source=operator:--memory-max` / `operator:--memory-reserve`: you pinned the cap; raise the flag.
+- **`terminated-by=deadline:wall` / `deadline:cpu`** — `--timeout` or `--cpu-timeout` killed the scope.
+- **`scope-integrity=contained`** (or `descendant-killed`) — no process was observed escaping the scope. `migrated` or `descendant-escaped` means a child left the scope (common with `/snap/bin` tools or Chromium via D-Bus); for Playwright/Chromium, use bundled non-snap Chromium and unset `DBUS_SESSION_BUS_ADDRESS`.
+- **Over-reserve hint:** If a pinned `--memory-reserve` (`>= 2 GiB`) uses `< 60%` of its pin on a clean run, AIRA prints one stderr recommendation with a right-sized value (silence with `AIRA_CONFINE_NO_HINTS=1`).
+
+---
+
+## Containers, Benchmarks, and Deploys
+
+- **Podman (contained):** `aira confine -- podman run ...` automatically detects `podman run`, injects `--cgroups=split` (nesting the container inside your scope), and injects `--memory=<declared>` if you pinned a confine limit without passing `--memory` to podman.
+- **Docker (not contained):** `docker run` spawns containers under `/system.slice/docker-*.scope` outside `aira.slice`. Confine warns (`container=docker:not-contained`) and accounts a declared `--memory` against the ledger, but cannot enforce containment. Use `podman run` when containment matters. Note: detection matches literal `podman run` / `docker run` only (not `docker compose` or `sh -c "..."`).
+- **Benchmarks (`--exclusive`):** Drains the slice (waiting for running jobs to finish naturally without killing them) and runs your benchmark alone. Fails closed if exclusivity cannot be guaranteed. Check `exclusive=granted` on the exit trailer (`lost` means the lease broke mid-run).
+- **Deploys (`aira drain wait`):** Holds the slice empty while you deploy in another pane:
+  ```sh
+  aira drain wait --timeout 15m --reason "deploying daemon config"
+  ```
+  `--timeout` bounds the **held** window after the slice clears (Ctrl-C releases early).
+
+---
+
+## CI and Systemd-Less Hosts
+
+On containers or CI runners without a systemd user session, choose an explicit CI mode:
+
+```sh
+aira install --ci=direct          # real cgroup v2 enforcement when a writable aira.slice is delegated
+aira install --ci=shim            # advisory in-daemon RAM/CPU ledger (no cgroup scopes, no kill backstop)
+aira install --ci=auto            # probes: systemd user manager > direct cgroup v2 > ci-shim
+```
+
+Split container image builds from container startup:
+
+```sh
+# In Dockerfile RUN layer (writes bytes only, no daemon):
+aira install --ci=shim --stage=build --memory-max 16G
+# In container entrypoint (starts daemon detached):
+aira install --ci=shim --stage=start
+```
+
+In CI pipelines, add `--require-admission` (refuse rather than run ungoverned), `--summary-file <path>` (parse one JSON line per job; reusable pass requires `ran == true && exit == 0 && terminated_by == "normal"`), and optionally `--fail-fast` (CI-shim only: cancels sibling cohort jobs on the first failure). Check the resolved mode on any host with `aira install --status`.
