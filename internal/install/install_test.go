@@ -13,6 +13,8 @@ import (
 
 	"aira/internal/daemon"
 	"aira/internal/runner"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestComputeMemoryLimitsPrecedenceAndValidation(t *testing.T) {
@@ -350,6 +352,11 @@ type fakeInstallState struct {
 	mainPIDOut     string // non-empty: `show -p MainPID` prints this before a restart
 	mainPIDErr     error  // non-nil: `show -p MainPID` fails before a restart
 	lockUnreadable bool   // true: daemonStatus reports the corrupt-metadata shape before a restart
+
+	// The live systemd-oomd policy the fake systemd reports (AIRA-414).
+	loadedOld     []string
+	distroKill    bool
+	livePolicyErr error
 }
 
 func (s *fakeInstallState) unitDir() string {
@@ -367,6 +374,18 @@ func newFakeInstall(t *testing.T) (installDeps, *fakeInstallState) {
 	state.cgroup["/sys/fs/cgroup/fake/aira.slice/cgroup.subtree_control"] = []byte("memory\n")
 	state.cgroup["/sys/fs/cgroup/fake/anchor/memory.max"] = []byte("max\n")
 	d := realInstallDeps()
+	d.etcRoot = filepath.Join(state.home, "fake-etc")
+	realFstat := d.fstat
+	d.fstat = func(fd int, stat *unix.Stat_t) error {
+		if err := realFstat(fd, stat); err != nil {
+			return err
+		}
+		// Everything under the staged /etc is root's, as the real one is.
+		if path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd)); err == nil && strings.HasPrefix(path, d.etcRoot+string(filepath.Separator)) {
+			stat.Uid, stat.Gid = 0, 0
+		}
+		return nil
+	}
 	realWriteFD := d.writeFD
 	d.writeFD = func(fd int, data []byte) error { state.writes++; return realWriteFD(fd, data) }
 	d.getenv = func(name string) string {
@@ -492,6 +511,13 @@ func newFakeInstall(t *testing.T) (installDeps, *fakeInstallState) {
 				}
 			}
 			return []byte(fmt.Sprintf("%d\n", state.daemonPID)), nil
+		case strings.HasPrefix(joined, "timeout 10s systemctl show -p Id "):
+			if state.livePolicyErr != nil {
+				return nil, state.livePolicyErr
+			}
+			return fakeLiveOomdPolicy(state.uid, state.loadedOld, state.distroKill), nil
+		case joined == "systemctl is-active systemd-oomd":
+			return []byte("active\n"), nil
 		case strings.HasPrefix(joined, "systemctl --user is-active "):
 			return []byte("active\n"), nil
 		case joined == "systemctl --user show -p ControlGroup --value aira.slice":

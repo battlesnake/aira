@@ -1465,17 +1465,17 @@ func runUserInstall(d installDeps, opts installOpts) error {
 	// reason to leave a new client talking to an old daemon.
 	reportSliceLimits(d, readSliceLimits(d, slice), false)
 	enforcement := memoryEnforcementState(d, uid)
-	oomdHealthy := systemDropinsHealthy(d, uid)
 	switch {
 	case enforcement != enforcementActive:
 		// Re-login (or reboot) is genuinely required here: Delegate= only
 		// applies at the next user@.service (re)start.
 		d.logf("warning: run 'sudo aira install' to apply the /etc oomd + delegation + sysctl drop-ins, then re-login")
-	case !oomdHealthy:
+	case !systemDropinsCurrent(d):
 		// oomd/sysctl activation takes effect immediately (systemctl
 		// restart/sysctl --system); no re-login is needed for this case alone.
 		d.logf("warning: run 'sudo aira install' to apply the /etc oomd + delegation + sysctl drop-ins")
 	}
+	reportOomdPolicy(d, uid)
 	d.logf("installed: %s declares MemoryMax=%s MemoryHigh=%s; anchor active; memory delegation: %s; %s active, running, and MainPID-tied", d.sliceUnit, maximum, high, enforcement, d.daemonUnit)
 	d.logf("slice ceiling source: %s", describeCeilingSource(ceilingSource))
 	return refreshRegisteredInstalls(d, opts)
@@ -1879,19 +1879,17 @@ type renderedSystemDropin struct {
 	content []byte
 }
 
-func systemDropins(etcRoot string, uid int) []systemDropin {
+func systemDropins(etcRoot string) []systemDropin {
 	return []systemDropin{
 		{asset: "assets/oomd/oomd-overrides.conf", dst: filepath.Join(etcRoot, "systemd/oomd.conf.d/aira-oomd.conf"), oomd: true},
-		{asset: "assets/oomd/user-service-oomd.conf", dst: filepath.Join(etcRoot, "systemd/system/user@.service.d/50-aira-oomd.conf"), oomd: true, unit: true},
-		{asset: "assets/oomd/user-slice-oomd.conf", dst: filepath.Join(etcRoot, "systemd/system", fmt.Sprintf("user-%d.slice.d", uid), "50-aira-oomd.conf"), oomd: true, unit: true},
 		{asset: "assets/oomd/session-slice-oomd-protect.conf", dst: filepath.Join(etcRoot, "systemd/user/session.slice.d/50-aira-oomd-protect.conf"), oomd: true, unit: true},
 		{asset: "assets/oomd/user-service-delegate.conf", dst: filepath.Join(etcRoot, "systemd/system/user@.service.d/10-aira-delegate.conf"), unit: true},
 		{asset: "assets/sysctl/60-inotify-aira.conf", dst: filepath.Join(etcRoot, "sysctl.d/60-inotify-aira.conf"), sysctl: true},
 	}
 }
 
-func renderSystemDropins(etcRoot string, uid int) ([]renderedSystemDropin, error) {
-	dropins := systemDropins(etcRoot, uid)
+func renderSystemDropins(etcRoot string) ([]renderedSystemDropin, error) {
+	dropins := systemDropins(etcRoot)
 	rendered := make([]renderedSystemDropin, 0, len(dropins))
 	for _, dropin := range dropins {
 		content, err := assets.ReadFile(dropin.asset)
@@ -1911,7 +1909,7 @@ func renderSystemDropins(etcRoot string, uid int) ([]renderedSystemDropin, error
 }
 
 func installSystemDropins(d installDeps, uid int, dryRun bool) error {
-	rendered, err := renderSystemDropins(d.etcRoot, uid)
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		return err
 	}
@@ -1919,8 +1917,9 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 		for _, dropin := range rendered {
 			d.logf("planned: write %s", dropin.dst)
 		}
+		planObsoleteOomdRemoval(d, uid)
 		d.logf("planned: systemctl daemon-reload for changed unit drop-ins")
-		d.logf("planned: systemctl restart systemd-oomd for changed oomd drop-ins")
+		d.logf("planned: systemctl restart systemd-oomd for changed oomd drop-ins, if it is running")
 		d.logf("planned: sysctl --system for changed sysctl drop-ins")
 		return nil
 	}
@@ -2013,6 +2012,12 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 			sysctlChanged = sysctlChanged || dropin.sysctl
 		}
 	}
+	policyChanged, policyFailures := retireObsoleteOomdPolicy(d, uid)
+	unitChanged = unitChanged || policyChanged
+	oomdChanged = oomdChanged || policyChanged
+	failures = append(failures, policyFailures...)
+	// The reload comes before the systemd-oomd restart below: oomd takes its
+	// per-unit policy from systemd when it starts.
 	if unitChanged {
 		if _, reloadErr := d.run([]string{"systemctl", "daemon-reload"}, nil); reloadErr != nil {
 			d.logf("partial /etc install: systemctl daemon-reload failed: %v", reloadErr)
@@ -2024,7 +2029,7 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 	// explicit apply, so a prior `sysctl --system` failure (or a value later
 	// changed out from under the file, e.g. by a reboot before this file
 	// existed) must keep being retried on every run until the kernel's live
-	// value actually matches — mirroring the oomd self-healing check below.
+	// value actually matches.
 	sysctlLive := true
 	for _, dropin := range opened {
 		if dropin.sysctl && !sysctlValueLive(d, dropin.content) {
@@ -2050,7 +2055,7 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 			}
 		}
 	}
-	if oomdChanged || !systemdOomdActive(d) {
+	if oomdRestartNeeded(d, oomdChanged) {
 		if _, restartErr := d.run([]string{"systemctl", "restart", "systemd-oomd"}, nil); restartErr != nil {
 			d.logf("partial /etc install: systemctl restart systemd-oomd failed: %v", restartErr)
 			failures = append(failures, fmt.Errorf("systemctl restart systemd-oomd: %w", restartErr))
@@ -2059,29 +2064,42 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 	return errors.Join(failures...)
 }
 
-func managedSystemDropinCurrent(d installDeps, dropin renderedSystemDropin) bool {
+const dropinCurrent = "up to date"
+
+// systemDropinState classifies one installed drop-in, including, for a sysctl
+// file, whether the kernel has the value. It is the only such classification.
+func systemDropinState(d installDeps, dropin renderedSystemDropin) string {
 	info, err := d.lstat(dropin.dst)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !isCanonicalManagedMode(info.Mode()) {
-		return false
+	if errors.Is(err, fs.ErrNotExist) {
+		return "missing"
 	}
-	owner, ok := fileOwner(info)
-	if !ok || owner != 0 {
-		return false
+	if err != nil {
+		return fmt.Sprintf("unevaluated (%v)", err)
+	}
+	if owner, ok := fileOwner(info); !ok || owner != 0 || !info.Mode().IsRegular() {
+		return "foreign (not a regular root-owned file)"
 	}
 	content, err := d.readFile(dropin.dst)
-	return err == nil && bytes.Equal(content, dropin.content)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("unevaluated (%v)", err)
+	case !hasMarker(content, filepath.Base(dropin.dst)):
+		return "foreign (not written by aira)"
+	case !bytes.Equal(content, dropin.content) || !isCanonicalManagedMode(info.Mode()):
+		return "stale"
+	case dropin.sysctl && !sysctlValueLive(d, dropin.content):
+		return "not applied (the kernel value differs or cannot be read)"
+	}
+	return dropinCurrent
 }
 
-func systemDropinsCurrent(d installDeps, uid int) bool {
-	rendered, err := renderSystemDropins(d.etcRoot, uid)
+func systemDropinsCurrent(d installDeps) bool {
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		return false
 	}
 	for _, dropin := range rendered {
-		if !managedSystemDropinCurrent(d, dropin) {
-			return false
-		}
-		if dropin.sysctl && !sysctlValueLive(d, dropin.content) {
+		if systemDropinState(d, dropin) != dropinCurrent {
 			return false
 		}
 	}
@@ -2105,25 +2123,29 @@ func sysctlValueLive(d installDeps, content []byte) bool {
 	return strings.TrimSpace(string(live)) == string(match[1])
 }
 
-func systemdOomdActive(d installDeps) bool {
-	out, err := d.run([]string{"systemctl", "is-active", "systemd-oomd"}, nil)
-	return err == nil && strings.TrimSpace(string(out)) == "active"
-}
-
-func systemDropinsHealthy(d installDeps, uid int) bool {
-	return systemDropinsCurrent(d, uid) && systemdOomdActive(d)
+// reportSystemDropins prints one line per drop-in, so that delegation, the
+// inotify limit and the oomd settings are never judged as one.
+func reportSystemDropins(d installDeps) {
+	rendered, err := renderSystemDropins(d.etcRoot)
+	if err != nil {
+		d.logf("system drop-ins: unevaluated (%v)", err)
+		return
+	}
+	for _, dropin := range rendered {
+		d.logf("system drop-in %s: %s", dropin.dst, systemDropinState(d, dropin))
+	}
 }
 
 const delegationDropinAsset = "assets/oomd/user-service-delegate.conf"
 
-func delegationDropinCurrent(d installDeps, uid int) bool {
-	rendered, err := renderSystemDropins(d.etcRoot, uid)
+func delegationDropinCurrent(d installDeps) bool {
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		return false
 	}
 	for _, dropin := range rendered {
 		if dropin.asset == delegationDropinAsset {
-			return managedSystemDropinCurrent(d, dropin)
+			return systemDropinState(d, dropin) == dropinCurrent
 		}
 	}
 	// The delegation drop-in is a fixed, always-present entry in
@@ -2149,7 +2171,7 @@ func memoryEnforcementState(d installDeps, uid int) string {
 			}
 		}
 	}
-	if delegationDropinCurrent(d, uid) {
+	if delegationDropinCurrent(d) {
 		return enforcementPending
 	}
 	return enforcementNotInstalled
@@ -2527,11 +2549,8 @@ func runStatus(d installDeps) error {
 	// an invented "static".
 	d.logf("slice ceiling source: %s", describeCeilingSource(parseInstalledValue(string(content), installedCeilingSourceRE)))
 	d.logf("memory delegation: %s", memoryEnforcementState(d, uid))
-	if systemDropinsHealthy(d, uid) {
-		d.logf("oomd + delegation + sysctl drop-ins: up to date")
-	} else {
-		d.logf("oomd + delegation + sysctl drop-ins: missing, stale, kernel value not applied, or systemd-oomd inactive")
-	}
+	reportSystemDropins(d)
+	reportOomdPolicy(d, uid)
 
 	anchorBinary, binaryOK := parseAnchorBinary(anchorContent)
 	if errors.Is(anchorErr, fs.ErrNotExist) {
