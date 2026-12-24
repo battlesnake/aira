@@ -36,6 +36,8 @@ type Request struct {
 }
 
 type Response struct {
+	// Notice, when set, is the first thing every face prints (see PeerTextNotice).
+	Notice     string           `json:"notice,omitempty"`
 	OK         bool             `json:"ok"`
 	Code       string           `json:"code"`
 	Data       any              `json:"data,omitempty"`
@@ -58,6 +60,7 @@ func (response Response) MarshalJSON() ([]byte, error) {
 		}
 	}
 	type responseJSON struct {
+		Notice   string          `json:"notice,omitempty"`
 		OK       bool            `json:"ok"`
 		Code     string          `json:"code"`
 		Data     json.RawMessage `json:"data,omitempty"`
@@ -66,7 +69,7 @@ func (response Response) MarshalJSON() ([]byte, error) {
 		Exit     int             `json:"exit,omitempty"`
 	}
 	return MarshalNoEscape(responseJSON{
-		OK: response.OK, Code: response.Code, Data: data, Error: response.Error,
+		Notice: response.Notice, OK: response.OK, Code: response.Code, Data: data, Error: response.Error,
 		Warnings: response.Warnings, Exit: response.Exit,
 	})
 }

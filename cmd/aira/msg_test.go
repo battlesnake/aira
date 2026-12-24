@@ -530,7 +530,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					if err := json.Unmarshal([]byte(out), &m); err != nil {
 						t.Fatalf("claude json: %v (%q)", err, out)
 					}
-					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "MSG-9") {
+					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "new unread items for this session: 1 (") {
 						t.Fatalf("claude payload=%v", m)
 					}
 				},
@@ -545,7 +545,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 						t.Fatalf("codex json: %v (%q)", err, out)
 					}
 					// Strict deny_unknown_fields check: ONLY decision + reason.
-					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "MSG-9") {
+					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "new unread items for this session: 1 (") {
 						t.Fatalf("codex payload=%v", m)
 					}
 				},
@@ -559,7 +559,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					if err := json.Unmarshal([]byte(out), &m); err != nil {
 						t.Fatalf("agy json: %v (%q)", err, out)
 					}
-					if len(m) != 2 || m["decision"] != "continue" || !strings.Contains(fmt.Sprint(m["reason"]), "MSG-9") {
+					if len(m) != 2 || m["decision"] != "continue" || !strings.Contains(fmt.Sprint(m["reason"]), "new unread items for this session: 1 (") {
 						t.Fatalf("agy payload=%v", m)
 					}
 				},
@@ -573,7 +573,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					if err := json.Unmarshal([]byte(out), &m); err != nil {
 						t.Fatalf("opencode json: %v (%q)", err, out)
 					}
-					if len(m) != 1 || !strings.Contains(fmt.Sprint(m["nudge"]), "MSG-9") {
+					if len(m) != 1 || !strings.Contains(fmt.Sprint(m["nudge"]), "new unread items for this session: 1 (") {
 						t.Fatalf("opencode payload=%v", m)
 					}
 				},
@@ -583,7 +583,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 				stdinJSON: ``,
 				wantAgent: "plain-agent",
 				check: func(t *testing.T, out string) {
-					if !strings.Contains(out, "MSG-9") || !strings.Contains(out, "aira msg poll --as plain-agent") {
+					if !strings.Contains(out, "new unread items for this session: 1 (") || !strings.Contains(out, "aira msg poll --as plain-agent") {
 						t.Fatalf("plain output=%q", out)
 					}
 				},
@@ -686,7 +686,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 		}
 		var out, errBuf bytes.Buffer
 		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "plain", "--as", agent, "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
-		if code != 0 || calls != 2 || !strings.Contains(out.String(), "MSG-25") {
+		if code != 0 || calls != 2 || !strings.Contains(out.String(), ": 1 (") {
 			t.Fatalf("overflow: code=%d calls=%d out=%q", code, calls, out.String())
 		}
 		rec, _ := readHookWatermark(wmPath)
@@ -710,23 +710,6 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 		rec, _ = readHookWatermark(wmPath)
 		if rec.LastNudgedSeq != 0 {
 			t.Fatalf("watermark after reset=%d, want 0", rec.LastNudgedSeq)
-		}
-	})
-
-	t.Run("nudge payload is strictly capped at <= 1024 bytes", func(t *testing.T) {
-		var events []hookCheckEvent
-		for i := 1; i <= 15; i++ {
-			events = append(events, hookCheckEvent{
-				seq:     int64(i),
-				summary: fmt.Sprintf("MSG-%d (handoff AIRA-99) from peer: %s", i, strings.Repeat("x", 110)),
-			})
-		}
-		nudge := formatHookCheckNudge("agent-long-name", events, 10, hookCheckMaxNudgeBytes)
-		if len(nudge) > hookCheckMaxNudgeBytes {
-			t.Fatalf("nudge len=%d > %d", len(nudge), hookCheckMaxNudgeBytes)
-		}
-		if !strings.Contains(nudge, "aira msg poll --as agent-long-name") {
-			t.Fatalf("nudge missing poll hint: %q", nudge)
 		}
 	})
 }
@@ -913,6 +896,9 @@ func TestShowTicketBoardMessagesBadgeAndFlag(t *testing.T) {
 		if !ok || len(items) != 1 || items[0].ID != "MSG-5" {
 			t.Fatalf("message_items=%+v", m["message_items"])
 		}
+		if resp.Notice != core.PeerTextNotice {
+			t.Fatalf("notice=%q", resp.Notice)
+		}
 	})
 
 	t.Run("best-effort omits badge when daemon does not serve board verbs", func(t *testing.T) {
@@ -1057,8 +1043,8 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 		}
 		var out, errBuf bytes.Buffer
 		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-b", "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
-		if code != 0 || !strings.Contains(out.String(), "MSG-41") {
-			t.Fatalf("code=%d out=%q sinceHistory=%v, want nudge containing MSG-41", code, out.String(), sinceHistory)
+		if code != 0 || !strings.Contains(out.String(), ": 1 (") {
+			t.Fatalf("code=%d out=%q sinceHistory=%v, want a notice counting the one fresh item", code, out.String(), sinceHistory)
 		}
 	})
 
