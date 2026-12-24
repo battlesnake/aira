@@ -116,7 +116,7 @@ func parseConfineHandshake(payload []byte) (confineHandshake, bool) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(payload[:len(payload)-1]))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&result); err != nil || !result.applied() {
+	if err := decoder.Decode(&result); err != nil || result.Schema != confineHandshakeSchema {
 		return result, false
 	}
 	var trailing any
@@ -241,7 +241,7 @@ type confineDeps struct {
 	writeScopeMemoryCap   func(Scope, int64, int64, bool) error
 	writeScopeCPUWeight   func(Scope, int64) bool
 	start                 func(*confineCommand) error
-	readHandshake         func(*os.File, time.Duration) ([]byte, error)
+	readHandshake         func(*os.File) ([]byte, error)
 	readCap               func(string) (int64, bool)
 	signalSource          func(withUSR1 bool) (<-chan os.Signal, func())
 	readUsage             func(string) cgroupUsage
@@ -937,7 +937,7 @@ func confineAttemptWithDeps(
 	containerPlan ContainerPlan,
 	containerReserveSkip, prevScopeID string,
 	retryCount int,
-) (confineAttemptOutcome, error) {
+) (_ confineAttemptOutcome, err error) {
 	result := ConfineResult{Status: baseStatus}
 	result.Status.RetryCount = retryCount
 	backend := deps.newBackend(path)
@@ -964,6 +964,15 @@ func confineAttemptWithDeps(
 		return confineAttemptOutcome{result: result}, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: %w", bindErr)
 	}
 	request.ScopeID = scopeID
+	// AIRA-415. Installed before the launch gate and admission, the two waits that
+	// can last: without it a signal in either kills the supervisor on the default
+	// disposition, and the job leaves no outcome at all.
+	// AIRA-247: the real-cgroup path never catches SIGUSR1 (fail-fast is ci-shim
+	// only), so a stray SIGUSR1 on the shared box keeps its default action.
+	signalEvents, stopSignalSource := deps.signalSource(false)
+	defer stopSignalSource()
+	admitCtx, stopAdmitSignals := cancelOnConfineSignal(ctx, signalEvents)
+	defer stopAdmitSignals()
 	// The launch gate (AIRA-22). Every precondition the foreground form reports
 	// synchronously — argv, reserve bounds, owner, slice resolution, the backend
 	// probe, the finite-cap refusal, memory delegation — has now passed, and the
@@ -1077,12 +1086,17 @@ func confineAttemptWithDeps(
 		}
 	}()
 	admitEntered := deps.monoNow()
-	admission, err := deps.admit(ctx, path, withRequestRepo(request, repoID), reserve)
+	admission, err := deps.admit(admitCtx, path, withRequestRepo(request, repoID), reserve)
 	// AIRA-323. Both clocks are read at the admission return: wall_ms runs from
 	// here to the report, and started_at_ms is this wall reading (never derived
 	// later as `at - wall_ms`, which a clock step during the run would shift).
 	admitReturned := deps.monoNow()
 	startedAtMS := deps.wallNow().UnixMilli()
+	if received := stopAdmitSignals(); received != nil {
+		// The lease goes back even when the grant won the race with the signal.
+		admission.releaseAdmission()
+		admission, err = signalledAdmission(received, reserve, admitReturned-admitEntered)
+	}
 	// The client's own wait across the whole admission call, sent only for a
 	// daemon grant: release is set exactly for a daemon lease (immediate, waited
 	// and the daemon's own unevaluated grant), while a client-local result
@@ -1168,8 +1182,14 @@ func confineAttemptWithDeps(
 			ReserveBasis:  result.Status.ReserveBasis,
 		})
 	}
+	// Every return from here to the release write is an error return, and every
+	// one of them is a job that never ran: one run report, after the lease is back.
+	defer func() {
+		if err != nil {
+			reportNeverRan(err)
+		}
+	}()
 	if err != nil {
-		reportNeverRan(err)
 		return confineAttemptOutcome{result: result, scopeID: scopeID}, err
 	}
 	var releaseAdmissionOnce sync.Once
@@ -1195,7 +1215,6 @@ func confineAttemptWithDeps(
 	// disabled, unevaluated, refused, too_large/saturated, exclusive_unavailable and
 	// wait_too_long — never "timeout".
 	if refusal := requireAdmissionRefusal(request, sliceName, admission.state, admission.reason); refusal != nil {
-		reportNeverRan(refusal)
 		return confineAttemptOutcome{result: result, scopeID: scopeID}, refusal
 	}
 	// AIRA-101. Reaching here under --exclusive means a REAL grant: admit()
@@ -1329,9 +1348,6 @@ func confineAttemptWithDeps(
 	var supervisorSignalMu sync.Mutex
 	var supervisorSignal os.Signal
 	runEnded := false
-	// AIRA-247: the real-cgroup path never catches SIGUSR1 (fail-fast is ci-shim
-	// only), so a stray SIGUSR1 on the shared box keeps its default action.
-	signalEvents, stopSignalSource := deps.signalSource(false)
 	stopSignalHandler := forwardConfineSignals(signalEvents, deliver, func(received os.Signal) {
 		supervisorSignalMu.Lock()
 		late := runEnded
@@ -1677,14 +1693,15 @@ func confineAttemptWithDeps(
 		return abortStarted(errors.New("interrupted before confined target release"))
 	}
 
-	handshakeTimeout := request.HandshakeTimeout
-	if handshakeTimeout <= 0 {
-		handshakeTimeout = time.Second
-	}
-	if payload, readErr := deps.readHandshake(handshakeRead, handshakeTimeout); readErr == nil {
-		if handshake, verified := parseConfineHandshake(payload); verified && handshake.applied() {
-			result.Status.Priorities = ConfinePrioritiesApplied
+	handshake, handshakeErr := awaitConfineHandshake(deps, handshakeRead)
+	if handshakeErr != nil {
+		if interrupted.Load() {
+			handshakeErr = errors.New("interrupted before confined target release")
 		}
+		return abortStarted(handshakeErr)
+	}
+	if handshake.applied() {
+		result.Status.Priorities = ConfinePrioritiesApplied
 	}
 	pid := command.Process().Pid
 	members, memberErr := scope.Members()
@@ -2865,28 +2882,31 @@ func confineSetupArgv(target []string) ([]string, error) {
 	return append(argv, target...), nil
 }
 
-func readConfineHandshake(reader *os.File, timeout time.Duration) ([]byte, error) {
-	type outcome struct {
-		payload []byte
-		err     error
+// readConfineHandshake reads to EOF, with no timer (AIRA-415). The setup process
+// holds the only write end, so EOF arrives when it has reported or when it is dead,
+// and a signal, a cancelled ctx and `confine --kill` all end the wait by killing it.
+// A slow start is not a failure: a starved box has taken 13 s to get here.
+func readConfineHandshake(reader *os.File) ([]byte, error) {
+	payload, err := io.ReadAll(io.LimitReader(reader, confineHandshakeMaxSize+1))
+	if err != nil || len(payload) > confineHandshakeMaxSize {
+		return nil, errors.New("invalid setup handshake")
 	}
-	done := make(chan outcome, 1)
-	go func() {
-		payload, err := io.ReadAll(io.LimitReader(reader, confineHandshakeMaxSize+1))
-		done <- outcome{payload: payload, err: err}
-	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case got := <-done:
-		if got.err != nil || len(got.payload) > confineHandshakeMaxSize {
-			return nil, errors.New("invalid setup handshake")
-		}
-		return got.payload, nil
-	case <-timer.C:
-		_ = reader.Close()
-		return nil, errors.New("setup handshake timed out")
+	return payload, nil
+}
+
+// awaitConfineHandshake returns the setup process's report. An error means setup
+// did not complete: the target cannot have run, so the caller ends the launch
+// rather than passing setup's exit status off as the target's.
+func awaitConfineHandshake(deps confineDeps, reader *os.File) (confineHandshake, error) {
+	payload, err := deps.readHandshake(reader)
+	if err != nil {
+		return confineHandshake{}, err
 	}
+	handshake, valid := parseConfineHandshake(payload)
+	if !valid {
+		return confineHandshake{}, errors.New("the setup process ended without a valid handshake")
+	}
+	return handshake, nil
 }
 
 // confineSignalSource installs the supervisor's signal forwarder. SIGINT and
@@ -2905,6 +2925,50 @@ func confineSignalSource(withUSR1 bool) (<-chan os.Signal, func()) {
 	}
 	signal.Notify(forward, catch...)
 	return forward, func() { signal.Stop(forward) }
+}
+
+// cancelOnConfineSignal covers the part of a launch that has nothing to tear down
+// yet: the first signal cancels the returned context, which is what drops a queued
+// admission request. stop ends the watch and reports that signal, or nil. A signal
+// is never lost at the hand-over: one that arrived before stop returned is reported,
+// and a later one stays in the channel for forwardConfineSignals.
+func cancelOnConfineSignal(ctx context.Context, signals <-chan os.Signal) (context.Context, func() os.Signal) {
+	ctx, cancel := context.WithCancel(ctx)
+	done, finished := make(chan struct{}), make(chan struct{})
+	var received os.Signal
+	go func() {
+		defer close(finished)
+		select {
+		case received = <-signals:
+			cancel()
+		case <-done:
+		}
+	}()
+	return ctx, sync.OnceValue(func() os.Signal {
+		close(done)
+		<-finished
+		cancel()
+		if received == nil {
+			select {
+			case received = <-signals:
+			default:
+			}
+		}
+		return received
+	})
+}
+
+// signalledAdmission is the outcome of a job whose supervisor was signalled before
+// its admission completed: the same U_ADMIT_CANCELLED a queued `confine --kill`
+// gives, because the same thing happened. SIGUSR1 (caught in ci-shim mode only) is
+// the daemon's fail-fast sweep, so it keeps the fail-fast refusal's own code.
+func signalledAdmission(received os.Signal, reserve int64, waited time.Duration) (admissionResult, error) {
+	result := admissionResult{state: "cancelled", basis: "reject:cancelled", reserve: reserve, waitedMS: waited.Milliseconds()}
+	if received == syscall.SIGUSR1 {
+		result.state, result.basis = "failfast_tripped", "reject:failfast"
+		return result, errors.New("E_ADMIT_FAILFAST_TRIPPED: a --fail-fast task in this slice failed before this job was launched; the command was not started")
+	}
+	return result, fmt.Errorf("U_ADMIT_CANCELLED: received %s before the job was launched; the command was not started", confineSignalName(received))
 }
 
 // forwardConfineSignals returns a stop function that closes the handler down
@@ -3791,7 +3855,7 @@ func RunConfineSetup(argv []string, diagnostics io.Writer) int {
 	// genuine observation rather than being degraded along with the scope.
 	shimSetup := ResolveConfineMode() == ConfineModeShim
 	if verifyErr := verifyConfineSetupScope(); verifyErr != nil && !shimSetup {
-		_ = writeConfineHandshake(handshake, confineHandshake{Schema: confineHandshakeSchema})
+		// No handshake: its absence is what tells the supervisor setup failed.
 		if diagnostics != nil {
 			_, _ = fmt.Fprintf(diagnostics, "confine setup: verify scope: %v\n", verifyErr)
 		}

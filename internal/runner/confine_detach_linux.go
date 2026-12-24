@@ -838,8 +838,9 @@ func SuperviseConfineDetached(ctx context.Context, controlPath string, readyFD, 
 	// A detached job exists precisely to outlive hangups, so an explicit
 	// `kill -HUP` must not default-terminate the supervisor: that would skip the
 	// teardown handler entirely, orphaning a running job inside its scope and
-	// freezing its record non-terminal forever. SIGTERM/SIGINT still tear down
-	// through the ordinary handler, and `aira confine --kill` still works.
+	// freezing its record non-terminal forever. SIGTERM/SIGINT are handled
+	// from the launch gate on (a queued job is cancelled, a running one torn down),
+	// and `aira confine --kill` still works.
 	signal.Ignore(syscall.SIGHUP)
 
 	scopeID, err := MintConfineScopeID(request)

@@ -689,7 +689,6 @@ type ConfineRequest struct {
 	Timeout           time.Duration
 	CPUTimeout        time.Duration
 	PollInterval      time.Duration
-	HandshakeTimeout  time.Duration
 	Stdin             io.Reader `json:"-"`
 	Stdout            io.Writer `json:"-"`
 	Stderr            io.Writer `json:"-"`

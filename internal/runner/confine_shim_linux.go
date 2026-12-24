@@ -42,7 +42,7 @@ const shimTeardownGrace = 2 * time.Second
 // branch), ResolveConfineReserve, PlanContainerIntegration, ResourceSignature,
 // confineScopeID/bindConfineScopeID, BeforeAdmit/OnPlaced, deps.admit,
 // forwardConfineSignals, waitConfineCommand and classifyConfineTermination.
-func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, result ConfineResult) (ConfineResult, error) {
+func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, result ConfineResult) (_ ConfineResult, err error) {
 	sliceName := ShimConfineSlice
 	result.Status.Slice = sliceName
 	// Established immediately, and never upgraded: in shim mode there is no
@@ -115,6 +115,15 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 		return result, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: %w", bindErr)
 	}
 	request.ScopeID = scopeID
+	// AIRA-415. Installed before the launch gate and admission, the two waits that
+	// can last: without it a signal in either kills the supervisor on the default
+	// disposition, and the job leaves no outcome at all.
+	// AIRA-247: this path also catches SIGUSR1, the daemon's fail-fast teardown
+	// signal, which the supervisor forwards to the job's process group.
+	signalEvents, stopSignalSource := deps.signalSource(true)
+	defer stopSignalSource()
+	admitCtx, stopAdmitSignals := cancelOnConfineSignal(ctx, signalEvents)
+	defer stopAdmitSignals()
 	if request.BeforeAdmit != nil {
 		if gateErr := request.BeforeAdmit(confineLaunchInfo(scopeID, sliceName, 0)); gateErr != nil {
 			return result, gateErr
@@ -184,9 +193,14 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 		}
 	}()
 	admitEntered := deps.monoNow()
-	admission, admitErr := deps.admit(ctx, ShimConfineSlice, withRequestRepo(request, repoID), reserve)
+	admission, admitErr := deps.admit(admitCtx, ShimConfineSlice, withRequestRepo(request, repoID), reserve)
 	admitReturned := deps.monoNow()
 	startedAtMS := deps.wallNow().UnixMilli()
+	if received := stopAdmitSignals(); received != nil {
+		// The lease goes back even when the grant won the race with the signal.
+		admission.releaseAdmission()
+		admission, admitErr = signalledAdmission(received, reserve, admitReturned-admitEntered)
+	}
 	close(admitWaitDone)
 	<-admitWaitStopped
 	lastWaitReasonMu.Lock()
@@ -251,8 +265,13 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 			ReserveBasis:  result.Status.ReserveBasis,
 		})
 	}
+	// As on the real path: every error return from here on is a job that never ran.
+	defer func() {
+		if err != nil {
+			reportShimNeverRan(err)
+		}
+	}()
 	if admitErr != nil {
-		reportShimNeverRan(admitErr)
 		return result, admitErr
 	}
 	var releaseAdmissionOnce sync.Once
@@ -276,7 +295,6 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// path never had the flock-timeout hole the real path did — but it keys on
 	// the same "not admitted" predicate for symmetry.)
 	if refusal := requireAdmissionRefusal(request, sliceName, admission.state, admission.reason); refusal != nil {
-		reportShimNeverRan(refusal)
 		return result, refusal
 	}
 
@@ -474,9 +492,6 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	var supervisorSignalMu sync.Mutex
 	var supervisorSignal os.Signal
 	runEnded := false
-	// AIRA-247: the ci-shim path catches SIGUSR1 — it is the daemon's fail-fast
-	// teardown signal, which the supervisor forwards to the job's process group.
-	signalEvents, stopSignalSource := deps.signalSource(true)
 	// The forwarder's own `deliver` is nil HERE, and only here. This callback
 	// already delivers the received signal to the group synchronously (see the
 	// order argument below), so leaving the forwarder's delivery in place sent a
@@ -543,16 +558,23 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	}
 	_ = handshakeWrite.Close()
 	_ = releaseRead.Close()
-	handshakeTimeout := request.HandshakeTimeout
-	if handshakeTimeout <= 0 {
-		handshakeTimeout = time.Second
+	abortStarted := func(cause error) (ConfineResult, error) {
+		_ = deliver(syscall.SIGKILL)
+		_ = cmd.Wait()
+		command.markReaped()
+		return result, confineUnavailable(sliceName, cause)
 	}
-	if payload, readErr := deps.readHandshake(handshakeRead, handshakeTimeout); readErr == nil {
-		if handshake, verified := parseConfineHandshake(payload); verified && handshake.applied() {
-			// nice/ionice/oom_score_adj genuinely work WITHOUT cgroups, so this
-			// is a real fact and is kept rather than degraded to unverified.
-			result.Status.Priorities = ConfinePrioritiesApplied
-		}
+	handshake, handshakeErr := awaitConfineHandshake(deps, handshakeRead)
+	if interrupted.Load() {
+		return abortStarted(errors.New("interrupted before confined target release"))
+	}
+	if handshakeErr != nil {
+		return abortStarted(handshakeErr)
+	}
+	if handshake.applied() {
+		// nice/ionice/oom_score_adj genuinely work WITHOUT cgroups, so this
+		// is a real fact and is kept rather than degraded to unverified.
+		result.Status.Priorities = ConfinePrioritiesApplied
 	}
 	// There is no membership proof to make: placement is what a cgroup scope
 	// gives, and there is none. OnPlaced still fires here because its contract is
@@ -562,13 +584,10 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 		request.OnPlaced(confineLaunchInfo(scopeID, sliceName, 0))
 	}
 	if n, writeErr := releaseWrite.Write([]byte{1}); writeErr != nil || n != 1 {
-		_ = deliver(syscall.SIGKILL)
-		_ = cmd.Wait()
-		command.markReaped()
 		if writeErr == nil {
 			writeErr = errors.New("short write")
 		}
-		return result, confineUnavailable(sliceName, fmt.Errorf("release confined target: %w", writeErr))
+		return abortStarted(fmt.Errorf("release confined target: %w", writeErr))
 	}
 	_ = releaseWrite.Close()
 	// AIRA-281. Wall time starts at the successful release write, as on the real

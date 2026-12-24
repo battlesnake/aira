@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestReadMemoryAnonBytesSumsNonReclaimableKeys(t *testing.T) {
@@ -37,8 +36,8 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 		var preReleaseCalls int32
 		scope := &confineFakeScope{}
 		deps := confineUnitDeps(scope)
-		deps.readHandshake = func(f *os.File, d time.Duration) ([]byte, error) {
-			data, err := readConfineHandshake(f, d)
+		deps.readHandshake = func(f *os.File) ([]byte, error) {
+			data, err := readConfineHandshake(f)
 			preReleaseCalls = calls.Load()
 			return data, err
 		}

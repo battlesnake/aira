@@ -233,13 +233,17 @@ func TestParseConfineHandshakeRequiresCompleteSuccessfulResult(t *testing.T) {
 	if got, ok := parseConfineHandshake(valid); !ok || !got.applied() {
 		t.Fatalf("valid handshake=%+v ok=%v", got, ok)
 	}
+	// AIRA-415: setup completed, one knob did not apply. The launch goes on, unverified.
+	failedKnob := []byte(`{"schema":1,"oom_score_adj":true,"nice":false,"ionice":true}` + "\n")
+	if got, ok := parseConfineHandshake(failedKnob); !ok || got.applied() {
+		t.Fatalf("failed-knob handshake=%+v ok=%v, want complete but not applied", got, ok)
+	}
 	for name, payload := range map[string][]byte{
 		"empty":          nil,
 		"eof-no-newline": valid[:len(valid)-1],
 		"partial":        valid[:len(valid)/2],
 		"malformed":      []byte("not-json\n"),
 		"trailing":       append(append([]byte(nil), valid...), 'x'),
-		"failed-knob":    []byte(`{"schema":1,"oom_score_adj":true,"nice":false,"ionice":true}` + "\n"),
 		"wrong-schema":   []byte(`{"schema":2,"oom_score_adj":true,"nice":true,"ionice":true}` + "\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1372,11 +1376,11 @@ func TestConfineDaemonLeaseHeldUntilScopeTeardown(t *testing.T) {
 		return admissionResult{state: "immediate", reserve: 32 << 20, basis: "estimate:max=1,n=3,f=115", release: closer}, nil
 	}
 	deps.writeScopeMemoryCap = func(Scope, int64, int64, bool) error { return nil }
-	deps.readHandshake = func(reader *os.File, timeout time.Duration) ([]byte, error) {
+	deps.readHandshake = func(reader *os.File) ([]byte, error) {
 		if closer.count != 0 {
 			t.Fatal("daemon lease was released while the started child was at the handshake gate")
 		}
-		return readConfineHandshake(reader, timeout)
+		return readConfineHandshake(reader)
 	}
 	deps.readUsage = func(string) cgroupUsage {
 		if closer.count != 0 {
@@ -1800,15 +1804,15 @@ func TestReadConfineCapDoesNotDependOnMemoryCurrent(t *testing.T) {
 // ungoverned-but-warned, so this test pins the same facet-honesty property on it:
 // the job still launches, its exit code passes through, and the trailer reports
 // the mix honestly (cap enforced, admission unevaluated, priorities unverified
-// after the forced handshake failure).
+// when setup reports that one of them did not apply).
 func TestConfineUnevaluatedAdmissionStillLaunchesAndReportsFacetMix(t *testing.T) {
 	scope := &confineFakeScope{}
 	deps := confineUnitDeps(scope)
 	deps.admit = func(context.Context, string, ConfineRequest, int64) (admissionResult, error) {
 		return admissionResult{state: "unevaluated", reason: "no-daemon"}, nil
 	}
-	deps.readHandshake = func(*os.File, time.Duration) ([]byte, error) {
-		return nil, errors.New("forced handshake failure")
+	deps.readHandshake = func(*os.File) ([]byte, error) {
+		return []byte(`{"schema":1,"oom_score_adj":true,"nice":false,"ionice":true}` + "\n"), nil
 	}
 	var stderr bytes.Buffer
 	result, err := confineWithDeps(context.Background(), ConfineRequest{
@@ -1829,7 +1833,7 @@ func TestConfineUnevaluatedAdmissionStillLaunchesAndReportsFacetMix(t *testing.T
 func TestConfineMixedFiniteCapAndFailedPriorityResult(t *testing.T) {
 	scope := &confineFakeScope{}
 	deps := confineUnitDeps(scope)
-	deps.readHandshake = func(*os.File, time.Duration) ([]byte, error) {
+	deps.readHandshake = func(*os.File) ([]byte, error) {
 		return []byte(`{"schema":1,"oom_score_adj":true,"nice":false,"ionice":true}` + "\n"), nil
 	}
 	var stderr bytes.Buffer
@@ -2504,7 +2508,7 @@ func TestConfineRealStandaloneSetupOutsideOOMGroupNeverExecsTarget(t *testing.T)
 	_ = releaseRead.Close()
 	_, _ = releaseWrite.Write([]byte{1})
 	_ = releaseWrite.Close()
-	payload, readErr := readConfineHandshake(handshakeRead, time.Second)
+	payload, readErr := readConfineHandshake(handshakeRead)
 	if readErr != nil {
 		t.Fatalf("failure handshake: %v", readErr)
 	}
@@ -2548,7 +2552,7 @@ func TestConfineRealSetupClosedReleaseNeverExecsTarget(t *testing.T) {
 	}
 	_ = handshakeWrite.Close()
 	_ = releaseRead.Close()
-	payload, readErr := readConfineHandshake(handshakeRead, time.Second)
+	payload, readErr := readConfineHandshake(handshakeRead)
 	if readErr != nil {
 		t.Fatalf("successful setup handshake: %v", readErr)
 	}
@@ -2720,10 +2724,12 @@ func TestConfineRealUncappedSliceRefuses(t *testing.T) {
 	}
 }
 
-func TestConfineRealHandshakeFailureIsUnverified(t *testing.T) {
+func TestConfineRealPartialPrioritiesAreUnverified(t *testing.T) {
 	parent := confineMemoryParent(t, "max")
 	deps := defaultConfineDeps()
-	deps.readHandshake = func(*os.File, time.Duration) ([]byte, error) { return nil, errors.New("forced") }
+	deps.readHandshake = func(*os.File) ([]byte, error) {
+		return []byte(`{"schema":1,"oom_score_adj":true,"nice":false,"ionice":true}` + "\n"), nil
+	}
 	var stderr bytes.Buffer
 	result, err := confineWithDeps(context.Background(), ConfineRequest{
 		Slice: parent, Argv: []string{"/bin/true"}, SelfPath: os.Args[0], Stderr: &stderr,

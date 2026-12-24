@@ -170,7 +170,7 @@ How it works:
 
 Always read the `confine:` stderr trailer before trusting a job's output or exit code (exit codes pass the child's status through verbatim, from a foreground run and from `--wait` alike):
 
-- **`confine: ran=no code=<CODE> ... admission=<STATE>`** — your command never executed (`saturated` = retry later; `too_large` = lower reserve; `cancelled` = cancelled via `--kill`; `unevaluated` = host/slice issue).
+- **`confine: ran=no code=<CODE> ... admission=<STATE>`** — your command never executed (`saturated` = retry later; `too_large` = lower reserve; `cancelled` = cancelled before launch via `--kill`, Ctrl-C or SIGTERM; `unevaluated` = host/slice issue).
 - **`terminated-by=oom`** — the kernel group-killed the scope (exit `137`). Any test tally or coverage report printed beforehand is truncated and **not a real result**.
   - `cap-source=auto:daemon-reserve`: AIRA picked the cap and recorded the OOM peak; re-run the identical command (or pass `--retry-on-oom`) and AIRA admits it higher.
   - `cap-source=operator:--memory-max` / `operator:--memory-reserve`: you pinned the cap; raise the flag.
