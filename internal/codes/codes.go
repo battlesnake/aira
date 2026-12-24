@@ -254,11 +254,11 @@ var ExitCodes = map[string]int{
 	// or service=true with exclusive=true) — malformed request, exit 2 with the
 	// E_*_ARGUMENT_INVALID family.
 	"E_ADMIT_ARGUMENT_INVALID": 2,
-	// AIRA-328. A queued job an operator cancelled with `aira confine --kill`
-	// before it was admitted. U_ and 3, mirroring U_RUN_DETACH_CANCELLED and
-	// U_CONFINE_DETACH_CANCELLED, the other "deliberately not run" verdicts: the
-	// command never executed, so it neither passed nor failed, and 1 would assert
-	// a failure that never happened.
+	// AIRA-328. A queued job an operator cancelled with `aira confine --kill`, or
+	// (AIRA-415) by signalling its supervisor, before it was launched. U_ and 3,
+	// mirroring U_RUN_DETACH_CANCELLED and U_CONFINE_DETACH_CANCELLED, the other
+	// "deliberately not run" verdicts: the command never executed, so it neither
+	// passed nor failed, and 1 would assert a failure that never happened.
 	"U_ADMIT_CANCELLED":          3,
 	"E_CONFINE_OWNER_UNVERIFIED": 1, "E_CONFINE_NOT_FOUND": 2,
 	// AIRA-309. `confine --front` names a job that exists but is not waiting in

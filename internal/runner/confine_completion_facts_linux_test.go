@@ -82,12 +82,12 @@ func (harness completionHarness) run(t *testing.T) ([]ConfinePeakReport, int) {
 		}
 		return nil
 	}
-	deps.readHandshake = func(file *os.File, timeout time.Duration) ([]byte, error) {
+	deps.readHandshake = func(file *os.File) ([]byte, error) {
 		// Runs after deps.start has returned (amendment 1).
 		if harness.onHandshake != nil {
 			harness.onHandshake()
 		}
-		return readConfineHandshake(file, timeout)
+		return readConfineHandshake(file)
 	}
 	deps.readUsage = func(string) cgroupUsage {
 		// The teardown usage read, before the report is built (amendment 1).
