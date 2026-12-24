@@ -172,6 +172,11 @@ func pidInConfineScope(pid int, scopeDir string) bool {
 	return false
 }
 
+// PIDInConfineScope is pidInConfineScope for the daemon, keyed on the scope id.
+func PIDInConfineScope(pid int, scopeID string) bool {
+	return pidInConfineScope(pid, ".aira-"+scopeID)
+}
+
 // writePIDOOMScoreAdj opens without O_CREATE deliberately: the target must be
 // an existing procfs file, never something this daemon brings into being.
 func writePIDOOMScoreAdj(pid int, value []byte) error {

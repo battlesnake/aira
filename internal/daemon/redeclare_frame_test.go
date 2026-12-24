@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"testing"
 )
 
@@ -138,7 +139,7 @@ func TestOldClientReDeclareIsSniffedBeforeProtocolCheck(t *testing.T) {
 		server.serveConnection(context.Background(), serverConn)
 		close(done)
 	}()
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "aira.slice/aira-CONFINE-x.scope", RAMBytes: 1 << 30, CPUCores: 1})
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: jobScopeOf("x", os.Getpid()), RAMBytes: 1 << 30, CPUCores: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -167,10 +167,10 @@ func TestWorkerReanchorThenStaleEOFDoesNotKillButAnchorEOFDoes(t *testing.T) {
 }
 
 // verifies: S2a §16.1 — serveReDeclare installs the peer-EOF kill ONLY for a worker
-// lease shape (scopeID != "" AND parentScopeID != ""). A scoped ORDINARY confine admit
-// re-declares with a scopeID but NO parent_scope_id, so its EOF must NOT kill anything.
-// MUTATION: drop the `charge.ParentScopeID != ""` clause → an ordinary confine
-// re-declare's EOF kills its scope and this REDS.
+// lease. An ORDINARY confine re-declare's EOF must NOT kill anything (the lying frames
+// are in redeclare_holder_test.go).
+// MUTATION: drop the isWorkerScopeID clause → an ordinary confine re-declare's EOF
+// kills its scope and this REDS.
 func TestReDeclareOrdinaryScopedAdmitPeerEOFDoesNotKill(t *testing.T) {
 	server := workerAdmitServer(t, "/slice", 4*workerTestMiB)
 	server.peerCredential = func(net.Conn) (int, int, error) { return os.Geteuid(), os.Getpid(), nil }
@@ -179,7 +179,7 @@ func TestReDeclareOrdinaryScopedAdmitPeerEOFDoesNotKill(t *testing.T) {
 
 	// An ORDINARY scoped confine re-declare: a scope id, but empty parent_scope_id.
 	frame, err := encodeReDeclareFrame(reDeclareRecord{
-		ScopeID:  "CONFINE-ordinary-222222-abc",
+		ScopeID:  jobScopeOf("ordinary", os.Getpid()),
 		RAMBytes: uint64(workerTestMiB),
 		CPUCores: uint32(runner.DefaultConfineCPUCores),
 	})
@@ -192,6 +192,6 @@ func TestReDeclareOrdinaryScopedAdmitPeerEOFDoesNotKill(t *testing.T) {
 	_ = conn.Close()
 	awaitReturn(t, done, "ordinary re-declare handler to return")
 	if rec.count() != 0 {
-		t.Fatalf("kill called %d times on an ORDINARY scoped confine re-declare's EOF, want 0 — only a worker lease (with a parent_scope_id) gets the peer-EOF kill (§16.1)", rec.count())
+		t.Fatalf("kill called %d times on an ORDINARY scoped confine re-declare's EOF, want 0 — only a worker lease gets the peer-EOF kill (§16.1)", rec.count())
 	}
 }

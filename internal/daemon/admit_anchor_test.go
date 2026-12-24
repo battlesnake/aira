@@ -40,10 +40,11 @@ func testAnchorConn() net.Conn {
 // connection so a test can re-declare (SET) and release against them.
 func grantedAnchorLease(server *Server, scopeID string, reserve int64) (*sliceQueue, *admitWaiter, net.Conn) {
 	connA := testAnchorConn()
+	holder := asHolder(admitRequest{scopeID: scopeID})
 	lease := &admitWaiter{
 		seq: 1, reserve: reserve, cpu: 1, state: admitGranted, accounted: true,
 		grantedCh: closedCh(), scopeID: scopeID, basis: "pinned:client",
-		anchor: connA,
+		anchor: connA, clientPID: holder.clientPID, processStartTick: holder.processStartTick,
 	}
 	queue := &sliceQueue{
 		path: "/slice", server: server, kick: make(chan struct{}, 1), stop: make(chan struct{}),
@@ -78,9 +79,9 @@ func TestReanchorSETRefreshesVectorAndReanchors(t *testing.T) {
 	connB := testAnchorConn()
 
 	const newReserve = 5 * gib
-	gotQueue, got, code, err := server.enqueueResolvedConfineAdmit("/slice", newReserve, "pinned:client", 4*gib /* < newReserve: a fresh admit would be refused */, admitRequest{
+	gotQueue, got, code, err := server.enqueueResolvedConfineAdmit("/slice", newReserve, "pinned:client", 4*gib /* < newReserve: a fresh admit would be refused */, asHolder(admitRequest{
 		scopeID: "CONFINE-job-1-aaaa", name: "job", owner: "session-a", cpu: 3, peerSameUID: true, conn: connB,
-	})
+	}))
 	if err != nil || code != "" {
 		t.Fatalf("re-declare SET refused: code=%q err=%v", code, err)
 	}
@@ -116,9 +117,9 @@ func TestReconnectRaceBothLockOrders(t *testing.T) {
 		connB := testAnchorConn()
 
 		// Connection B re-declares: re-anchors the lease to connB.
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-2-bbbb", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, conn: connB,
-		})
+		}))
 		if err != nil || code != "" || got != lease || lease.anchor != connB {
 			t.Fatalf("re-anchor failed: code=%q err=%v got==lease=%v anchored-to-B=%v", code, err, got == lease, lease.anchor == connB)
 		}
@@ -171,9 +172,9 @@ func TestReconnectRaceBothLockOrders(t *testing.T) {
 		// Connection B then re-declares the SAME scope. The lease is gone, so the SET
 		// finds nothing to re-anchor and inserts a FRESH queued waiter — it must NEVER
 		// re-anchor the released lease object.
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-3-cccc", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, conn: testAnchorConn(),
-		})
+		}))
 		if err != nil || code != "" {
 			t.Fatalf("re-declare after release must insert fresh, not refuse: code=%q err=%v", code, err)
 		}
@@ -206,9 +207,9 @@ func TestReanchorThenStaleReleaseAcrossThreeConnections(t *testing.T) {
 
 	reDeclare := func(conn net.Conn) {
 		t.Helper()
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-9-jjjj", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, conn: conn,
-		})
+		}))
 		if err != nil || code != "" || got != lease {
 			t.Fatalf("re-declare failed: code=%q err=%v got==lease=%v", code, err, got == lease)
 		}
@@ -260,9 +261,9 @@ func TestSETGatesOnGrantedNotRejected(t *testing.T) {
 	}
 	registerAdmitQueue(server, queue)
 
-	_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, admitRequest{
+	_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 		scopeID: "CONFINE-job-4-eeee", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, conn: testAnchorConn(),
-	})
+	}))
 	if err == nil || code != CodeProtocol {
 		t.Fatalf("re-declare onto a REJECTED lease must be refused with %s, got code=%q err=%v", CodeProtocol, code, err)
 	}
@@ -285,9 +286,9 @@ func TestReDeclareExclusiveRefused(t *testing.T) {
 	t.Run("request claims exclusive", func(t *testing.T) {
 		server := anchorTestServer()
 		queue, lease, connA := grantedAnchorLease(server, "CONFINE-job-11-llll", 2*gib)
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-11-llll", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, exclusive: true, conn: testAnchorConn(),
-		})
+		}))
 		if err == nil || code != CodeProtocol {
 			t.Fatalf("an exclusive re-declare must be refused with %s, got code=%q err=%v", CodeProtocol, code, err)
 		}
@@ -307,9 +308,9 @@ func TestReDeclareExclusiveRefused(t *testing.T) {
 		lease.exclusive = true // a live exclusive holder
 		// A non-exclusive re-declare (exactly what an ARDR frame produces) must NOT
 		// re-anchor the exclusive lease onto the new connection.
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 2*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-12-mmmm", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, exclusive: false, conn: testAnchorConn(),
-		})
+		}))
 		if err == nil || code != CodeProtocol {
 			t.Fatalf("a re-declare onto a live EXCLUSIVE lease must be refused with %s, got code=%q err=%v", CodeProtocol, code, err)
 		}
@@ -326,17 +327,17 @@ func TestReDeclareExclusiveRefused(t *testing.T) {
 }
 
 // TestReDeclareSameUIDGate pins the SO_PEERCRED same-uid gate on the re-anchoring SET
-// (design §4 P2-C): an other-uid peer is refused and the lease is untouched; a same-uid
-// peer re-anchors. No cgroup-membership check is involved.
+// (design §4 P2-C): an other-uid peer is refused and the lease is untouched; the
+// same-uid holder re-anchors.
 func TestReDeclareSameUIDGate(t *testing.T) {
 	t.Run("other uid refused", func(t *testing.T) {
 		server := anchorTestServer()
 		queue, lease, connA := grantedAnchorLease(server, "CONFINE-job-5-ffff", 2*gib)
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 3*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 3*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-5-ffff", name: "job", owner: "session-a", cpu: 1, peerSameUID: false, conn: testAnchorConn(),
-		})
-		if err == nil || code != CodeProtocol {
-			t.Fatalf("an other-uid re-declare must be refused with %s, got code=%q err=%v", CodeProtocol, code, err)
+		}))
+		if err == nil || code != CodeReDeclareNotHolder {
+			t.Fatalf("an other-uid re-declare must be refused with %s, got code=%q err=%v", CodeReDeclareNotHolder, code, err)
 		}
 		if got != nil {
 			t.Fatalf("a refused re-declare must return no waiter")
@@ -352,9 +353,9 @@ func TestReDeclareSameUIDGate(t *testing.T) {
 		server := anchorTestServer()
 		_, lease, _ := grantedAnchorLease(server, "CONFINE-job-6-gggg", 2*gib)
 		connB := testAnchorConn()
-		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 3*gib, "pinned:client", 64*gib, admitRequest{
+		_, got, code, err := server.enqueueResolvedConfineAdmit("/slice", 3*gib, "pinned:client", 64*gib, asHolder(admitRequest{
 			scopeID: "CONFINE-job-6-gggg", name: "job", owner: "session-a", cpu: 1, peerSameUID: true, conn: connB,
-		})
+		}))
 		if err != nil || code != "" || got != lease || lease.anchor != connB {
 			t.Fatalf("a same-uid re-declare must re-anchor: code=%q err=%v got==lease=%v anchored-to-B=%v", code, err, got == lease, lease.anchor == connB)
 		}
@@ -438,7 +439,7 @@ func TestAdmitConnectionReDeclareReleaseLifecycle(t *testing.T) {
 // TestAdmitConnectionReDeclareOtherUIDRefused exercises the same-uid gate through the
 // REAL SO_PEERCRED seam (not a hand-set peerSameUID): with an other-uid peer, the fresh
 // admit A still succeeds (a fresh admit has no uid gate — behaviour preserved), but B's
-// re-declare of the SAME scope is REFUSED with CodeProtocol and leaves A's lease
+// re-declare of the SAME scope is REFUSED with CodeReDeclareNotHolder and leaves A's lease
 // untouched. This is the different-uid fail direction of the one honesty gate this slice
 // adds: a build that hardcoded peerSameUID=true in admitConnection survives every other
 // test but reds here.
@@ -480,8 +481,8 @@ func TestAdmitConnectionReDeclareOtherUIDRefused(t *testing.T) {
 	if err := readFrame(clientB, &frameB); err != nil {
 		t.Fatalf("reading B's refusal frame: %v", err)
 	}
-	if frameB.OK || frameB.Code != CodeProtocol {
-		t.Fatalf("an other-uid re-declare must be refused with %s, got frame=%+v", CodeProtocol, frameB)
+	if frameB.OK || frameB.Code != CodeReDeclareNotHolder {
+		t.Fatalf("an other-uid re-declare must be refused with %s, got frame=%+v", CodeReDeclareNotHolder, frameB)
 	}
 	waitClosed(t, doneB, "connection B handler to return")
 	if _, _, jobs := queueLedger(queue); jobs != 1 {
@@ -535,7 +536,7 @@ func TestAdmitConnectionReDeclareUnreadableCredentialFailsClosed(t *testing.T) {
 	}
 
 	// B: re-declare the SAME scope — the credential is unreadable, so peerSameUID is
-	// false (fail-closed) and the SET's same-uid gate refuses with CodeProtocol.
+	// false (fail-closed) and the SET's holder gate refuses.
 	serverB, clientB := net.Pipe()
 	doneB := make(chan struct{})
 	go func() { defer close(doneB); server.admitConnection(serverB, args) }()
@@ -543,8 +544,8 @@ func TestAdmitConnectionReDeclareUnreadableCredentialFailsClosed(t *testing.T) {
 	if err := readFrame(clientB, &frameB); err != nil {
 		t.Fatalf("reading B's refusal frame: %v", err)
 	}
-	if frameB.OK || frameB.Code != CodeProtocol {
-		t.Fatalf("an unreadable-credential re-declare must fail CLOSED and be refused with %s, got frame=%+v", CodeProtocol, frameB)
+	if frameB.OK || frameB.Code != CodeReDeclareNotHolder {
+		t.Fatalf("an unreadable-credential re-declare must fail CLOSED and be refused with %s, got frame=%+v", CodeReDeclareNotHolder, frameB)
 	}
 	waitClosed(t, doneB, "connection B handler to return")
 	if _, _, jobs := queueLedger(queue); jobs != 1 {

@@ -468,7 +468,7 @@ func (s *Server) workerAdmitConnection(conn net.Conn, args map[string]any) {
 	}
 	// Anchor identity, read BEFORE the enqueue lock (mirrors admitConnection): the
 	// lease's EOF release compares this handler's own conn against the anchor, and
-	// the re-declare same-uid gate reads peerSameUID. A net.Pipe test conn with no
+	// the re-declare holder gate reads peerSameUID. A net.Pipe test conn with no
 	// injected credential seam simply anchors with pid 0.
 	if uid, pid, credErr := s.peerCredentialOf(conn); credErr == nil {
 		request.peerSameUID = uid == os.Geteuid()

@@ -965,10 +965,10 @@ func t13Server(t *testing.T, now *time.Time) *Server {
 }
 
 func t13Request(index int, lease t13Lease) admitRequest {
-	return admitRequest{
+	return asHolder(admitRequest{
 		reserve: lease.pin * mib, cpu: 1, scopeID: fmt.Sprintf("CONFINE-t13j%d-%d-a", index, 6000+index),
 		name: fmt.Sprintf("t13j%d", index), owner: "a", peerSameUID: true, signature: "plain",
-	}
+	})
 }
 
 // establishT13 re-declares every lease (absent: establish) in the given order
@@ -1001,6 +1001,7 @@ func liveT13(t *testing.T, server *Server, set []t13Lease) *sliceQueue {
 	for index, lease := range set {
 		request := t13Request(index, lease)
 		waiter := newEstablishedWaiter(int64(index+1), lease.pin*mib, 1, "pinned:client", request, server.admitNowTime())
+		anchorLeaseLocked(waiter, nil, request.clientPID, request.processStartTick)
 		waiter.discountable = lease.discountable
 		waiter.charge = bookingField(lease.booking*mib, lease.pin*mib)
 		waiter.laneKind = true
@@ -1866,8 +1867,8 @@ func TestSmallLaneRealPathMultiPass(t *testing.T) {
 	const path = "/slice"
 	enqueue := func(name string, pid int, reserve int64, exclusive bool) *admitWaiter {
 		t.Helper()
-		request := admitRequest{scopeID: reserveScopeID(t, name, pid), name: name, owner: "session-a",
-			signature: "sig-" + name, cpu: 1, peerSameUID: true, exclusive: exclusive}
+		request := asHolder(admitRequest{scopeID: reserveScopeID(t, name, pid), name: name, owner: "session-a",
+			signature: "sig-" + name, cpu: 1, peerSameUID: true, exclusive: exclusive})
 		_, waiter, code, err := server.enqueueResolvedConfineAdmit(path, reserve, "pinned:client", laneE, request)
 		if err != nil {
 			t.Fatalf("enqueue %s: %s %v", name, code, err)

@@ -250,6 +250,10 @@ var ExitCodes = map[string]int{
 	// of the 4s. Raised ONLY by a ci-shim daemon (the box daemon never trips), so
 	// it never reaches an interactive operator on the shared slice.
 	"E_ADMIT_FAILFAST_TRIPPED": 1,
+	// E_REDECLARE_NOT_HOLDER refuses a re-anchor of an admission lease that another
+	// process holds. Well formed, refused by the ledger's present state: the shape of
+	// E_LEASE_HELD, so 1. Mostly seen in the daemon log; a re-declaring client reads EOF.
+	"E_REDECLARE_NOT_HOLDER": 1,
 	// Invalid admit arguments (e.g., allow_services=true without exclusive=true,
 	// or service=true with exclusive=true) — malformed request, exit 2 with the
 	// E_*_ARGUMENT_INVALID family.

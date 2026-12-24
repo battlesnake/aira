@@ -12,3 +12,6 @@ import "errors"
 func setSubtreeOOMScoreAdj(string, int) (OOMScoreSteerResult, error) {
 	return OOMScoreSteerResult{}, errors.New("E_CONFINE_UNAVAILABLE: oom_score_adj steering requires Linux")
 }
+
+// PIDInConfineScope is always false off Linux: there are no confine scopes there.
+func PIDInConfineScope(int, string) bool { return false }

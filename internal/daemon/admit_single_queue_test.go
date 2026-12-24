@@ -465,7 +465,7 @@ func TestAdmitQueueRefusesASecondSlicePath(t *testing.T) {
 	if err == nil || waiter != nil || code != CodeUnavailable || !strings.Contains(err.Error(), admitSliceNotServed) {
 		t.Fatalf("a second slice path must be refused %s (%s): waiter=%v code=%q err=%v", CodeUnavailable, admitSliceNotServed, waiter, code, err)
 	}
-	_, waiter, code, err = server.enqueueReDeclare("/sys/fs/cgroup/other.slice", 10, "redeclare", admitRequest{scopeID: "CONFINE-x-1-a", peerSameUID: true})
+	_, waiter, code, err = server.enqueueReDeclare("/sys/fs/cgroup/other.slice", 10, "redeclare", asHolder(admitRequest{scopeID: "CONFINE-x-1-a", peerSameUID: true}))
 	if err == nil || waiter != nil || code != CodeUnavailable {
 		t.Fatalf("a re-declare for a second slice path must be refused %s: waiter=%v code=%q err=%v", CodeUnavailable, waiter, code, err)
 	}
@@ -676,7 +676,7 @@ func TestAdmitEstablishGrantedKeepsEvaluatorParkedUntilWaiterQueued(t *testing.T
 
 	// A restart survivor re-declares into the empty queue: 0 queued waiters, so
 	// the evaluator wakes on kick, sees nothing queued, and parks idle (no polling).
-	_, established, code, err := server.enqueueReDeclare("/slice", 80, "redeclare", admitRequest{scopeID: "CONFINE-survivor-1-a", peerSameUID: true})
+	_, established, code, err := server.enqueueReDeclare("/slice", 80, "redeclare", asHolder(admitRequest{scopeID: "CONFINE-survivor-1-a", peerSameUID: true}))
 	if err != nil || established.state != admitGranted {
 		t.Fatalf("establish: code=%q err=%v", code, err)
 	}

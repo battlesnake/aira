@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"net"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -393,7 +394,7 @@ func TestSlowGPUJobPastRampWindowNotOverbookedAndHistoryBookingPreserved(t *test
 func TestServeReDeclareSetsVRAMEverRequested(t *testing.T) {
 	server := reDeclareTestServer()
 	server.vramReader = func() (int64, int64, bool) { return 16 << 30, 12 << 30, true }
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "gpu-ardr", RAMBytes: 2 << 30, CPUCores: 1, VRAMBytes: 4 << 30})
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: jobScopeOf("gpu-ardr", os.Getpid()), RAMBytes: 2 << 30, CPUCores: 1, VRAMBytes: 4 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,9 +461,9 @@ func TestEstablishedARDRGPUWaiterProtectsVRAMAndEjectHandlesPendingScope(t *test
 	defer c1.Close()
 	defer c2.Close()
 
-	q, w1, code, err := s.enqueueReDeclare("/slice", 1<<20, "redeclare", admitRequest{
-		reDeclare: true, peerSameUID: true, scopeID: "ardr-gpu-1", cpu: 1, vram: 6 * G, conn: c1,
-	})
+	q, w1, code, err := s.enqueueReDeclare("/slice", 1<<20, "redeclare", asHolder(admitRequest{
+		reDeclare: true, peerSameUID: true, scopeID: "CONFINE-ardr-gpu-1-a", cpu: 1, vram: 6 * G, conn: c1,
+	}))
 	if err != nil {
 		t.Fatalf("enqueueReDeclare: code=%s err=%v", code, err)
 	}

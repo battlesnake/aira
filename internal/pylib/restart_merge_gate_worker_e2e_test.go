@@ -130,7 +130,9 @@ func newRestartGateHarness(t *testing.T, needPytest bool) *restartGateHarness {
 	if err := os.WriteFile(filepath.Join(parent, "cgroup.subtree_control"), []byte("+memory"), 0o644); err != nil {
 		cgrouptest.SkipOrFailRealCgroup(t, "memory controller not delegated to %s: %v", parent, err)
 	}
-	outer := filepath.Join(parent, ".aira-outer-restartgate")
+	// Named as production names the parent job's scope: after a restart the daemon accepts a
+	// worker re-declare only from a process inside it (AIRA-417).
+	outer := filepath.Join(parent, ".aira-"+e2eConfineScopeID)
 	if err := os.Mkdir(outer, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -141,20 +143,6 @@ func newRestartGateHarness(t *testing.T, needPytest bool) *restartGateHarness {
 	// RSS is tens of MiB each (their 256 MiB memory.max is a cap, not an allocation).
 	if err := os.WriteFile(filepath.Join(outer, "memory.max"), []byte("805306368"), 0o644); err != nil {
 		cgrouptest.SkipOrFailRealCgroup(t, "cannot set outer memory.max: %v", err)
-	}
-	if !needPytest {
-		// The DIRECT-RELAY path has no aitest bootstrap to delegate the memory
-		// controller onto the outer scope, so the daemon's CreateWorkerScope would
-		// find no memory.* files under a worker sub-scope. Do it here — safe on this
-		// path precisely because NO process is ever placed directly into the outer
-		// scope (the relays are the test's own subprocesses, in the test's cgroup),
-		// so cgroup-v2's no-internal-process rule is not violated. The PYTEST path
-		// must NOT pre-delegate: its supervisor is placed directly into outer via
-		// CgroupFD and the bootstrap delegates only AFTER draining it out, so
-		// pre-enabling here would EBUSY that placement.
-		if err := os.WriteFile(filepath.Join(outer, "cgroup.subtree_control"), []byte("+memory"), 0o644); err != nil {
-			cgrouptest.SkipOrFailRealCgroup(t, "cannot delegate +memory onto the outer scope: %v", err)
-		}
 	}
 
 	binary := builtAiraBinary(t)
@@ -470,6 +458,8 @@ func (h *restartGateHarness) startWorkerRelay(t *testing.T, name string) *worker
 		"--parent-scope-id", e2eConfineScopeID,
 		"--estimated-bytes", strconv.Itoa(restartGateWorkerReserve))
 	cmd.Env = os.Environ() // carries the harness's XDG_RUNTIME_DIR -> the test socket
+	// A real relay is a child of the suite, so it lives in the parent job's scope.
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(h.outerFile.Fd())}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

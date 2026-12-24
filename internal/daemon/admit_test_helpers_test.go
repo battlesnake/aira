@@ -20,6 +20,14 @@ func formatInt64(value int64) string {
 	return strconv.FormatInt(value, 10)
 }
 
+// asHolder gives a request the identity a connection from the scope's own supervisor
+// has: the pid its scope id embeds, and start tick 1 (AIRA-417).
+func asHolder(request admitRequest) admitRequest {
+	_, request.clientPID, _, _, _ = runner.ParseConfineScopeID(request.scopeID)
+	request.processStartTick = 1
+	return request
+}
+
 // Shared helpers for the server's one admission queue (AIRA-228). A test that
 // only reads the queue takes server.admitQueue under admitRegistryMu directly.
 
