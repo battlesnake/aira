@@ -124,8 +124,7 @@ func TestInstallCISizesTheCeilingFromTheMeasuredMemAvailable(t *testing.T) {
 		t.Fatalf("--ci read MemAvailable %d time(s); it is a ONE-TIME install-time snapshot", calls)
 	}
 	// The cap the kernel is actually programmed with (the fake models systemd
-	// applying the unit, and runInstall's own verifyLiveLimits already compared
-	// the two before returning).
+	// applying the unit).
 	if state.liveMax != int64(37)<<30 {
 		t.Fatalf("live memory.max=%d, want %d", state.liveMax, int64(37)<<30)
 	}

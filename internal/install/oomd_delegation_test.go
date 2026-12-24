@@ -268,7 +268,7 @@ func TestMemoryEnforcementTriStateRequiresControllerAndCapReadback(t *testing.T)
 			}
 			return prior(path)
 		}
-		if got := memoryEnforcementState(d, state.uid, "16G"); got != enforcementActive {
+		if got := memoryEnforcementState(d, state.uid); got != enforcementActive {
 			t.Fatalf("state=%q, want active", got)
 		}
 		if !readback {
@@ -281,7 +281,7 @@ func TestMemoryEnforcementTriStateRequiresControllerAndCapReadback(t *testing.T)
 		controllers := filepath.Join(d.cgroupRoot, "user.slice", "user-"+strconv.Itoa(state.uid)+".slice", "user@"+strconv.Itoa(state.uid)+".service", "cgroup.controllers")
 		state.cgroup[controllers] = []byte("pids\n")
 		installFakeDelegationDropin(t, &d, state.home)
-		if got := memoryEnforcementState(d, state.uid, "16G"); got != enforcementPending {
+		if got := memoryEnforcementState(d, state.uid); got != enforcementPending {
 			t.Fatalf("state=%q, want pending re-login", got)
 		}
 	})
@@ -291,7 +291,7 @@ func TestMemoryEnforcementTriStateRequiresControllerAndCapReadback(t *testing.T)
 		controllers := filepath.Join(d.cgroupRoot, "user.slice", "user-"+strconv.Itoa(state.uid)+".slice", "user@"+strconv.Itoa(state.uid)+".service", "cgroup.controllers")
 		state.cgroup[controllers] = []byte("pids\n")
 		d.etcRoot = filepath.Join(state.home, "empty-etc")
-		if got := memoryEnforcementState(d, state.uid, "16G"); got != enforcementNotInstalled {
+		if got := memoryEnforcementState(d, state.uid); got != enforcementNotInstalled {
 			t.Fatalf("state=%q, want not installed", got)
 		}
 	})

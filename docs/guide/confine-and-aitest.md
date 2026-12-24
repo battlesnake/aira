@@ -12,6 +12,7 @@
 - [Running `pytest` Suites with `aitest`](#running-pytest-suites-with-aitest)
 - [Reading Outcomes Honestly](#reading-outcomes-honestly)
 - [Containers, Benchmarks, and Deploys](#containers-benchmarks-and-deploys)
+- [Resizing the Slice](#resizing-the-slice)
 - [CI and Systemd-Less Hosts](#ci-and-systemd-less-hosts)
 
 ---
@@ -189,6 +190,26 @@ Always read the `confine:` stderr trailer before trusting a job's output or exit
   aira drain wait --timeout 15m --reason "deploying daemon config"
   ```
   `--timeout` bounds the **held** window after the slice clears (Ctrl-C releases early).
+
+---
+
+## Resizing the Slice
+
+```sh
+aira install --memory-max 44G --memory-high 40G   # declare new limits
+aira install                                      # upgrade aira; keeps the declared limits
+aira install --status                             # declared beside live, for each limit
+```
+
+You can resize in steps. If a live limit differs from the declared one, `aira install` still upgrades and restarts the daemon, and exits `0`. It reports each limit as one of:
+
+- `applied`: live equals declared.
+- `pending`: they differ. The line names the drop-in that sets the live value, if one does.
+- `unevaluated`: a value could not be read or compared.
+
+`--status` also lists every drop-in on `aira.slice` that aira did not write, by path, and says when `MemoryHigh` is inert (not below `MemoryMax`). `aira install` never removes an override.
+
+If you give `--memory-max` without `--memory-high`, the soft limit is derived from the new maximum and the change is printed.
 
 ---
 

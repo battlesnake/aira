@@ -1152,6 +1152,9 @@ func runUserInstall(d installDeps, opts installOpts) error {
 	if err != nil {
 		return argumentInvalid(err.Error())
 	}
+	if declared := parseInstalledValue(string(installed), installedMemoryHighRE); declared != "" && declared != high && opts.memoryHigh == "" {
+		d.logf("MemoryHigh re-derived from --memory-max or --ci: was %s, now %s (--memory-high sets it)", declared, high)
+	}
 	// AIRA-106. Resolve the daemon subsystem modes: an EXPLICIT flag wins, else
 	// whatever the installed unit already declares, else the ship default. Doing
 	// this after the unit read and before the render is what stops an unrelated
@@ -1253,8 +1256,8 @@ func runUserInstall(d installDeps, opts installOpts) error {
 	// preserved setting.
 	//
 	// This closes the window for the two mode options only. The equivalent window
-	// on MemoryMax (computeMemoryLimits reads the same pre-lock content) is
-	// pre-existing and untouched; closing it means moving the whole
+	// on MemoryMax and MemoryHigh (computeMemoryLimits reads the same pre-lock
+	// content) is pre-existing and untouched; closing it means moving the whole
 	// read-compute-render block under the lock, which is a restructure of this
 	// function rather than a fix, and is recorded as an accepted gap.
 	// (The pre-lock resolve above cannot simply be deleted in favour of this one:
@@ -1357,9 +1360,6 @@ func runUserInstall(d installDeps, opts installOpts) error {
 		if err := enableMemoryDelegation(d, sliceCgroup); err != nil {
 			return unavailable(fmt.Errorf("delegate memory in %s: %w", d.sliceUnit, err))
 		}
-		if err := verifyLiveLimits(d, sliceCgroup, maximum, high); err != nil {
-			return unavailable(err)
-		}
 		anchorCgroup, err := controlGroupPath(d, d.anchorUnit)
 		if err != nil {
 			return unavailable(err)
@@ -1460,7 +1460,11 @@ func runUserInstall(d installDeps, opts installOpts) error {
 	} else if accepted {
 		d.logf("overcommit opt-in: recorded (no capped whale.slice detected)")
 	}
-	enforcement := memoryEnforcementState(d, uid, maximum)
+	// AIRA-412. Compared only now, with the daemon already upgraded and running: a
+	// live limit that differs from the declared one is a state to report, never a
+	// reason to leave a new client talking to an old daemon.
+	reportSliceLimits(d, readSliceLimits(d, slice), false)
+	enforcement := memoryEnforcementState(d, uid)
 	oomdHealthy := systemDropinsHealthy(d, uid)
 	switch {
 	case enforcement != enforcementActive:
@@ -1472,7 +1476,7 @@ func runUserInstall(d installDeps, opts installOpts) error {
 		// restart/sysctl --system); no re-login is needed for this case alone.
 		d.logf("warning: run 'sudo aira install' to apply the /etc oomd + delegation + sysctl drop-ins")
 	}
-	d.logf("installed: %s MemoryMax=%s MemoryHigh=%s; anchor active; memory delegation: %s; %s active, running, and MainPID-tied", d.sliceUnit, maximum, high, enforcement, d.daemonUnit)
+	d.logf("installed: %s declares MemoryMax=%s MemoryHigh=%s; anchor active; memory delegation: %s; %s active, running, and MainPID-tied", d.sliceUnit, maximum, high, enforcement, d.daemonUnit)
 	d.logf("slice ceiling source: %s", describeCeilingSource(ceilingSource))
 	return refreshRegisteredInstalls(d, opts)
 }
@@ -1638,6 +1642,14 @@ func computeMemoryLimits(maximumArg, highArg, installed string, memTotalKB int64
 		return "", "", err
 	}
 	high := highArg
+	if high == "" && maximumArg == "" {
+		// AIRA-412. Nothing was asked to change, so what is declared stays, verbatim
+		// and unjudged: a soft limit above the hard one is reported as inert
+		// (reportSliceLimits), and must not stop the install.
+		if declared := parseInstalledValue(installed, installedMemoryHighRE); declared != "" {
+			return maximum, declared, nil
+		}
+	}
 	if high == "" {
 		// Default soft brake: throttle/reclaim min(total/16, 4 GiB) below the
 		// cap. Floored to whole GiB; guarded so a tiny cap can never drive the
@@ -1690,16 +1702,6 @@ func parseInstalledValue(content string, expression *regexp.Regexp) string {
 		return ""
 	}
 	return strings.TrimSpace(match[1])
-}
-
-func parseInstalledMemoryMax(content string) (string, bool) {
-	value := parseInstalledValue(content, installedMemoryMaxRE)
-	return value, value != ""
-}
-
-func parseInstalledMemoryHigh(content string) (string, bool) {
-	value := parseInstalledValue(content, installedMemoryHighRE)
-	return value, value != ""
 }
 
 func parseMemTotalKB(data []byte) int64 {
@@ -2136,13 +2138,14 @@ const (
 	enforcementNotInstalled = "not installed"
 )
 
-func memoryEnforcementState(d installDeps, uid int, maximum string) string {
-	if userMemoryControllerDelegated(d, uid) && maximum != "" {
+// memoryEnforcementState answers only whether the slice has the memory
+// controller. Whether its live cap equals the declared one is a separate fact
+// (readSliceLimits), and one that a re-login would not change.
+func memoryEnforcementState(d installDeps, uid int) string {
+	if userMemoryControllerDelegated(d, uid) {
 		if cgroup, err := controlGroupPath(d, d.sliceUnit); err == nil {
-			if live, readErr := d.readFile(filepath.Join(cgroup, "memory.max")); readErr == nil {
-				if want, sizeErr := sizeBytes(maximum); sizeErr == nil && strings.TrimSpace(string(live)) == strconv.FormatInt(want, 10) {
-					return enforcementActive
-				}
+			if _, readErr := readLiveLimit(d, filepath.Join(cgroup, "memory.max")); readErr == nil {
+				return enforcementActive
 			}
 		}
 	}
@@ -2452,31 +2455,6 @@ func enableMemoryDelegation(d installDeps, parent string) error {
 	return nil
 }
 
-func verifyLiveLimits(d installDeps, path, maximum, high string) error {
-	wantMax, err := sizeBytes(maximum)
-	if err != nil {
-		return err
-	}
-	wantHigh, err := sizeBytes(high)
-	if err != nil {
-		return err
-	}
-	for _, item := range []struct {
-		name string
-		want int64
-	}{{"memory.max", wantMax}, {"memory.high", wantHigh}} {
-		data, readErr := d.readFile(filepath.Join(path, item.name))
-		if readErr != nil {
-			return fmt.Errorf("read live %s: %w", item.name, readErr)
-		}
-		got, parseErr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-		if parseErr != nil || got != item.want {
-			return fmt.Errorf("live %s=%q, declared=%d", item.name, strings.TrimSpace(string(data)), item.want)
-		}
-	}
-	return nil
-}
-
 func runStatus(d installDeps) error {
 	d = fillInstallDeps(d)
 	home, err := installHome(d)
@@ -2540,16 +2518,15 @@ func runStatus(d installDeps) error {
 
 	sliceActive := statusActive(d, d.sliceUnit, "slice")
 	_ = sliceActive
-	statusLiveProperty(d, d.sliceUnit, "MemoryMax")
-	statusLiveProperty(d, d.sliceUnit, "MemoryHigh")
-
-	maximum, _ := parseInstalledMemoryMax(string(content))
+	// AIRA-412. Declared beside effective, for every limit the unit declares.
+	reportSliceLimits(d, readSliceLimits(d, string(content)), true)
+	reportSliceDropIns(d)
 	// AIRA-120. Where the ceiling came from, beside what it is. Read only from the
 	// managed unit that actually declares the cap, so a unit AIRA did not write
 	// (or one written before this marker existed) reports unevaluated rather than
 	// an invented "static".
 	d.logf("slice ceiling source: %s", describeCeilingSource(parseInstalledValue(string(content), installedCeilingSourceRE)))
-	d.logf("memory delegation: %s", memoryEnforcementState(d, uid, maximum))
+	d.logf("memory delegation: %s", memoryEnforcementState(d, uid))
 	if systemDropinsHealthy(d, uid) {
 		d.logf("oomd + delegation + sysctl drop-ins: up to date")
 	} else {
@@ -2611,16 +2588,6 @@ func statusActive(d installDeps, unit, label string) bool {
 	}
 	d.logf("%s: unevaluated (%v)", label, err)
 	return false
-}
-
-func statusLiveProperty(d installDeps, unit, property string) {
-	out, err := d.run([]string{"systemctl", "--user", "show", "-p", property, "--value", unit}, nil)
-	value := strings.TrimSpace(string(out))
-	if err != nil || value == "" {
-		d.logf("live %s: unevaluated (%v)", property, err)
-		return
-	}
-	d.logf("live %s: %s", property, value)
 }
 
 func statusDaemonFacet(d installDeps, uid int, content []byte, unitErr error) {
