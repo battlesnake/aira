@@ -1,10 +1,10 @@
 # State-machine study, 2026-12-24
 
-Historic record. It answers: based on how AIRA is supposed to work, which state machines should exist, how do they stack, and where does today's code differ? The work that follows from it is in [`../plans/2026-12-24-state-machine-architecture-plan.md`](2026-12-24-state-machine-architecture-plan.md).
+Historic record. It answers: based on how AIRA is supposed to work, which state machines should exist, how do they stack, and where does today's code differ? The work that follows from it is in [`2026-12-24-state-machine-architecture-plan.md`](2026-12-24-state-machine-architecture-plan.md).
 
 ## Method
 
-- 11 readers each inventoried one area (plus one for code intelligence, reported separately in [`../plans/2026-12-24-intel-review-notes.md`](2026-12-24-intel-review-notes.md)). For every machine: states, transitions, where the state physically lives, every writer, validation, crash behaviour, tests, and which other machines record the same fact.
+- 11 readers each inventoried one area (plus one for code intelligence, reported separately in [`2026-12-24-intel-review-notes.md`](2026-12-24-intel-review-notes.md)). For every machine: states, transitions, where the state physically lives, every writer, validation, crash behaviour, tests, and which other machines record the same fact.
 - Two architects designed a target independently, one deleting first and one starting from a strict containment tree. A third agent attacked both for remaining overlaps, unassigned machines and uncovered review findings, then merged them.
 - Nothing was built or run. Line references are as read on 2026-12-24.
 

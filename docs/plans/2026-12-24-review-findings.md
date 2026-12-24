@@ -4,7 +4,7 @@ Historic record. 24 reviewers each read one area of the tree at `origin/master` 
 257 findings: 224 CONFIRMED, 30 PLAUSIBLE, 3 REFUTED. Refuted findings are listed last and must not be acted on.
 Nothing was built or run: findings rest on code reading and on read-only queries of this machine's logs and databases. Numbers are as measured by the reviewer on 2026-12-24.
 
-Finding ids (`area/slug`) are the ones the plan in [`../plans/2026-12-24-state-machine-architecture-plan.md`](2026-12-24-state-machine-architecture-plan.md) cites.
+Finding ids (`area/slug`) are the ones the plan in [`2026-12-24-state-machine-architecture-plan.md`](2026-12-24-state-machine-architecture-plan.md) cites.
 
 Correction from the owner after the review: the slice soft limit above its hard limit (`install-release/live-limit-verify-blocks-daemon-upgrade`, `admission-core/slice-high-above-max`) is a slice-limit and WSL RAM resize that was only partly applied, not a foreign change.
 

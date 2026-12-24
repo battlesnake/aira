@@ -8,8 +8,8 @@ A full review of AIRA found 254 standing issues outside code intelligence (1 cri
 
 Inputs, all historic records:
 
-- [`../dev/2026-12-24-review-findings.md`](2026-12-24-review-findings.md): the findings, by id.
-- [`../dev/2026-12-24-state-machine-study.md`](2026-12-24-state-machine-study.md): today's machines and the target stack.
+- [`2026-12-24-review-findings.md`](2026-12-24-review-findings.md): the findings, by id.
+- [`2026-12-24-state-machine-study.md`](2026-12-24-state-machine-study.md): today's machines and the target stack.
 - [`2026-12-24-intel-review-notes.md`](2026-12-24-intel-review-notes.md): notes for the code-intelligence v2 work.
 
 ## Scope rules
