@@ -3605,6 +3605,9 @@ func render(response core.Response, jsonOutput bool, stdout, stderr io.Writer) i
 		data, _ := core.MarshalNoEscape(response)
 		_, writeErr = fmt.Fprintln(stdout, string(data))
 	} else if response.OK {
+		if response.Notice != "" {
+			_, _ = fmt.Fprintln(stdout, response.Notice)
+		}
 		writeErr = renderHuman(response, stdout)
 	} else if response.Error != "" {
 		_, _ = fmt.Fprintln(stderr, response.Error)

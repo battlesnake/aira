@@ -609,7 +609,7 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 			t.Fatalf("claude exit=%d", exit)
 		}
 		var payload map[string]string
-		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["decision"] != "block" || !strings.Contains(payload["reason"], "MSG-1") {
+		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["decision"] != "block" || !strings.Contains(payload["reason"], ": 1 (direct 1,") {
 			t.Fatalf("claude output = %q", out)
 		}
 		// Layer-2 watermark prevents loop on second check.
@@ -636,7 +636,7 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 			t.Fatalf("agy exit=%d", exit)
 		}
 		var payload map[string]string
-		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["decision"] != "continue" || !strings.Contains(payload["reason"], "MSG-1") {
+		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["decision"] != "continue" || !strings.Contains(payload["reason"], ": 1 (direct 1,") {
 			t.Fatalf("agy output = %q", out)
 		}
 		// Layer-2 repeat emits `{}`.
@@ -665,7 +665,7 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 			t.Fatalf("opencode exit=%d", exit)
 		}
 		var payload map[string]string
-		if err := json.Unmarshal([]byte(out), &payload); err != nil || !strings.Contains(payload["nudge"], "MSG-1") {
+		if err := json.Unmarshal([]byte(out), &payload); err != nil || !strings.Contains(payload["nudge"], ": 1 (direct 1,") {
 			t.Fatalf("opencode output = %q", out)
 		}
 	})
@@ -863,7 +863,7 @@ func TestBoardE2E_Round2Regressions(t *testing.T) {
 			if exit != 0 {
 				t.Fatalf("attempt %d exit=%d err=%q", attempt, exit, errBuf.String())
 			}
-			if strings.Contains(out.String(), freshID) {
+			if strings.Contains(out.String(), ": 1 (direct 1,") {
 				nudged = true
 				break
 			}
@@ -953,7 +953,7 @@ func TestBoardE2E_Round2Regressions(t *testing.T) {
 		}
 		var out, errBuf bytes.Buffer
 		exit := runWithInput([]string{"msg", "hook-check", "--harness", "claude", "--as", "agent-fresh", "--watermark-dir", wmDir}, &out, &errBuf, nonTTYReader{strings.NewReader(`{}`)})
-		if exit != 0 || !strings.Contains(out.String(), "MSG-1") {
+		if exit != 0 || !strings.Contains(out.String(), ": 1 (direct 1,") {
 			t.Fatalf("stale watermark hook-check exit=%d out=%q err=%q, want nudge for MSG-1", exit, out.String(), errBuf.String())
 		}
 	})

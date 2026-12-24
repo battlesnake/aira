@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,13 +23,10 @@ import (
 )
 
 const (
-	hookCheckDefaultLimit     = 5
-	hookCheckMaxLimit         = 20
 	hookCheckPollPageLimit    = 20
 	hookCheckMaxFollowUpPages = 5
 	hookCheckDefaultTimeout   = 250 * time.Millisecond
 	hookCheckMaxStdinBytes    = 64 * 1024
-	hookCheckMaxNudgeBytes    = 1024
 )
 
 type hookCheckStdin struct {
@@ -59,10 +55,13 @@ type hookCheckDeps struct {
 	stdinIsTTY func(io.Reader) bool
 }
 
-type hookCheckEvent struct {
-	seq     int64
-	summary string
+type hookCheckCounts struct {
+	direct, subscribed, receipts int
+	maxSeq                       int64
+	atLeast                      bool // more pages exist
 }
+
+func (c hookCheckCounts) total() int { return c.direct + c.subscribed + c.receipts }
 
 func defaultHookCheckDeps() hookCheckDeps {
 	return hookCheckDeps{
@@ -313,12 +312,12 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("")
 	}
 
-	filtered := collectHookEventsAbove(res, wm.LastNudgedSeq)
+	counts := countHookItemsAbove(res, wm.LastNudgedSeq)
 	advanceCursor := res.Cursor
 
 	// Bounded follow-up pagination when earlier pages only carried already-nudged
 	// items or non-inbox events (e.g. >=20 deferred items or close/redact updates).
-	if len(filtered) == 0 && (res.HasMore || len(res.Inbox)+len(res.Receipts) >= hookCheckPollPageLimit) {
+	if counts.total() == 0 && (res.HasMore || len(res.Inbox)+len(res.Receipts) >= hookCheckPollPageLimit) {
 		nextSince := advanceCursor
 		if wm.LastNudgedSeq > nextSince && (headSeq == 0 || wm.LastNudgedSeq <= headSeq) {
 			nextSince = wm.LastNudgedSeq
@@ -342,18 +341,18 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 			if res2.NextSeq > 0 && wm.LastNudgedSeq > res2.NextSeq {
 				resetWatermark()
 			}
-			filtered = collectHookEventsAbove(res2, wm.LastNudgedSeq)
+			counts = countHookItemsAbove(res2, wm.LastNudgedSeq)
 			if res2.Cursor > advanceCursor {
 				advanceCursor = res2.Cursor
 			}
-			if len(filtered) > 0 || !res2.HasMore || res2.Cursor <= nextSince {
+			if counts.total() > 0 || !res2.HasMore || res2.Cursor <= nextSince {
 				break
 			}
 			nextSince = res2.Cursor
 		}
 	}
 
-	if len(filtered) == 0 {
+	if counts.total() == 0 {
 		// Persist scan progress past non-inbox/already-nudged lifecycle events
 		// so >100 close/redact events never starve future invocations.
 		if advanceCursor > wm.LastNudgedSeq {
@@ -366,10 +365,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("")
 	}
 
-	newWatermark := filtered[len(filtered)-1].seq
-	if advanceCursor > newWatermark {
-		newWatermark = advanceCursor
-	}
+	newWatermark := max(counts.maxSeq, advanceCursor)
 	// Atomically write last_nudged_seq BEFORE printing nudge!
 	if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
 		Agent:         agent,
@@ -379,8 +375,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("write watermark: %v", err)
 	}
 
-	nudge := formatHookCheckNudge(agent, filtered, opts.limit, hookCheckMaxNudgeBytes)
-	writeHookCheckNudge(opts.harness, nudge, stdout)
+	writeHookCheckNudge(opts.harness, formatHookCheckNotice(agent, counts), stdout)
 	return 0
 }
 
@@ -426,7 +421,6 @@ type hookCheckOpts struct {
 	harness      string
 	as           string
 	cwd          string
-	limit        int
 	timeout      time.Duration
 	watermarkDir string
 	debugStderr  bool
@@ -435,7 +429,6 @@ type hookCheckOpts struct {
 func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 	opts := hookCheckOpts{
 		harness: "plain",
-		limit:   hookCheckDefaultLimit,
 		timeout: hookCheckDefaultTimeout,
 	}
 	for i := 0; i < len(argv); i++ {
@@ -476,19 +469,6 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 				return opts, err
 			}
 			opts.cwd = v
-		case "--limit":
-			v, err := nextVal()
-			if err != nil {
-				return opts, err
-			}
-			n, convErr := strconv.Atoi(strings.TrimSpace(v))
-			if convErr != nil || n <= 0 {
-				return opts, fmt.Errorf("invalid --limit %q", v)
-			}
-			if n > hookCheckMaxLimit {
-				n = hookCheckMaxLimit
-			}
-			opts.limit = n
 		case "--timeout":
 			v, err := nextVal()
 			if err != nil {
@@ -594,127 +574,42 @@ func writeHookWatermarkAtomic(path string, rec hookWatermarkRecord) error {
 	return nil
 }
 
-func collectHookEventsAbove(res domain.PollResult, watermark int64) []hookCheckEvent {
-	var events []hookCheckEvent
+// countHookItemsAbove counts what this session has not been told about yet.
+func countHookItemsAbove(res domain.PollResult, watermark int64) hookCheckCounts {
+	counts := hookCheckCounts{atLeast: res.HasMore}
 	for _, m := range res.Inbox {
 		if m.Seq <= watermark {
 			continue
 		}
-		snippet := compactOneLine(m.Body, 120)
-		tag := string(m.Kind)
-		if m.Ticket != "" {
-			tag += " " + m.Ticket
+		if m.To != "" {
+			counts.direct++
+		} else {
+			counts.subscribed++
 		}
-		events = append(events, hookCheckEvent{
-			seq:     m.Seq,
-			summary: fmt.Sprintf("%s (%s) from %s: %s", m.ID, tag, m.From, snippet),
-		})
+		counts.maxSeq = max(counts.maxSeq, m.Seq)
 	}
 	for _, r := range res.Receipts {
 		if r.Seq <= watermark {
 			continue
 		}
-		line := fmt.Sprintf("receipt %s %s by %s", r.MsgID, r.State, r.By)
-		if r.Reason != "" {
-			line += ": " + compactOneLine(r.Reason, 80)
-		}
-		events = append(events, hookCheckEvent{
-			seq:     r.Seq,
-			summary: line,
-		})
+		counts.receipts++
+		counts.maxSeq = max(counts.maxSeq, r.Seq)
 	}
-	sort.Slice(events, func(i, j int) bool { return events[i].seq < events[j].seq })
-	return events
+	return counts
 }
 
-func compactOneLine(s string, maxBytes int) string {
-	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
+// formatHookCheckNotice builds the one notice every harness gets. A harness
+// delivers it with its own authority, so it holds counts and the reader's own
+// identity only, never a byte that another session chose.
+//
+// covers: AIRA-411
+func formatHookCheckNotice(agent string, counts hookCheckCounts) string {
+	atLeast := ""
+	if counts.atLeast {
+		atLeast = "at least "
 	}
-	cut := 0
-	for i := range s {
-		if i > maxBytes-3 {
-			break
-		}
-		cut = i
-	}
-	return s[:cut] + "..."
-}
-
-func formatHookCheckNudge(agent string, events []hookCheckEvent, limit, maxBytes int) string {
-	if limit <= 0 {
-		limit = hookCheckDefaultLimit
-	}
-	if maxBytes <= 0 {
-		maxBytes = hookCheckMaxNudgeBytes
-	}
-	hint := fmt.Sprintf("Run: aira msg poll --as %s", agent)
-	header := fmt.Sprintf("AIRA board (%d new): ", len(events))
-
-	shown := events
-	extra := 0
-	if len(shown) > limit {
-		extra = len(shown) - limit
-		shown = shown[:limit]
-	}
-
-	build := func(items []hookCheckEvent, more int) string {
-		parts := make([]string, 0, len(items))
-		for _, item := range items {
-			parts = append(parts, item.summary)
-		}
-		body := strings.Join(parts, "; ")
-		if more > 0 {
-			if body != "" {
-				body += fmt.Sprintf(" (+%d more)", more)
-			} else {
-				body = fmt.Sprintf("+%d more", more)
-			}
-		}
-		if body == "" {
-			return header + hint
-		}
-		return header + body + ". " + hint
-	}
-
-	out := build(shown, extra)
-	for len(out) > maxBytes && len(shown) > 1 {
-		shown = shown[:len(shown)-1]
-		extra++
-		out = build(shown, extra)
-	}
-	if len(out) > maxBytes {
-		// Last-resort hard UTF-8 byte cap while keeping the poll hint intact.
-		avail := maxBytes - len(header) - len(". ") - len(hint) - 3
-		if avail <= 0 {
-			trimmed := header + hint
-			if len(trimmed) > maxBytes {
-				return truncateUTF8(trimmed, maxBytes)
-			}
-			return trimmed
-		}
-		first := compactOneLine(shown[0].summary, avail)
-		out = header + first + ". " + hint
-		if len(out) > maxBytes {
-			out = truncateUTF8(out, maxBytes)
-		}
-	}
-	return out
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := 0
-	for i := range s {
-		if i > maxBytes {
-			break
-		}
-		cut = i
-	}
-	return s[:cut]
+	return fmt.Sprintf("AIRA board: new unread items for this session: %s%d (direct %d, subscribed %d, receipts %d). Read them with: aira msg poll --as %s",
+		atLeast, counts.total(), counts.direct, counts.subscribed, counts.receipts, agent)
 }
 
 func writeHookCheckEmpty(harness string, stdout io.Writer) {
