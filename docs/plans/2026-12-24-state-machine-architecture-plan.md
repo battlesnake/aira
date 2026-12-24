@@ -1,6 +1,6 @@
 # Architecture and review-fix plan: one stack of state machines
 
-Date: 2026-12-24. Status: proposed; owner decisions are listed at the end and gate the packages that name them.
+Date: 2026-12-24. Status: proposed; owner decisions are listed at the end and gate the packages that name them. **Amended the same day by [`2026-12-24-plan-addendum-resources-board-harnesses.md`](2026-12-24-plan-addendum-resources-board-harnesses.md), which governs where the two differ** (admission model, memory division, message board, harness neutrality, package order).
 
 ## Problem
 
@@ -42,9 +42,9 @@ The target stack, principles and per-machine detail are in the study. In brief:
 | StdinPlane | `internal/runner/run_input_server_linux.go` | Attempt (opened entering Running, closed on any end) |
 | WorkItemStatus | `internal/domain/workitem_sm.go (load/save only in internal/entry/write.go)` | root of the ticket domain |
 | WorkClaim | `internal/entry/claim.go (transition and storage in one package)` | root of the ticket domain (refers to a ticket by id; not reset by status, because status … |
-| Message (only if the board is kept) | `internal/domain/msg_lifecycle_sm.go (load/save in internal/store/board.go)` | board event log (plain type) |
-| Receipt (only if the board is kept) | `internal/domain/msg_receipt_sm.go (load/save in store/board.go)` | Message |
-| AgentCursor (only if the board is kept) | `internal/domain/msg_cursor_sm.go (load/save in store/board.go)` | board event log |
+| Message | `internal/domain/msg_lifecycle_sm.go (load/save in internal/store/board.go)` | board event log (plain type) |
+| Receipt | `internal/domain/msg_receipt_sm.go (load/save in store/board.go)` | Message |
+| AgentCursor | `internal/domain/msg_cursor_sm.go (load/save in store/board.go)` | board event log |
 | Loader | `cmd/aira/ui_loader.go` | Screen |
 | Screen | `cmd/aira/ui_screen.go` | the app's run(), which returns one typed exit reason (quit \| hop \| signal \| error) |
 | Action | `cmd/aira/ui_action.go` | Screen |
@@ -113,7 +113,7 @@ Enforcement: Three checks run by `make ci`. (1) One table-driven source scan (go
 | WP-21 | Install as one reconciler | normal | 8-14 agent-hours | WP-01, WP-10, WP-18 | 6 |
 | WP-22 | One ticket store on the entry-file writer | two-loop | 18-28 agent-hours (2-3 sessions) | WP-10, WP-15 | 20 |
 | WP-23 | One claim record | two-loop | 5-7 agent-hours | WP-22 | 11 |
-| WP-24 | The board: eight declared machines become three, or none | normal | 6-8 agent-hours | WP-06, WP-10, WP-15, WP-16 | 9 |
+| WP-24 | The board: kept; eight declared machines become three, plus cross-harness delivery (see addendum) | normal | 6-8 agent-hours | WP-06, WP-10, WP-15, WP-16 | 9 |
 | WP-25 | aitest: four explicit Python machines | normal | 8-12 agent-hours | WP-11, WP-15, WP-17 | 4 |
 | WP-26 | Terminal UIs: one loader, one screen enum per app, one action | normal | 7-9 agent-hours | WP-10, WP-15, WP-19 | 5 |
 | WP-27 | One verb descriptor table (not state-machine work) | normal | 12-16 agent-hours | WP-10, WP-20, WP-22 | 8 |
@@ -206,7 +206,7 @@ Enforcement: Three checks run by `make ci`. (1) One table-driven source scan (go
 - Deletes: About 14,700 non-test and 10,600 test lines and about 35 tool schemas as the designs report them, plus area.go (573).
 - Closes: `coordination-worktree/git-verb-ignores-scope-dir`, `simplify-challenge/gitremote-unreferenced`, `security/daemon-git-exec-in-client-named-roots`, `simplify-challenge/telemetry-zero-use`, `capability-product/spend-unattributed`, `simplify-challenge/findings-requirements-unused-and-broken`, `capability-product/unused-feature-families`, `domain/finding-key-overwrites`, `honesty-errors/gojson-package-failure-lost`, `honesty-errors/junit-complete-on-undeclared`, `tui-top-board/tui-dashboard-vestigial`, `tui-top-board/top-hidden-palette-reachable`, `simplify-challenge/human-tuis`, `test-quality/traceability-unchecked`, `spec-docs-sprawl/requirements-backlog-vestigial`, `store/legacy-migration-code`, `deps-portability/dead-nonlinux-stubs`, `test-quality/mutation-scripts-one-off`, `simplify-challenge/no-use-or-delete-rule`, `coordination-worktree/area-hints-overbuilt`
 - Depends on: WP-07. Review class: normal. Size: 12-16 agent-hours.
-- Owner decision: One yes/no per family, and keep or cut the message board here, before WP-24. If `aira git` has a sibling caller, fix its working directory instead (about 20 lines); that keeps the high finding closed.
+- Owner decision: One yes/no per family (the message board is kept: owner, 2026-12-24). If `aira git` has a sibling caller, fix its working directory instead (about 20 lines); that keeps the high finding closed.
 
 ### WP-11: Deletion sweep: second admission client and dead confine code
 
@@ -312,7 +312,7 @@ Enforcement: Three checks run by `make ci`. (1) One table-driven source scan (go
 - Depends on: WP-22. Review class: two-loop. Size: 5-7 agent-hours.
 - Owner decision: Keep one claim record (recommended) or delete claims outright.
 
-### WP-24: The board: eight declared machines become three, or none
+### WP-24: The board: kept; eight declared machines become three, plus cross-harness delivery (see addendum)
 
 - Does: If kept: Message, Receipt and AgentCursor only; expiry derived; the nudged position joins the cursor row; one poll mode value; the store write path fires the notifier; one save function per table; a truncating checkpoint after redaction. If cut in WP-10, this package does not exist.
 - Deletes: Three machine types (about 470 lines), the stored expired state, the cursor state column, the watermark file and lock, nine notify call sites.
@@ -361,7 +361,7 @@ Owned by the v2 work. The inventory of intel machines read from master, and the 
 - Resize end values: hard limit, soft limit, swap limit, WSL RAM. Does the soft limit stay in the slice template?
 - Ticket store: accept entry files as the only store, including widening the entry-v1 contract with blocked_by and an edge table?
 - Admission: is overbooking accepted, with which factor? What happens to pin-charge enforce today? The replay has not been run.
-- Board: keep or cut? The review found it unproven in use. Decide in WP-10, before any board conversion.
+- Board: DECIDED 2026-12-24, keep and improve; see the addendum.
 - Is a job killed when its supervisor process has died? The plan says yes, and says no when only the socket closed.
 - Should --detach require admission? A detached job without a lease has nobody to clean up after it and no durable result.
 - Delete --retry-on-oom?
