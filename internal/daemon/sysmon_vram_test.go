@@ -388,27 +388,23 @@ func TestVRAMSampleOnceSysmonWithNvidiaSmiFallback(t *testing.T) {
 		t.Fatal("snapshot should be stale when now - sysmon.collected_at > vramStaleness")
 	}
 
-	// 2. Stale sysmon snapshot: vramSampleOnce must fall back to nvidia-smi and
-	// stamp sampledAt = admitNowTime().
+	// 2. Stale sysmon snapshot: no fallback (AIRA-406) and nothing to admit on.
 	staleNow := now.Add(5 * time.Minute)
 	s.admitNow = func() time.Time { return staleNow }
 	s.vramSampleOnce()
-	if fallbackCalls != 1 {
-		t.Fatalf("fallback calls = %d after stale sysmon, want 1", fallbackCalls)
-	}
-	snap = s.vramCurrent()
-	if !snap.evaluated || snap.total != int64(16*G) || snap.free != int64(7*G) {
-		t.Fatalf("fallback snap=%+v, want evaluated 16G/7G", snap)
-	}
-	if !snap.sampledAt.Equal(staleNow) {
-		t.Fatalf("fallback snap.sampledAt = %v, want %v", snap.sampledAt, staleNow)
+	if fallbackCalls != 0 || s.vramCurrent().evaluated {
+		t.Fatalf("stale sysmon: fallback calls = %d, evaluated = %v, want neither", fallbackCalls, s.vramCurrent().evaluated)
 	}
 
-	// 3. Missing sysmon file: fallback must be invoked.
+	// 3. Missing sysmon file: the fallback is used and stamped with the current time.
 	s.vramSysmonPaths = []string{filepath.Join(dir, "missing.json")}
 	s.vramSampleOnce()
-	if fallbackCalls != 2 {
-		t.Fatalf("fallback calls = %d after missing sysmon, want 2", fallbackCalls)
+	if fallbackCalls != 1 {
+		t.Fatalf("fallback calls = %d after missing sysmon, want 1", fallbackCalls)
+	}
+	snap = s.vramCurrent()
+	if !snap.evaluated || snap.total != int64(16*G) || snap.free != int64(7*G) || !snap.sampledAt.Equal(staleNow) {
+		t.Fatalf("fallback snap=%+v, want evaluated 16G/7G at %v", snap, staleNow)
 	}
 
 	// 4. Existing vramReader test seam takes precedence over both sysmon and fallback.
@@ -423,8 +419,8 @@ func TestVRAMSampleOnceSysmonWithNvidiaSmiFallback(t *testing.T) {
 	if seamCalls != 1 {
 		t.Fatalf("vramReader seam calls = %d, want 1", seamCalls)
 	}
-	if fallbackCalls != 2 {
-		t.Fatalf("fallback calls = %d, want still 2 when vramReader is set", fallbackCalls)
+	if fallbackCalls != 1 {
+		t.Fatalf("fallback calls = %d, want still 1 when vramReader is set", fallbackCalls)
 	}
 	snap = s.vramCurrent()
 	if !snap.evaluated || snap.total != int64(24*G) || snap.free != int64(20*G) || !snap.sampledAt.Equal(now) {

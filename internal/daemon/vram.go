@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -16,7 +15,7 @@ import (
 
 // VRAM admission-gating: third conjunctive resource dimension (RAM, CPU, VRAM).
 // Accounting-only (no VRAM cgroup exists on NVIDIA); reads aggregate GPU memory
-// off-lock via sysmon JSON with automatic fallback to nvidia-smi (s.vramReader
+// off-lock via sysmon JSON, or via nvidia-smi where sysmon has no state (s.vramReader
 // seam takes precedence in tests).
 
 const (
@@ -26,13 +25,11 @@ const (
 	vramSampleCadence    = 2 * time.Second
 	// nvidia-smi normally answers in 30-80 ms. On WSL2 each launch leaks Windows
 	// kernel memory, and one can block for minutes in an uninterruptible call
-	// that no signal ends (AIRA-406). So it is not launched within
-	// sysmonSuppressesSmi of a sysmon reading, nor within nvidiaSmiBackoff of a
-	// failed or slow launch. Neither rule makes an old reading admit work.
-	sysmonSuppressesSmi = 5 * time.Minute
-	nvidiaSmiTimeout    = 5 * time.Second
-	nvidiaSmiSlow       = 2 * time.Second
-	nvidiaSmiBackoff    = 10 * time.Minute
+	// that no signal ends (AIRA-406). So it is launched only where sysmon has left
+	// no state file at all, and not within nvidiaSmiBackoff of a bad launch.
+	nvidiaSmiTimeout = 5 * time.Second
+	nvidiaSmiSlow    = 2 * time.Second
+	nvidiaSmiBackoff = 10 * time.Minute
 	// vramRampWindow covers newly granted GPU leases whose allocation may not
 	// yet appear in nvidia-smi free.
 	vramRampWindow = 10 * time.Second
@@ -52,58 +49,11 @@ type nvidiaSmiCall struct {
 	ok          bool
 }
 
-// nvidiaSmiGate decides every launch: one process at a time, none soon after a
-// sysmon reading or a bad launch. The backoff is kept in backoffPath, written
-// before a launch and removed after a good one, so that it outlives a daemon that
-// restarts or dies during a hung launch.
+// nvidiaSmiGate allows one process at a time, and none soon after a bad launch.
 type nvidiaSmiGate struct {
 	mu           sync.Mutex
 	call         *nvidiaSmiCall // non-nil while a launch has not returned
-	sysmonAt     time.Time      // newest sysmon reading seen
 	blockedUntil time.Time
-	backoffPath  string // empty: memory only
-	loaded       bool
-}
-
-func (g *nvidiaSmiGate) noteSysmon(at time.Time) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if at.After(g.sysmonAt) {
-		g.sysmonAt = at
-	}
-}
-
-func (g *nvidiaSmiGate) loadLocked(now time.Time) {
-	if g.loaded {
-		return
-	}
-	g.loaded = true
-	if g.backoffPath == "" {
-		return
-	}
-	raw, err := os.ReadFile(g.backoffPath)
-	if os.IsNotExist(err) {
-		return
-	}
-	// An unreadable, torn or far-future record still means a launch went wrong.
-	limit := now.Add(nvidiaSmiBackoff)
-	until, parseErr := time.Parse(time.RFC3339Nano, string(raw))
-	if err != nil || parseErr != nil || until.After(limit) {
-		until = limit
-	}
-	g.blockedUntil = until
-}
-
-func (g *nvidiaSmiGate) saveLocked(until time.Time) error {
-	if g.backoffPath == "" {
-		return nil
-	}
-	return os.WriteFile(g.backoffPath, []byte(until.Format(time.RFC3339Nano)), 0o600)
-}
-
-func (g *nvidiaSmiGate) blockLocked(now time.Time) {
-	g.blockedUntil = now.Add(nvidiaSmiBackoff)
-	_ = g.saveLocked(g.blockedUntil) // the pre-launch record stands if this fails
 }
 
 // vramAdmitAvailable computes signed VRAM availability without double-counting
@@ -173,25 +123,18 @@ func readNvidiaSmiVRAM() (total, free int64, ok bool) {
 	return parseNvidiaSmiMemory(out)
 }
 
-// readNvidiaSmiGated reads through the gate. launched=false means a rule
-// refused the launch, so the caller learned nothing new. Concurrent callers share
-// one launch. The launch runs in its own goroutine because a process stuck in an
-// uninterruptible call outlives its kill, and waiting for it would stop the sampler.
-func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
+// readNvidiaSmiGated reads through the gate. Concurrent callers share one launch,
+// which runs in its own goroutine because a process stuck in an uninterruptible
+// call outlives its kill, and waiting for it would stop the sampler.
+func (s *Server) readNvidiaSmiGated() (total, free int64, ok bool) {
 	gate := &s.vramSmiGate
 	gate.mu.Lock()
-	now := s.admitNowTime()
-	gate.loadLocked(now)
-	if now.Before(gate.blockedUntil) || (!gate.sysmonAt.IsZero() && now.Sub(gate.sysmonAt) <= sysmonSuppressesSmi) {
+	if s.admitNowTime().Before(gate.blockedUntil) {
 		gate.mu.Unlock()
-		return 0, 0, false, false
+		return 0, 0, false
 	}
 	call := gate.call
 	if call == nil {
-		if gate.saveLocked(now.Add(nvidiaSmiBackoff)) != nil {
-			gate.mu.Unlock()
-			return 0, 0, false, false // a launch that cannot be recorded is not made
-		}
 		call = &nvidiaSmiCall{done: make(chan struct{})}
 		gate.call = call
 		read := s.vramNvidiaSmiReader
@@ -200,14 +143,11 @@ func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
 		}
 		go func() {
 			started := s.admitNowTime()
-			t, f, good := read()
+			call.total, call.free, call.ok = read()
 			ended := s.admitNowTime()
 			gate.mu.Lock()
-			call.total, call.free, call.ok = t, f, good
-			if !good || ended.Sub(started) > nvidiaSmiSlow {
-				gate.blockLocked(ended)
-			} else if gate.backoffPath != "" {
-				_ = os.Remove(gate.backoffPath)
+			if !call.ok || ended.Sub(started) > nvidiaSmiSlow {
+				gate.blockedUntil = ended.Add(nvidiaSmiBackoff)
 			}
 			gate.call = nil
 			gate.mu.Unlock()
@@ -224,35 +164,33 @@ func (s *Server) readNvidiaSmiGated() (total, free int64, ok, launched bool) {
 	defer timer.Stop()
 	select {
 	case <-call.done:
-		return call.total, call.free, call.ok, true
+		return call.total, call.free, call.ok
 	case <-timer.C:
 		gate.mu.Lock()
 		if gate.call == call {
-			gate.blockLocked(s.admitNowTime())
+			gate.blockedUntil = s.admitNowTime().Add(nvidiaSmiBackoff)
 		}
 		gate.mu.Unlock()
-		return 0, 0, false, true
+		return 0, 0, false
 	}
 }
 
-// readVRAMSnapshot returns the next reading. learned=false means that sysmon had no
-// admissible reading and nvidia-smi was not launched.
-func (s *Server) readVRAMSnapshot(now time.Time) (next *vramSnapshot, learned bool) {
+func (s *Server) readVRAMSnapshot() *vramSnapshot {
+	now := s.admitNowTime()
 	if s.vramReader != nil {
 		total, free, ok := s.vramReader()
-		return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}, true
+		return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: now}
 	}
 	paths := s.vramSysmonPaths
 	if paths == nil {
 		paths = sysmonCandidatePaths()
 	}
-	if total, free, sampledAt, ok := readSysmonVRAMFromPaths(paths, now, s.vramSysmonMaxAgeDur()); ok {
-		s.vramSmiGate.noteSysmon(sampledAt)
-		return &vramSnapshot{total: total, free: free, evaluated: true, sampledAt: sampledAt}, true
+	total, free, sampledAt, ok := readSysmonVRAMFromPaths(paths, now, s.vramSysmonMaxAgeDur())
+	if !ok && !sysmonStatePresent(paths) {
+		total, free, ok = s.readNvidiaSmiGated()
+		sampledAt = s.admitNowTime()
 	}
-	s.vramSmiGate.noteSysmon(newestSysmonReading(paths, now, sysmonSuppressesSmi))
-	total, free, ok, launched := s.readNvidiaSmiGated()
-	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: s.admitNowTime()}, launched
+	return &vramSnapshot{total: total, free: free, evaluated: ok, sampledAt: sampledAt}
 }
 
 func (s *Server) vramSysmonMaxAgeDur() time.Duration {
@@ -275,16 +213,16 @@ func (s *Server) vramStalenessDur() time.Duration {
 
 func (s *Server) vramSampleOnce() {
 	started := s.admitNowTime()
-	next, learned := s.readVRAMSnapshot(started)
-	if s.publishVRAMSnapshot(next, learned, started) {
+	if s.publishVRAMSnapshot(s.readVRAMSnapshot(), started) {
 		s.kickAdmitQueue()
 	}
 }
 
-// publishVRAMSnapshot publishes under the admission queue's lock, so a reading never
-// changes between a job's fit check and its grant (AIRA-406). It reports whether
-// waiting jobs should be looked at again.
-func (s *Server) publishVRAMSnapshot(next *vramSnapshot, learned bool, started time.Time) bool {
+// publishVRAMSnapshot publishes under the admission queue's lock, so a reading does
+// not change between a job's fit check and its grant. A failed read keeps the last
+// numbers, marked unevaluated: they admit nothing, but a grant already decided on
+// them can still record its floor. It reports whether to look at waiting jobs again.
+func (s *Server) publishVRAMSnapshot(next *vramSnapshot, started time.Time) bool {
 	s.admitRegistryMu.Lock()
 	queue := s.admitQueue
 	s.admitRegistryMu.Unlock()
@@ -293,11 +231,11 @@ func (s *Server) publishVRAMSnapshot(next *vramSnapshot, learned bool, started t
 		defer queue.mu.Unlock()
 	}
 	prev := s.vramSnap.Load()
-	if !next.evaluated && prev != nil && prev.evaluated {
-		age := started.Sub(prev.sampledAt)
-		if age < 0 || (!learned && age <= s.vramSysmonMaxAgeDur()) {
-			return false // a newer reading was published meanwhile, or this one still counts
+	if !next.evaluated && prev != nil {
+		if prev.evaluated && prev.sampledAt.After(started) {
+			return false // a newer reading was published while this one was waited on
 		}
+		next = &vramSnapshot{total: prev.total, free: prev.free, sampledAt: prev.sampledAt}
 	}
 	s.vramSnap.Store(next)
 	return prev == nil || prev.evaluated != next.evaluated || prev.free != next.free || prev.total != next.total ||

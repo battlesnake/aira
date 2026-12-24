@@ -126,16 +126,12 @@ Prevents VRAM-exhaustion lockup for honest declarers — the owner's stated prob
 
 Measured on the owner's WSL2 box: each `nvidia-smi` launch leaves about 17 allocations (6 KB) in Windows' nonpaged pool (tag `NVRM`; 10 launches, +170, not freed), and one launch blocked for 280 s in the uninterruptible `dxgvmb_send_sync_msg`, where neither SIGTERM nor SIGKILL ends it. The old fallback launched every 2 s and waited for the process, so a hang also stopped the sampler.
 
-Rules (owner):
+Rules (owner, 2026-12-24):
 
-1. Within 5 minutes of a sysmon reading, `nvidia-smi` is not launched, even if the sysmon file has since gone missing, stale or reports an error.
-2. After a launch that failed, took over 2 s, or did not return within 5 s, there is no launch for 10 minutes, counted from its end (or from the last timed-out wait while it is still running). The backoff is kept in `nvidia-smi-backoff` beside `state.db`, so a daemon restart does not clear it. A damaged record counts as a full backoff, and a launch that cannot be recorded is not made.
-3. A daemon runs at most one `nvidia-smi` at a time. Concurrent readers share it, and a hung one is never waited on for more than 5 s.
+1. `nvidia-smi` is launched only when no sysmon state file exists at all. A stale, damaged or unreadable file, or one that reports a GPU error, still suppresses it.
+2. GPU jobs need an up-to-date reading. Without one, a new `--vram` job is refused (`E_ADMIT_VRAM_UNAVAILABLE`) and a queued one waits. The age bounds are unchanged: 6 s for sysmon, 10 s for any reading.
+3. Without sysmon, a launch that failed, took over 2 s, or did not return within 5 s is followed by no launch for 10 minutes. Only one runs at a time: concurrent readers share it, and a hung one is not waited on for more than 5 s.
 
-These rules only decide launches. Admission is unchanged (a sysmon reading at most 6 s old, any snapshot at most 10 s): letting a 5-minute-old reading admit work was built and dropped in review, because a lease released, or re-declared late after a restart, inside that window could over-book the GPU. So while sysmon is stalled or a backoff runs, `--vram` jobs are refused or held as `vram-unavailable`.
+A reading is published under the admission queue lock, and a grant records its VRAM floor from the reading its fit check passed on, even if that has just expired. Otherwise the lease would drop out of the ramp after 10 s and the GPU could be over-booked. A failed read keeps the last numbers for that purpose only, marked unevaluated: they admit nothing and are not displayed.
 
-A new reading is published under the admission queue lock, so it cannot change between a fit check and its grant.
-
-Accepted gaps: a restart forgets a sysmon reading whose file has since gone (sysmon is then not available), and a daemon that dies during a hang longer than 10 minutes can be followed by one that launches beside it.
-
-Deferred: with no sysmon and a healthy `nvidia-smi`, the fallback still launches every 2 s.
+Accepted: the 10-minute backoff is held in memory, so a daemon restart clears it. It matters only on a machine without sysmon, where a healthy `nvidia-smi` is still launched every 2 s.

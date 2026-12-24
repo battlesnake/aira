@@ -2787,7 +2787,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 			now := s.admitNowTime()
 			waiter := newEstablishedWaiter(queue.seq, reserve, request.cpu, basis, request, now)
 			if waiter.vram > 0 {
-				s.recordVRAMGrantFloorLocked(queue, waiter, now)
+				s.recordVRAMGrantFloorLocked(queue, waiter, now, s.vramCurrent())
 				if !waiter.vramGrantSet {
 					waiter.vramConservative = true
 				}
@@ -3135,7 +3135,10 @@ func queueRampLocked(queue *sliceQueue, now time.Time) (ramRamp, vramRamp int64)
 // VRAM ramp (including slow-allocating and ARDR-redeclared GPU leases past
 // vramRampWindow). queue.mu must be held.
 func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time, liveAnon int64) (unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp int64) {
-	snap := s.vramCurrent()
+	return s.effectiveRampForReadingLocked(queue, now, liveAnon, s.vramCurrent())
+}
+
+func (s *Server) effectiveRampForReadingLocked(queue *sliceQueue, now time.Time, liveAnon int64, snap vramSnapshot) (unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp int64) {
 	usedNow := int64(0)
 	if snap.evaluated {
 		usedNow = subtractFloor(snap.total, snap.free)
@@ -3193,12 +3196,12 @@ func (s *Server) effectiveRampLocked(queue *sliceQueue, now time.Time, liveAnon 
 	return unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp
 }
 
-func (s *Server) recordVRAMGrantFloorLocked(queue *sliceQueue, waiter *admitWaiter, now time.Time) {
+func (s *Server) recordVRAMGrantFloorLocked(queue *sliceQueue, waiter *admitWaiter, now time.Time, snap vramSnapshot) {
 	if waiter.vram <= 0 {
 		return
 	}
-	if snap := s.vramCurrent(); snap.evaluated {
-		_, _, _, priorVRAMRamp := s.effectiveRampLocked(queue, now, 0)
+	if snap.evaluated {
+		_, _, _, priorVRAMRamp := s.effectiveRampForReadingLocked(queue, now, 0, snap)
 		waiter.vramGrantSet = true
 		waiter.vramGrantFloor = addClamp(subtractFloor(snap.total, snap.free), priorVRAMRamp)
 	}
@@ -3291,7 +3294,14 @@ func (s *Server) grantWaiterLocked(queue *sliceQueue, waiter *admitWaiter, liveA
 			waiter.ramGrantSet = true
 			waiter.ramGrantFloor = addClamp(liveAnon, addClamp(unallocatedPrior, uncertainPrior))
 		}
-		s.recordVRAMGrantFloorLocked(queue, waiter, now)
+		// The fit check has just passed on this reading. If it has expired since, it
+		// still gives the floor; without one the lease would drop out of the ramp.
+		var snap vramSnapshot
+		if last := s.vramSnap.Load(); last != nil {
+			snap = *last
+			snap.evaluated = snap.total > 0
+		}
+		s.recordVRAMGrantFloorLocked(queue, waiter, now, snap)
 	}
 	waiter.state = admitGranted
 	waiter.grantedAt = now
@@ -3914,7 +3924,7 @@ func (s *Server) writeAdmitRejection(conn net.Conn, code string, rejection admit
 		message = fmt.Sprintf("%s: declared VRAM %d exceeds the GPU budget %d (basis=%s)", code, rejection.Required, rejection.Ceiling, rejection.Basis)
 	}
 	if code == CodeAdmitVRAMUnavailable {
-		message = fmt.Sprintf("%s: a job declared VRAM but the GPU could not be read — no GPU or nvidia-smi unavailable (basis=%s)", code, rejection.Basis)
+		message = fmt.Sprintf("%s: a job declared VRAM but there is no up-to-date GPU reading — sysmon is stopped or failing, or without sysmon there is no GPU or nvidia-smi failed (basis=%s)", code, rejection.Basis)
 	}
 	// AIRA-247. Code-prefixed like the refusals above, so confineErrorCode extracts
 	// E_ADMIT_FAILFAST_TRIPPED for the exit-status map (bucket 1). It names the

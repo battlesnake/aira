@@ -349,9 +349,6 @@ func NewServer(paths Paths) *Server {
 	}
 	server.projectCond = sync.NewCond(&server.mu)
 	server.confineMode = runner.ConfineModeReal
-	if paths.DBPath != "" {
-		server.vramSmiGate.backoffPath = filepath.Join(filepath.Dir(paths.DBPath), "nvidia-smi-backoff")
-	}
 	server.cpuSlotsPerCore = runner.DefaultCPUSlotsPerCore
 	// AIRA-268. The machine-wide VRAM budget is read from AIRA_VRAM_BUDGET (a size
 	// string, e.g. "14G") on the daemon's environment. `aira install` does NOT yet

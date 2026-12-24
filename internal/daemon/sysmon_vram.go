@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -156,17 +158,16 @@ func readSysmonVRAM(now time.Time, maxAge time.Duration) (total, free int64, sam
 	return readSysmonVRAMFromPaths(sysmonCandidatePaths(), now, maxAge)
 }
 
-// newestSysmonReading is the latest GPU collection time in paths within maxAge. It
-// only decides whether nvidia-smi may be launched, never what is admitted.
-func newestSysmonReading(paths []string, now time.Time, maxAge time.Duration) (newest time.Time) {
+// sysmonStatePresent reports whether sysmon has left any state file, however old,
+// damaged or unreadable. While it has, nvidia-smi is not launched (AIRA-406).
+func sysmonStatePresent(paths []string) bool {
 	for _, p := range paths {
-		snap, valid := parseSysmonVRAMFile(p)
-		if !valid {
+		if p == "" {
 			continue
 		}
-		if _, _, at, ok := extractFreshSysmonVRAM(snap, now, maxAge); ok && at.After(newest) {
-			newest = at
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			return true
 		}
 	}
-	return newest
+	return false
 }
