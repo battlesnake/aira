@@ -118,13 +118,13 @@ func CheckConfineOwner(scopeID, owner, callerOwner string, steal bool) error {
 const (
 	confineOwnerReasonJobInferred = "the job's owner was inferred from its launch directory (or is unknown), " +
 		"which never proves ownership, even to a caller in the same directory; if it is your job, pass --steal. " +
-		"Launch with AIRA_CONFINE_OWNER=<name> (or from a Claude Code session) to get an owner you can manage without --steal"
+		"Launch with AIRA_CONFINE_OWNER=<name> (or from an agent session whose harness gives commands its session id) to get an owner you can manage without --steal"
 	confineOwnerReasonCallerInferred = "your own identity was inferred from this directory " +
-		"(no AIRA_CONFINE_OWNER, Claude Code session or aira project worktree applies here), so it cannot match any owner; " +
-		"run this from the Claude Code session or worktree that launched the job, or with the AIRA_CONFINE_OWNER name " +
+		"(no AIRA_CONFINE_OWNER, agent session id or aira project worktree applies here), so it cannot match any owner; " +
+		"run this from the agent session or worktree that launched the job, or with the AIRA_CONFINE_OWNER name " +
 		"you launched it with, or pass --steal to act on it deliberately"
 	confineOwnerReasonDifferent = "the job belongs to a different session or worktree. Unless AIRA_CONFINE_OWNER was set, " +
-		"an owner defaults to the Claude Code session that launched the job (shared with its subagents), " +
+		"an owner defaults to the agent session that launched the job (shared by whatever inherits its session id), " +
 		"else to the git worktree of the directory it was launched from. If you launched it, run this from that " +
 		"session or worktree, or with the AIRA_CONFINE_OWNER name you launched it with. If it is another session's job, " +
 		"--steal acts on it deliberately and is recorded as a steal"

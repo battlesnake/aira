@@ -1977,6 +1977,9 @@ func TestTopSessionCellClaudeSessionOwner(t *testing.T) {
 		{"session owner, pane unestablished", session, nil, "cc-b6b9daa7"},
 		{"chosen cc- name beats pane", "cc-deploy", pane("deploy-pane"), "cc-deploy"},
 		{"chosen cc- name, no pane", "cc-deploy", nil, "cc-deploy"},
+		{"codex session, pane", "codex-01890a5d-ac96-774b-bcce-b302099a8057", pane("deploy"), "deploy"},
+		{"codex session, no pane", "codex-01890a5d-ac96-774b-bcce-b302099a8057", nil, "codex-099a8057"},
+		{"chosen codex- name beats pane", "codex-review", pane("deploy"), "codex-review"},
 	} {
 		got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane})
 		if got != tc.want {

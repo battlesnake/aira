@@ -794,6 +794,9 @@ const ConfineInferredOwnerPrefix = "@"
 // minted; only the owner half is newly embedded, so only it is newly bounded.
 const maxConfineOwnerLen = 64
 
+// maxConfineIdentityLen bounds a cooperative identity.
+const maxConfineIdentityLen = 100
+
 // ValidateConfineIdentity applies the deliberately small scope-id component
 // alphabet to cooperative owner identities. It prevents control characters or
 // path-shaped values from crossing the CLI/admission boundary; it is not an
@@ -802,7 +805,7 @@ func ValidateConfineIdentity(value string) error {
 	if value == "" {
 		return errors.New("identity is empty")
 	}
-	if len(value) > 100 {
+	if len(value) > maxConfineIdentityLen {
 		return errors.New("identity is too long")
 	}
 	for _, r := range value {
@@ -889,14 +892,6 @@ func ConfineSessionOwner(raw string) (string, bool) {
 		return "", false
 	}
 	return ConfineSessionOwnerPrefix + id, true
-}
-
-// IsConfineSessionOwner reports whether owner is exactly a Claude Code session
-// owner ("cc-" + a canonical lowercase UUID). A human-chosen owner that merely
-// starts with "cc-" (e.g. "cc-deploy") is not one.
-func IsConfineSessionOwner(owner string) bool {
-	id, ok := strings.CutPrefix(owner, ConfineSessionOwnerPrefix)
-	return ok && isCanonicalLowerUUID(id)
 }
 
 // isCanonicalLowerUUID accepts only the 8-4-4-4-12 lowercase-hex form.
