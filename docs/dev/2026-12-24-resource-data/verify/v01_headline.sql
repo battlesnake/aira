@@ -1,0 +1,17 @@
+.headers on
+.mode column
+select count(*) n, sum(started_at_ms=0) never, sum(started_at_ms>0 and anon_peak_bytes is null) null_anon_ran, sum(parent_scope_id<>'') nested, sum(cap_bytes=0) cap0, sum(wall_ms=0 and started_at_ms>0) wall0 from confine_runs;
+select datetime(min(ended_at_ms)/1000,'unixepoch') e0, datetime(max(ended_at_ms)/1000,'unixepoch') e1, (max(ended_at_ms)-min(ended_at_ms))/86400e3 days from confine_runs;
+select sum(abs((started_at_ms-enqueued_at_ms)-wait_ms)>2000) wait_mismatch, sum(abs((ended_at_ms-started_at_ms)-wall_ms)>2000) wall_mismatch, max((ended_at_ms-started_at_ms)-wall_ms) worst from confine_runs where started_at_ms>0;
+select round(sum(wait_ms)/3.6e6,1) wait_h, round(sum(wall_ms)/3.6e6,1) run_h, round(1.0*sum(wait_ms)/sum(wall_ms),3) ratio, round(sum(1.0*cap_bytes*wall_ms)/3.6e6/1073741824,0) capGiBh, round(sum(1.0*booked_bytes*wall_ms)/3.6e6/1073741824,0) bookGiBh, round(sum(1.0*anon_peak_bytes*wall_ms)/3.6e6/1073741824,0) anonGiBh, round(sum(1.0*cgroup_peak_bytes*wall_ms)/3.6e6/1073741824,0) cgGiBh from confine_runs where started_at_ms>0;
+select wait_reason, count(*) n, round(sum(wait_ms)/3.6e6,1) h, round(100.0*sum(wait_ms)/(select sum(wait_ms) from confine_runs),1) pct from confine_runs group by 1 order by 3 desc;
+select round(sum(wait_ms)/3.6e6,1) h, count(*) n from confine_runs where wait_ms>=1200000 and wait_ms<1340000;
+select sum(wait_ms>=1200000 and wait_ms<1210000) at20, sum(wait_ms>=1100000 and wait_ms<1200000)/10.0 per_bin_before, sum(wait_ms>=600000 and wait_ms<610000) at10, sum(wait_ms>=500000 and wait_ms<600000)/10.0 before10 from confine_runs;
+select count(*) oom, round(100.0*avg(cgroup_peak_bytes>=0.97*cap_bytes),1) pct_cg97, round(100.0*avg(anon_peak_bytes>=0.97*cap_bytes),1) pct_anon97, sum(cap_bytes<=1073741824) cap_le1G, round(100.0*count(*)/(select count(*) from confine_runs where started_at_ms>0),2) rate from confine_runs where oom_killed=1;
+select round(100.0*avg(anon_peak_bytes<=0.25*cap_bytes),1) pct_le25_cap, round(100.0*avg(cgroup_peak_bytes<=0.25*cap_bytes),1) cgpct_le25 from confine_runs where started_at_ms>0;
+select round(sum(1.0*cpu_reserved*wall_ms)/3.6e6,0) slot_h, round(sum(coalesce(cpu_user_us,0)+coalesce(cpu_sys_us,0))/3.6e9,0) core_h, round(sum(case when (coalesce(cpu_user_us,0)+coalesce(cpu_sys_us,0))/1000.0<0.05*wall_ms then 1.0*cpu_reserved*wall_ms else 0 end)/3.6e6,0) idle_slot_h, round(sum(case when wait_reason like '%cpu%' then wait_ms else 0 end)/3.6e6,0) cpu_wait from confine_runs where started_at_ms>0;
+select round(sum(wait_ms)/3.6e6,1) long_excl_run from confine_runs where 0;
+select count(*) n, round(sum(wall_ms)/3.6e6,1) run_h, round(100.0*sum(1.0*anon_peak_bytes*wall_ms)/(select sum(1.0*anon_peak_bytes*wall_ms) from confine_runs where started_at_ms>0),1) pct_anonGiBh from confine_runs where wall_ms>=86400000;
+select count(*) n_enq_before_window, round(sum(wall_ms)/3.6e6,1) run_h from confine_runs where enqueued_at_ms < (select min(ended_at_ms) from confine_runs);
+select owner like 'cc-%' cc, count(*) n, round(sum(wait_ms)/3.6e6,1) h from confine_runs group by 1;
+select date(at) d, count(*) n, round(sum(1.0*coalesce(anon_peak,peak_rss,0))/1073741824,0) GiB_rows, round(sum(1.0*budget)/1073741824,0) bud, sum(anon_peak is not null) with_anon, sum(peak_rss is not null) with_rss, sum(oom) oom from confine_peak_history where kind='pytest-worker' and at>='2026-12-11' group by 1;
