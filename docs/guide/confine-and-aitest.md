@@ -11,6 +11,7 @@
 - [Monitoring, Stopping, and Tuning Live Jobs](#monitoring-stopping-and-tuning-live-jobs)
 - [Running `pytest` Suites with `aitest`](#running-pytest-suites-with-aitest)
 - [Reading Outcomes Honestly](#reading-outcomes-honestly)
+- [What Can Kill a Process for Memory](#what-can-kill-a-process-for-memory)
 - [Containers, Benchmarks, and Deploys](#containers-benchmarks-and-deploys)
 - [Resizing the Slice](#resizing-the-slice)
 - [CI and Systemd-Less Hosts](#ci-and-systemd-less-hosts)
@@ -177,6 +178,20 @@ Always read the `confine:` stderr trailer before trusting a job's output or exit
 - **`terminated-by=deadline:wall` / `deadline:cpu`** — `--timeout` or `--cpu-timeout` killed the scope.
 - **`scope-integrity=contained`** (or `descendant-killed`) — no process was observed escaping the scope. `migrated` or `descendant-escaped` means a child left the scope (common with `/snap/bin` tools or Chromium via D-Bus); for Playwright/Chromium, use bundled non-snap Chromium and unset `DBUS_SESSION_BUS_ADDRESS`.
 - **Over-reserve hint:** If a pinned `--memory-reserve` (`>= 2 GiB`) uses `< 60%` of its pin on a clean run, AIRA prints one stderr recommendation with a right-sized value (silence with `AIRA_CONFINE_NO_HINTS=1`).
+
+---
+
+## What Can Kill a Process for Memory
+
+Three things, in this order. This is the one description of the kill model.
+
+1. **The job's own cap.** Every confined job has a `memory.max`. A job that exceeds it is killed whole and alone, and its trailer says `terminated-by=oom`.
+2. **The daemon's memory watchdog.** When the machine's available memory falls below 8 GiB, it stops the largest *unconfined* agent process of at least 2 GiB, with its children (SIGTERM, then SIGKILL). It acts only in `enforce` mode; `aira install --status` prints the mode, and the default is `observe`. It currently recognises only processes started under one named `claude`, so a runaway from another harness is left to step 3.
+3. **The kernel.** When memory is exhausted, the kernel's out-of-memory killer picks a process. Confined jobs are marked as preferred victims. If the confined jobs together reach the limit of `aira.slice`, the kernel does the same among those jobs only.
+
+**AIRA does not use systemd-oomd to kill.** Earlier versions installed a policy that killed on memory *pressure*. Pressure measures time spent stalled, which a job working at its own cap produces by design, so that policy killed whole agent sessions while tens of GiB were free. `sudo aira install` removes it, and `aira install --status` reports whether it is gone.
+
+**Your distribution may still have such a policy.** Ubuntu's `systemd-oomd` package sets one on `user@.service`, which contains every agent session. `--status` prints the live value for both units (`live oomd pressure policy: ...`); `kill` means systemd-oomd can still end a session. AIRA reports this and does not change it.
 
 ---
 

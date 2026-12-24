@@ -1,5 +1,8 @@
 # AIRA install owns systemd-oomd + memory delegation (whale layer-3 migration)
 
+> **Partly superseded 2026-12-24** by [`2026-12-24-oomd-policy-removal-design.md`](2026-12-24-oomd-policy-removal-design.md):
+> AIRA no longer installs a systemd-oomd pressure policy. Memory delegation and the sudo re-exec below stand.
+
 Status: PLAN v3 (builder-ready) — v2 folded Sol+Fable GATE-FAIL (always-own-delegation, honest
 tri-state enforcement, relax the 4 strict checks, unique /etc names, marker/ownership policy,
 seam extension). v3 folds the re-gate: Sol GATE-FAIL→one P1 (privilege drop via fork/exec

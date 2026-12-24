@@ -51,53 +51,30 @@ func TestInstallWithoutDelegationStillInstallsUserUnitsAndReportsPending(t *test
 }
 
 func TestOomdDropinsRenderToUniquePathsWithExactLessonContent(t *testing.T) {
-	rendered, err := renderSystemDropins("/etc", 1000)
+	rendered, err := renderSystemDropins("/etc")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]string{
 		"/etc/systemd/oomd.conf.d/aira-oomd.conf": `# aira-managed: aira-oomd.conf
-# Tighten systemd-oomd thresholds so it reacts before kernel OOM does.
 # See https://www.freedesktop.org/software/systemd/man/oomd.conf.html
 [OOM]
-# React to lower pressure (default 60%) so we catch growth earlier.
-DefaultMemoryPressureLimit=40%
-# React faster (default 20s) — rapid anonymous allocation can exhaust
-# RAM before a 20s window completes.
-DefaultMemoryPressureDurationSec=10s
 # Swap-fill-based killing is deliberately disabled (100% = never fires).
-# Memory pressure (PSI) above already detects real thrashing; swap fill
-# alone just means anonymous pages were evicted to make room for cache,
-# which is healthy. The previous SwapUsedLimit=50% killed the desktop
+# Swap fill alone just means anonymous pages were evicted to make room for
+# cache, which is healthy. A previous SwapUsedLimit=50% killed the desktop
 # session on 2026-05-28 when system services held 86% of swap and the
 # user session held 14% — user-1000.slice was the only swap-kill-eligible
 # target, so it took the bullet regardless of who actually filled swap.
 # Do not re-enable swap-based killing without first making system.slice
 # swap-kill-eligible too.
 SwapUsedLimit=100%
-`,
-		"/etc/systemd/system/user@.service.d/50-aira-oomd.conf": `# aira-managed: 50-aira-oomd.conf
-# Override Ubuntu's hardcoded 50% in 10-oomd-user-service-defaults.conf so
-# the global DefaultMemoryPressureLimit (40%) from oomd.conf.d/ applies.
-# (50-prefix sorts after 10- so this wins on merge.)
-[Service]
-ManagedOOMMemoryPressureLimit=40%
-`,
-		"/etc/systemd/system/user-1000.slice.d/50-aira-oomd.conf": `# aira-managed: 50-aira-oomd.conf
-# Extend systemd-oomd coverage from user@1000.service up to the whole
-# user-1000.slice — catches pressure from anywhere in the user's tree,
-# including login sessions outside user@N.service.
-#
-# Swap-based killing intentionally NOT enabled here; see the comment in
-# /etc/systemd/oomd.conf.d/aira-oomd.conf for why.
-[Slice]
-ManagedOOMMemoryPressure=kill
+# AIRA sets no memory-pressure threshold and no pressure kill policy: pressure
+# is stall time, which a job working at its own memory cap produces by design.
 `,
 		"/etc/systemd/user/session.slice.d/50-aira-oomd-protect.conf": `# aira-managed: 50-aira-oomd-protect.conf
 # Tell systemd-oomd to avoid killing session.slice (desktop services:
-# dbus, pipewire, xdg-permission-store, gpg-agent, etc.) when picking a
-# victim under user@N.service. Heavy work in tmux-spawn-*.scope or
-# aira.slice will be preferred.
+# dbus, pipewire, xdg-permission-store, gpg-agent, etc.) when a policy
+# installed by the distribution makes it pick a victim under user@N.service.
 [Slice]
 ManagedOOMPreference=avoid
 `,
@@ -137,7 +114,7 @@ fs.inotify.max_user_instances = 4096
 }
 
 func TestOomdDesktopSafetyInvariantsArePinned(t *testing.T) {
-	rendered, err := renderSystemDropins("/etc", 1000)
+	rendered, err := renderSystemDropins("/etc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +161,7 @@ func TestSystemDropinsCurrentRequiresLiveSysctlMatch(t *testing.T) {
 		}
 		return priorReadFile(path)
 	}
-	if !systemDropinsCurrent(d, state.uid) {
+	if !systemDropinsCurrent(d) {
 		t.Fatal("expected drop-ins current when the on-disk file and live kernel value both match")
 	}
 
@@ -194,7 +171,7 @@ func TestSystemDropinsCurrentRequiresLiveSysctlMatch(t *testing.T) {
 		}
 		return priorReadFile(path)
 	}
-	if systemDropinsCurrent(d, state.uid) {
+	if systemDropinsCurrent(d) {
 		t.Fatal("drop-ins reported current from a written file alone, without the kernel actually applying it")
 	}
 }
@@ -236,7 +213,7 @@ func TestRootInstallPublishesAllExactDropinsAndLeavesAgentmuxFilesAlone(t *testi
 	if err := runInstall(d, installOpts{memoryMax: "16G"}); err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := renderSystemDropins(d.etcRoot, 1234)
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,38 +306,6 @@ func TestStatusReportsHonestMemoryEnforcementTriState(t *testing.T) {
 	}
 	if logs := strings.Join(state.logs, "\n"); !strings.Contains(logs, "memory delegation: not installed") || strings.Contains(logs, "memory delegation: active") {
 		t.Fatalf("not-installed status was dishonest: %q", logs)
-	}
-}
-
-func TestInactiveSystemdOomdPreventsHealthySummaryAndStatus(t *testing.T) {
-	d, state := newFakeInstall(t)
-	if err := runInstall(d, installOpts{memoryMax: "16G"}); err != nil {
-		t.Fatal(err)
-	}
-	installFakeSystemDropins(t, &d, state.home)
-	priorRun := d.run
-	d.run = func(argv []string, stdin []byte) ([]byte, error) {
-		if reflect.DeepEqual(argv, []string{"systemctl", "is-active", "systemd-oomd"}) {
-			return []byte("inactive\n"), errors.New("exit status 3")
-		}
-		return priorRun(argv, stdin)
-	}
-
-	state.logs = nil
-	if err := runInstall(d, installOpts{memoryMax: "16G"}); err != nil {
-		t.Fatal(err)
-	}
-	if logs := strings.Join(state.logs, "\n"); !strings.Contains(logs, "warning: run 'sudo aira install'") {
-		t.Fatalf("install summary suppressed the oomd warning while systemd-oomd was inactive: %q", logs)
-	}
-
-	state.logs = nil
-	if err := runStatus(d); err != nil {
-		t.Fatal(err)
-	}
-	logs := strings.Join(state.logs, "\n")
-	if strings.Contains(logs, "oomd + delegation + sysctl drop-ins: up to date") {
-		t.Fatalf("status reported inactive systemd-oomd as healthy: %q", logs)
 	}
 }
 
@@ -529,7 +474,7 @@ func TestRootPreflightsEveryOwnedTargetBeforeFirstPublish(t *testing.T) {
 	// the one that actually exercises "every target is preflighted before any
 	// publish" (an earlier target's foreign content would abort the loop
 	// before ever reaching this one, proving nothing about full coverage).
-	rendered, err := renderSystemDropins(d.etcRoot, 1234)
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,8 +605,6 @@ func TestRootReexecDropsCredentialsAtomicallyAndSanitizesEnvironment(t *testing.
 	logs := strings.Join(state.logs, "\n")
 	for _, suffix := range []string{
 		"systemd/oomd.conf.d/aira-oomd.conf",
-		"systemd/system/user@.service.d/50-aira-oomd.conf",
-		"systemd/system/user-1234.slice.d/50-aira-oomd.conf",
 		"systemd/user/session.slice.d/50-aira-oomd-protect.conf",
 		"systemd/system/user@.service.d/10-aira-delegate.conf",
 		"sysctl.d/60-inotify-aira.conf",
@@ -682,7 +625,9 @@ type fakeRootInstallState struct {
 	writes      int
 	failCommand string
 	reexec      *reexecRequest
-	oomdActive  bool
+	oomdState   string   // what `systemctl is-active systemd-oomd` prints
+	loadedOld   []string // old kill-policy drop-ins systemd has loaded
+	distroKill  bool     // the distribution sets kill on user@.service
 	// sysctlLive models the kernel's live fs.inotify.max_user_instances:
 	// false ("128", the kernel default) until a successful `sysctl --system`
 	// sets it true ("4096"). Modeled explicitly (rather than falling through
@@ -694,7 +639,7 @@ type fakeRootInstallState struct {
 func newFakeRootInstall(t *testing.T) (installDeps, *fakeRootInstallState) {
 	t.Helper()
 	d := realInstallDeps()
-	state := &fakeRootInstallState{files: map[string][]byte{}}
+	state := &fakeRootInstallState{files: map[string][]byte{}, oomdState: "active"}
 	d.etcRoot = filepath.Join(t.TempDir(), "etc")
 	d.geteuid = func() int { return 0 }
 	d.getenv = func(name string) string {
@@ -768,23 +713,33 @@ func newFakeRootInstall(t *testing.T) (installDeps, *fakeRootInstallState) {
 		state.commands = append(state.commands, append([]string(nil), argv...))
 		joined := strings.Join(argv, " ")
 		if joined == state.failCommand {
+			if joined == "systemctl restart systemd-oomd" {
+				state.oomdState = "failed"
+			}
 			return nil, errors.New("injected activation failure")
 		}
 		if joined == "systemctl is-active systemd-oomd" {
-			if state.oomdActive {
+			if state.oomdState == "active" {
 				return []byte("active\n"), nil
 			}
-			return []byte("inactive\n"), errors.New("exit status 3")
+			return []byte(state.oomdState + "\n"), errors.New("exit status 3")
 		}
 		if joined == "systemctl restart systemd-oomd" {
-			state.oomdActive = true
+			state.oomdState = "active"
 			return nil, nil
 		}
 		if joined == "sysctl --system" {
 			state.sysctlLive = true
 			return nil, nil
 		}
-		if joined == "timeout 10s loginctl enable-linger 1234" || joined == "systemctl daemon-reload" {
+		if joined == "systemctl daemon-reload" {
+			state.loadedOld = existingFiles(obsoleteOomdDropins(d.etcRoot, 1234))
+			return nil, nil
+		}
+		if strings.HasPrefix(joined, "timeout 10s systemctl show -p Id ") {
+			return fakeLiveOomdPolicy(1234, state.loadedOld, state.distroKill), nil
+		}
+		if joined == "timeout 10s loginctl enable-linger 1234" {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("unexpected real-command attempt: %q", argv)
@@ -808,7 +763,7 @@ func newFakeRootInstall(t *testing.T) (installDeps, *fakeRootInstallState) {
 func installFakeDelegationDropin(t *testing.T, d *installDeps, root string) {
 	t.Helper()
 	d.etcRoot = filepath.Join(root, "fake-etc")
-	rendered, err := renderSystemDropins(d.etcRoot, os.Geteuid())
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,7 +797,7 @@ func installFakeDelegationDropin(t *testing.T, d *installDeps, root string) {
 func installFakeSystemDropins(t *testing.T, d *installDeps, root string) {
 	t.Helper()
 	d.etcRoot = filepath.Join(root, "fake-etc")
-	rendered, err := renderSystemDropins(d.etcRoot, os.Geteuid())
+	rendered, err := renderSystemDropins(d.etcRoot)
 	if err != nil {
 		t.Fatal(err)
 	}

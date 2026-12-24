@@ -32,9 +32,9 @@ import (
 //     hard failure on legitimately admitted work.
 //  2. memory.max is a hard kernel cap. Any value written near memory.current puts
 //     the slice into continuous max-triggered reclaim as page cache refills the
-//     gap — manufacturing exactly the sustained-reclaim PSI that trips the
-//     systemd-oomd backstop, which is the failure class AIRA-91 Part B exists to
-//     stop producing.
+//     gap — manufacturing exactly the sustained-reclaim PSI that a
+//     distribution's systemd-oomd policy kills on, which is the failure class
+//     AIRA-91 Part B exists to stop producing.
 //  3. Every safety clamp that could bound (2) has a TOCTOU window between reading
 //     memory.current and writing memory.max, and a restore path that must survive
 //     daemon restart, systemd daemon-reload (measured: a reload REVERTS a direct
@@ -47,7 +47,7 @@ import (
 // second admission-blocking mechanism — it adds no gate, queue or refusal path,
 // only one more term to the single existing checkedAvailable check. The residual
 // (the reduced ceiling is not kernel-enforced) is covered exactly as it is today:
-// the static cap, systemd-oomd, and the AIRA memory watchdog, none of which this
+// the static cap, the AIRA memory watchdog, and the kernel, none of which this
 // weakens.
 const (
 	// sliceCeilingQuantum damps ordinary second-to-second jitter in
