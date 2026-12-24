@@ -77,8 +77,8 @@ func TestConfineSessionOwnerShape(t *testing.T) {
 		ConfineUnknownOwner,
 		strings.Repeat("a", 64),
 	} {
-		if IsConfineSessionOwner(owner) {
-			t.Fatalf("IsConfineSessionOwner(%q) = true", owner)
+		if short, ok := ShortConfineSessionOwner(owner); ok {
+			t.Fatalf("ShortConfineSessionOwner(%q) = %q, true; want false", owner, short)
 		}
 	}
 }
@@ -123,6 +123,27 @@ func TestConfineScopeIDRoundTripsSessionOwner(t *testing.T) {
 	}
 }
 
+// Every harness's generated session owner has a short display form; a chosen
+// name that only shares a prefix has none.
+//
+// verifies: AIRA-410
+func TestShortConfineSessionOwnerPerHarness(t *testing.T) {
+	for owner, want := range map[string]string{
+		"agy-" + testSessionID:              "agy-ea5fb6d2",
+		"codex-" + testSessionID:            "codex-ea5fb6d2",
+		"oc-ses_01993a2b4c5dAbCdEfGhIjKlMn": "oc-GhIjKlMn",
+	} {
+		if short, ok := ShortConfineSessionOwner(owner); !ok || short != want {
+			t.Fatalf("ShortConfineSessionOwner(%q) = %q, %v; want %q, true", owner, short, ok, want)
+		}
+	}
+	for _, owner := range []string{"agy-deploy", "codex-review", "codex-ses_01993a2b4c5d", "oc-build", "oc-ses_", "oc-ses_short"} {
+		if short, ok := ShortConfineSessionOwner(owner); ok {
+			t.Fatalf("ShortConfineSessionOwner(%q) = %q, true; want false", owner, short)
+		}
+	}
+}
+
 func assertAcceptedSessionOwner(t *testing.T, raw, want string) {
 	t.Helper()
 	owner, ok := ConfineSessionOwner(raw)
@@ -138,7 +159,7 @@ func assertAcceptedSessionOwner(t *testing.T, raw, want string) {
 	if !ConfineOwnerIsAttested(owner) {
 		t.Fatalf("accepted owner %q is not attested", owner)
 	}
-	if !IsConfineSessionOwner(owner) {
-		t.Fatalf("IsConfineSessionOwner(%q) = false for an accepted owner", owner)
+	if short, ok := ShortConfineSessionOwner(owner); !ok || short != owner[:len("cc-")+8] {
+		t.Fatalf("ShortConfineSessionOwner(%q) = %q, %v for an accepted owner", owner, short, ok)
 	}
 }

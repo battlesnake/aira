@@ -172,26 +172,16 @@ func ResolveBoardIdentity(in BoardIdentityInput) (string, error) {
 }
 
 func resolveAttestedSessionIdentity(getenv func(string) string, harness, stdinID string) (string, bool) {
-	type probe struct {
-		harness string
-		prefix  string
-		envVars []string
-	}
-	probes := []probe{
-		{harness: "claude", prefix: "cc-", envVars: []string{"CLAUDE_CODE_SESSION_ID"}},
-		{harness: "agy", prefix: "agy-", envVars: []string{"ANTIGRAVITY_CONVERSATION_ID"}},
-		{harness: "codex", prefix: "codex-", envVars: []string{"CODEX_THREAD_ID", "CODEX_SESSION_ID"}},
-		{harness: "opencode", prefix: "oc-", envVars: []string{"OPENCODE_SESSION_ID"}},
-	}
+	probes := runner.SessionHarnesses()
 
-	checkProbe := func(p probe, useStdin bool) (string, bool) {
-		for _, envVar := range p.envVars {
-			if candidate, ok := FormatBoardSessionIdentity(p.prefix, getenv(envVar)); ok {
+	checkProbe := func(p runner.SessionHarness, useStdin bool) (string, bool) {
+		for _, envVar := range p.EnvVars {
+			if candidate, ok := runner.FormatSessionIdentity(p.Prefix, getenv(envVar)); ok {
 				return candidate, true
 			}
 		}
 		if useStdin {
-			if candidate, ok := FormatBoardSessionIdentity(p.prefix, stdinID); ok {
+			if candidate, ok := runner.FormatSessionIdentity(p.Prefix, stdinID); ok {
 				return candidate, true
 			}
 		}
@@ -200,7 +190,7 @@ func resolveAttestedSessionIdentity(getenv func(string) string, harness, stdinID
 
 	if harness != "" {
 		for _, p := range probes {
-			if p.harness == harness {
+			if p.Name == harness {
 				if candidate, ok := checkProbe(p, true); ok {
 					return candidate, true
 				}
@@ -208,7 +198,7 @@ func resolveAttestedSessionIdentity(getenv func(string) string, harness, stdinID
 		}
 	}
 	for _, p := range probes {
-		if p.harness == harness {
+		if p.Name == harness {
 			continue
 		}
 		if candidate, ok := checkProbe(p, false); ok {
@@ -216,49 +206,6 @@ func resolveAttestedSessionIdentity(getenv func(string) string, harness, stdinID
 		}
 	}
 	return "", false
-}
-
-// FormatBoardSessionIdentity formats an attested session ID into `<prefix><sanitized>`
-// truncated to <= 100 bytes and validated with runner.ValidateConfineIdentity.
-func FormatBoardSessionIdentity(prefix, raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false
-	}
-	if prefix == runner.ConfineSessionOwnerPrefix {
-		if owner, ok := runner.ConfineSessionOwner(trimmed); ok {
-			return owner, true
-		}
-	}
-	var b strings.Builder
-	hasAlphaNum := false
-	for _, r := range trimmed {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-			hasAlphaNum = true
-			b.WriteRune(r)
-			continue
-		}
-		if r == '.' || r == '_' || r == '-' {
-			b.WriteRune(r)
-			continue
-		}
-		b.WriteByte('-')
-	}
-	if !hasAlphaNum {
-		return "", false
-	}
-	sanitized := strings.Trim(b.String(), "-.")
-	if sanitized == "" {
-		return "", false
-	}
-	candidate := prefix + sanitized
-	if len(candidate) > domain.MaxMsgIdentityBytes {
-		candidate = candidate[:domain.MaxMsgIdentityBytes]
-	}
-	if err := runner.ValidateConfineIdentity(candidate); err != nil {
-		return "", false
-	}
-	return candidate, true
 }
 
 func structToRequestArgs(v any) (map[string]any, error) {

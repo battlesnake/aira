@@ -1401,26 +1401,28 @@ func TestSkillRestatesThePinChargeRetiredGuarantee(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-313 -- the skill teaches the new default confine owner (the
-// Claude Code session, shared by subagents), its consequences (parallel
-// subagents are one owner, so distinct --name values; /clear and /resume change
+// verifies: AIRA-313, AIRA-410 -- the skill teaches the default confine owner
+// (the agent session, whichever harness), its consequences (parallel
+// subagents sharing an id are one owner, so distinct --name values; /clear and /resume change
 // the id; the MCP server keeps its spawn-time id), the unchanged @-rule, and how
 // to end a QUEUED job only when its owner is yours; the stale "set
 // AIRA_CONFINE_OWNER to get an attested owner" sentence is gone; the generated
 // owner flag help names the session default, and worktree register's says it
 // never uses the session.
-func TestSkillTeachesTheClaudeSessionConfineOwner(t *testing.T) {
+func TestSkillTeachesTheAgentSessionConfineOwner(t *testing.T) {
 	artifacts, err := GenerateSkillArtifacts(New(nil).DispatchDescriptors())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name, text := range map[string]string{"SKILL.md": string(artifacts.SkillMD), "guide": string(artifacts.Guide)} {
 		for _, want := range []string{
-			"else your Claude Code session (`cc-<session id>`, shared by your subagents",
+			"else your agent session, read from the harness's session variable",
+			"`CODEX_THREAD_ID` or `CODEX_SESSION_ID` giving `codex-`, `OPENCODE_SESSION_ID` giving `oc-`",
+			"it is cooperative identity, not proof",
 			"else the git worktree of the CURRENT directory, else an inferred `@cwd-...` owner",
-			"Parallel subagents of one conversation are ONE owner",
+			"Parallel subagents that share a session id are ONE owner",
 			"give every job a distinct `--name`",
-			"`/clear` and `/resume` change this session's id",
+			"A new session id (Claude Code's `/clear` and `/resume` start one)",
 			"The `aira` MCP server keeps the id it was started with",
 			"never counts as ownership, so killing such a job always needs `--steal` even from the same directory",
 			// AIRA-328: --kill now cancels a queued job, so the plain-kill fallback
@@ -1435,7 +1437,7 @@ func TestSkillTeachesTheClaudeSessionConfineOwner(t *testing.T) {
 			"A name that matches both a queued and a running job is refused as ambiguous",
 			"Do not end a queued job with a plain `kill <supervisor pid>`: it bypasses the ownership guard",
 			"`aira confine --list --json` carries them as `queued[].owner`, `queued[].name` and `queued[].supervisor_pid`; the plain `--list` table lists running jobs only",
-			"back to the default owner (your Claude Code session, else the worktree)",
+			"back to the default owner (your agent session, else the worktree)",
 			"prefer the CLI face (Bash) for confine management then, or restart the MCP connection",
 			"`aira confine --kill` cancels a job still waiting for admission (its reply carries `\"phase\": \"queued\"`) exactly as on a real host, but it cannot kill a RUNNING job here",
 			"for a running job it REFUSES rather than reporting a kill it did not perform, and names the supervisor PID to signal instead",
@@ -1468,10 +1470,10 @@ func TestSkillTeachesTheClaudeSessionConfineOwner(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(help["confine"], "default: your Claude Code session (cc-<session id>), else the worktree of the current directory") {
+	if !strings.Contains(help["confine"], "default: your agent session (cc-, agy-, codex- or oc-<session id>), else the worktree of the current directory") {
 		t.Fatalf("confine --owner help %q does not name the session default", help["confine"])
 	}
-	if !strings.Contains(help["worktree-register"], "never the Claude Code session") {
+	if !strings.Contains(help["worktree-register"], "never the agent session id") {
 		t.Fatalf("worktree register --owner help %q does not say it never uses the session", help["worktree-register"])
 	}
 }

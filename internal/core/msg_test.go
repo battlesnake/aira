@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"aira/internal/domain"
+	"aira/internal/runner"
 )
 
 func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
@@ -153,7 +154,7 @@ func TestResolveBoardIdentityPrecedence(t *testing.T) {
 
 	t.Run("overlong session ID is truncated to <=100 bytes", func(t *testing.T) {
 		raw := strings.Repeat("a", 150)
-		got, ok := FormatBoardSessionIdentity("codex-", raw)
+		got, ok := runner.FormatSessionIdentity("codex-", raw)
 		if !ok || len(got) != domain.MaxMsgIdentityBytes || !strings.HasPrefix(got, "codex-") {
 			t.Fatalf("got=(%q, %v) len=%d", got, ok, len(got))
 		}

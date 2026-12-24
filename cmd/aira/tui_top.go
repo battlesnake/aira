@@ -868,15 +868,16 @@ func topKillText(record runner.ConfineRecord) string {
 
 func topSessionCell(record runner.ConfineRecord) string {
 	owner := strings.TrimSpace(record.Owner)
-	chosen := runner.ConfineOwnerIsAttested(owner) && !isWorktreeHash(owner) && !runner.IsConfineSessionOwner(owner)
+	short, session := runner.ShortConfineSessionOwner(owner)
+	chosen := runner.ConfineOwnerIsAttested(owner) && !isWorktreeHash(owner) && !session
 	if !chosen && record.Pane != nil && *record.Pane != "" {
 		return topUntrustedCell(record.Pane)
 	}
 	switch {
 	case isWorktreeHash(owner):
 		return owner[:8]
-	case runner.IsConfineSessionOwner(owner):
-		return owner[:len(runner.ConfineSessionOwnerPrefix)+8]
+	case session:
+		return short
 	case owner == "" || owner == runner.ConfineUnknownOwner:
 		if record.SupervisorPID != nil {
 			return "#" + strconv.Itoa(*record.SupervisorPID)
@@ -1536,13 +1537,14 @@ func topSessionOwnerKey(record runner.ConfineRecord) string {
 }
 
 func topSessionOwnerDisplay(owner string) string {
+	short, session := runner.ShortConfineSessionOwner(owner)
 	switch {
 	case owner == "":
 		return "unknown"
 	case isWorktreeHash(owner):
 		return owner[:8]
-	case runner.IsConfineSessionOwner(owner):
-		return owner[:len(runner.ConfineSessionOwnerPrefix)+8]
+	case session:
+		return short
 	default:
 		return owner
 	}

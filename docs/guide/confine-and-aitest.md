@@ -33,7 +33,7 @@ Every confined scope runs with:
 
 ### Naming sessions vs. tasks
 
-- **Session owner** (`AIRA_CONFINE_OWNER=<name>` or `--owner <name>`): attributes jobs to your session in `aira top` and controls ownership checks for `--kill`/`--front`/`--resize`. Set it inline on a launch command (`AIRA_CONFINE_OWNER=backend make test`) so nested calls inherit it; avoid putting `export AIRA_CONFINE_OWNER=...` in a shared `~/.bashrc`. When unset, AIRA uses your Claude Code session (`cc-<id>`), else the git worktree, else an inferred `@cwd-...` label (inferred owners never grant kill permission without `--steal`).
+- **Session owner** (`AIRA_CONFINE_OWNER=<name>` or `--owner <name>`): attributes jobs to your session in `aira top` and controls ownership checks for `--kill`/`--front`/`--resize`. Set it inline on a launch command (`AIRA_CONFINE_OWNER=backend make test`) so nested calls inherit it; avoid putting `export AIRA_CONFINE_OWNER=...` in a shared `~/.bashrc`. When unset, AIRA uses your agent session, from the harness's session variable (`cc-`, `agy-`, `codex-` or `oc-<id>`, the same identity the [message board](messageboard.md) uses), else the git worktree, else an inferred `@cwd-...` label (inferred owners never grant kill permission without `--steal`).
 - **Task name** (`--name <label>`): identifies a specific job so you can target it by name in `--wait`, `--status`, `--kill`, and `confine-log`.
 
 ### Key launch flags
