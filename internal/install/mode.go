@@ -797,6 +797,11 @@ func reportDirectStatus(d installDeps, paths daemon.Paths, record runner.Install
 			d.logf("%s: %s", prop.label, strings.TrimSpace(string(data)))
 		}
 	}
+	maximum, maxErr := readLiveLimit(d, filepath.Join(slicePath, "memory.max"))
+	high, highErr := readLiveLimit(d, filepath.Join(slicePath, "memory.high"))
+	if maxErr == nil && highErr == nil {
+		reportInertSoftLimit(d, "live", high, maximum)
+	}
 	subtreeData, subtreeErr := d.readFile(filepath.Join(slicePath, "cgroup.subtree_control"))
 	switch {
 	case subtreeErr != nil:

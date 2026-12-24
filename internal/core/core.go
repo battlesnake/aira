@@ -1909,7 +1909,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 		"install": {Name: "install", Usage: "install [--memory-max SZ] [--memory-high SZ] [--ci[=shim|direct|auto]] [--watchdog MODE] [--watchdog-interval D] [--slice-ceiling MODE] [--pin-charge MODE] [--pin-charge-factor F] [--small-lane SIZE|off] [--small-lane-job-max SIZE] [--cpu-slots-per-core R] [--claude-usage-mod[=off]] [--board-hooks[=all|off|LIST]] [--register-project DIR] [--allow-overcommit] [--dry-run] [--status]", Args: []ArgSpec{
 			stringSpec("memory_max", false, false, "aira.slice MemoryMax (<N>G)"),
 			boolSpec("ci", false, false, "Dedicated CI worker: bare --ci sizes real-slice from MemAvailable; --ci=direct installs real-slice onto a pre-delegated cgroup v2 aira.slice without systemd; --ci=shim uses advisory ledger; --ci=auto probes systemd > direct cgroup v2 > ci-shim"),
-			stringSpec("memory_high", false, false, "aira.slice MemoryHigh (<N>G)"),
+			stringSpec("memory_high", false, false, "aira.slice MemoryHigh (<N>G); omitted keeps the installed value, unless --memory-max or --ci sets a new maximum (then derived from it)"),
 			stringSpec("watchdog", false, false, "Memory-watchdog mode; omitted keeps the installed value", "off", "observe", "enforce"),
 			stringSpec("watchdog_interval", false, false, "Memory-watchdog sample interval in [1s,30s); omitted keeps the installed value"),
 			stringSpec("slice_ceiling", false, false, "Dynamic slice-ceiling mode; omitted keeps the installed value, or enforce when no installed value is readable", "off", "observe", "enforce"),

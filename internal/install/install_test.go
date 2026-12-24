@@ -23,6 +23,11 @@ func TestComputeMemoryLimitsPrecedenceAndValidation(t *testing.T) {
 		wantErr                        bool
 	}{
 		{name: "flag wins", maximum: "48G", installed: "MemoryMax=40G\n", memKB: 96 * gibPerKiB, wantMax: "48G", wantHigh: "44G"},
+		{name: "flag-less reinstall keeps the declared high", installed: "MemoryMax=50G\nMemoryHigh=40G\n", memKB: 80 * gibPerKiB, wantMax: "50G", wantHigh: "40G"},
+		{name: "declared soft-above-hard is a state, not an error", installed: "MemoryMax=50G\nMemoryHigh=60G\n", memKB: 80 * gibPerKiB, wantMax: "50G", wantHigh: "60G"},
+		{name: "declared high outside the flag grammar is kept", installed: "MemoryMax=50G\nMemoryHigh=infinity\n", memKB: 80 * gibPerKiB, wantMax: "50G", wantHigh: "infinity"},
+		{name: "explicit high replaces the declared one", high: "44G", installed: "MemoryMax=50G\nMemoryHigh=40G\n", memKB: 80 * gibPerKiB, wantMax: "50G", wantHigh: "44G"},
+		{name: "a new maximum re-derives the high", maximum: "48G", installed: "MemoryMax=50G\nMemoryHigh=40G\n", memKB: 96 * gibPerKiB, wantMax: "48G", wantHigh: "44G"},
 		{name: "installed wins", installed: "MemoryMax=40G\n", memKB: 96 * gibPerKiB, wantMax: "40G", wantHigh: "36G"},
 		// Default cap = total - min(total/4, 16G); default high = cap - min(total/16, 4G).
 		{name: "default 16G", memKB: 16 * gibPerKiB, wantMax: "12G", wantHigh: "11G"},
@@ -310,18 +315,25 @@ func TestEnableMemoryDelegation(t *testing.T) {
 }
 
 type fakeInstallState struct {
-	home          string
-	uid           int
-	writes        int
-	reloads       int
-	failReloads   int
-	liveMax       int64
-	liveHigh      int64
-	logs          []string
-	commands      [][]string
-	cgroup        map[string][]byte
-	daemonRunning bool
-	daemonPID     int
+	home        string
+	uid         int
+	writes      int
+	reloads     int
+	failReloads int
+	liveMax     int64
+	liveHigh    int64
+	// AIRA-412. liveOverride pins a slice cgroup file to a value that a reload does
+	// not converge (what a drop-in does); liveUnreadable makes a file unreadable.
+	// dropIns is what `show -p DropInPaths` prints; dropInsErr makes it fail.
+	liveOverride   map[string]string
+	liveUnreadable map[string]bool
+	dropIns        []string
+	dropInsErr     error
+	logs           []string
+	commands       [][]string
+	cgroup         map[string][]byte
+	daemonRunning  bool
+	daemonPID      int
 	// daemonSlotsPerCore is the CPU-slots-per-core ratio the fake live daemon
 	// reports in its lock file (AIRA-283). A fake (re)start adopts the record's
 	// effective ratio, exactly as Serve does; zero means "does not report one".
@@ -410,6 +422,14 @@ func newFakeInstall(t *testing.T) (installDeps, *fakeInstallState) {
 	}
 	realReadFile := d.readFile
 	d.readFile = func(path string) ([]byte, error) {
+		if name, ok := strings.CutPrefix(path, "/sys/fs/cgroup/fake/aira.slice/"); ok {
+			if state.liveUnreadable[name] {
+				return nil, errors.New("live value unreadable")
+			}
+			if value, pinned := state.liveOverride[name]; pinned {
+				return []byte(value + "\n"), nil
+			}
+		}
 		if value, ok := state.cgroup[path]; ok {
 			return append([]byte(nil), value...), nil
 		}
@@ -427,12 +447,13 @@ func newFakeInstall(t *testing.T) (installDeps, *fakeInstallState) {
 			}
 			content, err := os.ReadFile(filepath.Join(state.unitDir(), "aira.slice"))
 			if err == nil {
-				maximum, _ := parseInstalledMemoryMax(string(content))
-				high, _ := parseInstalledMemoryHigh(string(content))
+				maximum := parseInstalledValue(string(content), installedMemoryMaxRE)
+				high := parseInstalledValue(string(content), installedMemoryHighRE)
 				state.liveMax, _ = sizeBytes(maximum)
 				state.liveHigh, _ = sizeBytes(high)
 				state.cgroup["/sys/fs/cgroup/fake/aira.slice/memory.max"] = []byte(fmt.Sprintf("%d\n", state.liveMax))
 				state.cgroup["/sys/fs/cgroup/fake/aira.slice/memory.high"] = []byte(fmt.Sprintf("%d\n", state.liveHigh))
+				state.cgroup["/sys/fs/cgroup/fake/aira.slice/memory.swap.max"] = []byte(fmt.Sprintf("%d\n", int64(8)<<30))
 			}
 			return nil, nil
 		case strings.HasPrefix(joined, "systemctl --user enable --now "):
@@ -477,10 +498,8 @@ func newFakeInstall(t *testing.T) (installDeps, *fakeInstallState) {
 			return []byte("/fake/aira.slice\n"), nil
 		case joined == "systemctl --user show -p ControlGroup --value aira-slice-keepalive.service":
 			return []byte("/fake/anchor\n"), nil
-		case joined == "systemctl --user show -p MemoryMax --value aira.slice":
-			return []byte(fmt.Sprintf("%d\n", state.liveMax)), nil
-		case joined == "systemctl --user show -p MemoryHigh --value aira.slice":
-			return []byte(fmt.Sprintf("%d\n", state.liveHigh)), nil
+		case joined == "systemctl --user show -p DropInPaths --value aira.slice":
+			return []byte(strings.Join(state.dropIns, " ") + "\n"), state.dropInsErr
 		default:
 			return nil, fmt.Errorf("unexpected command: %v", argv)
 		}
