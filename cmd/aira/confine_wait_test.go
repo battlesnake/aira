@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/codes"
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/intelclient"
@@ -75,8 +76,8 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 
 		var stdout, stderr bytes.Buffer
 		exit := RunWithDispatcher([]string{"confine", "--wait", "gate", "--timeout", "10s", "--diagnose", "--owner", "sess-a"}, &stdout, &stderr, dispatcher)
-		if exit != 0 {
-			t.Fatalf("wait should succeed even when intel is absent: exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
+		if exit != 1 {
+			t.Fatalf("wait must return the job's exit status even when intel is absent: exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 		}
 		if capturedReq.Verb != "confine-wait" || capturedReq.Args["selector"] != "gate" || capturedReq.Args["timeout_ms"] != int64(10000) {
 			t.Fatalf("captured request = %+v", capturedReq)
@@ -120,7 +121,7 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 
 		var stdout, stderr bytes.Buffer
 		exit := RunWithDispatcher([]string{"confine", "--wait", "gate", "--diagnose", "--owner", "sess-a"}, &stdout, &stderr, dispatcher)
-		if exit != 0 {
+		if exit != 1 {
 			t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 		}
 		if diagReq.Tool != intelclient.ToolDiagnose {
@@ -161,4 +162,48 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 			t.Fatalf("diagnose should not be called on exit 0, called=%d", called)
 		}
 	})
+}
+
+// The exit status of `confine --wait` is the waited job's own, so that
+// `aira confine --wait gate && merge` cannot merge on a failed gate. 3 is kept
+// for every result that does not establish the job's exit code.
+//
+// verifies: AIRA-416
+func TestConfineWaitExitStatusIsTheJobs(t *testing.T) {
+	code := func(value int) *int { return &value }
+	const unevaluated = 3
+	cases := []struct {
+		name string
+		resp core.Response
+		want int
+	}{
+		{"passed", waitResponse(runner.ConfineDetachFinished, code(0), "normal"), 0},
+		{"failed", waitResponse(runner.ConfineDetachFinished, code(2), "normal"), 2},
+		{"oom-killed", waitResponse(runner.ConfineDetachFinished, code(137), "oom"), 137},
+		{"cancelled-before-run", waitResponse(runner.ConfineDetachFinished, nil, "cancelled"), unevaluated},
+		{"never-launched", waitResponse(runner.ConfineDetachFinished, nil, ""), unevaluated},
+		{"outcome-unknown", waitResponse(runner.ConfineDetachOutcomeUnknown, nil, ""), unevaluated},
+		{"no-state", core.Response{OK: true, Code: "OK", RawData: []byte(`null`)}, unevaluated},
+		{"undecodable", core.Response{OK: true, Code: "OK", Data: "not a wait result"}, unevaluated},
+		{"wait-timeout", core.Response{Code: daemon.CodeTimeout, Error: daemon.CodeTimeout + ": timed out", Exit: codes.ExitForCode(daemon.CodeTimeout)}, codes.ExitForCode(daemon.CodeTimeout)},
+		{"no-such-job", core.Response{Code: runner.CodeConfineNotFound, Error: runner.CodeConfineNotFound + ": none", Exit: 2}, 2},
+	}
+	for _, tc := range cases {
+		dispatcher := dispatcherFunc(func(context.Context, daemon.WorktreeScope, core.Request) core.Response {
+			return tc.resp
+		})
+		for _, renderJSON := range []bool{true, false} {
+			var stdout, stderr bytes.Buffer
+			got := runConfineWaitCommand(context.Background(), map[string]string{"wait": "gate", "owner": "sess-a"}, renderJSON, &stdout, &stderr, dispatcher)
+			if got != tc.want {
+				t.Errorf("%s json=%t: exit=%d, want %d (stdout=%q stderr=%q)", tc.name, renderJSON, got, tc.want, stdout.String(), stderr.String())
+			}
+		}
+	}
+}
+
+func waitResponse(state runner.ConfineDetachState, exit *int, terminatedBy string) core.Response {
+	return core.Response{OK: true, Code: "OK", Data: runner.ConfineWaitResult{
+		ScopeID: "CONFINE-gate-55-100@sess-a", Name: "gate", State: state, ExitCode: exit, TerminatedBy: terminatedBy,
+	}}
 }

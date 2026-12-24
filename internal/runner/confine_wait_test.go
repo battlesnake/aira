@@ -98,3 +98,22 @@ func TestBuildConfineWaitResultFromDetachAndRun(t *testing.T) {
 		t.Fatalf("fromRun peak = %v", fromRun.PeakRSSBytes)
 	}
 }
+
+// A run report for a job that never ran carries a launcher classification in
+// exit_code, not an exit status of the job. The wait result must not present it
+// as one.
+//
+// verifies: AIRA-416
+func TestBuildConfineWaitResultFromRunNeverRanHasNoExitCode(t *testing.T) {
+	got := BuildConfineWaitResultFromRun(ConfineRunReport{
+		ScopeID:      "CONFINE-gate-55-100@sess-a",
+		ExitCode:     2,
+		TerminatedBy: "never-ran",
+	}, nil)
+	if got.ExitCode != nil {
+		t.Fatalf("never-ran job reported exit code %d, want unevaluated", *got.ExitCode)
+	}
+	if line := FormatConfineWaitResult(got); !strings.Contains(line, "exit=unevaluated terminated-by=never-ran") {
+		t.Fatalf("text = %q", line)
+	}
+}

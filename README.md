@@ -54,7 +54,7 @@ Multiple agents running builds, datasets, or parallel test suites on one host wi
 aira confine --name build -- make build
 aira confine --delegate-ram -- pytest --aitest-workers=auto   # per-worker cgroup scopes via aitest
 aira confine --detach --name gate -- make ci
-aira confine --wait gate --diagnose                           # event-driven wait (no pgrep polling)
+aira confine --wait gate --diagnose                           # event-driven wait; exits with the job's status
 aira top                                                      # live RAM/CPU/queue monitor
 ```
 

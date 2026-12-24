@@ -960,6 +960,7 @@ func TestSkillTeachesTheWaitIdiomAndThePipelineStatusTrap(t *testing.T) {
 		{"matches the full command line of EVERY process, the waiter's own included", "the mechanism: why the loop deadlocks against itself"},
 		{"it matches ITSELF", "the self-match, stated so it cannot be read as a flaky-tool story"},
 		{"write no waiter at all", "the common case: the harness already backgrounds and reports completion"},
+		{"its OWN exit status is the job's", "`--wait && <next step>` gates on the job, not on the wait"},
 		{"until grep -q '^GATE_EXIT=' ~/tmp/some-gate.log", "the file-sentinel idiom to copy for another agent's or a detached job"},
 		{"never on a process name", "the rule that generalises the idiom beyond the one example"},
 		{"reports `tail`'s exit code", "the pipeline trap that turns a failed job into a false green"},
