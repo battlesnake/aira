@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -154,4 +156,18 @@ func readSysmonVRAMFromPaths(paths []string, now time.Time, maxAge time.Duration
 
 func readSysmonVRAM(now time.Time, maxAge time.Duration) (total, free int64, sampledAt time.Time, ok bool) {
 	return readSysmonVRAMFromPaths(sysmonCandidatePaths(), now, maxAge)
+}
+
+// sysmonStatePresent reports whether sysmon has left any state file, however old,
+// damaged or unreadable. While it has, nvidia-smi is not launched (AIRA-406).
+func sysmonStatePresent(paths []string) bool {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }

@@ -121,3 +121,17 @@ Prevents VRAM-exhaustion lockup for honest declarers — the owner's stated prob
 - **GPU-exclusive mode.** Separate feature; collides with the single-`exclusive`-per-slice model (needs a distinct derived axis). Necessity for the lockup problem is unproven once admission exists (the AIRA-224/247 pattern). Decide only if a real need arrives.
 - **`@aira_vram` aitest annotation + worker-admit `VRAMBytes` wiring.** aitest-specific sugar mirroring `@aira_cpu`; add when a test suite needs per-test VRAM (deploy will request it, like `@aira_cpu`). One future coordinated proto bump then.
 - **Per-GPU ledger + multi-GPU placement.** Aggregate scalar now; document the non-fungibility gap. Build the vector fit + placement layer only when a multi-GPU target is real.
+
+## Amendment 2026-12-23 (AIRA-406): when nvidia-smi may be launched
+
+Measured on the owner's WSL2 box: each `nvidia-smi` launch leaves about 17 allocations (6 KB) in Windows' nonpaged pool (tag `NVRM`; 10 launches, +170, not freed), and one launch blocked for 280 s in the uninterruptible `dxgvmb_send_sync_msg`, where neither SIGTERM nor SIGKILL ends it. The old fallback launched every 2 s and waited for the process, so a hang also stopped the sampler.
+
+Rules (owner, 2026-12-24):
+
+1. `nvidia-smi` is launched only when no sysmon state file exists at all. A stale, damaged or unreadable file, or one that reports a GPU error, still suppresses it.
+2. GPU jobs need an up-to-date reading. Without one, a new `--vram` job is refused (`E_ADMIT_VRAM_UNAVAILABLE`) and a queued one waits. The age bounds are unchanged: 6 s for sysmon, 10 s for any reading.
+3. Without sysmon, a launch that failed, took over 2 s, or did not return within 5 s is followed by no launch for 10 minutes. Only one runs at a time: concurrent readers share it, and a hung one is not waited on for more than 5 s.
+
+A reading is published under the admission queue lock, and a grant records its VRAM floor from the reading its fit check passed on, even if that has just expired. Otherwise the lease would drop out of the ramp after 10 s and the GPU could be over-booked. A failed read keeps the last numbers for that purpose only, marked unevaluated: they admit nothing and are not displayed.
+
+Accepted: the 10-minute backoff is held in memory, so a daemon restart clears it. It matters only on a machine without sysmon, where a healthy `nvidia-smi` is still launched every 2 s.

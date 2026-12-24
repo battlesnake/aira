@@ -321,6 +321,8 @@ type Server struct {
 	vramReader          func() (total, free int64, ok bool)
 	vramSysmonPaths     []string
 	vramNvidiaSmiReader func() (total, free int64, ok bool)
+	vramSmiGate         nvidiaSmiGate
+	vramSmiTimeout      time.Duration // test seam; 0 → nvidiaSmiTimeout
 	vramBudgetBytes     int64
 	vramHeadroom        int64
 	vramStaleness       time.Duration

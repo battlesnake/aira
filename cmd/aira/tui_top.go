@@ -999,7 +999,7 @@ func topVRAMBarFor(reserve *runner.ConfineSliceReserve, scopes []topBarRegion, c
 	case runner.VRAMStateNoGPUWork:
 		return topVRAMReservationsBar(bar, reserve, "no GPU work: no --vram job has run yet")
 	case runner.VRAMStateNoGPU:
-		return topVRAMReservationsBar(bar, reserve, "GPU unreadable: nvidia-smi is absent or reported no device")
+		return topVRAMReservationsBar(bar, reserve, "GPU unreadable: sysmon has no current reading, or without sysmon nvidia-smi failed or found no device")
 	default:
 		bar.Reason = "GPU VRAM is unevaluated"
 		return bar
