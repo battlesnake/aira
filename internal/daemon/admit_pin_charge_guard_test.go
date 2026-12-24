@@ -40,6 +40,7 @@ var pinChargeReserveAllowList = map[string]struct {
 	"snapshotAutoResizeCandidates waiter.reserve": {1, "auto-resize Phase 1 snapshots the pin beside the booking"},
 	"applyAutoResizeRAMLocked waiter.reserve":     {1, "auto-resize keeps the booking bounded by and below the pin (bookingField)"},
 	"applyAutoResizeRAMLocked waiter.charge":      {2, "auto-resize writes the decayed or rebounded booking"},
+	"observeAdmitPassLocked w.reserve":            {1, "the recorder (AIRA-413) stores the cap beside the booking"},
 	// Pin sites: the grant echo and head feasibility.
 	"admitConnection waiter.reserve":           {1, "the grant echoes the pin; the client writes it as memory.max"},
 	"admitCouldFitBesideLocked waiter.reserve": {1, "head eligibility and the AIRA-350 guard G: the full pin must fit beside the small leases' pins"},

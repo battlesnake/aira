@@ -130,6 +130,11 @@ type Server struct {
 	// every waiter at its reserve.
 	pinChargeMode    pinChargeMode
 	pinChargePercent int64
+	// AIRA-413. The admission recorder (admit_observe.go): it records decisions and
+	// takes part in none. measuredAdmitMode is read once in Serve; admitObserver is
+	// nil when the mode is off, in ci-shim mode and on a Server built without Serve.
+	measuredAdmitMode measuredAdmitMode
+	admitObserver     *admitObserver
 	// AIRA-350. The small-job lane's capacity x (bytes; 0 is off) and job maximum
 	// y, read once in Serve (small_lane.go) and fixed for the daemon's lifetime.
 	// The zero value is off: a Server built without Serve (every unit test that
@@ -487,6 +492,15 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	}
 	s.smallLaneCap, s.smallLaneJobMax = laneCap, laneJobMax
 	log.Print(s.smallLaneStartupLine())
+	measuredMode, err := measuredAdmitModeFromEnv()
+	if err != nil {
+		return err
+	}
+	s.measuredAdmitMode = measuredMode
+	if measuredMode != measuredAdmitOff && !s.shimMode() {
+		s.admitObserver = newAdmitObserver()
+		log.Printf("aira daemon: recording what the measured admission rule would decide (%s; no decision changes)", measuredMode)
+	}
 	if len(s.Paths.SocketPath) > maxUnixSocketPath {
 		// Fail fast with a clear code instead of a cryptic bind EINVAL. In
 		// production XDG_RUNTIME_DIR is short (/run/user/<uid>); an over-long one
@@ -690,6 +704,12 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		defer close(autoResizeDone)
 		s.runAutoResize(autoResizeCtx, autoResizeMode, defaultAutoResizeInterval, autoResizeRuntimeDeps)
 	}()
+	admitObserverCtx, cancelAdmitObserver := context.WithCancel(ctx)
+	admitObserverDone := make(chan struct{})
+	go func() {
+		defer close(admitObserverDone)
+		s.runAdmitObserver(admitObserverCtx)
+	}()
 	// S13 restart-recovery timer (design §4 gate P1-A). At freeze-end it wakes every
 	// queue so a waiter blocked PURELY by the restart freeze re-evaluates at once rather
 	// than at the next poll tick. Cancelled on shutdown. (S13 removed the second phase —
@@ -743,6 +763,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	cancelSliceCeiling()
 	cancelOOMSteer()
 	cancelAutoResize()
+	cancelAdmitObserver()
 	cancelRestartFreeze()
 	_ = listener.Close()
 	drained := make(chan struct{})
@@ -758,6 +779,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		<-sliceCeilingDone
 		<-steerDone
 		<-autoResizeDone
+		<-admitObserverDone
 		<-restartFreezeDone
 		close(drained)
 	}()

@@ -368,6 +368,10 @@ type admitWaiter struct {
 	// on the same terms: diagnosis only, written by the evaluator, read by the
 	// snapshot.
 	blocked admitBlocked
+	// AIRA-413. historyKey is what the admission recorder (admit_observe.go) looks
+	// the job's peak history up by, nil when nothing is recorded. No admission
+	// decision reads it.
+	historyKey *admitHistoryKey
 
 	// S8 (restart/anchor state — design §3 compare-and-release, §4 restart).
 	//
@@ -2827,7 +2831,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature)}
+	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), historyKey: s.admitHistoryKeyOf(request)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats
@@ -2942,6 +2946,9 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 		}
 	}
 	if !memOK {
+		if s.admitObserver != nil {
+			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), now)
+		}
 		return
 	}
 	maxHold := s.admitFreezeMaxHold
@@ -3075,6 +3082,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	if head == nil {
 		queue.freezeHolderSeq = 0
 	}
+	s.observeAdmitPassLocked(queue, order, now)
 }
 
 // admitFreezePhasePushed is the reported phase while a PUSHED head (AIRA-309) is
