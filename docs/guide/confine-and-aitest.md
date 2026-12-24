@@ -81,6 +81,17 @@ aira confine-log ci-gate --stream err --grep FAIL
 aira confine-log ci-gate --follow
 ```
 
+`aira confine --wait` exits with the **job's own status**, as a foreground `aira confine -- <cmd>` does, so `aira confine --wait ci-gate && git merge ...` stops on a failed gate. `--status` and `confine-log` (with or without `--follow`) are reads: their exit status reports the query, never the job.
+
+| `--wait` exit status | Meaning |
+|---|---|
+| the job's exit code | established: `0` passed, anything else failed |
+| `3` | no exit code established (outcome unknown, cancelled or refused before the command ran), or `--timeout` expired with the job still going |
+| `2` | bad arguments, no such job, or an ambiguous selector |
+| `4` | the daemon could not be reached, or stopped during the wait |
+
+A job can itself exit with `2`, `3` or `4`; read the printed `exit=` (JSON: `exit_code`, absent when not established) to tell them apart.
+
 If a detached job needs stdin (default is `/dev/null`), launch with `--detach --stdin-connect` and feed bytes with `aira confine-input <selector>` (send EOF with `aira confine-input <selector> --close`).
 
 ---
@@ -156,7 +167,7 @@ How it works:
 
 ## Reading Outcomes Honestly
 
-Always read the `confine:` stderr trailer before trusting a job's output or exit code (exit codes pass the child's status through verbatim):
+Always read the `confine:` stderr trailer before trusting a job's output or exit code (exit codes pass the child's status through verbatim, from a foreground run and from `--wait` alike):
 
 - **`confine: ran=no code=<CODE> ... admission=<STATE>`** — your command never executed (`saturated` = retry later; `too_large` = lower reserve; `cancelled` = cancelled via `--kill`; `unevaluated` = host/slice issue).
 - **`terminated-by=oom`** — the kernel group-killed the scope (exit `137`). Any test tally or coverage report printed beforehand is truncated and **not a real result**.

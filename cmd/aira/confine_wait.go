@@ -20,6 +20,11 @@ var exchangeConfineWait = daemon.ExchangeLongWait
 
 // runConfineWaitCommand answers `aira confine --wait <name|scope-id> [--timeout D] [--diagnose]`.
 //
+// Its exit status is the waited job's own, as a foreground confine passes it
+// through; a result that establishes no exit code is unevaluated, never 0.
+//
+// covers: AIRA-416
+//
 // It blocks event-driven on daemon scope exit (no polling loop), handles
 // already-exited scopes cleanly (including local detached-record fallback when
 // the daemon is unreachable), and when --diagnose is set on a non-zero exit
@@ -122,7 +127,8 @@ func runConfineWaitCommand(ctx context.Context, options map[string]string, rende
 
 	result, ok := decodeConfineWaitResult(coreResp)
 	if !ok {
-		return renderConfineManagement(coreResp, renderJSON, stdout, stderr)
+		_ = renderConfineManagement(coreResp, renderJSON, stdout, stderr)
+		return codes.ExitForCode(runner.CodeConfineOutcomeUnknown)
 	}
 
 	if options["diagnose"] == "true" && result.ExitCode != nil && *result.ExitCode != 0 {
@@ -147,10 +153,10 @@ func runConfineWaitCommand(ctx context.Context, options map[string]string, rende
 		}
 	}
 
-	if result.State == runner.ConfineDetachOutcomeUnknown {
+	if result.State != runner.ConfineDetachFinished || result.ExitCode == nil {
 		return codes.ExitForCode(runner.CodeConfineOutcomeUnknown)
 	}
-	return 0
+	return *result.ExitCode
 }
 
 func decodeConfineWaitResult(resp core.Response) (runner.ConfineWaitResult, bool) {

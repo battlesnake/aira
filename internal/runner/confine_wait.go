@@ -180,6 +180,11 @@ func BuildConfineWaitResultFromRun(report ConfineRunReport, detach *ConfineDetac
 		}
 	}
 	res.LogPath = SelectConfineWaitLogPath(res.ExitCode, res.StdoutPath, res.StderrPath, res.SupervisorLogPath)
+	// Dropped after the log selection: a refused launch still explains itself on
+	// stderr, but it has no exit code of its own to report.
+	if report.TerminatedBy == confineTerminatedNeverRan {
+		res.ExitCode = nil
+	}
 	return res
 }
 

@@ -1161,7 +1161,7 @@ func confineAttemptWithDeps(
 			WaitReason:    waitReason,
 			Containment:   "none",
 			ExitCode:      neverRanExitCode(outcomeErr),
-			TerminatedBy:  "never-ran",
+			TerminatedBy:  confineTerminatedNeverRan,
 			BookedBytes:   booked,
 			CapBytes:      result.Status.ScopeMemoryMax,
 			CPUReserved:   cpuReserved,

@@ -8,6 +8,11 @@ import (
 	"unicode"
 )
 
+// confineTerminatedNeverRan is the terminated_by of a run report for a job whose
+// command never started. Such a report's exit_code is the launcher's own
+// classification of the refusal, not an exit status of the job.
+const confineTerminatedNeverRan = "never-ran"
+
 // ConfineRunReport is one write-behind telemetry row sent via the project-less
 // "confine-run" daemon verb to the machine-wide confine_runs ledger (AIRA-383).
 type ConfineRunReport struct {
