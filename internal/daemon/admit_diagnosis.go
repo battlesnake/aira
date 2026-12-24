@@ -6,7 +6,8 @@ import "aira/internal/runner"
 // it in the last evaluator pass. DIAGNOSIS ONLY, on the AIRA-149/350 terms: no
 // admission or grant decision reads it, it is written only by evaluateAdmitQueue
 // under queue.mu (cleared at the start of every pass that reads the slice, then
-// set where the pass refuses the waiter), and the snapshot is its only reader
+// set where the pass refuses the waiter), and the snapshot and the recorder that
+// runs after a finished pass (observeAdmitPassLocked, AIRA-413) are its only readers
 // (TestSmallLaneDiagnosesAreWrittenByTheEvaluatorAndReadByTheSnapshot, in
 // small_lane_guard_test.go). Zero is "the last pass did not evaluate this
 // waiter", which the wire omits: unevaluated, never "not blocked".

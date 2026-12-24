@@ -904,7 +904,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 
 const (
 	stateSchemaVersion   = 3
-	confineSchemaVersion = 1
+	confineSchemaVersion = 2
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -1594,6 +1594,53 @@ func confineSchemaDDL() []string {
             ON confine_runs(owner, ended_at_ms DESC)`,
 		`CREATE TABLE IF NOT EXISTS confine_session_tiers (
             owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('high','low'))
+        )`,
+		// AIRA-413. A NULL measurement is unevaluated, never zero.
+		`CREATE TABLE IF NOT EXISTS confine_admit_observations (
+            id INTEGER PRIMARY KEY,
+            decided_at_ms INTEGER NOT NULL,
+            measured_at_ms INTEGER NOT NULL,
+            waiter_seq INTEGER NOT NULL,
+            scope_id TEXT NOT NULL,
+            is_worker INTEGER NOT NULL,
+            decision TEXT NOT NULL CHECK (decision IN ('granted','queued')),
+            reason TEXT NOT NULL,
+            waited_ms INTEGER NOT NULL,
+            booked_bytes INTEGER NOT NULL,
+            cap_bytes INTEGER NOT NULL,
+            booked_cpu INTEGER NOT NULL,
+            slice_anon_bytes INTEGER,
+            slice_limit_bytes INTEGER,
+            mem_available_bytes INTEGER,
+            swap_used_bytes INTEGER,
+            predicted_bytes INTEGER,
+            predicted_basis TEXT NOT NULL,
+            recent_predicted_bytes INTEGER,
+            slice_verdict TEXT NOT NULL CHECK (slice_verdict IN ('fits','refuses','unevaluated')),
+            free_verdict TEXT NOT NULL CHECK (free_verdict IN ('fits','refuses','unevaluated')),
+            worker_leases INTEGER NOT NULL,
+            worker_booked_bytes INTEGER NOT NULL,
+            worker_booked_cpu INTEGER NOT NULL,
+            all_leases INTEGER NOT NULL,
+            all_booked_bytes INTEGER NOT NULL,
+            all_booked_cpu INTEGER NOT NULL
+        )`,
+		`CREATE INDEX IF NOT EXISTS confine_admit_observations_at
+            ON confine_admit_observations(decided_at_ms)`,
+		`CREATE TABLE IF NOT EXISTS confine_memory_samples (
+            at_ms INTEGER PRIMARY KEY,
+            mem_available_bytes INTEGER,
+            mem_total_bytes INTEGER,
+            swap_used_bytes INTEGER,
+            slice_anon_bytes INTEGER,
+            slice_file_bytes INTEGER,
+            outside_anon TEXT,
+            leases INTEGER NOT NULL,
+            booked_bytes INTEGER NOT NULL,
+            cpu_booked INTEGER NOT NULL,
+            cpu_total INTEGER NOT NULL,
+            queued INTEGER NOT NULL,
+            lost_observations INTEGER NOT NULL
         )`,
 	}
 }

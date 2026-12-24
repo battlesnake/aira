@@ -104,6 +104,14 @@ func serveEnvSettingRows() []serveEnvSetting {
 			want:  int64(700 << 20),
 			get:   func(s *Server) any { return s.smallLaneJobMax },
 		},
+		{
+			// AIRA-413: the default is observe, so off is distinctive.
+			field: "measuredAdmitMode",
+			env:   "AIRA_DAEMON_MEASURED_ADMIT_MODE",
+			value: "off",
+			want:  measuredAdmitOff,
+			get:   func(s *Server) any { return s.measuredAdmitMode },
+		},
 	}
 }
 

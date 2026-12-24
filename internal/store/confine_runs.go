@@ -109,7 +109,8 @@ func (db *DB) ResolveUnambiguousWorktreeTicket(ctx context.Context, repo, worktr
 }
 
 // PruneConfineTables enforces machine-wide retention on confine_runs (14 days
-// and newest 100,000 rows) and confine_peak_history (30 days UTC).
+// and newest 100,000 rows), confine_peak_history (30 days UTC) and the admission
+// records (30 days).
 func (db *DB) PruneConfineTables(ctx context.Context, now time.Time) error {
 	conn, err := db.getConfineDB(ctx)
 	if err != nil {
@@ -125,6 +126,13 @@ func (db *DB) PruneConfineTables(ctx context.Context, now time.Time) error {
 	}
 	peakCutoff := utc.Add(-confinePeakRetentionAge).Format("2006-01-02T15:04:05Z")
 	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_peak_history WHERE at < ?`, peakCutoff); err != nil {
+		return translateDBError(err)
+	}
+	observeCutoffMS := utc.Add(-confineObserveRetentionAge).UnixMilli()
+	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_admit_observations WHERE decided_at_ms < ?`, observeCutoffMS); err != nil {
+		return translateDBError(err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_memory_samples WHERE at_ms < ?`, observeCutoffMS); err != nil {
 		return translateDBError(err)
 	}
 	return nil

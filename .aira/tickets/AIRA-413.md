@@ -1,0 +1,4 @@
+---
+{"schema":1,"id":"AIRA-413","project":"aira","title":"Admission: observe-only record of what the measured-memory rule would decide, plus one memory sample per minute (WP-30)","status":"in-review","kind":"feature","severity":"P1","assignee":null,"milestone":null,"labels":["admission"],"hold":false,"relations":[]}
+---
+WP-30 of docs/plans/2026-12-24-plan-addendum-resources-board-harnesses.md (Admission: the model of record, stage 1). At every admission decision record what the measured-memory rule would decide beside what today's rule decided, and record one memory sample per minute. Two tables in confine.db, 30 days of retention, written off the admission lock. Invariant 1: no admission decision, limit, kill or queue order changes. Spec: docs/superpowers/specs/2026-12-24-admission-observe-design.md.

@@ -21,7 +21,9 @@ import (
 // admitFitLocked -> red.
 func TestSmallLaneDiagnosesAreWrittenByTheEvaluatorAndReadByTheSnapshot(t *testing.T) {
 	writers := map[string]bool{"evaluateAdmitQueue": true, "smallLanePassLocked": true}
-	readers := map[string]bool{"admitSliceSnapshotFor": true}
+	// observeAdmitPassLocked (AIRA-413) copies the reason into a record after the
+	// pass has decided; it is a second reporting reader, not an admission input.
+	readers := map[string]bool{"admitSliceSnapshotFor": true, "observeAdmitPassLocked": true}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
