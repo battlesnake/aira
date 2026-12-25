@@ -203,7 +203,7 @@ func runConfineWaitDiagnose(ctx context.Context, result runner.ConfineWaitResult
 		scope = intelclient.RepoScope{}
 	}
 	includeSlices := true
-	return callIntelDiagnose(ctx, scope, diagnoseRPCParams{
+	return callIntelDiagnose(ctx, scope, intelclient.DiagnoseParams{
 		JobName:       jobName,
 		LogPath:       logPath,
 		IncludeSlices: &includeSlices,
@@ -238,16 +238,32 @@ func formatConfineWaitDiagnosis(diag intelclient.Response) string {
 	hasStructured := len(diag.Data) > 0 && json.Unmarshal(diag.Data, &parsed) == nil &&
 		(parsed.Source != "" || len(parsed.Clusters) > 0 || len(parsed.Warnings) > 0)
 
-	if diag.Status == intelclient.StatusUnevaluated {
-		fmt.Fprintf(&out, "confine: diagnose=unevaluated code=%s (%s)\n", diag.Code, diag.Message)
+	status := strings.TrimSpace(diag.Status)
+	if status == "" {
+		if diag.OK {
+			status = intelclient.StatusOK
+		} else {
+			status = intelclient.StatusError
+		}
+	}
+
+	if !diag.OK || status == intelclient.StatusUnevaluated || status == intelclient.StatusError {
+		fmt.Fprintf(&out, "confine: diagnose=%s", status)
+		if code := strings.TrimSpace(diag.Code); code != "" {
+			fmt.Fprintf(&out, " code=%s", code)
+		}
+		if msg := strings.TrimSpace(diag.Message); msg != "" {
+			fmt.Fprintf(&out, " (%s)", msg)
+		}
+		out.WriteByte('\n')
 	} else if hasStructured {
-		fmt.Fprintf(&out, "confine: diagnose=%s", diag.Status)
+		fmt.Fprintf(&out, "confine: diagnose=%s", status)
 		if parsed.Tool != "" {
 			fmt.Fprintf(&out, " tool=%s", parsed.Tool)
 		}
 		fmt.Fprintf(&out, " failures=%d clusters=%d elapsed=%dms\n", parsed.TotalFailures, len(parsed.Clusters), diag.ElapsedMS)
 	} else {
-		fmt.Fprintf(&out, "confine: diagnose=%s elapsed=%dms\n", diag.Status, diag.ElapsedMS)
+		fmt.Fprintf(&out, "confine: diagnose=%s elapsed=%dms\n", status, diag.ElapsedMS)
 	}
 
 	if !hasStructured {

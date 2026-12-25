@@ -363,20 +363,37 @@ fn check_registered_projects(installs_path: &Path, backend: &dyn ToolBackend) ->
 }
 
 fn index_state_check(name: &str, root: &str, state: &IndexState) -> DoctorCheck {
-    let status = match state.status {
+    let raw_status = match state.status {
         IndexStatus::Ready => "ready",
         IndexStatus::Building => "building",
         IndexStatus::Missing => "missing",
         IndexStatus::Error => "error",
     };
+    let sync_err = state
+        .last_sync_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let check_status = if raw_status == "ready" && sync_err.is_some() {
+        "warning"
+    } else {
+        raw_status
+    };
     let sha = state.base_sha.as_deref().unwrap_or("none");
+    let mut detail = format!(
+        "root={root}, status={raw_status}, overlay_files={}, base_sha={sha}",
+        state.overlay_files
+    );
+    if state.syncing {
+        detail.push_str(", syncing=true");
+    }
+    if let Some(err) = sync_err {
+        detail.push_str(&format!(", last_sync_error={err}"));
+    }
     DoctorCheck {
         name: name.to_string(),
-        status: status.to_string(),
-        detail: format!(
-            "root={root}, status={status}, overlay_files={}, base_sha={sha}",
-            state.overlay_files
-        ),
+        status: check_status.to_string(),
+        detail,
     }
 }
 
@@ -625,5 +642,18 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "registry" && c.status == "missing"));
+
+        // `index_state_check` surfaces `last_sync_error` and downgrades `ready` -> `warning`!
+        let mut degraded = IndexState::ready("abc1234", 3);
+        degraded.last_sync_error =
+            Some("edges plugin failed (preserved prior plugin edges)".to_string());
+        let chk = index_state_check("scope.index", "/repo", &degraded);
+        assert_eq!(chk.status, "warning");
+        assert!(
+            chk.detail
+                .contains("last_sync_error=edges plugin failed (preserved prior plugin edges)"),
+            "doctor must surface last_sync_error: {}",
+            chk.detail
+        );
     }
 }

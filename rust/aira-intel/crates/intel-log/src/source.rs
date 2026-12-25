@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+pub use intel_proto::is_denied_secret_path;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -156,7 +157,25 @@ impl JobLogResolver for SystemJobLogResolver {
                     .status
                     .and_then(|s| s.terminated_by)
                     .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| {
+                        if rec.exit.is_none() {
+                            rec.error_code
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|ec| format!("never-ran:{ec}"))
+                                .or_else(|| {
+                                    rec.phase
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|p| !p.is_empty() && *p != "finished")
+                                        .map(|p| format!("in-progress:{p}"))
+                                })
+                        } else {
+                            None
+                        }
+                    });
                 return (rec.exit, term);
             }
         }
@@ -207,6 +226,10 @@ struct ConfineDetachRecordSubset {
     stderr_path: String,
     #[serde(default)]
     exit: Option<i32>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
     #[serde(default)]
     status: Option<ConfineDetachStatusSubset>,
 }
@@ -453,10 +476,15 @@ pub fn resolve_source(
     }
     let (observed_exit_code, observed_terminated_by) = resolver.resolve_job_meta(job);
 
+    let wt_trimmed = worktree_dir.trim();
+    let wt_raw = (!wt_trimmed.is_empty()).then(|| Path::new(wt_trimmed));
+    let wt_lex = wt_raw.and_then(lexical_clean_path);
+    let wt_canon = wt_raw.and_then(|p| fs::canonicalize(p).ok());
+
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for p in resolved_paths.iter().take(MAX_SELECTED_LOG_FILES) {
-        if is_denied_secret_path(p) {
+        if is_denied_log_target_path(p, wt_raw, wt_lex.as_deref(), wt_canon.as_deref()) {
             continue;
         }
         if p.is_dir() {
@@ -492,28 +520,6 @@ pub fn resolve_source(
     })
 }
 
-/// Returns `true` if `path` names a secret/credential/private-key file that
-/// must NEVER be opened or sliced (`.env`, `.env.*`, `*.pem`, `*.key`,
-/// `id_rsa*`, `id_ed25519*`).
-pub fn is_denied_secret_path(path: &Path) -> bool {
-    for comp in path.components() {
-        let Component::Normal(os_name) = comp else {
-            continue;
-        };
-        let lower = os_name.to_string_lossy().to_ascii_lowercase();
-        if lower == ".env"
-            || lower.starts_with(".env.")
-            || lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.starts_with("id_rsa")
-            || lower.starts_with("id_ed25519")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn lexical_clean_path(p: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     let mut normal_depth = 0usize;
@@ -538,6 +544,32 @@ fn lexical_clean_path(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+fn is_denied_log_target_path(
+    path: &Path,
+    wt_raw: Option<&Path>,
+    wt_lex: Option<&Path>,
+    wt_canon: Option<&Path>,
+) -> bool {
+    if !path.is_absolute() {
+        return is_denied_secret_path(path);
+    }
+    for root in [wt_canon, wt_lex, wt_raw].into_iter().flatten() {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return is_denied_secret_path(rel);
+        }
+    }
+    if let Some(clean) = lexical_clean_path(path) {
+        for root in [wt_canon, wt_lex, wt_raw].into_iter().flatten() {
+            if let Ok(rel) = clean.strip_prefix(root) {
+                return is_denied_secret_path(rel);
+            }
+        }
+    }
+    path.file_name()
+        .map(Path::new)
+        .is_some_and(is_denied_secret_path)
+}
+
 fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBuf, LogError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -545,19 +577,17 @@ fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBu
             "log_path must not be empty or contain NUL bytes".to_string(),
         ));
     }
+    let wt_trimmed = worktree_dir.trim();
+    let wt_raw = (!wt_trimmed.is_empty()).then(|| Path::new(wt_trimmed));
+    let wt_lex = wt_raw.and_then(lexical_clean_path);
+    let wt_canon = wt_raw.and_then(|p| fs::canonicalize(p).ok());
+
     let raw_path = Path::new(trimmed);
-    if is_denied_secret_path(raw_path) {
+    if is_denied_log_target_path(raw_path, wt_raw, wt_lex.as_deref(), wt_canon.as_deref()) {
         return Err(LogError::InvalidArgument(format!(
             "refusing to read sensitive secret/key file {raw:?}"
         )));
     }
-
-    let wt_trimmed = worktree_dir.trim();
-    let wt_canon = if !wt_trimmed.is_empty() {
-        fs::canonicalize(wt_trimmed).ok()
-    } else {
-        None
-    };
 
     if !raw_path.is_absolute() {
         let mut clean_rel = PathBuf::new();
@@ -592,14 +622,19 @@ fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBu
         let canon = fs::canonicalize(&candidate).map_err(|_| {
             LogError::NotFound(format!("log_path does not exist: {}", candidate.display()))
         })?;
-        if let Some(ref wt_root) = wt_canon {
+        let denied_canon = if let Some(ref wt_root) = wt_canon {
             if !canon.starts_with(wt_root) {
                 return Err(LogError::InvalidArgument(format!(
                     "log_path {raw:?} escapes worktree via symlink"
                 )));
             }
-        }
-        if is_denied_secret_path(&canon) {
+            canon
+                .strip_prefix(wt_root)
+                .map_or(true, is_denied_secret_path)
+        } else {
+            is_denied_log_target_path(&canon, wt_raw, wt_lex.as_deref(), None)
+        };
+        if denied_canon {
             return Err(LogError::InvalidArgument(format!(
                 "refusing to read sensitive secret/key file {raw:?}"
             )));
@@ -617,15 +652,15 @@ fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBu
             "log_path {raw:?} escapes root via parent-directory (`..`) traversal"
         )));
     };
-    if is_denied_secret_path(&clean_abs) {
+    if is_denied_log_target_path(&clean_abs, wt_raw, wt_lex.as_deref(), wt_canon.as_deref()) {
         return Err(LogError::InvalidArgument(format!(
             "refusing to read sensitive secret/key file {raw:?}"
         )));
     }
     if had_parent_dir {
-        let inside_wt_lex = !wt_trimmed.is_empty()
-            && lexical_clean_path(Path::new(wt_trimmed))
-                .is_some_and(|wt_clean| clean_abs.starts_with(&wt_clean));
+        let inside_wt_lex = wt_lex
+            .as_ref()
+            .is_some_and(|wt_clean| clean_abs.starts_with(wt_clean));
         let inside_wt_canon = wt_canon
             .as_ref()
             .is_some_and(|wt_root| clean_abs.starts_with(wt_root));
@@ -645,7 +680,7 @@ fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBu
     let canon = fs::canonicalize(&clean_abs).map_err(|_| {
         LogError::NotFound(format!("log_path does not exist: {}", clean_abs.display()))
     })?;
-    if is_denied_secret_path(&canon) {
+    if is_denied_log_target_path(&canon, wt_raw, wt_lex.as_deref(), wt_canon.as_deref()) {
         return Err(LogError::InvalidArgument(format!(
             "refusing to read sensitive secret/key file {raw:?}"
         )));
@@ -653,7 +688,6 @@ fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBu
     // If the caller specified a path lexically inside `worktree_dir`, ensure
     // symlinks inside the worktree do not escape outside `worktree_dir`.
     if let Some(ref wt_root) = wt_canon {
-        let wt_lex = lexical_clean_path(Path::new(wt_trimmed));
         let started_in_wt = clean_abs.starts_with(wt_root)
             || wt_lex
                 .as_ref()
@@ -775,8 +809,9 @@ fn load_gate_directory(
         )));
     }
 
-    // Collect non-zero companion exit code files (e.g. `pytest.exit` -> stem `pytest`).
+    // Collect companion exit code files (e.g. `pytest.exit` -> stem `pytest`).
     let mut nonzero_stems: HashMap<String, i32> = HashMap::new();
+    let mut saw_zero_exit_companion = false;
     let mut summary_failed_hints: HashSet<String> = HashSet::new();
 
     for path in &all_files {
@@ -798,6 +833,8 @@ fn load_gate_directory(
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                             nonzero_stems.insert(stem.to_ascii_lowercase(), code);
                         }
+                    } else {
+                        saw_zero_exit_companion = true;
                     }
                 }
             }
@@ -855,12 +892,21 @@ fn load_gate_directory(
         files.push(loaded);
     }
 
+    let observed_exit_code = selected
+        .iter()
+        .find_map(|p| {
+            let stem = p.file_stem()?.to_str()?.to_ascii_lowercase();
+            nonzero_stems.get(&stem).copied()
+        })
+        .or_else(|| nonzero_stems.values().next().copied())
+        .or((saw_zero_exit_companion && summary_failed_hints.is_empty()).then_some(0));
+
     Ok(ResolvedSource {
         source_label: dir.to_string_lossy().into_owned(),
         primary_path: dir.to_path_buf(),
         files,
         warnings,
-        observed_exit_code: None,
+        observed_exit_code,
         observed_terminated_by: None,
     })
 }
@@ -883,13 +929,25 @@ fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<
                 continue;
             }
         }
-        if is_denied_secret_path(&child) {
+        if child.strip_prefix(root_canon).map_or_else(
+            |_| {
+                child
+                    .file_name()
+                    .map(Path::new)
+                    .is_some_and(is_denied_secret_path)
+            },
+            is_denied_secret_path,
+        ) {
             continue;
         }
         let Ok(canon_child) = fs::canonicalize(&child) else {
             continue;
         };
-        if !canon_child.starts_with(root_canon) || is_denied_secret_path(&canon_child) {
+        if !canon_child.starts_with(root_canon)
+            || canon_child
+                .strip_prefix(root_canon)
+                .map_or(true, is_denied_secret_path)
+        {
             continue;
         }
         if canon_child.is_dir() {

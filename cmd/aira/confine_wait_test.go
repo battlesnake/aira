@@ -261,6 +261,67 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 			t.Fatalf("diagnose should not be called on exit 0, called=%d", called)
 		}
 	})
+
+	t.Run("diagnose-human-output-prints-code-and-message-on-error-and-unevaluated", func(t *testing.T) {
+		// 1. Unevaluated (daemon absent) in human terminal mode.
+		origClient := newIntelClient
+		absentSock := filepath.Join(t.TempDir(), "absent.sock")
+		newIntelClient = func() *intelclient.Client {
+			return &intelclient.Client{SocketPath: absentSock, Timeout: time.Second}
+		}
+		defer func() { newIntelClient = origClient }()
+
+		var stdout, stderr bytes.Buffer
+		gotExit := runConfineWaitCommand(
+			context.Background(),
+			map[string]string{"wait": "gate", "diagnose": "true", "owner": "sess-a"},
+			false,
+			&stdout,
+			&stderr,
+			dispatcher,
+		)
+		if gotExit != 1 {
+			t.Fatalf("human --wait --diagnose on unevaluated must preserve job exit 1, got %d", gotExit)
+		}
+		if !strings.Contains(stdout.String(), "confine: diagnose=unevaluated code=U_INTEL_UNAVAILABLE (") ||
+			!strings.Contains(stdout.String(), absentSock) {
+			t.Fatalf("human unevaluated diagnose output missing code/message:\n%s", stdout.String())
+		}
+
+		// 2. Error response (e.g. E_NOT_PROJECT outside git or E_INTEL_PROTOCOL) in human terminal mode.
+		sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+			return intelclient.Response{
+				ProtocolVersion: intelclient.ProtocolVersion,
+				RequestID:       req.RequestID,
+				OK:              false,
+				Status:          intelclient.StatusError,
+				Code:            "E_NOT_PROJECT",
+				Message:         "tool aira_diagnose requires non-empty repo_common_dir and worktree_dir",
+				ElapsedMS:       3,
+			}
+		})
+		newIntelClient = func() *intelclient.Client {
+			return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		gotExit = runConfineWaitCommand(
+			context.Background(),
+			map[string]string{"wait": "gate", "diagnose": "true", "owner": "sess-a"},
+			false,
+			&stdout,
+			&stderr,
+			dispatcher,
+		)
+		if gotExit != 1 {
+			t.Fatalf("human --wait --diagnose on error must preserve job exit 1, got %d", gotExit)
+		}
+		const wantErrLine = "confine: diagnose=error code=E_NOT_PROJECT (tool aira_diagnose requires non-empty repo_common_dir and worktree_dir)"
+		if !strings.Contains(stdout.String(), wantErrLine) {
+			t.Fatalf("human error diagnose output missing %q:\n%s", wantErrLine, stdout.String())
+		}
+	})
 }
 
 // The exit status of `confine --wait` is the waited job's own, so that

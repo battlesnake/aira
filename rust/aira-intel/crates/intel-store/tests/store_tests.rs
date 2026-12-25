@@ -2732,3 +2732,712 @@ fn v3_stale_deleted_symbol_and_legacy_doc_embeddings_do_not_fall_through() {
         "stale deleted sym:lib.py::old_fn and legacy doc:999999 must not fall through: {hits:?}"
     );
 }
+
+#[test]
+fn v31_overlay_skips_denied_env_files_and_refuses_symlinks_escaping_worktree() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&outside).unwrap();
+    init_git_repo(&repo);
+
+    // Populate outside sensitive files that escaping symlinks will target.
+    write_rel(
+        &outside,
+        "private.py",
+        "def leaked_outside_fn(password=\"MADE-UP-VALUE\"):\n    return 1\n",
+    );
+    write_rel(
+        &outside,
+        "private.md",
+        "# Outside Secret Heading\n\nMADE-UP-VALUE outside body.\n",
+    );
+    write_rel(
+        &outside,
+        "EV-9.md",
+        "---\nstatus: open\n---\n**MADE-UP-VALUE outside ledger**\n\nOutside text.\n",
+    );
+
+    write_rel(
+        &repo,
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "store": {
+    "format": "entry-v1",
+    "dir": "ledger",
+    "classes": [{"name": "events", "prefixes": ["EV"], "statuses": ["open"]}]
+  }
+}"#,
+    );
+    write_rel(
+        &repo,
+        "src/auth.py",
+        "def login(port, db_password_value):\n    password = get_password_from_store(port)\n    client(password=db_password_value)\n    return password\n",
+    );
+    write_rel(
+        &repo,
+        "ledger/EV-5.md",
+        "---\nstatus: open\npassword: MADE-UP-VALUE\n---\n**Safe ledger title**\n\nBody.\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial safe repo"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // 1. Safe code in `read_worktree_lines` must NOT be corrupted by canonical redactor.
+    let safe_slice = store
+        .read_worktree_lines(&scope, "src/auth.py", 1, 4)
+        .unwrap();
+    assert!(
+        !safe_slice.redacted,
+        "safe code identifiers falsely redacted: {:?}",
+        safe_slice.content
+    );
+    assert!(safe_slice
+        .content
+        .contains("password = get_password_from_store(port)"));
+    assert!(safe_slice
+        .content
+        .contains("client(password=db_password_value)"));
+
+    // 2. Indexed ledger fields redact credentials at parse time.
+    let ev5 = store.ledger_entry(&scope, "EV-5").unwrap().unwrap();
+    assert_eq!(
+        ev5.fields.get("password").and_then(|v| v.as_str()),
+        Some("[REDACTED]")
+    );
+
+    // 3. Add untracked `config/prod.env`, `.env`, and symlinks escaping `repo` (both file & dir symlinks).
+    let fake_stripe = ["sk", "live", "51AbCdEfGhIjKlMn"].join("_");
+    write_rel(
+        &repo,
+        "config/prod.env",
+        &format!("DB_PASS=supersecret12345\ntoken=tok_prod_987654321\nSTRIPE={fake_stripe}\n"),
+    );
+    write_rel(
+        &repo,
+        ".env",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+    );
+    symlink(outside.join("private.py"), repo.join("src/escape_link.py")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    symlink(outside.join("private.md"), repo.join("docs/escape_link.md")).unwrap();
+    symlink(outside.join("EV-9.md"), repo.join("ledger/EV-9.md")).unwrap();
+    symlink(&outside, repo.join("docs/linked_outside_dir")).unwrap();
+
+    // Overlay must ignore denied `.env`/`*.env` files and out-of-worktree symlinks completely!
+    let st = store.index_state(&scope).unwrap();
+    assert_eq!(
+        st.overlay_files, 0,
+        "denied .env/*.env files and out-of-worktree symlinks must not enter overlay"
+    );
+    assert!(store
+        .find_symbols(&scope, "leaked_outside_fn", 10)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .symbols_in_file(&scope, "src/escape_link.py")
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .search_docs(&scope, "Outside Secret Heading", 10)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .doc_sections(&scope, "docs/escape_link.md")
+        .unwrap()
+        .is_empty());
+    assert!(store.ledger_entry(&scope, "EV-9").unwrap().is_none());
+    assert!(store.find_files(&scope, "prod.env", 10).unwrap().is_empty());
+
+    // Direct `read_worktree_lines` must also refuse `config/prod.env` and escaping symlinks!
+    for denied in [
+        "config/prod.env",
+        ".env",
+        "src/escape_link.py",
+        "docs/escape_link.md",
+    ] {
+        assert!(
+            store.read_worktree_lines(&scope, denied, 1, 5).is_err(),
+            "read_worktree_lines must refuse {denied:?}"
+        );
+    }
+}
+
+#[test]
+fn v31_resolve_default_base_sha_prefers_fresher_origin_master_when_local_master_is_behind() {
+    let tmp = test_temp_dir();
+    let origin_repo = tmp.path().join("origin-repo");
+    let local_repo = tmp.path().join("local-repo");
+    let feat_wt = tmp.path().join("feat-wt");
+    let cache = tmp.path().join("cache");
+
+    fs::create_dir_all(&origin_repo).unwrap();
+    run_git(&origin_repo, &["init", "-b", "master"]);
+    run_git(&origin_repo, &["config", "user.name", "Origin Bot"]);
+    run_git(
+        &origin_repo,
+        &["config", "user.email", "origin@example.com"],
+    );
+    write_rel(
+        &origin_repo,
+        "pkg/base.py",
+        "def from_commit_a():\n    return 1\n",
+    );
+    run_git(&origin_repo, &["add", "."]);
+    run_git(&origin_repo, &["commit", "-m", "commit A"]);
+    let sha_a = run_git(&origin_repo, &["rev-parse", "HEAD"]);
+
+    // Clone origin into `local_repo` (local `master` == `origin/master` == sha_a).
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            origin_repo.to_str().unwrap(),
+            local_repo.to_str().unwrap(),
+        ],
+    );
+    run_git(&local_repo, &["config", "user.name", "Local Bot"]);
+    run_git(&local_repo, &["config", "user.email", "local@example.com"]);
+
+    // Advance `origin/master` by two commits and `git fetch origin` WITHOUT fast-forwarding local `master`!
+    write_rel(
+        &origin_repo,
+        "pkg/fresher.py",
+        "def from_origin_master():\n    return 2\n",
+    );
+    run_git(&origin_repo, &["add", "."]);
+    run_git(&origin_repo, &["commit", "-m", "commit B on origin"]);
+    write_rel(
+        &origin_repo,
+        "pkg/fresher2.py",
+        "def from_origin_master_c():\n    return 3\n",
+    );
+    run_git(&origin_repo, &["add", "."]);
+    run_git(&origin_repo, &["commit", "-m", "commit C on origin"]);
+    let origin_sha_c = run_git(&origin_repo, &["rev-parse", "HEAD"]);
+    assert_ne!(sha_a, origin_sha_c);
+
+    run_git(&local_repo, &["fetch", "origin"]);
+    assert_eq!(
+        run_git(&local_repo, &["rev-parse", "refs/heads/master"]),
+        sha_a
+    );
+    assert_eq!(
+        run_git(&local_repo, &["rev-parse", "refs/remotes/origin/master"]),
+        origin_sha_c
+    );
+
+    let common_path = fs::canonicalize(local_repo.join(".git")).unwrap();
+    // 1. With `origin/HEAD` present, stale local `master` resolves to fresher `origin/master`.
+    assert_eq!(
+        intel_store::git::resolve_default_base_sha(&common_path, &local_repo).unwrap(),
+        origin_sha_c
+    );
+
+    // 2. Even WITHOUT `refs/remotes/origin/HEAD` and from a linked feature worktree branched off `origin/master`,
+    //    base resolution and `store.sync` still pick `origin_sha_c` (so `overlay_files == 0`!).
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&local_repo)
+        .args(["remote", "set-head", "origin", "-d"])
+        .output();
+    run_git(
+        &local_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/from-origin",
+            feat_wt.to_str().unwrap(),
+            "origin/master",
+        ],
+    );
+    let feat_scope = WorktreeScope::new(
+        common_path.to_string_lossy().into_owned(),
+        feat_wt.to_string_lossy(),
+    );
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    let synced = store.sync(&feat_scope, false).unwrap();
+    assert_eq!(
+        synced.base_sha.as_deref(),
+        Some(origin_sha_c.as_str()),
+        "stale local master strictly behind origin/master must resolve to origin/master"
+    );
+    assert_eq!(
+        store.index_state(&feat_scope).unwrap().overlay_files,
+        0,
+        "worktree at origin/master must have 0 overlay files after sync"
+    );
+
+    // 3. When local `master` is AHEAD of `origin/master` (or diverged), keep `local_sha`!
+    write_rel(
+        &local_repo,
+        "pkg/local_diverged.py",
+        "def local_only():\n    return 4\n",
+    );
+    run_git(&local_repo, &["add", "."]);
+    run_git(&local_repo, &["commit", "-m", "local diverged commit"]);
+    let diverged_local_sha = run_git(&local_repo, &["rev-parse", "refs/heads/master"]);
+    assert_eq!(
+        intel_store::git::resolve_default_base_sha(&common_path, &local_repo).unwrap(),
+        diverged_local_sha,
+        "diverged local master must keep local_sha"
+    );
+
+    run_git(&local_repo, &["merge", "--no-edit", "origin/master"]);
+    let ahead_local_sha = run_git(&local_repo, &["rev-parse", "refs/heads/master"]);
+    assert_eq!(
+        intel_store::git::resolve_default_base_sha(&common_path, &local_repo).unwrap(),
+        ahead_local_sha,
+        "local master ahead of origin/master must keep local_sha"
+    );
+}
+
+#[test]
+fn v31_shared_base_sync_reads_aira_config_from_base_sha_not_caller_worktree() {
+    let tmp = test_temp_dir();
+    let main_repo = tmp.path().join("main-repo");
+    let feat_wt = tmp.path().join("feat-wt");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&main_repo);
+
+    write_rel(
+        &main_repo,
+        "lib/core_fn.py",
+        "def shared_target():\n    return 42\n",
+    );
+    write_rel(
+        &main_repo,
+        "docs/guide.md",
+        "# Guide\n\n## Zebra\nShared base doc.\n",
+    );
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "main base without excludes"]);
+
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/custom-excludes",
+            feat_wt.to_str().unwrap(),
+        ],
+    );
+
+    let common = fs::canonicalize(main_repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let main_scope = WorktreeScope::new(common.clone(), main_repo.to_string_lossy());
+    let feat_scope = WorktreeScope::new(common, feat_wt.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+
+    store.sync(&main_scope, false).unwrap();
+    assert_eq!(
+        store
+            .find_symbols(&main_scope, "shared_target", 5)
+            .unwrap()
+            .len(),
+        1
+    );
+    let docs_before = store.search_docs(&main_scope, "Zebra", 5).unwrap();
+    assert!(docs_before.iter().any(|s| s.heading == "Zebra"));
+
+    // Feature worktree first writes an uncommitted `.aira/config` with `exclude_globs`, syncs,
+    // and then commits `.aira/config` on its branch and syncs again!
+    write_rel(
+        &feat_wt,
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "exclude_globs": ["lib/**", "docs/**"]
+  }
+}"#,
+    );
+    store.sync(&feat_scope, true).unwrap();
+    assert_eq!(
+        store
+            .find_symbols(&main_scope, "shared_target", 5)
+            .unwrap()
+            .len(),
+        1,
+        "uncommitted feature worktree exclude_globs must never purge shared base symbol rows"
+    );
+    assert_eq!(
+        store.search_docs(&main_scope, "Zebra", 5).unwrap(),
+        docs_before
+    );
+
+    run_git(&feat_wt, &["add", ".aira/config"]);
+    run_git(&feat_wt, &["commit", "-m", "branch-local excludes"]);
+
+    store.sync(&feat_scope, true).unwrap();
+
+    // Shared base rows on `main_scope` MUST remain 100% intact!
+    assert_eq!(
+        store
+            .find_symbols(&main_scope, "shared_target", 5)
+            .unwrap()
+            .len(),
+        1,
+        "feature worktree exclude_globs must never purge shared base symbol rows"
+    );
+    assert_eq!(
+        store.search_docs(&main_scope, "Zebra", 5).unwrap(),
+        docs_before,
+        "feature worktree exclude_globs must never purge shared base doc rows"
+    );
+}
+
+#[test]
+fn v31_edges_to_filters_cross_language_name_matches_and_import_disproved_calls() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    // Go target definitions: `pkgA.New`, `Server.Close`, and receiver method `tuiRuntime.run`.
+    write_rel(
+        &repo,
+        "internal/pkgA/a.go",
+        "package pkgA\n\nfunc New() int { return 1 }\n\ntype Server struct{}\nfunc (s *Server) Close() error { return nil }\n\ntype tuiRuntime struct{}\nfunc (r *tuiRuntime) run() {}\nfunc invokeMethod(rt *tuiRuntime) { rt.run() }\n",
+    );
+
+    // Go caller that imports stdlib `errors`/`time`/`os` + external `github.com/ext/pkgB`,
+    // calls `errors.New`, `time.Now`, `os.Remove`, `pkgB.New`, and unqualified `run()`!
+    write_rel(
+        &repo,
+        "cmd/app/unrelated.go",
+        "package main\n\nimport (\n\t\"errors\"\n\t\"os\"\n\t\"time\"\n\t\"github.com/ext/pkgB\"\n)\n\nfunc run() {}\n\nfunc doUnrelated() {\n\t_ = errors.New(\"boom\")\n\t_ = time.Now()\n\t_ = os.Remove(\"tmp\")\n\t_ = pkgB.New()\n\trun()\n}\n",
+    );
+
+    // Rust crate calling same-named `New()` / `Close()` and `use thiserror::Error`.
+    write_rel(
+        &repo,
+        "crates/tool/src/lib.rs",
+        "use thiserror::Error;\n\npub fn rust_caller() {\n    New();\n    let s = acquire();\n    s.Close();\n}\n",
+    );
+
+    run_git(&repo, &["add", "."]);
+    run_git(
+        &repo,
+        &[
+            "commit",
+            "-m",
+            "seed cross-lang and import-disproved fixtures",
+        ],
+    );
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // 1. Neither `errors.New`, `pkgB.New`, nor Rust `New()` may match `internal/pkgA/a.go::New`, `pkgA.New`, or `New`!
+    for q in ["internal/pkgA/a.go::New", "pkgA.New", "New"] {
+        let callers = store.edges_to(&scope, q).unwrap();
+        assert!(
+            callers.is_empty(),
+            "expected 0 callers for {q:?} (import-disproved + cross-language filtered), got: {callers:?}"
+        );
+    }
+
+    // 2. Cross-language Rust `s.Close()` must never match Go `Server.Close`!
+    for q in ["internal/pkgA/a.go::Server.Close", "Server.Close"] {
+        let callers = store.edges_to(&scope, q).unwrap();
+        assert!(
+            callers.is_empty(),
+            "Rust s.Close() must not match Go {q:?}: {callers:?}"
+        );
+    }
+
+    // 3. Unqualified Go `run()` must not match Go receiver method `tuiRuntime.run`, while `rt.run()` DOES match as `Name`!
+    let run_callers = store
+        .edges_to(&scope, "internal/pkgA/a.go::tuiRuntime.run")
+        .unwrap();
+    assert_eq!(run_callers.len(), 1, "got: {run_callers:?}");
+    assert_eq!(run_callers[0].src, "internal/pkgA/a.go::invokeMethod");
+    assert_eq!(run_callers[0].confidence, EdgeConfidence::Name);
+}
+
+#[test]
+fn v31_reexported_rust_assoc_fn_ts_esm_js_specifier_go_shadowed_method_and_env_parent_dir_work() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = test_temp_dir();
+    // Place the worktree under ancestor directories named `test.env` and `id_rsa_fix`
+    // to verify `is_denied_secret_path` only inspects relative components inside `wt_canon`!
+    let repo = tmp.path().join("test.env").join("id_rsa_fix").join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    // 1. Rust associated function on a crate-root re-exported type + stdlib `std::collections::HashMap::new`.
+    write_rel(
+        &repo,
+        "crates/intel-store/src/sqlite.rs",
+        "pub struct SqliteIndexStore;\nimpl SqliteIndexStore {\n    pub fn with_cache_dir() -> Self { Self }\n    pub fn new() -> Self { Self }\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/intel-store/src/lib.rs",
+        "pub mod sqlite;\npub use sqlite::SqliteIndexStore;\n",
+    );
+    write_rel(
+        &repo,
+        "crates/intel-server/src/backend.rs",
+        "use std::collections::HashMap;\nuse intel_store::SqliteIndexStore;\n\npub fn open_store() {\n    let _m = HashMap::new();\n    let _s = SqliteIndexStore::with_cache_dir();\n}\n",
+    );
+
+    // 2. TypeScript Node16/NodeNext `.js` import specifier targeting `.ts` definition.
+    write_rel(
+        &repo,
+        "web/src/helper.ts",
+        "export function runTsHelper(): number {\n    return 1;\n}\n",
+    );
+    write_rel(
+        &repo,
+        "web/src/app.ts",
+        "import { runTsHelper } from \"./helper.js\";\n\nexport function boot(): number {\n    return runTsHelper();\n}\n",
+    );
+
+    // 3. Python re-exported `Class.create()` (`from pkg import User; User.create()`).
+    write_rel(
+        &repo,
+        "pkg/models.py",
+        "class User:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+    );
+    write_rel(
+        &repo,
+        "app/service.py",
+        "from pkg import User\n\ndef make_user():\n    return User.create()\n",
+    );
+
+    // 4. Go shadowed variable calling receiver method (`import ".../internal/store"; func closeIt(store *store.Store) { store.Close() }`).
+    write_rel(
+        &repo,
+        "internal/store/store.go",
+        "package store\n\ntype Store struct{}\nfunc (s *Store) Close() error { return nil }\n",
+    );
+    write_rel(
+        &repo,
+        "cmd/cli/run.go",
+        "package main\n\nimport \"github.com/battlesnake/aira/internal/store\"\n\nfunc closeIt(store *store.Store) error {\n\treturn store.Close()\n}\n",
+    );
+
+    run_git(&repo, &["add", "."]);
+    run_git(
+        &repo,
+        &["commit", "-m", "re-export and ancestor-dir fixtures"],
+    );
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // Rust `SqliteIndexStore::with_cache_dir()` via `use intel_store::SqliteIndexStore` is preserved!
+    let with_cache_callers = store
+        .edges_to(
+            &scope,
+            "crates/intel-store/src/sqlite.rs::SqliteIndexStore::with_cache_dir",
+        )
+        .unwrap();
+    assert!(
+        with_cache_callers
+            .iter()
+            .any(|e| e.src == "crates/intel-server/src/backend.rs::open_store"),
+        "re-exported Type::assoc_fn() caller must not be dropped: {with_cache_callers:?}"
+    );
+
+    // Rust `std::collections::HashMap::new()` is still disproved for `SqliteIndexStore::new`!
+    let store_new_callers = store
+        .edges_to(
+            &scope,
+            "crates/intel-store/src/sqlite.rs::SqliteIndexStore::new",
+        )
+        .unwrap();
+    assert!(
+        store_new_callers.is_empty(),
+        "std::collections::HashMap::new() must be disproved: {store_new_callers:?}"
+    );
+
+    // TypeScript `./helper.js` resolves `web/src/helper.ts::runTsHelper` as `EdgeConfidence::Ast`!
+    let ts_callers = store
+        .edges_to(&scope, "web/src/helper.ts::runTsHelper")
+        .unwrap();
+    let ts_call = ts_callers
+        .iter()
+        .find(|e| e.src == "web/src/app.ts::boot")
+        .expect("TS ./helper.js caller found");
+    assert_eq!(ts_call.confidence, EdgeConfidence::Ast);
+
+    // Python re-exported `User.create()` is preserved as `Name`!
+    let py_callers = store
+        .edges_to(&scope, "pkg/models.py::User.create")
+        .unwrap();
+    assert!(
+        py_callers
+            .iter()
+            .any(|e| e.src == "app/service.py::make_user"),
+        "Python re-exported User.create() caller must be preserved: {py_callers:?}"
+    );
+
+    // Go shadowed `store.Close()` is preserved as `Name`!
+    let go_close_callers = store
+        .edges_to(&scope, "internal/store/store.go::Store.Close")
+        .unwrap();
+    assert_eq!(go_close_callers.len(), 1, "got: {go_close_callers:?}");
+    assert_eq!(go_close_callers[0].src, "cmd/cli/run.go::closeIt");
+    assert_eq!(go_close_callers[0].confidence, EdgeConfidence::Name);
+
+    // Ancestor dirs `test.env` and `id_rsa_fix` above `wt_canon` must NOT block valid worktree files
+    // in either `read_worktree_lines` or live overlay!
+    assert!(store
+        .read_worktree_lines(&scope, "web/src/app.ts", 1, 4)
+        .is_ok());
+    write_rel(
+        &repo,
+        "web/src/dirty.ts",
+        "export function dirtyOk(): number { return 7; }\n",
+    );
+    write_rel(&repo, "config/prod.env", "DB_PASS=supersecret12345\n");
+    symlink(
+        repo.join("config/prod.env"),
+        repo.join("web/src/env_alias.ts"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store.find_symbols(&scope, "dirtyOk", 5).unwrap().len(),
+        1,
+        "overlay must index dirty files even when worktree sits under test.env/id_rsa_fix"
+    );
+    assert!(
+        store
+            .read_worktree_lines(&scope, "web/src/env_alias.ts", 1, 1)
+            .is_err(),
+        "in-worktree symlink to config/prod.env must still be denied"
+    );
+}
+
+#[test]
+fn v31_concurrent_v2_migration_waits_cleanly_and_stale_building_status_reports_syncing_false() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+    write_rel(&repo, "src/app.py", "def target():\n    return 1\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "v2 migration repo"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+
+    // Build initial DB, then downgrade it in-place to a v2 schema (`user_version = 2`,
+    // `edges` table WITHOUT `dst_name`) containing 2,000 edges to exercise backfill lock duration.
+    let probe_store = SqliteIndexStore::with_cache_dir(&cache);
+    let db_path = probe_store.db_path_for_scope(&scope);
+    drop(probe_store);
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files (path TEXT PRIMARY KEY, blob_sha TEXT NOT NULL, language TEXT NOT NULL, kind TEXT NOT NULL, line_count INTEGER NOT NULL, indexed_at INTEGER NOT NULL);
+             CREATE TABLE symbols (id TEXT PRIMARY KEY, name TEXT NOT NULL, qualified_name TEXT NOT NULL, kind TEXT NOT NULL, language TEXT NOT NULL, file TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT, parent_symbol TEXT, is_test INTEGER NOT NULL, blob_sha TEXT);
+             CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, file TEXT NOT NULL, line INTEGER NOT NULL, confidence TEXT NOT NULL, meta_json TEXT);
+             INSERT INTO meta (key, value) VALUES ('status', 'ready'), ('complete', '1');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('base_sha', ?1)",
+            rusqlite::params![base_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols VALUES ('src/app.py::target', 'target', 'target', 'function', 'python', 'src/app.py', 1, 2, 'def target()', NULL, 0, 'b1')",
+            [],
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..2000 {
+            tx.execute(
+                "INSERT INTO edges (src, dst, kind, file, line, confidence, meta_json) VALUES (?1, 'obj.target', 'calls', 'src/caller.py', ?2, 'ast', NULL)",
+                rusqlite::params![format!("src/caller.py::fn_{i}"), i + 1],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+    }
+
+    // 1. Six concurrent threads opening separate `SqliteIndexStore` instances on the v2 DB
+    //    must all wait cleanly via `BEGIN IMMEDIATE` + `busy_timeout` with ZERO lock errors!
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let b = Arc::clone(&barrier);
+        let c = cache.clone();
+        let sc = scope.clone();
+        handles.push(thread::spawn(move || {
+            let s = SqliteIndexStore::with_cache_dir(&c);
+            b.wait();
+            let edges = s.edges_to(&sc, "src/app.py::target")?;
+            Ok::<usize, StoreError>(edges.len())
+        }));
+    }
+    for h in handles {
+        let count = h
+            .join()
+            .expect("thread join")
+            .expect("concurrent v2->v3 open_and_migrate");
+        assert_eq!(count, 2000);
+    }
+
+    // 2. Stale persisted `status = 'building'` row (left by a killed process) must NOT report `syncing = true`!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = 'building' WHERE key = 'status'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE meta SET value = '0' WHERE key = 'complete'", [])
+            .unwrap();
+    }
+    let fresh_store = SqliteIndexStore::with_cache_dir(&cache);
+    let stale_state = fresh_store.index_state(&scope).unwrap();
+    assert_eq!(stale_state.status, IndexStatus::Building);
+    assert!(!stale_state.complete);
+    assert!(
+        !stale_state.syncing,
+        "stale persisted status='building' with no active sync must report syncing=false"
+    );
+}

@@ -493,7 +493,7 @@ func runMsgPoll(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if err != nil {
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	resp := core.MarkPeerText(dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req))
+	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
 	if !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -536,7 +536,6 @@ func renderMsgPollHuman(res domain.PollResult, stdout io.Writer) {
 	if res.HasMore {
 		header += " has_more=true"
 	}
-	_, _ = fmt.Fprintln(stdout, core.PeerTextNotice)
 	_, _ = fmt.Fprintln(stdout, header)
 	for _, m := range res.Inbox {
 		renderMsgLineHuman(m, stdout)
@@ -730,7 +729,7 @@ func runMsgLs(ctx context.Context, argv []string, renderJSON bool, stdin io.Read
 	if err != nil {
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	resp := core.MarkPeerText(dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req))
+	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
 	if renderJSON || !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -738,7 +737,6 @@ func runMsgLs(ctx context.Context, argv []string, renderJSON bool, stdin io.Read
 		Messages []domain.Message `json:"messages"`
 	}
 	if raw, err := responsePayload(resp); err == nil && json.Unmarshal(raw, &payload) == nil {
-		_, _ = fmt.Fprintln(stdout, core.PeerTextNotice)
 		if len(payload.Messages) == 0 {
 			_, _ = fmt.Fprintln(stdout, "(no messages)")
 			return 0
@@ -771,7 +769,7 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 	if err != nil {
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	resp := core.MarkPeerText(dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req))
+	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
 	if renderJSON || !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -779,7 +777,6 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 	if decErr != nil {
 		return render(resp, false, stdout, stderr)
 	}
-	_, _ = fmt.Fprintln(stdout, core.PeerTextNotice)
 	_, _ = fmt.Fprintf(stdout, "%s seq=%d state=%s kind=%s from=%s", m.ID, m.Seq, m.State, m.Kind, m.From)
 	if m.To != "" {
 		_, _ = fmt.Fprintf(stdout, " to=%s", m.To)
@@ -829,7 +826,7 @@ func runMsgClose(ctx context.Context, argv []string, scopeDir string, renderJSON
 	if err != nil {
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	resp := core.MarkPeerText(dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req))
+	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
 	if renderJSON || !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -864,7 +861,7 @@ func runMsgRedact(ctx context.Context, argv []string, scopeDir string, renderJSO
 	if err != nil {
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	resp := core.MarkPeerText(dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req))
+	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
 	if renderJSON || !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -981,7 +978,6 @@ func attachShowBoardMessages(ctx context.Context, dispatcher Dispatcher, respons
 						payload.Messages = []domain.Message{}
 					}
 					obj["message_items"] = payload.Messages
-					*response = core.MarkPeerText(*response)
 					changed = true
 				}
 			}

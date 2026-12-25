@@ -1758,18 +1758,24 @@ fn v3_security_secret_file_deny_symlink_escape_and_expanded_redaction() {
     assert!(!trick_json.contains("wJalrXUtnFEMI"));
 
     // 3. Expanded secret redaction catches AWS_SECRET_ACCESS_KEY, AKIA, ghp_, github_pat_, sk-, Bearer, and PEM headers!
+    let fake_akia = ["AKIA", "1234567890ABCDEF"].join("");
+    let fake_ghp = ["ghp", "1234567890abcdefghij"].join("_");
+    let fake_ghpat = ["github", "pat", "11ABCDEFG0123456789abcdef"].join("_");
+    let fake_oa = ["sk", "proj", "abcdef1234567890abcdef"].join("-");
     wt.write(
         "src/leak.py",
-        "\
+        &format!(
+            "\
 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-aws_id = 'AKIA1234567890ABCDEF'
-gh1 = 'ghp_1234567890abcdefghij'
-gh2 = 'github_pat_11ABCDEFG0123456789abcdef'
-oa = 'sk-proj-abcdef1234567890abcdef'
+aws_id = '{fake_akia}'
+gh1 = '{fake_ghp}'
+gh2 = '{fake_ghpat}'
+oa = '{fake_oa}'
 hdr = 'Bearer shortBearerTok123'
 pem = '''-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
-",
+"
+        ),
     );
     let leak_log = wt.write(
         "leak.log",
@@ -1790,10 +1796,10 @@ b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
     let raw_out = serde_json::to_string(&leak_resp).unwrap();
     for secret_sub in [
         "wJalrXUtnFEMI",
-        "AKIA1234567890ABCDEF",
-        "ghp_1234567890abcdefghij",
-        "github_pat_11ABCDEFG",
-        "sk-proj-abcdef1234567890abcdef",
+        fake_akia.as_str(),
+        fake_ghp.as_str(),
+        fake_ghpat.as_str(),
+        fake_oa.as_str(),
         "shortBearerTok123",
         "BEGIN OPENSSH PRIVATE KEY",
         "b3BlbnNzaC1rZXktdjE",
@@ -1832,4 +1838,554 @@ b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
         "truncated PEM redaction must preserve subsequent log line, got {:?}",
         pem_red.text
     );
+}
+
+#[test]
+fn v31_unknown_outcome_unevaluated_tail_preserves_end_prod_env_deny_and_go_race_timeout() {
+    use intel_proto::ResponseStatus;
+
+    let wt = TempWorktree::new("v31-log-fixes");
+    let wt_str = wt.path().to_string_lossy().into_owned();
+    wt.write("go.mod", "module example.com/demo\n\ngo 1.24\n");
+    wt.write(
+        "q/q_test.go",
+        &numbered_lines("// q test", 35, 19, "\tgo Inc()"),
+    );
+    wt.write("q/q.go", &numbered_lines("// q prod", 20, 6, "\tcounter++"));
+    let fake_stripe = ["sk", "live", "1234567890abcdef"].join("_");
+    wt.write(
+        "config/prod.env",
+        &format!("DB_PASS=superSecretProd123\nSTRIPE={fake_stripe}\nURL=postgres://user:pgSecret99@db.internal/app\n"),
+    );
+
+    // 1. Queued / running / cancelled jobs (`exit: None`, `terminated_by: None`) with 0 matched
+    //    clusters MUST return `ResponseStatus::Unevaluated` (`U_INTEL_UNEVALUATED`), NEVER `Ok`!
+    let detach_dir = wt.path().join("detach");
+    let running_out = wt.write("detach-logs/running.out", "building crate 1 of 12...\n");
+    let running_rec_dir = detach_dir.join("CONFINE-running-1");
+    fs::create_dir_all(&running_rec_dir).unwrap();
+    fs::write(
+        running_rec_dir.join("record.json"),
+        serde_json::json!({
+            "scope_id": "CONFINE-running-1",
+            "name": "running-job",
+            "started_at": "2026-12-25T18:00:00Z",
+            "phase": "running",
+            "stdout_path": running_out,
+            "stderr_path": ""
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let resolver = SystemJobLogResolver::with_detach_dir(detach_dir);
+    let running_resp = diagnose_with_options(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        &DiagnoseParams {
+            job_name: Some("running-job".to_string()),
+            ..Default::default()
+        },
+        &resolver,
+        DiagnoseOptions::default(),
+    )
+    .expect("diagnose running job");
+    assert_eq!(running_resp.status, ResponseStatus::Unevaluated);
+    assert_eq!(
+        running_resp.code.as_deref(),
+        Some(codes::U_INTEL_UNEVALUATED)
+    );
+    assert!(running_resp
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("job outcome unknown or still in progress"));
+
+    // Explicit `exit_code: Some(0)` with 0 failures still returns `ResponseStatus::Ok`!
+    let clean_pass_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(running_out.to_string_lossy().into_owned()),
+            exit_code: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("explicit exit_code=0");
+    assert_eq!(clean_pass_resp.status, ResponseStatus::Ok);
+    assert_eq!(clean_pass_resp.result.total_failures, 0);
+
+    // Gate directory with non-zero `.exit` companion and unparsed log -> `Unevaluated`!
+    let gate_dir = wt.path().join("gate-unparsed");
+    fs::create_dir_all(&gate_dir).unwrap();
+    fs::write(
+        gate_dir.join("drift.log"),
+        "step one ok\ncustom gate says NO: 3 rows drifted\n",
+    )
+    .unwrap();
+    fs::write(gate_dir.join("drift.exit"), "2\n").unwrap();
+    let gate_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(gate_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("gate dir nonzero exit");
+    assert_eq!(gate_resp.status, ResponseStatus::Unevaluated);
+    assert_eq!(gate_resp.code.as_deref(), Some(codes::U_INTEL_UNEVALUATED));
+
+    // 2. `unevaluated` tail excerpt strips `confine: waiting for ` queue lines AND truncates from
+    //    the FRONT under tight budgets so the final lines of the log are ALWAYS preserved!
+    let mut long_tail_lines = Vec::new();
+    for _ in 0..8 {
+        long_tail_lines.push(
+            "confine: waiting for memory admission on aira.slice: requested ~2048M".to_string(),
+        );
+    }
+    for i in 1..=35 {
+        long_tail_lines.push(format!(
+            "line-{i:02}: verbose custom tool progress output padding {}",
+            "x".repeat(70)
+        ));
+    }
+    long_tail_lines.push("FINAL_LINE_36: custom linker fatal symbol drift".to_string());
+    let tail_log = wt.write("long_unparsed.log", &long_tail_lines.join("\n"));
+    let tight_tail_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(tail_log.to_string_lossy().into_owned()),
+            exit_code: Some(7),
+            budget_tokens: Some(140),
+            ..Default::default()
+        },
+    )
+    .expect("tight unevaluated tail");
+    assert_eq!(tight_tail_resp.status, ResponseStatus::Unevaluated);
+    assert!(tight_tail_resp.truncated);
+    let joined_w = tight_tail_resp.result.warnings.join("\n");
+    assert!(
+        !joined_w.contains("waiting for memory admission"),
+        "queue notices must be stripped: {joined_w}"
+    );
+    assert!(
+        joined_w.contains("FINAL_LINE_36: custom linker fatal symbol drift"),
+        "tail excerpt must preserve the END of the log under tight budget: {joined_w}"
+    );
+
+    // 3. Plain `go test -race` (without `-v`): NO double-counting, NO invented `q/testing.go`,
+    //    and rerun command includes `-race`!
+    let plain_race_log = wt.write(
+        "plain_race.log",
+        &format!(
+            r#"==================
+WARNING: DATA RACE
+Write at 0x00c0000140a0 by goroutine 7:
+  example.com/demo/q.Inc()
+      {wt_str}/q/q.go:6 +0x38
+  example.com/demo/q.TestRacy.func1()
+      {wt_str}/q/q_test.go:19 +0x25
+
+Previous write at 0x00c0000140a0 by goroutine 6:
+  example.com/demo/q.Inc()
+      {wt_str}/q/q.go:6 +0x38
+  example.com/demo/q.TestRacy()
+      {wt_str}/q/q_test.go:20 +0x44
+==================
+--- FAIL: TestRacy (0.01s)
+    testing.go:1490: race detected during execution of test
+FAIL
+FAIL	example.com/demo/q	0.025s
+"#
+        ),
+    );
+    let race_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(plain_race_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("plain go test -race");
+    assert_eq!(
+        race_resp.result.total_failures, 1,
+        "plain go test -race must not double-count: {:?}",
+        race_resp.result.clusters
+    );
+    let rc0 = &race_resp.result.clusters[0];
+    assert_eq!(rc0.file.as_deref(), Some("q/q_test.go"));
+    assert_eq!(rc0.callee_file.as_deref(), Some("q/q.go"));
+    assert_eq!(rc0.rule_doc.as_deref(), Some("go:race"));
+    assert_eq!(
+        rc0.rerun_cmd.as_deref(),
+        Some("go test -race -run ^TestRacy$ ./q")
+    );
+
+    // 4. `=== NAME` context switch, `t.Log` before `t.Fatal`, and Go timeout `running tests:` rerun!
+    let timeout_and_name_log = wt.write(
+        "go_timeout_and_name.log",
+        &format!(
+            r#"=== RUN   TestLogThenFail
+=== PAUSE TestLogThenFail
+=== RUN   TestOtherPass
+--- PASS: TestOtherPass (0.00s)
+=== NAME  TestLogThenFail
+    q_test.go:10: setup: using temp dir
+    q_test.go:19: got 1, want 2
+--- FAIL: TestLogThenFail (0.01s)
+FAIL	example.com/demo/q	0.02s
+panic: test timed out after 2s
+	running tests:
+		TestSlow (2s)
+
+goroutine 7 [running]:
+testing.(*M).startAlarm.func1()
+	/usr/local/go/src/testing/testing.go:2373 +0x385
+
+goroutine 6 [chan receive]:
+example.com/demo/q.TestSlow(0xc00011c820)
+	{wt_str}/q/q_test.go:19 +0x45
+FAIL	example.com/demo/q	2.005s
+"#
+        ),
+    );
+    let tn_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(timeout_and_name_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("go timeout and === NAME");
+    assert_eq!(tn_resp.result.clusters.len(), 2);
+    let log_fail_c = tn_resp
+        .result
+        .clusters
+        .iter()
+        .find(|c| c.summary.contains("TestLogThenFail"))
+        .expect("TestLogThenFail cluster");
+    assert_eq!(log_fail_c.line, Some(19));
+    assert!(log_fail_c.summary.contains("got 1, want 2"));
+
+    let timeout_c = tn_resp
+        .result
+        .clusters
+        .iter()
+        .find(|c| c.summary.contains("timed out after 2s"))
+        .expect("TestSlow timeout cluster");
+    assert!(timeout_c.summary.contains("FAIL TestSlow:"));
+    assert_eq!(
+        timeout_c.rerun_cmd.as_deref(),
+        Some("go test -run ^TestSlow$ ./q")
+    );
+
+    // 5. `config/prod.env` (`*.env`) denied directly and never sliced when cited by a log!
+    let env_err = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some("config/prod.env".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(env_err.code(), codes::E_ARGUMENT_INVALID);
+
+    let cite_env_log = wt.write(
+        "cite_prod_env.log",
+        &format!("config/prod.env:1:1: E501 bad DB_PASS=superSecretProd123 {fake_stripe} postgres://user:pgSecret99@db.internal/app\n"),
+    );
+    let cite_env_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(cite_env_log.to_string_lossy().into_owned()),
+            include_slices: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("cite prod.env");
+    for c in &cite_env_resp.result.clusters {
+        assert!(c.test_slice.is_none() && c.callee_slice.is_none());
+    }
+    let cite_json = serde_json::to_string(&cite_env_resp).unwrap();
+    for secret in [
+        "superSecretProd123",
+        fake_stripe.as_str(),
+        "user:pgSecret99@",
+    ] {
+        assert!(
+            !cite_json.contains(secret),
+            "secret {secret:?} leaked in diagnose output: {cite_json}"
+        );
+    }
+}
+
+#[test]
+fn v31_review_redaction_never_ran_and_ancestor_secret_dir_regressions() {
+    use intel_proto::ResponseStatus;
+    // 1. P1-1: `redact_log_secrets` must NEVER corrupt Rust / Go / Python / TS code identifiers
+    //    or `"Bearer authentication."` / `"Bearer token-based auth"` prose!
+    for safe_sample in [
+        "let token = cancel_token;",
+        "AuthConfig { token: auth_token }",
+        "AuthConfig { token: supplied }",
+        "const AUTH_TOKEN = default_token;",
+        "cfg.Token = defaultToken\n",
+        "Auth{Token: authToken}",
+        "cfg.Password = defaultPassword\n",
+        "req.Token = cfg.authToken\n",
+        "def connect(password=default_password, auth_token=fallback_token):",
+        "password = supplied\n",
+        "token = incoming\n",
+        "return { token: accessToken }",
+        "this.apiKey = opts.clientSecret\n",
+        "const opts = { token: undefined }",
+        "This endpoint requires Bearer authentication.",
+        "Supports Bearer token-based auth",
+        "### Bearer Authentication",
+    ] {
+        let r = intel_log::redact_log_secrets(safe_sample);
+        assert!(
+            !r.redacted && r.text == safe_sample,
+            "false-positive log redaction corrupted {safe_sample:?} -> {:?}",
+            r.text
+        );
+    }
+    for (secret_input, leaked_needle) in [
+        ("token=mySecretToken999", "mySecretToken999"),
+        ("DB_PASS=supersecret12345", "supersecret12345"),
+        (
+            "token=eyJhbGciOiJIUzI1NiJ9.payload987654",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ),
+        ("Header: Bearer shortTok98765.", "shortTok98765"),
+        ("password: supersecretalpha\n", "supersecretalpha"),
+        ("password=\"MADE-UP-VALUE\"", "MADE-UP-VALUE"),
+    ] {
+        let r = intel_log::redact_log_secrets(secret_input);
+        assert!(
+            r.redacted && !r.text.contains(leaked_needle),
+            "expected secret in {secret_input:?} to be redacted, got {:?}",
+            r.text
+        );
+    }
+
+    // 2. P1-2: Bare `"never-ran"` (`confineTerminatedNeverRan`) and bare phase/state values
+    //    MUST return `ResponseStatus::Unevaluated` (`U_INTEL_UNEVALUATED`) with 0 clusters,
+    //    NEVER a fabricated `"killed: never-ran"` cluster!
+    let wt = TempWorktree::new("v31-review");
+    let empty_run_log = wt.write(
+        "never_ran.log",
+        "confine: waiting for memory admission (2048M requested)\n",
+    );
+    for unestablished in [
+        "never-ran",
+        "never-ran:E_CONFINE_BUSY",
+        "in-progress",
+        "in-progress:running",
+        "starting",
+        "admitting",
+        "running",
+        "queued",
+        "outcome-unknown",
+        "unevaluated",
+    ] {
+        let resp = handle_diagnose(
+            &StubStore,
+            &wt.scope(),
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(empty_run_log.to_string_lossy().into_owned()),
+                exit_code: None,
+                terminated_by: Some(unestablished.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("diagnose failed for terminated_by={unestablished}: {e:?}"));
+        assert_eq!(
+            resp.status,
+            ResponseStatus::Unevaluated,
+            "terminated_by={unestablished} must be Unevaluated, got {resp:?}"
+        );
+        assert_eq!(resp.code.as_deref(), Some(codes::U_INTEL_UNEVALUATED));
+        assert_eq!(
+            resp.result.total_failures, 0,
+            "terminated_by={unestablished} must NOT fabricate a killed cluster: {:?}",
+            resp.result.clusters
+        );
+        assert!(resp.result.clusters.is_empty());
+    }
+
+    // Also verify detach `record.json` carrying `status.terminated_by = "never-ran"` (Go's exact shape).
+    let detach_dir = wt.path().join("detach-never-ran");
+    let rec_dir = detach_dir.join("CONFINE-nr-1");
+    fs::create_dir_all(&rec_dir).unwrap();
+    fs::write(
+        rec_dir.join("record.json"),
+        serde_json::json!({
+            "scope_id": "CONFINE-nr-1",
+            "name": "never-ran-job",
+            "started_at": "2026-12-25T19:00:00Z",
+            "stdout_path": empty_run_log,
+            "stderr_path": "",
+            "status": { "terminated_by": "never-ran" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let resolver = SystemJobLogResolver::with_detach_dir(detach_dir);
+    let detach_nr = diagnose_with_options(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        &DiagnoseParams {
+            job_name: Some("never-ran-job".to_string()),
+            ..Default::default()
+        },
+        &resolver,
+        DiagnoseOptions::default(),
+    )
+    .expect("diagnose detach never-ran");
+    assert_eq!(detach_nr.status, ResponseStatus::Unevaluated);
+    assert_eq!(detach_nr.code.as_deref(), Some(codes::U_INTEL_UNEVALUATED));
+    assert_eq!(detach_nr.result.total_failures, 0);
+    assert!(detach_nr.result.clusters.is_empty());
+
+    // Real abnormal termination (`"oom"`) still produces `"killed: oom"`!
+    let oom_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(empty_run_log.to_string_lossy().into_owned()),
+            exit_code: Some(137),
+            terminated_by: Some("oom".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("diagnose oom");
+    assert_eq!(oom_resp.status, ResponseStatus::Ok);
+    assert_eq!(oom_resp.result.total_failures, 1);
+    assert!(oom_resp.result.clusters[0].summary.contains("killed: oom"));
+
+    // 3. P2-4: Worktree, external log, and gate directory under a `*.env` / `id_rsa*` ancestor
+    //    directory must diagnose and slice legitimate files cleanly while still blocking `.env` / `*.env`!
+    let outer = TempWorktree::new("v31-anc-outer");
+    let outer_canon = fs::canonicalize(outer.path()).expect("canonicalize outer");
+    let anc_root = outer_canon.join("test.env").join("id_rsa_fix");
+    let repo = anc_root.join("repo");
+    let gate_dir = anc_root.join("gate-logs");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("config")).unwrap();
+    fs::create_dir_all(&gate_dir).unwrap();
+
+    fs::write(
+        repo.join("src/app.py"),
+        "def connect(password=default_password):\n    token = password\n    raise ValueError('bad')\n",
+    )
+    .unwrap();
+    fs::write(repo.join("config/prod.env"), "DB_PASS=secret999\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../config/prod.env", repo.join("src/sneaky.py")).unwrap();
+
+    let in_wt_log = repo.join("in_wt.log");
+    fs::write(&in_wt_log, "src/app.py:3:1: E999 value failed\n").unwrap();
+    let ext_log = anc_root.join("ext.log");
+    fs::write(&ext_log, "src/app.py:3:1: E999 external value failed\n").unwrap();
+    fs::write(
+        gate_dir.join("lint.log"),
+        "src/app.py:3:1: E999 gate value failed\n",
+    )
+    .unwrap();
+    let ext_prod_env = anc_root.join("prod.env");
+    fs::write(&ext_prod_env, "DB_PASS=secret999\n").unwrap();
+
+    let anc_scope = WorktreeScope::new(
+        repo.join(".git").display().to_string(),
+        repo.display().to_string(),
+    );
+    for valid_log in [
+        "in_wt.log".to_string(),
+        in_wt_log.display().to_string(),
+        ext_log.display().to_string(),
+        gate_dir.display().to_string(),
+    ] {
+        let resp = handle_diagnose(
+            &StubStore,
+            &anc_scope,
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(valid_log.clone()),
+                include_slices: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!("diagnose failed under test.env ancestor for {valid_log}: {e:?}")
+        });
+        assert_eq!(resp.result.total_failures, 1);
+        let slice = resp.result.clusters[0]
+            .test_slice
+            .as_ref()
+            .expect("worktree slice under test.env ancestor must be attached");
+        assert!(
+            slice
+                .content
+                .contains("def connect(password=default_password):"),
+            "slice content was missing or falsely redacted: {slice:?}"
+        );
+    }
+
+    for denied_log in [
+        "config/prod.env".to_string(),
+        repo.join("config/prod.env").display().to_string(),
+        ext_prod_env.display().to_string(),
+    ] {
+        let err = handle_diagnose(
+            &StubStore,
+            &anc_scope,
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(denied_log.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), codes::E_ARGUMENT_INVALID);
+    }
+
+    #[cfg(unix)]
+    {
+        let sneaky_log = repo.join("sneaky_cite.log");
+        fs::write(&sneaky_log, "src/sneaky.py:1:1: E999 sneaky symlink\n").unwrap();
+        let sneaky_resp = handle_diagnose(
+            &StubStore,
+            &anc_scope,
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(sneaky_log.display().to_string()),
+                include_slices: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("diagnose citing symlink to prod.env");
+        assert!(
+            sneaky_resp.result.clusters[0].test_slice.is_none(),
+            "symlink to config/prod.env inside worktree must NEVER be sliced"
+        );
+    }
 }

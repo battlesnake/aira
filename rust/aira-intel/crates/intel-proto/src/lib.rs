@@ -36,7 +36,9 @@ pub use plugin::{
     EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput, LogParserPluginInput,
     LogParserPluginOutput, PluginLogFailure, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
-pub use redact::{contains_secret, redact_secrets, redact_secrets_str, RedactionResult};
+pub use redact::{
+    contains_secret, is_denied_secret_path, redact_secrets, redact_secrets_str, RedactionResult,
+};
 pub use rpc::{
     resolve_socket_path, resolve_socket_path_from, DoctorCheck, DoctorParams, DoctorResult,
     EmbedParams, EmbedResult, EmbedScope, HealthData, IndexData, IndexParams, IndexState,

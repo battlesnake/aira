@@ -8,22 +8,25 @@ use std::path::Path;
 use intel_proto::{
     edge_kind, estimate_tokens, CallerGroups, CommitRecord, EdgeConfidence, EdgeRecord,
     EdgesPluginInput, InspectBatchItem, InspectOperation, InspectParams, InspectResult,
-    IntelConfig, PluginMode, SourceSlice, SymbolRecord, TestCoverageItem, TestCoverageKind,
-    TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
+    IntelConfig, PluginMode, SourceSlice, SymbolKind, SymbolRecord, TestCoverageItem,
+    TestCoverageKind, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::plugin_runner::PluginRunner;
 use crate::util::{
-    classify_test_kind, extract_citation_id_sets, git_recent_commits, is_denied_secret_path,
-    is_test_path, load_aira_config, normalize_rel_path, package_group_key, read_redacted_slice,
-    require_complete_index, resolve_worktree_path,
+    classify_test_kind, compact_one_line_preview, extract_citation_id_sets, git_recent_commits,
+    is_denied_secret_path_in_worktree, is_test_path, load_aira_config, normalize_rel_path,
+    package_group_key, read_redacted_slice, redact_tool_secrets_str, require_complete_index,
+    resolve_worktree_path,
 };
 use crate::{ToolError, ToolOutcome};
 
 const MAX_TEST_CLOSURE_HOPS: u8 = 3;
 const MAX_RECENT_COMMITS: usize = 3;
 const DEFAULT_BATCH_BUDGET_TOKENS: u32 = 900;
+const MAX_OUTLINE_SIGNATURE_CHARS: usize = 160;
+const MAX_GO_TEST_PACKAGES: usize = 6;
 
 /// Execute `aira_inspect` using a fresh (ephemeral) `PluginRunner`.
 pub fn handle_inspect(
@@ -102,6 +105,7 @@ pub fn handle_inspect_with_runner(
                 params,
                 raw_target,
                 item_budget,
+                true,
             ) {
                 Ok((res, item_truncated, tokens_used)) => {
                     remaining_budget = remaining_budget.saturating_sub(tokens_used);
@@ -170,6 +174,7 @@ pub fn handle_inspect_with_runner(
         params,
         raw_target,
         budget_limit,
+        false,
     )?;
     data.target = params.target.clone();
     Ok(ToolOutcome::ok(data, truncated, index_state))
@@ -185,6 +190,7 @@ fn inspect_single_target(
     params: &InspectParams,
     raw_target: &str,
     budget_limit: u32,
+    is_batch: bool,
 ) -> Result<(InspectResult, bool, u32), ToolError> {
     // 2. Resolve target to file path and symbols.
     let ResolvedTarget {
@@ -263,11 +269,19 @@ fn inspect_single_target(
 
     // 4. For Outline operation, return compact symbol outline (+ optional slices) immediately.
     if matches!(params.operation, InspectOperation::Outline) {
+        if is_batch {
+            let _ = budget.try_consume(24);
+        }
         let mut out_symbols = Vec::new();
+        let mut slice_symbols = Vec::new();
         for sym in &selected_symbols {
-            let cost = estimate_symbol_tokens(sym);
+            let compacted = compact_outline_symbol(sym, resolved_path.as_deref(), is_batch);
+            let cost = estimate_outline_symbol_tokens(&compacted);
             if budget.try_consume(cost) {
-                out_symbols.push(sym.clone());
+                if include_slices {
+                    slice_symbols.push(redact_symbol_record(sym));
+                }
+                out_symbols.push(compacted);
             } else {
                 truncated = true;
                 break;
@@ -279,7 +293,7 @@ fn inspect_single_target(
             collect_symbol_slices(
                 store,
                 scope,
-                &out_symbols,
+                &slice_symbols,
                 &mut budget,
                 &mut slices,
                 &mut truncated,
@@ -303,9 +317,15 @@ fn inspect_single_target(
             ));
         }
 
+        let out_target = if is_batch {
+            String::new()
+        } else {
+            raw_target.to_string()
+        };
+
         return Ok((
             InspectResult {
-                target: raw_target.to_string(),
+                target: out_target,
                 operation: params.operation,
                 resolved_path,
                 symbols: out_symbols,
@@ -329,9 +349,11 @@ fn inspect_single_target(
     //    their source body exceeds `budget_tokens`, then slice bodies for `operation: "symbol"`.
     let mut out_symbols = Vec::new();
     for sym in &selected_symbols {
-        let cost = estimate_symbol_tokens(sym);
+        let mut clean_sym = redact_symbol_record(sym);
+        clean_sym.blob_sha = None;
+        let cost = estimate_symbol_tokens(&clean_sym);
         if budget.try_consume(cost) {
-            out_symbols.push(sym.clone());
+            out_symbols.push(clean_sym);
         } else {
             truncated = true;
             break;
@@ -449,8 +471,14 @@ fn inspect_single_target(
     let verifies_ids: Vec<String> = verifies_set.into_iter().collect();
 
     // 10. Suggested minimal local test command.
-    let test_command =
-        suggest_test_command(resolved_path.as_deref(), &selected_symbols, &full_tests);
+    let test_command = suggest_test_command(
+        resolved_path.as_deref(),
+        &selected_symbols,
+        &full_tests,
+        &full_callers.test,
+        full_callers.same_name_definitions,
+        &mut warnings,
+    );
 
     // 11. Last 3 commits touching target.
     let mut recent_commits =
@@ -525,13 +553,13 @@ fn resolve_target(
     raw_target: &str,
 ) -> Result<ResolvedTarget, ToolError> {
     let trimmed_target = raw_target.trim();
-    if is_denied_secret_path(Path::new(trimmed_target)) {
-        return Err(ToolError::InvalidArgument(format!(
-            "refusing to inspect sensitive secret/key file `{raw_target}`"
-        )));
-    }
+    let wt_canon = std::fs::canonicalize(worktree_dir).ok();
     if let Some((file_part, _)) = trimmed_target.split_once("::") {
-        if is_denied_secret_path(Path::new(file_part)) {
+        if is_denied_secret_path_in_worktree(
+            worktree_dir,
+            wt_canon.as_deref(),
+            Path::new(file_part),
+        ) {
             return Err(ToolError::InvalidArgument(format!(
                 "refusing to inspect sensitive secret/key file `{file_part}`"
             )));
@@ -546,6 +574,14 @@ fn resolve_target(
         {
             let _ = resolve_worktree_path(worktree_dir, file_part)?;
         }
+    } else if is_denied_secret_path_in_worktree(
+        worktree_dir,
+        wt_canon.as_deref(),
+        Path::new(trimmed_target),
+    ) {
+        return Err(ToolError::InvalidArgument(format!(
+            "refusing to inspect sensitive secret/key file `{raw_target}`"
+        )));
     }
 
     let norm = normalize_rel_path(worktree_dir, raw_target);
@@ -762,9 +798,12 @@ fn dedup_edges(edges: Vec<EdgeRecord>) -> Vec<EdgeRecord> {
             out.push(e);
         }
     }
+    // Preserve highest-confidence edges first (`Scip > Plugin > Ast > Name`), then file/line
+    // so real callers are never crowded out by alphabetical `Name` coincidences!
     out.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
+        edge_confidence_rank(b.confidence)
+            .cmp(&edge_confidence_rank(a.confidence))
+            .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.src.cmp(&b.src))
             .then_with(|| a.dst.cmp(&b.dst))
@@ -904,6 +943,34 @@ fn group_callers(
             )
         };
         groups.caller_note = Some(note);
+    }
+
+    let is_non_callable_symbol = !selected_symbols.is_empty()
+        && selected_symbols.iter().all(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Const
+                    | SymbolKind::Var
+                    | SymbolKind::TypeAlias
+                    | SymbolKind::Struct
+                    | SymbolKind::Enum
+                    | SymbolKind::Trait
+                    | SymbolKind::Interface
+            )
+        });
+    const NON_CALL_CAVEAT: &str = "call-graph edges index function/method call sites and imports only (constants, types, and function-value references require `git grep`)";
+    if edges.is_empty() {
+        groups.caller_note = Some(format!("0 call-graph edges found; {NON_CALL_CAVEAT}"));
+    } else if is_non_callable_symbol {
+        match groups.caller_note {
+            Some(ref mut existing) => {
+                existing.push_str("; ");
+                existing.push_str(NON_CALL_CAVEAT);
+            }
+            None => {
+                groups.caller_note = Some(NON_CALL_CAVEAT.to_string());
+            }
+        }
     }
 
     groups
@@ -1187,10 +1254,28 @@ fn collect_target_citations(
     (covers.into_iter().collect(), verifies.into_iter().collect())
 }
 
+fn format_go_pkg_spec(path: &str) -> Option<String> {
+    let norm = path.replace('\\', "/");
+    let parent = Path::new(&norm)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let trimmed = parent.trim_matches('/').trim_start_matches("./");
+    if trimmed.is_empty() || trimmed == "." {
+        Some(".".to_string())
+    } else {
+        Some(format!("./{trimmed}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn suggest_test_command(
     resolved_path: Option<&str>,
     symbols: &[SymbolRecord],
     tests: &[TestCoverageItem],
+    direct_test_edges: &[EdgeRecord],
+    same_name_definitions: usize,
+    warnings: &mut Vec<String>,
 ) -> Option<String> {
     let lang = symbols
         .first()
@@ -1266,23 +1351,70 @@ fn suggest_test_command(
             Some("cargo test".to_string())
         }
         "go" => {
-            let pkg_dir = test_files
-                .first()
-                .map(String::as_str)
-                .or(resolved_path)
-                .and_then(|p| Path::new(p).parent())
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let pkg_spec = if pkg_dir.is_empty() || pkg_dir == "." {
-                "./...".to_string()
-            } else {
-                format!("./{pkg_dir}")
-            };
-            if let Some(sym) = symbols.iter().find(|s| s.is_test) {
-                Some(format!("go test {pkg_spec} -run {}", sym.name))
-            } else {
-                Some(format!("go test {pkg_spec}"))
+            let mut ordered_pkgs: Vec<String> = Vec::new();
+            let mut seen_pkgs: HashSet<String> = HashSet::new();
+
+            // 1. Always put the defining package first so local unit tests are never skipped!
+            if let Some(def_pkg) = resolved_path.and_then(format_go_pkg_spec) {
+                let spec = if def_pkg == "." {
+                    "./...".to_string()
+                } else {
+                    def_pkg
+                };
+                if seen_pkgs.insert(spec.clone()) {
+                    ordered_pkgs.push(spec);
+                }
             }
+
+            // 2. Add distinct Go packages of resolved (`Scip | Plugin | Ast`) test callers,
+            //    falling back to `tests` closure only when no resolved edges exist AND the
+            //    target name is unique (`same_name_definitions <= 1`, never homonyms like `Remove`/`Close`).
+            let mut caller_pkgs: BTreeSet<String> = BTreeSet::new();
+            let mut has_resolved_test_edge = false;
+            for edge in direct_test_edges {
+                if edge.confidence != EdgeConfidence::Name {
+                    has_resolved_test_edge = true;
+                    if let Some(spec) = format_go_pkg_spec(&edge.file) {
+                        if spec != "." {
+                            caller_pkgs.insert(spec);
+                        }
+                    }
+                }
+            }
+            if !has_resolved_test_edge && same_name_definitions <= 1 {
+                for item in tests.iter().filter(|t| t.kind == TestCoverageKind::Test) {
+                    if let Some(spec) = format_go_pkg_spec(&item.path) {
+                        if spec != "." {
+                            caller_pkgs.insert(spec);
+                        }
+                    }
+                }
+            }
+
+            for pkg in caller_pkgs {
+                if !ordered_pkgs.iter().any(|p| p == "./...") && seen_pkgs.insert(pkg.clone()) {
+                    ordered_pkgs.push(pkg);
+                }
+            }
+
+            if ordered_pkgs.is_empty() {
+                ordered_pkgs.push("./...".to_string());
+            }
+
+            let total_pkgs = ordered_pkgs.len();
+            if total_pkgs > MAX_GO_TEST_PACKAGES {
+                ordered_pkgs.truncate(MAX_GO_TEST_PACKAGES);
+                warnings.push(format!(
+                    "test_command capped at {MAX_GO_TEST_PACKAGES} of {total_pkgs} Go packages"
+                ));
+            }
+
+            if ordered_pkgs.len() == 1 {
+                if let Some(sym) = symbols.iter().find(|s| s.is_test) {
+                    return Some(format!("go test {} -run {}", ordered_pkgs[0], sym.name));
+                }
+            }
+            Some(format!("go test {}", ordered_pkgs.join(" ")))
         }
         "javascript" | "typescript" | "js" | "ts" => {
             if !test_files.is_empty() {
@@ -1293,6 +1425,69 @@ fn suggest_test_command(
         }
         _ => None,
     }
+}
+
+fn redact_symbol_record(sym: &SymbolRecord) -> SymbolRecord {
+    let mut out = sym.clone();
+    if let Some(ref sig) = out.signature {
+        out.signature = Some(redact_tool_secrets_str(sig));
+    }
+    out
+}
+
+fn strip_redundant_file_prefix(raw: &str, header_file: &str) -> String {
+    if header_file.is_empty() {
+        return raw.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix(header_file) {
+        if let Some(stripped) = rest.strip_prefix("::") {
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn compact_outline_symbol(
+    sym: &SymbolRecord,
+    header_file: Option<&str>,
+    is_batch: bool,
+) -> SymbolRecord {
+    let mut out = redact_symbol_record(sym);
+    out.blob_sha = None;
+    if let Some(ref sig) = out.signature {
+        out.signature = Some(compact_one_line_preview(sig, MAX_OUTLINE_SIGNATURE_CHARS));
+    }
+    if let Some(hf) = header_file.filter(|f| *f == out.file) {
+        out.id = strip_redundant_file_prefix(&out.id, hf);
+        out.qualified_name = strip_redundant_file_prefix(&out.qualified_name, hf);
+        if let Some(ref parent) = out.parent_symbol {
+            let stripped = strip_redundant_file_prefix(parent, hf);
+            out.parent_symbol = (!stripped.is_empty()).then_some(stripped);
+        }
+        if is_batch {
+            out.file.clear();
+        }
+    }
+    out
+}
+
+fn estimate_outline_symbol_tokens(sym: &SymbolRecord) -> u32 {
+    // Includes serialized JSON field keys (`id`, `name`, `qualified_name`, `kind`, `language`,
+    // `file`, `start_line`, `end_line`, `is_test`) so batch `outline` honors `budget_tokens`.
+    let mut est = estimate_tokens(&sym.id)
+        + estimate_tokens(&sym.name)
+        + estimate_tokens(&sym.qualified_name)
+        + estimate_tokens(&sym.file)
+        + 28;
+    if let Some(ref sig) = sym.signature {
+        est += estimate_tokens(sig) + 4;
+    }
+    if let Some(ref parent) = sym.parent_symbol {
+        est += estimate_tokens(parent) + 4;
+    }
+    est
 }
 
 fn estimate_symbol_tokens(sym: &SymbolRecord) -> u32 {

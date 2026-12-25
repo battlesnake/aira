@@ -16,7 +16,7 @@ use crate::parsers::{
 };
 
 static GO_RUN_OR_CONT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^=== (?:RUN|CONT)\s+(\S+)\s*$").expect("valid go run/cont regex")
+    Regex::new(r"^=== (?:RUN|CONT|NAME)\s+(\S+)\s*$").expect("valid go run/cont/name regex")
 });
 
 static GO_PAUSE_RE: LazyLock<Regex> =
@@ -52,6 +52,10 @@ static GO_STACK_TEST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid go stack test fn regex")
 });
 
+static GO_TIMEOUT_RUNNING_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+(Test\S+)\s+\([^)]+\)\s*$").expect("valid go timeout running test regex")
+});
+
 static GO_BUILD_HDR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#\s+\[?([^\s\]]+)\]?").expect("valid go build hdr regex"));
 
@@ -71,6 +75,7 @@ struct TestCapture {
     lines: Vec<String>,
     assertion_loc: Option<(String, u32)>,
     assertion_msg: Option<String>,
+    saw_race_detected_notice: bool,
     stack_frames: Vec<(String, u32)>,
     race_summary: Option<String>,
     panic_msg: Option<String>,
@@ -81,6 +86,7 @@ struct OrphanRace {
     summary: String,
     frames: Vec<(String, u32)>,
     excerpt_lines: Vec<String>,
+    stack_tests: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +170,7 @@ fn has_go_test_runner_markers(content: &str) -> bool {
     content.contains("--- FAIL:")
         || content.contains("=== RUN")
         || content.contains("=== CONT")
+        || content.contains("=== NAME")
         || content.contains("WARNING: DATA RACE")
         || content.lines().any(|l| GO_PKG_FAIL_RE.is_match(l))
 }
@@ -463,9 +470,10 @@ fn parse_package_block(
         }
     }
 
-    // 2. Track per-test output lines, `=== CONT` / `=== PAUSE`, assertion locations, panics, and race stacks.
+    // 2. Track per-test output lines, `=== CONT` / `=== PAUSE` / `=== NAME`, assertion locations, panics, and race stacks.
     let mut captures: HashMap<String, TestCapture> = HashMap::new();
     let mut failed_order: Vec<String> = Vec::new();
+    let mut passed_tests: HashSet<String> = HashSet::new();
     let mut current_test: Option<String> = None;
     let mut post_fail_indent_only = false;
 
@@ -477,8 +485,12 @@ fn parse_package_block(
     let mut orphan_races: Vec<OrphanRace> = Vec::new();
 
     let mut in_panic = false;
+    let mut in_panic_running_tests = false;
     let mut panic_msg: Option<String> = None;
     let mut panic_frames: Vec<(String, u32)> = Vec::new();
+    let mut panic_raw_lines: Vec<String> = Vec::new();
+    let mut panic_running_tests: Vec<String> = Vec::new();
+    let mut panic_stack_tests: Vec<String> = Vec::new();
     let mut panic_owner: Option<String> = None;
 
     for line in lines {
@@ -503,8 +515,20 @@ fn parse_package_block(
         }
 
         if let Some(caps) = GO_PASS_OR_SKIP_TEST_RE.captures(line) {
-            let finished = &caps[1];
-            if current_test.as_deref() == Some(finished) {
+            let finished = caps[1].to_string();
+            passed_tests.insert(finished.clone());
+            if panic_owner.as_deref() == Some(finished.as_str()) {
+                // Passing test merely printed `"panic: ..."` as stdout noise; clear pending panic!
+                in_panic = false;
+                in_panic_running_tests = false;
+                panic_msg = None;
+                panic_frames.clear();
+                panic_raw_lines.clear();
+                panic_running_tests.clear();
+                panic_stack_tests.clear();
+                panic_owner = None;
+            }
+            if current_test.as_deref() == Some(finished.as_str()) {
                 current_test = None;
                 post_fail_indent_only = false;
             }
@@ -551,6 +575,7 @@ fn parse_package_block(
                         summary,
                         frames: race_frames.clone(),
                         excerpt_lines: race_raw_lines.clone(),
+                        stack_tests: race_stack_tests.clone(),
                     });
                 }
                 continue;
@@ -582,8 +607,13 @@ fn parse_package_block(
 
         if let Some(rest) = line.strip_prefix("panic: ") {
             in_panic = true;
+            in_panic_running_tests = false;
             panic_msg = Some(rest.trim().to_string());
             panic_frames.clear();
+            panic_raw_lines.clear();
+            panic_running_tests.clear();
+            panic_stack_tests.clear();
+            panic_raw_lines.push((*line).to_string());
             panic_owner = current_test.clone();
             if let Some(ref test_name) = panic_owner {
                 if let Some(cap) = captures.get_mut(test_name) {
@@ -596,12 +626,40 @@ fn parse_package_block(
 
         if in_panic {
             if line.starts_with("FAIL\t")
+                || GO_PKG_OK_RE.is_match(line)
                 || line.starts_with("exit status")
                 || GO_RUN_OR_CONT_RE.is_match(trimmed)
                 || GO_FAIL_TEST_RE.is_match(line)
+                || GO_PASS_OR_SKIP_TEST_RE.is_match(line)
             {
                 in_panic = false;
+                in_panic_running_tests = false;
+                if GO_PKG_OK_RE.is_match(line) || GO_PASS_OR_SKIP_TEST_RE.is_match(line) {
+                    panic_msg = None;
+                }
             } else {
+                panic_raw_lines.push((*line).to_string());
+                if trimmed == "running tests:" {
+                    in_panic_running_tests = true;
+                    continue;
+                }
+                if in_panic_running_tests {
+                    if let Some(caps) = GO_TIMEOUT_RUNNING_TEST_RE.captures(line) {
+                        let running_name = caps[1].to_string();
+                        if !panic_running_tests.contains(&running_name) {
+                            panic_running_tests.push(running_name);
+                        }
+                        continue;
+                    } else if trimmed.is_empty() || trimmed.starts_with("goroutine ") {
+                        in_panic_running_tests = false;
+                    }
+                }
+                if let Some(caps) = GO_STACK_TEST_FN_RE.captures(line) {
+                    let fn_name = caps[1].to_string();
+                    if !panic_stack_tests.contains(&fn_name) {
+                        panic_stack_tests.push(fn_name);
+                    }
+                }
                 if let Some(caps) = GO_STACK_FILE_RE.captures(line) {
                     if let Ok(line_no) = caps[2].parse::<u32>() {
                         let p = normalize_repo_path(&caps[1], worktree_dir);
@@ -649,12 +707,22 @@ fn parse_package_block(
                 cap.lines.push((*line).to_string());
                 if let Ok(line_no) = caps[2].parse::<u32>() {
                     let raw_file = &caps[1];
-                    let full_file = qualify_go_file(raw_file, rel_pkg, worktree_dir);
                     let msg = caps[3].trim().to_string();
-                    if cap.assertion_loc.is_none() {
-                        cap.assertion_loc = Some((full_file, line_no));
-                        if !msg.is_empty() {
+                    let is_stdlib_race_marker = raw_file == "testing.go"
+                        && msg.starts_with("race detected during execution of test");
+                    if is_stdlib_race_marker {
+                        cap.saw_race_detected_notice = true;
+                        if cap.assertion_msg.is_none() {
                             cap.assertion_msg = Some(msg);
+                        }
+                    } else if raw_file != "testing.go" {
+                        let full_file = qualify_go_file(raw_file, rel_pkg, worktree_dir);
+                        // Prefer the final non-empty `*_test.go:N:` failure line over earlier `t.Log` setup lines.
+                        if !msg.is_empty() || cap.assertion_loc.is_none() {
+                            cap.assertion_loc = Some((full_file, line_no));
+                            if !msg.is_empty() {
+                                cap.assertion_msg = Some(msg);
+                            }
                         }
                     }
                 }
@@ -668,20 +736,100 @@ fn parse_package_block(
         }
     }
 
-    // If a panic aborted the test binary before `--- FAIL:` could print, still emit the test failure.
+    // Reconcile non-verbose `go test -race` output where `WARNING: DATA RACE` appears
+    // BEFORE `--- FAIL: TestRacy` + `testing.go:N: race detected during execution of test`:
+    // attach the matching orphan race to `TestRacy` instead of double-counting!
+    let mut consumed_orphans: HashSet<usize> = HashSet::new();
+    for test_name in &failed_order {
+        let test_root = test_name.split('/').next().unwrap_or(test_name.as_str());
+        let needs_race = captures
+            .get(test_name)
+            .is_some_and(|c| c.race_summary.is_none());
+        if !needs_race {
+            continue;
+        }
+        let saw_race_notice = captures
+            .get(test_name)
+            .is_some_and(|c| c.saw_race_detected_notice);
+
+        let matched_idx = orphan_races
+            .iter()
+            .enumerate()
+            .find(|(idx, r)| {
+                !consumed_orphans.contains(idx) && r.stack_tests.iter().any(|t| t == test_root)
+            })
+            .or_else(|| {
+                if !saw_race_notice {
+                    return None;
+                }
+                orphan_races.iter().enumerate().find(|(idx, r)| {
+                    !consumed_orphans.contains(idx)
+                        && (r.stack_tests.is_empty()
+                            || r.stack_tests.iter().any(|t| t == test_root))
+                })
+            })
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = matched_idx {
+            consumed_orphans.insert(idx);
+            let orphan = &orphan_races[idx];
+            let cap = captures.entry(test_name.clone()).or_default();
+            cap.race_summary = Some(orphan.summary.clone());
+            cap.stack_frames.extend(orphan.frames.iter().cloned());
+            let mut combined_lines = orphan.excerpt_lines.clone();
+            combined_lines.append(&mut cap.lines);
+            cap.lines = combined_lines;
+        }
+    }
+    if !consumed_orphans.is_empty() {
+        orphan_races = orphan_races
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, r)| (!consumed_orphans.contains(&idx)).then_some(r))
+            .collect();
+    }
+
+    // If a panic (such as `panic: test timed out after 2s`) aborted the test binary before
+    // `--- FAIL:` could print, attribute it to `running tests:` (or stack `Test*`) when available!
+    let mut synthetic_panic_labels: HashSet<String> = HashSet::new();
     if let Some(pmsg) = panic_msg {
-        let test_name = panic_owner.or(current_test).unwrap_or_else(|| {
-            raw_pkg
-                .map(|p| format!("panic@{p}"))
-                .unwrap_or_else(|| "go_panic".to_string())
-        });
+        let resolved_panic_test = select_timeout_running_test(&panic_running_tests)
+            .or_else(|| panic_owner.filter(|t| !passed_tests.contains(t)))
+            .or_else(|| current_test.filter(|t| !passed_tests.contains(t)))
+            .or_else(|| {
+                panic_stack_tests
+                    .iter()
+                    .find(|t| !passed_tests.contains(*t))
+                    .cloned()
+            });
+
+        let test_name = match resolved_panic_test {
+            Some(real_test) => real_test,
+            None => {
+                let synth = raw_pkg
+                    .map(|p| format!("panic@{p}"))
+                    .unwrap_or_else(|| "go_panic".to_string());
+                synthetic_panic_labels.insert(synth.clone());
+                synth
+            }
+        };
+
         if !failed_order.contains(&test_name) {
             let cap = captures.entry(test_name.clone()).or_default();
             cap.panic_msg = Some(pmsg);
             cap.stack_frames.extend(panic_frames);
+            if cap.lines.is_empty() {
+                cap.lines.extend(panic_raw_lines);
+            }
             failed_order.push(test_name);
         } else if let Some(cap) = captures.get_mut(&test_name) {
+            if cap.panic_msg.is_none() {
+                cap.panic_msg = Some(pmsg);
+            }
             cap.stack_frames.extend(panic_frames);
+            if cap.lines.is_empty() {
+                cap.lines.extend(panic_raw_lines);
+            }
         }
     }
 
@@ -735,17 +883,22 @@ fn parse_package_block(
         };
 
         let summary = format!("FAIL {test_name}: {detail}");
-        let run_pattern = format_go_run_regex(test_name);
-        let race_flag = if cap.race_summary.is_some() {
+        let race_flag = if cap.race_summary.is_some() || cap.saw_race_detected_notice {
             "-race "
         } else {
             ""
         };
-        let rerun_cmd = format!(
-            "go test {race_flag}-run {} {}",
-            shell_quote_if_needed(&run_pattern),
-            shell_quote_if_needed(&pkg_arg)
-        );
+        let rerun_cmd = if synthetic_panic_labels.contains(test_name) {
+            // Never emit `-run '^panic@...'` for package-level panics without a `Test*` name (`[no tests to run]`)!
+            format!("go test {race_flag}{}", shell_quote_if_needed(&pkg_arg))
+        } else {
+            let run_pattern = format_go_run_regex(test_name);
+            format!(
+                "go test {race_flag}-run {} {}",
+                shell_quote_if_needed(&run_pattern),
+                shell_quote_if_needed(&pkg_arg)
+            )
+        };
         let rule_doc = cap.race_summary.as_ref().map(|_| "go:race".to_string());
         let fp = format!(
             "go_test:{}:{}:{}:{}",
@@ -821,6 +974,26 @@ fn resolve_race_attribution(
         // Stack explicitly names a different Test function and NOT `current_test`: leave unattributed.
         None
     }
+}
+
+/// Selects the most specific active test from Go's `running tests:` timeout dump
+/// (preferring `TestSlow/sub` when its parent `TestSlow` is also listed).
+fn select_timeout_running_test(running: &[String]) -> Option<String> {
+    if running.is_empty() {
+        return None;
+    }
+    if running.len() == 1 {
+        return Some(running[0].clone());
+    }
+    // If all entries share a root `TestFoo` (e.g. `TestSlow` and `TestSlow/sub`), pick the deepest subtest.
+    let first_root = running[0].split('/').next().unwrap_or(&running[0]);
+    if running
+        .iter()
+        .all(|t| t == first_root || t.starts_with(&format!("{first_root}/")))
+    {
+        return running.iter().max_by_key(|t| t.len()).cloned();
+    }
+    Some(running[0].clone())
 }
 
 fn format_go_run_regex(test_name: &str) -> String {

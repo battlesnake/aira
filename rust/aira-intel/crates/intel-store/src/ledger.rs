@@ -36,16 +36,32 @@ pub fn try_load_aira_config(
         return Ok((AiraConfigSubset::default(), [0u8; 32]));
     }
     let bytes = fs::read(&cfg_path)?;
+    parse_aira_config_bytes(&bytes, &cfg_path.display().to_string())
+}
+
+/// Loads `.aira/config` pinned to `<rev>:.aira/config` via `git show <rev>:.aira/config`,
+/// returning `Ok((default, [0; 32]))` when `.aira/config` is absent at `<rev>`.
+pub fn try_load_aira_config_at_rev(
+    worktree_dir: &Path,
+    rev: &str,
+) -> Result<(AiraConfigSubset, [u8; 32]), StoreError> {
+    let Some(bytes) = crate::git::show_file_at_rev(worktree_dir, rev, ".aira/config")? else {
+        return Ok((AiraConfigSubset::default(), [0u8; 32]));
+    };
+    parse_aira_config_bytes(&bytes, &format!("{rev}:.aira/config"))
+}
+
+pub fn parse_aira_config_bytes(
+    bytes: &[u8],
+    source_label: &str,
+) -> Result<(AiraConfigSubset, [u8; 32]), StoreError> {
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    hasher.update(bytes);
     let digest = hasher.finalize();
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&digest);
-    let mut raw_val = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
-        StoreError::Backend(format!(
-            "E_CONFIG_INVALID: invalid {}: {e}",
-            cfg_path.display()
-        ))
+    let mut raw_val = serde_json::from_slice::<Value>(bytes).map_err(|e| {
+        StoreError::Backend(format!("E_CONFIG_INVALID: invalid {source_label}: {e}"))
     })?;
     let mut cfg_embed_model: Option<String> = None;
     let mut cfg_llm_model: Option<String> = None;
@@ -68,10 +84,7 @@ pub fn try_load_aira_config(
         }
     }
     let mut cfg = serde_json::from_value::<AiraConfigSubset>(raw_val).map_err(|e| {
-        StoreError::Backend(format!(
-            "E_CONFIG_INVALID: invalid {}: {e}",
-            cfg_path.display()
-        ))
+        StoreError::Backend(format!("E_CONFIG_INVALID: invalid {source_label}: {e}"))
     })?;
     if let Some(ref mut intel) = cfg.intel {
         if cfg_embed_model.is_some() {
@@ -154,7 +167,8 @@ fn parse_entry_v1(
     let mut fields: BTreeMap<String, Value> = BTreeMap::new();
     let mut status = String::new();
 
-    for line in front.lines() {
+    let redacted_front = redact_secrets_str(front);
+    for line in redacted_front.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -185,7 +199,7 @@ fn parse_entry_v1(
         .map(|c| c.is_dead_status(&status))
         .unwrap_or_else(|| is_default_dead_status(&status));
 
-    let title = derive_entry_title(body);
+    let title = redact_secrets_str(&derive_entry_title(body));
     let body_excerpt = make_body_excerpt(body);
 
     Some(LedgerRecord {
@@ -206,7 +220,11 @@ fn parse_schema1_ticket(
     json_front: &str,
     body: &str,
 ) -> Option<LedgerRecord> {
-    let Value::Object(mut map) = serde_json::from_str::<Value>(json_front).ok()? else {
+    let redacted_json = redact_secrets_str(json_front);
+    let Value::Object(mut map) = serde_json::from_str::<Value>(&redacted_json)
+        .or_else(|_| serde_json::from_str::<Value>(json_front))
+        .ok()?
+    else {
         return None;
     };
     let id = map
@@ -215,8 +233,8 @@ fn parse_schema1_ticket(
         .unwrap_or_else(|| file_id.to_string());
     let title = map
         .remove("title")
-        .and_then(|v| v.as_str().map(ToString::to_string))
-        .unwrap_or_else(|| derive_entry_title(body));
+        .and_then(|v| v.as_str().map(redact_secrets_str))
+        .unwrap_or_else(|| redact_secrets_str(&derive_entry_title(body)));
     let status = map
         .remove("status")
         .and_then(|v| v.as_str().map(ToString::to_string))

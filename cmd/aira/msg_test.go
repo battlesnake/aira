@@ -896,8 +896,8 @@ func TestShowTicketBoardMessagesBadgeAndFlag(t *testing.T) {
 		if !ok || len(items) != 1 || items[0].ID != "MSG-5" {
 			t.Fatalf("message_items=%+v", m["message_items"])
 		}
-		if resp.Notice != core.PeerTextNotice {
-			t.Fatalf("notice=%q", resp.Notice)
+		if resp.Notice != "" {
+			t.Fatalf("unexpected notice=%q", resp.Notice)
 		}
 	})
 

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"aira/internal/gitcontext"
 )
 
 func shortSocketPath(t *testing.T) string {
@@ -264,6 +266,7 @@ func TestResolveRepoScopeForLinkedWorktree(t *testing.T) {
 	runGit := func(dir string, args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = gitcontext.ScrubbedEnvironment()
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
@@ -454,6 +457,7 @@ func TestClientCanonicalizesWirePathsFromSubdirectoryAndTildeWithoutCorruptingSy
 	runGit := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", repoRoot}, args...)...)
+		cmd.Env = gitcontext.ScrubbedEnvironment()
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
@@ -606,6 +610,7 @@ func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTa
 			{"-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "init"},
 		} {
 			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			cmd.Env = gitcontext.ScrubbedEnvironment()
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("git %v: %v: %s", args, err, out)
 			}

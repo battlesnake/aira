@@ -113,7 +113,20 @@ STOP_WORDS: frozenset[str] = frozenset(
         "after",
         "before",
         "between",
+        "merge",
+        "pull",
+        "request",
+        "branch",
     }
+)
+
+GITHUB_MERGE_PR_SUBJECT_RE = re.compile(
+    r"^Merge pull request #\d+\s+from\s+[^\s/]+/(.+)$",
+    re.IGNORECASE,
+)
+GIT_MERGE_BRANCH_SUBJECT_RE = re.compile(
+    r"^Merge (?:remote-tracking )?branch\s+['\"]?(?:origin/)?([^'\"]+)['\"]?(?:\s+into\s+\S+)?$",
+    re.IGNORECASE,
 )
 
 LEDGER_ID_RE = re.compile(r"\b([A-Z]{2,}-\d+)\b")
@@ -232,11 +245,35 @@ def _is_probable_test_path(path: str) -> bool:
     )
 
 
+def _normalize_commit_subject_and_body(title: str, body: str) -> tuple[str, str]:
+    """Skip GitHub `Merge pull request #N from owner/branch` boilerplate subjects,
+    promoting the actual PR title on the first non-empty body line to `title`."""
+    stripped_title = title.strip()
+    pr_match = GITHUB_MERGE_PR_SUBJECT_RE.match(stripped_title)
+    br_match = None if pr_match else GIT_MERGE_BRANCH_SUBJECT_RE.match(stripped_title)
+    if not pr_match and not br_match:
+        return stripped_title, body
+
+    branch_slug = (pr_match.group(1) if pr_match else br_match.group(1)).strip()
+    slug_words = re.sub(r"[/._-]+", " ", branch_slug).strip()
+
+    non_empty_lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if non_empty_lines:
+        real_pr_title = non_empty_lines[0]
+        rest_body = "\n".join(non_empty_lines[1:])
+        if slug_words:
+            rest_body = f"{rest_body}\n{slug_words}".strip()
+        return real_pr_title, rest_body
+
+    return slug_words or branch_slug, ""
+
+
 def _extract_grep_terms(title: str, body: str, max_terms: int = 6) -> list[str]:
+    effective_title, effective_body = _normalize_commit_subject_and_body(title, body)
     seen: set[str] = set()
     ranked: list[tuple[bool, bool, int, int, str]] = []
     idx = 0
-    for in_title, segment in ((True, title), (False, body)):
+    for in_title, segment in ((True, effective_title), (False, effective_body)):
         for raw in re.split(r"[^A-Za-z0-9_-]+", segment):
             tok = raw.strip("-_")
             if len(tok) < 3 or tok.isdigit():
