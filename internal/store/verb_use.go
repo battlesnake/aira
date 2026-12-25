@@ -49,12 +49,20 @@ func (db *DB) VerbUse(ctx context.Context, now time.Time, days int) (VerbUseRepo
 	if err != nil {
 		return report, translateDBError(err)
 	}
+	// One read transaction: the first-day line and the rows come from the same
+	// snapshot, so a count landing between the two reads cannot produce rows
+	// with no counting-since day.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return report, translateDBError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	var since sql.NullString
-	if err := conn.QueryRowContext(ctx, `SELECT MIN(day) FROM verb_use`).Scan(&since); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(day) FROM verb_use`).Scan(&since); err != nil {
 		return report, translateDBError(err)
 	}
 	report.CountingSince = since.String
-	rows, err := conn.QueryContext(ctx, `SELECT day, verb, face, harness, count FROM verb_use
+	rows, err := tx.QueryContext(ctx, `SELECT day, verb, face, harness, count FROM verb_use
 		WHERE day >= ? ORDER BY day DESC, verb, face, harness`,
 		now.UTC().AddDate(0, 0, 1-days).Format(verbUseDayFormat))
 	if err != nil {

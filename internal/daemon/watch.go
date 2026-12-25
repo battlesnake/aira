@@ -151,6 +151,11 @@ const (
 func (s *Server) waitWatchMinimum(connCtx context.Context, view *store.Store, from int64, verbs []string, target string, start time.Time, interval time.Duration) (core.Response, bool) {
 	remaining := time.Until(start.Add(interval))
 	if remaining <= 0 {
+		// The minimum already passed while reading. Run the test hook here too,
+		// so a slow read does not skip it; the caller checks stopping next.
+		if s.watchAfterWake != nil {
+			s.watchAfterWake()
+		}
 		return core.Response{}, false
 	}
 	timer := time.NewTimer(remaining)
