@@ -904,7 +904,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 
 const (
 	stateSchemaVersion   = 3
-	confineSchemaVersion = 2
+	confineSchemaVersion = 3
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -1642,6 +1642,12 @@ func confineSchemaDDL() []string {
             queued INTEGER NOT NULL,
             lost_observations INTEGER NOT NULL
         )`,
+		// AIRA-418. Counts only: no argument, path, ticket text or session id.
+		`CREATE TABLE IF NOT EXISTS verb_use (
+            day TEXT NOT NULL, verb TEXT NOT NULL, face TEXT NOT NULL,
+            harness TEXT NOT NULL, count INTEGER NOT NULL,
+            PRIMARY KEY (day, verb, face, harness)
+        ) WITHOUT ROWID`,
 	}
 }
 

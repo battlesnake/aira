@@ -81,14 +81,16 @@ func SliceFittedReserve(ceiling int64) int64 {
 // collide.
 const AitestParentSignaturePrefix = "aitest-parent\x00"
 
-// ResourceSignature is the exact effective launch argv joined without lossy
-// shell rendering. It is kept beside the estimator so launch faces share one
-// signature implementation.
+// ResourceSignature is the effective launch argv, redacted and joined without
+// lossy shell rendering. It is kept beside the estimator so launch faces share one
+// signature implementation. The peak history stores it for weeks, hence the
+// redaction (AIRA-418); two commands that differ only in a redacted value share
+// one history.
 func ResourceSignature(_, _, argv []string) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", errors.New("empty argv")
 	}
-	return strings.Join(argv, "\x00"), nil
+	return strings.Join(RedactArgv(argv), "\x00"), nil
 }
 
 // NormalizedResourceCommandKey computes the worktree- and flag-agnostic command

@@ -1,0 +1,4 @@
+---
+{"schema":1,"id":"AIRA-418","project":"aira","title":"Per-verb use counter, redact stored command lines, harness-neutral waiting text (WP-06 redact)","status":"in-review","kind":"feature","severity":"P2","assignee":null,"milestone":null,"labels":[],"hold":false,"relations":[]}
+---
+Three small changes from docs/plans/2026-12-24-*. (a) Addendum harness-neutrality item 3 and WP-10 row: daily counts of verb invocations keyed by verb, face (cli, mcp, hook, tui) and harness kind, stored by the daemon, read with one command; counts only. (b) WP-06 redaction item, finding security/argv-preview-unredacted: command lines are redacted with the existing redactor before they are persisted. (c) Addendum item 8: waiting guidance defaults to the detached form for a harness that does not notify. Other WP-06 items await owner decisions.

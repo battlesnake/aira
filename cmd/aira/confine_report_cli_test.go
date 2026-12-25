@@ -110,9 +110,11 @@ func TestRunConfineReportCommandSendsPytestWorkerSampleToDaemon(t *testing.T) {
 	server := daemon.NewServer(paths)
 	startCommandDaemon(t, server)
 
-	const signature = "/repo/one\x1ftests\x1f--aitest-workers=auto"
+	// AIRA-418: the subject is a pytest command line, so it is stored redacted.
+	const reported = "/repo/one\x1ftests\x1f--api-token=tok-3f9a1c77"
+	const signature = "/repo/one\x1ftests\x1f--api-token=<redacted>"
 	options := map[string]string{
-		"signature": signature, "peak-rss": "734003200", "oom": "true",
+		"signature": reported, "peak-rss": "734003200", "oom": "true",
 		"budget": "104857600", "budget-basis": "cap:aitest:env:set",
 	}
 	var stderr bytes.Buffer

@@ -85,6 +85,8 @@ func runDaemonCommand(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		return codes.ExitForCode(daemon.CodeUnavailable)
+	case "verb-use":
+		return runDaemonVerbUse(paths, args[1:], stdout, stderr)
 	case "stop":
 		// Refuse (and redirect to systemctl) ONLY when the managed service owns
 		// this invocation's state — same state directory, not merely is-enabled. A

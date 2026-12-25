@@ -1013,6 +1013,15 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		wrote = s.reply(conn, responseFrame(core.Response{OK: true, Code: "OK", Data: buildid.Current()}))
 		return
 	}
+	// AIRA-418. One-way: the sender has already hung up, so nothing is written.
+	if verb == verbUseRecord {
+		s.recordVerbUse(request.Request.Args)
+		return
+	}
+	if verb == VerbUseRead {
+		wrote = s.reply(conn, responseFrame(s.readVerbUse(request.Request.Args)))
+		return
+	}
 	if verb == "confine-report" {
 		if s.OnRequest != nil {
 			s.OnRequest(request.Scope, request.Request)

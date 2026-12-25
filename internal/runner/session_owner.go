@@ -39,6 +39,30 @@ var sessionHarnesses = []SessionHarness{
 // SessionHarnesses returns the harness session table in precedence order.
 func SessionHarnesses() []SessionHarness { return slices.Clone(sessionHarnesses) }
 
+// UnknownHarness is the harness kind of a process no table variable names.
+const UnknownHarness = "unknown"
+
+// IsSessionHarness reports whether name is a harness in the table.
+func IsSessionHarness(name string) bool {
+	return slices.ContainsFunc(sessionHarnesses, func(harness SessionHarness) bool { return harness.Name == name })
+}
+
+// SessionHarnessKindFromEnv names the harness this process runs under: the first
+// table row with a usable session variable, else UnknownHarness. It returns the
+// kind only, never the session id.
+//
+// covers: AIRA-418
+func SessionHarnessKindFromEnv() string {
+	for _, harness := range sessionHarnesses {
+		for _, variable := range harness.EnvVars {
+			if _, ok := FormatSessionIdentity(harness.Prefix, os.Getenv(variable)); ok {
+				return harness.Name
+			}
+		}
+	}
+	return UnknownHarness
+}
+
 // FormatSessionIdentity formats a harness session id as `<prefix><sanitized>`,
 // truncated to the identity bound and valid under ValidateConfineIdentity. A
 // value with nothing usable in it returns ok=false. A canonical Claude session

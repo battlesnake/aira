@@ -85,12 +85,13 @@ const (
 // output under the XDG state home, is rewritten atomically, and is the only
 // artifact that survives both the launching session and the supervisor.
 type ConfineDetachRecord struct {
-	Schema      int      `json:"schema"`
-	ScopeID     string   `json:"scope_id"`
-	Name        string   `json:"name"`
-	Owner       string   `json:"owner"`
-	Slice       string   `json:"slice,omitempty"`
-	CapBytes    int64    `json:"cap_bytes,omitempty"`
+	Schema   int    `json:"schema"`
+	ScopeID  string `json:"scope_id"`
+	Name     string `json:"name"`
+	Owner    string `json:"owner"`
+	Slice    string `json:"slice,omitempty"`
+	CapBytes int64  `json:"cap_bytes,omitempty"`
+	// Argv is a redacted display copy (RedactArgv); nothing launches from it.
 	Argv        []string `json:"argv,omitempty"`
 	Cwd         string   `json:"cwd,omitempty"`
 	DelegateRAM bool     `json:"delegate_ram,omitempty"`

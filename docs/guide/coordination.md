@@ -191,6 +191,12 @@ All telemetry stays strictly in your local SQLite database — zero analytics en
   aira insights ls
   aira insights show resource-budget
   ```
+- **Verb use (`aira daemon verb-use`):** the daemon counts each invoked verb per UTC day, by face (`cli`, `mcp`, `hook`, `tui`) and harness kind (`unknown` when no harness session variable is set). It stores counts only, never arguments, paths, ticket text or session ids.
+  ```sh
+  aira daemon verb-use                             # last 14 days, today included
+  aira daemon verb-use --days 30 --json
+  ```
+  An absent row means "not counted since `counting_since`", which is weaker than "never used". Not counted: anything run while the daemon is down or older than the counter, `aira daemon serve` and aira's own helper processes, a TUI's background refreshes and detail views (its actions and searches are), and MCP calls refused for invalid arguments. All `aira intel` subcommands and tools count as `intel`.
 
 ---
 

@@ -533,6 +533,7 @@ func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
 }
 
 func (s *mcpServer) executePreparedCall(ctx context.Context, call preparedMCPCall) mcpResponse {
+	countMCPVerbUse(call)
 	if call.intelHandler != nil {
 		resp, err := call.intelHandler(ctx, call.intelArgs, call.scopeDir)
 		if err != nil {
@@ -658,25 +659,7 @@ func (s *mcpServer) call(ctx context.Context, id any, raw json.RawMessage) mcpRe
 		if err := validateMsgMCPArguments(schema, params.Arguments); err != nil {
 			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
 		}
-		dispatchFn := func(reqCtx context.Context, req core.Request) core.Response {
-			if s.dispatch != nil {
-				return s.dispatch(reqCtx, req, "")
-			}
-			dispatcher, closeFn, err := s.provider(reqCtx, req)
-			if err != nil {
-				code := store.ErrorCode(err)
-				return core.Response{Code: code, Error: err.Error(), Exit: codes.ExitForCode(code)}
-			}
-			if closeFn != nil {
-				defer closeFn()
-			}
-			return dispatcher.Do(reqCtx, req)
-		}
-		resp, err := binding.msgHandler(ctx, params.Arguments, dispatchFn)
-		if err != nil {
-			return protocolResponse(id, -32602, err.Error(), stableArgumentData(err.Error()))
-		}
-		return toolResponse(id, resp)
+		return s.executePreparedCall(ctx, preparedMCPCall{id: id, respond: true, msgHandler: binding.msgHandler, msgArgs: params.Arguments})
 	}
 	request, scopeDir, err := decodeMCPRequest(binding, params.Arguments)
 	if err != nil {
