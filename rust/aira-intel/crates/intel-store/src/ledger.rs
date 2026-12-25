@@ -41,12 +41,46 @@ pub fn try_load_aira_config(
     let digest = hasher.finalize();
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&digest);
-    let cfg = serde_json::from_slice::<AiraConfigSubset>(&bytes).map_err(|e| {
+    let mut raw_val = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
         StoreError::Backend(format!(
             "E_CONFIG_INVALID: invalid {}: {e}",
             cfg_path.display()
         ))
     })?;
+    let mut cfg_embed_model: Option<String> = None;
+    let mut cfg_llm_model: Option<String> = None;
+    if let Some(gpu_obj) = raw_val
+        .get_mut("intel")
+        .and_then(|i| i.get_mut("gpu"))
+        .and_then(Value::as_object_mut)
+    {
+        if gpu_obj.get("embed_model").is_some_and(Value::is_string) {
+            cfg_embed_model = gpu_obj
+                .remove("embed_model")
+                .and_then(|v| v.as_str().map(str::trim).map(ToString::to_string))
+                .filter(|s| !s.is_empty());
+        }
+        if gpu_obj.get("llm_model").is_some_and(Value::is_string) {
+            cfg_llm_model = gpu_obj
+                .remove("llm_model")
+                .and_then(|v| v.as_str().map(str::trim).map(ToString::to_string))
+                .filter(|s| !s.is_empty());
+        }
+    }
+    let mut cfg = serde_json::from_value::<AiraConfigSubset>(raw_val).map_err(|e| {
+        StoreError::Backend(format!(
+            "E_CONFIG_INVALID: invalid {}: {e}",
+            cfg_path.display()
+        ))
+    })?;
+    if let Some(ref mut intel) = cfg.intel {
+        if cfg_embed_model.is_some() {
+            intel.gpu.embed_model = cfg_embed_model;
+        }
+        if cfg_llm_model.is_some() {
+            intel.gpu.llm_model = cfg_llm_model;
+        }
+    }
     Ok((cfg, hash))
 }
 

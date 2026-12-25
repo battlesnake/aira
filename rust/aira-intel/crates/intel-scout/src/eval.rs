@@ -2,14 +2,15 @@
 //! verifier first-pass & post-repair pass rates, p50/p95 latency, and mean output
 //! tokens, outputting both structured JSON and a Markdown summary report.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use intel_proto::{
-    CommitRecord, DocSection, EdgeRecord, IndexState, IntelConfig, LedgerRecord, ResponseStatus,
-    ScoutParams, SourceSlice, SymbolRecord,
+    redact_secrets, CommitRecord, DocSection, EdgeRecord, IndexState, IntelConfig, LedgerRecord,
+    ResponseStatus, ScoutParams, SourceSlice, SymbolRecord,
 };
 use intel_store::{IndexStore, RepoMapStats, StoreError, WorktreeScope};
 use intel_verify::{normalize_rel_path, DraftVerifier, MechanicalVerifier};
@@ -134,7 +135,7 @@ pub fn run_pr_eval_with_engine(
         let eval_store = PreCommitEvalStore::for_case(store, scope, case);
         let mut retrieval =
             engine.retrieve(&eval_store, scope, &question, case.scope.as_deref())?;
-        eval_store.scrub_retrieval_bundle(&mut retrieval);
+        eval_store.scrub_retrieval_bundle(scope, &mut retrieval);
         let brief = engine.scout_with_bundle(
             &eval_store,
             verifier,
@@ -419,13 +420,49 @@ fn render_markdown_report(summary: &PrEvalSummary, cases: &[PrEvalCaseResult]) -
 
 #[derive(Debug)]
 struct ParentGitSnapshot {
-    files_at_parent: HashSet<String>,
+    worktree_dir: PathBuf,
+    /// `norm_path -> parent_blob_sha` at `case.parent_sha`.
+    files_at_parent: HashMap<String, String>,
     commits_at_parent: Vec<CommitRecord>,
+    /// Lazy cache of `parent_blob_sha -> Option<utf8_text>` for files modified after `parent_sha`.
+    blob_cache: Mutex<HashMap<String, Option<String>>>,
+}
+
+impl ParentGitSnapshot {
+    fn blob_text(&self, blob_sha: &str) -> Option<String> {
+        if let Ok(guard) = self.blob_cache.lock() {
+            if let Some(cached) = guard.get(blob_sha) {
+                return cached.clone();
+            }
+        }
+        let loaded = Command::new("git")
+            .arg("-C")
+            .arg(&self.worktree_dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .args(["cat-file", "blob", blob_sha])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        if let Ok(mut guard) = self.blob_cache.lock() {
+            guard.insert(blob_sha.to_string(), loaded.clone());
+        }
+        loaded
+    }
+
+    fn file_text_at_parent(&self, path: &str) -> Option<String> {
+        let norm = normalize_rel_path(path);
+        let blob_sha = self.files_at_parent.get(&norm)?;
+        self.blob_text(blob_sha)
+    }
 }
 
 /// Read-only `IndexStore` wrapper excluding the target PR commit and any commits,
-/// doc sections, ledger entries, or symbols created after `case.parent_sha` so
-/// PR-replay evaluation measures honest pre-PR retrieval with zero answer leakage.
+/// doc sections, ledger entries, or symbols created after `case.parent_sha`
+/// (including additions inside pre-existing files!) so PR-replay evaluation measures
+/// honest pre-PR retrieval with zero answer leakage.
 struct PreCommitEvalStore<'a> {
     inner: &'a dyn IndexStore,
     case: &'a PrEvalCase,
@@ -468,7 +505,138 @@ impl<'a> PreCommitEvalStore<'a> {
             return true;
         };
         let norm = normalize_rel_path(path);
-        !norm.is_empty() && snap.files_at_parent.contains(&norm)
+        !norm.is_empty() && snap.files_at_parent.contains_key(&norm)
+    }
+
+    fn project_symbol_to_parent(&self, mut sym: SymbolRecord) -> Option<SymbolRecord> {
+        let Some(ref snap) = self.git_snapshot else {
+            return Some(sym);
+        };
+        let norm = normalize_rel_path(&sym.file);
+        let parent_blob = snap.files_at_parent.get(&norm)?;
+        if sym.blob_sha.as_deref() == Some(parent_blob.as_str()) {
+            return Some(sym);
+        }
+        let parent_text = snap.blob_text(parent_blob)?;
+        if let Some(ref p) = sym.parent_symbol {
+            let pt = p.trim();
+            if !pt.is_empty() && !text_contains_ident_token(&parent_text, pt) {
+                return None;
+            }
+        }
+        let parent_line = locate_symbol_line_in_text(&parent_text, &sym.name, sym.start_line)?;
+        let total_lines = (parent_text.lines().count() as u32).max(1);
+        let span = sym.end_line.saturating_sub(sym.start_line);
+        sym.start_line = parent_line;
+        sym.end_line = parent_line
+            .saturating_add(span)
+            .min(total_lines)
+            .max(parent_line);
+        sym.blob_sha = Some(parent_blob.clone());
+        Some(sym)
+    }
+
+    fn project_doc_section_to_parent(&self, mut sec: DocSection) -> Option<DocSection> {
+        let Some(ref snap) = self.git_snapshot else {
+            return Some(sec);
+        };
+        let norm = normalize_rel_path(&sec.path);
+        let parent_blob = snap.files_at_parent.get(&norm)?;
+        if sec.blob_sha.as_deref() == Some(parent_blob.as_str()) {
+            return Some(sec);
+        }
+        let parent_text = snap.blob_text(parent_blob)?;
+        let total_lines = parent_text.lines().count() as u32;
+        if total_lines == 0 {
+            return None;
+        }
+        if sec.level == 0 {
+            sec.start_line = 1;
+            sec.end_line = sec.end_line.min(total_lines).max(1);
+            sec.blob_sha = Some(parent_blob.clone());
+            return Some(sec);
+        }
+        let (h_start, h_end) = locate_markdown_heading_span(&parent_text, sec.level, &sec.heading)?;
+        sec.start_line = h_start;
+        sec.end_line = h_end.max(h_start);
+        sec.blob_sha = Some(parent_blob.clone());
+        Some(sec)
+    }
+
+    fn doc_section_matches_query_at_parent(
+        &self,
+        original_blob_sha: Option<&str>,
+        projected: &DocSection,
+        query: &str,
+    ) -> bool {
+        let Some(ref snap) = self.git_snapshot else {
+            return true;
+        };
+        let norm = normalize_rel_path(&projected.path);
+        let Some(parent_blob) = snap.files_at_parent.get(&norm) else {
+            return false;
+        };
+        // Fast path: file unchanged since `parent_sha`, so FTS5 hit at HEAD is authentic.
+        if original_blob_sha == Some(parent_blob.as_str()) {
+            return true;
+        }
+        let Some(parent_text) = snap.blob_text(parent_blob) else {
+            return false;
+        };
+        let tokens = split_eval_query_tokens(query);
+        if tokens.is_empty() {
+            return true;
+        }
+        let lines: Vec<&str> = parent_text.lines().collect();
+        if lines.is_empty() {
+            return false;
+        }
+        let start_idx = (projected.start_line.saturating_sub(1) as usize).min(lines.len() - 1);
+        let end_idx = (projected.end_line as usize).min(lines.len());
+        let slice_lower = lines[start_idx..end_idx].join("\n").to_ascii_lowercase();
+        let path_lower = norm.to_ascii_lowercase();
+        tokens
+            .iter()
+            .any(|tok| slice_lower.contains(tok.as_str()) || path_lower.contains(tok.as_str()))
+    }
+
+    fn ledger_existed_at_parent(&self, rec: &LedgerRecord) -> bool {
+        let Some(ref snap) = self.git_snapshot else {
+            return true;
+        };
+        let norm = normalize_rel_path(&rec.file);
+        let Some(parent_blob) = snap.files_at_parent.get(&norm) else {
+            return false;
+        };
+        let dedicated_name = format!("{}.md", rec.id);
+        if norm == dedicated_name || norm.ends_with(&format!("/{dedicated_name}")) {
+            return true;
+        }
+        let Some(parent_text) = snap.blob_text(parent_blob) else {
+            return false;
+        };
+        text_contains_ledger_id(&parent_text, &rec.id)
+    }
+
+    fn edge_existed_at_parent(&self, e: &EdgeRecord) -> bool {
+        let Some(ref snap) = self.git_snapshot else {
+            return true;
+        };
+        let norm = normalize_rel_path(&e.file);
+        let Some(parent_blob) = snap.files_at_parent.get(&norm) else {
+            return false;
+        };
+        let Some((_, src_qual)) = e.src.split_once("::") else {
+            return true;
+        };
+        let src_short = intel_store::trailing_ident_segment(src_qual);
+        if src_short.is_empty() {
+            return true;
+        }
+        let Some(parent_text) = snap.blob_text(parent_blob) else {
+            return false;
+        };
+        text_contains_ident_token(&parent_text, src_short)
     }
 
     fn is_excluded_commit(&self, c: &CommitRecord) -> bool {
@@ -506,25 +674,31 @@ impl<'a> PreCommitEvalStore<'a> {
         false
     }
 
-    fn scrub_retrieval_bundle(&self, bundle: &mut RetrievalBundle) {
+    fn scrub_retrieval_bundle(&self, scope: &WorktreeScope, bundle: &mut RetrievalBundle) {
         bundle.commits.retain(|c| !self.is_excluded_commit(c));
-        bundle
-            .symbols
-            .retain(|s| self.path_existed_at_parent(&s.file));
-        bundle.docs.retain(|d| self.path_existed_at_parent(&d.path));
+        bundle.symbols = std::mem::take(&mut bundle.symbols)
+            .into_iter()
+            .filter_map(|s| self.project_symbol_to_parent(s))
+            .collect();
+        bundle.docs = std::mem::take(&mut bundle.docs)
+            .into_iter()
+            .filter_map(|d| self.project_doc_section_to_parent(d))
+            .collect();
         bundle
             .ledger_entries
-            .retain(|l| self.path_existed_at_parent(&l.file));
-        bundle
-            .edges
-            .retain(|e| self.path_existed_at_parent(&e.file));
-        bundle
-            .slices
-            .retain(|s| self.path_existed_at_parent(&s.path));
+            .retain(|l| self.ledger_existed_at_parent(l));
+        bundle.edges.retain(|e| self.edge_existed_at_parent(e));
+        bundle.slices = std::mem::take(&mut bundle.slices)
+            .into_iter()
+            .filter_map(|s| {
+                self.read_worktree_lines(scope, &s.path, s.start_line, s.end_line)
+                    .ok()
+            })
+            .collect();
         bundle
             .test_targets
             .retain(|t| self.path_existed_at_parent(t));
-        bundle.candidates.retain(|cand| {
+        bundle.candidates.retain_mut(|cand| {
             if (cand.source_kind == "commit" || cand.key.starts_with("commit:"))
                 && self.is_excluded_commit_key(&cand.key, &cand.title)
             {
@@ -532,6 +706,47 @@ impl<'a> PreCommitEvalStore<'a> {
             }
             if !cand.path.is_empty() && !self.path_existed_at_parent(&cand.path) {
                 return false;
+            }
+            if self.git_snapshot.is_some() {
+                if let Some(lid) = cand.key.strip_prefix("ledger:") {
+                    return self
+                        .ledger_entry(scope, lid.trim())
+                        .ok()
+                        .flatten()
+                        .is_some();
+                }
+                if let Some(rest) = cand.key.strip_prefix("doc:") {
+                    if !cand.path.is_empty() {
+                        let slug_opt = rest.rsplit_once(':').map(|(_, slug)| slug);
+                        let secs = self.doc_sections(scope, &cand.path).unwrap_or_default();
+                        let matched = secs.into_iter().find(|s| {
+                            slug_opt.is_some_and(|sl| s.slug == sl) || s.heading == cand.title
+                        });
+                        if let Some(sec) = matched {
+                            cand.start_line = sec.start_line;
+                            cand.end_line = sec.end_line;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                if let Some(rest) = cand.key.strip_prefix("sym:") {
+                    if !cand.path.is_empty() {
+                        let syms = self.symbols_in_file(scope, &cand.path).unwrap_or_default();
+                        let matched = syms.into_iter().find(|s| {
+                            rest == s.id
+                                || rest.ends_with(&format!(":{}", s.id))
+                                || s.qualified_name == cand.title
+                                || s.name == cand.title
+                        });
+                        if let Some(sym) = matched {
+                            cand.start_line = sym.start_line;
+                            cand.end_line = sym.end_line;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
             }
             true
         });
@@ -551,7 +766,12 @@ impl IndexStore for PreCommitEvalStore<'_> {
         if !self.path_existed_at_parent(path) {
             return Ok(Vec::new());
         }
-        self.inner.symbols_in_file(scope, path)
+        Ok(self
+            .inner
+            .symbols_in_file(scope, path)?
+            .into_iter()
+            .filter_map(|s| self.project_symbol_to_parent(s))
+            .collect())
     }
 
     fn find_symbols(
@@ -561,7 +781,7 @@ impl IndexStore for PreCommitEvalStore<'_> {
         limit: usize,
     ) -> Result<Vec<SymbolRecord>, StoreError> {
         let fetch = if self.git_snapshot.is_some() {
-            limit.saturating_mul(2).max(limit)
+            limit.saturating_mul(3).max(limit)
         } else {
             limit
         };
@@ -569,7 +789,7 @@ impl IndexStore for PreCommitEvalStore<'_> {
             .inner
             .find_symbols(scope, query, fetch)?
             .into_iter()
-            .filter(|s| self.path_existed_at_parent(&s.file))
+            .filter_map(|s| self.project_symbol_to_parent(s))
             .collect();
         syms.truncate(limit);
         Ok(syms)
@@ -580,7 +800,7 @@ impl IndexStore for PreCommitEvalStore<'_> {
             .inner
             .edges_from(scope, src)?
             .into_iter()
-            .filter(|e| self.path_existed_at_parent(&e.file))
+            .filter(|e| self.edge_existed_at_parent(e))
             .collect())
     }
 
@@ -589,7 +809,7 @@ impl IndexStore for PreCommitEvalStore<'_> {
             .inner
             .edges_to(scope, dst)?
             .into_iter()
-            .filter(|e| self.path_existed_at_parent(&e.file))
+            .filter(|e| self.edge_existed_at_parent(e))
             .collect())
     }
 
@@ -601,7 +821,12 @@ impl IndexStore for PreCommitEvalStore<'_> {
         if !self.path_existed_at_parent(path) {
             return Ok(Vec::new());
         }
-        self.inner.doc_sections(scope, path)
+        Ok(self
+            .inner
+            .doc_sections(scope, path)?
+            .into_iter()
+            .filter_map(|d| self.project_doc_section_to_parent(d))
+            .collect())
     }
 
     fn search_docs(
@@ -611,7 +836,7 @@ impl IndexStore for PreCommitEvalStore<'_> {
         limit: usize,
     ) -> Result<Vec<DocSection>, StoreError> {
         let fetch = if self.git_snapshot.is_some() {
-            limit.saturating_mul(2).max(limit)
+            limit.saturating_mul(3).max(limit)
         } else {
             limit
         };
@@ -619,7 +844,16 @@ impl IndexStore for PreCommitEvalStore<'_> {
             .inner
             .search_docs(scope, query, fetch)?
             .into_iter()
-            .filter(|d| self.path_existed_at_parent(&d.path))
+            .filter_map(|d| {
+                let orig_blob = d.blob_sha.clone();
+                let projected = self.project_doc_section_to_parent(d)?;
+                if self.doc_section_matches_query_at_parent(orig_blob.as_deref(), &projected, query)
+                {
+                    Some(projected)
+                } else {
+                    None
+                }
+            })
             .collect();
         docs.truncate(limit);
         Ok(docs)
@@ -631,7 +865,7 @@ impl IndexStore for PreCommitEvalStore<'_> {
         id: &str,
     ) -> Result<Option<LedgerRecord>, StoreError> {
         match self.inner.ledger_entry(scope, id)? {
-            Some(rec) if self.path_existed_at_parent(&rec.file) => Ok(Some(rec)),
+            Some(rec) if self.ledger_existed_at_parent(&rec) => Ok(Some(rec)),
             _ => Ok(None),
         }
     }
@@ -681,6 +915,36 @@ impl IndexStore for PreCommitEvalStore<'_> {
         if !self.path_existed_at_parent(path) {
             return Err(StoreError::NotFound(path.to_string()));
         }
+        if let Some(ref snap) = self.git_snapshot {
+            if start_line == 0 || end_line < start_line {
+                return Err(StoreError::NotFound(format!(
+                    "invalid line span {start_line}..={end_line} for {path}"
+                )));
+            }
+            let norm = normalize_rel_path(path);
+            let text = snap
+                .file_text_at_parent(&norm)
+                .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
+            let lines: Vec<&str> = text.lines().collect();
+            let total = lines.len() as u32;
+            if total == 0 || start_line > total {
+                return Err(StoreError::NotFound(format!(
+                    "line {start_line} out of range (1..={total}) for {norm}"
+                )));
+            }
+            let clamped_end = end_line.min(total);
+            let slice_raw = lines[(start_line - 1) as usize..clamped_end as usize].join("\n");
+            let res = redact_secrets(&slice_raw);
+            return Ok(SourceSlice {
+                path: norm,
+                start_line,
+                end_line: clamped_end,
+                content: res.text,
+                symbol: None,
+                truncated: clamped_end < end_line,
+                redacted: res.redacted,
+            });
+        }
         self.inner
             .read_worktree_lines(scope, path, start_line, end_line)
     }
@@ -717,6 +981,222 @@ impl IndexStore for PreCommitEvalStore<'_> {
     ) -> Result<usize, StoreError> {
         self.inner.count_same_name_definitions(scope, short_name)
     }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn split_eval_query_tokens(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in query.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() < 2 {
+            continue;
+        }
+        // Push both the full lowercase word and any camelCase sub-tokens (`>= 3` chars).
+        let full = raw.to_ascii_lowercase();
+        if full.len() >= 3 && !out.contains(&full) {
+            out.push(full);
+        }
+        let mut cur = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            if i > 0
+                && ch.is_ascii_uppercase()
+                && (chars[i - 1].is_ascii_lowercase()
+                    || (i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase()))
+            {
+                if cur.len() >= 3 {
+                    let sub = cur.to_ascii_lowercase();
+                    if !out.contains(&sub) {
+                        out.push(sub);
+                    }
+                }
+                cur.clear();
+            }
+            cur.push(ch);
+        }
+        if cur.len() >= 3 {
+            let sub = cur.to_ascii_lowercase();
+            if !out.contains(&sub) {
+                out.push(sub);
+            }
+        }
+    }
+    out
+}
+
+fn text_contains_ident_token(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim();
+    if n.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = n.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].find(n) {
+        let start = pos + rel;
+        let end = start + n_bytes.len();
+        let before_ok = start == 0 || !is_ident_byte(h_bytes[start - 1]);
+        let after_ok = end >= h_bytes.len() || !is_ident_byte(h_bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = start + 1;
+        while pos < h_bytes.len() && !haystack.is_char_boundary(pos) {
+            pos += 1;
+        }
+    }
+    false
+}
+
+fn is_ledger_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn text_contains_ledger_id(haystack: &str, ledger_id: &str) -> bool {
+    let n = ledger_id.trim();
+    if n.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = n.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].find(n) {
+        let start = pos + rel;
+        let end = start + n_bytes.len();
+        let before_ok = start == 0 || !is_ledger_token_byte(h_bytes[start - 1]);
+        let after_ok = end >= h_bytes.len() || !is_ledger_token_byte(h_bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = start + 1;
+        while pos < h_bytes.len() && !haystack.is_char_boundary(pos) {
+            pos += 1;
+        }
+    }
+    false
+}
+
+fn locate_symbol_line_in_text(text: &str, sym_name: &str, approx_line: u32) -> Option<u32> {
+    let mut best_def: Option<(u32, u32)> = None;
+    let mut best_any: Option<(u32, u32)> = None;
+    for (idx, line) in text.lines().enumerate() {
+        if !text_contains_ident_token(line, sym_name) {
+            continue;
+        }
+        let ln = (idx as u32) + 1;
+        let dist = ln.abs_diff(approx_line.max(1));
+        let trimmed = line.trim_start();
+        let looks_like_def = [
+            "fn ",
+            "pub fn ",
+            "pub(crate) fn ",
+            "async fn ",
+            "pub async fn ",
+            "func ",
+            "def ",
+            "async def ",
+            "class ",
+            "struct ",
+            "pub struct ",
+            "enum ",
+            "pub enum ",
+            "trait ",
+            "pub trait ",
+            "type ",
+            "interface ",
+            "const ",
+            "pub const ",
+            "var ",
+            "let ",
+            "export ",
+        ]
+        .iter()
+        .any(|kw| trimmed.starts_with(kw) || trimmed.contains(&format!(" {kw}")));
+
+        if looks_like_def && best_def.is_none_or(|(_, d)| dist < d) {
+            best_def = Some((ln, dist));
+        }
+        if best_any.is_none_or(|(_, d)| dist < d) {
+            best_any = Some((ln, dist));
+        }
+    }
+    best_def.or(best_any).map(|(ln, _)| ln)
+}
+
+fn locate_markdown_heading_span(
+    text: &str,
+    target_level: u8,
+    target_heading: &str,
+) -> Option<(u32, u32)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len() as u32;
+    if total_lines == 0 {
+        return None;
+    }
+
+    let mut headings: Vec<(u8, String, u32)> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed_start = raw_line.trim_start_matches(' ');
+        let leading_spaces = raw_line.len() - trimmed_start.len();
+        if leading_spaces <= 3 {
+            if let Some((fchar, flen)) = fence {
+                let run = trimmed_start.chars().take_while(|&c| c == fchar).count();
+                if run >= flen && trimmed_start[run..].trim().is_empty() {
+                    fence = None;
+                    continue;
+                }
+            } else {
+                let tick_run = trimmed_start.chars().take_while(|&c| c == '`').count();
+                let tilde_run = trimmed_start.chars().take_while(|&c| c == '~').count();
+                if tick_run >= 3 {
+                    fence = Some(('`', tick_run));
+                    continue;
+                } else if tilde_run >= 3 {
+                    fence = Some(('~', tilde_run));
+                    continue;
+                }
+            }
+        }
+        if fence.is_some() || leading_spaces > 3 {
+            continue;
+        }
+        let hashes = trimmed_start.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let after = &trimmed_start[hashes..];
+            if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+                let mut clean = after.trim();
+                if let Some(without_trail) = clean
+                    .trim_end_matches('#')
+                    .strip_suffix(' ')
+                    .map(str::trim_end)
+                {
+                    clean = without_trail;
+                } else if clean.chars().all(|c| c == '#') {
+                    clean = "";
+                }
+                if !clean.is_empty() {
+                    headings.push((hashes as u8, clean.to_string(), (idx as u32) + 1));
+                }
+            }
+        }
+    }
+
+    let wanted = target_heading.trim();
+    let pos = headings
+        .iter()
+        .position(|(lvl, h, _)| *lvl == target_level && h == wanted)
+        .or_else(|| headings.iter().position(|(_, h, _)| h == wanted))?;
+    let (h_lvl, _, h_start) = headings[pos];
+    let h_end = headings[pos + 1..]
+        .iter()
+        .find(|(next_lvl, _, _)| *next_lvl <= h_lvl)
+        .map(|(_, _, next_start)| next_start.saturating_sub(1))
+        .unwrap_or(total_lines)
+        .max(h_start);
+    Some((h_start, h_end))
 }
 
 fn is_hex_prefix(s: &str) -> bool {
@@ -774,19 +1254,34 @@ fn load_parent_git_snapshot(worktree_dir: &Path, parent_sha: &str) -> Option<Par
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .args(["ls-tree", "-r", "--name-only", "-z", rev])
+        .args(["ls-tree", "-r", "-z", rev])
         .output()
         .ok()?;
     if !tree_out.status.success() {
         return None;
     }
-    let files_at_parent: HashSet<String> = tree_out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| normalize_rel_path(&String::from_utf8_lossy(s)))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut files_at_parent: HashMap<String, String> = HashMap::new();
+    for entry in tree_out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        // Format: `<mode> <type> <blob_sha>\t<path>`
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab_pos]);
+        let raw_path = String::from_utf8_lossy(&entry[tab_pos + 1..]);
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next().unwrap_or("");
+        let kind = parts.next().unwrap_or("");
+        let blob_sha = parts.next().unwrap_or("");
+        if kind == "blob" && !blob_sha.is_empty() {
+            let norm = normalize_rel_path(&raw_path);
+            if !norm.is_empty() {
+                files_at_parent.insert(norm, blob_sha.to_string());
+            }
+        }
+    }
 
     let log_out = Command::new("git")
         .arg("-C")
@@ -835,8 +1330,10 @@ fn load_parent_git_snapshot(worktree_dir: &Path, parent_sha: &str) -> Option<Par
     }
 
     Some(ParentGitSnapshot {
+        worktree_dir: worktree_dir.to_path_buf(),
         files_at_parent,
         commits_at_parent,
+        blob_cache: Mutex::new(HashMap::new()),
     })
 }
 
@@ -1039,5 +1536,386 @@ mod tests {
             res.retrieved_files
         );
         assert_eq!(res.file_recall.recall_at_20, 0.0);
+    }
+
+    #[test]
+    fn pr_eval_blocks_post_parent_symbols_docs_and_ledgers_inside_existing_files() {
+        use intel_store::{IndexWriter, SqliteIndexStore};
+        use std::collections::BTreeMap;
+        use std::fs;
+
+        struct MultiLedgerOverlayStore {
+            sqlite: SqliteIndexStore,
+            extra_ledgers: HashMap<String, LedgerRecord>,
+        }
+
+        impl IndexStore for MultiLedgerOverlayStore {
+            fn index_state(&self, scope: &WorktreeScope) -> Result<IndexState, StoreError> {
+                self.sqlite.index_state(scope)
+            }
+            fn symbols_in_file(
+                &self,
+                scope: &WorktreeScope,
+                path: &str,
+            ) -> Result<Vec<SymbolRecord>, StoreError> {
+                self.sqlite.symbols_in_file(scope, path)
+            }
+            fn find_symbols(
+                &self,
+                scope: &WorktreeScope,
+                query: &str,
+                limit: usize,
+            ) -> Result<Vec<SymbolRecord>, StoreError> {
+                self.sqlite.find_symbols(scope, query, limit)
+            }
+            fn edges_from(
+                &self,
+                scope: &WorktreeScope,
+                src: &str,
+            ) -> Result<Vec<EdgeRecord>, StoreError> {
+                self.sqlite.edges_from(scope, src)
+            }
+            fn edges_to(
+                &self,
+                scope: &WorktreeScope,
+                dst: &str,
+            ) -> Result<Vec<EdgeRecord>, StoreError> {
+                self.sqlite.edges_to(scope, dst)
+            }
+            fn doc_sections(
+                &self,
+                scope: &WorktreeScope,
+                path: &str,
+            ) -> Result<Vec<DocSection>, StoreError> {
+                self.sqlite.doc_sections(scope, path)
+            }
+            fn search_docs(
+                &self,
+                scope: &WorktreeScope,
+                query: &str,
+                limit: usize,
+            ) -> Result<Vec<DocSection>, StoreError> {
+                self.sqlite.search_docs(scope, query, limit)
+            }
+            fn ledger_entry(
+                &self,
+                scope: &WorktreeScope,
+                id: &str,
+            ) -> Result<Option<LedgerRecord>, StoreError> {
+                if let Some(rec) = self.extra_ledgers.get(id) {
+                    return Ok(Some(rec.clone()));
+                }
+                self.sqlite.ledger_entry(scope, id)
+            }
+            fn recent_commits(
+                &self,
+                scope: &WorktreeScope,
+                path: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<CommitRecord>, StoreError> {
+                self.sqlite.recent_commits(scope, path, limit)
+            }
+            fn read_worktree_lines(
+                &self,
+                scope: &WorktreeScope,
+                path: &str,
+                start_line: u32,
+                end_line: u32,
+            ) -> Result<SourceSlice, StoreError> {
+                self.sqlite
+                    .read_worktree_lines(scope, path, start_line, end_line)
+            }
+            fn find_files(
+                &self,
+                scope: &WorktreeScope,
+                query: &str,
+                limit: usize,
+            ) -> Result<Vec<String>, StoreError> {
+                self.sqlite.find_files(scope, query, limit)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "aira-intel-eval-in-file-leak-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "eval@aira.local"]);
+        git(&["config", "user.name", "Eval Test"]);
+
+        // Commit 1 (`parent_sha`): create pre-existing `pkg/client.go`, `CLAUDE.md`, and `docs/ledger/verification.md`.
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::create_dir_all(repo.join("docs/ledger")).unwrap();
+        fs::write(
+            repo.join("pkg/client.go"),
+            "package pkg\n\nfunc LegacyDial() int {\n\treturn 1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("CLAUDE.md"),
+            "# Guide\n\nPreExistingOperationalRule details.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("docs/ledger/verification.md"),
+            "# Verification Ledger\n\n| VR-100 | active | Baseline check |\n",
+        )
+        .unwrap();
+        // Seed `00_bootstrap.txt` so Commit 1's `commit.files.first()` in `git log --name-only`
+        // is `00_bootstrap.txt` rather than `CLAUDE.md`.
+        fs::write(repo.join("00_bootstrap.txt"), "bootstrap\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "chore: baseline parent commit"]);
+        let parent_sha = git(&["rev-parse", "HEAD"]);
+
+        // Commit 2 (`pr_sha` at HEAD): modify ALL THREE pre-existing files in place!
+        // - Prepend 25 comment lines in `pkg/client.go` (shifting `LegacyDial` down!) AND add `CanonicalizePath`.
+        // - Append `## LeakFreeSection` to `CLAUDE.md`.
+        // - Append `VR-251` to `docs/ledger/verification.md`.
+        let mut shifted_go = String::from("package pkg\n");
+        for i in 1..=25 {
+            shifted_go.push_str(&format!("// header shift line {i}\n"));
+        }
+        shifted_go.push_str(
+            "\nfunc LegacyDial() int {\n\treturn 1\n}\n\nfunc CanonicalizePath() string {\n\treturn \"/\"\n}\n",
+        );
+        fs::write(repo.join("pkg/client.go"), shifted_go).unwrap();
+        fs::write(
+            repo.join("CLAUDE.md"),
+            "# Guide\n\nPreExistingOperationalRule details.\n\n## LeakFreeSection\n\nZebraQuantumPayload details.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("docs/ledger/verification.md"),
+            "# Verification Ledger\n\n| VR-100 | active | Baseline check |\n| VR-251 | active | Post-parent leaked rule |\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "feat: add CanonicalizePath and VR-251"]);
+        let pr_sha = git(&["rev-parse", "HEAD"]);
+
+        let common = fs::canonicalize(repo.join(".git"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let scope = WorktreeScope::new(common, repo.to_string_lossy());
+        let mut sqlite = SqliteIndexStore::with_cache_dir(&cache);
+        sqlite.sync(&scope, false).expect("sync at HEAD");
+
+        // Confirm HEAD store genuinely contains the post-parent symbol and doc section
+        // (including enclosing `# Guide` + `## LeakFreeSection` in `CLAUDE.md`).
+        assert_eq!(
+            sqlite
+                .find_symbols(&scope, "CanonicalizePath", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        let head_doc_hits = sqlite
+            .search_docs(&scope, "ZebraQuantumPayload", 5)
+            .unwrap();
+        assert!(
+            head_doc_hits.iter().any(|d| d.path == "CLAUDE.md"),
+            "expected CLAUDE.md in HEAD search_docs, got {head_doc_hits:?}"
+        );
+
+        let mut extra_ledgers = HashMap::new();
+        extra_ledgers.insert(
+            "VR-100".to_string(),
+            LedgerRecord {
+                id: "VR-100".to_string(),
+                class: Some("verification".to_string()),
+                status: "active".to_string(),
+                is_dead: false,
+                title: "Baseline check".to_string(),
+                file: "docs/ledger/verification.md".to_string(),
+                fields: BTreeMap::new(),
+                body_excerpt: Some("VR-100 Baseline check".to_string()),
+            },
+        );
+        extra_ledgers.insert(
+            "VR-251".to_string(),
+            LedgerRecord {
+                id: "VR-251".to_string(),
+                class: Some("verification".to_string()),
+                status: "active".to_string(),
+                is_dead: false,
+                title: "Post-parent leaked rule".to_string(),
+                file: "docs/ledger/verification.md".to_string(),
+                fields: BTreeMap::new(),
+                body_excerpt: Some("VR-251 Post-parent leaked rule".to_string()),
+            },
+        );
+        let store = MultiLedgerOverlayStore {
+            sqlite,
+            extra_ledgers,
+        };
+
+        // Also seed `InMemoryVectorIndex` with HEAD vector items for the post-parent additions
+        // inside those pre-existing files (`sym:*`, `doc:*`, `ledger:*`).
+        let vindex = Arc::new(InMemoryVectorIndex::new_f16());
+        vindex.upsert_f32(
+            VectorItem {
+                id: "sym:pkg/client.go::CanonicalizePath".to_string(),
+                path: "pkg/client.go".to_string(),
+                start_line: 32,
+                end_line: 34,
+                kind: "symbol".to_string(),
+                preview: "func CanonicalizePath() string".to_string(),
+            },
+            &[1.0, 0.0],
+        );
+        vindex.upsert_f32(
+            VectorItem {
+                id: "doc:CLAUDE.md:leakfreesection".to_string(),
+                path: "CLAUDE.md".to_string(),
+                start_line: 5,
+                end_line: 7,
+                kind: "doc".to_string(),
+                preview: "LeakFreeSection ZebraQuantumPayload".to_string(),
+            },
+            &[1.0, 0.0],
+        );
+        vindex.upsert_f32(
+            VectorItem {
+                id: "ledger:VR-251".to_string(),
+                path: "docs/ledger/verification.md".to_string(),
+                start_line: 4,
+                end_line: 4,
+                kind: "ledger".to_string(),
+                preview: "VR-251 Post-parent leaked rule".to_string(),
+            },
+            &[1.0, 0.0],
+        );
+
+        let cfg = IntelConfig::default();
+        let engine = LocalScoutEngine::new(cfg.clone())
+            .unwrap()
+            .with_embedding_provider(Arc::new(ZeroEmbedder))
+            .with_vector_index(vindex);
+        let verifier = MechanicalVerifier::new(cfg);
+
+        // Case 1 (No false-pass leakage): querying ONLY post-parent identifiers/sections/ledger IDs
+        // added inside pre-existing files MUST NOT leak `pkg/client.go`, `CLAUDE.md`, or `VR-251`!
+        let leak_case = PrEvalCase {
+            pr_id: pr_sha[..12].to_string(),
+            parent_sha: parent_sha.clone(),
+            title: "CanonicalizePath LeakFreeSection ZebraQuantumPayload VR-251".to_string(),
+            body: String::new(),
+            scope: None,
+            max_tokens: Some(500),
+            ground_truth_files: vec!["pkg/client.go".to_string(), "CLAUDE.md".to_string()],
+            ground_truth_tests: vec![],
+            ground_truth_ledger_ids: vec!["VR-251".to_string()],
+        };
+        // Case 2 (No false-fail suppression): pre-existing symbols (`LegacyDial`, even shifted by 25 lines
+        // at HEAD!), pre-existing doc headings (`Guide`), and pre-existing ledger rows (`VR-100`) inside
+        // those EXACT SAME modified files MUST still be retrieved and pass mechanical line verification!
+        let honest_case = PrEvalCase {
+            pr_id: pr_sha[..12].to_string(),
+            parent_sha: parent_sha.clone(),
+            title: "LegacyDial PreExistingOperationalRule VR-100".to_string(),
+            body: String::new(),
+            scope: None,
+            max_tokens: Some(500),
+            ground_truth_files: vec!["pkg/client.go".to_string(), "CLAUDE.md".to_string()],
+            ground_truth_tests: vec![],
+            ground_truth_ledger_ids: vec!["VR-100".to_string()],
+        };
+
+        let report = run_pr_eval_with_engine(
+            &engine,
+            &store,
+            &verifier,
+            &scope,
+            &[leak_case, honest_case.clone()],
+        )
+        .expect("eval report");
+        assert_eq!(report.cases.len(), 2);
+
+        let leak_res = &report.cases[0];
+        assert!(
+            !leak_res
+                .retrieved_files
+                .contains(&"pkg/client.go".to_string()),
+            "post-parent symbol CanonicalizePath inside existing pkg/client.go leaked: {:?}",
+            leak_res.retrieved_files
+        );
+        assert!(
+            !leak_res.retrieved_files.contains(&"CLAUDE.md".to_string()),
+            "post-parent doc section LeakFreeSection inside existing CLAUDE.md leaked: {:?}",
+            leak_res.retrieved_files
+        );
+        assert_eq!(
+            leak_res.ledger_recall,
+            Some(0.0),
+            "post-parent ledger VR-251 inside existing verification.md leaked"
+        );
+
+        let honest_res = &report.cases[1];
+        assert!(
+            honest_res
+                .retrieved_files
+                .contains(&"pkg/client.go".to_string()),
+            "pre-existing LegacyDial in modified pkg/client.go was falsely suppressed: {:?}",
+            honest_res.retrieved_files
+        );
+        assert!(
+            honest_res
+                .retrieved_files
+                .contains(&"CLAUDE.md".to_string()),
+            "pre-existing # Guide in modified CLAUDE.md was falsely suppressed: {:?}",
+            honest_res.retrieved_files
+        );
+        assert_eq!(
+            honest_res.ledger_recall,
+            Some(1.0),
+            "pre-existing VR-100 in modified verification.md was falsely suppressed"
+        );
+        assert_eq!(honest_res.status, ResponseStatus::PartialFactsOnly);
+
+        // Verify `PreCommitEvalStore` relocated `LegacyDial` from shifted HEAD line 28 back to
+        // `parent_sha` line 3 and slices `parent_sha` blob content rather than HEAD disk!
+        let eval_store = PreCommitEvalStore::for_case(&store, &scope, &honest_case);
+        let projected_syms = eval_store.find_symbols(&scope, "LegacyDial", 5).unwrap();
+        assert_eq!(projected_syms.len(), 1);
+        assert_eq!(projected_syms[0].start_line, 3);
+        let parent_slice = eval_store
+            .read_worktree_lines(
+                &scope,
+                "pkg/client.go",
+                projected_syms[0].start_line,
+                projected_syms[0].end_line,
+            )
+            .unwrap();
+        assert!(parent_slice.content.contains("func LegacyDial()"));
+        assert!(!parent_slice.content.contains("CanonicalizePath"));
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

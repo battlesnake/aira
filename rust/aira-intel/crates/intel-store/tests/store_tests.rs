@@ -2351,3 +2351,279 @@ fn v3_nonblocking_wal_sync_failed_sync_preserves_ready_pins_default_branch_and_p
     );
     ext_writer.execute_batch("ROLLBACK;").unwrap();
 }
+
+#[test]
+fn v3_idx1_prevents_false_ast_across_go_packages_rust_crates_and_unimported_calls() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    // 1. Ambiguous Go `func New()` across two packages + caller importing ONLY `pkgB`.
+    write_rel(
+        &repo,
+        "internal/pkgA/a.go",
+        "package pkgA\n\nfunc New() int { return 1 }\n",
+    );
+    write_rel(
+        &repo,
+        "internal/pkgB/b.go",
+        "package pkgB\n\nfunc New() int { return 2 }\n",
+    );
+    write_rel(
+        &repo,
+        "cmd/app/main.go",
+        "package main\n\nimport \"github.com/battlesnake/aira/internal/pkgB\"\n\nfunc build() int {\n\treturn pkgB.New()\n}\n",
+    );
+
+    // 2. Top-level `codes/codes.go` vs nested `internal/codes/codes.go` longest-suffix disambiguation.
+    write_rel(
+        &repo,
+        "codes/codes.go",
+        "package codes\n\nfunc ExitForCode() int { return 10 }\n",
+    );
+    write_rel(
+        &repo,
+        "internal/codes/codes.go",
+        "package codes\n\nfunc ExitForCode() int { return 20 }\n",
+    );
+    write_rel(
+        &repo,
+        "cmd/cli/main.go",
+        "package main\n\nimport \"github.com/battlesnake/aira/internal/codes\"\n\nfunc runCli() int {\n\treturn codes.ExitForCode()\n}\n",
+    );
+
+    // 3. Unimported cross-file bare call in Python vs same-file direct call.
+    write_rel(
+        &repo,
+        "services/billing.py",
+        "def unique_helper():\n    return 42\n\ndef same_file_caller():\n    return unique_helper()\n",
+    );
+    write_rel(
+        &repo,
+        "scripts/other.py",
+        "def unimported_caller():\n    return unique_helper()\n",
+    );
+
+    // 4. Multi-crate Rust workspace: `crate-a` vs `crate-b` with `use crate::util::parse` vs `use crate_a::util::parse`.
+    write_rel(
+        &repo,
+        "crates/crate-a/src/util.rs",
+        "pub fn parse() -> i32 {\n    1\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/crate-b/src/util.rs",
+        "pub fn parse() -> i32 {\n    2\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/crate-b/src/lib.rs",
+        "pub mod util;\nuse crate::util::parse;\n\npub fn run_b() -> i32 {\n    parse()\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/crate-c/src/lib.rs",
+        "use crate_a::util::parse;\n\npub fn run_c() -> i32 {\n    parse()\n}\n",
+    );
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed disambiguation fixtures"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // 1a. `internal/pkgA/a.go::New` has ZERO callers (`pkgB.New()` is excluded).
+    let pkga_callers = store.edges_to(&scope, "internal/pkgA/a.go::New").unwrap();
+    assert!(
+        pkga_callers.is_empty(),
+        "pkgB.New() must not match pkgA::New: {pkga_callers:?}"
+    );
+
+    // 1b. `internal/pkgB/b.go::New` resolves `cmd/app/main.go::build` as `Ast`.
+    let pkgb_callers = store.edges_to(&scope, "internal/pkgB/b.go::New").unwrap();
+    assert_eq!(pkgb_callers.len(), 1);
+    assert_eq!(pkgb_callers[0].src, "cmd/app/main.go::build");
+    assert_eq!(pkgb_callers[0].confidence, EdgeConfidence::Ast);
+
+    // 1c. Ambiguous un-file-qualified `edges_to("New")` MUST tag as `Name` (never `Ast`),
+    //     so `inspect`/`impact` querying both `sym.id` and `sym.qualified_name` cannot
+    //     upgrade `pkgB.New()` into an `Ast` caller of `pkgA::New`!
+    let bare_new_callers = store.edges_to(&scope, "New").unwrap();
+    assert_eq!(bare_new_callers.len(), 1);
+    assert_eq!(
+        bare_new_callers[0].confidence,
+        EdgeConfidence::Name,
+        "ambiguous un-file-qualified edges_to(\"New\") must never return EdgeConfidence::Ast"
+    );
+
+    // 2. Longest Go `target_dir` suffix: `.../internal/codes` matches `internal/codes/codes.go`, NOT `codes/codes.go`!
+    let top_codes = store
+        .edges_to(&scope, "codes/codes.go::ExitForCode")
+        .unwrap();
+    assert!(
+        top_codes.is_empty(),
+        "import .../internal/codes must not match top-level codes/codes.go: {top_codes:?}"
+    );
+    let internal_codes = store
+        .edges_to(&scope, "internal/codes/codes.go::ExitForCode")
+        .unwrap();
+    assert_eq!(internal_codes.len(), 1);
+    assert_eq!(internal_codes[0].src, "cmd/cli/main.go::runCli");
+    assert_eq!(internal_codes[0].confidence, EdgeConfidence::Ast);
+
+    // 3. Unimported cross-file Python call -> `EdgeConfidence::Name` on both qualified and bare queries.
+    for query in ["services/billing.py::unique_helper", "unique_helper"] {
+        let py_callers = store.edges_to(&scope, query).unwrap();
+        assert_eq!(py_callers.len(), 2, "query {query}: {py_callers:?}");
+        let same_file = py_callers
+            .iter()
+            .find(|e| e.src == "services/billing.py::same_file_caller")
+            .unwrap();
+        assert_eq!(same_file.confidence, EdgeConfidence::Ast);
+        let cross_unimported = py_callers
+            .iter()
+            .find(|e| e.src == "scripts/other.py::unimported_caller")
+            .unwrap();
+        assert_eq!(
+            cross_unimported.confidence,
+            EdgeConfidence::Name,
+            "unimported cross-file Python call must be Name for query {query}"
+        );
+    }
+
+    // 4. Multi-crate Rust workspace boundary: `crate-b`'s `use crate::util::parse` must NEVER match `crate-a`!
+    let crate_a_edges = store
+        .edges_to(&scope, "crates/crate-a/src/util.rs::parse")
+        .unwrap();
+    assert!(
+        crate_a_edges
+            .iter()
+            .all(|e| e.file == "crates/crate-c/src/lib.rs" && e.confidence == EdgeConfidence::Ast),
+        "expected only crate-c Ast edges for crate-a::util::parse, got: {crate_a_edges:?}"
+    );
+    let crate_a_calls: Vec<_> = crate_a_edges
+        .iter()
+        .filter(|e| e.kind == edge_kind::CALLS)
+        .collect();
+    assert_eq!(crate_a_calls.len(), 1);
+    assert_eq!(crate_a_calls[0].src, "crates/crate-c/src/lib.rs::run_c");
+
+    let crate_b_edges = store
+        .edges_to(&scope, "crates/crate-b/src/util.rs::parse")
+        .unwrap();
+    assert!(
+        crate_b_edges
+            .iter()
+            .all(|e| e.file == "crates/crate-b/src/lib.rs" && e.confidence == EdgeConfidence::Ast),
+        "expected only crate-b Ast edges for crate-b::util::parse, got: {crate_b_edges:?}"
+    );
+    let crate_b_calls: Vec<_> = crate_b_edges
+        .iter()
+        .filter(|e| e.kind == edge_kind::CALLS)
+        .collect();
+    assert_eq!(crate_b_calls.len(), 1);
+    assert_eq!(crate_b_calls[0].src, "crates/crate-b/src/lib.rs::run_b");
+}
+
+#[test]
+fn v3_idx4_configured_embed_model_with_zero_rows_does_not_fallback_and_git_honors_master_head() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+
+    // Initialize repo directly on `master` AND create an older side `main` branch (no `origin/HEAD`).
+    run_git(&repo, &["init", "-b", "master"]);
+    run_git(&repo, &["config", "user.email", "test@aira.local"]);
+    run_git(&repo, &["config", "user.name", "AIRA Test"]);
+
+    write_rel(&repo, "docs/guide.md", "# Guide\n\nVector model test.\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial on master"]);
+    let stale_main_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["branch", "main", &stale_main_sha]);
+
+    // Advance `master` with `.aira/config` configuring `qwen3-embedding:0.6b`.
+    write_rel(
+        &repo,
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "gpu": {
+      "embed_model": "qwen3-embedding:0.6b"
+    }
+  }
+}"#,
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "configure qwen3 on master"]);
+    let master_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(master_sha, stale_main_sha);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    let synced = store.sync(&scope, false).unwrap();
+    assert_eq!(
+        synced.base_sha.as_deref(),
+        Some(master_sha.as_str()),
+        "local repo with HEAD -> refs/heads/master must prefer master over stale main"
+    );
+
+    // Populate DB ONLY with same-dimension rows from an incompatible model (`mxbai-embed-large`).
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:docs/guide.md:guide".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/guide.md".to_string()),
+                blob_sha: Some("b1".to_string()),
+                model: "mxbai-embed-large".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+
+    // `search_embeddings` (without explicit model_filter) resolves `.aira/config`'s
+    // `qwen3-embedding:0.6b` and MUST return 0 hits rather than mixing `mxbai-embed-large`!
+    let hits_before_embed = store
+        .search_embeddings(&scope, &[1.0, 0.0, 0.0], None, 10)
+        .unwrap();
+    assert!(
+        hits_before_embed.is_empty(),
+        "configured model with 0 rows must not fall back to mxbai-embed-large: {hits_before_embed:?}"
+    );
+
+    // Once `qwen3-embedding:0.6b` is embedded, `search_embeddings` returns ONLY `qwen3` hits.
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:docs/guide.md:guide".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/guide.md".to_string()),
+                blob_sha: Some("b1".to_string()),
+                model: "qwen3-embedding:0.6b".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+    let hits_after_embed = store
+        .search_embeddings(&scope, &[1.0, 0.0, 0.0], None, 10)
+        .unwrap();
+    assert_eq!(hits_after_embed.len(), 1);
+    assert_eq!(hits_after_embed[0].model, "qwen3-embedding:0.6b");
+}

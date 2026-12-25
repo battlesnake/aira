@@ -245,7 +245,11 @@ def _extract_grep_terms(title: str, body: str, max_terms: int = 6) -> list[str]:
             if low in STOP_WORDS or low in seen:
                 continue
             seen.add(low)
-            is_compound = ("_" in tok) or ("-" in tok) or (any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok))
+            has_camel = any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok)
+            has_id_hyphen = "-" in tok and (
+                any(c.isdigit() for c in tok) or any(c.isupper() for c in tok)
+            )
+            is_compound = ("_" in tok) or has_camel or has_id_hyphen
             ranked.append((in_title, is_compound, len(tok), -idx, tok))
             idx += 1
     ranked.sort(reverse=True)
@@ -348,11 +352,13 @@ def run_grep_eval_for_repo(repo: pathlib.Path, limit: int) -> dict[str, Any]:
         parent_sha = case["parent_sha"]
         terms = _extract_grep_terms(case["title"], case["body"], max_terms=5)
 
-        file_term_hits: dict[str, int] = {}
+        file_idf_score: dict[str, float] = {}
+        file_distinct_terms: dict[str, int] = {}
         file_line_matches: dict[str, int] = {}
         path_bonus: dict[str, float] = {}
+        term_file_hits: dict[str, set[str]] = {}
 
-        # 1. File-path token matching against tracked tree at `parent_sha`
+        # 1. File-path token matching against tracked tree at `parent_sha` (IDF-weighted per term)
         ls_proc = run_cmd(
             ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", parent_sha],
             env=git_env,
@@ -363,45 +369,55 @@ def run_grep_eval_for_repo(repo: pathlib.Path, limit: int) -> dict[str, Any]:
             if ls_proc.returncode == 0
             else []
         )
-        low_terms = [t.lower() for t in terms]
-        if low_terms and tracked_at_parent:
-            for path in tracked_at_parent:
-                pl = path.lower()
-                matched_p = sum(1 for lt in low_terms if lt in pl)
-                if matched_p > 0:
-                    path_bonus[path] = matched_p * 1.5
-
-        # 2. Single stateless `git grep -I -i -c -F -e t1 -e t2 ...` against `parent_sha`
-        prefix = f"{parent_sha}:"
-        if terms:
-            pattern_args: list[str] = []
+        if terms and tracked_at_parent:
+            lowered_paths = [(p, p.lower()) for p in tracked_at_parent]
             for term in terms:
-                pattern_args.extend(["-e", term])
+                lt = term.lower()
+                matched_paths = [p for p, pl in lowered_paths if lt in pl]
+                if matched_paths:
+                    p_idf = 1.0 / math.log2(2.0 + len(matched_paths))
+                    for p in matched_paths:
+                        path_bonus[p] = path_bonus.get(p, 0.0) + (0.6 * p_idf)
+
+        # 2. Per-term `git grep -I -i -c -F -e <term>` against `parent_sha` (`<= 5` calls)
+        #    so distinct-term IDF coordination outranks single-term high-frequency noise.
+        prefix = f"{parent_sha}:"
+        for term in terms:
             gproc = run_cmd(
-                ["git", "-C", str(repo), "grep", "-I", "-i", "-c", "-F", *pattern_args, parent_sha],
+                ["git", "-C", str(repo), "grep", "-I", "-i", "-c", "-F", "-e", term, parent_sha],
                 env=git_env,
                 timeout=60,
             )
-            if gproc.returncode in (0, 1):
-                for line in gproc.stdout.splitlines():
-                    rest = line[len(prefix) :] if line.startswith(prefix) else line
-                    sep = rest.rfind(":")
-                    if sep <= 0:
-                        continue
-                    fpath = rest[:sep].strip()
-                    try:
-                        cnt = int(rest[sep + 1 :].strip())
-                    except ValueError:
-                        cnt = 1
-                    if fpath:
-                        file_term_hits[fpath] = 1
-                        file_line_matches[fpath] = file_line_matches.get(fpath, 0) + max(cnt, 1)
+            if gproc.returncode not in (0, 1):
+                continue
+            per_term_counts: dict[str, int] = {}
+            for line in gproc.stdout.splitlines():
+                rest = line[len(prefix) :] if line.startswith(prefix) else line
+                sep = rest.rfind(":")
+                if sep <= 0:
+                    continue
+                fpath = rest[:sep].strip()
+                try:
+                    cnt = int(rest[sep + 1 :].strip())
+                except ValueError:
+                    cnt = 1
+                if fpath:
+                    per_term_counts[fpath] = per_term_counts.get(fpath, 0) + max(cnt, 1)
+            if not per_term_counts:
+                continue
+            term_idf = 1.0 / math.log2(2.0 + len(per_term_counts))
+            term_file_hits[term.upper()] = set(per_term_counts.keys())
+            for fpath, cnt in per_term_counts.items():
+                file_idf_score[fpath] = file_idf_score.get(fpath, 0.0) + term_idf
+                file_distinct_terms[fpath] = file_distinct_terms.get(fpath, 0) + 1
+                file_line_matches[fpath] = file_line_matches.get(fpath, 0) + cnt
 
-        candidate_paths = set(file_term_hits.keys()) | set(path_bonus.keys())
+        candidate_paths = set(file_idf_score.keys()) | set(path_bonus.keys())
         scored = sorted(
             candidate_paths,
             key=lambda p: (
-                -(file_term_hits.get(p, 0) + path_bonus.get(p, 0.0)),
+                -(file_idf_score.get(p, 0.0) + path_bonus.get(p, 0.0)),
+                -file_distinct_terms.get(p, 0),
                 -math.log1p(file_line_matches.get(p, 0)),
                 len(p),
                 p,
@@ -413,11 +429,14 @@ def run_grep_eval_for_repo(repo: pathlib.Path, limit: int) -> dict[str, Any]:
             if p not in ranked_tests and len(ranked_tests) < 20:
                 ranked_tests.append(p)
 
-        # Ledger recall: ledger ID exists in tracked files at `parent_sha` and was mentioned or grepped
+        # Ledger recall: ledger ID exists in tracked files at `parent_sha` and was retrieved
         tracked_set = set(tracked_at_parent)
+        ranked_set = set(ranked_files)
         found_ledgers: set[str] = set()
         for lid in LEDGER_ID_RE.findall(f"{case['title']}\n{case['body']}"):
             if any(p.endswith(f"/{lid}.md") or p == f"{lid}.md" for p in tracked_set):
+                found_ledgers.add(lid)
+            elif term_file_hits.get(lid.upper(), set()) & ranked_set:
                 found_ledgers.add(lid)
         for p in ranked_files:
             for lid in LEDGER_ID_RE.findall(p):

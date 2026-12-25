@@ -68,7 +68,16 @@ pub fn resolve_default_base_sha(
         }
     }
 
-    for candidate in ["refs/heads/main^{commit}", "refs/heads/master^{commit}"] {
+    let head_is_master = std::fs::read_to_string(probe_dir.join("HEAD"))
+        .ok()
+        .is_some_and(|s| s.trim() == "ref: refs/heads/master");
+    let default_candidates = if head_is_master {
+        ["refs/heads/master^{commit}", "refs/heads/main^{commit}"]
+    } else {
+        ["refs/heads/main^{commit}", "refs/heads/master^{commit}"]
+    };
+
+    for candidate in default_candidates {
         if let Ok(out) = run_git_dir(
             probe_dir,
             worktree_dir,

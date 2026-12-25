@@ -1818,7 +1818,14 @@ impl IndexStore for SqliteIndexStore {
                 }
                 if target_qual != short_name {
                     return d.qualified_name == target_qual
-                        || import_target_matches_def(target_qual, true, "", d, short_name);
+                        || import_target_matches_def(
+                            target_qual,
+                            true,
+                            "",
+                            d,
+                            short_name,
+                            &all_same_name_defs,
+                        );
                 }
                 true
             })
@@ -1829,10 +1836,22 @@ impl IndexStore for SqliteIndexStore {
         } else {
             &all_same_name_defs
         };
+        let distinct_def_units = count_distinct_def_units(effective_target_defs);
+        let ambiguous_unqualified_query = explicit_target_file.is_none() && distinct_def_units > 1;
+        let match_ctx = EdgeMatchContext {
+            query_dst: trimmed,
+            explicit_target_file: explicit_target_file.as_deref(),
+            target_qual,
+            short_name,
+            target_defs: &target_defs,
+            effective_target_defs,
+            all_same_name_defs: &all_same_name_defs,
+            ambiguous_unqualified_query,
+        };
 
         let mut out = Vec::new();
 
-        // 1. Exact `dst` matches (tagged `Ast` unless already `Scip` or `Plugin`).
+        // 1. Exact `dst` matches (tagged `Ast` when file/import-verified, or `Scip`/`Plugin`).
         for target in &exact_targets {
             let mut stmt = conn
                 .prepare(
@@ -1847,14 +1866,7 @@ impl IndexStore for SqliteIndexStore {
                 .map_err(sql_err)?;
             for mut e in rows {
                 if keep_base_edge_with_overlay(&e, &overlay) {
-                    if let Some(conf) = classify_exact_edge_match(
-                        &e,
-                        trimmed,
-                        explicit_target_file.as_deref(),
-                        effective_target_defs,
-                        &all_same_name_defs,
-                        short_name,
-                    ) {
+                    if let Some(conf) = classify_exact_edge_match(&e, &match_ctx) {
                         e.confidence = conf;
                         out.push(strip_internal_parser_edge_meta(e));
                     }
@@ -1882,13 +1894,7 @@ impl IndexStore for SqliteIndexStore {
                 if exact_targets.contains(&e.dst) {
                     continue;
                 }
-                if let Some(conf) = classify_dst_name_edge_match(
-                    &e,
-                    target_qual,
-                    effective_target_defs,
-                    &all_same_name_defs,
-                    short_name,
-                ) {
+                if let Some(conf) = classify_dst_name_edge_match(&e, &match_ctx) {
                     e.confidence = conf;
                     out.push(strip_internal_parser_edge_meta(e));
                 }
@@ -1901,26 +1907,13 @@ impl IndexStore for SqliteIndexStore {
             for raw_e in &pf.edges {
                 if exact_targets.contains(&raw_e.dst) {
                     let mut e = raw_e.clone();
-                    if let Some(conf) = classify_exact_edge_match(
-                        &e,
-                        trimmed,
-                        explicit_target_file.as_deref(),
-                        effective_target_defs,
-                        &all_same_name_defs,
-                        short_name,
-                    ) {
+                    if let Some(conf) = classify_exact_edge_match(&e, &match_ctx) {
                         e.confidence = conf;
                         out.push(strip_internal_parser_edge_meta(e));
                     }
                 } else if !short_name.is_empty() && edge_record_dst_name(raw_e) == short_name {
                     let mut e = raw_e.clone();
-                    if let Some(conf) = classify_dst_name_edge_match(
-                        &e,
-                        target_qual,
-                        effective_target_defs,
-                        &all_same_name_defs,
-                        short_name,
-                    ) {
+                    if let Some(conf) = classify_dst_name_edge_match(&e, &match_ctx) {
                         e.confidence = conf;
                         out.push(strip_internal_parser_edge_meta(e));
                     }
@@ -2644,31 +2637,45 @@ impl SqliteIndexStore {
         scope: &WorktreeScope,
         cache: &EmbeddingMatrixCache,
     ) -> Option<String> {
-        if let Ok(env_model) = std::env::var(intel_proto::ENV_AIRA_INTEL_EMBED_MODEL) {
-            let trimmed = env_model.trim();
-            if !trimmed.is_empty() && cache.rows.iter().any(|r| r.model == trimmed) {
-                return Some(trimmed.to_string());
-            }
-        }
-        let wt = Path::new(&scope.worktree_dir);
-        if wt.exists() {
-            if let Ok((cfg, _)) = try_load_aira_config(wt) {
-                if let Some(cfg_model) = cfg
-                    .intel
-                    .as_ref()
-                    .and_then(|i| i.gpu.embed_model.as_deref())
+        let env_val = std::env::var(intel_proto::ENV_AIRA_INTEL_EMBED_MODEL).ok();
+        let _ = cache.rows.first().map(|r| r.updated_at);
+        resolve_embed_model_from_sources(
+            env_val.as_deref(),
+            Path::new(&scope.worktree_dir),
+            cache.latest_model.as_deref(),
+        )
+    }
+}
+
+fn resolve_embed_model_from_sources(
+    env_override: Option<&str>,
+    worktree_dir: &Path,
+    latest_cached_model: Option<&str>,
+) -> Option<String> {
+    if let Some(trimmed) = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    {
+        return Some(trimmed.to_string());
+    }
+    if worktree_dir.exists() {
+        let cfg_path = worktree_dir.join(".aira").join("config");
+        if let Ok(bytes) = fs::read(&cfg_path) {
+            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(cfg_model) = raw
+                    .get("intel")
+                    .and_then(|i| i.get("gpu"))
+                    .and_then(|g| g.get("embed_model"))
+                    .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
                 {
-                    if cache.rows.iter().any(|r| r.model == cfg_model) {
-                        return Some(cfg_model.to_string());
-                    }
+                    return Some(cfg_model.to_string());
                 }
             }
         }
-        let _ = cache.rows.first().map(|r| r.updated_at);
-        cache.latest_model.clone()
     }
+    latest_cached_model.map(ToString::to_string)
 }
 
 impl EmbeddingStore for SqliteIndexStore {
@@ -3680,6 +3687,9 @@ fn edge_record_dst_name(e: &EdgeRecord) -> String {
 }
 
 fn extract_import_resolution(e: &EdgeRecord) -> Option<(String, bool)> {
+    if e.kind == edge_kind::IMPORTS && !is_file_path_only_target(&e.dst) {
+        return Some((e.dst.clone(), true));
+    }
     if let Some(ref meta) = e.meta {
         if let Some(imp) = meta.get("import_target").and_then(|v| v.as_str()) {
             if !imp.is_empty() {
@@ -3714,68 +3724,169 @@ fn parent_dir_str(path: &str) -> &str {
     }
 }
 
-fn classify_exact_edge_match(
+struct EdgeMatchContext<'a> {
+    query_dst: &'a str,
+    explicit_target_file: Option<&'a str>,
+    target_qual: &'a str,
+    short_name: &'a str,
+    target_defs: &'a [TargetSymDef],
+    effective_target_defs: &'a [TargetSymDef],
+    all_same_name_defs: &'a [TargetSymDef],
+    ambiguous_unqualified_query: bool,
+}
+
+fn def_unit_key(d: &TargetSymDef) -> (&'static str, &str, &str) {
+    if d.file.ends_with(".go") {
+        ("go", parent_dir_str(&d.file), d.qualified_name.as_str())
+    } else {
+        ("file", d.file.as_str(), d.qualified_name.as_str())
+    }
+}
+
+fn count_distinct_def_units(defs: &[TargetSymDef]) -> usize {
+    defs.iter().map(def_unit_key).collect::<HashSet<_>>().len()
+}
+
+fn classify_import_resolved_edge(
     e: &EdgeRecord,
-    query_dst: &str,
-    explicit_target_file: Option<&str>,
-    target_defs: &[TargetSymDef],
-    all_same_name_defs: &[TargetSymDef],
-    short_name: &str,
+    imp_target: &str,
+    imported_sym: bool,
+    ctx: &EdgeMatchContext<'_>,
 ) -> Option<EdgeConfidence> {
-    if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
-        return Some(e.confidence);
-    }
-    if e.dst == query_dst {
-        return Some(EdgeConfidence::Ast);
-    }
-    if let Some((imp_target, imported_sym)) = extract_import_resolution(e) {
-        if !target_defs.is_empty() {
-            if target_defs.iter().any(|d| {
-                import_target_matches_def(&imp_target, imported_sym, &e.file, d, short_name)
-            }) {
-                return Some(EdgeConfidence::Ast);
+    if !ctx.effective_target_defs.is_empty() {
+        let matching_units: HashSet<(&'static str, &str, &str)> = ctx
+            .effective_target_defs
+            .iter()
+            .filter(|d| {
+                import_target_matches_def(
+                    imp_target,
+                    imported_sym,
+                    &e.file,
+                    d,
+                    ctx.short_name,
+                    ctx.all_same_name_defs,
+                )
+            })
+            .map(def_unit_key)
+            .collect();
+        if !matching_units.is_empty() {
+            if ctx.ambiguous_unqualified_query {
+                // Un-file-qualified queries covering multiple distinct definitions (`"New"`,
+                // `"Server.Close"`) must NOT upgrade to `Ast` unless `target_qual` carried a
+                // package/module qualifier (`"pkgB.New"`) that uniquely resolves to 1 unit.
+                if ctx.target_defs.is_empty()
+                    && ctx.target_qual != ctx.short_name
+                    && import_target_matches_qual(imp_target, ctx.target_qual, ctx.short_name)
+                    && matching_units.len() == 1
+                {
+                    return Some(EdgeConfidence::Ast);
+                }
+                return Some(EdgeConfidence::Name);
             }
-            if all_same_name_defs.iter().any(|d| {
-                import_target_matches_def(&imp_target, imported_sym, &e.file, d, short_name)
-            }) {
-                return None;
-            }
-            return Some(EdgeConfidence::Name);
-        }
-        return Some(EdgeConfidence::Ast);
-    }
-    if let Some(tf) = explicit_target_file {
-        if e.file == tf {
             return Some(EdgeConfidence::Ast);
         }
-        if tf.ends_with(".go") && e.file.ends_with(".go") {
-            let caller_pkg = parent_dir_str(&e.file);
-            let target_pkg = parent_dir_str(tf);
-            if caller_pkg == target_pkg {
-                return Some(EdgeConfidence::Ast);
-            }
-            if all_same_name_defs
-                .iter()
-                .any(|d| d.file.ends_with(".go") && parent_dir_str(&d.file) == caller_pkg)
-            {
-                return None;
-            }
-            return Some(EdgeConfidence::Name);
-        }
-        if all_same_name_defs.len() <= 1 {
-            return Some(EdgeConfidence::Ast);
+        if ctx.all_same_name_defs.iter().any(|d| {
+            import_target_matches_def(
+                imp_target,
+                imported_sym,
+                &e.file,
+                d,
+                ctx.short_name,
+                ctx.all_same_name_defs,
+            )
+        }) {
+            return None;
         }
         return Some(EdgeConfidence::Name);
     }
-    Some(EdgeConfidence::Ast)
+
+    if ctx.target_qual != ctx.short_name
+        && import_target_matches_qual(imp_target, ctx.target_qual, ctx.short_name)
+    {
+        return Some(EdgeConfidence::Ast);
+    }
+    Some(EdgeConfidence::Name)
+}
+
+fn classify_exact_edge_match(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> Option<EdgeConfidence> {
+    if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
+        return Some(e.confidence);
+    }
+    // Literal `file::symbol` edge destinations explicitly name the target file.
+    if ctx.explicit_target_file.is_some() && e.dst == ctx.query_dst {
+        return Some(EdgeConfidence::Ast);
+    }
+    if let Some((imp_target, imported_sym)) = extract_import_resolution(e) {
+        return classify_import_resolved_edge(e, &imp_target, imported_sym, ctx);
+    }
+    // Non-symbol edge targets (e.g. ledger citation `VR-207`) have zero symbol definitions.
+    if ctx.effective_target_defs.is_empty() {
+        return if e.dst == ctx.query_dst {
+            Some(EdgeConfidence::Ast)
+        } else {
+            Some(EdgeConfidence::Name)
+        };
+    }
+    if ctx.ambiguous_unqualified_query {
+        return Some(EdgeConfidence::Name);
+    }
+
+    // `distinct_def_units == 1`: verify same-file or same-Go-package direct resolution.
+    if ctx.effective_target_defs.iter().any(|d| {
+        d.file == e.file
+            && (e.dst == d.qualified_name || (e.dst == ctx.short_name && d.parent_symbol.is_none()))
+    }) {
+        return Some(EdgeConfidence::Ast);
+    }
+    if ctx.effective_target_defs.iter().any(|d| d.file == e.file) {
+        return Some(EdgeConfidence::Name);
+    }
+
+    if e.file.ends_with(".go")
+        && ctx
+            .effective_target_defs
+            .iter()
+            .any(|d| d.file.ends_with(".go"))
+    {
+        let caller_pkg = parent_dir_str(&e.file);
+        if ctx.effective_target_defs.iter().any(|d| {
+            d.file.ends_with(".go")
+                && parent_dir_str(&d.file) == caller_pkg
+                && d.parent_symbol.is_none()
+                && (e.dst == ctx.short_name || e.dst == d.qualified_name)
+        }) {
+            return Some(EdgeConfidence::Ast);
+        }
+        if e.dst == ctx.short_name
+            && ctx.all_same_name_defs.iter().any(|d| {
+                d.file.ends_with(".go")
+                    && d.parent_symbol.is_none()
+                    && parent_dir_str(&d.file) == caller_pkg
+            })
+        {
+            return None;
+        }
+        return Some(EdgeConfidence::Name);
+    }
+
+    // Non-Go cross-file call with NO import binding: exclude if the caller file defines its
+    // own top-level symbol of the same name when an explicit target file was requested;
+    // otherwise tag as `EdgeConfidence::Name` (never `Ast` without import proof).
+    if ctx.explicit_target_file.is_some()
+        && e.dst == ctx.short_name
+        && ctx
+            .all_same_name_defs
+            .iter()
+            .any(|d| d.file == e.file && d.parent_symbol.is_none())
+    {
+        return None;
+    }
+    Some(EdgeConfidence::Name)
 }
 
 fn classify_dst_name_edge_match(
     e: &EdgeRecord,
-    target_qual: &str,
-    target_defs: &[TargetSymDef],
-    all_same_name_defs: &[TargetSymDef],
-    short_name: &str,
+    ctx: &EdgeMatchContext<'_>,
 ) -> Option<EdgeConfidence> {
     if e.kind == edge_kind::IMPORTS && is_file_path_only_target(&e.dst) {
         return None;
@@ -3783,29 +3894,8 @@ fn classify_dst_name_edge_match(
     if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
         return Some(e.confidence);
     }
-    if e.dst == target_qual {
-        return Some(EdgeConfidence::Ast);
-    }
     if let Some((imp_target, imported_sym)) = extract_import_resolution(e) {
-        if !target_defs.is_empty() {
-            if target_defs.iter().any(|d| {
-                import_target_matches_def(&imp_target, imported_sym, &e.file, d, short_name)
-            }) {
-                return Some(EdgeConfidence::Ast);
-            }
-            if all_same_name_defs.iter().any(|d| {
-                import_target_matches_def(&imp_target, imported_sym, &e.file, d, short_name)
-            }) {
-                return None;
-            }
-            return Some(EdgeConfidence::Name);
-        }
-        if target_qual != short_name
-            && import_target_matches_qual(&imp_target, target_qual, short_name)
-        {
-            return Some(EdgeConfidence::Ast);
-        }
-        return Some(EdgeConfidence::Name);
+        return classify_import_resolved_edge(e, &imp_target, imported_sym, ctx);
     }
     Some(EdgeConfidence::Name)
 }
@@ -3858,12 +3948,42 @@ fn resolve_relative_module_path(caller_dir: &str, rel_mod: &str) -> String {
     stack.join("/")
 }
 
+fn go_import_matches_dir(clean_imp: &str, dir: &str) -> bool {
+    !dir.is_empty() && (clean_imp == dir || clean_imp.ends_with(&format!("/{dir}")))
+}
+
+fn rust_crate_root_and_ident(path: &str) -> (&str, Option<String>) {
+    for marker in ["/src/", "/tests/", "/benches/", "/examples/"] {
+        if let Some((prefix, _)) = path.rsplit_once(marker) {
+            let ident = prefix
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.replace('-', "_"));
+            return (prefix, ident);
+        }
+    }
+    for root_marker in ["src/", "tests/", "benches/", "examples/"] {
+        if path.starts_with(root_marker) {
+            return ("", None);
+        }
+    }
+    let dir = parent_dir_str(path);
+    let ident = dir
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', "_"));
+    (dir, ident)
+}
+
 fn import_target_matches_def(
     imp_target: &str,
     imported_sym: bool,
     caller_file: &str,
     def: &TargetSymDef,
     short_name: &str,
+    all_same_name_defs: &[TargetSymDef],
 ) -> bool {
     let target_file = def.file.as_str();
     let parent = def
@@ -3878,15 +3998,44 @@ fn import_target_matches_def(
             return false;
         }
         let target_dir = parent_dir_str(target_file);
-        if target_dir.is_empty() {
+        let mut raw_imp = imp_target.trim().trim_matches('/');
+        if imported_sym {
+            if let Some(stripped) = raw_imp.strip_suffix(&format!(".{short_name}")) {
+                raw_imp = stripped;
+            }
+        }
+        let clean_imp = strip_go_major_version_suffix(raw_imp);
+        if !go_import_matches_dir(clean_imp, target_dir) {
             return false;
         }
-        let clean_imp = strip_go_major_version_suffix(imp_target.trim().trim_matches('/'));
-        return clean_imp == target_dir || clean_imp.ends_with(&format!("/{target_dir}"));
+        // Prefer the longest matching `target_dir` suffix so `.../internal/codes`
+        // does not falsely match top-level `codes/codes.go` when both exist.
+        let has_longer_match = all_same_name_defs.iter().any(|other| {
+            if !other.file.ends_with(".go") {
+                return false;
+            }
+            if other
+                .parent_symbol
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return false;
+            }
+            let other_dir = parent_dir_str(&other.file);
+            other_dir.len() > target_dir.len() && go_import_matches_dir(clean_imp, other_dir)
+        });
+        return !has_longer_match;
     }
 
-    // 2. Rust modules (`use crate::foo::bar`, `mod module;`, `use crate::foo::MyStruct`)
+    // 2. Rust modules (`use crate::foo::bar`, `mod module;`, `use crate_a::util::parse`)
     if target_file.ends_with(".rs") {
+        let (target_crate_root, target_crate_ident) = rust_crate_root_and_ident(target_file);
+        let (caller_crate_root, _) = if caller_file.is_empty() {
+            (target_crate_root, None)
+        } else {
+            rust_crate_root_and_ident(caller_file)
+        };
+
         let mut mod_file = match target_file.rsplit_once("/src/") {
             Some((_, after_src)) => after_src,
             None => target_file.strip_prefix("src/").unwrap_or(target_file),
@@ -3909,9 +4058,38 @@ fn import_target_matches_def(
             if let Some(stripped) = imp.strip_suffix(&format!("::{p}")) {
                 imp = stripped;
             } else if imp == p {
-                return caller_file == target_file || mod_file.is_empty();
+                return caller_file == target_file
+                    || (caller_crate_root == target_crate_root && mod_file.is_empty());
             } else {
                 return false;
+            }
+        }
+
+        let is_explicit_crate_local = imp.is_empty()
+            || matches!(imp, "crate" | "super" | "self")
+            || imp.starts_with("crate::")
+            || imp.starts_with("super::")
+            || imp.starts_with("self::");
+
+        if !caller_file.is_empty() && caller_crate_root != target_crate_root {
+            if is_explicit_crate_local {
+                return false;
+            }
+            let Some(ref crate_ident) = target_crate_ident else {
+                return false;
+            };
+            if imp == crate_ident {
+                imp = "";
+            } else if let Some(after_crate) = imp.strip_prefix(&format!("{crate_ident}::")) {
+                imp = after_crate;
+            } else {
+                return false;
+            }
+        } else if let Some(ref crate_ident) = target_crate_ident {
+            if imp == crate_ident {
+                imp = "";
+            } else if let Some(after_crate) = imp.strip_prefix(&format!("{crate_ident}::")) {
+                imp = after_crate;
             }
         }
 
@@ -4595,6 +4773,47 @@ mod tests {
         );
 
         drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_embed_model_never_falls_back_across_models_when_configured() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-intel-embed-model-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".aira")).expect("mkdir");
+        fs::write(
+            dir.join(".aira/config"),
+            r#"{"schema":2,"intel":{"gpu":{"embed_model":"qwen3-embedding:0.6b"}}}"#,
+        )
+        .expect("write config");
+
+        // 1. Explicit env override takes precedence even if DB only has `mxbai-embed-large`.
+        assert_eq!(
+            resolve_embed_model_from_sources(
+                Some("nomic-embed-text"),
+                &dir,
+                Some("mxbai-embed-large")
+            ),
+            Some("nomic-embed-text".to_string())
+        );
+
+        // 2. `.aira/config` `intel.gpu.embed_model` is returned unconditionally even if DB only has `mxbai-embed-large`.
+        assert_eq!(
+            resolve_embed_model_from_sources(None, &dir, Some("mxbai-embed-large")),
+            Some("qwen3-embedding:0.6b".to_string())
+        );
+
+        // 3. Only when neither env nor config specifies a model do we fall back to `latest_cached_model`.
+        let _ = fs::remove_file(dir.join(".aira/config"));
+        assert_eq!(
+            resolve_embed_model_from_sources(None, &dir, Some("mxbai-embed-large")),
+            Some("mxbai-embed-large".to_string())
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

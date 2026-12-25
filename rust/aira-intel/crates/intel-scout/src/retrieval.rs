@@ -836,7 +836,7 @@ fn canonicalize_vector_hit(
 
         // Parse `doc:<path>:<line>:<slug>` vs `doc:<path>:<slug>`
         if let Some((before_slug, slug)) = rest.rsplit_once(':') {
-            if !slug.is_empty() && !slug.chars().all(|c| c.is_ascii_digit()) {
+            if !before_slug.is_empty() && !slug.is_empty() {
                 slug_opt = Some(slug);
                 if let Some((p, maybe_line)) = before_slug.rsplit_once(':') {
                     if !maybe_line.is_empty() && maybe_line.chars().all(|c| c.is_ascii_digit()) {
@@ -877,10 +877,12 @@ fn canonicalize_vector_hit(
                 return Ok(Some(key));
             }
 
+            if worktree_root.exists() {
+                return Ok(None);
+            }
+
             if let Some(slug) = slug_opt {
-                let file_exists =
-                    resolve_worktree_path(worktree_root, &parsed_path).is_some_and(|p| p.is_file());
-                if !file_exists && item.start_line <= 1 && item.end_line <= 1 {
+                if item.start_line <= 1 && item.end_line <= 1 {
                     return Ok(None);
                 }
                 let start = item.start_line.max(1);
@@ -891,6 +893,8 @@ fn canonicalize_vector_hit(
                 vector_map.entry(key.clone()).or_insert(item);
                 return Ok(Some(key));
             }
+        } else if worktree_root.exists() {
+            return Ok(None);
         }
     }
 
@@ -908,11 +912,11 @@ fn canonicalize_vector_hit(
             ledger_map.entry(key.clone()).or_insert(rec);
             return Ok(Some(key));
         }
+        if worktree_root.exists() {
+            return Ok(None);
+        }
         let norm_path = normalize_rel_path(&item.path);
-        if norm_path.is_empty()
-            || !path_in_scope(&norm_path, scope_glob)
-            || !resolve_worktree_path(worktree_root, &norm_path).is_some_and(|p| p.is_file())
-        {
+        if norm_path.is_empty() || !path_in_scope(&norm_path, scope_glob) {
             return Ok(None);
         }
         let key = format!("ledger:{trimmed_id}");
@@ -933,6 +937,9 @@ fn canonicalize_vector_hit(
                 symbol_map.entry(key.clone()).or_insert(sym);
                 return Ok(Some(key));
             }
+        }
+        if worktree_root.exists() {
+            return Ok(None);
         }
     }
 
@@ -1258,6 +1265,19 @@ mod tests {
             retired: false,
             blob_sha: None,
         });
+        store.docs.push(DocSection {
+            path: "CHANGELOG.md".to_string(),
+            heading: "2026".to_string(),
+            level: 2,
+            section_num: None,
+            slug: "2026".to_string(),
+            start_line: 14,
+            end_line: 29,
+            token_estimate: 25,
+            weight: 100,
+            retired: false,
+            blob_sha: None,
+        });
         store.ledgers.insert(
             "AIRA-77".to_string(),
             LedgerRecord {
@@ -1273,7 +1293,7 @@ mod tests {
         );
 
         // Vector index has `doc:docs/target.md:target-architecture` (with dummy 1..1 lines)
-        // ranked #1 and `ledger:AIRA-77` ranked #2.
+        // ranked #1, `ledger:AIRA-77` ranked #2, and numeric heading slug `doc:CHANGELOG.md:2026` #3.
         let vindex = InMemoryVectorIndex::new_f16();
         vindex.upsert_f32(
             VectorItem {
@@ -1297,13 +1317,24 @@ mod tests {
             },
             &[0.9, 0.1, 0.0],
         );
+        vindex.upsert_f32(
+            VectorItem {
+                id: "doc:CHANGELOG.md:2026".to_string(),
+                path: "CHANGELOG.md".to_string(),
+                start_line: 1,
+                end_line: 1,
+                kind: "doc".to_string(),
+                preview: String::new(),
+            },
+            &[0.8, 0.2, 0.0],
+        );
 
         let scope = WorktreeScope::new("/nonexistent/.git", "/nonexistent");
         let bundle = retrieve_hybrid(
             &store,
             &scope,
             &IntelConfig::default(),
-            "target architecture AIRA-77",
+            "target architecture AIRA-77 2026",
             None,
             Some(&EmbedProviderStub),
             Some(&vindex),
@@ -1328,6 +1359,17 @@ mod tests {
         assert_eq!(target_hits[0].start_line, 42);
         assert_eq!(target_hits[0].end_line, 68);
         assert_eq!(bundle.candidates[0].path, "docs/target.md");
+
+        // Numeric Markdown heading slug `## 2026` (`doc:CHANGELOG.md:2026`) also merges cleanly!
+        let numeric_slug_hits: Vec<&FusedCandidate> = bundle
+            .candidates
+            .iter()
+            .filter(|c| c.path == "CHANGELOG.md")
+            .collect();
+        assert_eq!(numeric_slug_hits.len(), 1);
+        assert_eq!(numeric_slug_hits[0].key, "doc:CHANGELOG.md:14:2026");
+        assert_eq!(numeric_slug_hits[0].start_line, 14);
+        assert_eq!(numeric_slug_hits[0].end_line, 29);
 
         // `ledger:AIRA-77` ALSO merged text + vector under canonical `ledger:AIRA-77`!
         let ledger_hits: Vec<&FusedCandidate> = bundle
