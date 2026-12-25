@@ -541,6 +541,7 @@ func normalizeIntelImpactResponse(resp intelclient.Response) intelclient.Respons
 		return resp
 	}
 	var badDetails []string
+	var degradedDetails []string
 	hasTimeout := false
 	for _, c := range view.Diagnostics.Checkers {
 		switch c.Outcome {
@@ -557,12 +558,16 @@ func normalizeIntelImpactResponse(resp intelclient.Response) intelclient.Respons
 			} else {
 				badDetails = append(badDetails, fmt.Sprintf("checker %q failed", c.Name))
 			}
+		case "ran":
+			if strings.Contains(c.Detail, "base comparison warning") || strings.Contains(c.Detail, "failed to stage merge-base") {
+				degradedDetails = append(degradedDetails, c.Detail)
+			}
 		}
 	}
-	if len(badDetails) == 0 {
+	if len(badDetails) == 0 && len(degradedDetails) == 0 {
 		return resp
 	}
-	msg := strings.Join(badDetails, "; ")
+	msg := strings.Join(append(badDetails, degradedDetails...), "; ")
 	if len(view.Diagnostics.CheckersRun) == 0 {
 		resp.OK = false
 		resp.Status = intelclient.StatusUnevaluated

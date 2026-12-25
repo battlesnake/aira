@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, glob_matches, redact_secrets, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig,
-    IndexState, IndexStatus, IntelConfig, RedactionResult, SourceSlice, TestCoverageKind, UnitGlob,
+    codes, glob_matches, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig, IndexState,
+    IndexStatus, IntelConfig, RedactionResult, SourceSlice, TestCoverageKind, UnitGlob,
     DEFAULT_DOC_WEIGHT,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
@@ -23,82 +23,211 @@ use crate::ToolError;
 
 static CONFINE_CHK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-static EXTRA_ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+static PEM_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:AWS_SECRET_ACCESS_KEY|[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)\s*[:=]\s*['"]?)([^\s'"]{8,})(['"]?)"#,
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\r?\n(?:Proc-Type|DEK-Info):[^\r\n]*)+(?:\r?\n[ \t]*)?)?(?:\r?\n[ \t]*[A-Za-z0-9+/=]{8,})*",
     )
-    .expect("valid extra env secret regex")
+    .expect("valid PEM secret regex")
 });
 
-static EXTRA_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid extra bearer regex")
-});
-
-static EXTRA_TOKEN_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+static TOKEN_PREFIX_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})\b",
+        r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
     )
-    .expect("valid extra token prefix regex")
+    .expect("valid token prefix secret regex")
 });
 
-static EXTRA_PEM_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+static BASIC_AUTH_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(https?://)([^:\s/@]+:[^@\s/]+)@").expect("valid basic auth URL regex")
+});
+
+static BEARER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer secret regex")
+});
+
+static UPPER_ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[A-Za-z0-9+/=\r\n \t:-]*)",
+        r#"(\b(?:AWS_SECRET_ACCESS_KEY|[A-Z][A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD|_PASSWD|_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|SECRET_|PASSWORD_|PASSWD_)[A-Z0-9_]*)[ \t]*=[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
     )
-    .expect("valid extra PEM header regex")
+    .expect("valid upper env secret regex")
 });
 
-/// Expanded secret redaction covering `intel_proto::redact_secrets` plus
-/// `AWS_SECRET_ACCESS_KEY` (and `*_SECRET*` / `*_ACCESS_KEY*` assignments),
-/// `AKIA[0-9A-Z]{16}`, `ghp_`/`github_pat_`, `sk-`, `Bearer `, and full or
-/// truncated PEM private key blocks.
+static NAMED_CRED_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:aws_secret_access_key|api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|private[_-]?key|client[_-]?secret|(?:auth|access|refresh|session|api|bot|github|gitlab|slack|npm|pypi)[_-]?token|password|passwd)\b[ \t]*([:=])[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
+    )
+    .expect("valid named cred secret regex")
+});
+
+fn is_non_secret_token_count_var(key: &str) -> bool {
+    key.ends_with("_TOKENS")
+        || key.ends_with("_TOKEN_BUDGET")
+        || key.ends_with("_TOKEN_LIMIT")
+        || key.ends_with("_TOKEN_COUNT")
+}
+
+/// Expanded secret redaction covering `AWS_SECRET_ACCESS_KEY` (and `UPPER_SNAKE_CASE`
+/// secret/token/password env assignments), named credential assignments,
+/// `AKIA[0-9A-Z]{16}`, `ghp_`/`github_pat_`, `sk-`, `Bearer `, basic-auth URLs,
+/// and full or truncated PEM private key blocks without corrupting code identifiers.
 pub fn redact_tool_secrets(text: &str) -> RedactionResult {
-    let base = redact_secrets(text);
-    let mut current = base.text;
-    let mut count = base.count;
+    let mut current = text.to_string();
+    let mut count = 0usize;
 
-    let pem_matches = EXTRA_PEM_HEADER_RE.find_iter(&current).count();
+    let pem_matches = PEM_SECRET_RE.find_iter(&current).count();
     if pem_matches > 0 {
         count += pem_matches;
-        current = EXTRA_PEM_HEADER_RE
+        current = PEM_SECRET_RE
             .replace_all(&current, "[REDACTED]")
             .into_owned();
     }
 
-    let tok_matches = EXTRA_TOKEN_PREFIX_RE.find_iter(&current).count();
+    let tok_matches = TOKEN_PREFIX_SECRET_RE.find_iter(&current).count();
     if tok_matches > 0 {
         count += tok_matches;
-        current = EXTRA_TOKEN_PREFIX_RE
+        current = TOKEN_PREFIX_SECRET_RE
             .replace_all(&current, "[REDACTED]")
             .into_owned();
     }
 
-    let bearer_matches = EXTRA_BEARER_RE.find_iter(&current).count();
-    if bearer_matches > 0 {
-        count += bearer_matches;
-        current = EXTRA_BEARER_RE
-            .replace_all(&current, "${1}[REDACTED]")
-            .into_owned();
-    }
-
-    let env_matches = EXTRA_ENV_SECRET_RE
-        .captures_iter(&current)
-        .filter(|caps| caps.get(2).map(|m| m.as_str()) != Some("[REDACTED]"))
-        .count();
-    if env_matches > 0 {
-        count += env_matches;
-        current = EXTRA_ENV_SECRET_RE
+    {
+        let mut url_hits = 0usize;
+        let replaced = BASIC_AUTH_URL_RE
             .replace_all(&current, |caps: &regex::Captures<'_>| {
-                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                if val == "[REDACTED]" || val.starts_with("[REDACTED]") {
-                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                let prefix = &caps[1];
+                let creds = &caps[2];
+                if creds.starts_with("[REDACTED]") {
+                    caps[0].to_string()
                 } else {
-                    format!("{prefix}[REDACTED]{suffix}")
+                    url_hits += 1;
+                    format!("{prefix}[REDACTED]@")
                 }
             })
             .into_owned();
+        if url_hits > 0 {
+            count += url_hits;
+            current = replaced;
+        }
+    }
+
+    {
+        let mut bearer_hits = 0usize;
+        let replaced = BEARER_SECRET_RE
+            .replace_all(&current, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let tok = &caps[2];
+                let looks_like_token =
+                    tok.len() >= 20 || tok.bytes().any(|b| !b.is_ascii_alphabetic());
+                if tok.starts_with("[REDACTED]") || !looks_like_token {
+                    caps[0].to_string()
+                } else {
+                    bearer_hits += 1;
+                    format!("{prefix}[REDACTED]")
+                }
+            })
+            .into_owned();
+        if bearer_hits > 0 {
+            count += bearer_hits;
+            current = replaced;
+        }
+    }
+
+    {
+        let snap = current.clone();
+        let snap_bytes = snap.as_bytes();
+        let mut upper_hits = 0usize;
+        let replaced = UPPER_ENV_SECRET_RE
+            .replace_all(&snap, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).expect("full match");
+                let prefix = &caps[1];
+                let key = prefix.split('=').next().unwrap_or("").trim();
+                if is_non_secret_token_count_var(key) {
+                    return full.as_str().to_string();
+                }
+                let eq_rel = prefix.find('=').unwrap_or(0);
+                let eq_abs = full.start() + eq_rel;
+                if snap_bytes.get(eq_abs + 1) == Some(&b'=') {
+                    return full.as_str().to_string();
+                }
+                let (val, quote) = if let Some(m) = caps.get(2) {
+                    (m.as_str(), "'")
+                } else if let Some(m) = caps.get(3) {
+                    (m.as_str(), "\"")
+                } else if let Some(m) = caps.get(4) {
+                    (m.as_str(), "")
+                } else {
+                    return full.as_str().to_string();
+                };
+                if val.starts_with("[REDACTED]") || val == "REDACTED" {
+                    return full.as_str().to_string();
+                }
+                if quote.is_empty() {
+                    let next_b = snap_bytes.get(full.end()).copied();
+                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
+                        return full.as_str().to_string();
+                    }
+                }
+                upper_hits += 1;
+                format!("{prefix}{quote}[REDACTED]{quote}")
+            })
+            .into_owned();
+        if upper_hits > 0 {
+            count += upper_hits;
+            current = replaced;
+        }
+    }
+
+    {
+        let snap = current.clone();
+        let snap_bytes = snap.as_bytes();
+        let mut cred_hits = 0usize;
+        let replaced = NAMED_CRED_SECRET_RE
+            .replace_all(&snap, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).expect("full match");
+                let prefix = &caps[1];
+                let sep_m = caps.get(2).expect("sep match");
+                let before_sep = sep_m
+                    .start()
+                    .checked_sub(1)
+                    .and_then(|i| snap_bytes.get(i).copied());
+                let after_sep = snap_bytes.get(sep_m.end()).copied();
+                if matches!(before_sep, Some(b':' | b'!' | b'=' | b'<' | b'>'))
+                    || matches!(after_sep, Some(b':' | b'='))
+                {
+                    return full.as_str().to_string();
+                }
+                let (val, quote) = if let Some(m) = caps.get(3) {
+                    (m.as_str(), "'")
+                } else if let Some(m) = caps.get(4) {
+                    (m.as_str(), "\"")
+                } else if let Some(m) = caps.get(5) {
+                    (m.as_str(), "")
+                } else {
+                    return full.as_str().to_string();
+                };
+                if val.starts_with("[REDACTED]") || val == "REDACTED" {
+                    return full.as_str().to_string();
+                }
+                if quote.is_empty() {
+                    let next_b = snap_bytes.get(full.end()).copied();
+                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
+                        return full.as_str().to_string();
+                    }
+                    if sep_m.as_str() == ":"
+                        && val.as_bytes()[0].is_ascii_uppercase()
+                        && val.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        return full.as_str().to_string();
+                    }
+                }
+                cred_hits += 1;
+                format!("{prefix}{quote}[REDACTED]{quote}")
+            })
+            .into_owned();
+        if cred_hits > 0 {
+            count += cred_hits;
+            current = replaced;
+        }
     }
 
     RedactionResult {
@@ -135,23 +264,75 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
 }
 
 /// Normalize a file path to a forward-slash relative path within `worktree_dir`.
+///
+/// - For absolute paths inside `worktree_dir` (matching raw, lexically cleaned, or
+///   canonicalized `worktree_dir`), returns the cleaned relative path.
+/// - For absolute paths OUTSIDE `worktree_dir`, preserves the leading `/` intact
+///   so [`resolve_worktree_path`] rejects them with `E_ARGUMENT_INVALID`.
+/// - For relative paths, collapses `.` and internal `..` while preserving leading
+///   `..` at depth 0 so parent-directory escapes are still rejected.
 pub fn normalize_rel_path(worktree_dir: &Path, raw: &str) -> String {
     let trimmed = raw.trim();
-    let candidate = Path::new(trimmed);
-    let rel = if candidate.is_absolute() {
-        candidate
-            .strip_prefix(worktree_dir)
-            .unwrap_or(candidate)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        trimmed.to_string()
-    };
-    let mut s = rel.replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    s.trim_start_matches('/').to_string()
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        let Some(clean_cand) = lexical_clean_abs(candidate) else {
+            return trimmed.to_string();
+        };
+        let stripped = clean_cand
+            .strip_prefix(worktree_dir)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                lexical_clean_abs(worktree_dir)
+                    .and_then(|wt| clean_cand.strip_prefix(&wt).ok().map(Path::to_path_buf))
+            })
+            .or_else(|| {
+                std::fs::canonicalize(worktree_dir)
+                    .ok()
+                    .and_then(|wt| clean_cand.strip_prefix(&wt).ok().map(Path::to_path_buf))
+            });
+        if let Some(rel_sub) = stripped {
+            return rel_sub
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_string();
+        }
+        return clean_cand.to_string_lossy().into_owned();
+    }
+
+    let normalized_slashes = trimmed.replace('\\', "/");
+    let mut leading_parents = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized_slashes.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    leading_parents += 1;
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    let mut out = vec![".."; leading_parents];
+    out.extend(parts);
+    out.join("/")
+}
+
+/// Returns `true` if `qualified_name` equals `sym_part` or ends with `sym_part`
+/// immediately after a `::` or `.` qualifier separator.
+pub fn qualified_name_matches_suffix(qualified_name: &str, sym_part: &str) -> bool {
+    if qualified_name == sym_part {
+        return true;
+    }
+    let Some(prefix) = qualified_name.strip_suffix(sym_part) else {
+        return false;
+    };
+    prefix.ends_with("::") || prefix.ends_with('.')
 }
 
 fn lexical_clean_abs(p: &Path) -> Option<PathBuf> {
@@ -228,6 +409,24 @@ pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<Pa
                 Component::CurDir => {}
                 Component::Normal(part) => clean.push(part),
                 Component::ParentDir => {
+                    if let Some(ref wt_root) = wt_canon {
+                        let mid = wt_root.join(&clean);
+                        if mid
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            let canon_mid = std::fs::canonicalize(&mid).map_err(|_| {
+                                ToolError::InvalidArgument(format!(
+                                    "symlink {rel_or_abs:?} cannot be resolved inside worktree"
+                                ))
+                            })?;
+                            if !canon_mid.starts_with(wt_root) {
+                                return Err(ToolError::InvalidArgument(format!(
+                                    "path {rel_or_abs:?} escapes worktree via symlink"
+                                )));
+                            }
+                        }
+                    }
                     if !clean.pop() {
                         return Err(ToolError::InvalidArgument(format!(
                             "path {rel_or_abs:?} escapes worktree"
@@ -751,12 +950,12 @@ pub fn wrap_checker_argv_with_confine(
     (wrapped, Some((bin.to_path_buf(), job_name)))
 }
 
-/// Strips `confine: ` status/trailer lines emitted by `aira confine` on `stderr`
-/// so stderr-emitting checkers (`go vet`) parse cleanly.
+/// Strips column-0 `confine: ` status/trailer lines emitted by `aira confine` on `stderr`
+/// so stderr-emitting checkers (`go vet`) parse cleanly without eating indented code snippets.
 pub fn strip_confine_stderr_lines(stderr: &str) -> String {
     stderr
         .lines()
-        .filter(|l| !l.trim_start().starts_with("confine:"))
+        .filter(|l| !l.starts_with("confine: "))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -988,8 +1187,12 @@ pub fn git_dirty_files(worktree_dir: &Path, pathspecs: &[String]) -> Option<Vec<
 }
 
 /// Return git blob SHA for `rel_path` at `git_ref` (e.g. `HEAD` or a merge-base SHA).
+/// Verifies `git cat-file -t` is `"blob"` so directory (`tree`) paths never falsely resolve as files.
 pub fn git_blob_sha(worktree_dir: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
     let spec = format!("{git_ref}:{rel_path}");
+    if run_git(worktree_dir, &["cat-file", "-t", &spec])?.trim() != "blob" {
+        return None;
+    }
     let out = run_git(worktree_dir, &["rev-parse", "--verify", &spec])?;
     let sha = out.trim();
     if sha.is_empty() {

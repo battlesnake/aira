@@ -137,8 +137,8 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 		if err := json.Unmarshal(diagReq.Params, &sentParams); err != nil {
 			t.Fatalf("unmarshal diagnose params: %v", err)
 		}
-		if sentParams.JobName != "gate" || sentParams.LogPath != "" {
-			t.Fatalf("must send job_name without single log_path override, got job_name=%q log_path=%q", sentParams.JobName, sentParams.LogPath)
+		if sentParams.JobName != waitPayload.ScopeID || sentParams.LogPath != "" {
+			t.Fatalf("must send exact ScopeID as job_name without single log_path override, got job_name=%q log_path=%q", sentParams.JobName, sentParams.LogPath)
 		}
 		if sentParams.ExitCode == nil || *sentParams.ExitCode != 1 || sentParams.TerminatedBy != "normal" {
 			t.Fatalf("must forward exit_code and terminated_by, got %+v", sentParams)
@@ -217,7 +217,7 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 		if gotExit != 137 {
 			t.Fatalf("human --wait --diagnose must preserve job exit 137, got %d (stdout=%q stderr=%q)", gotExit, stdout.String(), stderr.String())
 		}
-		if gotParams["terminated_by"] != "oom" || gotParams["job_name"] != "gate" {
+		if gotParams["terminated_by"] != "oom" || gotParams["job_name"] != oomPayload.ScopeID {
 			t.Fatalf("unexpected wire params: %+v", gotParams)
 		}
 		if _, hasLogPath := gotParams["log_path"]; hasLogPath {

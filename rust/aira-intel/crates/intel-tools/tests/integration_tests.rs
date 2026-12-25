@@ -2973,4 +2973,303 @@ MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
             res.text
         );
     }
+
+    // 4. Regression for #226 P1-1: code identifiers, type annotations, prose Bearer, and post-PEM lines preserved!
+    for safe_code in [
+        "let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT);",
+        "pub budget_tokens: Option<u32>,\npub max_output_tokens: Option<u32>,\npub client_secret: SecretString,",
+        "secret = config.LoadSecret()",
+        "// bearer authentication and Bearer credentials",
+        "const DEFAULT_BUDGET_TOKENS: u32 = 12000000;",
+    ] {
+        let r = redact_tool_secrets(safe_code);
+        assert!(
+            !r.redacted && r.text == safe_code,
+            "false-positive redaction corrupted safe code {safe_code:?} -> {:?}",
+            r.text
+        );
+    }
+    let pem_then_log = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB\n2026-12-25 03:00:00 ERROR server failed";
+    let pem_red = redact_tool_secrets(pem_then_log);
+    assert!(
+        pem_red.redacted
+            && !pem_red.text.contains("MIIEpAIBAAKCAQEA")
+            && pem_red
+                .text
+                .contains("2026-12-25 03:00:00 ERROR server failed"),
+        "truncated PEM redaction swallowed log line: {:?}",
+        pem_red.text
+    );
+}
+
+#[test]
+fn v3_review_regressions_ledger_escape_norm_path_homonyms_and_dir_targets() {
+    let wt = TempGitWorktree::new("v3-rev-reg");
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "store": {
+    "format": "entry-v1",
+    "dir": ".aira/entries",
+    "classes": [{"name": "tickets", "prefixes": ["VR"], "statuses": ["open"]}]
+  },
+  "intel": {
+    "checkers": {
+      "ok_chk": ["sh", "-c", "printf '[]'"]
+    }
+  }
+}"#,
+    );
+    wt.write_file("README.md", "# Root Doc\n\n## Intro\nHello\n");
+    wt.write_file(
+        ".env",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+    );
+    wt.write_file(
+        ".aira/entries/VR-100.md",
+        "title: Safe entry\nstatus: open\napi_key: \"secret_api_key_value_12345\"\n\nBody text.\n",
+    );
+    wt.write_file(
+        "internal/a/svc.go",
+        "package a\nfunc Foo() {}\nfunc Bar() {}\nfunc Charge() {}\n",
+    );
+    wt.write_file("configs/app.toml", "port = 8080\n");
+    wt.write_file("src/parse.rs", "pub fn unparse() {}\n");
+    wt.commit_all("init");
+
+    let mut store = MockIndexStore::ready();
+    let foo_sym = make_sym(
+        "internal/a/svc.go",
+        "Foo",
+        SymbolKind::Function,
+        "go",
+        2,
+        2,
+        false,
+    );
+    let bar_sym = make_sym(
+        "internal/a/svc.go",
+        "Bar",
+        SymbolKind::Function,
+        "go",
+        3,
+        3,
+        false,
+    );
+    let charge_sym = make_sym(
+        "internal/a/svc.go",
+        "Charge",
+        SymbolKind::Function,
+        "go",
+        4,
+        4,
+        false,
+    );
+    let unparse_sym = make_sym(
+        "src/parse.rs",
+        "unparse",
+        SymbolKind::Function,
+        "rust",
+        1,
+        1,
+        false,
+    );
+    store.add_symbol(foo_sym);
+    store.add_symbol(bar_sym);
+    store.add_symbol(charge_sym.clone());
+    store.add_symbol(unparse_sym);
+    store.add_edge(EdgeRecord {
+        src: "cmd/main.go::main".into(),
+        dst: charge_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "cmd/main.go".into(),
+        line: 10,
+        confidence: EdgeConfidence::Name,
+        meta: None,
+    });
+
+    // 1. P1-2a: `docs --op ledger` must reject `/etc/passwd` and `../../.env` with E_ARGUMENT_INVALID,
+    //    and redact frontmatter `fields` when reading a valid ledger entry from disk!
+    for bad_id in ["/etc/passwd", "../../.env", "../.env", "sub/VR-100"] {
+        let err = handle_docs(
+            &store,
+            &wt.scope(),
+            &DocsParams {
+                operation: DocsOperation::Ledger,
+                path: None,
+                section: None,
+                ids: Some(vec![bad_id.into()]),
+                query: None,
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.aira_code(),
+            codes::E_ARGUMENT_INVALID,
+            "ledger must reject {bad_id:?}, got {err:?}"
+        );
+    }
+    let ledger_ok = handle_docs(
+        &store,
+        &wt.scope(),
+        &DocsParams {
+            operation: DocsOperation::Ledger,
+            path: None,
+            section: None,
+            ids: Some(vec!["VR-100".into()]),
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("valid ledger entry from disk");
+    let ledger_json = serde_json::to_string(&ledger_ok.data).unwrap();
+    assert!(
+        !ledger_json.contains("secret_api_key_value_12345"),
+        "frontmatter fields must be redacted: {ledger_json}"
+    );
+
+    // 2. P1-2b: Outside-worktree absolute paths `/README.md` and `/etc/passwd` in `docs` (`toc`, `section`,
+    //    `index_hint`) and `.env` / `../outside.py` in `diff_diagnostics` must return E_ARGUMENT_INVALID!
+    for op in [
+        DocsOperation::Toc,
+        DocsOperation::Section,
+        DocsOperation::IndexHint,
+    ] {
+        for bad_path in ["/README.md", "/etc/passwd", ".env", "../outside.md"] {
+            let err = handle_docs(
+                &store,
+                &wt.scope(),
+                &DocsParams {
+                    operation: op,
+                    path: Some(bad_path.into()),
+                    section: Some("Intro".into()),
+                    ids: None,
+                    query: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.aira_code(),
+                codes::E_ARGUMENT_INVALID,
+                "docs {op:?} must reject {bad_path:?}, got {err:?}"
+            );
+        }
+    }
+    for bad_target in [".env", "../outside.py", "/etc/passwd"] {
+        let err = handle_impact(
+            &store,
+            &wt.scope(),
+            &ImpactParams {
+                operation: ImpactOperation::DiffDiagnostics,
+                targets: Some(vec![bad_target.into()]),
+                base: None,
+                checkers: None,
+                path: None,
+                selector: None,
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.aira_code(),
+            codes::E_ARGUMENT_INVALID,
+            "diff_diagnostics must reject explicit {bad_target:?}, got {err:?}"
+        );
+    }
+
+    // Mid-path `..` inside worktree (`internal/a/../a/svc.go`) collapses cleanly and resolves symbols!
+    let mid_insp = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "internal/a/../a/svc.go".into(),
+            targets: Vec::new(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(1000),
+            scope_dir: None,
+        },
+    )
+    .expect("mid-path .. inside worktree");
+    assert_eq!(mid_insp.data.symbols.len(), 3);
+
+    // 3. P1-3: File with 3 distinct functions (`Foo`, `Bar`, `Charge`) where only `Charge` has 1
+    //    `EdgeConfidence::Name` caller and 1 repo-wide definition must set `same_name_definitions = 0`!
+    assert_eq!(mid_insp.data.callers.unresolved_name_matches, 1);
+    assert_eq!(
+        mid_insp.data.callers.same_name_definitions, 0,
+        "distinct functions in the same file must not be counted as homonyms"
+    );
+    assert!(
+        !mid_insp
+            .data
+            .callers
+            .caller_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("definitions share bare name"),
+        "unexpected homonym note: {:?}",
+        mid_insp.data.callers.caller_note
+    );
+
+    // 4. P2-5: Directory target `configs` (a real git tree object `HEAD:configs` with 0 symbols)
+    //    must NOT falsely resolve as a file via `git_blob_sha`, `internal` falls through to
+    //    symbol search (`internal/a/svc.go`, never `"internal"`), and `src/parse.rs::parse`
+    //    must not suffix-match `unparse`!
+    for non_matching in ["configs", "src/parse.rs::parse"] {
+        let err = handle_impact(
+            &store,
+            &wt.scope(),
+            &ImpactParams {
+                operation: ImpactOperation::Preflight,
+                targets: Some(vec![non_matching.into()]),
+                base: Some("HEAD".into()),
+                checkers: None,
+                path: None,
+                selector: None,
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.aira_code(),
+            codes::E_NOT_FOUND,
+            "preflight must not falsely resolve {non_matching:?}, got {err:?}"
+        );
+    }
+    let dir_fallthrough = handle_impact(
+        &store,
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec!["internal".into()]),
+            base: Some("HEAD".into()),
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("directory target falls through to symbol search");
+    assert_eq!(
+        dir_fallthrough.data.preflight.unwrap().changed_paths,
+        vec!["internal/a/svc.go".to_string()]
+    );
+
+    // 5. P2-6: Indented `  confine:` snippet preserved while column-0 `confine: ` trailer stripped!
+    let mixed_stderr =
+        "  confine: helper label in compiler snippet\nconfine: slice=aira.slice peak-rss=10M\n";
+    let stripped = intel_tools::strip_confine_stderr_lines(mixed_stderr);
+    assert!(stripped.contains("  confine: helper label"));
+    assert!(!stripped.contains("slice=aira.slice"));
 }

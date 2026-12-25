@@ -188,9 +188,9 @@ func shouldDiagnoseConfineWait(result runner.ConfineWaitResult) bool {
 }
 
 func runConfineWaitDiagnose(ctx context.Context, result runner.ConfineWaitResult) intelclient.Response {
-	jobName := result.Name
+	jobName := result.ScopeID
 	if jobName == "" {
-		jobName = result.ScopeID
+		jobName = result.Name
 	}
 	// Do NOT pass a single log_path when job_name is available; Rust's job
 	// resolver reads BOTH stdout and stderr streams from the confine record.

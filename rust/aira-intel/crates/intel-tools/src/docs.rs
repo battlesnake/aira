@@ -152,6 +152,7 @@ fn handle_section(
             ToolError::InvalidArgument("docs `section` requires non-empty `section`".to_string())
         })?;
 
+    let _ = resolve_worktree_path(worktree_dir, raw_path)?;
     let rel_path = normalize_rel_path(worktree_dir, raw_path);
     let sections = load_doc_sections(store, scope, worktree_dir, &rel_path, docs_cfg)?;
     let matched = match_section(&sections, query).ok_or_else(|| {
@@ -311,6 +312,7 @@ fn handle_toc(
         .ok_or_else(|| {
             ToolError::InvalidArgument("docs `toc` requires non-empty `path`".to_string())
         })?;
+    let _ = resolve_worktree_path(worktree_dir, raw_path)?;
     let rel_path = normalize_rel_path(worktree_dir, raw_path);
     let all_sections = load_doc_sections(store, scope, worktree_dir, &rel_path, docs_cfg)?;
 
@@ -373,6 +375,11 @@ fn handle_ledger(
         let id = raw_id.trim();
         if id.is_empty() {
             continue;
+        }
+        if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+            return Err(ToolError::InvalidArgument(format!(
+                "invalid ledger id {id:?}: must not contain path separators or `..`"
+            )));
         }
 
         let mut record = match store.ledger_entry(scope, id)? {
@@ -572,15 +579,27 @@ fn load_ledger_entry_from_disk(
     aira_cfg: &intel_proto::AiraConfigSubset,
     id: &str,
 ) -> Option<LedgerRecord> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return None;
+    }
     let store_cfg = aira_cfg.store.as_ref()?;
-    let store_dir = worktree_dir.join(&store_cfg.dir);
+    let store_dir = resolve_worktree_path(worktree_dir, &store_cfg.dir).ok()?;
     let candidates = [
         store_dir.join(format!("{id}.md")),
         store_dir.join(format!("{id}.txt")),
         store_dir.join(id),
     ];
-    let file_path = candidates.into_iter().find(|p| p.is_file())?;
-    let raw = std::fs::read_to_string(&file_path).ok()?;
+    let file_path = candidates.into_iter().find_map(|cand| {
+        let resolved = resolve_worktree_path(worktree_dir, &cand.to_string_lossy()).ok()?;
+        resolved.is_file().then_some(resolved)
+    })?;
+    let raw_disk = std::fs::read_to_string(&file_path).ok()?;
+    let raw = redact_tool_secrets_str(&raw_disk);
     let rel = normalize_rel_path(worktree_dir, &file_path.to_string_lossy());
 
     let mut fields: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -598,13 +617,13 @@ fn load_ledger_entry_from_disk(
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
-                let val = v.trim();
+                let val = redact_tool_secrets_str(v.trim());
                 match key.as_str() {
-                    "title" => title = val.to_string(),
-                    "status" => status = val.to_string(),
-                    "class" => class = Some(val.to_string()),
+                    "title" => title = val,
+                    "status" => status = val,
+                    "class" => class = Some(val),
                     _ => {
-                        fields.insert(key, serde_json::Value::String(val.to_string()));
+                        fields.insert(key, serde_json::Value::String(val));
                     }
                 }
             }
@@ -737,11 +756,19 @@ fn handle_index_hint(
     budget: &mut TokenBudget,
     index_state: IndexState,
 ) -> Result<ToolOutcome<DocsResult>, ToolError> {
-    let target_doc = params
+    let target_doc = match params
         .path
         .as_deref()
-        .map(|p| normalize_rel_path(worktree_dir, p))
-        .filter(|s| !s.is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let _ = resolve_worktree_path(worktree_dir, raw)?;
+            let norm = normalize_rel_path(worktree_dir, raw);
+            (!norm.is_empty()).then_some(norm)
+        }
+        None => None,
+    };
 
     let configured: Vec<String> = if docs_cfg.index_files.is_empty() {
         DEFAULT_INDEX_FILES

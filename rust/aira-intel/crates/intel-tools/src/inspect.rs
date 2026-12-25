@@ -596,7 +596,7 @@ fn resolve_target(
                 .filter(|s| {
                     s.name == sym_part
                         || s.qualified_name == raw_target
-                        || s.qualified_name.ends_with(sym_part)
+                        || crate::util::qualified_name_matches_suffix(&s.qualified_name, sym_part)
                 })
                 .cloned()
                 .collect();
@@ -852,15 +852,7 @@ fn group_callers(
 
     groups.unresolved_name_matches = name_only_count;
     if name_only_count > 0 {
-        let mut distinct_defs = HashSet::new();
         let mut bare_names = BTreeSet::new();
-        for sym in selected_symbols {
-            if !sym.name.is_empty() {
-                bare_names.insert(sym.name.clone());
-                distinct_defs.insert((sym.file.clone(), sym.start_line, sym.name.clone()));
-            }
-        }
-        // Also extract trailing bare names from `EdgeConfidence::Name` destinations when inspecting by file.
         for edge in edges {
             if edge.confidence == EdgeConfidence::Name {
                 let short = edge
@@ -868,24 +860,35 @@ fn group_callers(
                     .rsplit(['.', ':'])
                     .next()
                     .unwrap_or(&edge.dst)
-                    .trim();
+                    .trim()
+                    .trim_end_matches('!');
+                let short = short.split('<').next().unwrap_or(short).trim();
                 if !short.is_empty() {
                     bare_names.insert(short.to_string());
                 }
             }
         }
+
+        let mut homonym_defs_total = 0usize;
         for bare in &bare_names {
+            let mut defs_for_name: HashSet<(String, u32)> = HashSet::new();
+            for sym in selected_symbols {
+                if sym.name == *bare {
+                    defs_for_name.insert((sym.file.clone(), sym.start_line));
+                }
+            }
             if let Ok(found) = store.find_symbols(scope, bare, 64) {
                 for s in found {
                     if s.name == *bare {
-                        distinct_defs.insert((s.file, s.start_line, s.name));
+                        defs_for_name.insert((s.file, s.start_line));
                     }
                 }
             }
+            if defs_for_name.len() > 1 {
+                homonym_defs_total += defs_for_name.len();
+            }
         }
-        if distinct_defs.len() > 1 {
-            groups.same_name_definitions = distinct_defs.len();
-        }
+        groups.same_name_definitions = homonym_defs_total;
 
         let total = edges.len();
         let note = if groups.same_name_definitions > 1 {

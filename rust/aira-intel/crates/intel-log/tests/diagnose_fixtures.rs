@@ -1803,4 +1803,33 @@ b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
             "unredacted secret {secret_sub:?} leaked in diagnose output: {raw_out}"
         );
     }
+
+    // 4. Regression for #226 P1-1: redaction must NEVER corrupt Rust/Go/TS code identifiers,
+    //    type annotations, prose `"Bearer authentication"`, or timestamped lines after a truncated PEM!
+    for safe_code in [
+        "let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT);",
+        "pub budget_tokens: Option<u32>,\npub max_output_tokens: Option<u32>,",
+        "secret = config.LoadSecret()",
+        "// Handles bearer authentication and Bearer credentials validation",
+        "const DEFAULT_BUDGET_TOKENS: u32 = 12000000;",
+    ] {
+        let r = intel_log::redact_log_secrets(safe_code);
+        assert!(
+            !r.redacted && r.text == safe_code,
+            "false-positive redaction corrupted safe code {safe_code:?} -> {:?}",
+            r.text
+        );
+    }
+
+    let pem_then_log = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB\n2026-12-25 03:00:00 ERROR server failed\n";
+    let pem_red = intel_log::redact_log_secrets(pem_then_log);
+    assert!(pem_red.redacted);
+    assert!(
+        !pem_red.text.contains("MIIEpAIBAAKCAQEA")
+            && pem_red
+                .text
+                .contains("2026-12-25 03:00:00 ERROR server failed"),
+        "truncated PEM redaction must preserve subsequent log line, got {:?}",
+        pem_red.text
+    );
 }

@@ -472,7 +472,7 @@ fn resolve_preflight_target(
             .filter(|s| {
                 s.name == sym_part
                     || s.qualified_name == raw_target
-                    || s.qualified_name.ends_with(sym_part)
+                    || crate::util::qualified_name_matches_suffix(&s.qualified_name, sym_part)
             })
             .collect();
         if !matching.is_empty() {
@@ -695,11 +695,21 @@ fn handle_diff_diagnostics(
 ) -> Result<ToolOutcome<ImpactResult>, ToolError> {
     let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref());
     let target_files: Vec<String> = match params.targets {
-        Some(ref t) if !t.is_empty() => t
-            .iter()
-            .map(|p| normalize_rel_path(worktree_dir, p))
-            .filter(|p| !p.is_empty())
-            .collect(),
+        Some(ref t) if !t.is_empty() => {
+            let mut validated = Vec::with_capacity(t.len());
+            for raw_p in t {
+                let trimmed = raw_p.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let _ = resolve_worktree_path(worktree_dir, trimmed)?;
+                let norm = normalize_rel_path(worktree_dir, trimmed);
+                if !norm.is_empty() {
+                    validated.push(norm);
+                }
+            }
+            validated
+        }
         _ => git_changed_files(worktree_dir, base_sha.as_deref()),
     };
 
@@ -1228,7 +1238,7 @@ fn run_checker(
     let cleaned_stderr = if confine_meta.is_some() {
         strip_confine_stderr_lines(&raw_stderr)
     } else {
-        raw_stderr.into_owned()
+        raw_stderr.to_string()
     };
     let trimmed_out = stdout.trim();
     let trimmed_err = cleaned_stderr.trim();
@@ -1248,10 +1258,15 @@ fn run_checker(
     if out.status_code == Some(0) {
         return Ok(Vec::new());
     }
+    let detail_stderr = if trimmed_err.is_empty() {
+        raw_stderr.trim()
+    } else {
+        trimmed_err
+    };
     Err(CheckerRunError::Failed(format!(
         "checker `{checker_name}` exited with {:?} and empty stdout: {}",
         out.status_code,
-        redact_tool_secrets_str(trimmed_err)
+        redact_tool_secrets_str(detail_stderr)
     )))
 }
 
