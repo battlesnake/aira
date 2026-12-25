@@ -602,12 +602,14 @@ impl SqliteIndexStore {
         let mut invalidated_blobs: Vec<String> = Vec::new();
         for p in &deleted_paths {
             if let Some(old_sha) = existing_files.get(p) {
-                invalidated_blobs.push(old_sha.clone());
+                if !old_sha.is_empty() {
+                    invalidated_blobs.push(old_sha.clone());
+                }
             }
         }
         for (p, new_sha) in &to_index {
             if let Some(old_sha) = existing_files.get(p) {
-                if old_sha != new_sha {
+                if !old_sha.is_empty() && old_sha != new_sha {
                     invalidated_blobs.push(old_sha.clone());
                 }
             }
@@ -2530,7 +2532,9 @@ impl SqliteIndexStore {
             return Ok(Vec::new());
         }
 
-        let explicit_model = model_filter.map(str::trim).filter(|s| !s.is_empty());
+        let explicit_model = model_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
         let resolved_active_model: Option<String> = match explicit_model {
             Some(m) => Some(m.to_string()),
             None => self.resolve_active_embed_model(scope, &cache),
@@ -4300,7 +4304,7 @@ fn enrich_embedding_hit(
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-            if has_any_docs {
+            if has_any_docs || has_completed_sync(conn) {
                 return Ok(None);
             }
         } else if let Ok(legacy_id) = rest.parse::<i64>() {
@@ -4342,6 +4346,16 @@ fn enrich_embedding_hit(
                     snippet: first_nonempty_excerpt(&body, 320).or(Some(heading)),
                     score,
                 }));
+            }
+            let has_any_docs: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM doc_sections LIMIT 1)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_any_docs || has_completed_sync(conn) {
+                return Ok(None);
             }
         }
     }
@@ -4426,7 +4440,7 @@ fn enrich_embedding_hit(
                 |r| r.get(0),
             )
             .unwrap_or(false);
-        if has_any_ledgers {
+        if has_any_ledgers || has_completed_sync(conn) {
             return Ok(None);
         }
     }
@@ -4496,6 +4510,15 @@ fn enrich_embedding_hit(
                 score,
             }));
         }
+
+        let has_any_symbols: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM symbols LIMIT 1)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(false);
+        if has_any_symbols || has_completed_sync(conn) {
+            return Ok(None);
+        }
     }
 
     // 4. Fallback for synthetic unit-test embedding records (`doc:a`, `doc:routing`, `sym:c`).
@@ -4519,6 +4542,15 @@ fn enrich_embedding_hit(
         snippet: None,
         score,
     }))
+}
+
+fn has_completed_sync(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'complete' AND value = '1')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
 }
 
 fn resolve_safe_worktree_path(worktree_dir: &Path, rel_path: &str) -> Result<PathBuf, StoreError> {

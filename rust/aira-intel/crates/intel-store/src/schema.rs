@@ -144,6 +144,17 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         rebuild_fts_files(&tx)?;
     }
 
+    if version > 0 && version < 3 {
+        // Clear cached code-file blob hashes on pre-v3 upgrades so the next normal `sync`
+        // (without `--force`) re-extracts v3 Go/Rust/Python import-alias edge metadata and
+        // upgrades cross-package callers from `name` to `ast`, while keeping `status = ready`
+        // and backfilled `edges.dst_name` queries immediately operational.
+        tx.execute("UPDATE files SET blob_sha = '' WHERE kind = 'code';", [])
+            .map_err(|e| {
+                StoreError::Backend(format!("invalidate pre-v3 code file blob hashes: {e}"))
+            })?;
+    }
+
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| StoreError::Backend(format!("set user_version: {e}")))?;
 
@@ -522,6 +533,33 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_commits USING fts5(
     author,
     files,
     ledger_ids
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
+    symbol_id UNINDEXED,
+    name,
+    ident_tokens,
+    qualified_name,
+    file,
+    path_tokens,
+    signature
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(
+    section_id UNINDEXED,
+    path,
+    path_tokens,
+    heading,
+    heading_tokens,
+    slug,
+    body_text
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_files USING fts5(
+    path UNINDEXED,
+    path_exact,
+    path_tokens,
+    language
 );
 "#;
 

@@ -1243,10 +1243,8 @@ impl VectorIndex for SqliteVectorIndexAdapter {
                 if path.is_empty() {
                     return None;
                 }
-                if let Some(g) = scope_glob {
-                    if !intel_verify::glob_matches(g, &path) {
-                        return None;
-                    }
+                if !intel_scout::path_in_scope(&path, scope_glob) {
+                    return None;
                 }
                 // Filter out paths deleted or escaping outside the caller's live worktree.
                 if !intel_verify::resolve_worktree_path(wt_root, &path)
@@ -2881,5 +2879,79 @@ mod tests {
             .lock()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn sqlite_vector_adapter_accepts_directory_prefix_and_empty_scopes() {
+        use intel_store::{EmbeddingRecord, EmbeddingStore, IndexWriter, VectorEncoding};
+
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-vec-scope-")
+            .tempdir()
+            .expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(repo.join("rust/aira-intel/src")).expect("mkdir");
+        fs::write(
+            repo.join("rust/aira-intel/src/main.rs"),
+            "fn main() {}\nfn run_cli() {}\n",
+        )
+        .expect("write");
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@aira.local"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let common = fs::canonicalize(repo.join(".git"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let scope = WorktreeScope::new(common, repo.to_string_lossy());
+        let mut store = SqliteIndexStore::with_cache_dir(&cache);
+        store.sync(&scope, false).expect("sync");
+        store
+            .upsert_embedding(
+                &scope,
+                &EmbeddingRecord {
+                    key: "sym:rust/aira-intel/src/main.rs::run_cli".to_string(),
+                    kind: "symbol".to_string(),
+                    path: Some("rust/aira-intel/src/main.rs".to_string()),
+                    blob_sha: Some("b1".to_string()),
+                    model: "qwen3-embedding:0.6b".to_string(),
+                    encoding: VectorEncoding::F16,
+                    vector: vec![1.0, 0.0],
+                },
+            )
+            .expect("upsert_embedding");
+
+        let adapter = SqliteVectorIndexAdapter {
+            store: Arc::new(store),
+            scope,
+            embed_model: Some("default".to_string()),
+        };
+
+        // Plain directory prefix (no trailing `/**`) and empty scope `""` must both match,
+        // while `"default"` embed_model must resolve to the stored `"qwen3-embedding:0.6b"` rows.
+        assert_eq!(
+            adapter
+                .search(&[1.0, 0.0], 5, Some("rust/aira-intel"))
+                .len(),
+            1
+        );
+        assert_eq!(adapter.search(&[1.0, 0.0], 5, Some("")).len(), 1);
+        assert!(adapter.search(&[1.0, 0.0], 5, Some("cmd/aira")).is_empty());
     }
 }

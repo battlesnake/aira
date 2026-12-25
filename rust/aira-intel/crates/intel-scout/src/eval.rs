@@ -1775,12 +1775,34 @@ mod tests {
             extra_ledgers,
         };
 
-        // Also seed `InMemoryVectorIndex` with HEAD vector items for the post-parent additions
-        // inside those pre-existing files (`sym:*`, `doc:*`, `ledger:*`).
+        struct SemanticRoutingEmbedder;
+        impl crate::retrieval::EmbeddingProvider for SemanticRoutingEmbedder {
+            fn embed(
+                &self,
+                texts: &[String],
+                _deadline: std::time::Instant,
+            ) -> Result<Vec<Vec<f32>>, crate::retrieval::RetrievalError> {
+                Ok(texts
+                    .iter()
+                    .map(|t| {
+                        if t.contains("socket_handshake_semantic") {
+                            vec![0.0, 1.0]
+                        } else {
+                            vec![1.0, 0.0]
+                        }
+                    })
+                    .collect())
+            }
+        }
+
+        // Seed `InMemoryVectorIndex` with `SqliteVectorIndexAdapter`-shaped canonical HEAD keys
+        // (`sym:<file>:<head_line>:<sym_id>` and `doc:<path>:<head_line>:<slug>`) for both
+        // post-parent additions AND the line-shifted pre-existing symbol `LegacyDial` (line 28 at HEAD,
+        // line 3 at `parent_sha`).
         let vindex = Arc::new(InMemoryVectorIndex::new_f16());
         vindex.upsert_f32(
             VectorItem {
-                id: "sym:pkg/client.go::CanonicalizePath".to_string(),
+                id: "sym:pkg/client.go:32:pkg/client.go::CanonicalizePath".to_string(),
                 path: "pkg/client.go".to_string(),
                 start_line: 32,
                 end_line: 34,
@@ -1791,7 +1813,7 @@ mod tests {
         );
         vindex.upsert_f32(
             VectorItem {
-                id: "doc:CLAUDE.md:leakfreesection".to_string(),
+                id: "doc:CLAUDE.md:5:leakfreesection".to_string(),
                 path: "CLAUDE.md".to_string(),
                 start_line: 5,
                 end_line: 7,
@@ -1811,11 +1833,22 @@ mod tests {
             },
             &[1.0, 0.0],
         );
+        vindex.upsert_f32(
+            VectorItem {
+                id: "sym:pkg/client.go:28:pkg/client.go::LegacyDial".to_string(),
+                path: "pkg/client.go".to_string(),
+                start_line: 28,
+                end_line: 30,
+                kind: "symbol".to_string(),
+                preview: "func LegacyDial() int".to_string(),
+            },
+            &[0.0, 1.0],
+        );
 
         let cfg = IntelConfig::default();
         let engine = LocalScoutEngine::new(cfg.clone())
             .unwrap()
-            .with_embedding_provider(Arc::new(ZeroEmbedder))
+            .with_embedding_provider(Arc::new(SemanticRoutingEmbedder))
             .with_vector_index(vindex);
         let verifier = MechanicalVerifier::new(cfg);
 
@@ -1846,16 +1879,40 @@ mod tests {
             ground_truth_tests: vec![],
             ground_truth_ledger_ids: vec!["VR-100".to_string()],
         };
+        // Case 3 (P1-1 vector-only line-shift regression): semantic query with ZERO FTS overlap
+        // retrieves `LegacyDial` strictly via `SqliteVectorIndexAdapter` canonical key
+        // `sym:pkg/client.go:28:pkg/client.go::LegacyDial` and projects it back to `parent_sha` line 3!
+        let vector_shifted_case = PrEvalCase {
+            pr_id: pr_sha[..12].to_string(),
+            parent_sha: parent_sha.clone(),
+            title: "socket_handshake_semantic".to_string(),
+            body: String::new(),
+            scope: None,
+            max_tokens: Some(500),
+            ground_truth_files: vec!["pkg/client.go".to_string()],
+            ground_truth_tests: vec![],
+            ground_truth_ledger_ids: vec![],
+        };
 
         let report = run_pr_eval_with_engine(
             &engine,
             &store,
             &verifier,
             &scope,
-            &[leak_case, honest_case.clone()],
+            &[leak_case, honest_case.clone(), vector_shifted_case],
         )
         .expect("eval report");
-        assert_eq!(report.cases.len(), 2);
+        assert_eq!(report.cases.len(), 3);
+
+        let vec_shifted_res = &report.cases[2];
+        assert!(
+            vec_shifted_res
+                .retrieved_files
+                .contains(&"pkg/client.go".to_string()),
+            "vector hit sym:pkg/client.go:28:pkg/client.go::LegacyDial was dropped on line-shifted file: {:?}",
+            vec_shifted_res.retrieved_files
+        );
+        assert_eq!(vec_shifted_res.file_recall.recall_at_5, 1.0);
 
         let leak_res = &report.cases[0];
         assert!(

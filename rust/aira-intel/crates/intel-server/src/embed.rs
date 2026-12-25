@@ -281,12 +281,14 @@ pub fn run_embed(
         });
     };
 
-    let mut client = LocalGpuClient::from_urls(None, Some(embed_url)).map_err(|err| {
+    let embed_gpu = intel_proto::GpuConfig {
+        embed_url: Some(embed_url.to_string()),
+        embed_model: config.gpu.embed_model.clone(),
+        ..intel_proto::GpuConfig::default()
+    };
+    let client = LocalGpuClient::from_gpu_config(&embed_gpu).map_err(|err| {
         BackendError::ConfigInvalid(format!("invalid intel.gpu.embed_url {embed_url:?}: {err}"))
     })?;
-    if let Some(ref model) = config.gpu.embed_model {
-        client = client.with_embed_model(model.as_str());
-    }
     let provider = HttpEmbeddingProvider::new(client);
 
     let mut effective_model = provider

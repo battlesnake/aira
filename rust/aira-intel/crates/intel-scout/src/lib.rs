@@ -29,10 +29,10 @@ pub use crate::prompt::{
     build_repair_prompt, build_stable_system_prompt, scout_tool_definitions, RepoMapPrefix,
 };
 pub use crate::retrieval::{
-    cosine_similarity_f16, cosine_similarity_f32, f16_to_f32, f32_to_f16, retrieve_hybrid,
-    rrf_fuse_keys, EmbeddingProvider, FusedCandidate, HttpEmbeddingProvider, InMemoryVectorIndex,
-    RerankProvider, RerankScore, RetrievalBundle, RetrievalError, ScoredVectorHit, VectorIndex,
-    VectorItem, RRF_K,
+    cosine_similarity_f16, cosine_similarity_f32, f16_to_f32, f32_to_f16, path_in_scope,
+    retrieve_hybrid, rrf_fuse_keys, EmbeddingProvider, FusedCandidate, HttpEmbeddingProvider,
+    InMemoryVectorIndex, RerankProvider, RerankScore, RetrievalBundle, RetrievalError,
+    ScoredVectorHit, VectorIndex, VectorItem, RRF_K,
 };
 pub use crate::scout::{
     build_partial_facts_brief, handle_scout, parse_scout_draft, LocalScoutEngine,

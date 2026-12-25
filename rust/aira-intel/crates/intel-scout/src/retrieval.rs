@@ -469,6 +469,9 @@ pub fn retrieve_hybrid(
                 Ok(mut vecs) => {
                     if let Some(qvec) = vecs.pop() {
                         for hit in vindex.search(&qvec, 20, scope_glob) {
+                            if hit.score <= 0.0 {
+                                continue;
+                            }
                             if let Some(canonical_key) = canonicalize_vector_hit(
                                 store,
                                 scope,
@@ -927,12 +930,26 @@ fn canonicalize_vector_hit(
 
     // 3. `sym:<symbol_id>` or `sym:<file>:<line>:<symbol_id>`
     if let Some(sym_rest) = item.id.strip_prefix("sym:") {
-        let norm_path = normalize_rel_path(&item.path);
+        let mut norm_path = normalize_rel_path(&item.path);
+        let parsed = parse_canonical_sym_rest(sym_rest, &norm_path);
+        if norm_path.is_empty() {
+            if let Some((file_part, _)) = parsed {
+                norm_path = normalize_rel_path(file_part);
+            }
+        }
+        let extracted_id = parsed.map(|(_, eid)| eid);
+
         if !norm_path.is_empty() && path_in_scope(&norm_path, scope_glob) {
             let syms = store.symbols_in_file(scope, &norm_path)?;
-            if let Some(sym) = syms.into_iter().find(|s| {
-                s.id == sym_rest || format!("{}:{}:{}", s.file, s.start_line, s.id) == sym_rest
-            }) {
+            let matched_sym = syms
+                .into_iter()
+                .filter(|s| {
+                    s.id == sym_rest
+                        || extracted_id.is_some_and(|eid| s.id == eid)
+                        || format!("{}:{}:{}", s.file, s.start_line, s.id) == sym_rest
+                })
+                .min_by_key(|s| s.start_line.abs_diff(item.start_line));
+            if let Some(sym) = matched_sym {
                 let key = format!("sym:{}:{}:{}", sym.file, sym.start_line, sym.id);
                 symbol_map.entry(key.clone()).or_insert(sym);
                 return Ok(Some(key));
@@ -951,6 +968,38 @@ fn canonicalize_vector_hit(
     let key = item.id.clone();
     vector_map.entry(key.clone()).or_insert(item);
     Ok(Some(key))
+}
+
+/// Extracts `(file, symbol_id)` from a canonicalized `sym:` suffix of the form
+/// `<file>:<line_digits>:<symbol_id>`, preferring `norm_path` prefix matching first
+/// and falling back to first-colon splitting when `item.path` was empty/unnormalized.
+fn parse_canonical_sym_rest<'a>(sym_rest: &'a str, norm_path: &str) -> Option<(&'a str, &'a str)> {
+    if !norm_path.is_empty() {
+        if let Some(after_file) = sym_rest
+            .strip_prefix(norm_path)
+            .and_then(|r| r.strip_prefix(':'))
+        {
+            if let Some((digits, extracted_id)) = after_file.split_once(':') {
+                if !digits.is_empty()
+                    && digits.chars().all(|c| c.is_ascii_digit())
+                    && !extracted_id.is_empty()
+                {
+                    return Some((&sym_rest[..norm_path.len()], extracted_id));
+                }
+            }
+        }
+    }
+    let (file_part, after_first_colon) = sym_rest.split_once(':')?;
+    let (digits, extracted_id) = after_first_colon.split_once(':')?;
+    if !file_part.is_empty()
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && !extracted_id.is_empty()
+    {
+        Some((file_part, extracted_id))
+    } else {
+        None
+    }
 }
 
 /// Reads lines `[start_line, end_line]` from the live worktree (preferring `IndexStore`,

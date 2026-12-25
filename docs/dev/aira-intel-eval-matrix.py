@@ -379,15 +379,31 @@ def run_grep_eval_for_repo(repo: pathlib.Path, limit: int) -> dict[str, Any]:
                     for p in matched_paths:
                         path_bonus[p] = path_bonus.get(p, 0.0) + (0.6 * p_idf)
 
-        # 2. Per-term `git grep -I -i -c -F -e <term>` against `parent_sha` (`<= 5` calls)
+        # 2. Per-term `git grep --threads=4 -I -i -c -F -e <term>` against `parent_sha` (`<= 5` calls)
         #    so distinct-term IDF coordination outranks single-term high-frequency noise.
         prefix = f"{parent_sha}:"
         for term in terms:
-            gproc = run_cmd(
-                ["git", "-C", str(repo), "grep", "-I", "-i", "-c", "-F", "-e", term, parent_sha],
-                env=git_env,
-                timeout=60,
-            )
+            try:
+                gproc = run_cmd(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "grep",
+                        "--threads=4",
+                        "-I",
+                        "-i",
+                        "-c",
+                        "-F",
+                        "-e",
+                        term,
+                        parent_sha,
+                    ],
+                    env=git_env,
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                continue
             if gproc.returncode not in (0, 1):
                 continue
             per_term_counts: dict[str, int] = {}

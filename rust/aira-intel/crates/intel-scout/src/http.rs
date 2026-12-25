@@ -735,18 +735,40 @@ impl LocalGpuClient {
         })
     }
 
-    /// Constructs a loopback-validated [`LocalGpuClient`] from [`GpuConfig`],
-    /// propagating any runtime `llm_model`, `embed_model`, and `max_output_tokens`.
+    /// Constructs a loopback-validated [`LocalGpuClient`] strictly from [`GpuConfig`],
+    /// propagating any `llm_model`, `embed_model`, and `max_output_tokens` without
+    /// reading process-global environment variables directly.
     pub fn from_gpu_config(gpu: &GpuConfig) -> Result<Self, HttpError> {
-        let mut client = Self::from_urls(gpu.llm_url.as_deref(), gpu.embed_url.as_deref())?
-            .with_max_output_tokens(gpu.effective_max_output_tokens());
-        if let Some(ref model) = gpu.llm_model {
-            client = client.with_llm_model(model.as_str());
-        }
-        if let Some(ref model) = gpu.embed_model {
-            client = client.with_embed_model(model.as_str());
-        }
-        Ok(client)
+        let llm = match gpu.llm_url.as_deref() {
+            Some(u) if !u.trim().is_empty() => Some(LoopbackEndpoint::parse(u)?),
+            _ => None,
+        };
+        let embed = match gpu.embed_url.as_deref() {
+            Some(u) if !u.trim().is_empty() => Some(LoopbackEndpoint::parse(u)?),
+            _ => None,
+        };
+        let llm_model = gpu
+            .llm_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-scout")
+            .to_string();
+        let embed_model = gpu
+            .embed_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        Ok(Self {
+            llm,
+            embed,
+            llm_model,
+            embed_model,
+            rerank_model: "local-rerank".to_string(),
+            max_output_tokens: gpu.effective_max_output_tokens(),
+        })
     }
 
     pub fn with_llm_model(mut self, model: impl Into<String>) -> Self {
@@ -1229,5 +1251,13 @@ mod tests {
             reqs[1].1["model"].as_str(),
             Some("qwen2.5-coder:7b-instruct-q4_K_M")
         );
+
+        // When `GpuConfig` has `embed_model: None` and `llm_model: None`, `from_gpu_config`
+        // must default deterministically to `"default"` / `"local-scout"` without reading
+        // process-global environment variables directly.
+        let cleared = GpuConfig::default();
+        let cleared_client = LocalGpuClient::from_gpu_config(&cleared).expect("cleared gpu");
+        assert_eq!(cleared_client.embed_model(), "default");
+        assert_eq!(cleared_client.llm_model(), "local-scout");
     }
 }

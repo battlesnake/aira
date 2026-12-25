@@ -1997,16 +1997,24 @@ fn v3_schema_migration_v2_to_v3_backfills_dst_name_without_resync() {
     let db_path = tmp.path().join("v2.sqlite");
     init_git_repo(&repo);
 
+    write_rel(&repo, "go.mod", "module example.com/testmod\n\ngo 1.22\n");
     write_rel(
         &repo,
         "pkg/svc.go",
-        "package pkg\ntype S struct{}\nfunc (s *S) Run() {}\n",
+        "package pkg\ntype S struct{}\nfunc (s *S) Run() {}\nfunc ExitForCode() int { return 0 }\n",
+    );
+    write_rel(
+        &repo,
+        "cmd/app.go",
+        "package main\nimport \"example.com/testmod/pkg\"\nfunc main() { _ = pkg.ExitForCode() }\n",
     );
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "v2 seed"]);
     let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    let svc_sha = run_git(&repo, &["rev-parse", "HEAD:pkg/svc.go"]);
+    let app_sha = run_git(&repo, &["rev-parse", "HEAD:cmd/app.go"]);
 
-    // Construct a schema v2 database WITHOUT `edges.dst_name`.
+    // Construct a schema v2 database WITHOUT `edges.dst_name` or v3 import-alias `meta_json`.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -2031,14 +2039,24 @@ fn v3_schema_migration_v2_to_v3_backfills_dst_name_without_resync() {
         )
         .unwrap();
         conn.execute(
+            "INSERT INTO files (path, blob_sha, language, kind, line_count, indexed_at)
+             VALUES ('pkg/svc.go', ?1, 'go', 'code', 4, 1), ('cmd/app.go', ?2, 'go', 'code', 3, 1)",
+            rusqlite::params![svc_sha, app_sha],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO symbols (id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha)
-             VALUES ('pkg/svc.go::S.Run', 'Run', 'S.Run', 'method', 'go', 'pkg/svc.go', 3, 3, 'func (s *S) Run()', 'S', 0, 'b1')",
+             VALUES ('pkg/svc.go::S.Run', 'Run', 'S.Run', 'method', 'go', 'pkg/svc.go', 3, 3, 'func (s *S) Run()', 'S', 0, 'b1'),
+                    ('pkg/svc.go::ExitForCode', 'ExitForCode', 'ExitForCode', 'function', 'go', 'pkg/svc.go', 4, 4, 'func ExitForCode() int', NULL, 0, 'b1'),
+                    ('cmd/app.go::main', 'main', 'main', 'function', 'go', 'cmd/app.go', 3, 3, 'func main()', NULL, 0, 'b2')",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO edges (src, dst, kind, file, line, confidence, meta_json)
-             VALUES ('pkg/caller.go::main', 's.Run', 'calls', 'pkg/caller.go', 10, 'ast', NULL)",
+             VALUES ('pkg/caller.go::main', 's.Run', 'calls', 'pkg/caller.go', 10, 'ast', NULL),
+                    ('cmd/app.go:2', 'example.com/testmod/pkg', 'imports', 'cmd/app.go', 2, 'ast', NULL),
+                    ('cmd/app.go::main', 'pkg.ExitForCode', 'calls', 'cmd/app.go', 3, 'ast', NULL)",
             [],
         )
         .unwrap();
@@ -2049,13 +2067,25 @@ fn v3_schema_migration_v2_to_v3_backfills_dst_name_without_resync() {
         .to_string_lossy()
         .into_owned();
     let scope = WorktreeScope::new(common, repo.to_string_lossy());
-    let store = SqliteIndexStore::with_db_path(&db_path);
+    let mut store = SqliteIndexStore::with_db_path(&db_path);
 
-    // Without re-syncing, v2->v3 migration backfilled `dst_name = 'Run'` so `edges_to` works immediately!
+    // Without re-syncing, v2->v3 migration backfilled `dst_name` so `edges_to` works immediately!
     let callers = store.edges_to(&scope, "pkg/svc.go::S.Run").unwrap();
     assert_eq!(callers.len(), 1);
     assert_eq!(callers[0].src, "pkg/caller.go::main");
     assert_eq!(callers[0].confidence, EdgeConfidence::Name);
+
+    let pre_sync_exit_callers = store.edges_to(&scope, "pkg/svc.go::ExitForCode").unwrap();
+    assert_eq!(pre_sync_exit_callers.len(), 1);
+    assert_eq!(pre_sync_exit_callers[0].confidence, EdgeConfidence::Name);
+
+    // On the next normal `sync` (force = false!), invalidated v2 code `files.blob_sha`
+    // triggers automatic re-extraction of v3 Go import aliases -> upgrades to `Ast`!
+    store.sync(&scope, false).unwrap();
+    let post_sync_exit_callers = store.edges_to(&scope, "pkg/svc.go::ExitForCode").unwrap();
+    assert_eq!(post_sync_exit_callers.len(), 1);
+    assert_eq!(post_sync_exit_callers[0].src, "cmd/app.go::main");
+    assert_eq!(post_sync_exit_callers[0].confidence, EdgeConfidence::Ast);
 }
 
 #[test]
@@ -2626,4 +2656,79 @@ fn v3_idx4_configured_embed_model_with_zero_rows_does_not_fallback_and_git_honor
         .unwrap();
     assert_eq!(hits_after_embed.len(), 1);
     assert_eq!(hits_after_embed[0].model, "qwen3-embedding:0.6b");
+
+    // Passing explicit `Some("default")` or `Some("DEFAULT")` must NOT filter `row.model == "default"`;
+    // it delegates to active model resolution and returns the `qwen3-embedding:0.6b` row.
+    let hits_default_filter = store
+        .search_embeddings_for_model(&scope, &[1.0, 0.0, 0.0], None, Some("default"), 10)
+        .unwrap();
+    assert_eq!(hits_default_filter.len(), 1);
+    assert_eq!(hits_default_filter[0].model, "qwen3-embedding:0.6b");
+}
+
+#[test]
+fn v3_stale_deleted_symbol_and_legacy_doc_embeddings_do_not_fall_through() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "lib.py",
+        "def old_fn():\n    return 1\n\ndef keep_fn():\n    return 2\n",
+    );
+    write_rel(&repo, "docs/old.md", "# Old Section\n\nBody.\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "v1"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    for (key, kind, path) in [
+        ("sym:lib.py::old_fn", "symbol", "lib.py"),
+        ("sym:lib.py::keep_fn", "symbol", "lib.py"),
+        ("doc:999999", "doc", "docs/old.md"),
+    ] {
+        store
+            .upsert_embedding(
+                &scope,
+                &EmbeddingRecord {
+                    key: key.to_string(),
+                    kind: kind.to_string(),
+                    path: Some(path.to_string()),
+                    blob_sha: Some("b1".to_string()),
+                    model: "qwen3-embedding:0.6b".to_string(),
+                    encoding: VectorEncoding::F16,
+                    vector: vec![1.0, 0.0],
+                },
+            )
+            .unwrap();
+    }
+
+    // Rename `old_fn` -> `new_fn` and delete `docs/old.md`, then sync WITHOUT re-running `embed`.
+    write_rel(
+        &repo,
+        "lib.py",
+        "def new_fn():\n    return 1\n\ndef keep_fn():\n    return 2\n",
+    );
+    fs::remove_file(repo.join("docs/old.md")).unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "v2"]);
+    store.sync(&scope, false).unwrap();
+
+    let hits = store
+        .search_embeddings_for_model(&scope, &[1.0, 0.0], None, Some("default"), 10)
+        .unwrap();
+    let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["sym:lib.py::keep_fn"],
+        "stale deleted sym:lib.py::old_fn and legacy doc:999999 must not fall through: {hits:?}"
+    );
 }

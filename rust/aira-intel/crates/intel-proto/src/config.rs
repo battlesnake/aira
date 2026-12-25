@@ -119,6 +119,18 @@ impl IntelConfig {
                 }
             }
         }
+        for (field, model_opt) in [
+            ("intel.gpu.llm_model", &self.gpu.llm_model),
+            ("intel.gpu.embed_model", &self.gpu.embed_model),
+        ] {
+            if let Some(model) = model_opt {
+                if !is_valid_gpu_model_name(model) {
+                    return Err(ConfigError::Invalid(format!(
+                    "{field} must be a non-empty model identifier <= {MAX_GPU_MODEL_NAME_LEN} chars without leading/trailing whitespace or control characters (got {model:?})"
+                )));
+                }
+            }
+        }
         if let Some(slots) = self.gpu.max_slots {
             if slots == 0 {
                 return Err(ConfigError::Invalid(
@@ -171,6 +183,16 @@ impl IntelConfig {
     {
         self.gpu.apply_env_overrides_from(get_env)
     }
+}
+
+pub const MAX_GPU_MODEL_NAME_LEN: usize = 256;
+
+/// Returns `true` iff `model` is a bounded, trimmed, control-char-free model identifier.
+pub fn is_valid_gpu_model_name(model: &str) -> bool {
+    !model.is_empty()
+        && model == model.trim()
+        && model.len() <= MAX_GPU_MODEL_NAME_LEN
+        && !model.chars().any(char::is_control)
 }
 
 /// Returns `true` iff `url` is a plain `http://` URL targeting loopback only
@@ -355,11 +377,27 @@ impl GpuConfig {
         }
         if let Some(raw) = get_env(ENV_AIRA_INTEL_EMBED_MODEL) {
             let trimmed = raw.trim();
-            self.embed_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            if trimmed.is_empty() {
+                self.embed_model = None;
+            } else if !is_valid_gpu_model_name(trimmed) {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_AIRA_INTEL_EMBED_MODEL} must be <= {MAX_GPU_MODEL_NAME_LEN} chars without control characters (got {raw:?})"
+                )));
+            } else {
+                self.embed_model = Some(trimmed.to_string());
+            }
         }
         if let Some(raw) = get_env(ENV_AIRA_INTEL_LLM_MODEL) {
             let trimmed = raw.trim();
-            self.llm_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            if trimmed.is_empty() {
+                self.llm_model = None;
+            } else if !is_valid_gpu_model_name(trimmed) {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_AIRA_INTEL_LLM_MODEL} must be <= {MAX_GPU_MODEL_NAME_LEN} chars without control characters (got {raw:?})"
+                )));
+            } else {
+                self.llm_model = Some(trimmed.to_string());
+            }
         }
         Ok(())
     }
@@ -582,5 +620,37 @@ mod tests {
             arm3.gpu.llm_model.as_deref(),
             Some("qwen2.5-coder:7b-instruct-q4_K_M")
         );
+
+        // Blank, padded, control-char, or oversized (>256 chars) model names are rejected.
+        for bad_model in [
+            "".to_string(),
+            "   ".to_string(),
+            " leading-space".to_string(),
+            "bad\nmodel".to_string(),
+            "bad\0model".to_string(),
+            "m".repeat(MAX_GPU_MODEL_NAME_LEN + 1),
+        ] {
+            let bad_cfg = IntelConfig {
+                gpu: GpuConfig {
+                    embed_model: Some(bad_model.clone()),
+                    ..GpuConfig::default()
+                },
+                ..IntelConfig::default()
+            };
+            assert!(
+                bad_cfg.validate().is_err(),
+                "expected validate() to reject embed_model {bad_model:?}"
+            );
+        }
+        let mut env_cfg = IntelConfig::default();
+        assert!(env_cfg
+            .apply_gpu_env_overrides_from(map_env(&[(ENV_AIRA_INTEL_EMBED_MODEL, "bad\rmodel")]))
+            .is_err());
+        assert!(env_cfg
+            .apply_gpu_env_overrides_from(map_env(&[(
+                ENV_AIRA_INTEL_LLM_MODEL,
+                &"x".repeat(MAX_GPU_MODEL_NAME_LEN + 1)
+            )]))
+            .is_err());
     }
 }
