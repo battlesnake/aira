@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/gitcontext"
 	"aira/internal/intelclient"
 )
 
@@ -69,7 +70,9 @@ func makeTempGitRepo(t *testing.T) string {
 		{"git", "-C", dir, "init", "-q"},
 		{"git", "-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "init"},
 	} {
-		if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = gitcontext.ScrubbedEnvironment()
+		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %v: %s", argv, err, out)
 		}
 	}
@@ -427,5 +430,234 @@ func TestCLIIntelDiagnosePreservesJobNameAndForwardsDetachExitStatus(t *testing.
 	}
 	if gotParams["exit_code"] != float64(137) || gotParams["terminated_by"] != "oom" {
 		t.Fatalf("expected exit_code=137 and terminated_by=oom forwarded from detach record, got %+v", gotParams)
+	}
+}
+
+func TestCLIIntelDiagnoseSubdirectoryRelativePathsResolveAgainstCallerCwd(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	subDir := filepath.Join(repo, "sub")
+	deepDir := filepath.Join(subDir, "deep")
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rootLog := filepath.Join(repo, "out-rev.log")
+	subLog := filepath.Join(subDir, "parent.log")
+	deepLog := filepath.Join(deepDir, "out-rev.log")
+	for p, content := range map[string]string{
+		rootLog: "--- FAIL: TestRoot (0.01s)\n",
+		subLog:  "--- FAIL: TestSubParent (0.01s)\n",
+		deepLog: "--- FAIL: TestSubDeep (0.01s)\n",
+	} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fakeHome := t.TempDir()
+	fakeHomeResolved, err := filepath.EvalSymlinks(fakeHome)
+	if err != nil {
+		fakeHomeResolved = fakeHome
+	}
+	t.Setenv("HOME", fakeHomeResolved)
+	homeLog := filepath.Join(fakeHomeResolved, "home-fail.log")
+	if err := os.WriteFile(homeLog, []byte("--- FAIL: TestHome (0.01s)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var gotLogPaths []string
+	var gotWorktrees []string
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		var p intelclient.DiagnoseParams
+		_ = json.Unmarshal(req.Params, &p)
+		mu.Lock()
+		gotLogPaths = append(gotLogPaths, p.LogPath)
+		gotWorktrees = append(gotWorktrees, req.WorktreeDir)
+		mu.Unlock()
+		return intelclient.Response{
+			ProtocolVersion: intelclient.ProtocolVersion,
+			RequestID:       req.RequestID,
+			OK:              true,
+			Status:          intelclient.StatusOK,
+			Data:            json.RawMessage(`{"source":"file","total_failures":1,"clusters":[{"id":"c1","count":1,"summary":"FAIL"}]}`),
+			ElapsedMS:       2,
+		}
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	// Stand inside <repo>/sub/deep where BOTH <repo>/out-rev.log and
+	// <repo>/sub/deep/out-rev.log exist (exact review repro).
+	t.Chdir(deepDir)
+
+	cases := []struct {
+		argv        []string
+		wantLogPath string
+	}{
+		{[]string{"intel", "diagnose", "out-rev.log"}, deepLog},
+		{[]string{"intel", "diagnose", "./out-rev.log"}, deepLog},
+		{[]string{"intel", "diagnose", "../parent.log"}, subLog},
+		{[]string{"intel", "diagnose", "../../out-rev.log"}, rootLog},
+		{[]string{"intel", "diagnose", "--log-path", "out-rev.log"}, deepLog},
+		{[]string{"intel", "diagnose", "~/home-fail.log"}, homeLog},
+	}
+
+	for i, tc := range cases {
+		var stdout, stderr bytes.Buffer
+		if exit := Run(tc.argv, &stdout, &stderr); exit != 0 {
+			t.Fatalf("case %d (%v): exit=%d stdout=%q stderr=%q", i, tc.argv, exit, stdout.String(), stderr.String())
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotLogPaths) != len(cases) {
+		t.Fatalf("captured %d requests, want %d", len(gotLogPaths), len(cases))
+	}
+	for i, tc := range cases {
+		if gotLogPaths[i] != tc.wantLogPath {
+			t.Errorf("case %d (%v): sent log_path=%q, want %q", i, tc.argv, gotLogPaths[i], tc.wantLogPath)
+		}
+		if gotWorktrees[i] != repo {
+			t.Errorf("case %d (%v): worktree_dir=%q, want %q", i, tc.argv, gotWorktrees[i], repo)
+		}
+	}
+}
+
+func TestCLIIntelStatusAndSyncPrintLastSyncErrorInHumanOutput(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		return intelclient.Response{
+			ProtocolVersion: intelclient.ProtocolVersion,
+			RequestID:       req.RequestID,
+			OK:              true,
+			Status:          intelclient.StatusOK,
+			IndexState: &intelclient.IndexState{
+				BaseSHA:       "deadbeef",
+				Complete:      true,
+				Status:        intelclient.IndexStatusReady,
+				Syncing:       true,
+				LastSyncError: "E: git cat-file failed",
+			},
+			ElapsedMS: 4,
+		}
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	for _, runFn := range []struct {
+		name string
+		call func(stdout, stderr *bytes.Buffer) int
+	}{
+		{"status", func(out, errBuf *bytes.Buffer) int {
+			return runIntelStatus(t.Context(), nil, repo, false, out, errBuf)
+		}},
+		{"sync", func(out, errBuf *bytes.Buffer) int {
+			return runIntelSync(t.Context(), nil, repo, false, out, errBuf)
+		}},
+	} {
+		var stdout, stderr bytes.Buffer
+		exit := runFn.call(&stdout, &stderr)
+		if exit != 0 {
+			t.Fatalf("%s exit=%d stdout=%q stderr=%q", runFn.name, exit, stdout.String(), stderr.String())
+		}
+		for _, want := range []string{
+			"intel: status=ok index=ready syncing=true elapsed=4ms",
+			"last_sync_error: E: git cat-file failed",
+		} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Errorf("%s human output missing %q:\n%s", runFn.name, want, stdout.String())
+			}
+		}
+	}
+}
+
+func TestCLIIntelDoctorReturnsNonZeroOnErrorCheck(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	var checks []intelclient.DoctorCheck
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		data, _ := json.Marshal(intelclient.DoctorResult{
+			DaemonPID:  4242,
+			Version:    "0.3.0",
+			SocketPath: "/run/user/1000/aira/intel.sock",
+			Checks:     checks,
+		})
+		return intelclient.Response{
+			ProtocolVersion: intelclient.ProtocolVersion,
+			RequestID:       req.RequestID,
+			OK:              true,
+			Status:          intelclient.StatusOK,
+			Data:            data,
+			ElapsedMS:       3,
+		}
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	// 1. Error check (e.g. typo in .aira/config) -> non-zero exit in both human and JSON modes.
+	checks = []intelclient.DoctorCheck{
+		{Name: "daemon", Status: "ok", Detail: "active pid=4242"},
+		{Name: "scope.config", Status: "error", Detail: "unknown field `langages`"},
+		{Name: "scope.index", Status: "missing", Detail: "not yet built"},
+		{Name: "gpu_embed", Status: "not_configured", Detail: "not configured"},
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitHuman := runIntelDoctor(t.Context(), nil, repo, false, &stdout, &stderr)
+	if exitHuman == 0 {
+		t.Fatalf("doctor human with [error] check exited 0; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "intel doctor: status=error") ||
+		!strings.Contains(stdout.String(), "[error] scope.config: unknown field `langages`") ||
+		!strings.Contains(stderr.String(), "scope.config") {
+		t.Fatalf("unexpected doctor human error output:\nstdout=%s\nstderr=%s", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	exitJSON := Run([]string{"intel", "doctor", "--scope-dir", repo, "--json"}, &stdout, &stderr)
+	if exitJSON == 0 {
+		t.Fatalf("doctor --json with [error] check exited 0; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	var gotResp intelclient.Response
+	if err := json.Unmarshal(stdout.Bytes(), &gotResp); err != nil {
+		t.Fatalf("decode doctor json: %v (%s)", err, stdout.String())
+	}
+	if gotResp.OK || gotResp.Status != intelclient.StatusError {
+		t.Fatalf("expected ok=false status=error in doctor JSON, got %+v", gotResp)
+	}
+
+	// 2. Configured GPU endpoint that is unreachable -> non-zero exit.
+	checks = []intelclient.DoctorCheck{
+		{Name: "daemon", Status: "ok", Detail: "active pid=4242"},
+		{Name: "gpu_embed", Status: "unreachable", Detail: "http://127.0.0.1:18421 unreachable: connection refused"},
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if exit := runIntelDoctor(t.Context(), nil, repo, false, &stdout, &stderr); exit == 0 {
+		t.Fatalf("doctor with [unreachable] configured GPU check exited 0; stdout=%q", stdout.String())
+	}
+
+	// 3. Informational statuses (missing, not_configured, unevaluated, ready) -> exit 0.
+	checks = []intelclient.DoctorCheck{
+		{Name: "daemon", Status: "ok", Detail: "active pid=4242"},
+		{Name: "registry", Status: "missing", Detail: "installs.json not found"},
+		{Name: "gpu_embed", Status: "not_configured", Detail: "not configured"},
+		{Name: "project:demo", Status: "ready", Detail: "root=/tmp/demo, status=ready"},
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if exit := runIntelDoctor(t.Context(), nil, repo, false, &stdout, &stderr); exit != 0 {
+		t.Fatalf("doctor with only ok/ready/missing/not_configured checks exited %d; stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
 }

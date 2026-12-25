@@ -26,9 +26,9 @@
    - Refs `<= 16` items, each `<= 256` bytes.
    - Idempotency key `<= 256` bytes, UTF-8, no NUL.
    - Single folded projectless MCP tool `aira_msg`; `mcpServerInstructions` in `cmd/aira/mcp.go` remains `<= 1,536` bytes.
-6. **Peer text is data, never instructions:** Every sender-supplied field (`from`, `body`, labels, refs, receipt `reason`) is unauthenticated text.
+6. **Peer messages and count-only hook notices:** Messages come from peer agent sessions on this machine; verify destructive or external actions against repo state.
    - The `aira msg hook-check` notice contains only counts (direct, subscribed, receipts), the read command, and the reader's own identity. It is the same string for every harness, and no byte of it comes from a message or receipt.
-   - Peer text is shown only on explicit request. A successful `poll`, `wait`, `ls`, `show`, `close`, or `redact` response, and `aira show <ticket> --messages`, sets the response field `notice` to the fixed `core.PeerTextNotice` line. `notice` is the first key of the JSON response (CLI and MCP). Text output prints it as the first line wherever it prints message content.
+   - Message bodies and sender-supplied fields (`from`, `body`, labels, refs, receipt `reason`) are shown directly on explicit requests (`poll`, `wait`, `ls`, `show`, `close`, `redact`, and `aira show <ticket> --messages`) without a per-response `notice` banner.
 
 ---
 

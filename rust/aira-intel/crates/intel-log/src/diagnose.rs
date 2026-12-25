@@ -8,18 +8,16 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use intel_proto::{
-    codes, estimate_tokens, DiagnoseParams, DiagnoseResult, FailureCluster, IntelConfig,
-    LogParserPluginInput, PluginLogFailure, RedactionResult, ResponseStatus, SourceSlice,
-    TokenBudget, DEFAULT_BUDGET_TOKENS, DEFAULT_PLUGIN_TIMEOUT_MS,
+    codes, estimate_tokens, is_denied_secret_path, DiagnoseParams, DiagnoseResult, FailureCluster,
+    IntelConfig, LogParserPluginInput, PluginLogFailure, RedactionResult, ResponseStatus,
+    SourceSlice, TokenBudget, DEFAULT_BUDGET_TOKENS, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use regex::Regex;
 
-use crate::parsers::{clip_excerpt, normalize_repo_path, parse_log_content, RawFailure};
+use crate::parsers::{normalize_repo_path, parse_log_content, RawFailure};
 use crate::plugin::run_log_parser_plugin;
-use crate::source::{
-    is_denied_secret_path, resolve_source, JobLogResolver, LoadedLogFile, DEFAULT_MAX_LOG_BYTES,
-};
+use crate::source::{resolve_source, JobLogResolver, LoadedLogFile, DEFAULT_MAX_LOG_BYTES};
 use crate::{DiagnoseResponse, LogError};
 
 const SLICE_CONTEXT_BEFORE: u32 = 4;
@@ -44,223 +42,13 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 static WS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
 
-static PEM_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\r?\n(?:Proc-Type|DEK-Info):[^\r\n]*)+(?:\r?\n[ \t]*)?)?(?:\r?\n[ \t]*[A-Za-z0-9+/=]{8,})*",
-    )
-    .expect("valid PEM secret regex")
-});
-
-static TOKEN_PREFIX_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
-    )
-    .expect("valid token prefix secret regex")
-});
-
-static BASIC_AUTH_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(https?://)([^:\s/@]+:[^@\s/]+)@").expect("valid basic auth URL regex")
-});
-
-static BEARER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer secret regex")
-});
-
-static UPPER_ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(\b(?:AWS_SECRET_ACCESS_KEY|[A-Z][A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD|_PASSWD|_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|SECRET_|PASSWORD_|PASSWD_)[A-Z0-9_]*)[ \t]*=[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
-    )
-    .expect("valid upper env secret regex")
-});
-
-static NAMED_CRED_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(\b(?:aws_secret_access_key|api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|private[_-]?key|client[_-]?secret|(?:auth|access|refresh|session|api|bot|github|gitlab|slack|npm|pypi)[_-]?token|password|passwd)\b[ \t]*([:=])[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
-    )
-    .expect("valid named cred secret regex")
-});
-
-fn is_non_secret_token_count_var(key: &str) -> bool {
-    key.ends_with("_TOKENS")
-        || key.ends_with("_TOKEN_BUDGET")
-        || key.ends_with("_TOKEN_LIMIT")
-        || key.ends_with("_TOKEN_COUNT")
-}
-
-/// Expanded secret redaction covering `AWS_SECRET_ACCESS_KEY` (and `UPPER_SNAKE_CASE`
-/// secret/token/password env assignments), named credential assignments,
-/// `AKIA[0-9A-Z]{16}`, `ghp_`/`github_pat_`, `sk-`, `Bearer `, basic-auth URLs,
-/// and full or truncated PEM private key blocks without corrupting code identifiers
-/// or swallowing subsequent log lines.
+/// Canonical secret redaction delegated directly to [`intel_proto::redact_secrets`].
 pub fn redact_log_secrets(text: &str) -> RedactionResult {
-    let mut current = text.to_string();
-    let mut count = 0usize;
-
-    let pem_matches = PEM_SECRET_RE.find_iter(&current).count();
-    if pem_matches > 0 {
-        count += pem_matches;
-        current = PEM_SECRET_RE
-            .replace_all(&current, "[REDACTED]")
-            .into_owned();
-    }
-
-    let tok_matches = TOKEN_PREFIX_SECRET_RE.find_iter(&current).count();
-    if tok_matches > 0 {
-        count += tok_matches;
-        current = TOKEN_PREFIX_SECRET_RE
-            .replace_all(&current, "[REDACTED]")
-            .into_owned();
-    }
-
-    {
-        let mut url_hits = 0usize;
-        let replaced = BASIC_AUTH_URL_RE
-            .replace_all(&current, |caps: &regex::Captures<'_>| {
-                let prefix = &caps[1];
-                let creds = &caps[2];
-                if creds.starts_with("[REDACTED]") {
-                    caps[0].to_string()
-                } else {
-                    url_hits += 1;
-                    format!("{prefix}[REDACTED]@")
-                }
-            })
-            .into_owned();
-        if url_hits > 0 {
-            count += url_hits;
-            current = replaced;
-        }
-    }
-
-    {
-        let mut bearer_hits = 0usize;
-        let replaced = BEARER_SECRET_RE
-            .replace_all(&current, |caps: &regex::Captures<'_>| {
-                let prefix = &caps[1];
-                let tok = &caps[2];
-                let looks_like_token =
-                    tok.len() >= 20 || tok.bytes().any(|b| !b.is_ascii_alphabetic());
-                if tok.starts_with("[REDACTED]") || !looks_like_token {
-                    caps[0].to_string()
-                } else {
-                    bearer_hits += 1;
-                    format!("{prefix}[REDACTED]")
-                }
-            })
-            .into_owned();
-        if bearer_hits > 0 {
-            count += bearer_hits;
-            current = replaced;
-        }
-    }
-
-    {
-        let snap = current.clone();
-        let snap_bytes = snap.as_bytes();
-        let mut upper_hits = 0usize;
-        let replaced = UPPER_ENV_SECRET_RE
-            .replace_all(&snap, |caps: &regex::Captures<'_>| {
-                let full = caps.get(0).expect("full match");
-                let prefix = &caps[1];
-                let key = prefix.split('=').next().unwrap_or("").trim();
-                if is_non_secret_token_count_var(key) {
-                    return full.as_str().to_string();
-                }
-                let eq_rel = prefix.find('=').unwrap_or(0);
-                let eq_abs = full.start() + eq_rel;
-                if snap_bytes.get(eq_abs + 1) == Some(&b'=') {
-                    return full.as_str().to_string();
-                }
-                let (val, quote) = if let Some(m) = caps.get(2) {
-                    (m.as_str(), "'")
-                } else if let Some(m) = caps.get(3) {
-                    (m.as_str(), "\"")
-                } else if let Some(m) = caps.get(4) {
-                    (m.as_str(), "")
-                } else {
-                    return full.as_str().to_string();
-                };
-                if val.starts_with("[REDACTED]") || val == "REDACTED" {
-                    return full.as_str().to_string();
-                }
-                if quote.is_empty() {
-                    let next_b = snap_bytes.get(full.end()).copied();
-                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
-                        return full.as_str().to_string();
-                    }
-                }
-                upper_hits += 1;
-                format!("{prefix}{quote}[REDACTED]{quote}")
-            })
-            .into_owned();
-        if upper_hits > 0 {
-            count += upper_hits;
-            current = replaced;
-        }
-    }
-
-    {
-        let snap = current.clone();
-        let snap_bytes = snap.as_bytes();
-        let mut cred_hits = 0usize;
-        let replaced = NAMED_CRED_SECRET_RE
-            .replace_all(&snap, |caps: &regex::Captures<'_>| {
-                let full = caps.get(0).expect("full match");
-                let prefix = &caps[1];
-                let sep_m = caps.get(2).expect("sep match");
-                let before_sep = sep_m
-                    .start()
-                    .checked_sub(1)
-                    .and_then(|i| snap_bytes.get(i).copied());
-                let after_sep = snap_bytes.get(sep_m.end()).copied();
-                if matches!(before_sep, Some(b':' | b'!' | b'=' | b'<' | b'>'))
-                    || matches!(after_sep, Some(b':' | b'='))
-                {
-                    return full.as_str().to_string();
-                }
-                let (val, quote) = if let Some(m) = caps.get(3) {
-                    (m.as_str(), "'")
-                } else if let Some(m) = caps.get(4) {
-                    (m.as_str(), "\"")
-                } else if let Some(m) = caps.get(5) {
-                    (m.as_str(), "")
-                } else {
-                    return full.as_str().to_string();
-                };
-                if val.starts_with("[REDACTED]") || val == "REDACTED" {
-                    return full.as_str().to_string();
-                }
-                if quote.is_empty() {
-                    let next_b = snap_bytes.get(full.end()).copied();
-                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
-                        return full.as_str().to_string();
-                    }
-                    if sep_m.as_str() == ":"
-                        && val.as_bytes()[0].is_ascii_uppercase()
-                        && val.bytes().all(|b| b.is_ascii_alphabetic())
-                    {
-                        return full.as_str().to_string();
-                    }
-                }
-                cred_hits += 1;
-                format!("{prefix}{quote}[REDACTED]{quote}")
-            })
-            .into_owned();
-        if cred_hits > 0 {
-            count += cred_hits;
-            current = replaced;
-        }
-    }
-
-    RedactionResult {
-        text: current,
-        redacted: count > 0,
-        count,
-    }
+    intel_proto::redact_secrets(text)
 }
 
 pub fn redact_log_secrets_str(text: &str) -> String {
-    redact_log_secrets(text).text
+    intel_proto::redact_secrets_str(text)
 }
 
 /// Runtime options for [`diagnose_with_options`], making limits and resolvers injectable in tests.
@@ -379,7 +167,7 @@ pub fn diagnose_with_options(
             callee_slice: None,
             rule_doc: Some(format!("confine:{kill_reason}")),
             rerun_cmd: None,
-            raw_excerpt: (!tail.is_empty()).then(|| clip_excerpt(&tail, 15, 700)),
+            raw_excerpt: (!tail.is_empty()).then(|| clip_tail_excerpt(&tail, 15, 700)),
         };
         clusters.insert(0, kill_cluster);
         total_failures += 1;
@@ -393,7 +181,47 @@ pub fn diagnose_with_options(
     let mut resp_message = None;
 
     if clusters.is_empty() {
-        if let Some(code) = effective_exit_code.filter(|&c| c != 0) {
+        let term_lower = effective_terminated_by.map(|s| s.to_ascii_lowercase());
+        let is_unestablished_term = is_unestablished_termination(effective_terminated_by);
+
+        if is_unestablished_term {
+            status = ResponseStatus::Unevaluated;
+            resp_code = Some(codes::U_INTEL_UNEVALUATED.to_string());
+            let detail = match term_lower.as_deref() {
+                Some("never-ran" | "never_ran") => {
+                    "job outcome unknown or still in progress (job never ran)".to_string()
+                }
+                Some(t) if t.starts_with("never-ran:") || t.starts_with("never_ran:") => {
+                    let ec = effective_terminated_by
+                        .and_then(|raw| raw.split_once(':').map(|(_, r)| r.trim()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown");
+                    format!("job outcome unknown or still in progress (job never ran: {ec})")
+                }
+                Some("in-progress" | "in_progress") => {
+                    "job outcome unknown or still in progress (in-progress)".to_string()
+                }
+                Some(t) if t.starts_with("in-progress:") || t.starts_with("in_progress:") => {
+                    let ph = effective_terminated_by
+                        .and_then(|raw| raw.split_once(':').map(|(_, r)| r.trim()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("running");
+                    format!("job outcome unknown or still in progress (phase={ph})")
+                }
+                Some(ph @ ("starting" | "admitting" | "running" | "queued")) => {
+                    format!("job outcome unknown or still in progress (phase={ph})")
+                }
+                _ => "job outcome unknown or still in progress (termination unestablished)"
+                    .to_string(),
+            };
+            let msg = format!("{}: {detail}", codes::U_INTEL_UNEVALUATED);
+            resp_message = Some(msg.clone());
+            warnings.insert(0, msg);
+            let tail = extract_non_trailer_tail(&resolved.files, UNPARSED_TAIL_LINES);
+            if !tail.is_empty() {
+                warnings.insert(1, format!("tail excerpt (last <=30 lines):\n{tail}"));
+            }
+        } else if let Some(code) = effective_exit_code.filter(|&c| c != 0) {
             status = ResponseStatus::Unevaluated;
             resp_code = Some(codes::U_INTEL_UNEVALUATED.to_string());
             let msg = format!(
@@ -405,6 +233,26 @@ pub fn diagnose_with_options(
             let tail = extract_non_trailer_tail(&resolved.files, UNPARSED_TAIL_LINES);
             if !tail.is_empty() {
                 warnings.insert(1, format!("tail excerpt (last <=30 lines):\n{tail}"));
+            }
+        } else if effective_exit_code.is_none() {
+            status = ResponseStatus::Unevaluated;
+            resp_code = Some(codes::U_INTEL_UNEVALUATED.to_string());
+            let msg = format!(
+                "{}: job outcome unknown or still in progress (no exit code observed)",
+                codes::U_INTEL_UNEVALUATED
+            );
+            resp_message = Some(msg.clone());
+            warnings.insert(0, msg);
+            if params
+                .job_name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                let tail = extract_non_trailer_tail(&resolved.files, UNPARSED_TAIL_LINES);
+                if !tail.is_empty() {
+                    warnings.insert(1, format!("tail excerpt (last <=30 lines):\n{tail}"));
+                }
             }
         }
     }
@@ -469,9 +317,38 @@ fn is_covered_by_plugin(cand: &RawFailure, plugin_failures: &[RawFailure]) -> bo
         })
 }
 
+fn is_unestablished_termination(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "unevaluated"
+            | "never-ran"
+            | "never_ran"
+            | "in-progress"
+            | "in_progress"
+            | "starting"
+            | "admitting"
+            | "running"
+            | "queued"
+            | "outcome-unknown"
+            | "outcome_unknown"
+            | "unknown"
+    ) || lower.starts_with("never-ran:")
+        || lower.starts_with("never_ran:")
+        || lower.starts_with("in-progress:")
+        || lower.starts_with("in_progress:")
+}
+
 fn normalize_abnormal_termination(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim().to_ascii_lowercase();
-    if s.is_empty() || matches!(s.as_str(), "normal" | "exited" | "none" | "ok") {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || is_unestablished_termination(Some(trimmed)) {
+        return None;
+    }
+    let s = trimmed.to_ascii_lowercase();
+    if matches!(s.as_str(), "normal" | "exited" | "none" | "ok") {
         None
     } else {
         Some(s)
@@ -481,7 +358,9 @@ fn normalize_abnormal_termination(raw: Option<&str>) -> Option<String> {
 fn is_confine_trailer_line(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("confine:")
-        && (t.contains("peak-rss=")
+        && (t.starts_with("confine: waiting for ")
+            || t.starts_with("confine: admitted ")
+            || t.contains("peak-rss=")
             || t.contains("ran=")
             || t.contains("scope=")
             || t.contains("slice=")
@@ -489,18 +368,114 @@ fn is_confine_trailer_line(line: &str) -> bool {
 }
 
 fn extract_non_trailer_tail(files: &[LoadedLogFile], max_lines: usize) -> String {
-    let mut collected: Vec<&str> = Vec::new();
-    for f in files {
-        for line in f.content.lines() {
-            let trimmed = line.trim_end_matches('\r');
-            if trimmed.trim().is_empty() || is_confine_trailer_line(trimmed) {
-                continue;
+    if max_lines == 0 || files.is_empty() {
+        return String::new();
+    }
+    let per_stream: Vec<Vec<&str>> = files
+        .iter()
+        .map(|f| {
+            f.content
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .filter(|t| !t.trim().is_empty() && !is_confine_trailer_line(t))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    if per_stream.is_empty() {
+        return String::new();
+    }
+    if per_stream.len() == 1 {
+        let lines = &per_stream[0];
+        let start = lines.len().saturating_sub(max_lines);
+        return lines[start..].join("\n");
+    }
+
+    // Multiple non-empty streams (e.g. confine `stderr` + `stdout`): preserve the final
+    // lines of EVERY non-empty stream so 30 `stdout` lines never evict `stderr`'s failure tail.
+    let n_streams = per_stream.len();
+    let min_share = (max_lines / n_streams).max(1);
+    let mut allocations: Vec<usize> = per_stream
+        .iter()
+        .map(|lines| lines.len().min(min_share))
+        .collect();
+    let mut used: usize = allocations.iter().sum();
+    if used < max_lines {
+        for (idx, lines) in per_stream.iter().enumerate() {
+            if used >= max_lines {
+                break;
             }
-            collected.push(trimmed);
+            let extra = (lines.len() - allocations[idx]).min(max_lines - used);
+            allocations[idx] += extra;
+            used += extra;
         }
     }
-    let start = collected.len().saturating_sub(max_lines);
-    collected[start..].join("\n")
+
+    let mut out = Vec::with_capacity(used);
+    for (lines, keep) in per_stream.iter().zip(allocations) {
+        let start = lines.len().saturating_sub(keep);
+        out.extend_from_slice(&lines[start..]);
+    }
+    out.join("\n")
+}
+
+/// Clips an excerpt to at most `max_lines` final lines and `max_chars` final characters,
+/// truncating from the FRONT so the end of the log is never lost!
+fn clip_tail_excerpt(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let all_lines: Vec<&str> = text.lines().collect();
+    let line_start = all_lines.len().saturating_sub(max_lines);
+    let joined = all_lines[line_start..].join("\n");
+    truncate_from_front_chars(&joined, max_chars).0
+}
+
+fn truncate_from_front_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return (text.to_string(), false);
+    }
+    if max_chars <= 3 {
+        let tail: String = text
+            .chars()
+            .skip(total_chars.saturating_sub(max_chars))
+            .collect();
+        return (tail, true);
+    }
+    let keep = max_chars - 3;
+    let skip = total_chars - keep;
+    let byte_idx = text.char_indices().nth(skip).map(|(i, _)| i).unwrap_or(0);
+    let suffix = &text[byte_idx..];
+    // Prefer snapping cleanly to the next newline if it keeps at least half the budget,
+    // so the returned tail starts on a clean line boundary while keeping the exact final line.
+    if let Some(nl_pos) = suffix.find('\n') {
+        let after_nl = &suffix[nl_pos + 1..];
+        if after_nl.chars().count() >= keep / 2 && !after_nl.is_empty() {
+            return (format!("...\n{after_nl}"), true);
+        }
+    }
+    (format!("...{suffix}"), true)
+}
+
+fn truncate_warning_preserving_tail(warning: &str, budget: &mut TokenBudget) -> (String, bool) {
+    let avail_tokens = budget.remaining();
+    if avail_tokens == 0 {
+        return (String::new(), true);
+    }
+    let max_chars = (avail_tokens as usize).saturating_mul(4);
+    if let Some((hdr, body)) = warning.split_once(":\n") {
+        if warning.starts_with("tail excerpt") {
+            let prefix = format!("{hdr}:\n");
+            let prefix_chars = prefix.chars().count();
+            if max_chars > prefix_chars + 8 {
+                let (tail_cut, was_cut) = truncate_from_front_chars(body, max_chars - prefix_chars);
+                let combined = format!("{prefix}{tail_cut}");
+                let consumed = estimate_tokens(&combined).min(avail_tokens);
+                let _ = budget.try_consume(consumed);
+                return (combined, was_cut);
+            }
+        }
+    }
+    budget.truncate_text(warning)
 }
 
 fn plugin_failure_to_raw(f: PluginLogFailure, tool: &str, worktree_dir: &str) -> RawFailure {
@@ -738,7 +713,11 @@ fn is_safe_worktree_slice_path(worktree_dir: &str, rel_path: &str) -> bool {
         let Ok(canon) = std::fs::canonicalize(&candidate) else {
             return false;
         };
-        if !canon.starts_with(&wt_canon) || is_denied_secret_path(&canon) {
+        if !canon.starts_with(&wt_canon)
+            || canon
+                .strip_prefix(&wt_canon)
+                .map_or(true, is_denied_secret_path)
+        {
             return false;
         }
         return true;
@@ -749,7 +728,11 @@ fn is_safe_worktree_slice_path(worktree_dir: &str, rel_path: &str) -> bool {
             let Ok(canon_anc) = std::fs::canonicalize(cur) else {
                 return false;
             };
-            if !canon_anc.starts_with(&wt_canon) || is_denied_secret_path(&canon_anc) {
+            if !canon_anc.starts_with(&wt_canon)
+                || canon_anc
+                    .strip_prefix(&wt_canon)
+                    .map_or(true, is_denied_secret_path)
+            {
                 return false;
             }
             break;
@@ -775,7 +758,9 @@ fn read_worktree_file_lines(
     let full_canon = std::fs::canonicalize(&full_path).ok()?;
     if !full_canon.starts_with(&wt_canon)
         || !full_canon.is_file()
-        || is_denied_secret_path(&full_canon)
+        || full_canon
+            .strip_prefix(&wt_canon)
+            .map_or(true, is_denied_secret_path)
     {
         return None;
     }
@@ -869,7 +854,7 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
         if cost <= max_share && budget.try_consume(cost) {
             kept_warnings.push(w);
         } else if no_clusters && budget.remaining() >= MIN_PARTIAL_EXCERPT_TOKENS {
-            let (cut, was_cut) = budget.truncate_text(&w);
+            let (cut, was_cut) = truncate_warning_preserving_tail(&w, &mut budget);
             if !cut.is_empty() {
                 kept_warnings.push(cut);
             }

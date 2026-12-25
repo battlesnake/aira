@@ -116,14 +116,24 @@ func renderIntelResponse(resp intelclient.Response, renderJSON bool, stdout, std
 	if resp.Code != "" {
 		head.WriteString(" code=" + resp.Code)
 	}
-	if resp.IndexState != nil && resp.IndexState.Status != "" {
-		head.WriteString(" index=" + resp.IndexState.Status)
+	if resp.IndexState != nil {
+		if resp.IndexState.Status != "" {
+			head.WriteString(" index=" + resp.IndexState.Status)
+		}
+		if resp.IndexState.Syncing {
+			head.WriteString(" syncing=true")
+		}
 	}
 	head.WriteString(fmt.Sprintf(" elapsed=%dms", resp.ElapsedMS))
 	if resp.Truncated {
 		head.WriteString(" truncated=true")
 	}
 	_, _ = fmt.Fprintln(stdout, head.String())
+	if resp.IndexState != nil {
+		if lastErr := strings.TrimSpace(resp.IndexState.LastSyncError); lastErr != "" {
+			_, _ = fmt.Fprintf(stdout, "last_sync_error: %s\n", lastErr)
+		}
+	}
 	if resp.Message != "" {
 		if resp.OK {
 			_, _ = fmt.Fprintln(stdout, resp.Message)
@@ -474,21 +484,12 @@ func runIntelImpact(ctx context.Context, argv []string, scopeDirOption string, r
 	return renderIntelResponse(resp, renderJSON, stdout, stderr)
 }
 
-type diagnoseRPCParams struct {
-	LogPath       string  `json:"log_path,omitempty"`
-	JobName       string  `json:"job_name,omitempty"`
-	IncludeSlices *bool   `json:"include_slices,omitempty"`
-	ExitCode      *int    `json:"exit_code,omitempty"`
-	TerminatedBy  string  `json:"terminated_by,omitempty"`
-	BudgetTokens  *uint32 `json:"budget_tokens,omitempty"`
-}
-
-func callIntelDiagnose(ctx context.Context, scope intelclient.RepoScope, params diagnoseRPCParams) intelclient.Response {
-	resp := newIntelClient().CallTool(ctx, scope, intelclient.ToolDiagnose, params, params.BudgetTokens)
+func callIntelDiagnose(ctx context.Context, scope intelclient.RepoScope, params intelclient.DiagnoseParams) intelclient.Response {
+	resp := newIntelClient().Diagnose(ctx, scope, params)
 	return normalizeIntelDiagnoseResponse(resp, params)
 }
 
-func normalizeIntelDiagnoseResponse(resp intelclient.Response, params diagnoseRPCParams) intelclient.Response {
+func normalizeIntelDiagnoseResponse(resp intelclient.Response, params intelclient.DiagnoseParams) intelclient.Response {
 	if !resp.OK || resp.Status != intelclient.StatusOK || len(resp.Data) == 0 {
 		return resp
 	}
@@ -620,10 +621,15 @@ func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string,
 	}
 	if len(flags.positionals) == 1 && logPath == "" && jobName == "" {
 		candidate := strings.TrimSpace(flags.positionals[0])
-		if _, statErr := os.Stat(candidate); statErr == nil {
-			logPath = candidate
+		if resolved, ok := resolveExistingDiagnosePath(candidate, scopeDirOption); ok {
+			logPath = resolved
 		} else {
 			jobName = candidate
+		}
+	}
+	if logPath != "" && strings.TrimSpace(scopeDirOption) != "" && !filepath.IsAbs(logPath) && !strings.HasPrefix(strings.TrimSpace(logPath), "~") {
+		if resolved, ok := resolveExistingDiagnosePath(logPath, scopeDirOption); ok {
+			logPath = resolved
 		}
 	}
 	if logPath == "" && jobName == "" {
@@ -668,7 +674,7 @@ func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string,
 		// Log diagnosis can still work against a standalone log path outside git.
 		scope = intelclient.RepoScope{}
 	}
-	resp := callIntelDiagnose(ctx, scope, diagnoseRPCParams{
+	resp := callIntelDiagnose(ctx, scope, intelclient.DiagnoseParams{
 		LogPath:       logPath,
 		JobName:       jobName,
 		IncludeSlices: includeSlices,
@@ -677,6 +683,35 @@ func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string,
 		BudgetTokens:  budget,
 	})
 	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+}
+
+func resolveExistingDiagnosePath(candidate, scopeDirOption string) (string, bool) {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.TrimSpace(scopeDirOption) == "" {
+		if canonCwd, err := intelclient.CanonicalizePath(trimmed, ""); err == nil {
+			if _, statErr := os.Stat(canonCwd); statErr == nil {
+				return trimmed, true
+			}
+		}
+		return "", false
+	}
+	// When --scope-dir is set on the CLI, prefer a file existing in the caller's
+	// cwd (returning its canonical path so Client.Diagnose does not re-anchor it
+	// to scope_dir), falling back to a path relative to scope_dir.
+	if canonCwd, err := intelclient.CanonicalizePath(trimmed, ""); err == nil {
+		if _, statErr := os.Stat(canonCwd); statErr == nil {
+			return canonCwd, true
+		}
+	}
+	if canonScope, err := intelclient.CanonicalizePath(trimmed, scopeDirOption); err == nil {
+		if _, statErr := os.Stat(canonScope); statErr == nil {
+			return trimmed, true
+		}
+	}
+	return "", false
 }
 
 func lookupConfineDetachExitMeta(detachDir, jobName, preferredOwner string) (*int, string) {
@@ -890,7 +925,38 @@ func runIntelDoctor(ctx context.Context, argv []string, scopeDirOption string, r
 	return renderIntelDoctorResponse(resp, renderJSON, stdout, stderr)
 }
 
+func normalizeIntelDoctorResponse(resp intelclient.Response) intelclient.Response {
+	if !resp.OK || len(resp.Data) == 0 || string(resp.Data) == "null" {
+		return resp
+	}
+	var doc intelclient.DoctorResult
+	if err := json.Unmarshal(resp.Data, &doc); err != nil {
+		return resp
+	}
+	var failed []string
+	for _, chk := range doc.Checks {
+		switch strings.ToLower(strings.TrimSpace(chk.Status)) {
+		case "error", "unreachable", "failed", "unhealthy":
+			if detail := strings.TrimSpace(chk.Detail); detail != "" {
+				failed = append(failed, fmt.Sprintf("%s: %s", chk.Name, detail))
+			} else {
+				failed = append(failed, chk.Name)
+			}
+		}
+	}
+	if len(failed) == 0 {
+		return resp
+	}
+	resp.OK = false
+	resp.Status = intelclient.StatusError
+	if strings.TrimSpace(resp.Message) == "" {
+		resp.Message = fmt.Sprintf("%d doctor check(s) failed: %s", len(failed), strings.Join(failed, "; "))
+	}
+	return resp
+}
+
 func renderIntelDoctorResponse(resp intelclient.Response, renderJSON bool, stdout, stderr io.Writer) int {
+	resp = normalizeIntelDoctorResponse(resp)
 	if renderJSON {
 		return renderIntelResponse(resp, true, stdout, stderr)
 	}

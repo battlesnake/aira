@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use intel_parse::trailing_ident_segment;
 use intel_proto::{decode_f16_le, encode_f16_le, split_identifier_tokens};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use crate::traits::VectorEncoding;
@@ -80,8 +80,8 @@ pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StoreError> 
         StoreError::Backend(format!("open reader sqlite {}: {e}", db_path.display()))
     })?;
     conn.execute_batch(&format!(
-        "PRAGMA query_only = ON;
-         PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
+        "PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
+         PRAGMA query_only = ON;
          PRAGMA foreign_keys = ON;
          PRAGMA mmap_size = {DEFAULT_MMAP_BYTES};
          PRAGMA cache_size = {READER_CACHE_SIZE_KIB};
@@ -93,9 +93,9 @@ pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StoreError> 
 
 fn configure_pragmas(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
          PRAGMA foreign_keys = ON;
          PRAGMA mmap_size = {DEFAULT_MMAP_BYTES};
          PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};
@@ -114,9 +114,19 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         return Ok(());
     }
 
+    // Use `BEGIN IMMEDIATE` so concurrent openers wait on `busy_timeout` instead of
+    // failing immediately on a DEFERRED read->write snapshot lock upgrade, then re-read
+    // `user_version` inside the write lock so followers exit instantaneously once migrated.
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| StoreError::Backend(format!("begin schema migration tx: {e}")))?;
+
+    let version: i32 = tx
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|e| StoreError::Backend(format!("re-read user_version in migration tx: {e}")))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
 
     tx.execute_batch(SCHEMA_V2_BASE_SQL)
         .map_err(|e| StoreError::Backend(format!("apply schema base tables: {e}")))?;

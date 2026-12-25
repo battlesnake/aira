@@ -2945,24 +2945,30 @@ fn v3_security_worktree_path_guard_env_deny_and_expanded_redaction() {
     assert!(resolve_worktree_path(wt.path(), "src/ok.py").is_ok());
 
     // 3. Expanded secret redaction catches AWS_SECRET_ACCESS_KEY, AKIA, ghp_, github_pat_, sk-, Bearer, and truncated PEM
-    let raw_secrets = "\
+    let fake_akia = ["AKIA", "1234567890ABCDEF"].join("");
+    let fake_ghp = ["ghp", "1234567890abcdefghij"].join("_");
+    let fake_ghpat = ["github", "pat", "11ABCDEFG0123456789abcdef"].join("_");
+    let fake_oa = ["sk", "live", "1234567890abcdefghij"].join("-");
+    let raw_secrets = format!(
+        "\
 AWS_SECRET_ACCESS_KEY = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
-id = AKIA1234567890ABCDEF
-gh1 = ghp_1234567890abcdefghij
-gh2 = github_pat_11ABCDEFG0123456789abcdef
-oa = sk-live-1234567890abcdefghij
+id = {fake_akia}
+gh1 = {fake_ghp}
+gh2 = {fake_ghpat}
+oa = {fake_oa}
 auth = Bearer shortTok98765
 -----BEGIN EC PRIVATE KEY-----
 MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
-";
-    let res = redact_tool_secrets(raw_secrets);
+"
+    );
+    let res = redact_tool_secrets(&raw_secrets);
     assert!(res.redacted);
     for forbidden in [
         "wJalrXUtnFEMI",
-        "AKIA1234567890ABCDEF",
-        "ghp_1234567890abcdefghij",
-        "github_pat_11ABCDEFG",
-        "sk-live-1234567890abcdefghij",
+        fake_akia.as_str(),
+        fake_ghp.as_str(),
+        fake_ghpat.as_str(),
+        fake_oa.as_str(),
         "shortTok98765",
         "BEGIN EC PRIVATE KEY",
         "MHcCAQEEIN8x2a3b",
@@ -3272,4 +3278,807 @@ fn v3_review_regressions_ledger_escape_norm_path_homonyms_and_dir_targets() {
     let stripped = intel_tools::strip_confine_stderr_lines(mixed_stderr);
     assert!(stripped.contains("  confine: helper label"));
     assert!(!stripped.contains("slice=aira.slice"));
+}
+
+// ===========================================================================
+// 8. AIRA Intel v3.1 Hardening & Compactness Regressions
+// ===========================================================================
+
+#[test]
+fn v31_preflight_confidence_sorting_name_label_cap_and_go_test_pkg_collapse() {
+    let wt = TempGitWorktree::new("v31-preflight-conf");
+    wt.write_file("internal/codes/codes.go", "package codes\nfunc New() {}\n");
+    wt.commit_all("base");
+
+    let mut store = MockIndexStore::ready();
+    let target_sym = make_sym(
+        "internal/codes/codes.go",
+        "New",
+        SymbolKind::Function,
+        "go",
+        2,
+        2,
+        false,
+    );
+    store.add_symbol(target_sym.clone());
+
+    // 15 alphabetically-early `EdgeConfidence::Name` coincidences (`cmd/a00.go`..`cmd/a14.go`)
+    for i in 0..15 {
+        let f = format!("cmd/a{i:02}.go");
+        let src = format!("{f}::noise_{i}");
+        store.add_edge(EdgeRecord {
+            src: src.clone(),
+            dst: target_sym.id.clone(),
+            kind: edge_kind::CALLS.into(),
+            file: f,
+            line: 10,
+            confidence: EdgeConfidence::Name,
+            meta: None,
+        });
+        // Add a hop-2 caller off the Name coincidence — MUST NOT be transitively expanded!
+        store.add_edge(EdgeRecord {
+            src: format!("cmd/hop2_{i:02}.go::should_never_expand"),
+            dst: src,
+            kind: edge_kind::CALLS.into(),
+            file: format!("cmd/hop2_{i:02}.go"),
+            line: 20,
+            confidence: EdgeConfidence::Ast,
+            meta: None,
+        });
+    }
+
+    // 2 alphabetically-late resolved `EdgeConfidence::Ast` callers (`services/z_real.go`)
+    store.add_edge(EdgeRecord {
+        src: "services/z_real_1.go::Build".into(),
+        dst: target_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "services/z_real_1.go".into(),
+        line: 42,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    store.add_edge(EdgeRecord {
+        src: "services/z_real_2.go::Serve".into(),
+        dst: target_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "services/z_real_2.go".into(),
+        line: 55,
+        confidence: EdgeConfidence::Plugin,
+        meta: None,
+    });
+
+    // 12 `cmd/aira/*_test.go` (> 10 -> collapse to `./cmd/aira`) + 2 `internal/codes/*_test.go` (<= 10 -> keep exact)
+    for i in 0..12 {
+        let tf = format!("cmd/aira/cli_{i:02}_test.go");
+        store.add_edge(EdgeRecord {
+            src: format!("{tf}::TestCLI{i:02}"),
+            dst: target_sym.id.clone(),
+            kind: edge_kind::CALLS.into(),
+            file: tf,
+            line: 15,
+            confidence: EdgeConfidence::Ast,
+            meta: None,
+        });
+    }
+    for i in 0..2 {
+        let tf = format!("internal/codes/codes_{i}_test.go");
+        store.add_edge(EdgeRecord {
+            src: format!("{tf}::TestCodes{i}"),
+            dst: target_sym.id.clone(),
+            kind: edge_kind::CALLS.into(),
+            file: tf,
+            line: 9,
+            confidence: EdgeConfidence::Ast,
+            meta: None,
+        });
+    }
+
+    let out = handle_impact(
+        &store,
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec!["internal/codes/codes.go".into()]),
+            base: None,
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: Some(1200),
+            scope_dir: None,
+        },
+    )
+    .expect("v3.1 preflight");
+    let pf = out.data.preflight.expect("preflight report");
+
+    // 1. Confidence-first ordering: Plugin > Ast > Name (`services/z_real_2.go`, `services/z_real_1.go` appear FIRST!)
+    assert_eq!(pf.blast_radius[0].file, "services/z_real_2.go");
+    assert_eq!(pf.blast_radius[0].relation, "prod_caller");
+    assert_eq!(pf.blast_radius[0].confidence, Some(EdgeConfidence::Plugin));
+    assert_eq!(pf.blast_radius[1].file, "services/z_real_1.go");
+    assert_eq!(pf.blast_radius[1].relation, "prod_caller");
+    assert_eq!(pf.blast_radius[1].confidence, Some(EdgeConfidence::Ast));
+
+    // 2. Hop-2 off Name edges was NEVER expanded, and Name callers are labeled `name_caller (name match (unresolved))` & capped <= 5!
+    assert!(
+        !pf.blast_radius.iter().any(|n| n.file.contains("hop2_")
+            || (n.file.starts_with("cmd/a") && n.relation == "prod_caller")),
+        "Name matches must never be labeled prod_caller or expanded to hop 2: {:?}",
+        pf.blast_radius
+    );
+    let name_nodes: Vec<_> = pf
+        .blast_radius
+        .iter()
+        .filter(|n| n.relation.contains("name_caller"))
+        .collect();
+    assert!(!name_nodes.is_empty() && name_nodes.len() <= 5);
+    assert!(name_nodes
+        .iter()
+        .all(|n| n.relation.contains("name match (unresolved)")
+            && n.confidence == Some(EdgeConfidence::Name)));
+    assert!(pf
+        .warnings
+        .iter()
+        .any(|w| w.contains("name match (unresolved)")));
+
+    // 3. T04 `test_paths` Go package collapsing: >10 in `cmd/aira` -> `./cmd/aira`, <=10 in `internal/codes` kept exact!
+    assert_eq!(
+        pf.test_paths,
+        vec![
+            "./cmd/aira".to_string(),
+            "internal/codes/codes_0_test.go".to_string(),
+            "internal/codes/codes_1_test.go".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn v31_explicit_bad_base_ref_fails_closed_with_e_argument_invalid() {
+    let wt = TempGitWorktree::new("v31-bad-base");
+    wt.write_file("src/app.py", "def run():\n    return 1\n");
+    wt.commit_all("init");
+    wt.write_file("src/app.py", "def run():\n    return 2\n");
+    wt.commit_all("second");
+
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "src/app.py",
+        "run",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+
+    for op in [
+        ImpactOperation::Preflight,
+        ImpactOperation::DiffDiagnostics,
+        ImpactOperation::PrSnapshot,
+    ] {
+        for bad_base in ["no-such-branch-or-sha", "--output=/tmp/should_not_exist"] {
+            let err = handle_impact(
+                &store,
+                &wt.scope(),
+                &ImpactParams {
+                    operation: op,
+                    targets: None,
+                    base: Some(bad_base.into()),
+                    checkers: None,
+                    path: None,
+                    selector: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.aira_code(),
+                codes::E_ARGUMENT_INVALID,
+                "op {op:?} with bad base {bad_base:?} must fail closed with E_ARGUMENT_INVALID, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_batch_outline() {
+    let wt = TempGitWorktree::new("v31-inspect-compact");
+    wt.write_file(
+        "internal/codes/codes.go",
+        "package codes\nconst ProtocolVersion = 1\nfunc ExitForCode(c string) int { return 0 }\n",
+    );
+    wt.write_file(
+        "crates/board/src/state.rs",
+        "pub struct BoardState {\n    pub nets: usize,\n}\npub fn validate_net(\n    a: usize,\n    b: usize,\n) -> bool {\n    a == b\n}\n",
+    );
+    wt.commit_all("init");
+
+    let mut store = MockIndexStore::ready();
+    let const_sym = make_sym(
+        "internal/codes/codes.go",
+        "ProtocolVersion",
+        SymbolKind::Const,
+        "go",
+        2,
+        2,
+        false,
+    );
+    let fn_sym = make_sym(
+        "internal/codes/codes.go",
+        "ExitForCode",
+        SymbolKind::Function,
+        "go",
+        3,
+        3,
+        false,
+    );
+    let mut rs_sym = make_sym(
+        "crates/board/src/state.rs",
+        "validate_net",
+        SymbolKind::Function,
+        "rust",
+        4,
+        9,
+        false,
+    );
+    rs_sym.signature = Some("pub fn validate_net(\n    a: usize,\n    b: usize,\n) -> bool".into());
+    rs_sym.blob_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+    rs_sym.parent_symbol = Some("crates/board/src/state.rs::BoardState".into());
+
+    store.add_symbol(const_sym);
+    store.add_symbol(fn_sym.clone());
+    store.add_symbol(rs_sym);
+
+    // 1. Inspecting a `Const` symbol with 0 call edges populates crisp `caller_note` mentioning `git grep`!
+    let const_insp = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "internal/codes/codes.go::ProtocolVersion".into(),
+            targets: Vec::new(),
+            operation: InspectOperation::Symbol,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(800),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect const");
+    let note = const_insp
+        .data
+        .callers
+        .caller_note
+        .as_deref()
+        .expect("caller_note must explain non-call uses");
+    assert!(
+        note.contains("call sites") && note.contains("git grep"),
+        "unexpected const caller_note: {note}"
+    );
+
+    // 2. Multi-package Go `test_command` (defining package `./internal/codes` FIRST, then `./cmd/aira`, `./internal/app`)
+    //    AND confidence-first caller sorting (`Ast` in `internal/z_last.go` ahead of `Name` in `cmd/a_first.go`)!
+    store.add_edge(EdgeRecord {
+        src: "cmd/a_first.go::Alpha".into(),
+        dst: fn_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "cmd/a_first.go".into(),
+        line: 5,
+        confidence: EdgeConfidence::Name,
+        meta: None,
+    });
+    store.add_edge(EdgeRecord {
+        src: "internal/z_last.go::Zeta".into(),
+        dst: fn_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "internal/z_last.go".into(),
+        line: 9,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    store.add_edge(EdgeRecord {
+        src: "cmd/aira/cli_test.go::TestCLI".into(),
+        dst: fn_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "cmd/aira/cli_test.go".into(),
+        line: 12,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+    store.add_edge(EdgeRecord {
+        src: "internal/app/app_test.go::TestApp".into(),
+        dst: fn_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "internal/app/app_test.go".into(),
+        line: 20,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+
+    let fn_insp = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "internal/codes/codes.go::ExitForCode".into(),
+            targets: Vec::new(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(1000),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect ExitForCode");
+    assert_eq!(
+        fn_insp.data.callers.cross_tree[0].file,
+        "internal/z_last.go"
+    );
+    assert_eq!(
+        fn_insp.data.callers.cross_tree[0].confidence,
+        EdgeConfidence::Ast
+    );
+    assert_eq!(
+        fn_insp.data.test_command.as_deref(),
+        Some("go test ./internal/codes ./cmd/aira ./internal/app")
+    );
+
+    // 3. Batch `inspect --op outline` (`T03`) omits `blob_sha`, strips `file::` prefix & per-symbol `file`,
+    //    and collapses multi-line signatures to 1 line!
+    let batch_out = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: String::new(),
+            targets: vec!["crates/board/src/state.rs".into()],
+            operation: InspectOperation::Outline,
+            names: None,
+            include_slices: None,
+            budget_tokens: Some(600),
+            scope_dir: None,
+        },
+    )
+    .expect("batch outline");
+    let item_res = batch_out.data.batch[0]
+        .result
+        .as_ref()
+        .expect("item result");
+    assert_eq!(
+        item_res.resolved_path.as_deref(),
+        Some("crates/board/src/state.rs")
+    );
+    let sym0 = &item_res.symbols[0];
+    assert!(sym0.blob_sha.is_none());
+    assert!(sym0.file.is_empty());
+    assert_eq!(sym0.id, "validate_net");
+    assert_eq!(sym0.parent_symbol.as_deref(), Some("BoardState"));
+    assert_eq!(
+        sym0.signature.as_deref(),
+        Some("pub fn validate_net( a: usize, b: usize, ) -> bool")
+    );
+
+    // 4. `docs --op search` (`T07`) trims multi-line/long headings to 1 crisp line <= 140 chars and drops `blob_sha`!
+    store.search_results.push(DocSection {
+        path: "docs/spec.md".into(),
+        heading: format!("Cache Validity\n   Contract   {}", "x".repeat(180)),
+        level: 2,
+        section_num: Some("2.0".into()),
+        slug: "cache-validity-contract".into(),
+        start_line: 10,
+        end_line: 40,
+        token_estimate: 120,
+        weight: 100,
+        retired: false,
+        blob_sha: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+    });
+    let search_out = handle_docs(
+        &store,
+        &wt.scope(),
+        &DocsParams {
+            operation: DocsOperation::Search,
+            path: None,
+            section: None,
+            ids: None,
+            query: Some("cache".into()),
+            budget_tokens: Some(400),
+            scope_dir: None,
+        },
+    )
+    .expect("docs search compact");
+    assert_eq!(search_out.data.sections.len(), 1);
+    let hit = &search_out.data.sections[0];
+    assert!(hit.blob_sha.is_none());
+    assert!(!hit.heading.contains('\n'));
+    assert!(hit.heading.chars().count() <= 140);
+    assert!(hit.heading.starts_with("Cache Validity Contract "));
+}
+
+#[test]
+fn v31_security_prod_env_denylist_and_json_signature_indexed_ledger_redaction() {
+    let wt = TempGitWorktree::new("v31-sec3");
+    wt.write_file("config/prod.env", "DB_PASS=supersecret12345\n");
+    wt.write_file(
+        "configs/creds.json",
+        r#"{"api_key":"MADE-UP-VALUE","client_secret":"s3cr3t","password":"hunter2","budget_tokens":1200}"#,
+    );
+    wt.write_file(
+        "src/k.go",
+        "package src\nconst APIKey = \"MADE-UP-VALUE\"\n",
+    );
+    wt.commit_all("sec3 fixtures");
+
+    let mut store = MockIndexStore::ready();
+    let mut key_sym = make_sym("src/k.go", "APIKey", SymbolKind::Const, "go", 2, 2, false);
+    key_sym.signature = Some("const APIKey = \"MADE-UP-VALUE\"".into());
+    let mut py_sym = make_sym(
+        "src/k.go",
+        "connect",
+        SymbolKind::Function,
+        "python",
+        3,
+        3,
+        false,
+    );
+    py_sym.signature = Some(
+        "def connect(password=\"MADE-UP-VALUE\", url=\"postgres://admin:pgPass99@db/app\")".into(),
+    );
+    store.add_symbol(key_sym);
+    store.add_symbol(py_sym);
+
+    // Indexed ledger entry (stored unredacted in SQLite `ledger_entries`, NOT disk fallback!)
+    let mut fields = BTreeMap::new();
+    fields.insert("password".into(), serde_json::json!("MADE-UP-VALUE"));
+    fields.insert("api_key".into(), serde_json::json!("s3cr3t"));
+    fields.insert("budget_tokens".into(), serde_json::json!(900));
+    let fake_stripe = ["sk", "live", "1234567890abcdef"].join("_");
+    store.ledger.insert(
+        "EV-5".into(),
+        LedgerRecord {
+            id: "EV-5".into(),
+            class: Some("ticket".into()),
+            status: "open".into(),
+            is_dead: false,
+            title: "Token leak token=mySecretToken999".into(),
+            file: ".aira/entries/EV-5.md".into(),
+            fields,
+            body_excerpt: Some(format!(
+                "DB_PASS=dbSecretValue99 stripe={fake_stripe} url=postgres://u:p123@h/d"
+            )),
+        },
+    );
+
+    // 1. `config/prod.env` (`*.env`) MUST be denied across `is_denied_secret_path`, `resolve_worktree_path`, `inspect`, `docs`, and `impact`!
+    assert!(intel_tools::is_denied_secret_path(Path::new(
+        "config/prod.env"
+    )));
+    assert_eq!(
+        intel_tools::resolve_worktree_path(wt.path(), "config/prod.env")
+            .unwrap_err()
+            .aira_code(),
+        codes::E_ARGUMENT_INVALID
+    );
+    assert_eq!(
+        handle_docs(
+            &store,
+            &wt.scope(),
+            &DocsParams {
+                operation: DocsOperation::Section,
+                path: Some("config/prod.env".into()),
+                section: Some("1".into()),
+                ids: None,
+                query: None,
+                budget_tokens: None,
+                scope_dir: None,
+            }
+        )
+        .unwrap_err()
+        .aira_code(),
+        codes::E_ARGUMENT_INVALID
+    );
+
+    // 2. `impact --op query_structured` redacts credential keys both on `$` and direct leaf `$.password`, preserving `budget_tokens`!
+    for sel in ["$", "$.password"] {
+        let qs = handle_impact(
+            &store,
+            &wt.scope(),
+            &ImpactParams {
+                operation: ImpactOperation::QueryStructured,
+                targets: None,
+                base: None,
+                checkers: None,
+                path: Some("configs/creds.json".into()),
+                selector: Some(sel.into()),
+                budget_tokens: Some(600),
+                scope_dir: None,
+            },
+        )
+        .expect("query_structured creds");
+        let raw = serde_json::to_string(&qs.data).unwrap();
+        for secret in ["MADE-UP-VALUE", "s3cr3t", "hunter2"] {
+            assert!(
+                !raw.contains(secret),
+                "query_structured selector {sel} leaked {secret:?}: {raw}"
+            );
+        }
+        if sel == "$" {
+            assert!(
+                raw.contains("1200"),
+                "budget_tokens must stay intact: {raw}"
+            );
+        }
+    }
+
+    // 3. `inspect` redacts `SymbolRecord.signature` in both `Outline` and `Target` modes!
+    for op in [InspectOperation::Outline, InspectOperation::Target] {
+        let insp = handle_inspect(
+            &store,
+            &wt.scope(),
+            &InspectParams {
+                target: "src/k.go".into(),
+                targets: Vec::new(),
+                operation: op,
+                names: None,
+                include_slices: Some(false),
+                budget_tokens: Some(800),
+                scope_dir: None,
+            },
+        )
+        .expect("inspect signature redaction");
+        let raw = serde_json::to_string(&insp.data).unwrap();
+        assert!(
+            !raw.contains("MADE-UP-VALUE") && !raw.contains("pgPass99"),
+            "inspect {op:?} leaked signature secret: {raw}"
+        );
+    }
+
+    // 4. `docs --op ledger` redacts indexed `store.ledger_entry` fields, title, and body_excerpt!
+    let led = handle_docs(
+        &store,
+        &wt.scope(),
+        &DocsParams {
+            operation: DocsOperation::Ledger,
+            path: None,
+            section: None,
+            ids: Some(vec!["EV-5".into()]),
+            query: None,
+            budget_tokens: Some(800),
+            scope_dir: None,
+        },
+    )
+    .expect("indexed ledger redaction");
+    let raw_led = serde_json::to_string(&led.data).unwrap();
+    for secret in [
+        "MADE-UP-VALUE",
+        "s3cr3t",
+        "mySecretToken999",
+        "dbSecretValue99",
+        fake_stripe.as_str(),
+        "u:p123@",
+    ] {
+        assert!(
+            !raw_led.contains(secret),
+            "indexed ledger leaked {secret:?}: {raw_led}"
+        );
+    }
+    assert_eq!(
+        led.data.ledger_entries[0].record.fields["budget_tokens"],
+        serde_json::json!(900)
+    );
+}
+
+#[test]
+fn v31_review_redaction_preserves_code_identifiers_signatures_and_bearer_prose() {
+    for safe_sample in [
+        "let token = cancel_token;",
+        "AuthConfig { token: auth_token }",
+        "AuthConfig { token: supplied }",
+        "const AUTH_TOKEN = default_token;",
+        "cfg.Token = defaultToken\n",
+        "Auth{Token: authToken}",
+        "cfg.Password = defaultPassword\n",
+        "req.Token = cfg.authToken\n",
+        "def connect(password=default_password, auth_token=fallback_token):",
+        "password = supplied\n",
+        "token = incoming\n",
+        "return { token: accessToken }",
+        "this.apiKey = opts.clientSecret\n",
+        "const opts = { token: undefined }",
+        "This endpoint requires Bearer authentication.",
+        "Supports Bearer token-based auth",
+        "### Bearer Authentication",
+    ] {
+        let r = intel_tools::redact_tool_secrets(safe_sample);
+        assert!(
+            !r.redacted && r.text == safe_sample,
+            "false-positive redaction corrupted {safe_sample:?} -> {:?}",
+            r.text
+        );
+    }
+
+    for (secret_input, leaked_needle) in [
+        ("token=mySecretToken999", "mySecretToken999"),
+        ("DB_PASS=supersecret12345", "supersecret12345"),
+        (
+            "token=eyJhbGciOiJIUzI1NiJ9.payload987654",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ),
+        ("Header: Bearer shortTok98765.", "shortTok98765"),
+        ("password: supersecretalpha\n", "supersecretalpha"),
+        ("password=\"MADE-UP-VALUE\"", "MADE-UP-VALUE"),
+    ] {
+        let r = intel_tools::redact_tool_secrets(secret_input);
+        assert!(
+            r.redacted && !r.text.contains(leaked_needle),
+            "expected secret in {secret_input:?} to be redacted, got {:?}",
+            r.text
+        );
+    }
+
+    // End-to-end `inspect` (`Outline` + `Target` with slices) must keep safe signatures & code intact.
+    let wt = TempGitWorktree::new("v31-red");
+    wt.write_file(
+        "src/auth.py",
+        "def connect(password=default_password, auth_token=fallback_token):\n    \"\"\"This endpoint requires Bearer authentication.\"\"\"\n    token = auth_token\n    return token\n",
+    );
+    let mut store = MockIndexStore::ready();
+    let mut sym = make_sym(
+        "src/auth.py",
+        "connect",
+        SymbolKind::Function,
+        "python",
+        1,
+        4,
+        false,
+    );
+    sym.signature =
+        Some("def connect(password=default_password, auth_token=fallback_token):".into());
+    store.add_symbol(sym);
+
+    for op in [InspectOperation::Outline, InspectOperation::Target] {
+        let out = handle_inspect(
+            &store,
+            &wt.scope(),
+            &InspectParams {
+                target: "src/auth.py".into(),
+                targets: Vec::new(),
+                operation: op,
+                names: None,
+                include_slices: Some(true),
+                budget_tokens: Some(800),
+                scope_dir: None,
+            },
+        )
+        .expect("inspect safe auth.py");
+        assert_eq!(
+            out.data.symbols[0].signature.as_deref(),
+            Some("def connect(password=default_password, auth_token=fallback_token):")
+        );
+        if op == InspectOperation::Target {
+            assert_eq!(out.data.slices.len(), 1);
+            assert!(
+                !out.data.slices[0].redacted
+                    && out.data.slices[0]
+                        .content
+                        .contains("This endpoint requires Bearer authentication."),
+                "safe code/docstring slice was falsely redacted: {:?}",
+                out.data.slices[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn v31_review_worktree_under_secret_named_ancestor_dir_allows_safe_files() {
+    let outer = TempGitWorktree::new("v31-anc");
+    let repo = outer
+        .path()
+        .join("test.env")
+        .join("id_rsa_fix")
+        .join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::create_dir_all(repo.join("config")).unwrap();
+    std::fs::write(repo.join("src/ok.py"), "def hello():\n    return 1\n").unwrap();
+    std::fs::write(repo.join("docs/guide.md"), "# Guide\n\nSafe body.\n").unwrap();
+    std::fs::write(repo.join("config/prod.env"), "DB_PASS=secret999\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../config/prod.env", repo.join("src/sneaky_env.py")).unwrap();
+
+    let scope = WorktreeScope::new(
+        repo.join(".git").display().to_string(),
+        repo.display().to_string(),
+    );
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "src/ok.py",
+        "hello",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+
+    let abs_ok = repo.join("src/ok.py").display().to_string();
+    let abs_ok_sym = format!("{abs_ok}::hello");
+    let abs_doc = repo.join("docs/guide.md").display().to_string();
+    let abs_prod_env = repo.join("config/prod.env").display().to_string();
+
+    assert!(intel_tools::resolve_worktree_path(&repo, "src/ok.py").is_ok());
+    assert!(intel_tools::resolve_worktree_path(&repo, &abs_ok).is_ok());
+
+    for target in ["src/ok.py", abs_ok.as_str(), abs_ok_sym.as_str()] {
+        let insp = handle_inspect(
+            &store,
+            &scope,
+            &InspectParams {
+                target: target.to_string(),
+                targets: Vec::new(),
+                operation: InspectOperation::Target,
+                names: None,
+                include_slices: Some(true),
+                budget_tokens: Some(800),
+                scope_dir: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("inspect failed on {target}: {e:?}"));
+        assert_eq!(insp.data.symbols.len(), 1);
+    }
+
+    for doc_path in ["docs/guide.md", abs_doc.as_str()] {
+        let doc = handle_docs(
+            &store,
+            &scope,
+            &DocsParams {
+                operation: DocsOperation::Section,
+                path: Some(doc_path.to_string()),
+                section: Some("Guide".into()),
+                ids: None,
+                query: None,
+                budget_tokens: Some(600),
+                scope_dir: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("docs failed on {doc_path}: {e:?}"));
+        assert!(doc
+            .data
+            .slices
+            .first()
+            .is_some_and(|s| s.content.contains("Safe body.")));
+    }
+
+    let impact = handle_impact(
+        &store,
+        &scope,
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec![abs_ok.clone()]),
+            base: None,
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: Some(800),
+            scope_dir: None,
+        },
+    )
+    .expect("impact preflight on worktree under test.env ancestor");
+    assert_eq!(
+        impact.data.preflight.expect("preflight").changed_paths,
+        vec!["src/ok.py".to_string()]
+    );
+
+    // Real secret files (and in-worktree symlinks targeting them) are STILL denied!
+    for denied in ["config/prod.env", abs_prod_env.as_str()] {
+        assert_eq!(
+            intel_tools::resolve_worktree_path(&repo, denied)
+                .unwrap_err()
+                .aira_code(),
+            codes::E_ARGUMENT_INVALID
+        );
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        intel_tools::resolve_worktree_path(&repo, "src/sneaky_env.py")
+            .unwrap_err()
+            .aira_code(),
+        codes::E_ARGUMENT_INVALID
+    );
 }

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    CitationSite, CommitRecord, DocSection, EdgeRecord, FailureCluster, LedgerClassSchema,
-    LedgerRecord, SourceSlice, SymbolRecord,
+    CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
+    LedgerClassSchema, LedgerRecord, SourceSlice, SymbolRecord,
 };
 
 // ---------------------------------------------------------------------------
@@ -298,6 +298,8 @@ pub struct ImpactNode {
     pub file: String,
     pub relation: String,
     pub hops: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<EdgeConfidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_kind: Option<String>,
 }

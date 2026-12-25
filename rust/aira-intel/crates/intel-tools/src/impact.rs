@@ -11,9 +11,9 @@ use std::sync::Mutex;
 
 use intel_proto::{
     codes, edge_kind, estimate_tokens, CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk,
-    DiagnosticFinding, DiffDiagnosticsReport, ImpactNode, ImpactOperation, ImpactParams,
-    ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport, PreflightReport,
-    StructuredQueryResult, TokenBudget,
+    DiagnosticFinding, DiffDiagnosticsReport, EdgeConfidence, ImpactNode, ImpactOperation,
+    ImpactParams, ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport,
+    PreflightReport, StructuredQueryResult, SymbolKind, TokenBudget,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use serde_json::Value;
@@ -22,16 +22,19 @@ use crate::plugin_runner::PluginRunner;
 use crate::util::{
     classify_unit, extract_citation_id_sets, find_aira_on_path, fnv1a_hash_hex, git_ahead_behind,
     git_blob_sha, git_changed_files, git_current_branch, git_dirty_files, git_resolve_base,
-    git_show_file, git_unmerged_files, is_denied_secret_path, is_doc_path, is_git_worktree,
-    is_test_path, load_aira_config, normalize_rel_path, redact_tool_secrets_str,
-    require_complete_index, resolve_worktree_path, run_command_with_timeout,
-    run_command_with_timeout_and_confine, strip_confine_stderr_lines,
-    wrap_checker_argv_with_confine,
+    git_show_file, git_unmerged_files, is_denied_secret_path, is_denied_secret_path_in_worktree,
+    is_doc_path, is_git_worktree, is_test_path, load_aira_config, normalize_rel_path,
+    redact_json_value_with_key, redact_tool_secrets_str, require_complete_index,
+    resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_confine,
+    strip_confine_stderr_lines, wrap_checker_argv_with_confine,
 };
 use crate::{ToolError, ToolOutcome};
 
 const DEFAULT_IMPACT_BUDGET_TOKENS: u32 = 600;
 const MAX_BLAST_HOPS: u8 = 3;
+const GO_TEST_PKG_COLLAPSE_THRESHOLD: usize = 10;
+const MAX_NAME_CALLERS_WITH_RESOLVED: usize = 5;
+const MAX_NAME_ONLY_TEST_PATHS: usize = 25;
 const DEFAULT_CHECKER_TIMEOUT_MS: u64 = 15_000;
 const GH_TIMEOUT_MS: u64 = 2_000;
 const CONFLICT_CONTEXT_LINES: usize = 2;
@@ -166,30 +169,36 @@ fn handle_preflight(
 ) -> Result<ToolOutcome<ImpactResult>, ToolError> {
     let index_state = require_complete_index(store, scope)?;
 
-    let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref());
+    let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref())?;
 
     let mut seeds: VecDeque<(String, u8)> = VecDeque::new();
     let mut visited_keys: HashSet<String> = HashSet::new();
     let mut unresolved_targets: Vec<String> = Vec::new();
     let mut changed_paths: Vec<String> = Vec::new();
+    let mut seed_symbol_kinds: Vec<SymbolKind> = Vec::new();
 
     match params.targets {
         Some(ref requested) if !requested.is_empty() => {
             let mut seen_files: BTreeSet<String> = BTreeSet::new();
             let mut resolved_count = 0usize;
+            let wt_canon = std::fs::canonicalize(worktree_dir).ok();
 
             for raw_target in requested {
                 let trimmed = raw_target.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if is_denied_secret_path(Path::new(trimmed)) {
+                let file_part_opt = trimmed.split_once("::").map(|(f, _)| f);
+                let path_check = file_part_opt.unwrap_or(trimmed);
+                if is_denied_secret_path_in_worktree(
+                    worktree_dir,
+                    wt_canon.as_deref(),
+                    Path::new(path_check),
+                ) {
                     return Err(ToolError::InvalidArgument(format!(
                         "refusing to inspect sensitive secret/key file `{trimmed}`"
                     )));
                 }
-                let file_part_opt = trimmed.split_once("::").map(|(f, _)| f);
-                let path_check = file_part_opt.unwrap_or(trimmed);
                 if path_check.starts_with('/') || path_check.contains("..") {
                     let _ = resolve_worktree_path(worktree_dir, path_check)?;
                 }
@@ -202,6 +211,7 @@ fn handle_preflight(
                     base_sha.as_deref(),
                 )? {
                     resolved_count += 1;
+                    seed_symbol_kinds.extend(resolved_target.symbol_kinds);
                     for f in resolved_target.files {
                         if seen_files.insert(f.clone()) {
                             changed_paths.push(f);
@@ -234,6 +244,7 @@ fn handle_preflight(
                     seeds.push_back((target.clone(), 0));
                 }
                 for sym in store.symbols_in_file(scope, target)? {
+                    seed_symbol_kinds.push(sym.kind);
                     if visited_keys.insert(sym.id.clone()) {
                         seeds.push_back((sym.id, 0));
                     }
@@ -258,8 +269,19 @@ fn handle_preflight(
         ));
     }
 
-    let mut best_nodes: BTreeMap<(String, String), ImpactNode> = BTreeMap::new();
-    let mut test_paths_set: BTreeSet<String> = BTreeSet::new();
+    struct CandidateBlastNode {
+        target: String,
+        file: String,
+        relation: String,
+        hops: u8,
+        confidence: EdgeConfidence,
+        line: u32,
+        unit_kind: Option<String>,
+    }
+
+    let mut best_nodes: BTreeMap<(String, String), CandidateBlastNode> = BTreeMap::new();
+    let mut resolved_test_paths: BTreeSet<String> = BTreeSet::new();
+    let mut name_only_test_paths: BTreeSet<String> = BTreeSet::new();
 
     while let Some((node_key, hop)) = seeds.pop_front() {
         if hop >= MAX_BLAST_HOPS {
@@ -270,10 +292,16 @@ fn handle_preflight(
             if edge.kind == edge_kind::COVERS || edge.kind == edge_kind::VERIFIES {
                 continue;
             }
-            let relation = classify_impact_relation(&edge);
-            if relation == "test_target" {
-                test_paths_set.insert(edge.file.clone());
+            let base_rel = classify_base_impact_relation(&edge);
+            let is_name_only = edge.confidence == EdgeConfidence::Name;
+            if base_rel == "test_target" {
+                if is_name_only {
+                    name_only_test_paths.insert(edge.file.clone());
+                } else {
+                    resolved_test_paths.insert(edge.file.clone());
+                }
             }
+            let relation = format_impact_relation(base_rel, edge.confidence);
             let target_label = if edge.src.is_empty() {
                 edge.file.clone()
             } else {
@@ -281,23 +309,38 @@ fn handle_preflight(
             };
             let unit_kind = classify_unit(&edge.file, &intel_cfg.unit_globs);
             let map_key = (target_label.clone(), edge.file.clone());
+            let new_rank = impact_confidence_rank(edge.confidence);
             let should_insert = match best_nodes.get(&map_key) {
                 None => true,
-                Some(existing) => next_hop < existing.hops,
+                Some(existing) => {
+                    let old_rank = impact_confidence_rank(existing.confidence);
+                    (
+                        new_rank,
+                        std::cmp::Reverse(next_hop),
+                        std::cmp::Reverse(edge.line),
+                    ) > (
+                        old_rank,
+                        std::cmp::Reverse(existing.hops),
+                        std::cmp::Reverse(existing.line),
+                    )
+                }
             };
             if should_insert {
                 best_nodes.insert(
                     map_key,
-                    ImpactNode {
+                    CandidateBlastNode {
                         target: target_label.clone(),
                         file: edge.file.clone(),
-                        relation: relation.to_string(),
+                        relation,
                         hops: next_hop,
+                        confidence: edge.confidence,
+                        line: edge.line,
                         unit_kind,
                     },
                 );
             }
-            if next_hop < MAX_BLAST_HOPS {
+            // Never expand hop 2/3 transitively from unresolved trailing-name coincidences.
+            if !is_name_only && next_hop < MAX_BLAST_HOPS {
                 if !edge.src.is_empty() && visited_keys.insert(edge.src.clone()) {
                     seeds.push_back((edge.src.clone(), next_hop));
                 }
@@ -308,6 +351,41 @@ fn handle_preflight(
         }
     }
 
+    let mut all_candidates: Vec<CandidateBlastNode> = best_nodes.into_values().collect();
+    // Sort by confidence descending FIRST (`Scip > Plugin > Ast > Name`), then production
+    // callers ahead of `test_target` (since `test_paths` already covers test files), then
+    // hops, file, line, target so real prod callers are never crowded out by tests or `Name` noise!
+    all_candidates.sort_by(|a, b| {
+        impact_confidence_rank(b.confidence)
+            .cmp(&impact_confidence_rank(a.confidence))
+            .then_with(|| {
+                is_test_blast_relation(&a.relation).cmp(&is_test_blast_relation(&b.relation))
+            })
+            .then_with(|| a.hops.cmp(&b.hops))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+
+    let resolved_caller_count = all_candidates
+        .iter()
+        .filter(|n| n.confidence != EdgeConfidence::Name)
+        .count();
+    let total_name_caller_count = all_candidates
+        .iter()
+        .filter(|n| n.confidence == EdgeConfidence::Name)
+        .count();
+
+    let mut test_paths_set: BTreeSet<String> = resolved_test_paths;
+    if resolved_caller_count == 0 && test_paths_set.is_empty() {
+        for p in name_only_test_paths
+            .into_iter()
+            .take(MAX_NAME_ONLY_TEST_PATHS)
+        {
+            test_paths_set.insert(p);
+        }
+    }
+
     // Also include changed test files directly in `test_paths`.
     for p in &changed_paths {
         if is_test_path(p) {
@@ -315,14 +393,60 @@ fn handle_preflight(
         }
     }
 
-    let mut blast_nodes: Vec<ImpactNode> = best_nodes.into_values().collect();
-    blast_nodes.sort_by(|a, b| {
-        a.hops
-            .cmp(&b.hops)
-            .then_with(|| a.relation.cmp(&b.relation))
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.target.cmp(&b.target))
-    });
+    // Cap unverified `Name` callers cleanly when high-confidence `Ast`/`Scip`/`Plugin` callers already exist.
+    let mut kept_name_callers = 0usize;
+    let mut omitted_name_callers = 0usize;
+    let mut blast_nodes: Vec<ImpactNode> = Vec::with_capacity(all_candidates.len());
+    for cand in all_candidates {
+        if cand.confidence == EdgeConfidence::Name && resolved_caller_count > 0 {
+            if kept_name_callers >= MAX_NAME_CALLERS_WITH_RESOLVED {
+                omitted_name_callers += 1;
+                continue;
+            }
+            kept_name_callers += 1;
+        } else if cand.confidence == EdgeConfidence::Name {
+            kept_name_callers += 1;
+        }
+        blast_nodes.push(ImpactNode {
+            target: cand.target,
+            file: cand.file,
+            relation: cand.relation,
+            hops: cand.hops,
+            confidence: Some(cand.confidence),
+            unit_kind: cand.unit_kind,
+        });
+    }
+
+    if total_name_caller_count > 0 {
+        if omitted_name_callers > 0 {
+            report.warnings.push(format!(
+                "capped {total_name_caller_count} name match (unresolved) caller(s) to {kept_name_callers} (omitted {omitted_name_callers}) because {resolved_caller_count} resolved AST/SCIP/plugin caller(s) exist"
+            ));
+        } else {
+            report.warnings.push(format!(
+                "blast_radius includes {kept_name_callers} name match (unresolved) caller(s) (`confidence: \"name\"`) — verify receiver/package qualifier"
+            ));
+        }
+    }
+
+    let all_non_callable_seeds = !seed_symbol_kinds.is_empty()
+        && seed_symbol_kinds.iter().all(|k| {
+            matches!(
+                k,
+                SymbolKind::Const
+                    | SymbolKind::Var
+                    | SymbolKind::TypeAlias
+                    | SymbolKind::Struct
+                    | SymbolKind::Enum
+                    | SymbolKind::Trait
+                    | SymbolKind::Interface
+            )
+        });
+    if !report.docs_only && (blast_nodes.is_empty() || all_non_callable_seeds) {
+        report.warnings.push(
+            "call-graph blast_radius indexes function/method call sites and imports only; constants, types, and function-value references require `git grep`".to_string(),
+        );
+    }
 
     // Merge repo `impact` plugin output when configured.
     let mut suites_set: BTreeSet<String> = BTreeSet::new();
@@ -368,7 +492,7 @@ fn handle_preflight(
     )?;
 
     report.suites = suites_set.into_iter().collect();
-    report.test_paths = test_paths_set.into_iter().collect();
+    report.test_paths = collapse_go_package_test_paths(test_paths_set);
     report.boundaries = boundaries_set.into_iter().collect();
     report.ratchets = ratchets_set.into_iter().collect();
 
@@ -449,6 +573,7 @@ fn preflight_looks_like_file_path(raw: &str) -> bool {
 struct ResolvedPreflightTarget {
     files: Vec<String>,
     seed_keys: Vec<String>,
+    symbol_kinds: Vec<SymbolKind>,
 }
 
 /// Resolves one `preflight` target string against worktree files and indexed symbols,
@@ -477,13 +602,16 @@ fn resolve_preflight_target(
             .collect();
         if !matching.is_empty() {
             let mut seed_keys = Vec::new();
+            let mut symbol_kinds = Vec::new();
             for s in matching {
+                symbol_kinds.push(s.kind);
                 seed_keys.push(s.id);
                 seed_keys.push(s.qualified_name);
             }
             return Ok(Some(ResolvedPreflightTarget {
                 files: vec![file_norm],
                 seed_keys,
+                symbol_kinds,
             }));
         }
         if preflight_looks_like_file_path(file_part) {
@@ -513,13 +641,16 @@ fn resolve_preflight_target(
 
     if on_disk || in_store || in_base {
         let mut seed_keys = vec![norm.clone()];
+        let mut symbol_kinds = Vec::with_capacity(file_syms.len());
         for sym in file_syms {
+            symbol_kinds.push(sym.kind);
             seed_keys.push(sym.id);
             seed_keys.push(sym.qualified_name);
         }
         return Ok(Some(ResolvedPreflightTarget {
             files: vec![norm],
             seed_keys,
+            symbol_kinds,
         }));
     }
 
@@ -540,20 +671,35 @@ fn resolve_preflight_target(
         let chosen = if !exact.is_empty() { exact } else { found };
         let mut files = Vec::new();
         let mut seed_keys = Vec::new();
+        let mut symbol_kinds = Vec::with_capacity(chosen.len());
         for s in chosen {
+            symbol_kinds.push(s.kind);
             if !files.contains(&s.file) {
                 files.push(s.file);
             }
             seed_keys.push(s.id);
             seed_keys.push(s.qualified_name);
         }
-        return Ok(Some(ResolvedPreflightTarget { files, seed_keys }));
+        return Ok(Some(ResolvedPreflightTarget {
+            files,
+            seed_keys,
+            symbol_kinds,
+        }));
     }
 
     Ok(None)
 }
 
-fn classify_impact_relation(edge: &intel_proto::EdgeRecord) -> &'static str {
+fn impact_confidence_rank(c: EdgeConfidence) -> u8 {
+    match c {
+        EdgeConfidence::Scip => 3,
+        EdgeConfidence::Plugin => 2,
+        EdgeConfidence::Ast => 1,
+        EdgeConfidence::Name => 0,
+    }
+}
+
+fn classify_base_impact_relation(edge: &intel_proto::EdgeRecord) -> &'static str {
     let k = edge.kind.to_ascii_lowercase();
     if k == edge_kind::MESH_CALLS || k.contains("mesh") {
         "mesh_peer"
@@ -564,6 +710,58 @@ fn classify_impact_relation(edge: &intel_proto::EdgeRecord) -> &'static str {
     } else {
         "prod_caller"
     }
+}
+
+fn is_test_blast_relation(relation: &str) -> bool {
+    relation.starts_with("test_target") || relation.starts_with("name_test_target")
+}
+
+fn format_impact_relation(base_relation: &'static str, confidence: EdgeConfidence) -> String {
+    if confidence == EdgeConfidence::Name {
+        match base_relation {
+            "test_target" => "name_test_target (name match (unresolved))".to_string(),
+            _ => "name_caller (name match (unresolved))".to_string(),
+        }
+    } else {
+        base_relation.to_string()
+    }
+}
+
+/// Collapses Go package directories with `> 10` affected `*_test.go` files into
+/// `./<pkg_dir>` package test targets (`T04`), keeping exact file paths when
+/// `<= 10` or non-Go.
+fn collapse_go_package_test_paths(test_paths_set: BTreeSet<String>) -> Vec<String> {
+    let mut go_by_pkg: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut out: BTreeSet<String> = BTreeSet::new();
+
+    for p in test_paths_set {
+        let norm = p.replace('\\', "/");
+        if norm.ends_with("_test.go") {
+            let pkg_dir = Path::new(&norm)
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            go_by_pkg.entry(pkg_dir).or_default().push(p);
+        } else {
+            out.insert(p);
+        }
+    }
+
+    for (pkg_dir, files) in go_by_pkg {
+        if files.len() > GO_TEST_PKG_COLLAPSE_THRESHOLD {
+            let pkg_target = if pkg_dir.is_empty() || pkg_dir == "." {
+                ".".to_string()
+            } else {
+                let clean = pkg_dir.trim_start_matches("./");
+                format!("./{clean}")
+            };
+            out.insert(pkg_target);
+        } else {
+            out.extend(files);
+        }
+    }
+
+    out.into_iter().collect()
 }
 
 fn compute_citation_diff(
@@ -693,7 +891,7 @@ fn handle_diff_diagnostics(
     budget: &mut TokenBudget,
     index_state: IndexState,
 ) -> Result<ToolOutcome<ImpactResult>, ToolError> {
-    let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref());
+    let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref())?;
     let target_files: Vec<String> = match params.targets {
         Some(ref t) if !t.is_empty() => {
             let mut validated = Vec::with_capacity(t.len());
@@ -1772,7 +1970,7 @@ fn handle_pr_snapshot(
     }
 
     let branch = git_current_branch(worktree_dir);
-    let (base_ref, merge_base_sha) = git_resolve_base(worktree_dir, params.base.as_deref());
+    let (base_ref, merge_base_sha) = git_resolve_base(worktree_dir, params.base.as_deref())?;
     let (ahead, behind) = base_ref
         .as_deref()
         .map(|b| git_ahead_behind(worktree_dir, b))
@@ -2009,14 +2207,18 @@ fn handle_query_structured(
 
     let steps = parse_selector(&selector)?;
     let raw_matches = eval_selector(&root_val, &steps);
+    let top_key_hint = steps.iter().rev().find_map(|st| match st {
+        SelectorStep::Key(k) => Some(k.as_str()),
+        _ => None,
+    });
 
-    // Secret-redact string values and enforce token budget.
+    // Secret-redact string values (including credential keys like `password`, `api_key`, `client_secret`) and enforce token budget.
     let mut matches = Vec::new();
     let mut truncated = false;
     let _ = budget.try_consume(16);
 
     for m in raw_matches {
-        let redacted_val = redact_json_value(m);
+        let redacted_val = redact_json_value_with_key(top_key_hint, m);
         let serialized = serde_json::to_string(&redacted_val).unwrap_or_default();
         let cost = estimate_tokens(&serialized);
         if budget.try_consume(cost) {
@@ -2270,19 +2472,6 @@ fn matches_filter(item: &Value, field_path: &str, op: &FilterOp, expected: &str)
         FilterOp::Eq => actual == expected,
         FilterOp::Ne => actual != expected,
         FilterOp::Contains => actual.contains(expected),
-    }
-}
-
-fn redact_json_value(val: Value) -> Value {
-    match val {
-        Value::String(s) => Value::String(redact_tool_secrets_str(&s)),
-        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_json_value).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, redact_json_value(v)))
-                .collect(),
-        ),
-        other => other,
     }
 }
 

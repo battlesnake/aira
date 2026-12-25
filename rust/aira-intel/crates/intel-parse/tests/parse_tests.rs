@@ -907,3 +907,84 @@ export function run(svc: any) {
         .iter()
         .any(|i| i.alias == "H" && i.target == "./helper::Helper"));
 }
+
+#[test]
+fn go_generic_single_and_multi_type_arg_calls_captured_with_import_aliases() {
+    assert_eq!(trailing_ident_segment("zzcodes.ZZGen[int]"), "ZZGen");
+    assert_eq!(
+        trailing_ident_segment("decodeResponseData[MyResp]"),
+        "decodeResponseData"
+    );
+
+    let go_src = r#"package main
+
+import (
+	"reflect"
+	"github.com/battlesnake/aira/internal/zzcodes"
+)
+
+type MyResp struct{}
+
+func decodeResponseData[T any](raw []byte) T {
+	var zero T
+	return zero
+}
+
+func decodeRespData[T any](tag string, raw []byte) T {
+	var zero T
+	return zero
+}
+
+func runGenericCalls(raw string, ptr *MyResp) {
+	b := []byte(raw)
+	_ = (*MyResp)(ptr)
+	_ = decodeResponseData[MyResp](b)
+	_ = decodeRespData[MyResp]("ok", b)
+	_ = zzcodes.ZZGen[int](1)
+	_ = zzcodes.ZZMap[string, int](raw)
+	_ = zzcodes.ZZPair[string, zzcodes.Item]("k", 2)
+	_ = reflect.TypeFor[MyResp]()
+}
+"#;
+    let reg = ParserRegistry::new();
+    let parsed = reg.parse_file("cmd/aira/msg.go", go_src, None).unwrap();
+    let call_dsts: Vec<&str> = parsed
+        .edges
+        .iter()
+        .filter(|e| e.kind == edge_kind::CALLS && e.src == "cmd/aira/msg.go::runGenericCalls")
+        .map(|e| e.dst.as_str())
+        .collect();
+
+    for expected in [
+        "decodeResponseData",
+        "decodeRespData",
+        "zzcodes.ZZGen",
+        "zzcodes.ZZMap",
+        "zzcodes.ZZPair",
+        "reflect.TypeFor",
+    ] {
+        assert!(
+            call_dsts.contains(&expected),
+            "missing Go generic call edge {expected:?} in {call_dsts:?}"
+        );
+    }
+    assert!(
+        !call_dsts
+            .iter()
+            .any(|d| d.contains("[]byte") || d.contains("*MyResp")),
+        "slice/pointer type conversions must not emit call edges: {call_dsts:?}"
+    );
+
+    for pkg_call in ["zzcodes.ZZGen", "zzcodes.ZZMap", "zzcodes.ZZPair"] {
+        let edge = parsed
+            .edges
+            .iter()
+            .find(|e| e.kind == edge_kind::CALLS && e.dst == pkg_call)
+            .unwrap();
+        assert_eq!(
+            edge.meta.as_ref().unwrap()["import_target"].as_str(),
+            Some("github.com/battlesnake/aira/internal/zzcodes"),
+            "expected import_target annotation on {pkg_call}"
+        );
+    }
+}

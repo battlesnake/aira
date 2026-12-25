@@ -446,7 +446,7 @@ func runMsgWaitLoop(
 				return 130
 			}
 			if action.result != nil {
-				resp := core.MarkPeerText(core.Response{OK: true, Code: "OK", Data: action.result.PollResult})
+				resp := core.Response{OK: true, Code: "OK", Data: action.result.PollResult}
 				if renderJSON {
 					return render(resp, true, stdout, stderr)
 				}

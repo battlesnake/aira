@@ -4,7 +4,8 @@
 **Evaluated Binary:** `feat/aira-intel-v3` (`66baf859` / `e7ffba84`, `SCHEMA_VERSION = 3`) vs `v0.55` (`f746b1fa`, Arm 0) and `v2` Wave B (`00cab685`)  
 **Repositories Evaluated:** `aira` (`f746b1fa`), `fastest-ee` (`380bd1c913`), `stoner` (`075f3d7973`), `flavour-kernel` (`b54ecd353e`) — **120 pinned historical PRs/commits** + **10 real developer workflow tasks**  
 **GPU Testbed:** NVIDIA GeForce RTX 5080 (16,303 MiB VRAM, Blackwell `sm_120`, Driver `616.56` / CUDA `13.4` on Win10 + WSL2)  
-**Reproducible Harnesses:** `docs/dev/aira-intel-eval-matrix.py` and `docs/dev/aira-intel-ab-10tasks.py`
+**Reproducible Harnesses:** `docs/dev/aira-intel-eval-matrix.py` and `docs/dev/aira-intel-ab-10tasks.py`  
+**Post-Land Audit & v3.1 Hardening Notes:** [`docs/plans/2026-12-25-intel-v3-review-notes.md`](../plans/2026-12-25-intel-v3-review-notes.md)
 
 ---
 
@@ -15,12 +16,12 @@
    - `aira_diagnose` (`LOG-1..6`) now parses Rust 1.95 `(tid)` panic headers, surfaces cgroup OOM kills (`confine:killed:oom`) from `record.json`, and returns fail-closed `status: "unevaluated"` (`U_INTEL_UNEVALUATED`) on unparsed non-zero job exits instead of false-green `ok`.
 2. **Leak-Free 120-PR Retrieval Evaluation (`IDX-5` / `N2`):**
    - Scrubbing post-parent symbols/docs/ledgers (`PreCommitEvalStore` at `parent_sha`) and removing `commit:*` embeddings revealed that **nearly all of v2's apparent "+66% to +77%" Arm 2 embedding lift came from `commit:*` embeddings (which embedded commit subjects + changed file paths) and post-commit doc leakage**.
-   - On the clean leak-free 4-repo matrix (120 PRs, `0 MiB` VRAM), deterministic CPU-only `v3-arm1b` beats stateless `git grep` (`parent_sha` IDF) on **File R@5 (`11.06%` vs `8.18%`, `+35.2%`), File R@10 (`16.72%` vs `16.43%`, `+1.8%`), and File R@20 (`21.46%` vs `20.40%`, `+5.2%`) at `3.0×` faster mean p50 latency (`1,797 ms` vs `5,400 ms`)**.
+   - On the 4-repo commit-replay matrix (120 first-parent commits, `0 MiB` VRAM), as-published `v3-arm1b` recorded **File R@5 `11.06%` vs `8.18%` (`+2.9 pp`, paired bootstrap 95% CI `[-1.5, +7.6] pp`), File R@10 `16.72%` vs `16.43%`, and File R@20 `21.46%` vs `20.40%` at `3.0×` faster mean p50 replay latency (`1,797 ms` vs `5,400 ms`)** against the v3 `git grep` baseline. **Important merge-subject caveat ([`docs/plans/2026-12-25-intel-v3-review-notes.md`](../plans/2026-12-25-intel-v3-review-notes.md)):** in the v3 run, 39 of 120 commits (including 28/30 in `flavour-kernel`) had `Merge pull request #N from ...` subjects where `_extract_grep_terms` consumed GitHub's boilerplate merge words (`Merge`, `request`, owner/branch) instead of reading the PR title on body line 1 (fixed in v3.1 in `docs/dev/aira-intel-eval-matrix.py`). With the PR title promoted on those 39 merge commits, `git grep` File R@5/10/20 rises to `17.70% / 22.68% / 27.53%` (against an uncleaned question in `v3-arm1b`); thus this matrix does **not** establish that FTS retrieval beats `git grep` on raw file recall.
    - On the clean leak-free 3-repo matched GPU test (`aira`, `stoner`, `flavour`, 90 PRs, `qwen3-embedding:0.6b` at `1,273 MiB` VRAM with `0` `commit:*` rows), **Clean Arm 2 delivered `-3.3%` R@5 / `+9.7%` R@10 / `+1.1%` R@20 vs CPU-only `v3-arm1b`** — regressing on code-centric `aira` (`-1.3%` R@10, `-20.0%` R@5) and `stoner` (`-12.2%` R@10), and lifting only prose/spec-heavy `flavour-kernel` (`+29.2%` R@10). **Verdict: FAILS the `>= +10%` default-promotion gate; keep GPU embeddings strictly opt-in.**
    - **Arm 3 (`qwen2.5-coder:7b-instruct-q4_K_M` generative `scout`) FAILED every promotion gate** (`25.0%` post-repair mechanical verifier pass rate vs `>= 85%` gate, `18.0 s` p95 vs `< 5 s` gate, `6,291 MiB` VRAM, and `-9.7%` File R@10 regression vs Arm 2 due to LLM citation re-ranking). **Verdict: Keep `llm_url` off by default.**
-3. **10-Task Real-Workflow A/B Benchmark (`N3`, Pre-Committed `>= 15%` Token or Turn Gate):**
-   - Across 10 real tasks on `aira`, `fastest-ee`, `stoner`, and `flavour-kernel` (`10/10` factual assertions passed by both Arm A idiomatic shell and Arm B warm-daemon `aira-intel` at `0 MiB` VRAM), `aira-intel` reduced **agent command turns by `-57.7%` (`26 -> 11`)** and **ingested output tokens by `-41.1%` (`30,582 -> 18,006`)**.
-   - All 4 deterministic tool families (`diagnose`, `inspect`, `docs`, `impact`) cleared the pre-committed `>= 15%` gate (**KEEP**), while exposing two concrete wire-compactness follow-ups (`inspect --op outline` batch item verbosity and `impact --op preflight` package-level `test_paths` collapsing) and confirming `aira_scout` should be de-emphasized in favor of direct deterministic tools when no verified LLM is configured.
+3. **10-Task Scripted Command-Sequence & Output-Token A/B (`docs/dev/aira-intel-ab-10tasks.py`):**
+   - **Methodological scope (honest framing per [`docs/plans/2026-12-25-intel-v3-review-notes.md`](../plans/2026-12-25-intel-v3-review-notes.md)):** `aira-intel-ab-10tasks.py` compares **fixed, hand-authored command sequences** (`turns = len(cmds)`) and **compact stdout payload tokens (`stdout_bytes / 4`)** across 10 representative lookup/diagnosis tasks — **not** unscripted live frontier-LLM session transcripts (`N3` live-model session A/B remains open). Because command counts (`26 -> 11`) are fixed by the authored lists in the script, the scripted step delta does not independently measure agent turn reduction; the empirical signal in this table is the per-operation stdout byte/token comparison (`30,582 -> 18,006` est. tokens across the 10 scripted tasks, `-41.1%` compact JSON / `~-18%` pretty-printed CLI JSON).
+   - That stdout comparison directly exposed three concrete wire-bloat regressions — batch `inspect --op outline` (`T03`, `+677.5%`), Go package `impact --op preflight` `test_paths` (`T04`, `+282.4%`), and `docs --op search` (`T07`, `+181.8%`) — all three of which are compacted in `v3.1`, while `diagnose` (`-75.3%` tokens across all 3 failure logs) and `docs --op map` (`-86.3%` tokens) demonstrated clear payload reductions, and `aira_scout` remains de-emphasized when no verified LLM is configured.
 
 ---
 
@@ -70,8 +71,10 @@ All 120 PRs (`30` per repo) are pinned 1-for-1 (`pr_match = 30/30` per repo) to 
 
 *\*Replay latency in `v3-arm1b` includes `PreCommitEvalStore`'s per-PR `git ls-tree` + `git cat-file` historical projection; live non-replay `aira-intel` RPCs run in `18–230 ms`.*
 
+> **Merge-Subject Caveat on the v3 `grep` Row (`eval-validity/grep-baseline-merge-subjects` in [`docs/plans/2026-12-25-intel-v3-review-notes.md`](../plans/2026-12-25-intel-v3-review-notes.md)):** In the v3 table above, 39 of the 120 first-parent commits (`aira` 5, `fastest-ee` 5, `stoner` 1, `flavour` 28) had GitHub `Merge pull request #N from <owner>/<branch>` subjects. In v3, `aira-intel-eval-matrix.py::_extract_grep_terms` prioritized subject-line words without stripping merge boilerplate (`Merge`, `pull`, `request`), whereas `v3-arm1b` dropped stop words and split branch slugs (though `v3-arm1b` was also title-first on merge commits). Promoting the first body line (the PR title) on merge commits raises `grep` macro File R@5 / @10 / @20 from `8.18% / 16.43% / 20.40%` to `17.70% / 22.68% / 27.53%` (`flavour` R@5 `4.00% -> 37.42%`). `docs/dev/aira-intel-eval-matrix.py` is updated in `v3.1` to skip merge-subject boilerplate; a symmetric re-run feeding normalized PR titles to both arms is required before claiming either arm wins on raw file recall.
+
 **Why `git grep` outperformed `v3-arm1b` on `stoner` (`16.22%` vs `6.56%`) and Test R@10 (`23.87%` vs `10.78%`):**
-- `git grep` scans **full file bodies** (local variables, comments, assertion literals inside `crates/*/tests/*.rs`, and `stoner`'s `docs/decisions/entries/D-33*.md` prose), whereas `aira-intel` indexes **symbol names/signatures, Markdown headings/sections, and configured `entry-v1` ledgers** (and in `stoner`, `.gitignore` excluded `.aira/tickets/*` while `D-33` lived outside `entry-v1`). Furthermore, the `grep` reference arm populates `ranked_tests` by filtering all body-matching `*_test.*` paths across the repo, whereas `aira-intel` only attaches tests linked to its top retrieved symbols. This confirms `aira-intel` and `git grep` are **complementary**: `aira-intel` wins on symbol/caller/structure/doc-map speed and top-5 precision (`+35.2%` R@5), while full-text `git grep` remains better for literal body/comment strings.
+- `git grep` scans **full file bodies** (local variables, comments, assertion literals inside `crates/*/tests/*.rs`, and `stoner`'s `docs/decisions/entries/D-33*.md` prose), whereas `aira-intel` indexes **symbol names/signatures, Markdown headings/sections, and configured `entry-v1` ledgers** (and in `stoner`, `.gitignore` excluded `.aira/tickets/*` while `D-33` lived outside `entry-v1`). Furthermore, the `grep` reference arm populates `ranked_tests` by filtering all body-matching `*_test.*` paths across the repo, whereas `aira-intel` only attaches tests linked to its top retrieved symbols. This confirms `aira-intel` and `git grep` are **complementary**: `aira-intel` provides fast structural symbol/caller/doc-map lookup, while full-text `git grep` remains essential for literal body/comment/constant strings.
 
 ### 2.3 Clean Leak-Free Arm 2 (`qwen3-embedding:0.6b` on RTX 5080, 90 Pinned PRs)
 Re-embedded `aira` (`3,752` stable `doc:<path>:<slug>` + `ledger:<id>` chunks), `flavour-kernel` (`5,275` chunks), and `stoner` (`7,505` chunks) with `0` `commit:*` rows and `0` retries:
@@ -91,17 +94,19 @@ Re-embedded `aira` (`3,752` stable `doc:<path>:<slug>` + `ledger:<id>` chunks), 
   - **Mechanical Verifier Pass Rate:** `19.2%` first-pass / **`25.0%` post-repair** (`40.0%` `aira`, `30.0%` `stoner`, `16.7%` `flavour`, `13.3%` `fastest-ee`) — **FAILS** the `>= 85%` gate.
   - **Latency:** Mean p50 **`10,414 ms`**, max p95 **`18,047 ms`** — **FAILS** the `< 5,000 ms` gate (`3.6×` over budget).
   - **Recall Impact:** LLM-cited files reordered `retrieved_files` *below* deterministic hybrid retrieval (`-9.7%` macro R@10 vs Arm 2; `-30%` on `aira`). **Verdict: Keep `llm_url` off.**
-- **Win10 + WSL2 RTX 5080 Stutter-Free Sidecar Findings (preserved in opt-in `make install-ollama-service`):**
-  - Deploying `OLLAMA_LLM_LIBRARY=cuda_v13`, `OLLAMA_VULKAN=0`, `OLLAMA_IGPU_ENABLE=0`, `GGML_CUDA_DISABLE_GRAPHS=1`, `GGML_CUDA_ENABLE_UNIFIED_MEMORY=0`, `OLLAMA_GPU_OVERHEAD=4294967296`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, `LLAMA_ARG_BATCH=256`, `LLAMA_ARG_UBATCH=128`, `Nice=10` cut `qwen3-embedding:0.6b` cold-load time on Blackwell `sm_120` from **`44.9 s -> 7.4 s`**, achieved **`0` transient retries** across `16,532` embedded chunks (`aira` + `flavour` + `stoner`), held VRAM flat at **`1,273 MiB` (`0 MiB` delta)**, and kept concurrent warm-daemon `aira_inspect` RPC p50 at **`51.0 ms`** (`0` errors).
+- **Win10 + WSL2 RTX 5080 Sidecar Tuning Findings (preserved in opt-in `make install-ollama-service`):**
+  - Deploying `OLLAMA_LLM_LIBRARY=cuda_v13`, `OLLAMA_VULKAN=0`, `OLLAMA_IGPU_ENABLE=0`, `GGML_CUDA_DISABLE_GRAPHS=1`, `GGML_CUDA_ENABLE_UNIFIED_MEMORY=0`, `OLLAMA_GPU_OVERHEAD=4294967296`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, `LLAMA_ARG_BATCH=256`, `LLAMA_ARG_UBATCH=128`, `Nice=10` cut `qwen3-embedding:0.6b` cold-load time on Blackwell `sm_120` from **`44.9 s -> 7.4 s`**, achieved **`0` transient retries** across `16,532` embedded chunks (`aira` + `flavour` + `stoner`), and held VRAM flat at **`1,273 MiB` (`0 MiB` delta)**. In the 10-call concurrent warm-daemon `aira_inspect` RPC probe during embedding, p50 was **`51.0 ms`** (`0` errors), though p95 was **`162.0 ms`** (exceeding the strict `100 ms` p95 stutter gate — another reason GPU sidecars stay opt-in by default).
 - **Spike A (SCIP) & Spike B (Vector Index) Verdicts:**
   - *Spike A:* `scip-python`, `scip-go`, `scip-typescript`, and `rust-analyzer` toolchain component are not installed on host; `v3`'s tree-sitter import-alias + `def_unit_key` disambiguation already resolved `100%` of `ExitForCode`'s cross-package Go callers to `confidence: "ast"` at zero external tool cost. Defer SCIP.
   - *Spike B:* Replacing per-query SQLite BLOB copies with `EmbeddingMatrixCache` (contiguous `f16` pool + 65K `f16->f32` LUT) cut vector-scan p50 by **`33–40%`** up to `30,884` rows (`fastest-ee`), proving HNSW (`usearch`) is unnecessary. Symbol embeddings remain deferred.
 
 ---
 
-## 3. 10-Task Real-Workflow A/B Benchmark (`N3`)
+## 3. 10-Task Scripted Command-Sequence & Output-Token A/B (`docs/dev/aira-intel-ab-10tasks.py`)
 
-Executed via `docs/dev/aira-intel-ab-10tasks.py` against a warm `aira-intel serve` Unix-socket daemon (`0 MiB` VRAM) and real `~/.local/state/aira/confine/` failure logs.
+Executed via `docs/dev/aira-intel-ab-10tasks.py` against a warm `aira-intel serve` Unix-socket daemon (`0 MiB` VRAM, compact JSON wire output matching MCP `aira_*` responses) and real `~/.local/state/aira/confine/` failure logs.
+
+> **What This Benchmark Measures (and What It Does Not):** Both Arm A and Arm B in `docs/dev/aira-intel-ab-10tasks.py` are **authored command lists** (`turns = len(cmds)`), not transcripts of a live LLM agent choosing its own shell/MCP calls (`eval-validity/ab-turns-are-authored-constants` in [`docs/plans/2026-12-25-intel-v3-review-notes.md`](../plans/2026-12-25-intel-v3-review-notes.md)). Accordingly, the `26 -> 11` column below counts **scripted command steps**, not measured frontier-LLM session turns (live-model transcript A/B for `N3` remains open), and in `T02` at `--budget 1200` v3 omitted individual `Name`-matched call sites in favor of `caller_note` (`truncated: true`). Use the **stdout byte / token columns** below to judge wire compactness per operation.
 
 ### 3.1 Pre-Committed Governance Rule
 Declared at the top of `docs/dev/aira-intel-ab-10tasks.py` prior to execution:
@@ -118,7 +123,7 @@ Declared at the top of `docs/dev/aira-intel-ab-10tasks.py` prior to execution:
 | `impact` | 2 | 5 -> **2** (**-60.0%**) | 2,515 -> **5,990** (+138.2%) | 140 -> 1,023 ms | 2/2 / **2/2** | **KEEP** (clears `-60.0%` turn gate; collapse `preflight.test_paths` by pkg in v3.1) |
 | **TOTAL (10 Tasks)** | **10** | **26 -> 11 (-57.7%)** | **30,582 -> 18,006 (-41.1%)** | **927 -> 6,114 ms** | **10/10 / 10/10** | **ALL 4 DETERMINISTIC FAMILIES KEEP** |
 
-*(Note on turn savings vs wall ms: cutting `26 -> 11` tool calls eliminates **15 frontier-model generation round-trips**, saving `~45–120 s` of frontier LLM latency and `~450k–1.5M` re-billed prompt-cache tokens across a 10-task session — dwarfing the `~5.2 s` total local SQLite RPC time.)*
+*(Note: The `26 -> 11` scripted step count reflects the authored command sequences in `docs/dev/aira-intel-ab-10tasks.py` rather than live frontier-LLM session turns; live multi-session agent A/B remains tracked separately. Through the human/CLI `aira intel` face, pretty-printed `MarshalIndent` JSON adds ~39% whitespace bytes vs compact daemon/MCP JSON.)*
 
 ### 3.3 Per-Task Breakdown
 
@@ -136,7 +141,24 @@ Declared at the top of `docs/dev/aira-intel-ab-10tasks.py` prior to execution:
 | `T10` | `diagnose` | `flavour` | Real cgroup OOM-killed confine job (`record.json` `oom`) | 2 / 17,429 B / 4,358 / 8 ms | 1 / 1,249 B / 313 / 526 ms | **-50.0%** | **-92.8%** | PASS / PASS |
 
 ### 3.4 Actionable v3.1 Compactness Follow-Ups Identified by A/B Data
-1. **Batch `inspect --op outline` (`T03`):** Omit per-symbol `blob_sha`, repeated `file`, and redundant qualified `id` prefix in `outline` mode (and enforce `budget_tokens` across `batch[]` items) to shrink `17.7 KB -> ~2.5 KB`.
-2. **`impact --op preflight` `test_paths` (`T04`):** When a single Go package contributes `> 10` `*_test.go` files (e.g., `349` files in `cmd/aira/`), collapse `test_paths` to package test target `./cmd/aira` (`+N files`) so `T04` shrinks from `21.7 KB -> ~3 KB`.
-3. **`docs --op search` (`T07`):** Return compact `(path, section_num, heading, slug, score, 1-line snippet)` hits in `search` rather than multi-line bodies so `search` stays `< 400` tokens when paired with `docs --op section`.
+1. **Batch `inspect --op outline` (`T03`):** Omit per-symbol `blob_sha`, repeated `file`, and redundant qualified `id` prefix in `outline` mode (and enforce `budget_tokens` across `batch[]` items) to shrink `17.7 KB -> ~5.7 KB`.
+2. **`impact --op preflight` `test_paths` (`T04`):** When a single Go package contributes `> 10` `*_test.go` files (e.g., `349` files in `cmd/aira/`), collapse `test_paths` to package test target `./cmd/aira` so `T04` shrinks from `21.7 KB -> ~9.3 KB` while preserving confidence-sorted `blast_radius` (`ImpactNode.confidence`).
+3. **`docs --op search` (`T07`):** Return compact `(path, section_num, heading, slug, score, <=140-char 1-line preview)` hits in `search` rather than multi-line bodies so `search + section` shrinks from `7.0 KB -> ~3.9 KB`.
 4. **`aira_scout` positioning:** Keep `aira_scout` as a fallback broad-discovery tool, leave `llm_url` / `embed_url` unset by default (`0 MiB` VRAM), and steer agents toward `docs --op map`, `inspect`, `impact --op preflight`, `diagnose`, and `git grep` (for literal body strings) first.
+
+### 3.5 v3.1 Measured Compactness Update (`feat/aira-intel-v31`)
+
+Re-measured via `python3 docs/dev/aira-intel-ab-10tasks.py` against the integrated `v3.1` release binary (warm Unix-socket daemon, CPU-only `0 MiB` VRAM, real `~/.local/state/aira/confine` jobs, `10/10` Arm A and `10/10` Arm B factual assertions `PASS`):
+
+| Target / Metric | `v3` Arm B (`66baf859`) | `v3.1` Arm B (`feat/aira-intel-v31`) | `v3 -> v3.1` Payload Δ | `v3.1` Arm B vs Arm A Shell | Assertions (A / B) |
+|---|---:|---:|---:|---:|---|
+| `T03` Batch 3-file `inspect --op outline` (`stoner`) | 17,662 B / 4,416 tok | **5,713 B / 1,429 tok** | **-67.6%** | +151.6% (down from +677.5%) | PASS / **PASS** |
+| `T04` Go pkg `impact --op preflight` (`codes.go`) | 21,673 B / 5,419 tok | **9,330 B / 2,333 tok** | **-56.9%** | +52.1% (down from +282.4%) | PASS / **PASS** |
+| `T05` Rust `impact --op preflight` (`diff_via.rs`) | 2,283 B / 571 tok | **1,501 B / 376 tok** | **-34.1%** | **-65.8%** | PASS / **PASS** |
+| `T07` `docs --op search` + `section` (`flavour`) | 7,000 B / 1,750 tok | **3,932 B / 983 tok** | **-43.8%** | +58.3% (down from +181.8%) | PASS / **PASS** |
+| **`inspect` family total (3 tasks)** | 8,009 tok | **5,025 tok** | **-37.3%** | **-75.4%** (`20,399 -> 5,025` tok) | 3/3 / **3/3** |
+| **`impact` family total (2 tasks)** | 5,990 tok | **2,709 tok** | **-54.8%** | +2.9% (`2,632 -> 2,709` tok, `-60.0%` steps) | 2/2 / **2/2** |
+| **`docs` family total (2 tasks)** | 2,402 tok | **1,635 tok** | **-31.9%** | **-69.1%** (`5,295 -> 1,635` tok) | 2/2 / **2/2** |
+| **`diagnose` family total (3 tasks)** | 1,605 tok | **1,590 tok** | **-0.9%** | **-75.6%** (`6,506 -> 1,590` tok) | 3/3 / **3/3** |
+| **10-Task Scripted Total** | **18,006 tok** | **10,959 tok** | **-39.1%** | **-68.5%** (`34,832 -> 10,959` tok) | **10/10 / 10/10** |
+

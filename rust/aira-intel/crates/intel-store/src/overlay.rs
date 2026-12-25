@@ -15,8 +15,8 @@ use intel_parse::{
     resolve_doc_metadata, DefaultMarkdownExtractor, MarkdownExtractor, ParsedFile, ParserRegistry,
 };
 use intel_proto::{
-    AiraConfigSubset, DocSection, EdgeRecord, EdgesPluginInput, EdgesPluginLine, LedgerRecord,
-    PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
+    is_denied_secret_path, AiraConfigSubset, DocSection, EdgeRecord, EdgesPluginInput,
+    EdgesPluginLine, LedgerRecord, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use sha2::{Digest, Sha256};
 
@@ -126,6 +126,30 @@ pub fn build_exclude_globset(exclude_globs: &[String]) -> GlobSet {
     builder.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
+/// Resolves `<wt>/<rel_path>` only when it is neither a denied secret file nor a symlink
+/// escaping `wt_canon` (nor a symlink resolving to a denied secret file inside `wt_canon`).
+fn resolve_canonical_overlay_file(
+    wt: &Path,
+    wt_canon: &Path,
+    rel_path: &str,
+) -> Option<(std::path::PathBuf, fs::Metadata)> {
+    if rel_path.is_empty() || rel_path.contains('\0') || is_denied_secret_path(Path::new(rel_path))
+    {
+        return None;
+    }
+    let abs = wt.join(rel_path);
+    let canon = fs::canonicalize(&abs).ok()?;
+    let rel_within_wt = canon.strip_prefix(wt_canon).ok()?;
+    if is_denied_secret_path(rel_within_wt) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((canon, meta))
+}
+
 /// Computes only the overlay file count (without parsing file contents), used by `index_state`.
 pub fn count_overlay_files(
     scope: &WorktreeScope,
@@ -136,16 +160,22 @@ pub fn count_overlay_files(
     if !wt.exists() {
         return Ok(0);
     }
+    let Ok(wt_canon) = fs::canonicalize(wt) else {
+        return Ok(0);
+    };
     let diff = git::worktree_changes_against_base(wt, base_sha)?;
     let mod_count = diff
         .modified
         .iter()
-        .filter(|p| !excludes.is_match(p.as_str()))
+        .filter(|p| {
+            !excludes.is_match(p.as_str())
+                && resolve_canonical_overlay_file(wt, &wt_canon, p.as_str()).is_some()
+        })
         .count();
     let del_count = diff
         .deleted
         .iter()
-        .filter(|p| !excludes.is_match(p.as_str()))
+        .filter(|p| !excludes.is_match(p.as_str()) && !is_denied_secret_path(Path::new(p.as_str())))
         .count();
     Ok(mod_count + del_count)
 }
@@ -300,12 +330,15 @@ pub fn compute_overlay(
     if !wt.exists() {
         return Ok(OverlaySnapshot::default());
     }
+    let Ok(wt_canon) = fs::canonicalize(wt) else {
+        return Ok(OverlaySnapshot::default());
+    };
 
     let diff = git::worktree_changes_against_base(wt, base_sha)?;
     let mut snap = OverlaySnapshot::default();
 
     for path in diff.deleted {
-        if !excludes.is_match(&path) {
+        if !excludes.is_match(&path) && !is_denied_secret_path(Path::new(&path)) {
             snap.deleted_paths.insert(path);
         }
     }
@@ -316,17 +349,19 @@ pub fn compute_overlay(
     let mut modified_list: Vec<String> = Vec::new();
 
     for path in diff.modified {
-        if excludes.is_match(&path) {
+        if excludes.is_match(&path) || is_denied_secret_path(Path::new(&path)) {
             continue;
         }
         let abs = wt.join(&path);
-        let Ok(meta) = fs::metadata(&abs) else {
+        if fs::symlink_metadata(&abs).is_err() {
             snap.deleted_paths.insert(path);
             continue;
-        };
-        if !meta.is_file() {
-            continue;
         }
+        let Some((canon_abs, meta)) = resolve_canonical_overlay_file(wt, &wt_canon, &path) else {
+            // Escapes canonical worktree boundary via symlink, resolves to a denied secret file,
+            // or is a directory/non-file: never read, parse, or hand to plugins.
+            continue;
+        };
 
         snap.modified_paths.insert(path.clone());
         modified_list.push(path.clone());
@@ -359,9 +394,9 @@ pub fn compute_overlay(
             }
         }
 
-        // Read file bytes and check SHA-256 content hash + config hash so rapid same-second
-        // edits or `.aira/config` edits are never served stale.
-        let Ok(bytes) = fs::read(&abs) else {
+        // Read file bytes from the canonicalized in-worktree path and check SHA-256 content hash
+        // + config hash so rapid same-second edits or `.aira/config` edits are never served stale.
+        let Ok(bytes) = fs::read(&canon_abs) else {
             continue;
         };
         if bytes.iter().take(8192).any(|&b| b == 0) {

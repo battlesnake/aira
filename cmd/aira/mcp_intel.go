@@ -459,7 +459,7 @@ func handleMCPDiagnose(ctx context.Context, values map[string]json.RawMessage, s
 	if errResp != nil {
 		return *errResp, nil
 	}
-	return callIntelDiagnose(ctx, scope, diagnoseRPCParams{
+	return callIntelDiagnose(ctx, scope, intelclient.DiagnoseParams{
 		LogPath:       logPath,
 		JobName:       jobName,
 		IncludeSlices: includeSlices,

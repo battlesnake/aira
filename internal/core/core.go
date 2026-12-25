@@ -36,7 +36,7 @@ type Request struct {
 }
 
 type Response struct {
-	// Notice, when set, is the first thing every face prints (see PeerTextNotice).
+	// Notice, when set, is the first thing every face prints.
 	Notice     string           `json:"notice,omitempty"`
 	OK         bool             `json:"ok"`
 	Code       string           `json:"code"`

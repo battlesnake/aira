@@ -1413,10 +1413,30 @@ impl<'a> ExtractCtx<'a> {
             }
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
-                    let callee = self.text(func).trim().to_string();
-                    let (line, _) = self.line_span(node);
-                    let src = enclosing_sym_id.unwrap_or(self.path).to_string();
-                    self.push_edge(src, callee, edge_kind::CALLS, line);
+                    let callee = self.extract_go_callee_name(func);
+                    if !callee.is_empty() {
+                        let (line, _) = self.line_span(node);
+                        let src = enclosing_sym_id.unwrap_or(self.path).to_string();
+                        self.push_edge(src, callee, edge_kind::CALLS, line);
+                    }
+                }
+            }
+            "type_conversion_expression" => {
+                // `tree-sitter-go` parses single-value-arg generic calls (`f[T](x)`,
+                // `pkg.F[T](x)`, `pkg.F[T, U](x)`) as `type_conversion_expression`
+                // whose `type` child is `generic_type`.
+                if let Some(type_node) = node.child_by_field_name("type") {
+                    if matches!(
+                        type_node.kind(),
+                        "generic_type" | "index_expression" | "index_list_expression"
+                    ) {
+                        let callee = self.extract_go_callee_name(type_node);
+                        if !callee.is_empty() {
+                            let (line, _) = self.line_span(node);
+                            let src = enclosing_sym_id.unwrap_or(self.path).to_string();
+                            self.push_edge(src, callee, edge_kind::CALLS, line);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1739,6 +1759,26 @@ impl<'a> ExtractCtx<'a> {
             }
         }
     }
+
+    fn extract_go_callee_name(&self, node: Node<'_>) -> String {
+        match node.kind() {
+            "index_expression" | "index_list_expression" => {
+                if let Some(operand) = node.child_by_field_name("operand") {
+                    return self.extract_go_callee_name(operand);
+                }
+            }
+            "generic_type" => {
+                if let Some(inner_type) = node.child_by_field_name("type") {
+                    return self.extract_go_callee_name(inner_type);
+                }
+            }
+            "parenthesized_expression" | "func_literal" => {
+                return String::new();
+            }
+            _ => {}
+        }
+        strip_macro_and_generics(self.text(node).trim()).to_string()
+    }
 }
 
 /// Extracts the trailing identifier segment of an edge destination
@@ -1810,6 +1850,31 @@ fn strip_macro_and_generics(dst: &str) -> &str {
             let prefix = s[..pos].trim_end_matches(':').trim();
             if !prefix.is_empty() {
                 s = prefix;
+            }
+        }
+    }
+    if s.ends_with(']') {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut cut = None;
+        for (idx, &b) in bytes.iter().enumerate().rev() {
+            if b == b']' {
+                depth += 1;
+            } else if b == b'[' {
+                depth -= 1;
+                if depth == 0 {
+                    cut = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = cut {
+            // Preserve empty `[]` (e.g. `operator[]`), strip Go generic `[T]` / `[T, U]`.
+            if pos + 2 <= bytes.len() && !s[pos + 1..bytes.len() - 1].trim().is_empty() {
+                let prefix = s[..pos].trim();
+                if !prefix.is_empty() {
+                    s = prefix;
+                }
             }
         }
     }

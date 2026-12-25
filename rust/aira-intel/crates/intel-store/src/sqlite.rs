@@ -14,16 +14,18 @@ use intel_parse::{
     MarkdownExtractor, ParsedFile, ParserRegistry, ScipIngester,
 };
 use intel_proto::{
-    edge_kind, escape_fts5_term, expand_fts_or_query, normalize_rel_path, redact_secrets,
-    split_identifier_tokens, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, EmbedScope,
-    IndexState, IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind, SymbolRecord,
-    SyncData,
+    edge_kind, escape_fts5_term, expand_fts_or_query, is_denied_secret_path, normalize_rel_path,
+    redact_secrets, split_identifier_tokens, CommitRecord, DocSection, EdgeConfidence, EdgeRecord,
+    EmbedScope, IndexState, IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind,
+    SymbolRecord, SyncData,
 };
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::git;
-use crate::ledger::{is_ledger_path, parse_ledger_file, try_load_aira_config};
+use crate::ledger::{
+    is_ledger_path, parse_ledger_file, try_load_aira_config, try_load_aira_config_at_rev,
+};
 use crate::overlay::{
     build_exclude_globset, compute_overlay, count_overlay_files, is_markdown_path,
     run_edges_plugin, OverlayCache, OverlaySnapshot,
@@ -520,7 +522,7 @@ impl SqliteIndexStore {
             Ok((base_sha, report, non_fatal_sync_warning)) => {
                 self.overlay_cache.clear_worktree(&scope.worktree_dir);
                 clear_thread_local_overlay_scope();
-                let (cfg, _) = try_load_aira_config(wt)?;
+                let (cfg, _) = try_load_aira_config(wt).unwrap_or_default();
                 let excludes = build_exclude_globset(
                     &cfg.intel
                         .as_ref()
@@ -561,14 +563,16 @@ impl SqliteIndexStore {
     ) -> Result<(String, SyncData, Option<String>), StoreError> {
         let wt = Path::new(&scope.worktree_dir);
         let common_dir = Path::new(&scope.repo_common_dir);
-        let (cfg, _) = try_load_aira_config(wt)?;
+
+        // Pin shared base sync strictly to the repo's default branch ref
+        // (`refs/remotes/origin/<default>` when strictly ahead of local `<default>`,
+        // else `refs/heads/<default>`, falling back to `HEAD` when neither exists),
+        // AND read `.aira/config` from `<base_sha>:.aira/config` rather than the caller's worktree!
+        let base_sha = git::resolve_default_base_sha(common_dir, wt)?;
+        let (cfg, _) = try_load_aira_config_at_rev(wt, &base_sha)?;
         let intel_cfg = cfg.intel.clone().unwrap_or_default();
         let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
         let registry = ParserRegistry::from_config(&intel_cfg)?;
-
-        // Pin shared base sync strictly to the repo's default branch ref
-        // (`refs/heads/main` or `refs/heads/master`, falling back to `HEAD` when neither exists).
-        let base_sha = git::resolve_default_base_sha(common_dir, wt)?;
         let tracked = git::list_tracked_blobs_at(wt, &base_sha)?;
 
         let existing_files: HashMap<String, String> = {
@@ -581,7 +585,10 @@ impl SqliteIndexStore {
         let mut files_skipped = 0usize;
 
         for (path, blob_sha) in tracked {
-            if excludes.is_match(&path) || !should_index_path(&path, &registry, &cfg) {
+            if excludes.is_match(&path)
+                || is_denied_secret_path(Path::new(&path))
+                || !should_index_path(&path, &registry, &cfg)
+            {
                 continue;
             }
             tracked_map.insert(path.clone(), blob_sha.clone());
@@ -1464,7 +1471,7 @@ impl IndexStore for SqliteIndexStore {
         let mut state = read_base_index_state(&conn)?;
         drop(conn);
 
-        if state.status == IndexStatus::Building || self.is_sync_active(&path) {
+        if self.is_sync_active(&path) {
             state.syncing = true;
         }
 
@@ -2995,7 +3002,7 @@ fn read_base_index_state(conn: &Connection) -> Result<IndexState, StoreError> {
         overlay_files: 0,
         complete: status == IndexStatus::Ready && complete,
         status,
-        syncing: status == IndexStatus::Building,
+        syncing: false,
         last_sync_error,
     })
 }
@@ -3656,6 +3663,8 @@ fn is_file_path_only_target(raw: &str) -> bool {
         ".jsx",
         ".ts",
         ".tsx",
+        ".mts",
+        ".cts",
         ".mjs",
         ".cjs",
         ".c",
@@ -3751,6 +3760,133 @@ fn count_distinct_def_units(defs: &[TargetSymDef]) -> usize {
     defs.iter().map(def_unit_key).collect::<HashSet<_>>().len()
 }
 
+fn code_language_family(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".go") {
+        Some("go")
+    } else if lower.ends_with(".rs") {
+        Some("rust")
+    } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        Some("python")
+    } else if lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+    {
+        Some("js_ts")
+    } else if lower.ends_with(".c")
+        || lower.ends_with(".h")
+        || lower.ends_with(".cc")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".cxx")
+        || lower.ends_with(".hpp")
+        || lower.ends_with(".hh")
+    {
+        Some("c_cpp")
+    } else {
+        None
+    }
+}
+
+fn edge_shares_target_language(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> bool {
+    if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin)
+        || e.kind == edge_kind::COVERS
+        || e.kind == edge_kind::VERIFIES
+    {
+        return true;
+    }
+    let Some(caller_lang) = code_language_family(&e.file) else {
+        return true;
+    };
+    if let Some(tf) = ctx.explicit_target_file {
+        if let Some(target_lang) = code_language_family(tf) {
+            return caller_lang == target_lang;
+        }
+    }
+    if !ctx.effective_target_defs.is_empty() {
+        return ctx
+            .effective_target_defs
+            .iter()
+            .any(|d| match code_language_family(&d.file) {
+                Some(def_lang) => def_lang == caller_lang,
+                None => true,
+            });
+    }
+    true
+}
+
+fn is_unqualified_go_call_to_only_methods(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> bool {
+    e.file.ends_with(".go")
+        && e.kind == edge_kind::CALLS
+        && !e.dst.contains('.')
+        && !ctx.effective_target_defs.is_empty()
+        && ctx.effective_target_defs.iter().all(|d| {
+            d.file.ends_with(".go")
+                && d.parent_symbol
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+        })
+}
+
+fn is_import_disproved_for_target_defs(
+    e: &EdgeRecord,
+    imp_target: &str,
+    imported_sym: bool,
+    ctx: &EdgeMatchContext<'_>,
+) -> bool {
+    let Some(caller_lang) = code_language_family(&e.file) else {
+        return false;
+    };
+
+    match caller_lang {
+        "go" => {
+            // Go has no re-exports: an import-resolved call whose package does not match any
+            // target definition (e.g. `errors.New`, `time.Now`, `pkgB.New`) can NEVER reach
+            // `effective_target_defs`, except:
+            //   (a) a root-directory Go package when `imp_target` is a domain module path, or
+            //   (b) a receiver method (`Store.Close`) in that imported package directory called
+            //       through a local variable whose name shadows the package alias (`store.Close()`).
+            let mut raw_imp = imp_target.trim().trim_matches('/');
+            if imported_sym {
+                if let Some(stripped) = raw_imp.strip_suffix(&format!(".{}", ctx.short_name)) {
+                    raw_imp = stripped;
+                }
+            }
+            let clean_imp = strip_go_major_version_suffix(raw_imp);
+            let plausible = ctx.effective_target_defs.iter().any(|d| {
+                if !d.file.ends_with(".go") {
+                    return false;
+                }
+                let dir = parent_dir_str(&d.file);
+                let has_parent = d
+                    .parent_symbol
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty());
+                if dir.is_empty() && !has_parent && imp_target.contains('.') {
+                    return true;
+                }
+                has_parent && go_import_matches_dir(clean_imp, dir)
+            });
+            !plausible
+        }
+        "rust" => {
+            // Only Rust standard-library roots are provably unreachable for repository symbols;
+            // non-matching crate/module paths may reach definitions via `pub use` re-exports
+            // (including associated calls on re-exported types like `SqliteIndexStore::with_cache_dir`).
+            let head = imp_target.trim().split("::").next().unwrap_or("");
+            matches!(head, "std" | "core" | "alloc" | "proc_macro")
+        }
+        // Python and JS/TS allow arbitrary module/package re-exports, barrels, and workspace
+        // package aliases (`@org/shared`), so keep the `Name` fallback unless `all_same_name_defs`
+        // already proved the import resolves to a different repository definition.
+        _ => false,
+    }
+}
+
 fn classify_import_resolved_edge(
     e: &EdgeRecord,
     imp_target: &str,
@@ -3801,13 +3937,19 @@ fn classify_import_resolved_edge(
         }) {
             return None;
         }
+        if is_import_disproved_for_target_defs(e, imp_target, imported_sym, ctx) {
+            return None;
+        }
         return Some(EdgeConfidence::Name);
     }
 
-    if ctx.target_qual != ctx.short_name
-        && import_target_matches_qual(imp_target, ctx.target_qual, ctx.short_name)
-    {
-        return Some(EdgeConfidence::Ast);
+    if ctx.target_qual != ctx.short_name {
+        if import_target_matches_qual(imp_target, ctx.target_qual, ctx.short_name) {
+            return Some(EdgeConfidence::Ast);
+        }
+        if e.file.ends_with(".go") {
+            return None;
+        }
     }
     Some(EdgeConfidence::Name)
 }
@@ -3815,6 +3957,12 @@ fn classify_import_resolved_edge(
 fn classify_exact_edge_match(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> Option<EdgeConfidence> {
     if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
         return Some(e.confidence);
+    }
+    if !edge_shares_target_language(e, ctx) {
+        return None;
+    }
+    if is_unqualified_go_call_to_only_methods(e, ctx) {
+        return None;
     }
     // Literal `file::symbol` edge destinations explicitly name the target file.
     if ctx.explicit_target_file.is_some() && e.dst == ctx.query_dst {
@@ -3897,6 +4045,12 @@ fn classify_dst_name_edge_match(
     }
     if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
         return Some(e.confidence);
+    }
+    if !edge_shares_target_language(e, ctx) {
+        return None;
+    }
+    if is_unqualified_go_call_to_only_methods(e, ctx) {
+        return None;
     }
     if let Some((imp_target, imported_sym)) = extract_import_resolution(e) {
         return classify_import_resolved_edge(e, &imp_target, imported_sym, ctx);
@@ -4162,9 +4316,10 @@ fn import_target_matches_def(
         return imp_norm == mod_file || mod_file.ends_with(&format!("/{imp_norm}"));
     }
 
-    // 4. JavaScript / TypeScript (`import * as api from "./api"`, `import { H } from "./helper"`)
+    // 4. JavaScript / TypeScript (`import * as api from "./api"`, `import { H } from "./helper.js"`)
+    const JS_TS_EXTS: &[&str] = &[".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"];
     let mut mod_file = target_file;
-    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"] {
+    for ext in JS_TS_EXTS {
         if let Some(s) = mod_file.strip_suffix(ext) {
             mod_file = s;
             break;
@@ -4188,7 +4343,7 @@ fn import_target_matches_def(
         }
     }
 
-    let imp_norm = if raw_mod.starts_with("./") || raw_mod.starts_with("../") {
+    let raw_resolved = if raw_mod.starts_with("./") || raw_mod.starts_with("../") {
         resolve_relative_module_path(parent_dir_str(caller_file), raw_mod)
     } else {
         raw_mod
@@ -4196,6 +4351,14 @@ fn import_target_matches_def(
             .trim_start_matches("~/")
             .to_string()
     };
+    let mut imp_norm = raw_resolved.as_str();
+    for ext in JS_TS_EXTS {
+        if let Some(s) = imp_norm.strip_suffix(ext) {
+            imp_norm = s;
+            break;
+        }
+    }
+    imp_norm = imp_norm.strip_suffix("/index").unwrap_or(imp_norm);
     if imp_norm.is_empty() {
         return false;
     }
@@ -4554,6 +4717,11 @@ fn has_completed_sync(conn: &Connection) -> bool {
 }
 
 fn resolve_safe_worktree_path(worktree_dir: &Path, rel_path: &str) -> Result<PathBuf, StoreError> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(StoreError::Backend(
+            "path must not be empty or contain NUL bytes".to_string(),
+        ));
+    }
     let rel = Path::new(rel_path);
     if rel.is_absolute() {
         return Err(StoreError::Backend(format!(
@@ -4570,7 +4738,37 @@ fn resolve_safe_worktree_path(worktree_dir: &Path, rel_path: &str) -> Result<Pat
             )));
         }
     }
-    Ok(worktree_dir.join(rel))
+    if is_denied_secret_path(rel) {
+        return Err(StoreError::Backend(format!(
+            "refusing to read denied secret path: {rel_path}"
+        )));
+    }
+    let joined = worktree_dir.join(rel);
+    if fs::symlink_metadata(&joined).is_err() {
+        return Err(StoreError::NotFound(rel_path.to_string()));
+    }
+    let wt_canon = fs::canonicalize(worktree_dir).map_err(|e| {
+        StoreError::Backend(format!(
+            "failed to canonicalize worktree_dir {}: {e}",
+            worktree_dir.display()
+        ))
+    })?;
+    let canon = fs::canonicalize(&joined).map_err(|e| {
+        StoreError::Backend(format!(
+            "failed to canonicalize worktree path {rel_path}: {e}"
+        ))
+    })?;
+    let Ok(rel_within_wt) = canon.strip_prefix(&wt_canon) else {
+        return Err(StoreError::Backend(format!(
+            "path escapes worktree_dir via symlink: {rel_path}"
+        )));
+    };
+    if is_denied_secret_path(rel_within_wt) {
+        return Err(StoreError::Backend(format!(
+            "refusing to read symlink to denied secret path: {rel_path}"
+        )));
+    }
+    Ok(canon)
 }
 
 #[cfg(test)]

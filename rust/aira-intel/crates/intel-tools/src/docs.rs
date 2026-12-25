@@ -16,14 +16,15 @@ use intel_proto::{
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
-    doc_weight_and_retired, git_recent_commits, load_aira_config, normalize_rel_path,
-    read_redacted_slice, redact_tool_secrets_str, require_complete_index, resolve_worktree_path,
-    unit_prefix_from_glob,
+    compact_one_line_preview, doc_weight_and_retired, git_recent_commits, load_aira_config,
+    normalize_rel_path, read_redacted_slice, redact_json_value_with_key, redact_tool_secrets_str,
+    require_complete_index, resolve_worktree_path, unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
 const DEFAULT_DOCS_BUDGET_TOKENS: u32 = 600;
 const DEFAULT_MAP_BUDGET_TOKENS: u32 = 350;
+const MAX_SEARCH_PREVIEW_CHARS: usize = 140;
 const MAX_LEDGER_COMMITS: usize = 5;
 const MAX_MAP_UNITS: usize = 24;
 const MAX_MAP_TOP_DOCS: usize = 10;
@@ -403,6 +404,7 @@ fn handle_ledger(
                 }
             }
         };
+        redact_ledger_record(&mut record);
 
         // Match class schema from caller worktree's `.aira/config`.
         let prefix = id.split('-').next().unwrap_or("");
@@ -638,7 +640,7 @@ fn load_ledger_entry_from_disk(
         Some(redact_tool_secrets_str(&body))
     };
 
-    Some(LedgerRecord {
+    let mut record = LedgerRecord {
         id: id.to_string(),
         class,
         status,
@@ -647,7 +649,24 @@ fn load_ledger_entry_from_disk(
         file: rel,
         fields,
         body_excerpt,
-    })
+    };
+    redact_ledger_record(&mut record);
+    Some(record)
+}
+
+fn redact_ledger_record(record: &mut LedgerRecord) {
+    record.title = redact_tool_secrets_str(&record.title);
+    record.status = redact_tool_secrets_str(&record.status);
+    if let Some(ref mut cls) = record.class {
+        *cls = redact_tool_secrets_str(cls);
+    }
+    if let Some(ref mut excerpt) = record.body_excerpt {
+        *excerpt = redact_tool_secrets_str(excerpt);
+    }
+    for (k, v) in &mut record.fields {
+        let taken = std::mem::replace(v, serde_json::Value::Null);
+        *v = redact_json_value_with_key(Some(k.as_str()), taken);
+    }
 }
 
 fn handle_search(
@@ -713,17 +732,32 @@ fn handle_search(
     });
 
     let mut sections = Vec::new();
-    let mut retired_warnings = Vec::new();
+    let mut retired_matched: Vec<(String, String)> = Vec::new();
     let mut truncated = false;
 
-    for (_, _, sec) in scored {
-        let cost = estimate_tokens(&sec.path) + estimate_tokens(&sec.heading) + 8;
+    // Reserve envelope overhead so `docs --op search` stays crisp inside `budget_tokens`.
+    let _ = budget.try_consume(24);
+
+    for (_, _, mut sec) in scored {
+        sec.blob_sha = None;
+        sec.heading = compact_one_line_preview(
+            &redact_tool_secrets_str(&sec.heading),
+            MAX_SEARCH_PREVIEW_CHARS,
+        );
+        sec.slug = compact_one_line_preview(&sec.slug, MAX_SEARCH_PREVIEW_CHARS);
+
+        let cost = estimate_tokens(&sec.path)
+            + estimate_tokens(&sec.heading)
+            + estimate_tokens(&sec.slug)
+            + sec
+                .section_num
+                .as_deref()
+                .map(|n| estimate_tokens(n) + 4)
+                .unwrap_or(0)
+            + 30;
         if budget.try_consume(cost) {
             if sec.retired {
-                retired_warnings.push(format!(
-                    "retired doc match: `{}` ({}) — down-ranked; prefer active docs",
-                    sec.path, sec.heading
-                ));
+                retired_matched.push((sec.path.clone(), sec.heading.clone()));
             }
             sections.push(sec);
         } else {
@@ -731,6 +765,17 @@ fn handle_search(
             break;
         }
     }
+
+    let retired_warnings = match retired_matched.as_slice() {
+        [] => Vec::new(),
+        [(path, heading)] => vec![format!(
+            "retired doc match: `{path}` ({heading}) — down-ranked; prefer active docs"
+        )],
+        [(first_path, first_heading), rest @ ..] => vec![format!(
+            "retired doc match: `{first_path}` ({first_heading}) (+{} more) — down-ranked; prefer active docs",
+            rest.len()
+        )],
+    };
 
     Ok(ToolOutcome::ok(
         DocsResult {

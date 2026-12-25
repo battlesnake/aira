@@ -35,8 +35,9 @@ pub fn head_sha(worktree_dir: &Path) -> Result<String, StoreError> {
 
 /// Resolves the shared base SHA for a repository by checking its default branch ref
 /// (`refs/heads/main` or `refs/heads/master`, honoring `refs/remotes/origin/HEAD` when
-/// it names an existing local head), falling back to `worktree_dir`'s `HEAD` only when
-/// neither `main` nor `master` exists (e.g. custom-branch temp test repositories).
+/// present), preferring `refs/remotes/origin/<default>` whenever local `<default>` is
+/// strictly behind `origin/<default>` (`git merge-base --is-ancestor <local> <origin>`),
+/// and falling back to `worktree_dir`'s `HEAD` only when neither `main` nor `master` exists.
 pub fn resolve_default_base_sha(
     repo_common_dir: &Path,
     worktree_dir: &Path,
@@ -54,16 +55,10 @@ pub fn resolve_default_base_sha(
     ) {
         let sym = String::from_utf8_lossy(&sym_out).trim().to_string();
         if let Some(branch) = sym.strip_prefix("refs/remotes/origin/") {
-            let local_ref = format!("refs/heads/{branch}^{{commit}}");
-            if let Ok(sha_out) = run_git_dir(
-                probe_dir,
-                worktree_dir,
-                &["rev-parse", "--verify", "--quiet", &local_ref],
-            ) {
-                let sha = String::from_utf8_lossy(&sha_out).trim().to_string();
-                if !sha.is_empty() {
-                    return Ok(sha);
-                }
+            if let Some(sha) =
+                resolve_default_branch_fresher_sha(probe_dir, worktree_dir, branch, true)
+            {
+                return Ok(sha);
             }
         }
     }
@@ -71,26 +66,89 @@ pub fn resolve_default_base_sha(
     let head_is_master = std::fs::read_to_string(probe_dir.join("HEAD"))
         .ok()
         .is_some_and(|s| s.trim() == "ref: refs/heads/master");
-    let default_candidates = if head_is_master {
-        ["refs/heads/master^{commit}", "refs/heads/main^{commit}"]
+    let default_branches = if head_is_master {
+        ["master", "main"]
     } else {
-        ["refs/heads/main^{commit}", "refs/heads/master^{commit}"]
+        ["main", "master"]
     };
 
-    for candidate in default_candidates {
-        if let Ok(out) = run_git_dir(
-            probe_dir,
-            worktree_dir,
-            &["rev-parse", "--verify", "--quiet", candidate],
-        ) {
-            let sha = String::from_utf8_lossy(&out).trim().to_string();
-            if !sha.is_empty() {
-                return Ok(sha);
-            }
+    for branch in default_branches {
+        if let Some(sha) =
+            resolve_default_branch_fresher_sha(probe_dir, worktree_dir, branch, false)
+        {
+            return Ok(sha);
+        }
+    }
+
+    for branch in default_branches {
+        let remote_ref = format!("refs/remotes/origin/{branch}^{{commit}}");
+        if let Some(sha) = rev_parse_quiet(probe_dir, worktree_dir, &remote_ref) {
+            return Ok(sha);
         }
     }
 
     head_sha(worktree_dir)
+}
+
+fn rev_parse_quiet(probe_dir: &Path, worktree_dir: &Path, rev: &str) -> Option<String> {
+    let out = run_git_dir(
+        probe_dir,
+        worktree_dir,
+        &["rev-parse", "--verify", "--quiet", rev],
+    )
+    .ok()?;
+    let sha = String::from_utf8_lossy(&out).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+fn resolve_default_branch_fresher_sha(
+    probe_dir: &Path,
+    worktree_dir: &Path,
+    branch: &str,
+    allow_remote_only: bool,
+) -> Option<String> {
+    let local_ref = format!("refs/heads/{branch}^{{commit}}");
+    let remote_ref = format!("refs/remotes/origin/{branch}^{{commit}}");
+    let local_sha = rev_parse_quiet(probe_dir, worktree_dir, &local_ref);
+    let remote_sha = rev_parse_quiet(probe_dir, worktree_dir, &remote_ref);
+
+    match (local_sha, remote_sha) {
+        (Some(local), Some(origin)) => {
+            if local != origin
+                && run_git_dir(
+                    probe_dir,
+                    worktree_dir,
+                    &["merge-base", "--is-ancestor", &local, &origin],
+                )
+                .is_ok()
+            {
+                Some(origin)
+            } else {
+                Some(local)
+            }
+        }
+        (Some(local), None) => Some(local),
+        (None, Some(origin)) if allow_remote_only => Some(origin),
+        _ => None,
+    }
+}
+
+/// Reads a single regular blob at `<rev>:<rel_path>` via `git show <rev>:<rel_path>`,
+/// returning `Ok(None)` when `<rel_path>` is absent (or not a regular blob) at `<rev>`.
+pub fn show_file_at_rev(
+    worktree_dir: &Path,
+    rev: &str,
+    rel_path: &str,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let spec = format!("{rev}:{rel_path}");
+    let Ok(kind_out) = run_git(worktree_dir, &["cat-file", "-t", &spec]) else {
+        return Ok(None);
+    };
+    if String::from_utf8_lossy(&kind_out).trim() != "blob" {
+        return Ok(None);
+    }
+    let bytes = run_git(worktree_dir, &["show", &spec])?;
+    Ok(Some(bytes))
 }
 
 /// Lists all regular tracked blobs at `HEAD` as `(path, blob_sha)`.

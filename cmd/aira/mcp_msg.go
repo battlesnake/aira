@@ -426,7 +426,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 			dispatchCtx, cancel = context.WithTimeout(ctx, time.Duration(*waitMS)*time.Millisecond+3*time.Second)
 			defer cancel()
 		}
-		return core.MarkPeerText(dispatch(dispatchCtx, req)), nil
+		return dispatch(dispatchCtx, req), nil
 
 	case "subscribe":
 		agent, idErr := resolveMCPBoardAgent(values)
@@ -513,7 +513,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
-		return core.MarkPeerText(dispatch(ctx, req)), nil
+		return dispatch(ctx, req), nil
 
 	case "show":
 		msgID, err := decodeOptString(values, "msg_id")
@@ -532,7 +532,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
-		return core.MarkPeerText(dispatch(ctx, req)), nil
+		return dispatch(ctx, req), nil
 
 	case "close":
 		agent, idErr := resolveMCPBoardAgent(values)
@@ -555,7 +555,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
-		return core.MarkPeerText(dispatch(ctx, req)), nil
+		return dispatch(ctx, req), nil
 
 	case "redact":
 		agent, idErr := resolveMCPBoardAgent(values)
@@ -573,7 +573,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
-		return core.MarkPeerText(dispatch(ctx, req)), nil
+		return dispatch(ctx, req), nil
 
 	case "commit":
 		agent, idErr := resolveMCPBoardAgent(values)

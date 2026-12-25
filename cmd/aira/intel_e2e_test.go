@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/gitcontext"
 	"aira/internal/intelclient"
 )
 
@@ -170,7 +171,7 @@ func TestResolveAiraIntelBinaryFailsOnMissingEnvAndStaleLocalBinary(t *testing.T
 func runGitE2E(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(gitcontext.ScrubbedEnvironment(),
 		"GIT_AUTHOR_NAME=AIRA GoRust E2E",
 		"GIT_AUTHOR_EMAIL=e2e@aira.local",
 		"GIT_COMMITTER_NAME=AIRA GoRust E2E",
@@ -178,6 +179,49 @@ func runGitE2E(t *testing.T, dir string, args ...string) {
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+	}
+}
+
+func TestRunGitE2EScrubsInheritedGitEnvVars(t *testing.T) {
+	poisonBase := t.TempDir()
+	// Create a decoy "outer" git repository whose config must never be mutated,
+	// and also test poisoned nonexistent GIT_* paths when running git init/config/commit.
+	outerRepo := filepath.Join(poisonBase, "outer-repo")
+	if err := os.MkdirAll(outerRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitE2E(t, outerRepo, "init", "-b", "main")
+	runGitE2E(t, outerRepo, "config", "--local", "user.name", "Outer Untouched")
+
+	outerGitDir := filepath.Join(outerRepo, ".git")
+	t.Setenv("GIT_DIR", outerGitDir)
+	t.Setenv("GIT_WORK_TREE", outerRepo)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(outerGitDir, "index"))
+	t.Setenv("GIT_COMMON_DIR", outerGitDir)
+
+	scratchRepo := filepath.Join(t.TempDir(), "scratch-repo")
+	if err := os.MkdirAll(scratchRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitE2E(t, scratchRepo, "init", "-b", "main")
+	runGitE2E(t, scratchRepo, "config", "--local", "user.name", "Scratch E2E")
+	runGitE2E(t, scratchRepo, "config", "--local", "user.email", "scratch@aira.local")
+	writeFixtureFile(t, scratchRepo, "hello.txt", "isolated\n")
+	runGitE2E(t, scratchRepo, "add", ".")
+	runGitE2E(t, scratchRepo, "commit", "-m", "isolated commit")
+
+	// Verify outerRepo's user.name and working tree were never touched despite GIT_* env vars.
+	checkCmd := exec.Command("git", "-C", outerRepo, "config", "--local", "--get", "user.name")
+	checkCmd.Env = gitcontext.ScrubbedEnvironment()
+	out, err := checkCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("read outer config: %v (%s)", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "Outer Untouched" {
+		t.Fatalf("outer repo user.name mutated via inherited GIT_*: got %q, want %q", got, "Outer Untouched")
+	}
+	if _, err := os.Stat(filepath.Join(outerRepo, "hello.txt")); !os.IsNotExist(err) {
+		t.Fatalf("outer repo should not contain scratch file, stat err=%v", err)
 	}
 }
 
@@ -240,8 +284,8 @@ func TestGoRustIntelLiveUnixSocketE2E(t *testing.T) {
 		t.Fatalf("mkdir mainRepo: %v", err)
 	}
 	runGitE2E(t, mainRepo, "init", "-b", "main")
-	runGitE2E(t, mainRepo, "config", "user.name", "AIRA GoRust E2E")
-	runGitE2E(t, mainRepo, "config", "user.email", "e2e@aira.local")
+	runGitE2E(t, mainRepo, "config", "--local", "user.name", "AIRA GoRust E2E")
+	runGitE2E(t, mainRepo, "config", "--local", "user.email", "e2e@aira.local")
 
 	writeFixtureFile(t, mainRepo, ".aira/config", `{
   "schema": 2,
@@ -315,7 +359,7 @@ Never put scratch files in /tmp; use ~/tmp instead.
 	daemonCmd := exec.CommandContext(ctx, intelBin, "serve", "--socket", sockPath)
 	var daemonStderr bytes.Buffer
 	daemonCmd.Stderr = &daemonStderr
-	daemonCmd.Env = append(os.Environ(),
+	daemonCmd.Env = append(gitcontext.ScrubbedEnvironment(),
 		"XDG_CACHE_HOME="+cacheDir,
 		"XDG_STATE_HOME="+stateDir,
 		"AIRA_INTEL_AUTO_SYNC=0",

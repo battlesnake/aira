@@ -7,10 +7,10 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use intel_proto::is_denied_secret_path;
 use intel_proto::{
     codes, glob_matches, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig, IndexState,
     IndexStatus, IntelConfig, RedactionResult, SourceSlice, TestCoverageKind, UnitGlob,
@@ -23,244 +23,128 @@ use crate::ToolError;
 
 static CONFINE_CHK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-static PEM_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\r?\n(?:Proc-Type|DEK-Info):[^\r\n]*)+(?:\r?\n[ \t]*)?)?(?:\r?\n[ \t]*[A-Za-z0-9+/=]{8,})*",
-    )
-    .expect("valid PEM secret regex")
-});
-
-static TOKEN_PREFIX_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
-    )
-    .expect("valid token prefix secret regex")
-});
-
-static BASIC_AUTH_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(https?://)([^:\s/@]+:[^@\s/]+)@").expect("valid basic auth URL regex")
-});
-
-static BEARER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer secret regex")
-});
-
-static UPPER_ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(\b(?:AWS_SECRET_ACCESS_KEY|[A-Z][A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD|_PASSWD|_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|SECRET_|PASSWORD_|PASSWD_)[A-Z0-9_]*)[ \t]*=[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
-    )
-    .expect("valid upper env secret regex")
-});
-
-static NAMED_CRED_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(\b(?:aws_secret_access_key|api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|private[_-]?key|client[_-]?secret|(?:auth|access|refresh|session|api|bot|github|gitlab|slack|npm|pypi)[_-]?token|password|passwd)\b[ \t]*([:=])[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
-    )
-    .expect("valid named cred secret regex")
-});
-
 fn is_non_secret_token_count_var(key: &str) -> bool {
-    key.ends_with("_TOKENS")
-        || key.ends_with("_TOKEN_BUDGET")
-        || key.ends_with("_TOKEN_LIMIT")
-        || key.ends_with("_TOKEN_COUNT")
+    let upper = key
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_ascii_uppercase()
+        .replace('-', "_");
+    upper == "TOKENS"
+        || upper.ends_with("_TOKENS")
+        || upper.ends_with("_TOKEN_BUDGET")
+        || upper.ends_with("_TOKEN_LIMIT")
+        || upper.ends_with("_TOKEN_COUNT")
+        || upper.ends_with("_TOKEN_ESTIMATE")
 }
 
-/// Expanded secret redaction covering `AWS_SECRET_ACCESS_KEY` (and `UPPER_SNAKE_CASE`
-/// secret/token/password env assignments), named credential assignments,
-/// `AKIA[0-9A-Z]{16}`, `ghp_`/`github_pat_`, `sk-`, `Bearer `, basic-auth URLs,
-/// and full or truncated PEM private key blocks without corrupting code identifiers.
+/// Canonical secret redaction delegated directly to [`intel_proto::redact_secrets`].
 pub fn redact_tool_secrets(text: &str) -> RedactionResult {
-    let mut current = text.to_string();
-    let mut count = 0usize;
-
-    let pem_matches = PEM_SECRET_RE.find_iter(&current).count();
-    if pem_matches > 0 {
-        count += pem_matches;
-        current = PEM_SECRET_RE
-            .replace_all(&current, "[REDACTED]")
-            .into_owned();
-    }
-
-    let tok_matches = TOKEN_PREFIX_SECRET_RE.find_iter(&current).count();
-    if tok_matches > 0 {
-        count += tok_matches;
-        current = TOKEN_PREFIX_SECRET_RE
-            .replace_all(&current, "[REDACTED]")
-            .into_owned();
-    }
-
-    {
-        let mut url_hits = 0usize;
-        let replaced = BASIC_AUTH_URL_RE
-            .replace_all(&current, |caps: &regex::Captures<'_>| {
-                let prefix = &caps[1];
-                let creds = &caps[2];
-                if creds.starts_with("[REDACTED]") {
-                    caps[0].to_string()
-                } else {
-                    url_hits += 1;
-                    format!("{prefix}[REDACTED]@")
-                }
-            })
-            .into_owned();
-        if url_hits > 0 {
-            count += url_hits;
-            current = replaced;
-        }
-    }
-
-    {
-        let mut bearer_hits = 0usize;
-        let replaced = BEARER_SECRET_RE
-            .replace_all(&current, |caps: &regex::Captures<'_>| {
-                let prefix = &caps[1];
-                let tok = &caps[2];
-                let looks_like_token =
-                    tok.len() >= 20 || tok.bytes().any(|b| !b.is_ascii_alphabetic());
-                if tok.starts_with("[REDACTED]") || !looks_like_token {
-                    caps[0].to_string()
-                } else {
-                    bearer_hits += 1;
-                    format!("{prefix}[REDACTED]")
-                }
-            })
-            .into_owned();
-        if bearer_hits > 0 {
-            count += bearer_hits;
-            current = replaced;
-        }
-    }
-
-    {
-        let snap = current.clone();
-        let snap_bytes = snap.as_bytes();
-        let mut upper_hits = 0usize;
-        let replaced = UPPER_ENV_SECRET_RE
-            .replace_all(&snap, |caps: &regex::Captures<'_>| {
-                let full = caps.get(0).expect("full match");
-                let prefix = &caps[1];
-                let key = prefix.split('=').next().unwrap_or("").trim();
-                if is_non_secret_token_count_var(key) {
-                    return full.as_str().to_string();
-                }
-                let eq_rel = prefix.find('=').unwrap_or(0);
-                let eq_abs = full.start() + eq_rel;
-                if snap_bytes.get(eq_abs + 1) == Some(&b'=') {
-                    return full.as_str().to_string();
-                }
-                let (val, quote) = if let Some(m) = caps.get(2) {
-                    (m.as_str(), "'")
-                } else if let Some(m) = caps.get(3) {
-                    (m.as_str(), "\"")
-                } else if let Some(m) = caps.get(4) {
-                    (m.as_str(), "")
-                } else {
-                    return full.as_str().to_string();
-                };
-                if val.starts_with("[REDACTED]") || val == "REDACTED" {
-                    return full.as_str().to_string();
-                }
-                if quote.is_empty() {
-                    let next_b = snap_bytes.get(full.end()).copied();
-                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
-                        return full.as_str().to_string();
-                    }
-                }
-                upper_hits += 1;
-                format!("{prefix}{quote}[REDACTED]{quote}")
-            })
-            .into_owned();
-        if upper_hits > 0 {
-            count += upper_hits;
-            current = replaced;
-        }
-    }
-
-    {
-        let snap = current.clone();
-        let snap_bytes = snap.as_bytes();
-        let mut cred_hits = 0usize;
-        let replaced = NAMED_CRED_SECRET_RE
-            .replace_all(&snap, |caps: &regex::Captures<'_>| {
-                let full = caps.get(0).expect("full match");
-                let prefix = &caps[1];
-                let sep_m = caps.get(2).expect("sep match");
-                let before_sep = sep_m
-                    .start()
-                    .checked_sub(1)
-                    .and_then(|i| snap_bytes.get(i).copied());
-                let after_sep = snap_bytes.get(sep_m.end()).copied();
-                if matches!(before_sep, Some(b':' | b'!' | b'=' | b'<' | b'>'))
-                    || matches!(after_sep, Some(b':' | b'='))
-                {
-                    return full.as_str().to_string();
-                }
-                let (val, quote) = if let Some(m) = caps.get(3) {
-                    (m.as_str(), "'")
-                } else if let Some(m) = caps.get(4) {
-                    (m.as_str(), "\"")
-                } else if let Some(m) = caps.get(5) {
-                    (m.as_str(), "")
-                } else {
-                    return full.as_str().to_string();
-                };
-                if val.starts_with("[REDACTED]") || val == "REDACTED" {
-                    return full.as_str().to_string();
-                }
-                if quote.is_empty() {
-                    let next_b = snap_bytes.get(full.end()).copied();
-                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
-                        return full.as_str().to_string();
-                    }
-                    if sep_m.as_str() == ":"
-                        && val.as_bytes()[0].is_ascii_uppercase()
-                        && val.bytes().all(|b| b.is_ascii_alphabetic())
-                    {
-                        return full.as_str().to_string();
-                    }
-                }
-                cred_hits += 1;
-                format!("{prefix}{quote}[REDACTED]{quote}")
-            })
-            .into_owned();
-        if cred_hits > 0 {
-            count += cred_hits;
-            current = replaced;
-        }
-    }
-
-    RedactionResult {
-        text: current,
-        redacted: count > 0,
-        count,
-    }
+    intel_proto::redact_secrets(text)
 }
 
 pub fn redact_tool_secrets_str(text: &str) -> String {
-    redact_tool_secrets(text).text
+    intel_proto::redact_secrets_str(text)
 }
 
-/// Returns `true` if `path` names a secret/credential/private-key file that
-/// must NEVER be opened or sliced (`.env`, `.env.*`, `*.pem`, `*.key`,
-/// `id_rsa*`, `id_ed25519*`).
-pub fn is_denied_secret_path(path: &Path) -> bool {
-    for comp in path.components() {
-        let Component::Normal(os_name) = comp else {
-            continue;
-        };
-        let lower = os_name.to_string_lossy().to_ascii_lowercase();
-        if lower == ".env"
-            || lower.starts_with(".env.")
-            || lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.starts_with("id_rsa")
-            || lower.starts_with("id_ed25519")
-        {
-            return true;
-        }
+/// Returns `true` when a structured field name (JSON/TOML/YAML/frontmatter key)
+/// represents a credential or secret whose value must be masked (`SEC-3`).
+pub fn is_sensitive_field_key(raw_key: &str) -> bool {
+    let norm = raw_key
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if norm.is_empty() || is_non_secret_token_count_var(&norm) {
+        return false;
     }
-    false
+    matches!(
+        norm.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "db_pass"
+            | "secret"
+            | "secret_key"
+            | "client_secret"
+            | "api_key"
+            | "apikey"
+            | "access_key"
+            | "aws_secret_access_key"
+            | "private_key"
+            | "token"
+            | "auth_token"
+            | "access_token"
+            | "refresh_token"
+            | "session_token"
+            | "bearer_token"
+            | "api_token"
+            | "bot_token"
+            | "github_token"
+            | "gitlab_token"
+            | "slack_token"
+            | "npm_token"
+            | "pypi_token"
+            | "credential"
+            | "credentials"
+    ) || norm.ends_with("_password")
+        || norm.ends_with("_passwd")
+        || norm.ends_with("_pass")
+        || norm.ends_with("_secret")
+        || norm.ends_with("_api_key")
+        || norm.ends_with("_private_key")
+        || norm.ends_with("_access_key")
+        || norm.ends_with("_token")
+}
+
+/// Key-aware recursive JSON value redactor for `query_structured` and ledger `fields` (`SEC-3`).
+pub fn redact_json_value_with_key(
+    key_hint: Option<&str>,
+    val: serde_json::Value,
+) -> serde_json::Value {
+    let force_mask = key_hint.is_some_and(is_sensitive_field_key);
+    match val {
+        serde_json::Value::String(s) => {
+            if force_mask && !s.trim().is_empty() {
+                serde_json::Value::String("[REDACTED]".to_string())
+            } else {
+                serde_json::Value::String(redact_tool_secrets_str(&s))
+            }
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.into_iter()
+                .map(|item| redact_json_value_with_key(key_hint, item))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let child_hint = if force_mask && !is_non_secret_token_count_var(&k) {
+                        key_hint
+                    } else {
+                        Some(k.as_str())
+                    };
+                    let redacted_v = redact_json_value_with_key(child_hint, v);
+                    (k, redacted_v)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Collapses newlines and runs of whitespace into a single crisp line bounded to
+/// `max_chars` Unicode scalar values (appending `"..."` when trimmed).
+pub fn compact_one_line_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = collapsed.chars().count();
+    if char_count <= max_chars {
+        return collapsed;
+    }
+    if max_chars <= 3 {
+        return collapsed.chars().take(max_chars).collect();
+    }
+    let prefix: String = collapsed.chars().take(max_chars - 3).collect();
+    format!("{}...", prefix.trim_end())
 }
 
 /// Normalize a file path to a forward-slash relative path within `worktree_dir`.
@@ -359,9 +243,44 @@ fn lexical_clean_abs(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Checks whether `path` targets a denied secret/key file **within** `worktree_dir`
+/// without scanning ancestor directories above `worktree_dir` (so worktrees under
+/// e.g. `/tmp/test.env/repo` or `/home/u/id_rsa_fix/repo` are never false-positived).
+pub fn is_denied_secret_path_in_worktree(
+    worktree_dir: &Path,
+    wt_canon: Option<&Path>,
+    path: &Path,
+) -> bool {
+    if !path.is_absolute() {
+        return is_denied_secret_path(path);
+    }
+    let wt_lex = lexical_clean_abs(worktree_dir);
+    for root in [wt_canon, wt_lex.as_deref(), Some(worktree_dir)]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return is_denied_secret_path(rel);
+        }
+    }
+    if let Some(clean) = lexical_clean_abs(path) {
+        for root in [wt_canon, wt_lex.as_deref(), Some(worktree_dir)]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(rel) = clean.strip_prefix(root) {
+                return is_denied_secret_path(rel);
+            }
+        }
+    }
+    path.file_name()
+        .map(Path::new)
+        .is_some_and(is_denied_secret_path)
+}
+
 /// Resolve a path inside `worktree_dir`, canonicalizing symlinks, rejecting
 /// parent-directory or symlink escapes outside `worktree_dir`, and refusing
-/// `.env*` / private-key files.
+/// `.env*` / `*.env` / private-key files.
 pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<PathBuf, ToolError> {
     let trimmed = rel_or_abs.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -369,14 +288,13 @@ pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<Pa
             "path must not be empty or contain NUL bytes".to_string(),
         ));
     }
+    let wt_canon = std::fs::canonicalize(worktree_dir).ok();
     let candidate = Path::new(trimmed);
-    if is_denied_secret_path(candidate) {
+    if is_denied_secret_path_in_worktree(worktree_dir, wt_canon.as_deref(), candidate) {
         return Err(ToolError::InvalidArgument(format!(
             "refusing to read sensitive secret/key file {rel_or_abs:?}"
         )));
     }
-
-    let wt_canon = std::fs::canonicalize(worktree_dir).ok();
 
     let joined = if candidate.is_absolute() {
         let Some(clean_cand) = lexical_clean_abs(candidate) else {
@@ -384,7 +302,7 @@ pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<Pa
                 "path {rel_or_abs:?} escapes root via parent-directory traversal"
             )));
         };
-        if is_denied_secret_path(&clean_cand) {
+        if is_denied_secret_path_in_worktree(worktree_dir, wt_canon.as_deref(), &clean_cand) {
             return Err(ToolError::InvalidArgument(format!(
                 "refusing to read sensitive secret/key file {rel_or_abs:?}"
             )));
@@ -463,7 +381,10 @@ pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<Pa
                     "path {rel_or_abs:?} escapes worktree via symlink"
                 )));
             }
-            if is_denied_secret_path(&canon) {
+            if canon
+                .strip_prefix(wt_root)
+                .map_or(true, is_denied_secret_path)
+            {
                 return Err(ToolError::InvalidArgument(format!(
                     "refusing to read sensitive secret/key file {rel_or_abs:?}"
                 )));
@@ -485,7 +406,10 @@ pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<Pa
                         "path {rel_or_abs:?} escapes worktree via symlinked directory"
                     )));
                 }
-                if is_denied_secret_path(&canon_anc) {
+                if canon_anc
+                    .strip_prefix(wt_root)
+                    .map_or(true, is_denied_secret_path)
+                {
                     return Err(ToolError::InvalidArgument(format!(
                         "refusing to read sensitive secret/key file {rel_or_abs:?}"
                     )));
@@ -1209,31 +1133,60 @@ pub fn git_show_file(worktree_dir: &Path, git_ref: &str, rel_path: &str) -> Opti
 }
 
 /// Resolve base ref (`explicit` or auto-detected default branch) and merge-base SHA.
+///
+/// Fails closed with `ToolError::InvalidArgument` (`E_ARGUMENT_INVALID`) when an
+/// explicit `base` ref is provided and cannot be verified as a commit — NEVER
+/// silently falling back to `HEAD`.
 pub fn git_resolve_base(
     worktree_dir: &Path,
     explicit_base: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let candidates: Vec<String> = if let Some(b) = explicit_base.filter(|s| !s.trim().is_empty()) {
-        vec![b.trim().to_string()]
-    } else {
-        vec![
-            "origin/main".to_string(),
-            "main".to_string(),
-            "origin/master".to_string(),
-            "master".to_string(),
-            "HEAD~1".to_string(),
-        ]
-    };
-    for cand in candidates {
-        if let Some(mb) = run_git(worktree_dir, &["merge-base", "HEAD", &cand]) {
+) -> Result<(Option<String>, Option<String>), ToolError> {
+    if let Some(raw_base) = explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_base.starts_with('-') || raw_base.contains('\0') {
+            return Err(ToolError::InvalidArgument(format!(
+                "invalid base ref `{raw_base}`"
+            )));
+        }
+        let commit_spec = format!("{raw_base}^{{commit}}");
+        let verified_sha = run_git(
+            worktree_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_spec,
+            ],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ToolError::InvalidArgument(format!(
+                "base ref `{raw_base}` could not be resolved to a commit in {}",
+                worktree_dir.display()
+            ))
+        })?;
+
+        if let Some(mb) = run_git(worktree_dir, &["merge-base", "HEAD", &verified_sha]) {
             let sha = mb.trim();
             if !sha.is_empty() {
-                return (Some(cand), Some(sha.to_string()));
+                return Ok((Some(raw_base.to_string()), Some(sha.to_string())));
+            }
+        }
+        return Ok((Some(raw_base.to_string()), Some(verified_sha)));
+    }
+
+    let candidates = ["origin/main", "main", "origin/master", "master", "HEAD~1"];
+    for cand in candidates {
+        if let Some(mb) = run_git(worktree_dir, &["merge-base", "HEAD", cand]) {
+            let sha = mb.trim();
+            if !sha.is_empty() {
+                return Ok((Some(cand.to_string()), Some(sha.to_string())));
             }
         }
     }
     let head = run_git(worktree_dir, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string());
-    (None, head)
+    Ok((None, head))
 }
 
 /// Return changed files relative to `base_sha` plus any staged/unstaged/untracked files.

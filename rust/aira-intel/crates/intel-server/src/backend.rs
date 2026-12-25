@@ -126,16 +126,63 @@ fn resolve_ref_in_common_dir(common_dir: &Path, ref_name: &str) -> Option<String
     is_git_hex_oid(&sha).then_some(sha)
 }
 
+fn is_git_ancestor_in_common_dir(
+    common_dir: &Path,
+    ancestor_sha: &str,
+    descendant_sha: &str,
+) -> bool {
+    if ancestor_sha == descendant_sha {
+        return true;
+    }
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(common_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args(["merge-base", "--is-ancestor", ancestor_sha, descendant_sha])
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
+fn resolve_branch_preferring_fresher_origin(
+    common_dir: &Path,
+    branch: &str,
+    allow_remote_only: bool,
+) -> Option<String> {
+    let local_ref = format!("refs/heads/{branch}");
+    let origin_ref = format!("refs/remotes/origin/{branch}");
+    let local_sha = resolve_ref_in_common_dir(common_dir, &local_ref);
+    let origin_sha = resolve_ref_in_common_dir(common_dir, &origin_ref);
+
+    match (local_sha, origin_sha) {
+        (Some(local), Some(origin)) => {
+            if local != origin && is_git_ancestor_in_common_dir(common_dir, &local, &origin) {
+                Some(origin)
+            } else {
+                Some(local)
+            }
+        }
+        (Some(local), None) => Some(local),
+        (None, Some(origin)) if allow_remote_only => Some(origin),
+        _ => None,
+    }
+}
+
 /// Resolves the repository's default branch commit SHA strictly from `repo_common_dir`
-/// (honoring `refs/remotes/origin/HEAD` first to match `intel-store`, then
-/// `refs/heads/main` / `refs/heads/master`), NEVER from a caller's feature worktree `HEAD`.
+/// (honoring `refs/remotes/origin/HEAD` first to match `intel-store`, then two-pass
+/// local-first `main`/`master` fallback, and preferring `refs/remotes/origin/<default>`
+/// when local `<default>` is strictly behind it), NEVER from a caller's feature worktree `HEAD`.
 pub fn resolve_default_branch_sha(repo_common_dir: &Path) -> Option<String> {
     if !repo_common_dir.exists() {
         return None;
     }
     if let Some(origin_branch) = resolve_origin_head_branch(repo_common_dir) {
-        let local_ref = format!("refs/heads/{origin_branch}");
-        if let Some(sha) = resolve_ref_in_common_dir(repo_common_dir, &local_ref) {
+        if let Some(sha) =
+            resolve_branch_preferring_fresher_origin(repo_common_dir, &origin_branch, true)
+        {
             return Some(sha);
         }
     }
@@ -145,13 +192,19 @@ pub fn resolve_default_branch_sha(repo_common_dir: &Path) -> Option<String> {
         .is_some_and(|h| h.trim() == "ref: refs/heads/master");
 
     let candidates = if prefer_master {
-        ["refs/heads/master", "refs/heads/main"]
+        ["master", "main"]
     } else {
-        ["refs/heads/main", "refs/heads/master"]
+        ["main", "master"]
     };
+    if let Some(sha) = candidates
+        .into_iter()
+        .find_map(|b| resolve_branch_preferring_fresher_origin(repo_common_dir, b, false))
+    {
+        return Some(sha);
+    }
     candidates
         .into_iter()
-        .find_map(|r| resolve_ref_in_common_dir(repo_common_dir, r))
+        .find_map(|b| resolve_branch_preferring_fresher_origin(repo_common_dir, b, true))
 }
 
 type SharedSyncResult = Result<(IndexState, SyncData), BackendError>;
@@ -279,7 +332,15 @@ impl AutoSyncController {
     where
         F: FnOnce() -> Option<SharedSyncResult> + Send + 'static,
     {
-        if !enabled || !index_state.complete || repo_common_dir.trim().is_empty() {
+        if !enabled || repo_common_dir.trim().is_empty() {
+            return false;
+        }
+        let needs_stuck_recovery = !index_state.complete
+            && matches!(
+                index_state.status,
+                IndexStatus::Building | IndexStatus::Error
+            );
+        if !index_state.complete && !needs_stuck_recovery {
             return false;
         }
 
@@ -301,11 +362,16 @@ impl AutoSyncController {
             }
         }
 
-        let should_sync = match (index_state.base_sha.as_deref(), default_ref_lookup()) {
-            (Some(base), Some(default_sha)) => {
-                !base.is_empty() && !default_sha.is_empty() && base != default_sha
+        let default_sha_opt = default_ref_lookup();
+        let should_sync = if needs_stuck_recovery {
+            true
+        } else {
+            match (index_state.base_sha.as_deref(), default_sha_opt.as_deref()) {
+                (Some(base), Some(default_sha)) => {
+                    !base.is_empty() && !default_sha.is_empty() && base != default_sha
+                }
+                _ => false,
             }
-            _ => false,
         };
         if !should_sync {
             return false;
@@ -1555,10 +1621,29 @@ impl LiveBackend {
     }
 
     fn stamp_index_state(&self, scope: &WorktreeScope, mut state: IndexState) -> IndexState {
-        if self.auto_sync.is_in_flight(&scope.repo_common_dir) {
-            state.syncing = true;
-        }
+        // `syncing` reflects in-memory single-flight execution ONLY — never a stale persisted
+        // `meta.status = 'building'` row left behind by an interrupted first build.
+        state.syncing = self.auto_sync.is_in_flight(&scope.repo_common_dir);
         state
+    }
+
+    fn map_live_tool_error(&self, scope: &WorktreeScope, err: ToolError) -> BackendError {
+        let mut mapped = map_tool_error(self.store.as_ref(), scope, err);
+        if let BackendError::Unevaluated {
+            ref mut message,
+            ref mut index_state,
+            ..
+        } = mapped
+        {
+            let was_in_flight = self.auto_sync.is_in_flight(&scope.repo_common_dir);
+            self.maybe_trigger_auto_sync(scope, index_state);
+            *index_state = self.stamp_index_state(scope, index_state.clone());
+            if index_state.status == IndexStatus::Building && !index_state.syncing && !was_in_flight
+            {
+                *message = "previous base index build was interrupted and no sync is active; run `aira intel sync` to rebuild".to_string();
+            }
+        }
+        mapped
     }
 
     fn default_branch_sync_scope(scope: &WorktreeScope, default_sha: &str) -> WorktreeScope {
@@ -1694,17 +1779,29 @@ impl LiveBackend {
     }
 
     fn require_ready_index(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
-        let state = self.stamp_index_state(
-            scope,
-            self.store
-                .index_state(scope)
-                .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?,
-        );
+        let raw_state = self
+            .store
+            .index_state(scope)
+            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+        let was_in_flight = self.auto_sync.is_in_flight(&scope.repo_common_dir);
+        if !raw_state.complete {
+            self.maybe_trigger_auto_sync(scope, &raw_state);
+        }
+        let state = self.stamp_index_state(scope, raw_state);
         match state.status {
             IndexStatus::Ready if state.complete => Ok(state),
-            IndexStatus::Building => Err(BackendError::IndexBuilding(
-                "base index build is currently in progress".to_string(),
-            )),
+            IndexStatus::Building => {
+                let msg = if !state.syncing && !was_in_flight {
+                    "previous base index build was interrupted and no sync is active; run `aira-intel sync` to rebuild".to_string()
+                } else {
+                    "base index build is currently in progress".to_string()
+                };
+                Err(BackendError::Unevaluated {
+                    code: codes::U_INTEL_INDEX_BUILDING.to_string(),
+                    message: msg,
+                    index_state: state,
+                })
+            }
             IndexStatus::Missing => Err(BackendError::IndexMissing(
                 "base index has not been built; run `aira-intel sync` or `aira-intel index`"
                     .to_string(),
@@ -1737,6 +1834,9 @@ impl ToolBackend for LiveBackend {
             .store
             .index_state(scope)
             .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+        if !state.complete {
+            self.maybe_trigger_auto_sync(scope, &state);
+        }
         Ok(self.stamp_index_state(scope, state))
     }
 
@@ -1814,7 +1914,7 @@ impl ToolBackend for LiveBackend {
         let outcome = self
             .tools
             .inspect_outcome(self.store.as_ref(), scope, &effective)
-            .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
+            .map_err(|e| self.map_live_tool_error(scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         let state = self.stamp_index_state(scope, outcome.index_state);
         Ok(BackendOutput {
@@ -1841,7 +1941,7 @@ impl ToolBackend for LiveBackend {
         let outcome = self
             .tools
             .docs_outcome(self.store.as_ref(), scope, &effective)
-            .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
+            .map_err(|e| self.map_live_tool_error(scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         let state = self.stamp_index_state(scope, outcome.index_state);
         Ok(BackendOutput {
@@ -1868,7 +1968,7 @@ impl ToolBackend for LiveBackend {
         let outcome = self
             .tools
             .impact_outcome(self.store.as_ref(), scope, &effective)
-            .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
+            .map_err(|e| self.map_live_tool_error(scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         let state = self.stamp_index_state(scope, outcome.index_state);
         Ok(BackendOutput {
@@ -2132,7 +2232,39 @@ fn collect_pr_eval_cases(
     base_ref: Option<&str>,
     limit: usize,
 ) -> Result<Vec<PrEvalCase>, BackendError> {
-    let rev = base_ref.unwrap_or("HEAD");
+    let raw_rev = base_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+    if raw_rev.starts_with('-') || raw_rev.contains('\0') {
+        return Err(BackendError::InvalidArgument(format!(
+            "invalid eval base ref `{raw_rev}`"
+        )));
+    }
+    let verify_spec = format!("{raw_rev}^{{commit}}");
+    let verify_out = Command::new("git")
+        .arg("-C")
+        .arg(&scope.worktree_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &verify_spec,
+        ])
+        .output()
+        .map_err(|e| BackendError::Internal(format!("git rev-parse failed for eval: {e}")))?;
+    if !verify_out.status.success() {
+        return Err(BackendError::InvalidArgument(format!(
+            "eval base ref `{raw_rev}` could not be resolved to a commit"
+        )));
+    }
+    let verified_rev = String::from_utf8_lossy(&verify_out.stdout)
+        .trim()
+        .to_string();
     let output = Command::new("git")
         .arg("-C")
         .arg(&scope.worktree_dir)
@@ -2141,7 +2273,7 @@ fn collect_pr_eval_cases(
         .stdin(std::process::Stdio::null())
         .args([
             "log",
-            rev,
+            &verified_rev,
             "--first-parent",
             "-m",
             "-n",
@@ -2367,15 +2499,31 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("other repo sync ran");
 
-        // 5. Incomplete index never triggers auto-sync.
-        let building = IndexState::building(Some("sha-old".to_string()));
+        // 5. Missing index never triggers auto-sync, while stuck `building`/`error`
+        //    with no active in-memory sync recovers automatically!
+        let missing = IndexState::missing();
         assert!(!ctrl.maybe_spawn(
-            "/building/.git",
-            &building,
+            "/missing/.git",
+            &missing,
             || Some("sha-new".to_string()),
             true,
             || {}
         ));
+
+        let building = IndexState::building(None);
+        let (rec_tx, rec_rx) = mpsc::channel();
+        assert!(ctrl.maybe_spawn(
+            "/stuck-building/.git",
+            &building,
+            || Some("sha-new".to_string()),
+            true,
+            move || {
+                let _ = rec_tx.send(());
+            }
+        ));
+        rec_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stuck building recovery sync ran");
     }
 
     #[test]
@@ -2953,5 +3101,225 @@ mod tests {
         );
         assert_eq!(adapter.search(&[1.0, 0.0], 5, Some("")).len(), 1);
         assert!(adapter.search(&[1.0, 0.0], 5, Some("cmd/aira")).is_empty());
+    }
+
+    #[test]
+    fn resolve_default_branch_sha_prefers_fresher_origin_when_local_behind_and_keeps_ahead_or_diverged(
+    ) {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-fresher-origin-")
+            .tempdir()
+            .expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git_in = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@aira.local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@aira.local")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_in(&["init", "-b", "master"]);
+        fs::write(repo.join("a.go"), "package a\n").unwrap();
+        git_in(&["add", "."]);
+        git_in(&["commit", "-m", "c1"]);
+        let c1 = git_in(&["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("b.go"), "package a\nfunc B() {}\n").unwrap();
+        git_in(&["add", "."]);
+        git_in(&["commit", "-m", "c2"]);
+        let c2 = git_in(&["rev-parse", "HEAD"]);
+
+        let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+
+        // 1. Simulate stale local `refs/heads/master` at `c1` while `refs/remotes/origin/master` is ahead at `c2`!
+        git_in(&["update-ref", "refs/remotes/origin/master", &c2]);
+        git_in(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/master",
+        ]);
+        git_in(&["reset", "--hard", &c1]);
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(c2.as_str()),
+            "stale local master behind origin/master must resolve to fresher origin/master"
+        );
+
+        // 2. Local `master` commits `c3` diverging from `origin/master` (`c2`) -> keep local `c3`!
+        fs::write(repo.join("local.go"), "package a\nfunc Local() {}\n").unwrap();
+        git_in(&["add", "."]);
+        git_in(&["commit", "-m", "c3 local diverged"]);
+        let c3 = git_in(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(c3.as_str()),
+            "diverged local master must not be overwritten by origin/master"
+        );
+
+        // 3. Two-pass local-first fallback (matching `intel-store/src/git.rs`): when `origin/HEAD`
+        //    is absent, `.git/HEAD` is on a feature branch, local `refs/heads/master` is at `c3`
+        //    (no local `main`), and a stray `refs/remotes/origin/main` exists at `c1 != c3`,
+        //    `resolve_default_branch_sha` MUST pick local `master` (`c3`), NOT remote-only `origin/main`!
+        let c1 = git_in(&["rev-parse", "HEAD~1"]);
+        let _ = fs::remove_file(repo.join(".git/refs/remotes/origin/HEAD"));
+        let _ = fs::remove_file(repo.join(".git/refs/remotes/origin/master"));
+        fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+        fs::write(
+            repo.join(".git/refs/remotes/origin/main"),
+            format!("{c1}\n"),
+        )
+        .unwrap();
+        git_in(&["checkout", "-b", "feat/no-origin-head"]);
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(c3.as_str()),
+            "local master must win over remote-only origin/main when origin/HEAD is unset"
+        );
+        // When NO local main/master exists either, remote-only `origin/main` is still used as pass-2 fallback!
+        git_in(&["branch", "-D", "master"]);
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(c1.as_str()),
+            "remote-only origin/main must still resolve in pass 2 when no local default branch exists"
+        );
+
+        // 4. `eval` rejects flag-injection `--base=--output=...` with `BackendError::InvalidArgument`!
+        let scope =
+            WorktreeScope::new(common_dir.display().to_string(), repo.display().to_string());
+        let canary = tmp.path().join("canary.txt");
+        fs::write(&canary, "keep me").unwrap();
+        let bad_base = format!("--output={}", canary.display());
+        let err = collect_pr_eval_cases(&scope, Some(&bad_base), 3).unwrap_err();
+        assert!(matches!(err, BackendError::InvalidArgument(_)));
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn interrupted_first_build_stuck_building_recovers_via_auto_sync_and_reports_honest_syncing() {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-stuck-recovery-")
+            .tempdir()
+            .expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let db_path = tmp.path().join("stuck.sqlite");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git_in = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@aira.local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@aira.local")
+                .output()
+                .expect("git");
+            assert!(out.status.success());
+        };
+        git_in(&["init", "-b", "main"]);
+        fs::write(repo.join("app.py"), "def hello():\n    return 42\n").unwrap();
+        git_in(&["add", "."]);
+        git_in(&["commit", "-m", "init"]);
+
+        let common_dir = fs::canonicalize(repo.join(".git")).unwrap();
+        let repo_canon = fs::canonicalize(&repo).unwrap();
+        let scope = WorktreeScope::new(
+            common_dir.display().to_string(),
+            repo_canon.display().to_string(),
+        );
+
+        // Seed SQLite DB, then simulate an interrupted first build (`status = 'building'`, `complete = '0'`).
+        {
+            let seed_backend = LiveBackend::with_db_path(&db_path);
+            seed_backend
+                .sync(&scope, &SyncParams { force: false })
+                .expect("initial sync");
+            let conn = intel_store::schema::open_and_migrate(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "UPDATE meta SET value = 'building' WHERE key = 'status';
+                 UPDATE meta SET value = '0' WHERE key = 'complete';",
+            )
+            .unwrap();
+        }
+
+        // 1. Without auto-sync (`--direct` mode), `index_state` must NOT falsely claim `syncing: true`!
+        let direct_backend = LiveBackend::with_db_path(&db_path);
+        let direct_state = direct_backend.index_state(&scope).expect("direct state");
+        assert_eq!(direct_state.status, IndexStatus::Building);
+        assert!(!direct_state.complete);
+        assert!(
+            !direct_state.syncing,
+            "stale persisted building row must never report syncing=true when no sync is running"
+        );
+
+        // 2. With daemon auto-sync enabled, an `inspect` call triggers background recovery sync
+        //    automatically and brings the index to `Ready` without manual intervention!
+        let mut daemon_backend = LiveBackend::with_db_path(&db_path).with_auto_sync(true);
+        daemon_backend.auto_sync = Arc::new(AutoSyncController::new(Duration::ZERO));
+
+        let first_err = daemon_backend
+            .inspect(
+                &scope,
+                &InspectParams {
+                    target: "app.py".to_string(),
+                    targets: Vec::new(),
+                    operation: intel_proto::InspectOperation::Outline,
+                    names: None,
+                    include_slices: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(first_err, BackendError::Unevaluated { .. }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(st) = daemon_backend.index_state(&scope) {
+                if st.complete && st.status == IndexStatus::Ready {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let recovered = daemon_backend
+            .inspect(
+                &scope,
+                &InspectParams {
+                    target: "app.py".to_string(),
+                    targets: Vec::new(),
+                    operation: intel_proto::InspectOperation::Outline,
+                    names: None,
+                    include_slices: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+                None,
+            )
+            .expect("inspect succeeds after automatic stuck-building recovery");
+        assert!(recovered.index_state.complete);
+        assert_eq!(recovered.index_state.status, IndexStatus::Ready);
+        assert_eq!(recovered.data.symbols.len(), 1);
     }
 }

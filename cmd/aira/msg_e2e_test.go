@@ -670,9 +670,10 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 		}
 	})
 
-	// hook-check must NEVER mutate CursorSM: normal poll still delivers MSG-1.
+	// hook-check must NEVER mutate CursorSM: normal poll still delivers MSG-1
+	// without emitting a peer-text notice banner.
 	pollResp, exit := runMsgCLIJSON(t, "poll", "--as", "agent-h")
-	if exit != 0 || !pollResp.OK {
+	if exit != 0 || !pollResp.OK || pollResp.Notice != "" {
 		t.Fatalf("poll after hook-check exit=%d resp=%+v", exit, pollResp)
 	}
 	if got := decodeRespData[domain.PollResult](t, pollResp); len(got.Inbox) != 1 || got.Inbox[0].ID != "MSG-1" {
@@ -753,8 +754,8 @@ func TestBoardE2E_MCPAiraMsgRoundTrip(t *testing.T) {
 		"agent":       "mcp-b",
 		"auto_commit": true,
 	})
-	if !pollBEnv.OK {
-		t.Fatalf("MCP pollB failed: %+v", pollBEnv)
+	if !pollBEnv.OK || pollBEnv.Notice != "" {
+		t.Fatalf("MCP pollB failed or had unexpected notice: %+v", pollBEnv)
 	}
 	pollB := decodeRespData[domain.PollResult](t, pollBEnv)
 	if len(pollB.Inbox) != 1 || pollB.Inbox[0].ID != msgID {
