@@ -439,18 +439,49 @@ pub fn retrieve_hybrid(
         }
     }
 
+    // 3b. Explicit ledger IDs mentioned in the question (canonical key `ledger:<id>`
+    //     so text + vector ledger hits fuse and reinforce in RRF).
+    let mut ledger_rank_keys: Vec<String> = Vec::new();
+    let mut ledger_map: BTreeMap<String, LedgerRecord> = BTreeMap::new();
+    for id in extract_ledger_ids(question) {
+        if let Some(rec) = store.ledger_entry(scope, &id)? {
+            if !path_in_scope(&rec.file, scope_glob) {
+                continue;
+            }
+            let key = format!("ledger:{}", rec.id);
+            if let std::collections::btree_map::Entry::Vacant(e) = ledger_map.entry(key) {
+                ledger_rank_keys.push(e.key().clone());
+                e.insert(rec);
+            }
+        }
+    }
+
     // 4. Optional vector search (fails gracefully if embed server is down/timed out).
+    //    Vector hits are mapped onto the EXACT canonical key namespace used by FTS5
+    //    lanes (`doc:<path>:<start_line>:<slug>`, `ledger:<id>`, `sym:<file>:<start_line>:<id>`)
+    //    so overlapping text + vector hits genuinely fuse and reinforce in RRF.
     let mut vector_rank_keys: Vec<String> = Vec::new();
     let mut vector_map: BTreeMap<String, VectorItem> = BTreeMap::new();
+    let worktree_root = Path::new(&scope.worktree_dir);
     if let (Some(embedder), Some(vindex)) = (embedding_provider, vector_index) {
         if !vindex.is_empty() && Instant::now() < deadline {
             match embedder.embed(&[redact_secrets_str(question)], deadline) {
                 Ok(mut vecs) => {
                     if let Some(qvec) = vecs.pop() {
                         for hit in vindex.search(&qvec, 20, scope_glob) {
-                            let key = format!("vec:{}", hit.item.id);
-                            vector_rank_keys.push(key.clone());
-                            vector_map.insert(key, hit.item);
+                            if let Some(canonical_key) = canonicalize_vector_hit(
+                                store,
+                                scope,
+                                worktree_root,
+                                scope_glob,
+                                hit.item,
+                                &mut symbol_map,
+                                &mut doc_map,
+                                &mut ledger_map,
+                                &mut vector_map,
+                            )? {
+                                vector_rank_keys.push(canonical_key);
+                            }
                         }
                     }
                 }
@@ -468,12 +499,12 @@ pub fn retrieve_hybrid(
         symbol_rank_keys,
         doc_rank_keys,
         file_rank_keys,
+        ledger_rank_keys,
         commit_rank_keys,
         vector_rank_keys,
     ];
     let fused_keys = rrf_fuse_keys(&ranked_lists, RRF_K);
 
-    let worktree_root = Path::new(&scope.worktree_dir);
     let mut candidates: Vec<FusedCandidate> = Vec::new();
     let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
     let mut seen_ledger_ids: HashSet<String> = HashSet::new();
@@ -646,6 +677,42 @@ pub fn retrieve_hybrid(
                 rrf_score,
                 retired: false,
             });
+        } else if let Some(rec) = ledger_map.get(&key) {
+            let norm_path = normalize_rel_path(&rec.file);
+            let dead = intel_verify::is_dead_ledger_record(rec);
+            if seen_ledger_ids.insert(rec.id.clone()) {
+                if dead {
+                    bundle.retired_warnings.push(format!(
+                        "ledger {} has dead/retired status {:?}",
+                        rec.id, rec.status
+                    ));
+                }
+                bundle.ledger_entries.push(rec.clone());
+            }
+            let slice_text = read_redacted_slice(store, scope, worktree_root, &norm_path, 1, 25);
+            let (end_line, snippet) = match slice_text {
+                Some(sl) => {
+                    let end = sl.end_line.max(1);
+                    let content = sl.content.clone();
+                    bundle.slices.push(sl);
+                    (end, content)
+                }
+                None => (
+                    1,
+                    redact_secrets_str(rec.body_excerpt.as_deref().unwrap_or(&rec.title)),
+                ),
+            };
+            candidates.push(FusedCandidate {
+                key,
+                path: norm_path,
+                start_line: 1,
+                end_line,
+                source_kind: "ledger".to_string(),
+                title: redact_secrets_str(&format!("{} [{}] {}", rec.id, rec.status, rec.title)),
+                snippet,
+                rrf_score,
+                retired: dead,
+            });
         } else if let Some(vitem) = vector_map.get(&key) {
             let norm_path = normalize_rel_path(&vitem.path);
             let retired = is_path_retired_by_config(config, &norm_path);
@@ -744,6 +811,139 @@ pub fn retrieve_hybrid(
     sorted_tests.sort();
     bundle.test_targets = sorted_tests;
     Ok(bundle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonicalize_vector_hit(
+    store: &dyn IndexStore,
+    scope: &WorktreeScope,
+    worktree_root: &Path,
+    scope_glob: Option<&str>,
+    mut item: VectorItem,
+    symbol_map: &mut BTreeMap<String, SymbolRecord>,
+    doc_map: &mut BTreeMap<String, DocSection>,
+    ledger_map: &mut BTreeMap<String, LedgerRecord>,
+    vector_map: &mut BTreeMap<String, VectorItem>,
+) -> Result<Option<String>, RetrievalError> {
+    if item.kind == "commit" || item.id.starts_with("commit:") {
+        return Ok(None);
+    }
+
+    // 1. `doc:<path>:<slug>` or `doc:<path>:<line>:<slug>` or legacy `doc:<id>`
+    if let Some(rest) = item.id.strip_prefix("doc:") {
+        let mut parsed_path = normalize_rel_path(&item.path);
+        let mut slug_opt: Option<&str> = None;
+
+        // Parse `doc:<path>:<line>:<slug>` vs `doc:<path>:<slug>`
+        if let Some((before_slug, slug)) = rest.rsplit_once(':') {
+            if !slug.is_empty() && !slug.chars().all(|c| c.is_ascii_digit()) {
+                slug_opt = Some(slug);
+                if let Some((p, maybe_line)) = before_slug.rsplit_once(':') {
+                    if !maybe_line.is_empty() && maybe_line.chars().all(|c| c.is_ascii_digit()) {
+                        if parsed_path.is_empty() {
+                            parsed_path = normalize_rel_path(p);
+                        }
+                        if item.start_line <= 1 {
+                            if let Ok(ln) = maybe_line.parse::<u32>() {
+                                item.start_line = ln.max(1);
+                                item.end_line = item.end_line.max(item.start_line);
+                            }
+                        }
+                    } else if parsed_path.is_empty() {
+                        parsed_path = normalize_rel_path(before_slug);
+                    }
+                } else if parsed_path.is_empty() {
+                    parsed_path = normalize_rel_path(before_slug);
+                }
+            }
+        }
+
+        if !parsed_path.is_empty() {
+            if !path_in_scope(&parsed_path, scope_glob) {
+                return Ok(None);
+            }
+            let sections = store.doc_sections(scope, &parsed_path)?;
+            let matched_sec = if let Some(slug) = slug_opt {
+                sections.into_iter().find(|s| s.slug == slug)
+            } else {
+                sections
+                    .into_iter()
+                    .find(|s| s.start_line == item.start_line)
+            };
+
+            if let Some(sec) = matched_sec {
+                let key = format!("doc:{}:{}:{}", sec.path, sec.start_line, sec.slug);
+                doc_map.entry(key.clone()).or_insert(sec);
+                return Ok(Some(key));
+            }
+
+            if let Some(slug) = slug_opt {
+                let file_exists =
+                    resolve_worktree_path(worktree_root, &parsed_path).is_some_and(|p| p.is_file());
+                if !file_exists && item.start_line <= 1 && item.end_line <= 1 {
+                    return Ok(None);
+                }
+                let start = item.start_line.max(1);
+                item.path = parsed_path.clone();
+                item.start_line = start;
+                item.end_line = item.end_line.max(start);
+                let key = format!("doc:{parsed_path}:{start}:{slug}");
+                vector_map.entry(key.clone()).or_insert(item);
+                return Ok(Some(key));
+            }
+        }
+    }
+
+    // 2. `ledger:<id>`
+    if let Some(ledger_id) = item.id.strip_prefix("ledger:") {
+        let trimmed_id = ledger_id.trim();
+        if trimmed_id.is_empty() {
+            return Ok(None);
+        }
+        if let Some(rec) = store.ledger_entry(scope, trimmed_id)? {
+            if !path_in_scope(&rec.file, scope_glob) {
+                return Ok(None);
+            }
+            let key = format!("ledger:{}", rec.id);
+            ledger_map.entry(key.clone()).or_insert(rec);
+            return Ok(Some(key));
+        }
+        let norm_path = normalize_rel_path(&item.path);
+        if norm_path.is_empty()
+            || !path_in_scope(&norm_path, scope_glob)
+            || !resolve_worktree_path(worktree_root, &norm_path).is_some_and(|p| p.is_file())
+        {
+            return Ok(None);
+        }
+        let key = format!("ledger:{trimmed_id}");
+        item.path = norm_path;
+        vector_map.entry(key.clone()).or_insert(item);
+        return Ok(Some(key));
+    }
+
+    // 3. `sym:<symbol_id>` or `sym:<file>:<line>:<symbol_id>`
+    if let Some(sym_rest) = item.id.strip_prefix("sym:") {
+        let norm_path = normalize_rel_path(&item.path);
+        if !norm_path.is_empty() && path_in_scope(&norm_path, scope_glob) {
+            let syms = store.symbols_in_file(scope, &norm_path)?;
+            if let Some(sym) = syms.into_iter().find(|s| {
+                s.id == sym_rest || format!("{}:{}:{}", s.file, s.start_line, s.id) == sym_rest
+            }) {
+                let key = format!("sym:{}:{}:{}", sym.file, sym.start_line, sym.id);
+                symbol_map.entry(key.clone()).or_insert(sym);
+                return Ok(Some(key));
+            }
+        }
+    }
+
+    // 4. Synthetic/custom VectorItem fallback (no `vec:` prefix pollution).
+    let norm_path = normalize_rel_path(&item.path);
+    if !norm_path.is_empty() && !path_in_scope(&norm_path, scope_glob) {
+        return Ok(None);
+    }
+    let key = item.id.clone();
+    vector_map.entry(key.clone()).or_insert(item);
+    Ok(Some(key))
 }
 
 /// Reads lines `[start_line, end_line]` from the live worktree (preferring `IndexStore`,
@@ -927,5 +1127,215 @@ mod tests {
         let fused = rrf_fuse_keys(&[fts, vec_hits], RRF_K);
         assert_eq!(fused[0].0, "doc2"); // rank 2 + rank 1 beats rank 1 + rank 3
         assert_eq!(fused[1].0, "doc1");
+    }
+
+    #[test]
+    fn vector_doc_and_ledger_hits_merge_with_fts_under_canonical_rrf_keys_and_real_lines() {
+        struct EmbedProviderStub;
+        impl EmbeddingProvider for EmbedProviderStub {
+            fn embed(
+                &self,
+                texts: &[String],
+                _deadline: Instant,
+            ) -> Result<Vec<Vec<f32>>, RetrievalError> {
+                Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0]).collect())
+            }
+        }
+
+        #[derive(Default)]
+        struct MiniStore {
+            docs: Vec<DocSection>,
+            ledgers: HashMap<String, LedgerRecord>,
+        }
+
+        impl IndexStore for MiniStore {
+            fn index_state(
+                &self,
+                _scope: &WorktreeScope,
+            ) -> Result<intel_proto::IndexState, StoreError> {
+                Ok(intel_proto::IndexState::ready("abc", 0))
+            }
+            fn symbols_in_file(
+                &self,
+                _scope: &WorktreeScope,
+                _path: &str,
+            ) -> Result<Vec<SymbolRecord>, StoreError> {
+                Ok(vec![])
+            }
+            fn find_symbols(
+                &self,
+                _scope: &WorktreeScope,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<SymbolRecord>, StoreError> {
+                Ok(vec![])
+            }
+            fn edges_from(
+                &self,
+                _scope: &WorktreeScope,
+                _src: &str,
+            ) -> Result<Vec<EdgeRecord>, StoreError> {
+                Ok(vec![])
+            }
+            fn edges_to(
+                &self,
+                _scope: &WorktreeScope,
+                _dst: &str,
+            ) -> Result<Vec<EdgeRecord>, StoreError> {
+                Ok(vec![])
+            }
+            fn doc_sections(
+                &self,
+                _scope: &WorktreeScope,
+                path: &str,
+            ) -> Result<Vec<DocSection>, StoreError> {
+                Ok(self
+                    .docs
+                    .iter()
+                    .filter(|d| d.path == path)
+                    .cloned()
+                    .collect())
+            }
+            fn search_docs(
+                &self,
+                _scope: &WorktreeScope,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<DocSection>, StoreError> {
+                // FTS ranks `other.md` #1 and `target.md` #2.
+                Ok(self.docs.clone())
+            }
+            fn ledger_entry(
+                &self,
+                _scope: &WorktreeScope,
+                id: &str,
+            ) -> Result<Option<LedgerRecord>, StoreError> {
+                Ok(self.ledgers.get(id).cloned())
+            }
+            fn recent_commits(
+                &self,
+                _scope: &WorktreeScope,
+                _path: Option<&str>,
+                _limit: usize,
+            ) -> Result<Vec<CommitRecord>, StoreError> {
+                Ok(vec![])
+            }
+            fn read_worktree_lines(
+                &self,
+                _scope: &WorktreeScope,
+                path: &str,
+                _start: u32,
+                _end: u32,
+            ) -> Result<SourceSlice, StoreError> {
+                Err(StoreError::NotFound(path.to_string()))
+            }
+        }
+
+        let mut store = MiniStore::default();
+        store.docs.push(DocSection {
+            path: "docs/other.md".to_string(),
+            heading: "Other Section".to_string(),
+            level: 2,
+            section_num: None,
+            slug: "other-section".to_string(),
+            start_line: 5,
+            end_line: 12,
+            token_estimate: 20,
+            weight: 100,
+            retired: false,
+            blob_sha: None,
+        });
+        store.docs.push(DocSection {
+            path: "docs/target.md".to_string(),
+            heading: "Target Architecture".to_string(),
+            level: 2,
+            section_num: None,
+            slug: "target-architecture".to_string(),
+            start_line: 42,
+            end_line: 68,
+            token_estimate: 40,
+            weight: 100,
+            retired: false,
+            blob_sha: None,
+        });
+        store.ledgers.insert(
+            "AIRA-77".to_string(),
+            LedgerRecord {
+                id: "AIRA-77".to_string(),
+                class: Some("ticket".to_string()),
+                status: "open".to_string(),
+                is_dead: false,
+                title: "Vector fusion".to_string(),
+                file: ".aira/tickets/AIRA-77.md".to_string(),
+                fields: BTreeMap::new(),
+                body_excerpt: Some("Merge RRF keys".to_string()),
+            },
+        );
+
+        // Vector index has `doc:docs/target.md:target-architecture` (with dummy 1..1 lines)
+        // ranked #1 and `ledger:AIRA-77` ranked #2.
+        let vindex = InMemoryVectorIndex::new_f16();
+        vindex.upsert_f32(
+            VectorItem {
+                id: "doc:docs/target.md:target-architecture".to_string(),
+                path: "docs/target.md".to_string(),
+                start_line: 1,
+                end_line: 1,
+                kind: "doc".to_string(),
+                preview: String::new(),
+            },
+            &[1.0, 0.0, 0.0],
+        );
+        vindex.upsert_f32(
+            VectorItem {
+                id: "ledger:AIRA-77".to_string(),
+                path: ".aira/tickets/AIRA-77.md".to_string(),
+                start_line: 1,
+                end_line: 1,
+                kind: "ledger".to_string(),
+                preview: String::new(),
+            },
+            &[0.9, 0.1, 0.0],
+        );
+
+        let scope = WorktreeScope::new("/nonexistent/.git", "/nonexistent");
+        let bundle = retrieve_hybrid(
+            &store,
+            &scope,
+            &IntelConfig::default(),
+            "target architecture AIRA-77",
+            None,
+            Some(&EmbedProviderStub),
+            Some(&vindex),
+            None,
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .expect("retrieve_hybrid");
+
+        // `docs/target.md` MUST merge (1 candidate, NOT 2 duplicates), promote to #1
+        // via reinforced RRF score (FTS rank 2 + Vector rank 1 > FTS rank 1 alone),
+        // and carry real lines 42..68 instead of dummy 1..1!
+        let target_hits: Vec<&FusedCandidate> = bundle
+            .candidates
+            .iter()
+            .filter(|c| c.path == "docs/target.md")
+            .collect();
+        assert_eq!(target_hits.len(), 1, "expected merged single candidate");
+        assert_eq!(
+            target_hits[0].key,
+            "doc:docs/target.md:42:target-architecture"
+        );
+        assert_eq!(target_hits[0].start_line, 42);
+        assert_eq!(target_hits[0].end_line, 68);
+        assert_eq!(bundle.candidates[0].path, "docs/target.md");
+
+        // `ledger:AIRA-77` ALSO merged text + vector under canonical `ledger:AIRA-77`!
+        let ledger_hits: Vec<&FusedCandidate> = bundle
+            .candidates
+            .iter()
+            .filter(|c| c.key == "ledger:AIRA-77")
+            .collect();
+        assert_eq!(ledger_hits.len(), 1);
+        assert!(ledger_hits[0].rrf_score > 1.0 / (RRF_K + 1.0));
     }
 }

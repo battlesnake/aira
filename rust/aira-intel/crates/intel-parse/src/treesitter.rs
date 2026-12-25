@@ -1,15 +1,16 @@
 //! Native `tree-sitter` extractors for Python, JavaScript, TypeScript/TSX,
 //! Rust, Go, and C.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use intel_proto::{
     edge_kind, CitationsConfig, EdgeConfidence, EdgeRecord, SymbolKind, SymbolRecord,
 };
+use serde_json::json;
 use tree_sitter::{Language, Node, Parser};
 
 use crate::citations::CitationExtractor;
-use crate::{LanguageExtractor, ParseError, ParsedFile};
+use crate::{ImportAlias, LanguageExtractor, ParseError, ParsedFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportedLanguage {
@@ -128,6 +129,8 @@ impl LanguageExtractor for TreeSitterExtractor {
             SupportedLanguage::C => ctx.walk_c(root, None),
         }
 
+        ctx.annotate_edges_with_imports();
+
         let (citations, mut citation_edges) = self.citations.extract(path, source, &ctx.symbols);
         ctx.edges.append(&mut citation_edges);
 
@@ -138,6 +141,7 @@ impl LanguageExtractor for TreeSitterExtractor {
             symbols: ctx.symbols,
             edges: ctx.edges,
             citations,
+            imports: ctx.imports,
         })
     }
 }
@@ -150,6 +154,7 @@ struct ExtractCtx<'a> {
     file_is_test: bool,
     symbols: Vec<SymbolRecord>,
     edges: Vec<EdgeRecord>,
+    imports: Vec<ImportAlias>,
     seen_ids: HashSet<String>,
 }
 
@@ -168,6 +173,7 @@ impl<'a> ExtractCtx<'a> {
             file_is_test: is_test_path(path),
             symbols: Vec::new(),
             edges: Vec::new(),
+            imports: Vec::new(),
             seen_ids: HashSet::new(),
         }
     }
@@ -244,6 +250,17 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn push_edge(&mut self, src: String, dst: String, kind: &str, line: u32) {
+        self.push_edge_with_meta(src, dst, kind, line, None);
+    }
+
+    fn push_edge_with_meta(
+        &mut self,
+        src: String,
+        dst: String,
+        kind: &str,
+        line: u32,
+        meta: Option<serde_json::Value>,
+    ) {
         if dst.is_empty() {
             return;
         }
@@ -254,8 +271,131 @@ impl<'a> ExtractCtx<'a> {
             file: self.path.to_string(),
             line,
             confidence: EdgeConfidence::Ast,
-            meta: None,
+            meta,
         });
+    }
+
+    fn push_import_binding(&mut self, alias: Option<String>, target: String, line: u32) {
+        if target.is_empty() {
+            return;
+        }
+        let clean_alias = alias
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+        let meta = clean_alias.as_ref().map(|a| json!({ "alias": a }));
+        if let Some(a) = clean_alias {
+            self.imports.push(ImportAlias {
+                alias: a,
+                target: target.clone(),
+                line,
+            });
+        }
+        self.push_edge_with_meta(
+            self.path.to_string(),
+            target,
+            edge_kind::IMPORTS,
+            line,
+            meta,
+        );
+    }
+
+    fn record_extra_alias(&mut self, alias: String, target: String, line: u32) {
+        let a = alias.trim();
+        let t = target.trim();
+        if !a.is_empty() && !t.is_empty() {
+            self.imports.push(ImportAlias {
+                alias: a.to_string(),
+                target: t.to_string(),
+                line,
+            });
+        }
+    }
+
+    fn annotate_edges_with_imports(&mut self) {
+        let mut alias_map: HashMap<&str, &str> = HashMap::new();
+        for imp in &self.imports {
+            if imp.alias != "." && imp.alias != "*" && imp.alias != "_" {
+                alias_map.insert(imp.alias.as_str(), imp.target.as_str());
+            }
+        }
+
+        for edge in &mut self.edges {
+            if edge.meta.is_some()
+                || edge.kind == edge_kind::IMPORTS
+                || edge.kind == edge_kind::COVERS
+                || edge.kind == edge_kind::VERIFIES
+            {
+                continue;
+            }
+            let clean_dst = strip_macro_and_generics(&edge.dst);
+            if clean_dst.is_empty() {
+                continue;
+            }
+
+            // 1. Rust `::`-qualified target without receiver `.` chain (e.g. `module::func` or `crate::m::func`).
+            if !clean_dst.contains('.') {
+                if let Some((qual, member)) = clean_dst.rsplit_once("::") {
+                    if !qual.is_empty() && !member.is_empty() {
+                        if let Some(&target) = alias_map.get(qual) {
+                            edge.meta = Some(json!({
+                                "import_target": target,
+                                "qualifier": qual,
+                            }));
+                            continue;
+                        }
+                        let (head, rest_mod) = match qual.split_once("::") {
+                            Some((h, r)) => (h, Some(r)),
+                            None => (qual, None),
+                        };
+                        if let Some(&base_target) = alias_map.get(head) {
+                            let combined = match rest_mod {
+                                Some(r) if !r.is_empty() => format!("{base_target}::{r}"),
+                                _ => base_target.to_string(),
+                            };
+                            edge.meta = Some(json!({
+                                "import_target": combined,
+                                "qualifier": qual,
+                            }));
+                            continue;
+                        }
+                        if matches!(head, "crate" | "super" | "self")
+                            && self.lang == SupportedLanguage::Rust
+                        {
+                            edge.meta = Some(json!({
+                                "import_target": qual,
+                                "qualifier": qual,
+                            }));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 2. Dot-qualified target (`codes.ExitForCode`, `pkg.sub.charge`, `eng.run`).
+            // Only match when the entire qualifier before the final `.` is a bound import alias
+            // (so chained value receivers like `self.svc.charge` or `pkg.Client.Send` remain unresolved).
+            if let Some((qual, member)) = clean_dst.rsplit_once('.') {
+                if !qual.is_empty() && !member.is_empty() {
+                    if let Some(&target) = alias_map.get(qual) {
+                        edge.meta = Some(json!({
+                            "import_target": target,
+                            "qualifier": qual,
+                        }));
+                    }
+                    continue;
+                }
+            }
+
+            // 3. Unqualified direct call/reference to an imported symbol (`from x import y as z` -> `z()`).
+            if !clean_dst.contains("::") && !clean_dst.contains('.') {
+                if let Some(&target) = alias_map.get(clean_dst) {
+                    edge.meta = Some(json!({
+                        "import_target": target,
+                        "imported_symbol": true,
+                    }));
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -299,16 +439,30 @@ impl<'a> ExtractCtx<'a> {
                 let (line, _) = self.line_span(node);
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    let target = match child.kind() {
-                        "dotted_name" => self.text(child).trim().to_string(),
-                        "aliased_import" => child
-                            .child_by_field_name("name")
-                            .map(|n| self.text(n).trim().to_string())
-                            .unwrap_or_default(),
-                        _ => String::new(),
-                    };
-                    if !target.is_empty() {
-                        self.push_edge(self.path.to_string(), target, edge_kind::IMPORTS, line);
+                    match child.kind() {
+                        "dotted_name" => {
+                            let target = self.text(child).trim().to_string();
+                            if !target.is_empty() {
+                                if let Some((top, _)) = target.split_once('.') {
+                                    self.record_extra_alias(top.to_string(), top.to_string(), line);
+                                }
+                                self.push_import_binding(Some(target.clone()), target, line);
+                            }
+                        }
+                        "aliased_import" => {
+                            let target = child
+                                .child_by_field_name("name")
+                                .map(|n| self.text(n).trim().to_string())
+                                .unwrap_or_default();
+                            let alias = child
+                                .child_by_field_name("alias")
+                                .map(|n| self.text(n).trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            if !target.is_empty() {
+                                self.push_import_binding(alias, target, line);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 return;
@@ -322,26 +476,53 @@ impl<'a> ExtractCtx<'a> {
                 let mut emitted = false;
                 let mut cursor = node.walk();
                 for child in node.children_by_field_name("name", &mut cursor) {
-                    let imported = match child.kind() {
-                        "dotted_name" => self.text(child).trim().to_string(),
-                        "aliased_import" => child
-                            .child_by_field_name("name")
-                            .map(|n| self.text(n).trim().to_string())
-                            .unwrap_or_default(),
-                        _ => self.text(child).trim().to_string(),
+                    let (imported, alias_opt) = match child.kind() {
+                        "dotted_name" => {
+                            let name = self.text(child).trim().to_string();
+                            let bound = name.rsplit('.').next().unwrap_or(&name).to_string();
+                            (name, Some(bound))
+                        }
+                        "aliased_import" => {
+                            let name = child
+                                .child_by_field_name("name")
+                                .map(|n| self.text(n).trim().to_string())
+                                .unwrap_or_default();
+                            let alias = child
+                                .child_by_field_name("alias")
+                                .map(|n| self.text(n).trim().to_string());
+                            (name, alias)
+                        }
+                        _ => {
+                            let name = self.text(child).trim().to_string();
+                            let bound = name.clone();
+                            (name, Some(bound))
+                        }
                     };
                     if !imported.is_empty() {
                         let dst = if module.is_empty() {
                             imported
+                        } else if module.ends_with('.') {
+                            format!("{module}{imported}")
                         } else {
                             format!("{module}.{imported}")
                         };
-                        self.push_edge(self.path.to_string(), dst, edge_kind::IMPORTS, line);
+                        self.push_import_binding(alias_opt, dst, line);
                         emitted = true;
                     }
                 }
-                if !emitted && !module.is_empty() {
-                    self.push_edge(self.path.to_string(), module, edge_kind::IMPORTS, line);
+                if !emitted {
+                    let mut wc_cursor = node.walk();
+                    let has_wildcard = node
+                        .named_children(&mut wc_cursor)
+                        .any(|c| c.kind() == "wildcard_import");
+                    if !module.is_empty() {
+                        let alias = if has_wildcard {
+                            Some("*".to_string())
+                        } else {
+                            None
+                        };
+                        self.push_import_binding(alias, module, line);
+                    }
                 }
                 return;
             }
@@ -700,6 +881,26 @@ impl<'a> ExtractCtx<'a> {
                                 self.file_is_test,
                             );
                         } else {
+                            if value_node.kind() == "call_expression" {
+                                if let Some(func) = value_node.child_by_field_name("function") {
+                                    if self.text(func).trim() == "require" {
+                                        if let Some(args) =
+                                            value_node.child_by_field_name("arguments")
+                                        {
+                                            if let Some(first_arg) = args.named_child(0) {
+                                                let req_target = strip_quotes(self.text(first_arg));
+                                                if !req_target.is_empty() {
+                                                    self.record_extra_alias(
+                                                        name.clone(),
+                                                        req_target,
+                                                        start,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             self.walk_js_ts(value_node, enclosing_class, enclosing_sym_id);
                         }
                     }
@@ -710,7 +911,21 @@ impl<'a> ExtractCtx<'a> {
                 let (line, _) = self.line_span(node);
                 if let Some(src_node) = node.child_by_field_name("source") {
                     let target = strip_quotes(self.text(src_node));
-                    self.push_edge(self.path.to_string(), target, edge_kind::IMPORTS, line);
+                    if !target.is_empty() {
+                        let aliases = self.extract_js_ts_import_aliases(node, &target);
+                        let first_alias = aliases.first().map(|(a, _)| a.clone());
+                        for (alias, resolved_target) in aliases {
+                            self.record_extra_alias(alias, resolved_target, line);
+                        }
+                        let meta = first_alias.map(|a| json!({ "alias": a }));
+                        self.push_edge_with_meta(
+                            self.path.to_string(),
+                            target,
+                            edge_kind::IMPORTS,
+                            line,
+                            meta,
+                        );
+                    }
                 }
                 return;
             }
@@ -997,6 +1212,10 @@ impl<'a> ExtractCtx<'a> {
                         let (start, end) = self.line_span(child);
                         let sig = self.first_line_signature(child, attr_prefix.as_deref());
                         let mod_is_test = is_test_here || name == "tests" || name == "test";
+                        let body_opt = child.child_by_field_name("body");
+                        if body_opt.is_none() {
+                            self.record_extra_alias(name.clone(), name.clone(), start);
+                        }
                         let sym_id = self.push_symbol(
                             name.clone(),
                             name,
@@ -1007,7 +1226,7 @@ impl<'a> ExtractCtx<'a> {
                             None,
                             mod_is_test,
                         );
-                        if let Some(body) = child.child_by_field_name("body") {
+                        if let Some(body) = body_opt {
                             self.walk_rust(body, None, Some(&sym_id), mod_is_test);
                         }
                         continue;
@@ -1016,8 +1235,16 @@ impl<'a> ExtractCtx<'a> {
                 "use_declaration" => {
                     let (line, _) = self.line_span(child);
                     if let Some(arg) = child.child_by_field_name("argument") {
-                        let target = self.text(arg).trim().to_string();
-                        self.push_edge(self.path.to_string(), target, edge_kind::IMPORTS, line);
+                        let mut bindings = Vec::new();
+                        self.collect_rust_use_bindings(arg, "", &mut bindings);
+                        if bindings.is_empty() {
+                            let target = self.text(arg).trim().to_string();
+                            self.push_edge(self.path.to_string(), target, edge_kind::IMPORTS, line);
+                        } else {
+                            for (target, alias_opt) in bindings {
+                                self.push_import_binding(alias_opt, target, line);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1171,7 +1398,16 @@ impl<'a> ExtractCtx<'a> {
                 if let Some(path_node) = node.child_by_field_name("path") {
                     let target = strip_quotes(self.text(path_node));
                     let (line, _) = self.line_span(node);
-                    self.push_edge(self.path.to_string(), target, edge_kind::IMPORTS, line);
+                    let explicit_name = node
+                        .child_by_field_name("name")
+                        .map(|n| self.text(n).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let alias = match explicit_name.as_deref() {
+                        Some("_") => None,
+                        Some(explicit) => Some(explicit.to_string()),
+                        None => default_go_package_alias(&target),
+                    };
+                    self.push_import_binding(alias, target, line);
                 }
                 return;
             }
@@ -1328,6 +1564,278 @@ impl<'a> ExtractCtx<'a> {
         for child in node.named_children(&mut cursor) {
             self.walk_c(child, enclosing_sym_id);
         }
+    }
+
+    fn extract_js_ts_import_aliases(
+        &self,
+        import_node: Node<'_>,
+        source: &str,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut cursor = import_node.walk();
+        for child in import_node.named_children(&mut cursor) {
+            if child.kind() != "import_clause" {
+                continue;
+            }
+            let mut ic = child.walk();
+            for item in child.named_children(&mut ic) {
+                match item.kind() {
+                    "identifier" => {
+                        let alias = self.text(item).trim().to_string();
+                        if !alias.is_empty() {
+                            out.push((alias, source.to_string()));
+                        }
+                    }
+                    "namespace_import" => {
+                        let mut nc = item.walk();
+                        for sub in item.named_children(&mut nc) {
+                            if sub.kind() == "identifier" {
+                                let alias = self.text(sub).trim().to_string();
+                                if !alias.is_empty() {
+                                    out.push((alias, source.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    "named_imports" => {
+                        let mut nmc = item.walk();
+                        for spec in item.named_children(&mut nmc) {
+                            if spec.kind() == "import_specifier" {
+                                let orig = spec
+                                    .child_by_field_name("name")
+                                    .map(|n| self.text(n).trim().to_string())
+                                    .unwrap_or_default();
+                                let alias = spec
+                                    .child_by_field_name("alias")
+                                    .map(|n| self.text(n).trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| orig.clone());
+                                if !orig.is_empty() && !alias.is_empty() {
+                                    out.push((alias, format!("{source}::{orig}")));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_rust_use_bindings(
+        &self,
+        node: Node<'_>,
+        prefix: &str,
+        out: &mut Vec<(String, Option<String>)>,
+    ) {
+        let join_prefix = |p: &str, seg: &str| -> String {
+            let s = seg.trim().trim_start_matches("::");
+            if p.is_empty() {
+                s.to_string()
+            } else if s.is_empty() || s == "self" {
+                p.to_string()
+            } else {
+                format!("{p}::{s}")
+            }
+        };
+
+        match node.kind() {
+            "identifier" | "crate" | "super" | "self" => {
+                let seg = self.text(node).trim();
+                if seg.is_empty() {
+                    return;
+                }
+                let full = join_prefix(prefix, seg);
+                let alias = if seg == "self" {
+                    let tail = trailing_ident_segment(prefix);
+                    (!tail.is_empty()).then(|| tail.to_string())
+                } else {
+                    Some(seg.to_string())
+                };
+                if !full.is_empty() {
+                    out.push((full, alias));
+                }
+            }
+            "scoped_identifier" => {
+                let raw = self.text(node).trim();
+                let full = join_prefix(prefix, raw);
+                let name = node
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n).trim())
+                    .unwrap_or("");
+                let alias = if name == "self" {
+                    let without_self = full.strip_suffix("::self").unwrap_or(&full);
+                    let tail = trailing_ident_segment(without_self);
+                    let cleaned = without_self.to_string();
+                    if !cleaned.is_empty() {
+                        out.push((cleaned, (!tail.is_empty()).then(|| tail.to_string())));
+                    }
+                    return;
+                } else if !name.is_empty() {
+                    Some(name.to_string())
+                } else {
+                    let tail = trailing_ident_segment(&full);
+                    (!tail.is_empty()).then(|| tail.to_string())
+                };
+                if !full.is_empty() {
+                    out.push((full, alias));
+                }
+            }
+            "use_as_clause" => {
+                let path_str = node
+                    .child_by_field_name("path")
+                    .map(|n| self.text(n).trim())
+                    .unwrap_or("");
+                let alias_str = node
+                    .child_by_field_name("alias")
+                    .map(|n| self.text(n).trim())
+                    .unwrap_or("");
+                let full = join_prefix(prefix, path_str);
+                let alias = if alias_str.is_empty() || alias_str == "_" {
+                    None
+                } else {
+                    Some(alias_str.to_string())
+                };
+                if !full.is_empty() {
+                    out.push((full, alias));
+                }
+            }
+            "use_wildcard" => {
+                let raw = self.text(node).trim();
+                let base = raw
+                    .strip_suffix("::*")
+                    .or_else(|| raw.strip_suffix('*'))
+                    .unwrap_or("");
+                let full = join_prefix(prefix, base);
+                if !full.is_empty() {
+                    out.push((full, Some("*".to_string())));
+                }
+            }
+            "scoped_use_list" => {
+                let sub_path = node
+                    .child_by_field_name("path")
+                    .map(|n| self.text(n).trim())
+                    .unwrap_or("");
+                let next_prefix = join_prefix(prefix, sub_path);
+                if let Some(list) = node.child_by_field_name("list") {
+                    self.collect_rust_use_bindings(list, &next_prefix, out);
+                }
+            }
+            "use_list" => {
+                let mut cursor = node.walk();
+                for item in node.named_children(&mut cursor) {
+                    self.collect_rust_use_bindings(item, prefix, out);
+                }
+            }
+            _ => {
+                let raw = self.text(node).trim();
+                if !raw.is_empty() {
+                    let full = join_prefix(prefix, raw);
+                    let tail = trailing_ident_segment(&full);
+                    let alias = (!tail.is_empty()).then(|| tail.to_string());
+                    out.push((full, alias));
+                }
+            }
+        }
+    }
+}
+
+/// Extracts the trailing identifier segment of an edge destination
+/// (`s.evaluateAdmitQueue` -> `evaluateAdmitQueue`, `codes.ExitForCode` -> `ExitForCode`,
+/// `mod::fn` -> `fn`, `self.svc.charge` -> `charge`).
+pub fn trailing_ident_segment(dst: &str) -> &str {
+    let mut s = strip_macro_and_generics(dst);
+    if s.is_empty() {
+        return "";
+    }
+    if let Some((_, after_file)) = s.split_once("::") {
+        if !after_file.is_empty() {
+            s = after_file;
+        }
+    }
+    let mut last_sep_end = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' | b':' | b'/' => {
+                last_sep_end = i + 1;
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                last_sep_end = i + 2;
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[last_sep_end..].trim();
+    if tail.is_empty() {
+        s
+    } else {
+        tail
+    }
+}
+
+fn strip_macro_and_generics(dst: &str) -> &str {
+    let mut s = dst.trim();
+    if s.is_empty() {
+        return "";
+    }
+    if let Some(without_bang) = s.strip_suffix('!') {
+        if !without_bang.is_empty() {
+            s = without_bang;
+        }
+    }
+    if s.ends_with('>') && !s.ends_with("->") {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut cut = None;
+        for (idx, &b) in bytes.iter().enumerate().rev() {
+            if b == b'>' {
+                if idx > 0 && bytes[idx - 1] == b'-' {
+                    break;
+                }
+                depth += 1;
+            } else if b == b'<' {
+                depth -= 1;
+                if depth == 0 {
+                    cut = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = cut {
+            let prefix = s[..pos].trim_end_matches(':').trim();
+            if !prefix.is_empty() {
+                s = prefix;
+            }
+        }
+    }
+    s
+}
+
+fn default_go_package_alias(import_path: &str) -> Option<String> {
+    let trimmed = import_path.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    let last = *segments.last()?;
+    let chosen = if segments.len() >= 2
+        && last.len() >= 2
+        && last.starts_with('v')
+        && last[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        segments[segments.len() - 2]
+    } else {
+        last
+    };
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(chosen.to_string())
     }
 }
 

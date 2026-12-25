@@ -33,9 +33,68 @@ pub fn head_sha(worktree_dir: &Path) -> Result<String, StoreError> {
     Ok(sha)
 }
 
+/// Resolves the shared base SHA for a repository by checking its default branch ref
+/// (`refs/heads/main` or `refs/heads/master`, honoring `refs/remotes/origin/HEAD` when
+/// it names an existing local head), falling back to `worktree_dir`'s `HEAD` only when
+/// neither `main` nor `master` exists (e.g. custom-branch temp test repositories).
+pub fn resolve_default_base_sha(
+    repo_common_dir: &Path,
+    worktree_dir: &Path,
+) -> Result<String, StoreError> {
+    let probe_dir = if repo_common_dir.exists() {
+        repo_common_dir
+    } else {
+        worktree_dir
+    };
+
+    if let Ok(sym_out) = run_git_dir(
+        probe_dir,
+        worktree_dir,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ) {
+        let sym = String::from_utf8_lossy(&sym_out).trim().to_string();
+        if let Some(branch) = sym.strip_prefix("refs/remotes/origin/") {
+            let local_ref = format!("refs/heads/{branch}^{{commit}}");
+            if let Ok(sha_out) = run_git_dir(
+                probe_dir,
+                worktree_dir,
+                &["rev-parse", "--verify", "--quiet", &local_ref],
+            ) {
+                let sha = String::from_utf8_lossy(&sha_out).trim().to_string();
+                if !sha.is_empty() {
+                    return Ok(sha);
+                }
+            }
+        }
+    }
+
+    for candidate in ["refs/heads/main^{commit}", "refs/heads/master^{commit}"] {
+        if let Ok(out) = run_git_dir(
+            probe_dir,
+            worktree_dir,
+            &["rev-parse", "--verify", "--quiet", candidate],
+        ) {
+            let sha = String::from_utf8_lossy(&out).trim().to_string();
+            if !sha.is_empty() {
+                return Ok(sha);
+            }
+        }
+    }
+
+    head_sha(worktree_dir)
+}
+
 /// Lists all regular tracked blobs at `HEAD` as `(path, blob_sha)`.
 pub fn list_tracked_blobs(worktree_dir: &Path) -> Result<Vec<(String, String)>, StoreError> {
-    let out = run_git(worktree_dir, &["ls-tree", "-r", "-z", "HEAD"])?;
+    list_tracked_blobs_at(worktree_dir, "HEAD")
+}
+
+/// Lists all regular tracked blobs at `rev` as `(path, blob_sha)`.
+pub fn list_tracked_blobs_at(
+    worktree_dir: &Path,
+    rev: &str,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let out = run_git(worktree_dir, &["ls-tree", "-r", "-z", rev])?;
     let mut files = Vec::new();
     for entry in out.split(|&b| b == 0) {
         if entry.is_empty() {
@@ -318,6 +377,35 @@ fn git_command(worktree_dir: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     cmd
+}
+
+fn run_git_dir(
+    git_common_dir: &Path,
+    fallback_worktree: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>, StoreError> {
+    let mut cmd = Command::new("git");
+    if git_common_dir.exists() {
+        cmd.arg("--git-dir").arg(git_common_dir);
+    } else {
+        cmd.arg("-C").arg(fallback_worktree);
+    }
+    let output = cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(StoreError::Backend(format!(
+            "git {} failed ({}): {}",
+            args.join(" "),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(output.stdout)
 }
 
 fn run_git(worktree_dir: &Path, args: &[&str]) -> Result<Vec<u8>, StoreError> {
