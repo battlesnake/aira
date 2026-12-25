@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""AIRA Intel 4-Arm Empirical Evaluation Matrix Harness (stdlib-only Python 3.12).
+"""AIRA Intel Empirical Evaluation Matrix Harness (stdlib-only Python 3.12).
 
 Runs reproducible, read-only PR-replay evaluations across 4 repos (aira, fastest-ee,
 stoner, flavour-kernel) for:
-  - Arm 0: v0.55 deterministic baseline (0 MiB VRAM)
-  - Arm 1: v0.56+ deterministic v2 (identifier/path FTS5 + BM25/OR, 0 MiB VRAM)
-  - Arm 2: v0.56+ + RTX 5080 embeddings only (~1.0-1.5 GiB VRAM)
-  - Arm 3: v0.56+ + RTX 5080 embeddings + local grounded LLM scout (~7.5-9.0 GiB VRAM)
+  - Arm 0 (`arm0`): v0.55 deterministic baseline (0 MiB VRAM)
+  - Grep  (`grep`): stateless leak-free `git grep` + `git ls-tree` reference arm at `parent_sha` (0 MiB VRAM)
+  - Arm 1 (`arm1`): deterministic identifier/path FTS5 + BM25/OR (0 MiB VRAM)
+  - Arm 2 (`arm2`): deterministic + RTX 5080 embeddings only (~1.0-1.5 GiB VRAM)
+  - Arm 3 (`arm3`): deterministic + RTX 5080 embeddings + local grounded LLM scout
 
 Never mutates target repositories or `.aira/config`; passes optional GPU endpoint
-overrides solely via `AIRA_INTEL_*` environment variables. When comparing legacy
-Arm 0 (v0.55) outputs against v0.56+ arms (Arm 1-3), automatically applies true
-non-empty-GT normalization on matching PR IDs so Test Recall and Ledger Recall
-comparisons are strictly apples-to-apples.
+overrides solely via `AIRA_INTEL_*` environment variables. Distinguishes warm daemon
+Unix-socket `fast_pool` RPC latency from `--direct` cold-fork CLI subprocess wall time
+in the GPU stutter probe so cold process forks never cause spurious stutter failures.
 """
 
 from __future__ import annotations
@@ -22,11 +22,14 @@ import concurrent.futures
 import copy
 import datetime as dt
 import json
+import math
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -38,6 +41,7 @@ DEFAULT_REPOS: dict[str, str] = {
     "flavour": "/home/mark/claude/flavour-kernel",
 }
 
+ALL_ARMS: tuple[str, ...] = ("arm0", "grep", "arm1", "arm2", "arm3")
 RESERVED_JSON_FILES = {"manifest.json", "stutter_probe.json", "comparison.json"}
 
 # Plan §5.2 Promotion Gate thresholds
@@ -48,7 +52,71 @@ ARM2_MAX_P95_MS = 300
 ARM3_MIN_POST_REPAIR = 0.85
 ARM3_MAX_P95_MS = 5000
 MAX_PEAK_VRAM_MIB = 10240
-MAX_FAST_INSPECT_P95_MS = 100
+MAX_FAST_INSPECT_DAEMON_P95_MS = 100
+MAX_DIRECT_COLD_FORK_P95_MS = 750
+
+STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "when",
+        "where",
+        "what",
+        "which",
+        "while",
+        "will",
+        "have",
+        "has",
+        "had",
+        "not",
+        "are",
+        "was",
+        "were",
+        "been",
+        "being",
+        "can",
+        "could",
+        "should",
+        "would",
+        "may",
+        "might",
+        "must",
+        "shall",
+        "use",
+        "used",
+        "using",
+        "add",
+        "added",
+        "adds",
+        "fix",
+        "fixed",
+        "fixes",
+        "feat",
+        "chore",
+        "docs",
+        "test",
+        "tests",
+        "refactor",
+        "update",
+        "updated",
+        "make",
+        "only",
+        "also",
+        "over",
+        "under",
+        "after",
+        "before",
+        "between",
+    }
+)
+
+LEDGER_ID_RE = re.compile(r"\b([A-Z]{2,}-\d+)\b")
 
 
 def expand(path: str) -> pathlib.Path:
@@ -145,13 +213,373 @@ def build_subprocess_env(args: argparse.Namespace) -> tuple[dict[str, str], dict
     return env, overrides
 
 
+# ---------------------------------------------------------------------------
+# Stateless `git grep` Reference Arm (`--arm grep`)
+# ---------------------------------------------------------------------------
+
+
+def _is_probable_test_path(path: str) -> bool:
+    lower = path.lower()
+    return (
+        "/test" in lower
+        or lower.startswith("test")
+        or lower.endswith("_test.go")
+        or lower.endswith("_test.rs")
+        or lower.endswith("_test.py")
+        or lower.endswith(".test.ts")
+        or lower.endswith(".test.js")
+        or "test_" in lower
+    )
+
+
+def _extract_grep_terms(title: str, body: str, max_terms: int = 6) -> list[str]:
+    seen: set[str] = set()
+    ranked: list[tuple[bool, bool, int, int, str]] = []
+    idx = 0
+    for in_title, segment in ((True, title), (False, body)):
+        for raw in re.split(r"[^A-Za-z0-9_-]+", segment):
+            tok = raw.strip("-_")
+            if len(tok) < 3 or tok.isdigit():
+                continue
+            low = tok.lower()
+            if low in STOP_WORDS or low in seen:
+                continue
+            seen.add(low)
+            has_camel = any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok)
+            has_id_hyphen = "-" in tok and (
+                any(c.isdigit() for c in tok) or any(c.isupper() for c in tok)
+            )
+            is_compound = ("_" in tok) or has_camel or has_id_hyphen
+            ranked.append((in_title, is_compound, len(tok), -idx, tok))
+            idx += 1
+    ranked.sort(reverse=True)
+    return [t[4] for t in ranked[:max_terms]]
+
+
+def _collect_git_pr_cases(repo: pathlib.Path, limit: int) -> list[dict[str, Any]]:
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    proc = run_cmd(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "log",
+            "HEAD",
+            "--first-parent",
+            "-m",
+            "-n",
+            str(limit),
+            "--pretty=format:===COMMIT===%n%H%n%P%n%s%n%b===FILES===",
+            "--name-only",
+        ],
+        env=git_env,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git log failed in {repo}: {proc.stderr.strip()}")
+
+    cases: list[dict[str, Any]] = []
+    for chunk in proc.stdout.split("===COMMIT===")[1:]:
+        if "===FILES===" not in chunk:
+            continue
+        header, files_part = chunk.split("===FILES===", 1)
+        lines = header.lstrip("\n").splitlines()
+        if len(lines) < 3:
+            continue
+        sha = lines[0].strip()
+        parents = lines[1].strip()
+        subject = lines[2].strip()
+        body = "\n".join(lines[3:]).strip()
+        if not sha or not subject:
+            continue
+        parent_sha = parents.split()[0] if parents.split() else sha
+
+        gt_files: list[str] = []
+        gt_tests: list[str] = []
+        seen_files: set[str] = set()
+        for raw_f in files_part.splitlines():
+            f = raw_f.strip().lstrip("./")
+            if not f or f in seen_files:
+                continue
+            seen_files.add(f)
+            gt_files.append(f)
+            if _is_probable_test_path(f):
+                gt_tests.append(f)
+        if not gt_files:
+            continue
+
+        ledger_ids = sorted(set(LEDGER_ID_RE.findall(f"{subject}\n{body}")))
+        cases.append(
+            {
+                "pr_id": sha[:12],
+                "sha": sha,
+                "parent_sha": parent_sha,
+                "title": subject,
+                "body": body,
+                "ground_truth_files": gt_files,
+                "ground_truth_tests": gt_tests,
+                "ground_truth_ledger_ids": ledger_ids,
+            }
+        )
+    return cases
+
+
+def _recall_at_k(ranked: list[str], gt: list[str]) -> dict[str, float] | None:
+    truth = {p.strip().lstrip("./") for p in gt if p.strip()}
+    if not truth:
+        return None
+
+    def r_for(k: int) -> float:
+        top = set(ranked[:k])
+        return sum(1 for item in truth if item in top) / len(truth)
+
+    return {
+        "recall_at_5": r_for(5),
+        "recall_at_10": r_for(10),
+        "recall_at_20": r_for(20),
+    }
+
+
+def run_grep_eval_for_repo(repo: pathlib.Path, limit: int) -> dict[str, Any]:
+    """Stateless leak-free `git grep` + `git ls-tree` evaluation strictly at `parent_sha`."""
+    t_repo = time.monotonic()
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    pr_cases = _collect_git_pr_cases(repo, limit)
+    case_results: list[dict[str, Any]] = []
+
+    for case in pr_cases:
+        t0 = time.monotonic()
+        parent_sha = case["parent_sha"]
+        terms = _extract_grep_terms(case["title"], case["body"], max_terms=5)
+
+        file_idf_score: dict[str, float] = {}
+        file_distinct_terms: dict[str, int] = {}
+        file_line_matches: dict[str, int] = {}
+        path_bonus: dict[str, float] = {}
+        term_file_hits: dict[str, set[str]] = {}
+
+        # 1. File-path token matching against tracked tree at `parent_sha` (IDF-weighted per term)
+        ls_proc = run_cmd(
+            ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", parent_sha],
+            env=git_env,
+            timeout=30,
+        )
+        tracked_at_parent: list[str] = (
+            [ln.strip() for ln in ls_proc.stdout.splitlines() if ln.strip()]
+            if ls_proc.returncode == 0
+            else []
+        )
+        if terms and tracked_at_parent:
+            lowered_paths = [(p, p.lower()) for p in tracked_at_parent]
+            for term in terms:
+                lt = term.lower()
+                matched_paths = [p for p, pl in lowered_paths if lt in pl]
+                if matched_paths:
+                    p_idf = 1.0 / math.log2(2.0 + len(matched_paths))
+                    for p in matched_paths:
+                        path_bonus[p] = path_bonus.get(p, 0.0) + (0.6 * p_idf)
+
+        # 2. Per-term `git grep -I -i -c -F -e <term>` against `parent_sha` (`<= 5` calls)
+        #    so distinct-term IDF coordination outranks single-term high-frequency noise.
+        prefix = f"{parent_sha}:"
+        for term in terms:
+            gproc = run_cmd(
+                ["git", "-C", str(repo), "grep", "-I", "-i", "-c", "-F", "-e", term, parent_sha],
+                env=git_env,
+                timeout=60,
+            )
+            if gproc.returncode not in (0, 1):
+                continue
+            per_term_counts: dict[str, int] = {}
+            for line in gproc.stdout.splitlines():
+                rest = line[len(prefix) :] if line.startswith(prefix) else line
+                sep = rest.rfind(":")
+                if sep <= 0:
+                    continue
+                fpath = rest[:sep].strip()
+                try:
+                    cnt = int(rest[sep + 1 :].strip())
+                except ValueError:
+                    cnt = 1
+                if fpath:
+                    per_term_counts[fpath] = per_term_counts.get(fpath, 0) + max(cnt, 1)
+            if not per_term_counts:
+                continue
+            term_idf = 1.0 / math.log2(2.0 + len(per_term_counts))
+            term_file_hits[term.upper()] = set(per_term_counts.keys())
+            for fpath, cnt in per_term_counts.items():
+                file_idf_score[fpath] = file_idf_score.get(fpath, 0.0) + term_idf
+                file_distinct_terms[fpath] = file_distinct_terms.get(fpath, 0) + 1
+                file_line_matches[fpath] = file_line_matches.get(fpath, 0) + cnt
+
+        candidate_paths = set(file_idf_score.keys()) | set(path_bonus.keys())
+        scored = sorted(
+            candidate_paths,
+            key=lambda p: (
+                -(file_idf_score.get(p, 0.0) + path_bonus.get(p, 0.0)),
+                -file_distinct_terms.get(p, 0),
+                -math.log1p(file_line_matches.get(p, 0)),
+                len(p),
+                p,
+            ),
+        )
+        ranked_files = scored[:20]
+        ranked_tests = [p for p in scored if _is_probable_test_path(p)][:20]
+        for p in ranked_files:
+            if p not in ranked_tests and len(ranked_tests) < 20:
+                ranked_tests.append(p)
+
+        # Ledger recall: ledger ID exists in tracked files at `parent_sha` and was retrieved
+        tracked_set = set(tracked_at_parent)
+        ranked_set = set(ranked_files)
+        found_ledgers: set[str] = set()
+        for lid in LEDGER_ID_RE.findall(f"{case['title']}\n{case['body']}"):
+            if any(p.endswith(f"/{lid}.md") or p == f"{lid}.md" for p in tracked_set):
+                found_ledgers.add(lid)
+            elif term_file_hits.get(lid.upper(), set()) & ranked_set:
+                found_ledgers.add(lid)
+        for p in ranked_files:
+            for lid in LEDGER_ID_RE.findall(p):
+                found_ledgers.add(lid)
+
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        file_recall = _recall_at_k(ranked_files, case["ground_truth_files"]) or {
+            "recall_at_5": 0.0,
+            "recall_at_10": 0.0,
+            "recall_at_20": 0.0,
+        }
+        test_recall = _recall_at_k(ranked_tests, case["ground_truth_tests"])
+        gt_ledgers = [x for x in case["ground_truth_ledger_ids"] if x]
+        ledger_recall = (
+            (sum(1 for x in gt_ledgers if x in found_ledgers) / len(gt_ledgers))
+            if gt_ledgers
+            else None
+        )
+        est_tokens = sum(max(1, len(p) // 4) for p in ranked_files[:10])
+
+        case_results.append(
+            {
+                "pr_id": case["pr_id"],
+                "parent_sha": parent_sha,
+                "status": "partial_facts_only",
+                "retrieved_files": ranked_files,
+                "file_recall": file_recall,
+                "test_recall": test_recall,
+                "ledger_recall": ledger_recall,
+                "first_pass_verified": False,
+                "post_repair_verified": False,
+                "retries_used": 0,
+                "latency_ms": latency_ms,
+                "output_tokens": est_tokens,
+            }
+        )
+
+    n = len(case_results)
+    test_gt_cases = [c["test_recall"] for c in case_results if c["test_recall"] is not None]
+    ledger_gt_cases = [c["ledger_recall"] for c in case_results if c["ledger_recall"] is not None]
+    latencies = [float(c["latency_ms"]) for c in case_results]
+
+    summary = {
+        "total_cases": n,
+        "test_cases_with_gt": len(test_gt_cases),
+        "ledger_cases_with_gt": len(ledger_gt_cases),
+        "file_recall": {
+            k: (sum(c["file_recall"][k] for c in case_results) / n if n else 0.0)
+            for k in ("recall_at_5", "recall_at_10", "recall_at_20")
+        },
+        "test_recall": {
+            k: (sum(r[k] for r in test_gt_cases) / len(test_gt_cases) if test_gt_cases else 0.0)
+            for k in ("recall_at_5", "recall_at_10", "recall_at_20")
+        },
+        "ledger_recall": (sum(ledger_gt_cases) / len(ledger_gt_cases)) if ledger_gt_cases else 0.0,
+        "first_pass_rate": 0.0,
+        "post_repair_pass_rate": 0.0,
+        "p50_latency_ms": int(percentile(latencies, 0.50)),
+        "p95_latency_ms": int(percentile(latencies, 0.95)),
+        "mean_output_tokens": (sum(c["output_tokens"] for c in case_results) / n) if n else 0.0,
+    }
+
+    total_elapsed_ms = int((time.monotonic() - t_repo) * 1000)
+    head_info = git_info(repo)
+    return {
+        "protocol_version": 1,
+        "request_id": "eval-grep",
+        "ok": True,
+        "status": "ok",
+        "index_state": {
+            "base_sha": head_info["head_sha"],
+            "overlay_files": 0,
+            "complete": True,
+            "status": "ready",
+        },
+        "data": {
+            "summary": summary,
+            "test_cases_with_gt": len(test_gt_cases),
+            "ledger_cases_with_gt": len(ledger_gt_cases),
+            "cases": case_results,
+            "markdown": "",
+        },
+        "truncated": False,
+        "elapsed_ms": total_elapsed_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# GPU Zero-Stutter Stress Probe (Daemon Socket RPC vs `--direct` Cold-Fork)
+# ---------------------------------------------------------------------------
+
+
+def _start_ephemeral_daemon(
+    aira_intel: str,
+    sock_path: pathlib.Path,
+    env: dict[str, str],
+) -> subprocess.Popen[str] | None:
+    daemon_env = env.copy()
+    daemon_env["AIRA_INTEL_METRICS_DISABLE"] = "1"
+    try:
+        proc = subprocess.Popen(
+            [aira_intel, "serve", "--socket", str(sock_path)],
+            env=daemon_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError:
+        return None
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return None
+        if sock_path.exists():
+            hproc = run_cmd([aira_intel, "health", "--socket", str(sock_path)], env=daemon_env, timeout=3)
+            if hproc.returncode == 0:
+                return proc
+        time.sleep(0.05)
+
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    return None
+
+
 def run_stutter_probe(
     aira_intel: str,
     repo_path: pathlib.Path,
     env: dict[str, str],
     embed_scope: str,
 ) -> dict[str, Any]:
-    """Run Plan §5.2 zero-stutter stress test: 2 concurrent scout + 1 embed + fast-path inspect."""
+    """Run Plan §5.2 zero-stutter stress test: 2 concurrent scout + 1 embed + fast-path inspect.
+
+    Spawns an ephemeral `aira-intel serve --socket <tmp>` daemon inheriting `env` so
+    `fast_pool` socket RPC latency (`RpcResponse.elapsed_ms`, gated at `< 100ms`) is
+    measured directly instead of conflating `--direct` cold process-fork + git CLI startup
+    overhead with daemon latency. Falls back to `direct_cold_fork` mode only if a local
+    Unix socket cannot be bound.
+    """
     baseline = query_nvidia_smi()
     samples: list[dict[str, Any]] = []
     stop_evt = threading.Event()
@@ -167,7 +595,15 @@ def run_stutter_probe(
     sampler_thread = threading.Thread(target=sampler, daemon=True)
     sampler_thread.start()
 
-    inspect_latencies_ms: list[float] = []
+    tmp_sock_dir = pathlib.Path(tempfile.mkdtemp(prefix="ai-stutter-"))
+    sock_path = tmp_sock_dir / "intel.sock"
+    daemon_proc = _start_ephemeral_daemon(aira_intel, sock_path, env)
+    use_daemon = daemon_proc is not None
+    probe_mode = "daemon_socket" if use_daemon else "direct_cold_fork"
+    mode_args = ["--socket", str(sock_path)] if use_daemon else ["--direct"]
+
+    inspect_rpc_latencies_ms: list[float] = []
+    inspect_cli_wall_ms: list[float] = []
     scout_errors: list[str] = []
     embed_error: str | None = None
     inspect_errors: list[str] = []
@@ -175,7 +611,7 @@ def run_stutter_probe(
     def do_scout(question: str) -> None:
         t0 = time.monotonic()
         proc = run_cmd(
-            [aira_intel, "scout", question, "--repo", str(repo_path), "--direct"],
+            [aira_intel, "scout", question, "--repo", str(repo_path), *mode_args],
             env=env,
             timeout=120,
         )
@@ -187,7 +623,7 @@ def run_stutter_probe(
         if embed_scope == "none":
             return
         proc = run_cmd(
-            [aira_intel, "embed", "--repo", str(repo_path), "--scope", embed_scope, "--direct"],
+            [aira_intel, "embed", "--repo", str(repo_path), "--scope", embed_scope, *mode_args],
             env=env,
             timeout=180,
         )
@@ -195,17 +631,31 @@ def run_stutter_probe(
             embed_error = f"rc={proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()[:200]}"
 
     def do_inspect_probes() -> None:
+        # One warm-up inspect to populate overlay cache on the daemon before timed probes.
+        run_cmd(
+            [aira_intel, "inspect", "CLAUDE.md", "--op", "outline", "--repo", str(repo_path), *mode_args],
+            env=env,
+            timeout=30,
+        )
         for _ in range(10):
             t0 = time.monotonic()
             proc = run_cmd(
-                [aira_intel, "inspect", "CLAUDE.md", "--op", "outline", "--repo", str(repo_path), "--direct"],
+                [aira_intel, "inspect", "CLAUDE.md", "--op", "outline", "--repo", str(repo_path), *mode_args],
                 env=env,
                 timeout=30,
             )
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            inspect_latencies_ms.append(elapsed_ms)
+            wall_ms = (time.monotonic() - t0) * 1000.0
+            inspect_cli_wall_ms.append(wall_ms)
             if proc.returncode != 0:
                 inspect_errors.append(f"rc={proc.returncode}")
+                inspect_rpc_latencies_ms.append(wall_ms)
+            else:
+                try:
+                    payload = json.loads(proc.stdout)
+                    rpc_ms = float(payload.get("elapsed_ms", wall_ms))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    rpc_ms = wall_ms
+                inspect_rpc_latencies_ms.append(rpc_ms)
             time.sleep(0.25)
 
     try:
@@ -221,24 +671,47 @@ def run_stutter_probe(
     finally:
         stop_evt.set()
         sampler_thread.join(timeout=3.0)
+        if daemon_proc is not None:
+            daemon_proc.terminate()
+            try:
+                daemon_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                daemon_proc.kill()
+        shutil.rmtree(tmp_sock_dir, ignore_errors=True)
 
-    peak_vram = max((s["memory_used_mib"] for s in samples), default=(baseline["memory_used_mib"] if baseline else 0))
-    inspect_p50 = percentile(inspect_latencies_ms, 0.50)
-    inspect_p95 = percentile(inspect_latencies_ms, 0.95)
+    peak_vram = max(
+        (s["memory_used_mib"] for s in samples),
+        default=(baseline["memory_used_mib"] if baseline else 0),
+    )
+    rpc_p50 = percentile(inspect_rpc_latencies_ms, 0.50)
+    rpc_p95 = percentile(inspect_rpc_latencies_ms, 0.95)
+    wall_p50 = percentile(inspect_cli_wall_ms, 0.50)
+    wall_p95 = percentile(inspect_cli_wall_ms, 0.95)
+    latency_budget_ms = (
+        MAX_FAST_INSPECT_DAEMON_P95_MS if use_daemon else MAX_DIRECT_COLD_FORK_P95_MS
+    )
+    gated_p95 = rpc_p95 if use_daemon else wall_p95
+
     passed = (
         peak_vram <= MAX_PEAK_VRAM_MIB
-        and inspect_p95 < MAX_FAST_INSPECT_P95_MS
+        and gated_p95 < latency_budget_ms
         and not scout_errors
         and not inspect_errors
         and embed_error is None
     )
     return {
         "repo": str(repo_path),
+        "probe_mode": probe_mode,
+        "latency_budget_ms": latency_budget_ms,
         "baseline_vram_mib": baseline["memory_used_mib"] if baseline else None,
         "peak_vram_mib": peak_vram,
         "samples_count": len(samples),
-        "inspect_p50_ms": round(inspect_p50, 1),
-        "inspect_p95_ms": round(inspect_p95, 1),
+        "inspect_p50_ms": round(rpc_p50, 1),
+        "inspect_p95_ms": round(rpc_p95, 1),
+        "inspect_daemon_rpc_p50_ms": round(rpc_p50, 1) if use_daemon else None,
+        "inspect_daemon_rpc_p95_ms": round(rpc_p95, 1) if use_daemon else None,
+        "inspect_cli_wall_p50_ms": round(wall_p50, 1),
+        "inspect_cli_wall_p95_ms": round(wall_p95, 1),
         "scout_errors": scout_errors,
         "embed_error": embed_error,
         "inspect_errors": inspect_errors,
@@ -256,24 +729,32 @@ def cmd_run(args: argparse.Namespace) -> int:
     env, overrides = build_subprocess_env(args)
 
     if args.dry_run:
-        print(f"[dry-run] arm={args.arm} binary={aira_intel} out_dir={out_dir} embed_scope={embed_scope}")
+        bin_label = "git-grep" if args.arm == "grep" else aira_intel
+        print(f"[dry-run] arm={args.arm} binary={bin_label} out_dir={out_dir} embed_scope={embed_scope}")
         if overrides:
             print(f"[dry-run] env_overrides={json.dumps(overrides)}")
         for name, repo_path in repos.items():
-            if embed_scope != "none":
-                print(f"  {aira_intel} embed --direct --repo {repo_path} --scope {embed_scope}")
-            print(f"  {aira_intel} eval --repo {repo_path} --limit {args.limit} > {out_dir / (name + '.json')}")
+            if args.arm == "grep":
+                print(f"  git -C {repo_path} grep -I -i -c -F ... <parent_sha> (limit={args.limit}) > {out_dir / (name + '.json')}")
+            else:
+                if embed_scope != "none":
+                    print(f"  {aira_intel} embed --direct --repo {repo_path} --scope {embed_scope}")
+                print(f"  {aira_intel} eval --repo {repo_path} --limit {args.limit} > {out_dir / (name + '.json')}")
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    ver_proc = run_cmd([aira_intel, "--version"], env=env, timeout=15)
-    version = ver_proc.stdout.strip() if ver_proc.returncode == 0 else "unknown"
+    if args.arm == "grep":
+        ver_proc = run_cmd(["git", "--version"], timeout=10)
+        version = ver_proc.stdout.strip() if ver_proc.returncode == 0 else "git-grep"
+    else:
+        ver_proc = run_cmd([aira_intel, "--version"], env=env, timeout=15)
+        version = ver_proc.stdout.strip() if ver_proc.returncode == 0 else "unknown"
     gpu_before = query_nvidia_smi()
 
     manifest: dict[str, Any] = {
         "arm": args.arm,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "aira_intel_bin": aira_intel,
+        "aira_intel_bin": "git" if args.arm == "grep" else aira_intel,
         "aira_intel_version": version,
         "limit": args.limit,
         "embed_scope": embed_scope,
@@ -285,6 +766,36 @@ def cmd_run(args: argparse.Namespace) -> int:
     any_failed = False
     for name, repo_path in repos.items():
         info: dict[str, Any] = {"path": str(repo_path), **git_info(repo_path)}
+        dest = out_dir / f"{name}.json"
+
+        if args.arm == "grep":
+            t0 = time.monotonic()
+            try:
+                payload = run_grep_eval_for_repo(repo_path, args.limit)
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                info["eval_rc"] = 0
+                info["eval_wall_ms"] = elapsed_ms
+                info["output_file"] = str(dest)
+                info["eval_ok"] = True
+                info["index_state"] = payload.get("index_state")
+                info["summary"] = payload.get("data", {}).get("summary")
+            except Exception as exc:  # noqa: BLE001
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                info["eval_rc"] = 1
+                info["eval_wall_ms"] = elapsed_ms
+                info["output_file"] = str(dest)
+                info["eval_ok"] = False
+                info["eval_error"] = str(exc)[:300]
+                any_failed = True
+            manifest["repos"][name] = info
+            print(
+                f"[grep] {name:12s} rc={info['eval_rc']} wall={elapsed_ms}ms "
+                f"ok={info.get('eval_ok')} -> {dest}",
+                file=sys.stderr,
+            )
+            continue
+
         if embed_scope != "none":
             t0 = time.monotonic()
             eproc = run_cmd(
@@ -310,7 +821,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             timeout=600,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        dest = out_dir / f"{name}.json"
         dest.write_text(proc.stdout, encoding="utf-8")
         info["eval_rc"] = proc.returncode
         info["eval_wall_ms"] = elapsed_ms
@@ -334,7 +844,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    if args.stutter_probe:
+    if args.stutter_probe and args.arm != "grep":
         probe_repo = repos.get("aira") or next(iter(repos.values()))
         probe = run_stutter_probe(aira_intel, probe_repo, env, embed_scope)
         (out_dir / "stutter_probe.json").write_text(json.dumps(probe, indent=2) + "\n", encoding="utf-8")
@@ -374,18 +884,9 @@ def _has_gt_counts(summary: dict[str, Any]) -> bool:
 
 
 def normalize_arms_gt(arms: dict[str, dict[str, Any]]) -> bool:
-    """Normalize legacy Arm 0 (v0.55) test/ledger recall to true non-empty-GT.
-
-    In v0.55, cases with empty test or ledger ground truth were scored as 1.0,
-    inflating repo summaries compared to v0.56+ (`test_cases_with_gt` /
-    `ledger_cases_with_gt` exclude empty-GT cases). When any v0.56+ reference
-    arm is present for the same repo, this function maps each PR ID's true
-    non-empty-GT mask onto legacy arms so every table is 100% apples-to-apples.
-
-    Returns True if at least one legacy repo summary was GT-normalized.
-    """
+    """Normalize legacy Arm 0 (v0.55) test/ledger recall to true non-empty-GT."""
     ref_masks: dict[str, dict[str, set[str]]] = {}
-    for arm_name in ("arm1", "arm2", "arm3", "arm0"):
+    for arm_name in ("arm1", "grep", "arm2", "arm3", "arm0"):
         arm = arms.get(arm_name)
         if not arm:
             continue
@@ -551,13 +1052,33 @@ def evaluate_gates(arms: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
             }
         )
 
+    if "grep" in arms and "arm1" in arms:
+        mg, m1 = macro_avg(arms["grep"]["repos"]), macro_avg(arms["arm1"]["repos"])
+        rel = ((m1["file_r10"] - mg["file_r10"]) / mg["file_r10"]) if mg.get("file_r10", 0) > 0 else 0.0
+        gates.append(
+            {
+                "gate": "Arm 1 vs `git grep` reference",
+                "verdict": "PASS" if m1["file_r10"] >= mg["file_r10"] else "HOLD/REVIEW",
+                "detail": f"macro File R@10 {fmt_pct(m1['file_r10'])} vs grep {fmt_pct(mg['file_r10'])} ({rel*100:+.1f}%)",
+            }
+        )
+
     if "arm1" in arms and "arm2" in arms:
         m1, m2 = macro_avg(arms["arm1"]["repos"]), macro_avg(arms["arm2"]["repos"])
         rel = ((m2["file_r10"] - m1["file_r10"]) / m1["file_r10"]) if m1.get("file_r10", 0) > 0 else 0.0
         probe = arms["arm2"].get("stutter_probe")
         probe_ok = True if probe is None else bool(probe.get("passed"))
+        probe_txt = (
+            "no stutter probe"
+            if probe is None
+            else (
+                f"stutter={'PASS' if probe_ok else 'FAIL'} "
+                f"(mode={probe.get('probe_mode', 'unknown')}, "
+                f"inspect p95={probe.get('inspect_p95_ms')}ms, "
+                f"peak {probe.get('peak_vram_mib')} MiB)"
+            )
+        )
         ok = rel >= ARM2_MIN_REL_LIFT and m2["p95_ms"] < ARM2_MAX_P95_MS and probe_ok
-        probe_txt = "no stutter probe" if probe is None else f"stutter={'PASS' if probe_ok else 'FAIL'} (peak {probe.get('peak_vram_mib')} MiB)"
         gates.append(
             {
                 "gate": "Arm 2 (5080 embeddings-only)",
@@ -583,7 +1104,7 @@ def evaluate_gates(arms: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = False) -> str:
-    arm_order = [a for a in ("arm0", "arm1", "arm2", "arm3") if a in arms]
+    arm_order = [a for a in ALL_ARMS if a in arms]
     repo_order = list(DEFAULT_REPOS.keys())
     for a in arm_order:
         for r in sorted(arms[a]["repos"].keys()):
@@ -591,7 +1112,7 @@ def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = Fa
                 repo_order.append(r)
 
     lines: list[str] = [
-        "# AIRA Intel 4-Arm Empirical Evaluation Results",
+        "# AIRA Intel Empirical Evaluation Results",
         "",
         f"Generated: `{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')}`",
     ]
@@ -618,9 +1139,13 @@ def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = Fa
         probe = arms[arm].get("stutter_probe")
         gpu_after = arms[arm].get("manifest", {}).get("gpu_after")
         vram = (
-            f"{probe['peak_vram_mib']} MiB"
-            if probe and probe.get("peak_vram_mib") is not None
-            else (f"{gpu_after['memory_used_mib']} MiB" if gpu_after else "0 MiB")
+            "0 MiB"
+            if arm in ("arm0", "grep", "arm1")
+            else (
+                f"{probe['peak_vram_mib']} MiB"
+                if probe and probe.get("peak_vram_mib") is not None
+                else (f"{gpu_after['memory_used_mib']} MiB" if gpu_after else "0 MiB")
+            )
         )
         lines.append(
             f"| `{arm}` | {fmt_pct(m['file_r5'])} / {fmt_pct(m['file_r10'])} / {fmt_pct(m['file_r20'])} "
@@ -662,13 +1187,14 @@ def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = Fa
                 f"| {s['p50_latency_ms']} / {s['p95_latency_ms']} | {s['mean_output_tokens']:.1f} |"
             )
 
-    if len(arm_order) >= 2 and "arm0" in arms:
-        lines.extend(["", "## 3. File Recall@10 & True Test Recall@10 Lift vs Arm 0", ""])
+    baseline_arm = "arm0" if "arm0" in arms else ("grep" if "grep" in arms else None)
+    if len(arm_order) >= 2 and baseline_arm is not None:
+        lines.extend([ "", f"## 3. File Recall@10 & True Test Recall@10 Lift vs `{baseline_arm}`", ""])
         header = "| Repo | " + " | ".join(f"`{a}` File R@10" for a in arm_order) + " | " + " | ".join(f"`{a}` Test R@10" for a in arm_order) + " |"
         sep = "|---|" + "|".join("---:" for _ in arm_order) + "|" + "|".join("---:" for _ in arm_order) + "|"
         lines.extend([header, sep])
         for repo in repo_order:
-            s0 = arms["arm0"]["repos"].get(repo, {}).get("summary", {})
+            s0 = arms[baseline_arm]["repos"].get(repo, {}).get("summary", {})
             base_f = s0.get("file_recall", {}).get("recall_at_10")
             tr0 = s0.get("true_test_recall") if "true_test_recall" in s0 else s0.get("test_recall")
             base_t = tr0.get("recall_at_10") if tr0 is not None else None
@@ -679,7 +1205,7 @@ def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = Fa
                     row.append("—")
                     continue
                 val = rec["summary"]["file_recall"]["recall_at_10"]
-                row.append(fmt_pct(val) if arm == "arm0" else fmt_lift(val, base_f))
+                row.append(fmt_pct(val) if arm == baseline_arm else fmt_lift(val, base_f))
             for arm in arm_order:
                 rec = arms[arm]["repos"].get(repo)
                 if not rec:
@@ -688,7 +1214,7 @@ def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = Fa
                 s = rec["summary"]
                 tr = s.get("true_test_recall") if "true_test_recall" in s else s.get("test_recall")
                 val = tr.get("recall_at_10") if tr is not None else None
-                row.append(fmt_pct(val) if arm == "arm0" else fmt_lift(val, base_t))
+                row.append(fmt_pct(val) if arm == baseline_arm else fmt_lift(val, base_t))
             lines.append("| " + " | ".join(row) + " |")
 
     gates = evaluate_gates(arms)
@@ -704,7 +1230,7 @@ def render_markdown(arms: dict[str, dict[str, Any]], *, gt_normalized: bool = Fa
 
 def cmd_compare(args: argparse.Namespace) -> int:
     arms: dict[str, dict[str, Any]] = {}
-    for arm in ("arm0", "arm1", "arm2", "arm3"):
+    for arm in ALL_ARMS:
         val = getattr(args, arm, None)
         if val:
             arm_dir = expand(val)
@@ -717,7 +1243,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 return 2
             arms[arm] = loaded
     if not arms:
-        print("compare requires at least one of --arm0/--arm1/--arm2/--arm3", file=sys.stderr)
+        print("compare requires at least one of --arm0/--grep/--arm1/--arm2/--arm3", file=sys.stderr)
         return 2
 
     gt_normalized = False if args.no_gt_normalize else normalize_arms_gt(arms)
@@ -750,11 +1276,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="AIRA Intel 4-Arm empirical evaluation harness")
+    p = argparse.ArgumentParser(description="AIRA Intel empirical evaluation harness (including stateless git grep reference arm)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     run_p = sub.add_parser("run", help="Run one evaluation arm across repos")
-    run_p.add_argument("--arm", choices=["arm0", "arm1", "arm2", "arm3"], required=True)
+    run_p.add_argument("--arm", choices=list(ALL_ARMS), required=True)
     run_p.add_argument("--out-dir", help="Directory to store per-repo raw JSON + manifest.json")
     run_p.add_argument("--limit", type=int, default=30, help="PR/commit cases per repo (default: 30)")
     run_p.add_argument("--repos", nargs="*", help="Override repos as name=/abs/path")
@@ -769,6 +1295,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     cmp_p = sub.add_parser("compare", help="Compare saved arm JSON directories and evaluate gates")
     cmp_p.add_argument("--arm0", help="Directory with Arm 0 raw JSON files")
+    cmp_p.add_argument("--grep", help="Directory with stateless git grep reference arm raw JSON files")
     cmp_p.add_argument("--arm1", help="Directory with Arm 1 raw JSON files")
     cmp_p.add_argument("--arm2", help="Directory with Arm 2 raw JSON files")
     cmp_p.add_argument("--arm3", help="Directory with Arm 3 raw JSON files")

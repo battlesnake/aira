@@ -4,16 +4,17 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use intel_parse::{
-    resolve_doc_metadata, DefaultMarkdownExtractor, DefaultScipIngester, MarkdownExtractor,
-    ParsedFile, ParserRegistry, ScipIngester,
+    resolve_doc_metadata, trailing_ident_segment, DefaultMarkdownExtractor, DefaultScipIngester,
+    MarkdownExtractor, ParsedFile, ParserRegistry, ScipIngester,
 };
 use intel_proto::{
-    escape_fts5_term, expand_fts_or_query, normalize_rel_path, redact_secrets,
+    edge_kind, escape_fts5_term, expand_fts_or_query, normalize_rel_path, redact_secrets,
     split_identifier_tokens, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, EmbedScope,
     IndexState, IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind, SymbolRecord,
     SyncData,
@@ -28,8 +29,9 @@ use crate::overlay::{
     run_edges_plugin, OverlayCache, OverlaySnapshot,
 };
 use crate::schema::{
-    compute_symbol_ident_tokens, decode_vector, encode_vector, open_and_migrate, rebuild_fts_docs,
-    rebuild_fts_files, rebuild_fts_symbols, resolve_db_path,
+    compute_edge_dst_name, compute_symbol_ident_tokens, decode_vector, encode_vector,
+    open_and_migrate, open_reader_connection, rebuild_fts_docs, rebuild_fts_files,
+    rebuild_fts_symbols, resolve_db_path,
 };
 use crate::traits::{
     EmbedChunk, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
@@ -39,8 +41,8 @@ use crate::{IndexStore, IndexWriter, RepoMapStats, StoreError, WorktreeScope};
 
 const MAX_INDEXED_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COMMIT_HISTORY_LIMIT: usize = 500;
-const EMBED_COMMIT_HISTORY_LIMIT: i64 = 200;
 const MAX_EMBED_CHUNK_BYTES: usize = 8192;
+const MAX_READER_POOL_PER_DB: usize = 4;
 pub const ENV_AIRA_INTEL_THREADS: &str = "AIRA_INTEL_THREADS";
 
 /// Resolves the bounded Rayon worker thread count used during `sync`/`index`.
@@ -146,6 +148,8 @@ struct CachedEmbeddingRow {
     kind: String,
     path: Option<String>,
     blob_sha: Option<String>,
+    model: String,
+    updated_at: i64,
     dim: usize,
     offset: usize,
     is_f16: bool,
@@ -157,20 +161,69 @@ struct EmbeddingMatrixCache {
     /// `(COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(rowid), 0))`
     /// invalidates automatically on both in-process and cross-process mutations.
     fingerprint: (i64, i64, i64),
+    latest_model: Option<String>,
     rows: Vec<CachedEmbeddingRow>,
     f16_pool: Vec<u16>,
     f32_pool: Vec<f32>,
 }
 
+/// RAII handle returning a checked-out WAL reader [`Connection`] back to its per-DB pool.
+struct PooledReaderConn {
+    conn: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Deref for PooledReaderConn {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("reader connection present")
+    }
+}
+
+impl Drop for PooledReaderConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut guard) = self.pool.lock() {
+                if guard.len() < MAX_READER_POOL_PER_DB {
+                    guard.push(conn);
+                }
+            }
+        }
+    }
+}
+
+struct ActiveSyncGuard<'a> {
+    active_syncs: &'a Mutex<HashMap<PathBuf, usize>>,
+    db_path: PathBuf,
+}
+
+impl Drop for ActiveSyncGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_syncs.lock() {
+            if let Some(cnt) = guard.get_mut(&self.db_path) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    guard.remove(&self.db_path);
+                }
+            }
+        }
+    }
+}
+
 /// Production SQLite-backed code/doc/ledger/commit/vector index with
-/// synchronous per-worktree live overlay.
+/// synchronous per-worktree live overlay, non-blocking WAL reader pools,
+/// and per-DB sync serialization.
 #[derive(Debug)]
 pub struct SqliteIndexStore {
     location: StoreLocation,
-    conns: RwLock<HashMap<PathBuf, Arc<Mutex<Connection>>>>,
+    writer_conns: RwLock<HashMap<PathBuf, Arc<Mutex<Connection>>>>,
+    initialized_dbs: RwLock<HashSet<PathBuf>>,
+    reader_pools: RwLock<HashMap<PathBuf, Arc<Mutex<Vec<Connection>>>>>,
     overlay_cache: OverlayCache,
     embedding_caches: Mutex<HashMap<PathBuf, Arc<EmbeddingMatrixCache>>>,
-    sync_lock: Mutex<()>,
+    sync_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    active_syncs: Mutex<HashMap<PathBuf, usize>>,
 }
 
 impl Default for SqliteIndexStore {
@@ -183,35 +236,61 @@ impl SqliteIndexStore {
     /// Creates a store placing per-repo SQLite DBs under `$XDG_CACHE_HOME/aira/intel/`
     /// (falling back to `$HOME/.cache/aira/intel/`).
     pub fn new() -> Self {
-        Self {
-            location: StoreLocation::CacheDir(None),
-            conns: RwLock::new(HashMap::new()),
-            overlay_cache: OverlayCache::new(),
-            embedding_caches: Mutex::new(HashMap::new()),
-            sync_lock: Mutex::new(()),
-        }
+        Self::from_location(StoreLocation::CacheDir(None))
     }
 
     /// Creates a store placing per-repo SQLite DBs under `cache_dir`.
     pub fn with_cache_dir(cache_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            location: StoreLocation::CacheDir(Some(cache_dir.into())),
-            conns: RwLock::new(HashMap::new()),
-            overlay_cache: OverlayCache::new(),
-            embedding_caches: Mutex::new(HashMap::new()),
-            sync_lock: Mutex::new(()),
-        }
+        Self::from_location(StoreLocation::CacheDir(Some(cache_dir.into())))
     }
 
     /// Creates a store backed by a single explicit SQLite DB path.
     pub fn with_db_path(db_path: impl Into<PathBuf>) -> Self {
+        Self::from_location(StoreLocation::ExplicitPath(db_path.into()))
+    }
+
+    fn from_location(location: StoreLocation) -> Self {
         Self {
-            location: StoreLocation::ExplicitPath(db_path.into()),
-            conns: RwLock::new(HashMap::new()),
+            location,
+            writer_conns: RwLock::new(HashMap::new()),
+            initialized_dbs: RwLock::new(HashSet::new()),
+            reader_pools: RwLock::new(HashMap::new()),
             overlay_cache: OverlayCache::new(),
             embedding_caches: Mutex::new(HashMap::new()),
-            sync_lock: Mutex::new(()),
+            sync_locks: Mutex::new(HashMap::new()),
+            active_syncs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn sync_lock_for_db(&self, db_path: &Path) -> Result<Arc<Mutex<()>>, StoreError> {
+        let mut guard = self
+            .sync_locks
+            .lock()
+            .map_err(|_| StoreError::Backend("sync_locks mutex poisoned".to_string()))?;
+        Ok(Arc::clone(
+            guard
+                .entry(db_path.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        ))
+    }
+
+    fn enter_active_sync(&self, db_path: &Path) -> ActiveSyncGuard<'_> {
+        if let Ok(mut guard) = self.active_syncs.lock() {
+            *guard.entry(db_path.to_path_buf()).or_insert(0) += 1;
+        }
+        ActiveSyncGuard {
+            active_syncs: &self.active_syncs,
+            db_path: db_path.to_path_buf(),
+        }
+    }
+
+    fn is_sync_active(&self, db_path: &Path) -> bool {
+        self.active_syncs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(db_path).copied())
+            .unwrap_or(0)
+            > 0
     }
 
     fn invalidate_embedding_cache(&self, db_path: &Path) {
@@ -225,8 +304,7 @@ impl SqliteIndexStore {
         scope: &WorktreeScope,
     ) -> Result<Arc<EmbeddingMatrixCache>, StoreError> {
         let db_path = self.db_path_for_scope(scope);
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let conn = self.reader_connection_for_scope(scope)?;
 
         let fingerprint: (i64, i64, i64) = conn
             .query_row(
@@ -249,11 +327,13 @@ impl SqliteIndexStore {
         let mut rows = Vec::with_capacity(row_cap);
         let mut f16_pool = Vec::new();
         let mut f32_pool = Vec::new();
+        let mut latest_ts = i64::MIN;
+        let mut latest_model: Option<String> = None;
         let lut = f16_lut();
 
         let mut stmt = conn
             .prepare(
-                "SELECT key, kind, path, blob_sha, encoding, vector_blob
+                "SELECT key, kind, path, blob_sha, model, updated_at, encoding, vector_blob
                  FROM embeddings",
             )
             .map_err(sql_err)?;
@@ -264,13 +344,20 @@ impl SqliteIndexStore {
             let row_kind: String = r.get(1).map_err(sql_err)?;
             let path: Option<String> = r.get(2).map_err(sql_err)?;
             let blob_sha: Option<String> = r.get(3).map_err(sql_err)?;
-            let enc_str = r.get_ref(4).map_err(sql_err)?.as_str().unwrap_or("f16");
+            let model: String = r.get(4).map_err(sql_err)?;
+            let updated_at: i64 = r.get(5).map_err(sql_err)?;
+            let enc_str = r.get_ref(6).map_err(sql_err)?.as_str().unwrap_or("f16");
             let blob = r
-                .get_ref(5)
+                .get_ref(7)
                 .map_err(sql_err)?
                 .as_blob()
                 .map_err(|e| StoreError::Backend(format!("embedding blob: {e}")))?;
             let encoding = VectorEncoding::from_str_lossy(enc_str);
+
+            if updated_at >= latest_ts {
+                latest_ts = updated_at;
+                latest_model = Some(model.clone());
+            }
 
             match encoding {
                 VectorEncoding::F16 => {
@@ -295,6 +382,8 @@ impl SqliteIndexStore {
                         kind: row_kind,
                         path,
                         blob_sha,
+                        model,
+                        updated_at,
                         dim,
                         offset,
                         is_f16: true,
@@ -323,6 +412,8 @@ impl SqliteIndexStore {
                         kind: row_kind,
                         path,
                         blob_sha,
+                        model,
+                        updated_at,
                         dim,
                         offset,
                         is_f16: false,
@@ -337,6 +428,7 @@ impl SqliteIndexStore {
 
         let built = Arc::new(EmbeddingMatrixCache {
             fingerprint,
+            latest_model,
             rows,
             f16_pool,
             f32_pool,
@@ -380,42 +472,52 @@ impl SqliteIndexStore {
     }
 
     /// Thread-safe `&self` variant of [`Self::sync_with_report`] serialized via
-    /// an internal sync lock, allowing a single shared `Arc<SqliteIndexStore>`
-    /// across both readers and writers so sync immediately invalidates caches.
+    /// a per-DB sync lock while readers continue serving the last complete WAL snapshot.
     pub fn sync_with_report_shared(
         &self,
         scope: &WorktreeScope,
         force: bool,
     ) -> Result<(IndexState, SyncData), StoreError> {
-        let _sync_guard = self
-            .sync_lock
+        let db_path = self.db_path_for_scope(scope);
+        let db_lock = self.sync_lock_for_db(&db_path)?;
+        let _sync_guard = db_lock
             .lock()
-            .map_err(|_| StoreError::Backend("sync lock poisoned".to_string()))?;
-        let wt = Path::new(&scope.worktree_dir);
-        if !wt.exists() {
-            return Err(StoreError::NotFound(format!(
-                "worktree_dir does not exist: {}",
-                scope.worktree_dir
-            )));
-        }
+            .map_err(|_| StoreError::Backend("per-db sync lock poisoned".to_string()))?;
+        let _active_guard = self.enter_active_sync(&db_path);
 
-        let conn_arc = self.connection_for_scope(scope)?;
-        let prev_base_sha = {
+        let conn_arc = self.writer_connection_for_scope(scope)?;
+        let (prev_base_sha, has_ready_base) = {
             let conn = lock_conn(&conn_arc)?;
-            let prev = read_meta(&conn, "base_sha")?;
-            write_meta_status(
-                &conn,
-                prev.as_deref(),
-                IndexStatus::Building,
-                false,
-                &scope.repo_common_dir,
-            )?;
-            prev
+            let prev_state = read_base_index_state(&conn)?;
+            let ready = prev_state.status == IndexStatus::Ready
+                && prev_state.complete
+                && prev_state.base_sha.is_some();
+            // NEVER overwrite an existing ready index with `status='building'`!
+            // Only mark `building` when no prior complete base snapshot exists.
+            if !ready {
+                write_meta_status(
+                    &conn,
+                    prev_state.base_sha.as_deref(),
+                    IndexStatus::Building,
+                    false,
+                    &scope.repo_common_dir,
+                )?;
+            }
+            (prev_state.base_sha, ready)
         };
 
-        let build_result = self.run_base_sync(&conn_arc, scope, force);
+        let wt = Path::new(&scope.worktree_dir);
+        let build_result = if !wt.exists() {
+            Err(StoreError::NotFound(format!(
+                "worktree_dir does not exist: {}",
+                scope.worktree_dir
+            )))
+        } else {
+            self.run_base_sync(&conn_arc, scope, force)
+        };
+
         match build_result {
-            Ok((base_sha, report)) => {
+            Ok((base_sha, report, non_fatal_sync_warning)) => {
                 self.overlay_cache.clear_worktree(&scope.worktree_dir);
                 clear_thread_local_overlay_scope();
                 let (cfg, _) = try_load_aira_config(wt)?;
@@ -426,17 +528,25 @@ impl SqliteIndexStore {
                         .unwrap_or_default(),
                 );
                 let overlay_files = count_overlay_files(scope, &base_sha, &excludes).unwrap_or(0);
-                Ok((IndexState::ready(base_sha, overlay_files), report))
+                let mut ready_state = IndexState::ready(base_sha, overlay_files);
+                ready_state.last_sync_error = non_fatal_sync_warning;
+                Ok((ready_state, report))
             }
             Err(err) => {
+                let err_msg = err.to_string();
                 if let Ok(conn) = lock_conn(&conn_arc) {
-                    let _ = write_meta_status(
-                        &conn,
-                        prev_base_sha.as_deref(),
-                        IndexStatus::Error,
-                        false,
-                        &scope.repo_common_dir,
-                    );
+                    // Preserve any existing ready index intact; only set status='error'
+                    // if no prior complete base snapshot existed.
+                    if !has_ready_base {
+                        let _ = write_meta_status(
+                            &conn,
+                            prev_base_sha.as_deref(),
+                            IndexStatus::Error,
+                            false,
+                            &scope.repo_common_dir,
+                        );
+                    }
+                    let _ = write_meta_last_sync_error(&conn, Some(&err_msg));
                 }
                 Err(err)
             }
@@ -448,18 +558,21 @@ impl SqliteIndexStore {
         conn_arc: &Arc<Mutex<Connection>>,
         scope: &WorktreeScope,
         force: bool,
-    ) -> Result<(String, SyncData), StoreError> {
+    ) -> Result<(String, SyncData, Option<String>), StoreError> {
         let wt = Path::new(&scope.worktree_dir);
+        let common_dir = Path::new(&scope.repo_common_dir);
         let (cfg, _) = try_load_aira_config(wt)?;
         let intel_cfg = cfg.intel.clone().unwrap_or_default();
         let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
         let registry = ParserRegistry::from_config(&intel_cfg)?;
 
-        let head_sha = git::head_sha(wt)?;
-        let tracked = git::list_tracked_blobs(wt)?;
+        // Pin shared base sync strictly to the repo's default branch ref
+        // (`refs/heads/main` or `refs/heads/master`, falling back to `HEAD` when neither exists).
+        let base_sha = git::resolve_default_base_sha(common_dir, wt)?;
+        let tracked = git::list_tracked_blobs_at(wt, &base_sha)?;
 
         let existing_files: HashMap<String, String> = {
-            let conn = lock_conn(conn_arc)?;
+            let conn = self.reader_connection_for_scope(scope)?;
             load_existing_file_blobs(&conn)?
         };
 
@@ -593,8 +706,16 @@ impl SqliteIndexStore {
             Err(_) => parse_all(),
         };
 
-        let commits = git::recent_commits(wt, None, DEFAULT_COMMIT_HISTORY_LIMIT)?;
+        let commits = git::recent_commits(wt, Some(&base_sha), DEFAULT_COMMIT_HISTORY_LIMIT)?;
         let now_ts = unix_now();
+
+        // Run configured `intel.plugins.edges` BEFORE opening the SQLite write transaction
+        // so subprocess execution never holds a SQLite write lock.
+        let plugin_outcome: Option<Result<Vec<EdgeRecord>, String>> =
+            intel_cfg.plugins.edges.as_ref().map(|argv| {
+                let plugin_wt = resolve_base_checkout_dir(common_dir, wt, &base_sha);
+                run_edges_plugin(argv, plugin_wt, &[], PluginMode::Full)
+            });
 
         // Commit everything atomically inside one SQLite transaction.
         let mut conn = lock_conn(conn_arc)?;
@@ -752,19 +873,30 @@ impl SqliteIndexStore {
             .map_err(sql_err)?;
         }
 
-        // Run configured `intel.plugins.edges` in full mode so incoming & outgoing
-        // domain edges (e.g. mesh_calls, contract_binds) are persisted in SQLite
-        // and visible to `inspect`, `impact`, and `intel-verify`.
-        if let Some(ref argv) = intel_cfg.plugins.edges {
-            let plugin_edges = run_edges_plugin(argv, wt, &[], PluginMode::Full);
-            tx.execute("DELETE FROM edges WHERE confidence = 'plugin'", [])
-                .map_err(sql_err)?;
-            for edge in &plugin_edges {
-                let mut normalized = edge.clone();
-                normalized.file = normalize_rel_path(&edge.file);
-                normalized.confidence = EdgeConfidence::Plugin;
-                insert_edge_row(&tx, &normalized)?;
-                edges_indexed += 1;
+        // Persist `intel.plugins.edges` results. If the plugin failed, preserve all
+        // previously stored `confidence = 'plugin'` edges and record the failure in
+        // `meta.last_sync_error` instead of wiping domain edges.
+        let mut non_fatal_warning: Option<String> = None;
+        match plugin_outcome {
+            Some(Ok(plugin_edges)) => {
+                tx.execute("DELETE FROM edges WHERE confidence = 'plugin'", [])
+                    .map_err(sql_err)?;
+                for edge in &plugin_edges {
+                    let mut normalized = edge.clone();
+                    normalized.file = normalize_rel_path(&edge.file);
+                    normalized.confidence = EdgeConfidence::Plugin;
+                    insert_edge_row(&tx, &normalized)?;
+                    edges_indexed += 1;
+                }
+            }
+            Some(Err(plugin_err)) => {
+                non_fatal_warning = Some(format!(
+                    "edges plugin failed (preserved prior plugin edges): {plugin_err}"
+                ));
+            }
+            None => {
+                tx.execute("DELETE FROM edges WHERE confidence = 'plugin'", [])
+                    .map_err(sql_err)?;
             }
         }
 
@@ -773,60 +905,115 @@ impl SqliteIndexStore {
             let _ = invalidate_cache_by_blobs_in_tx(&tx, &invalidated_blobs)?;
         }
 
-        // Mark index ready atomically.
+        // Mark index ready atomically and update/clear `last_sync_error`.
         write_meta_status(
             &tx,
-            Some(&head_sha),
+            Some(&base_sha),
             IndexStatus::Ready,
             true,
             &scope.repo_common_dir,
         )?;
+        write_meta_last_sync_error(&tx, non_fatal_warning.as_deref())?;
         tx.commit()
             .map_err(|e| StoreError::Backend(format!("commit sync tx: {e}")))?;
 
         let report = SyncData {
-            base_sha: Some(head_sha.clone()),
+            base_sha: Some(base_sha.clone()),
             files_indexed: parsed_items.len(),
             files_skipped,
             symbols_indexed,
             edges_indexed,
         };
-        Ok((head_sha, report))
+        Ok((base_sha, report, non_fatal_warning))
     }
 
-    fn connection_for_scope(
+    fn writer_connection_for_scope(
         &self,
         scope: &WorktreeScope,
     ) -> Result<Arc<Mutex<Connection>>, StoreError> {
         let path = self.db_path_for_scope(scope);
-        if let Ok(map) = self.conns.read() {
+        if let Ok(map) = self.writer_conns.read() {
             if let Some(conn) = map.get(&path) {
                 return Ok(Arc::clone(conn));
             }
         }
         let conn = open_and_migrate(&path)?;
+        if let Ok(mut init) = self.initialized_dbs.write() {
+            init.insert(path.clone());
+        }
         let arc = Arc::new(Mutex::new(conn));
-        if let Ok(mut map) = self.conns.write() {
+        if let Ok(mut map) = self.writer_conns.write() {
             let entry = map.entry(path).or_insert_with(|| Arc::clone(&arc));
             return Ok(Arc::clone(entry));
         }
         Ok(arc)
     }
 
-    /// Reads base index readiness state and fails closed with `StoreError::IndexNotReady`
-    /// unless the base index is `Ready` and `complete`.
+    fn reader_connection_for_scope(
+        &self,
+        scope: &WorktreeScope,
+    ) -> Result<PooledReaderConn, StoreError> {
+        let path = self.db_path_for_scope(scope);
+        let already_init = self
+            .initialized_dbs
+            .read()
+            .map(|s| s.contains(&path))
+            .unwrap_or(false);
+        if !already_init {
+            // Run schema initialization/migration once before opening query_only readers.
+            let _ = self.writer_connection_for_scope(scope)?;
+        }
+
+        let pool_arc = {
+            if let Ok(map) = self.reader_pools.read() {
+                if let Some(pool) = map.get(&path) {
+                    Some(Arc::clone(pool))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let pool_arc = match pool_arc {
+            Some(p) => p,
+            None => {
+                let fresh = Arc::new(Mutex::new(Vec::new()));
+                if let Ok(mut map) = self.reader_pools.write() {
+                    Arc::clone(
+                        map.entry(path.clone())
+                            .or_insert_with(|| Arc::clone(&fresh)),
+                    )
+                } else {
+                    fresh
+                }
+            }
+        };
+
+        let reused = pool_arc.lock().ok().and_then(|mut g| g.pop());
+        let conn = match reused {
+            Some(c) => c,
+            None => open_reader_connection(&path)?,
+        };
+        Ok(PooledReaderConn {
+            conn: Some(conn),
+            pool: pool_arc,
+        })
+    }
+
+    /// Reads base index readiness state via a non-blocking WAL reader connection and fails
+    /// closed with `StoreError::IndexNotReady` unless the base index is `Ready` and `complete`.
     fn require_ready_base(
         &self,
         scope: &WorktreeScope,
-    ) -> Result<(Arc<Mutex<Connection>>, String), StoreError> {
+    ) -> Result<(PooledReaderConn, String), StoreError> {
         let path = self.db_path_for_scope(scope);
         if !path.exists() {
             return Err(StoreError::IndexNotReady(
                 "base index missing (run sync first)".to_string(),
             ));
         }
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let conn = self.reader_connection_for_scope(scope)?;
         let state = read_base_index_state(&conn)?;
         if state.status != IndexStatus::Ready || !state.complete {
             return Err(StoreError::IndexNotReady(format!(
@@ -837,8 +1024,7 @@ impl SqliteIndexStore {
         let base_sha = state
             .base_sha
             .ok_or_else(|| StoreError::IndexNotReady("base index missing base_sha".to_string()))?;
-        drop(conn);
-        Ok((conn_arc, base_sha))
+        Ok((conn, base_sha))
     }
 
     fn load_overlay_for_query(
@@ -913,14 +1099,15 @@ impl SqliteIndexStore {
         scope: &WorktreeScope,
         scip_path: &Path,
     ) -> Result<usize, StoreError> {
-        let _sync_guard = self
-            .sync_lock
+        let db_path = self.db_path_for_scope(scope);
+        let db_lock = self.sync_lock_for_db(&db_path)?;
+        let _sync_guard = db_lock
             .lock()
-            .map_err(|_| StoreError::Backend("sync lock poisoned".to_string()))?;
+            .map_err(|_| StoreError::Backend("per-db sync lock poisoned".to_string()))?;
         let bytes = fs::read(scip_path)?;
         let batch = DefaultScipIngester.ingest_scip(&bytes)?;
 
-        let conn_arc = self.connection_for_scope(scope)?;
+        let conn_arc = self.writer_connection_for_scope(scope)?;
         let mut conn = lock_conn(&conn_arc)?;
         let tx = conn
             .transaction()
@@ -959,6 +1146,7 @@ impl SqliteIndexStore {
                 .meta
                 .as_ref()
                 .and_then(|v| serde_json::to_string(v).ok());
+            let new_dst_name = compute_edge_dst_name(&edge.dst, meta_json.as_deref());
 
             let dst_candidates = expand_edge_dst_targets(&edge.dst);
             let mut upgraded_id: Option<i64> = None;
@@ -968,7 +1156,7 @@ impl SqliteIndexStore {
                         "SELECT id FROM edges
                          WHERE file = ?1 AND line = ?2 AND src = ?3 AND kind = ?4
                            AND confidence != 'scip'
-                           AND (dst = ?5 OR dst LIKE '%.' || ?5 OR dst LIKE '%::' || ?5)
+                           AND (dst = ?5 OR dst_name = ?5 OR dst LIKE '%.' || ?5 OR dst LIKE '%::' || ?5)
                          LIMIT 1",
                         params![edge.file, edge.line, edge.src, edge.kind, cand],
                         |row| row.get::<_, i64>(0),
@@ -983,8 +1171,8 @@ impl SqliteIndexStore {
 
             if let Some(id) = upgraded_id {
                 tx.execute(
-                    "UPDATE edges SET dst = ?1, confidence = 'scip', meta_json = ?2 WHERE id = ?3",
-                    params![edge.dst, meta_json, id],
+                    "UPDATE edges SET dst = ?1, dst_name = ?2, confidence = 'scip', meta_json = ?3 WHERE id = ?4",
+                    params![edge.dst, new_dst_name, meta_json, id],
                 )
                 .map_err(sql_err)?;
                 ingested += 1;
@@ -1014,8 +1202,9 @@ impl SqliteIndexStore {
     }
 
     /// Lists redacted chunks eligible for incremental vector embedding under `embed_scope`.
-    /// - `EmbedScope::Docs`: non-retired `doc_sections` (`doc:<id>`), `ledger_entries`
-    ///   (`ledger:<id>`), and recent `commits` (`commit:<sha>`, limit 200).
+    /// - `EmbedScope::Docs`: non-retired `doc_sections` (`doc:<path>:<slug>`, excluding
+    ///   paths already in `ledger_entries`) and `ledger_entries` (`ledger:<id>`).
+    ///   Commits are intentionally never embedded so PR file-lists cannot leak answers.
     /// - `EmbedScope::Code`: top-level `symbols` (`sym:<symbol_id>`).
     /// - `EmbedScope::All`: both `Docs` and `Code`.
     pub fn list_embeddable_chunks(
@@ -1023,30 +1212,29 @@ impl SqliteIndexStore {
         scope: &WorktreeScope,
         embed_scope: EmbedScope,
     ) -> Result<Vec<EmbedChunk>, StoreError> {
-        let (conn_arc, _base_sha) = self.require_ready_base(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let (conn, _base_sha) = self.require_ready_base(scope)?;
         let mut chunks = Vec::new();
 
         let include_docs = matches!(embed_scope, EmbedScope::Docs | EmbedScope::All);
         let include_code = matches!(embed_scope, EmbedScope::Code | EmbedScope::All);
 
         if include_docs {
-            // 1. Non-retired doc_sections (skip paths already represented in ledger_entries
-            //    so ledger files such as `docs/ledger/*.md` are never double-embedded).
+            // 1. Non-retired doc_sections keyed by stable `doc:<path>:<slug>` (skip paths
+            //    already represented in ledger_entries so ledger files are never double-embedded).
             {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT d.id, d.path, d.heading, COALESCE(d.blob_sha, ''), d.body_text
+                        "SELECT d.path, d.slug, d.heading, COALESCE(d.blob_sha, ''), d.body_text
                          FROM doc_sections d
                          WHERE d.retired = 0
                            AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.file = d.path)
-                         ORDER BY d.id ASC",
+                         ORDER BY d.path ASC, d.start_line ASC, d.id ASC",
                     )
                     .map_err(sql_err)?;
                 let rows = stmt
                     .query_map([], |r| {
                         Ok((
-                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
@@ -1055,12 +1243,12 @@ impl SqliteIndexStore {
                     })
                     .map_err(sql_err)?;
                 for row in rows {
-                    let (id, path, heading, blob_sha, body_text) = row.map_err(sql_err)?;
+                    let (path, slug, heading, blob_sha, body_text) = row.map_err(sql_err)?;
                     let raw = format!("{path} — {heading}\n{body_text}");
                     let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
                     if !text.is_empty() {
                         chunks.push(EmbedChunk {
-                            item_id: format!("doc:{id}"),
+                            item_id: format!("doc:{path}:{slug}"),
                             kind: "doc".to_string(),
                             path,
                             blob_sha,
@@ -1110,59 +1298,10 @@ impl SqliteIndexStore {
                     }
                 }
             }
-
-            // 3. Recent commits (limit 200)
-            {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT sha, short_sha, subject, files_json, ledger_ids_json
-                         FROM commits
-                         ORDER BY timestamp DESC
-                         LIMIT ?1",
-                    )
-                    .map_err(sql_err)?;
-                let rows = stmt
-                    .query_map(params![EMBED_COMMIT_HISTORY_LIMIT], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                        ))
-                    })
-                    .map_err(sql_err)?;
-                for row in rows {
-                    let (sha, short_sha, subject, files_json, ledger_json) =
-                        row.map_err(sql_err)?;
-                    let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
-                    let ledgers: Vec<String> =
-                        serde_json::from_str(&ledger_json).unwrap_or_default();
-                    let mut raw = format!("{short_sha} {subject}");
-                    if !files.is_empty() {
-                        raw.push_str("\nfiles: ");
-                        raw.push_str(&files.join(", "));
-                    }
-                    if !ledgers.is_empty() {
-                        raw.push_str("\nledgers: ");
-                        raw.push_str(&ledgers.join(", "));
-                    }
-                    let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
-                    if !text.is_empty() {
-                        chunks.push(EmbedChunk {
-                            item_id: format!("commit:{sha}"),
-                            kind: "commit".to_string(),
-                            path: files.first().cloned().unwrap_or_default(),
-                            blob_sha: sha,
-                            text,
-                        });
-                    }
-                }
-            }
         }
 
         if include_code {
-            // 4. Top-level symbols
+            // 3. Top-level symbols
             let mut stmt = conn
                 .prepare(
                     "SELECT id, qualified_name, file, COALESCE(signature, ''), COALESCE(blob_sha, '')
@@ -1211,8 +1350,7 @@ impl SqliteIndexStore {
         scope: &WorktreeScope,
         model: &str,
     ) -> Result<HashMap<String, String>, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let conn = self.reader_connection_for_scope(scope)?;
         let mut stmt = conn
             .prepare("SELECT key, COALESCE(blob_sha, '') FROM embeddings WHERE model = ?1")
             .map_err(sql_err)?;
@@ -1237,7 +1375,7 @@ impl SqliteIndexStore {
         model: &str,
         keep_ids: &HashSet<String>,
     ) -> Result<usize, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
+        let conn_arc = self.writer_connection_for_scope(scope)?;
         let mut conn = lock_conn(&conn_arc)?;
         let tx = conn.transaction().map_err(sql_err)?;
         let stale_keys: Vec<String> = {
@@ -1279,8 +1417,7 @@ impl SqliteIndexStore {
         if !path.exists() {
             return Ok(0);
         }
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let conn = self.reader_connection_for_scope(scope)?;
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
             .map_err(sql_err)?;
@@ -1321,10 +1458,13 @@ impl IndexStore for SqliteIndexStore {
         if !path.exists() {
             return Ok(IndexState::missing());
         }
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let conn = self.reader_connection_for_scope(scope)?;
         let mut state = read_base_index_state(&conn)?;
         drop(conn);
+
+        if state.status == IndexStatus::Building || self.is_sync_active(&path) {
+            state.syncing = true;
+        }
 
         if state.status == IndexStatus::Ready && state.complete {
             if let Some(ref base_sha) = state.base_sha {
@@ -1367,7 +1507,7 @@ impl IndexStore for SqliteIndexStore {
         path: &str,
     ) -> Result<Vec<SymbolRecord>, StoreError> {
         let norm = normalize_rel_path(path);
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
 
         if overlay.deleted_paths.contains(&norm) {
@@ -1381,7 +1521,6 @@ impl IndexStore for SqliteIndexStore {
                 .unwrap_or_default());
         }
 
-        let conn = lock_conn(&conn_arc)?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha
@@ -1406,9 +1545,8 @@ impl IndexStore for SqliteIndexStore {
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-        let conn = lock_conn(&conn_arc)?;
 
         let q_lower = trimmed.to_ascii_lowercase();
         let fts_terms = build_symbol_fts_terms(trimmed);
@@ -1519,10 +1657,9 @@ impl IndexStore for SqliteIndexStore {
     }
 
     fn edges_from(&self, scope: &WorktreeScope, src: &str) -> Result<Vec<EdgeRecord>, StoreError> {
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
         let mut out: Vec<EdgeRecord> = {
-            let conn = lock_conn(&conn_arc)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT src, dst, kind, file, line, confidence, meta_json
@@ -1535,20 +1672,25 @@ impl IndexStore for SqliteIndexStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sql_err)?;
             rows.into_iter()
-                .filter(|e| !overlay.shadows_path(&e.file))
+                .filter(|e| keep_base_edge_with_overlay(e, &overlay))
+                .map(strip_internal_parser_edge_meta)
                 .collect()
         };
+        drop(conn);
 
         for pf in overlay.code_files.values() {
             for e in &pf.edges {
                 if e.src == src {
-                    out.push(e.clone());
+                    out.push(strip_internal_parser_edge_meta(e.clone()));
                 }
             }
         }
         for e in &overlay.plugin_edges {
             if e.src == src {
-                out.push(e.clone());
+                let mut pe = e.clone();
+                pe.file = normalize_rel_path(&pe.file);
+                pe.confidence = EdgeConfidence::Plugin;
+                out.push(pe);
             }
         }
 
@@ -1557,15 +1699,160 @@ impl IndexStore for SqliteIndexStore {
     }
 
     fn edges_to(&self, scope: &WorktreeScope, dst: &str) -> Result<Vec<EdgeRecord>, StoreError> {
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let trimmed = dst.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-        let conn = lock_conn(&conn_arc)?;
 
-        // Match exact dst, and if dst is a symbol ID (`file::qual`), also match AST edges
-        // targeting the qualified name or final method/function identifier.
-        let targets = expand_edge_dst_targets(dst);
+        // File-only targets (e.g. `internal/daemon/queue.go`) match exact `dst` only.
+        if is_file_path_only_target(trimmed) {
+            let norm_file = normalize_rel_path(trimmed);
+            let mut out = Vec::new();
+            for cand in [trimmed, norm_file.as_str()] {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT src, dst, kind, file, line, confidence, meta_json
+                         FROM edges WHERE dst = ?1",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(params![cand], row_to_edge)
+                    .map_err(sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sql_err)?;
+                for e in rows {
+                    if keep_base_edge_with_overlay(&e, &overlay) {
+                        out.push(strip_internal_parser_edge_meta(e));
+                    }
+                }
+            }
+            drop(conn);
+            for pf in overlay.code_files.values() {
+                for e in &pf.edges {
+                    if e.dst == trimmed || e.dst == norm_file {
+                        out.push(strip_internal_parser_edge_meta(e.clone()));
+                    }
+                }
+            }
+            for e in &overlay.plugin_edges {
+                if e.dst == trimmed || e.dst == norm_file {
+                    let mut pe = e.clone();
+                    pe.file = normalize_rel_path(&pe.file);
+                    pe.confidence = EdgeConfidence::Plugin;
+                    out.push(pe);
+                }
+            }
+            dedup_and_sort_edges(&mut out);
+            return Ok(out);
+        }
+
+        // Decompose `dst` into optional target file, qualified symbol name, exact targets,
+        // and trailing short identifier (`dst_name`).
+        let (explicit_target_file, target_qual) = match trimmed.split_once("::") {
+            Some((left, right)) if is_file_path_only_target(left) && !right.is_empty() => {
+                (Some(normalize_rel_path(left)), right)
+            }
+            _ => (None, trimmed),
+        };
+        let short_name = trailing_ident_segment(target_qual);
+
+        let mut exact_targets = vec![trimmed.to_string()];
+        if target_qual != trimmed && !exact_targets.iter().any(|x| x == target_qual) {
+            exact_targets.push(target_qual.to_string());
+        }
+
+        // Load symbol definitions sharing `short_name` across base SQLite + live overlay
+        // so import-qualified callers (`codes.ExitForCode`, `module::func`, `bill.invoice`)
+        // can be resolved accurately to `EdgeConfidence::Ast` while receiver/unresolved
+        // trailing-name callers (`s.evaluateAdmitQueue`, `self.svc.charge`) get `EdgeConfidence::Name`.
+        let mut all_same_name_defs: Vec<TargetSymDef> = Vec::new();
+        if !short_name.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT file, qualified_name, parent_symbol
+                     FROM symbols WHERE name = ?1",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![short_name], |r| {
+                    Ok(TargetSymDef {
+                        file: r.get(0)?,
+                        qualified_name: r.get(1)?,
+                        parent_symbol: r.get(2)?,
+                    })
+                })
+                .map_err(sql_err)?;
+            for def in rows.flatten() {
+                if !overlay.shadows_path(&def.file) {
+                    all_same_name_defs.push(def);
+                }
+            }
+            for (path, pf) in &overlay.code_files {
+                if overlay.deleted_paths.contains(path) {
+                    continue;
+                }
+                for sym in &pf.symbols {
+                    if sym.name == short_name {
+                        all_same_name_defs.push(TargetSymDef {
+                            file: sym.file.clone(),
+                            qualified_name: sym.qualified_name.clone(),
+                            parent_symbol: sym.parent_symbol.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let target_defs: Vec<TargetSymDef> = all_same_name_defs
+            .iter()
+            .filter(|d| {
+                if let Some(ref tf) = explicit_target_file {
+                    if d.file != *tf {
+                        return false;
+                    }
+                }
+                if target_qual != short_name && explicit_target_file.is_some() {
+                    return d.qualified_name == target_qual;
+                }
+                if target_qual != short_name {
+                    return d.qualified_name == target_qual
+                        || import_target_matches_def(
+                            target_qual,
+                            true,
+                            "",
+                            d,
+                            short_name,
+                            &all_same_name_defs,
+                        );
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        let effective_target_defs: &[TargetSymDef] = if !target_defs.is_empty() {
+            &target_defs
+        } else {
+            &all_same_name_defs
+        };
+        let distinct_def_units = count_distinct_def_units(effective_target_defs);
+        let ambiguous_unqualified_query = explicit_target_file.is_none() && distinct_def_units > 1;
+        let match_ctx = EdgeMatchContext {
+            query_dst: trimmed,
+            explicit_target_file: explicit_target_file.as_deref(),
+            target_qual,
+            short_name,
+            target_defs: &target_defs,
+            effective_target_defs,
+            all_same_name_defs: &all_same_name_defs,
+            ambiguous_unqualified_query,
+        };
+
         let mut out = Vec::new();
-        for target in &targets {
+
+        // 1. Exact `dst` matches (tagged `Ast` when file/import-verified, or `Scip`/`Plugin`).
+        for target in &exact_targets {
             let mut stmt = conn
                 .prepare(
                     "SELECT src, dst, kind, file, line, confidence, meta_json
@@ -1577,24 +1864,73 @@ impl IndexStore for SqliteIndexStore {
                 .map_err(sql_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sql_err)?;
-            for e in rows {
-                if !overlay.shadows_path(&e.file) {
-                    out.push(e);
+            for mut e in rows {
+                if keep_base_edge_with_overlay(&e, &overlay) {
+                    if let Some(conf) = classify_exact_edge_match(&e, &match_ctx) {
+                        e.confidence = conf;
+                        out.push(strip_internal_parser_edge_meta(e));
+                    }
+                }
+            }
+        }
+
+        // 2. Indexed `dst_name = short_name` matches across base SQLite.
+        if !short_name.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT src, dst, kind, file, line, confidence, meta_json
+                     FROM edges WHERE dst_name = ?1",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![short_name], row_to_edge)
+                .map_err(sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql_err)?;
+            for mut e in rows {
+                if !keep_base_edge_with_overlay(&e, &overlay) {
+                    continue;
+                }
+                if exact_targets.contains(&e.dst) {
+                    continue;
+                }
+                if let Some(conf) = classify_dst_name_edge_match(&e, &match_ctx) {
+                    e.confidence = conf;
+                    out.push(strip_internal_parser_edge_meta(e));
                 }
             }
         }
         drop(conn);
 
+        // 3. Live worktree overlay code edges (exact `dst` + `dst_name` matching).
         for pf in overlay.code_files.values() {
-            for e in &pf.edges {
-                if targets.contains(&e.dst) {
-                    out.push(e.clone());
+            for raw_e in &pf.edges {
+                if exact_targets.contains(&raw_e.dst) {
+                    let mut e = raw_e.clone();
+                    if let Some(conf) = classify_exact_edge_match(&e, &match_ctx) {
+                        e.confidence = conf;
+                        out.push(strip_internal_parser_edge_meta(e));
+                    }
+                } else if !short_name.is_empty() && edge_record_dst_name(raw_e) == short_name {
+                    let mut e = raw_e.clone();
+                    if let Some(conf) = classify_dst_name_edge_match(&e, &match_ctx) {
+                        e.confidence = conf;
+                        out.push(strip_internal_parser_edge_meta(e));
+                    }
                 }
             }
         }
-        for e in &overlay.plugin_edges {
-            if targets.contains(&e.dst) || e.dst == dst {
-                out.push(e.clone());
+
+        // 4. Live worktree overlay plugin edges.
+        for raw_e in &overlay.plugin_edges {
+            if exact_targets.contains(&raw_e.dst)
+                || raw_e.dst == trimmed
+                || (!short_name.is_empty() && edge_record_dst_name(raw_e) == short_name)
+            {
+                let mut pe = raw_e.clone();
+                pe.file = normalize_rel_path(&pe.file);
+                pe.confidence = EdgeConfidence::Plugin;
+                out.push(pe);
             }
         }
 
@@ -1608,7 +1944,7 @@ impl IndexStore for SqliteIndexStore {
         path: &str,
     ) -> Result<Vec<DocSection>, StoreError> {
         let norm = normalize_rel_path(path);
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
 
         if overlay.deleted_paths.contains(&norm) {
@@ -1618,7 +1954,6 @@ impl IndexStore for SqliteIndexStore {
             return Ok(overlay.doc_files.get(&norm).cloned().unwrap_or_default());
         }
 
-        let conn = lock_conn(&conn_arc)?;
         let mut stmt = conn
             .prepare(
                 "SELECT path, heading, level, section_num, slug, start_line, end_line, token_estimate, weight, retired, blob_sha
@@ -1643,9 +1978,8 @@ impl IndexStore for SqliteIndexStore {
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-        let conn = lock_conn(&conn_arc)?;
 
         let fts_terms = expand_fts_or_query(trimmed);
         let unquoted_terms = unquote_fts_terms(&fts_terms);
@@ -1748,14 +2082,13 @@ impl IndexStore for SqliteIndexStore {
         scope: &WorktreeScope,
         id: &str,
     ) -> Result<Option<LedgerRecord>, StoreError> {
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
 
         if let Some(rec) = overlay.ledger_entries.get(id) {
             return Ok(Some(rec.clone()));
         }
 
-        let conn = lock_conn(&conn_arc)?;
         let rec: Option<LedgerRecord> = conn
             .query_row(
                 "SELECT id, class, status, is_dead, title, file, fields_json, body_excerpt
@@ -1781,7 +2114,7 @@ impl IndexStore for SqliteIndexStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let norm_path = path.map(normalize_rel_path);
 
         let mut results: Vec<CommitRecord> = Vec::new();
@@ -1808,7 +2141,6 @@ impl IndexStore for SqliteIndexStore {
 
         if results.len() < limit {
             let remaining = (limit - results.len()) as i64;
-            let conn = lock_conn(&conn_arc)?;
             if let Some(ref p) = norm_path {
                 let mut stmt = conn
                     .prepare(
@@ -1900,9 +2232,8 @@ impl IndexStore for SqliteIndexStore {
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-        let conn = lock_conn(&conn_arc)?;
 
         let q_lower = trimmed.to_ascii_lowercase();
         let fts_terms = build_symbol_fts_terms(trimmed);
@@ -1982,9 +2313,8 @@ impl IndexStore for SqliteIndexStore {
     }
 
     fn repo_map_stats(&self, scope: &WorktreeScope) -> Result<RepoMapStats, StoreError> {
-        let (conn_arc, base_sha) = self.require_ready_base(scope)?;
+        let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
-        let conn = lock_conn(&conn_arc)?;
 
         // 1. Files & language breakdown (applying overlay shadows/additions).
         let mut file_langs: HashMap<String, String> = HashMap::new();
@@ -2129,77 +2459,67 @@ impl IndexStore for SqliteIndexStore {
             doc_section_counts,
         })
     }
+
+    fn count_same_name_definitions(
+        &self,
+        scope: &WorktreeScope,
+        short_name: &str,
+    ) -> Result<usize, StoreError> {
+        let name = trailing_ident_segment(short_name.trim());
+        if name.is_empty() {
+            return Ok(0);
+        }
+        let (conn, base_sha) = self.require_ready_base(scope)?;
+        let overlay = self.load_overlay_for_query(scope, &base_sha)?;
+
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT id, file FROM symbols WHERE name = ?1")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![name], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(sql_err)?;
+            for row in rows {
+                let (id, file) = row.map_err(sql_err)?;
+                if !overlay.shadows_path(&file) {
+                    seen_ids.insert(id);
+                }
+            }
+        }
+        drop(conn);
+
+        for (path, pf) in &overlay.code_files {
+            if overlay.deleted_paths.contains(path) {
+                continue;
+            }
+            for sym in &pf.symbols {
+                if sym.name == name {
+                    seen_ids.insert(sym.id.clone());
+                }
+            }
+        }
+
+        Ok(seen_ids.len())
+    }
 }
 
-impl EmbeddingStore for SqliteIndexStore {
-    fn upsert_embedding(
-        &self,
-        scope: &WorktreeScope,
-        record: &EmbeddingRecord,
-    ) -> Result<(), StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
-        let blob = encode_vector(&record.vector, record.encoding);
-        conn.execute(
-            "INSERT OR REPLACE INTO embeddings
-             (key, kind, path, blob_sha, model, dim, encoding, vector_blob, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                record.key,
-                record.kind,
-                record.path,
-                record.blob_sha,
-                record.model,
-                record.vector.len() as i64,
-                record.encoding.as_str(),
-                blob,
-                unix_now()
-            ],
-        )
-        .map_err(sql_err)?;
-        drop(conn);
-        let db_path = self.db_path_for_scope(scope);
-        self.invalidate_embedding_cache(&db_path);
-        Ok(())
-    }
-
-    fn get_embedding(
-        &self,
-        scope: &WorktreeScope,
-        key: &str,
-    ) -> Result<Option<EmbeddingRecord>, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
-        let row = conn
-            .query_row(
-                "SELECT key, kind, path, blob_sha, model, encoding, vector_blob
-                 FROM embeddings WHERE key = ?1",
-                params![key],
-                |r| {
-                    let enc_str: String = r.get(5)?;
-                    let blob: Vec<u8> = r.get(6)?;
-                    let encoding = VectorEncoding::from_str_lossy(&enc_str);
-                    Ok(EmbeddingRecord {
-                        key: r.get(0)?,
-                        kind: r.get(1)?,
-                        path: r.get(2)?,
-                        blob_sha: r.get(3)?,
-                        model: r.get(4)?,
-                        encoding,
-                        vector: decode_vector(&blob, encoding),
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql_err)?;
-        Ok(row)
-    }
-
-    fn search_embeddings(
+impl SqliteIndexStore {
+    /// Model-filtered, metadata-enriched cosine vector search.
+    ///
+    /// Joins stable `item_id` keys (`doc:<path>:<slug>`, `ledger:<id>`, `sym:<id>`)
+    /// back to `doc_sections` / `ledger_entries` / `symbols` + live worktree overlay
+    /// so returned hits carry real `start_line..end_line`, heading/title, snippet,
+    /// and canonical RRF fusion keys, while excluding rows deleted/superseded in the
+    /// live worktree overlay or belonging to another embedding model.
+    pub fn search_embeddings_with_model(
         &self,
         scope: &WorktreeScope,
         query_vec: &[f32],
         kind: Option<&str>,
+        model_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<EmbeddingMatch>, StoreError> {
         if query_vec.is_empty() || limit == 0 {
@@ -2209,6 +2529,12 @@ impl EmbeddingStore for SqliteIndexStore {
         if cache.rows.is_empty() {
             return Ok(Vec::new());
         }
+
+        let explicit_model = model_filter.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_active_model: Option<String> = match explicit_model {
+            Some(m) => Some(m.to_string()),
+            None => self.resolve_active_embed_model(scope, &cache),
+        };
 
         let dim = query_vec.len();
         let mut q_norm_sq = 0.0f64;
@@ -2229,8 +2555,17 @@ impl EmbeddingStore for SqliteIndexStore {
             if row.dim != dim {
                 continue;
             }
+            // Never return legacy commit file-list embeddings (`commit:<sha>`).
+            if row.kind == "commit" || row.key.starts_with("commit:") {
+                continue;
+            }
             if let Some(k) = kind {
                 if row.kind != k {
+                    continue;
+                }
+            }
+            if let Some(ref target_model) = resolved_active_model {
+                if row.model != *target_model {
                     continue;
                 }
             }
@@ -2269,21 +2604,162 @@ impl EmbeddingStore for SqliteIndexStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| cache.rows[*ia].key.cmp(&cache.rows[*ib].key))
         });
-        scored_indices.truncate(limit);
 
-        Ok(scored_indices
-            .into_iter()
-            .map(|(score, idx)| {
-                let row = &cache.rows[idx];
-                EmbeddingMatch {
-                    key: row.key.clone(),
-                    kind: row.kind.clone(),
-                    path: row.path.clone(),
-                    blob_sha: row.blob_sha.clone(),
-                    score,
+        let conn = self.reader_connection_for_scope(scope)?;
+        let base_state = read_base_index_state(&conn).unwrap_or_default();
+        let overlay = if base_state.status == IndexStatus::Ready
+            && base_state.complete
+            && Path::new(&scope.worktree_dir).exists()
+        {
+            base_state
+                .base_sha
+                .as_deref()
+                .and_then(|sha| self.load_overlay_for_query(scope, sha).ok())
+        } else {
+            None
+        };
+
+        let mut results = Vec::with_capacity(limit.min(scored_indices.len()));
+        for (score, idx) in scored_indices {
+            if results.len() >= limit {
+                break;
+            }
+            let row = &cache.rows[idx];
+            if let Some(hit) = enrich_embedding_hit(&conn, overlay.as_deref(), row, score)? {
+                results.push(hit);
+            }
+        }
+        Ok(results)
+    }
+
+    fn resolve_active_embed_model(
+        &self,
+        scope: &WorktreeScope,
+        cache: &EmbeddingMatrixCache,
+    ) -> Option<String> {
+        let env_val = std::env::var(intel_proto::ENV_AIRA_INTEL_EMBED_MODEL).ok();
+        let _ = cache.rows.first().map(|r| r.updated_at);
+        resolve_embed_model_from_sources(
+            env_val.as_deref(),
+            Path::new(&scope.worktree_dir),
+            cache.latest_model.as_deref(),
+        )
+    }
+}
+
+fn resolve_embed_model_from_sources(
+    env_override: Option<&str>,
+    worktree_dir: &Path,
+    latest_cached_model: Option<&str>,
+) -> Option<String> {
+    if let Some(trimmed) = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    {
+        return Some(trimmed.to_string());
+    }
+    if worktree_dir.exists() {
+        let cfg_path = worktree_dir.join(".aira").join("config");
+        if let Ok(bytes) = fs::read(&cfg_path) {
+            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(cfg_model) = raw
+                    .get("intel")
+                    .and_then(|i| i.get("gpu"))
+                    .and_then(|g| g.get("embed_model"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                {
+                    return Some(cfg_model.to_string());
                 }
-            })
-            .collect())
+            }
+        }
+    }
+    latest_cached_model.map(ToString::to_string)
+}
+
+impl EmbeddingStore for SqliteIndexStore {
+    fn upsert_embedding(
+        &self,
+        scope: &WorktreeScope,
+        record: &EmbeddingRecord,
+    ) -> Result<(), StoreError> {
+        let conn_arc = self.writer_connection_for_scope(scope)?;
+        let conn = lock_conn(&conn_arc)?;
+        let blob = encode_vector(&record.vector, record.encoding);
+        conn.execute(
+            "INSERT OR REPLACE INTO embeddings
+             (key, kind, path, blob_sha, model, dim, encoding, vector_blob, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                record.key,
+                record.kind,
+                record.path,
+                record.blob_sha,
+                record.model,
+                record.vector.len() as i64,
+                record.encoding.as_str(),
+                blob,
+                unix_now()
+            ],
+        )
+        .map_err(sql_err)?;
+        drop(conn);
+        let db_path = self.db_path_for_scope(scope);
+        self.invalidate_embedding_cache(&db_path);
+        Ok(())
+    }
+
+    fn get_embedding(
+        &self,
+        scope: &WorktreeScope,
+        key: &str,
+    ) -> Result<Option<EmbeddingRecord>, StoreError> {
+        let conn = self.reader_connection_for_scope(scope)?;
+        let row = conn
+            .query_row(
+                "SELECT key, kind, path, blob_sha, model, encoding, vector_blob
+                 FROM embeddings WHERE key = ?1",
+                params![key],
+                |r| {
+                    let enc_str: String = r.get(5)?;
+                    let blob: Vec<u8> = r.get(6)?;
+                    let encoding = VectorEncoding::from_str_lossy(&enc_str);
+                    Ok(EmbeddingRecord {
+                        key: r.get(0)?,
+                        kind: r.get(1)?,
+                        path: r.get(2)?,
+                        blob_sha: r.get(3)?,
+                        model: r.get(4)?,
+                        encoding,
+                        vector: decode_vector(&blob, encoding),
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(row)
+    }
+
+    fn search_embeddings(
+        &self,
+        scope: &WorktreeScope,
+        query_vec: &[f32],
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EmbeddingMatch>, StoreError> {
+        self.search_embeddings_with_model(scope, query_vec, kind, None, limit)
+    }
+
+    fn search_embeddings_for_model(
+        &self,
+        scope: &WorktreeScope,
+        query_vec: &[f32],
+        kind: Option<&str>,
+        model_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EmbeddingMatch>, StoreError> {
+        self.search_embeddings_with_model(scope, query_vec, kind, model_filter, limit)
     }
 
     fn delete_embeddings_for_path(
@@ -2291,7 +2767,7 @@ impl EmbeddingStore for SqliteIndexStore {
         scope: &WorktreeScope,
         path: &str,
     ) -> Result<usize, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
+        let conn_arc = self.writer_connection_for_scope(scope)?;
         let conn = lock_conn(&conn_arc)?;
         let n = conn
             .execute("DELETE FROM embeddings WHERE path = ?1", params![path])
@@ -2311,8 +2787,7 @@ impl VerifiedCacheStore for SqliteIndexStore {
         scope: &WorktreeScope,
         key: &str,
     ) -> Result<Option<VerifiedCacheEntry>, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
-        let conn = lock_conn(&conn_arc)?;
+        let conn = self.reader_connection_for_scope(scope)?;
         let row = conn
             .query_row(
                 "SELECT key, cited_blobs_json, brief_json, created_at
@@ -2340,7 +2815,7 @@ impl VerifiedCacheStore for SqliteIndexStore {
         scope: &WorktreeScope,
         entry: &VerifiedCacheEntry,
     ) -> Result<(), StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
+        let conn_arc = self.writer_connection_for_scope(scope)?;
         let conn = lock_conn(&conn_arc)?;
         let cited_json =
             serde_json::to_string(&entry.cited_blobs).unwrap_or_else(|_| "{}".to_string());
@@ -2366,7 +2841,7 @@ impl VerifiedCacheStore for SqliteIndexStore {
         scope: &WorktreeScope,
         blob_sha: &str,
     ) -> Result<usize, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
+        let conn_arc = self.writer_connection_for_scope(scope)?;
         let mut conn = lock_conn(&conn_arc)?;
         let tx = conn.transaction().map_err(sql_err)?;
         let n = invalidate_cache_by_blob_in_tx(&tx, blob_sha)?;
@@ -2379,7 +2854,7 @@ impl VerifiedCacheStore for SqliteIndexStore {
         scope: &WorktreeScope,
         path: &str,
     ) -> Result<usize, StoreError> {
-        let conn_arc = self.connection_for_scope(scope)?;
+        let conn_arc = self.writer_connection_for_scope(scope)?;
         let mut conn = lock_conn(&conn_arc)?;
         let tx = conn.transaction().map_err(sql_err)?;
         let keys_to_delete: Vec<String> = {
@@ -2481,10 +2956,28 @@ fn write_meta_status(
     Ok(())
 }
 
+fn write_meta_last_sync_error(conn: &Connection, err_msg: Option<&str>) -> Result<(), StoreError> {
+    match err_msg.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(msg) => {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_error', ?1)",
+                params![msg],
+            )
+            .map_err(sql_err)?;
+        }
+        None => {
+            conn.execute("DELETE FROM meta WHERE key = 'last_sync_error'", [])
+                .map_err(sql_err)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_base_index_state(conn: &Connection) -> Result<IndexState, StoreError> {
     let status_str = read_meta(conn, "status")?;
     let complete = read_meta(conn, "complete")?.as_deref() == Some("1");
     let base_sha = read_meta(conn, "base_sha")?;
+    let last_sync_error = read_meta(conn, "last_sync_error")?.filter(|s| !s.trim().is_empty());
 
     let status = match status_str.as_deref() {
         Some("ready") => IndexStatus::Ready,
@@ -2498,7 +2991,8 @@ fn read_base_index_state(conn: &Connection) -> Result<IndexState, StoreError> {
         overlay_files: 0,
         complete: status == IndexStatus::Ready && complete,
         status,
-        ..Default::default()
+        syncing: status == IndexStatus::Building,
+        last_sync_error,
     })
 }
 
@@ -2538,7 +3032,7 @@ fn purge_paths_without_fts(
         .prepare("DELETE FROM symbols WHERE file = ?1")
         .map_err(sql_err)?;
     let mut del_edges = tx
-        .prepare("DELETE FROM edges WHERE file = ?1")
+        .prepare("DELETE FROM edges WHERE file = ?1 AND confidence != 'plugin'")
         .map_err(sql_err)?;
     let mut del_docs = tx
         .prepare("DELETE FROM doc_sections WHERE path = ?1")
@@ -2673,12 +3167,14 @@ fn insert_edge_row(tx: &Connection, edge: &EdgeRecord) -> Result<(), StoreError>
         .meta
         .as_ref()
         .and_then(|v| serde_json::to_string(v).ok());
+    let dst_name = compute_edge_dst_name(&edge.dst, meta_json.as_deref());
     tx.execute(
-        "INSERT INTO edges (src, dst, kind, file, line, confidence, meta_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO edges (src, dst, dst_name, kind, file, line, confidence, meta_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             edge.src,
             edge.dst,
+            dst_name,
             edge.kind,
             edge.file,
             edge.line,
@@ -3084,6 +3580,947 @@ fn dedup_and_sort_edges(edges: &mut Vec<EdgeRecord>) {
     });
 }
 
+#[derive(Debug, Clone)]
+struct TargetSymDef {
+    file: String,
+    qualified_name: String,
+    parent_symbol: Option<String>,
+}
+
+fn resolve_base_checkout_dir<'a>(
+    common_dir: &'a Path,
+    fallback_wt: &'a Path,
+    base_sha: &str,
+) -> &'a Path {
+    if common_dir.file_name().and_then(|s| s.to_str()) == Some(".git") {
+        if let Some(parent) = common_dir.parent() {
+            if parent.is_dir() && git::head_sha(parent).ok().as_deref() == Some(base_sha) {
+                return parent;
+            }
+        }
+    }
+    fallback_wt
+}
+
+fn keep_base_edge_with_overlay(e: &EdgeRecord, overlay: &OverlaySnapshot) -> bool {
+    if overlay.deleted_paths.contains(&e.file) {
+        return false;
+    }
+    if e.confidence == EdgeConfidence::Plugin && overlay.plugin_error.is_some() {
+        return true;
+    }
+    !overlay.shadows_path(&e.file)
+}
+
+fn strip_internal_parser_edge_meta(mut e: EdgeRecord) -> EdgeRecord {
+    if matches!(e.confidence, EdgeConfidence::Ast | EdgeConfidence::Name) {
+        let only_internal = e
+            .meta
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|obj| {
+                !obj.is_empty()
+                    && obj.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "import_target" | "qualifier" | "imported_symbol" | "alias"
+                        )
+                    })
+            });
+        if only_internal {
+            e.meta = None;
+        }
+    }
+    e
+}
+
+fn is_file_path_only_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("::") {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KNOWN_EXTS: &[&str] = &[
+        ".py",
+        ".pyi",
+        ".rs",
+        ".go",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".md",
+        ".markdown",
+        ".toml",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".sh",
+        ".txt",
+    ];
+    KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn edge_record_dst_name(e: &EdgeRecord) -> String {
+    if let Some(ref meta) = e.meta {
+        if meta.get("imported_symbol").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(imp) = meta.get("import_target").and_then(|v| v.as_str()) {
+                let seg = trailing_ident_segment(imp);
+                if !seg.is_empty() {
+                    return seg.to_string();
+                }
+            }
+        }
+    }
+    trailing_ident_segment(&e.dst).to_string()
+}
+
+fn extract_import_resolution(e: &EdgeRecord) -> Option<(String, bool)> {
+    if e.kind == edge_kind::IMPORTS && !is_file_path_only_target(&e.dst) {
+        return Some((e.dst.clone(), true));
+    }
+    if let Some(ref meta) = e.meta {
+        if let Some(imp) = meta.get("import_target").and_then(|v| v.as_str()) {
+            if !imp.is_empty() {
+                let imported_sym = meta
+                    .get("imported_symbol")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                return Some((imp.to_string(), imported_sym));
+            }
+        }
+    }
+    if !e.dst.contains('.') {
+        if let Some((qual, _)) = e.dst.rsplit_once("::") {
+            if qual.starts_with("crate::")
+                || qual == "crate"
+                || qual.starts_with("super::")
+                || qual == "super"
+                || qual.starts_with("self::")
+                || qual == "self"
+            {
+                return Some((qual.to_string(), false));
+            }
+        }
+    }
+    None
+}
+
+fn parent_dir_str(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+struct EdgeMatchContext<'a> {
+    query_dst: &'a str,
+    explicit_target_file: Option<&'a str>,
+    target_qual: &'a str,
+    short_name: &'a str,
+    target_defs: &'a [TargetSymDef],
+    effective_target_defs: &'a [TargetSymDef],
+    all_same_name_defs: &'a [TargetSymDef],
+    ambiguous_unqualified_query: bool,
+}
+
+fn def_unit_key(d: &TargetSymDef) -> (&'static str, &str, &str) {
+    if d.file.ends_with(".go") {
+        ("go", parent_dir_str(&d.file), d.qualified_name.as_str())
+    } else {
+        ("file", d.file.as_str(), d.qualified_name.as_str())
+    }
+}
+
+fn count_distinct_def_units(defs: &[TargetSymDef]) -> usize {
+    defs.iter().map(def_unit_key).collect::<HashSet<_>>().len()
+}
+
+fn classify_import_resolved_edge(
+    e: &EdgeRecord,
+    imp_target: &str,
+    imported_sym: bool,
+    ctx: &EdgeMatchContext<'_>,
+) -> Option<EdgeConfidence> {
+    if !ctx.effective_target_defs.is_empty() {
+        let matching_units: HashSet<(&'static str, &str, &str)> = ctx
+            .effective_target_defs
+            .iter()
+            .filter(|d| {
+                import_target_matches_def(
+                    imp_target,
+                    imported_sym,
+                    &e.file,
+                    d,
+                    ctx.short_name,
+                    ctx.all_same_name_defs,
+                )
+            })
+            .map(def_unit_key)
+            .collect();
+        if !matching_units.is_empty() {
+            if ctx.ambiguous_unqualified_query {
+                // Un-file-qualified queries covering multiple distinct definitions (`"New"`,
+                // `"Server.Close"`) must NOT upgrade to `Ast` unless `target_qual` carried a
+                // package/module qualifier (`"pkgB.New"`) that uniquely resolves to 1 unit.
+                if ctx.target_defs.is_empty()
+                    && ctx.target_qual != ctx.short_name
+                    && import_target_matches_qual(imp_target, ctx.target_qual, ctx.short_name)
+                    && matching_units.len() == 1
+                {
+                    return Some(EdgeConfidence::Ast);
+                }
+                return Some(EdgeConfidence::Name);
+            }
+            return Some(EdgeConfidence::Ast);
+        }
+        if ctx.all_same_name_defs.iter().any(|d| {
+            import_target_matches_def(
+                imp_target,
+                imported_sym,
+                &e.file,
+                d,
+                ctx.short_name,
+                ctx.all_same_name_defs,
+            )
+        }) {
+            return None;
+        }
+        return Some(EdgeConfidence::Name);
+    }
+
+    if ctx.target_qual != ctx.short_name
+        && import_target_matches_qual(imp_target, ctx.target_qual, ctx.short_name)
+    {
+        return Some(EdgeConfidence::Ast);
+    }
+    Some(EdgeConfidence::Name)
+}
+
+fn classify_exact_edge_match(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> Option<EdgeConfidence> {
+    if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
+        return Some(e.confidence);
+    }
+    // Literal `file::symbol` edge destinations explicitly name the target file.
+    if ctx.explicit_target_file.is_some() && e.dst == ctx.query_dst {
+        return Some(EdgeConfidence::Ast);
+    }
+    if let Some((imp_target, imported_sym)) = extract_import_resolution(e) {
+        return classify_import_resolved_edge(e, &imp_target, imported_sym, ctx);
+    }
+    // Non-symbol edge targets (e.g. ledger citation `VR-207`) have zero symbol definitions.
+    if ctx.effective_target_defs.is_empty() {
+        return if e.dst == ctx.query_dst {
+            Some(EdgeConfidence::Ast)
+        } else {
+            Some(EdgeConfidence::Name)
+        };
+    }
+    if ctx.ambiguous_unqualified_query {
+        return Some(EdgeConfidence::Name);
+    }
+
+    // `distinct_def_units == 1`: verify same-file or same-Go-package direct resolution.
+    if ctx.effective_target_defs.iter().any(|d| {
+        d.file == e.file
+            && (e.dst == d.qualified_name || (e.dst == ctx.short_name && d.parent_symbol.is_none()))
+    }) {
+        return Some(EdgeConfidence::Ast);
+    }
+    if ctx.effective_target_defs.iter().any(|d| d.file == e.file) {
+        return Some(EdgeConfidence::Name);
+    }
+
+    if e.file.ends_with(".go")
+        && ctx
+            .effective_target_defs
+            .iter()
+            .any(|d| d.file.ends_with(".go"))
+    {
+        let caller_pkg = parent_dir_str(&e.file);
+        if ctx.effective_target_defs.iter().any(|d| {
+            d.file.ends_with(".go")
+                && parent_dir_str(&d.file) == caller_pkg
+                && d.parent_symbol.is_none()
+                && (e.dst == ctx.short_name || e.dst == d.qualified_name)
+        }) {
+            return Some(EdgeConfidence::Ast);
+        }
+        if e.dst == ctx.short_name
+            && ctx.all_same_name_defs.iter().any(|d| {
+                d.file.ends_with(".go")
+                    && d.parent_symbol.is_none()
+                    && parent_dir_str(&d.file) == caller_pkg
+            })
+        {
+            return None;
+        }
+        return Some(EdgeConfidence::Name);
+    }
+
+    // Non-Go cross-file call with NO import binding: exclude if the caller file defines its
+    // own top-level symbol of the same name when an explicit target file was requested;
+    // otherwise tag as `EdgeConfidence::Name` (never `Ast` without import proof).
+    if ctx.explicit_target_file.is_some()
+        && e.dst == ctx.short_name
+        && ctx
+            .all_same_name_defs
+            .iter()
+            .any(|d| d.file == e.file && d.parent_symbol.is_none())
+    {
+        return None;
+    }
+    Some(EdgeConfidence::Name)
+}
+
+fn classify_dst_name_edge_match(
+    e: &EdgeRecord,
+    ctx: &EdgeMatchContext<'_>,
+) -> Option<EdgeConfidence> {
+    if e.kind == edge_kind::IMPORTS && is_file_path_only_target(&e.dst) {
+        return None;
+    }
+    if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
+        return Some(e.confidence);
+    }
+    if let Some((imp_target, imported_sym)) = extract_import_resolution(e) {
+        return classify_import_resolved_edge(e, &imp_target, imported_sym, ctx);
+    }
+    Some(EdgeConfidence::Name)
+}
+
+fn import_target_matches_qual(imp_target: &str, target_qual: &str, short_name: &str) -> bool {
+    let clean_imp = imp_target
+        .trim()
+        .trim_end_matches(&format!("::{short_name}"))
+        .trim_end_matches(&format!(".{short_name}"));
+    let clean_qual = target_qual
+        .trim()
+        .trim_end_matches(&format!("::{short_name}"))
+        .trim_end_matches(&format!(".{short_name}"));
+    if clean_imp.is_empty() || clean_qual.is_empty() {
+        return false;
+    }
+    let imp_norm = clean_imp.replace("::", "/").replace('.', "/");
+    let qual_norm = clean_qual.replace("::", "/").replace('.', "/");
+    imp_norm == qual_norm || imp_norm.ends_with(&format!("/{qual_norm}"))
+}
+
+fn strip_go_major_version_suffix(path: &str) -> &str {
+    if let Some((prefix, last)) = path.rsplit_once('/') {
+        if last.len() >= 2
+            && last.starts_with('v')
+            && last[1..].chars().all(|c| c.is_ascii_digit())
+            && !prefix.is_empty()
+        {
+            return prefix;
+        }
+    }
+    path
+}
+
+fn resolve_relative_module_path(caller_dir: &str, rel_mod: &str) -> String {
+    let mut stack: Vec<&str> = if caller_dir.is_empty() {
+        Vec::new()
+    } else {
+        caller_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for part in rel_mod.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            seg => stack.push(seg),
+        }
+    }
+    stack.join("/")
+}
+
+fn go_import_matches_dir(clean_imp: &str, dir: &str) -> bool {
+    !dir.is_empty() && (clean_imp == dir || clean_imp.ends_with(&format!("/{dir}")))
+}
+
+fn rust_crate_root_and_ident(path: &str) -> (&str, Option<String>) {
+    for marker in ["/src/", "/tests/", "/benches/", "/examples/"] {
+        if let Some((prefix, _)) = path.rsplit_once(marker) {
+            let ident = prefix
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.replace('-', "_"));
+            return (prefix, ident);
+        }
+    }
+    for root_marker in ["src/", "tests/", "benches/", "examples/"] {
+        if path.starts_with(root_marker) {
+            return ("", None);
+        }
+    }
+    let dir = parent_dir_str(path);
+    let ident = dir
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', "_"));
+    (dir, ident)
+}
+
+fn import_target_matches_def(
+    imp_target: &str,
+    imported_sym: bool,
+    caller_file: &str,
+    def: &TargetSymDef,
+    short_name: &str,
+    all_same_name_defs: &[TargetSymDef],
+) -> bool {
+    let target_file = def.file.as_str();
+    let parent = def
+        .parent_symbol
+        .as_deref()
+        .filter(|p| !p.trim().is_empty());
+
+    // 1. Go packages (`import "github.com/org/repo/internal/codes"` -> `internal/codes/*.go`)
+    if target_file.ends_with(".go") {
+        if parent.is_some() {
+            // Go package qualifier cannot directly address a struct receiver method.
+            return false;
+        }
+        let target_dir = parent_dir_str(target_file);
+        let mut raw_imp = imp_target.trim().trim_matches('/');
+        if imported_sym {
+            if let Some(stripped) = raw_imp.strip_suffix(&format!(".{short_name}")) {
+                raw_imp = stripped;
+            }
+        }
+        let clean_imp = strip_go_major_version_suffix(raw_imp);
+        if !go_import_matches_dir(clean_imp, target_dir) {
+            return false;
+        }
+        // Prefer the longest matching `target_dir` suffix so `.../internal/codes`
+        // does not falsely match top-level `codes/codes.go` when both exist.
+        let has_longer_match = all_same_name_defs.iter().any(|other| {
+            if !other.file.ends_with(".go") {
+                return false;
+            }
+            if other
+                .parent_symbol
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return false;
+            }
+            let other_dir = parent_dir_str(&other.file);
+            other_dir.len() > target_dir.len() && go_import_matches_dir(clean_imp, other_dir)
+        });
+        return !has_longer_match;
+    }
+
+    // 2. Rust modules (`use crate::foo::bar`, `mod module;`, `use crate_a::util::parse`)
+    if target_file.ends_with(".rs") {
+        let (target_crate_root, target_crate_ident) = rust_crate_root_and_ident(target_file);
+        let (caller_crate_root, _) = if caller_file.is_empty() {
+            (target_crate_root, None)
+        } else {
+            rust_crate_root_and_ident(caller_file)
+        };
+
+        let mut mod_file = match target_file.rsplit_once("/src/") {
+            Some((_, after_src)) => after_src,
+            None => target_file.strip_prefix("src/").unwrap_or(target_file),
+        };
+        mod_file = mod_file.strip_suffix(".rs").unwrap_or(mod_file);
+        mod_file = mod_file.strip_suffix("/mod").unwrap_or(mod_file);
+        if mod_file == "lib" || mod_file == "main" {
+            mod_file = "";
+        }
+
+        let mut imp = imp_target.trim();
+        if imported_sym {
+            if let Some(stripped) = imp.strip_suffix(&format!("::{short_name}")) {
+                imp = stripped;
+            } else if imp == short_name {
+                imp = "";
+            }
+        }
+        if let Some(p) = parent {
+            if let Some(stripped) = imp.strip_suffix(&format!("::{p}")) {
+                imp = stripped;
+            } else if imp == p {
+                return caller_file == target_file
+                    || (caller_crate_root == target_crate_root && mod_file.is_empty());
+            } else {
+                return false;
+            }
+        }
+
+        let is_explicit_crate_local = imp.is_empty()
+            || matches!(imp, "crate" | "super" | "self")
+            || imp.starts_with("crate::")
+            || imp.starts_with("super::")
+            || imp.starts_with("self::");
+
+        if !caller_file.is_empty() && caller_crate_root != target_crate_root {
+            if is_explicit_crate_local {
+                return false;
+            }
+            let Some(ref crate_ident) = target_crate_ident else {
+                return false;
+            };
+            if imp == crate_ident {
+                imp = "";
+            } else if let Some(after_crate) = imp.strip_prefix(&format!("{crate_ident}::")) {
+                imp = after_crate;
+            } else {
+                return false;
+            }
+        } else if let Some(ref crate_ident) = target_crate_ident {
+            if imp == crate_ident {
+                imp = "";
+            } else if let Some(after_crate) = imp.strip_prefix(&format!("{crate_ident}::")) {
+                imp = after_crate;
+            }
+        }
+
+        let mut imp_norm = imp.replace("::", "/");
+        for prefix in ["crate/", "super/", "self/"] {
+            while let Some(rest) = imp_norm.strip_prefix(prefix) {
+                imp_norm = rest.to_string();
+            }
+        }
+        if matches!(imp_norm.as_str(), "crate" | "super" | "self" | "") {
+            return mod_file.is_empty();
+        }
+        if mod_file.is_empty() {
+            return false;
+        }
+        return imp_norm == mod_file
+            || imp_norm.ends_with(&format!("/{mod_file}"))
+            || (!imp_norm.contains('/') && mod_file.ends_with(&format!("/{imp_norm}")));
+    }
+
+    // 3. Python modules (`import services.billing as bill`, `from pkg.core import helper as h`)
+    if target_file.ends_with(".py") || target_file.ends_with(".pyi") {
+        let mut mod_file = target_file
+            .strip_suffix(".pyi")
+            .or_else(|| target_file.strip_suffix(".py"))
+            .unwrap_or(target_file);
+        mod_file = mod_file.strip_suffix("/__init__").unwrap_or(mod_file);
+
+        let mut imp = imp_target.trim();
+        if imported_sym {
+            if let Some(stripped) = imp.strip_suffix(&format!(".{short_name}")) {
+                imp = stripped;
+            }
+        }
+        if let Some(p) = parent {
+            if let Some(stripped) = imp.strip_suffix(&format!(".{p}")) {
+                imp = stripped;
+            } else if imp == p {
+                return caller_file == target_file;
+            } else {
+                return false;
+            }
+        }
+
+        let imp_norm = if imp.starts_with('.') {
+            let dots = imp.chars().take_while(|&c| c == '.').count();
+            let rest = imp[dots..].replace('.', "/");
+            let mut base_dir = parent_dir_str(caller_file).to_string();
+            for _ in 1..dots {
+                base_dir = parent_dir_str(&base_dir).to_string();
+            }
+            if rest.is_empty() {
+                base_dir
+            } else if base_dir.is_empty() {
+                rest
+            } else {
+                format!("{base_dir}/{rest}")
+            }
+        } else {
+            imp.replace('.', "/")
+        };
+
+        if imp_norm.is_empty() {
+            return false;
+        }
+        return imp_norm == mod_file || mod_file.ends_with(&format!("/{imp_norm}"));
+    }
+
+    // 4. JavaScript / TypeScript (`import * as api from "./api"`, `import { H } from "./helper"`)
+    let mut mod_file = target_file;
+    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"] {
+        if let Some(s) = mod_file.strip_suffix(ext) {
+            mod_file = s;
+            break;
+        }
+    }
+    mod_file = mod_file.strip_suffix("/index").unwrap_or(mod_file);
+
+    let (raw_mod, imported_orig) = match imp_target.split_once("::") {
+        Some((m, orig)) => (m.trim(), Some(orig.trim())),
+        None => (imp_target.trim(), None),
+    };
+    if let Some(p) = parent {
+        if imported_orig != Some(p) {
+            return false;
+        }
+    } else if imported_sym {
+        if let Some(orig) = imported_orig {
+            if orig != short_name {
+                return false;
+            }
+        }
+    }
+
+    let imp_norm = if raw_mod.starts_with("./") || raw_mod.starts_with("../") {
+        resolve_relative_module_path(parent_dir_str(caller_file), raw_mod)
+    } else {
+        raw_mod
+            .trim_start_matches("@/")
+            .trim_start_matches("~/")
+            .to_string()
+    };
+    if imp_norm.is_empty() {
+        return false;
+    }
+    imp_norm == mod_file || mod_file.ends_with(&format!("/{imp_norm}"))
+}
+
+fn first_nonempty_excerpt(text: &str, max_chars: usize) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let out: String = trimmed.chars().take(max_chars).collect();
+    Some(out)
+}
+
+fn enrich_embedding_hit(
+    conn: &Connection,
+    overlay: Option<&OverlaySnapshot>,
+    row: &CachedEmbeddingRow,
+    score: f32,
+) -> Result<Option<EmbeddingMatch>, StoreError> {
+    if let Some(ov) = overlay {
+        if let Some(ref p) = row.path {
+            if ov.deleted_paths.contains(p) {
+                return Ok(None);
+            }
+        }
+    }
+
+    // 1. `doc:<path>:<slug>` (stable v3 key) or legacy `doc:<rowid>` / synthetic test `doc:<tag>`
+    if let Some(rest) = row.key.strip_prefix("doc:") {
+        if let Some((doc_path, slug)) = rest.rsplit_once(':') {
+            if let Some(ov) = overlay {
+                if ov.deleted_paths.contains(doc_path) {
+                    return Ok(None);
+                }
+                if ov.modified_paths.contains(doc_path) {
+                    let Some(sections) = ov.doc_files.get(doc_path) else {
+                        return Ok(None);
+                    };
+                    let Some(sec) = sections.iter().find(|s| s.slug == slug && !s.retired) else {
+                        return Ok(None);
+                    };
+                    let body = ov
+                        .doc_bodies
+                        .get(&(doc_path.to_string(), slug.to_string()))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    return Ok(Some(EmbeddingMatch {
+                        key: row.key.clone(),
+                        canonical_key: format!("doc:{}:{}:{}", sec.path, sec.start_line, sec.slug),
+                        kind: row.kind.clone(),
+                        path: Some(sec.path.clone()),
+                        blob_sha: row.blob_sha.clone(),
+                        model: row.model.clone(),
+                        start_line: sec.start_line.max(1),
+                        end_line: sec.end_line.max(sec.start_line.max(1)),
+                        title: Some(sec.heading.clone()),
+                        snippet: first_nonempty_excerpt(body, 320)
+                            .or_else(|| Some(sec.heading.clone())),
+                        score,
+                    }));
+                }
+            }
+
+            let db_sec: Option<(String, u32, u32, i32, String)> = conn
+                .query_row(
+                    "SELECT heading, start_line, end_line, retired, body_text
+                     FROM doc_sections
+                     WHERE path = ?1 AND slug = ?2
+                     ORDER BY start_line ASC
+                     LIMIT 1",
+                    params![doc_path, slug],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+
+            if let Some((heading, start_line, end_line, retired, body)) = db_sec {
+                if retired != 0 {
+                    return Ok(None);
+                }
+                let s = start_line.max(1);
+                let e = end_line.max(s);
+                return Ok(Some(EmbeddingMatch {
+                    key: row.key.clone(),
+                    canonical_key: format!("doc:{doc_path}:{s}:{slug}"),
+                    kind: row.kind.clone(),
+                    path: Some(doc_path.to_string()),
+                    blob_sha: row.blob_sha.clone(),
+                    model: row.model.clone(),
+                    start_line: s,
+                    end_line: e,
+                    title: Some(heading.clone()),
+                    snippet: first_nonempty_excerpt(&body, 320).or(Some(heading)),
+                    score,
+                }));
+            }
+
+            // If base index is synced and `files` was populated, a missing `(doc_path, slug)`
+            // means the section no longer exists in the base snapshot.
+            let has_any_docs: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM doc_sections LIMIT 1)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_any_docs {
+                return Ok(None);
+            }
+        } else if let Ok(legacy_id) = rest.parse::<i64>() {
+            let db_sec: Option<(String, String, String, u32, u32, i32, String)> = conn
+                .query_row(
+                    "SELECT path, heading, slug, start_line, end_line, retired, body_text
+                     FROM doc_sections WHERE id = ?1",
+                    params![legacy_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some((path, heading, slug, start_line, end_line, retired, body)) = db_sec {
+                if retired != 0 || overlay.is_some_and(|ov| ov.shadows_path(&path)) {
+                    return Ok(None);
+                }
+                let s = start_line.max(1);
+                let e = end_line.max(s);
+                return Ok(Some(EmbeddingMatch {
+                    key: row.key.clone(),
+                    canonical_key: format!("doc:{path}:{s}:{slug}"),
+                    kind: row.kind.clone(),
+                    path: Some(path),
+                    blob_sha: row.blob_sha.clone(),
+                    model: row.model.clone(),
+                    start_line: s,
+                    end_line: e,
+                    title: Some(heading.clone()),
+                    snippet: first_nonempty_excerpt(&body, 320).or(Some(heading)),
+                    score,
+                }));
+            }
+        }
+    }
+
+    // 2. `ledger:<id>`
+    if let Some(ledger_id) = row.key.strip_prefix("ledger:") {
+        if let Some(ov) = overlay {
+            if let Some(rec) = ov.ledger_entries.get(ledger_id) {
+                if ov.deleted_paths.contains(&rec.file) {
+                    return Ok(None);
+                }
+                let title = format!("{} [{}] {}", rec.id, rec.status, rec.title);
+                let snippet = rec
+                    .body_excerpt
+                    .as_deref()
+                    .and_then(|b| first_nonempty_excerpt(b, 320))
+                    .or_else(|| Some(title.clone()));
+                return Ok(Some(EmbeddingMatch {
+                    key: row.key.clone(),
+                    canonical_key: format!("ledger:{}", rec.id),
+                    kind: row.kind.clone(),
+                    path: Some(rec.file.clone()),
+                    blob_sha: row.blob_sha.clone(),
+                    model: row.model.clone(),
+                    start_line: 1,
+                    end_line: 20,
+                    title: Some(title),
+                    snippet,
+                    score,
+                }));
+            }
+            if row.path.as_deref().is_some_and(|p| ov.shadows_path(p)) {
+                return Ok(None);
+            }
+        }
+
+        let db_led: Option<(String, String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, status, title, file, body_excerpt
+                 FROM ledger_entries WHERE id = ?1",
+                params![ledger_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some((id, status, title_raw, file, excerpt)) = db_led {
+            if overlay.is_some_and(|ov| ov.shadows_path(&file)) {
+                return Ok(None);
+            }
+            let line_count: u32 = conn
+                .query_row(
+                    "SELECT line_count FROM files WHERE path = ?1",
+                    params![file],
+                    |r| r.get::<_, u32>(0),
+                )
+                .unwrap_or(20)
+                .clamp(1, 40);
+            let title = format!("{id} [{status}] {title_raw}");
+            let snippet = excerpt
+                .as_deref()
+                .and_then(|b| first_nonempty_excerpt(b, 320))
+                .or_else(|| Some(title.clone()));
+            return Ok(Some(EmbeddingMatch {
+                key: row.key.clone(),
+                canonical_key: format!("ledger:{id}"),
+                kind: row.kind.clone(),
+                path: Some(file),
+                blob_sha: row.blob_sha.clone(),
+                model: row.model.clone(),
+                start_line: 1,
+                end_line: line_count,
+                title: Some(title),
+                snippet,
+                score,
+            }));
+        }
+
+        let has_any_ledgers: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ledger_entries LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_any_ledgers {
+            return Ok(None);
+        }
+    }
+
+    // 3. `sym:<symbol_id>`
+    if let Some(sym_id) = row.key.strip_prefix("sym:") {
+        if let Some(ov) = overlay {
+            if let Some(ref p) = row.path {
+                if ov.deleted_paths.contains(p) {
+                    return Ok(None);
+                }
+                if ov.modified_paths.contains(p) {
+                    let Some(pf) = ov.code_files.get(p) else {
+                        return Ok(None);
+                    };
+                    let Some(sym) = pf.symbols.iter().find(|s| s.id == sym_id) else {
+                        return Ok(None);
+                    };
+                    let s = sym.start_line.max(1);
+                    let e = sym.end_line.max(s);
+                    return Ok(Some(EmbeddingMatch {
+                        key: row.key.clone(),
+                        canonical_key: format!("sym:{}:{}:{}", sym.file, s, sym.id),
+                        kind: row.kind.clone(),
+                        path: Some(sym.file.clone()),
+                        blob_sha: row.blob_sha.clone(),
+                        model: row.model.clone(),
+                        start_line: s,
+                        end_line: e,
+                        title: Some(sym.qualified_name.clone()),
+                        snippet: sym
+                            .signature
+                            .clone()
+                            .or_else(|| Some(sym.qualified_name.clone())),
+                        score,
+                    }));
+                }
+            }
+        }
+
+        let db_sym: Option<(String, String, u32, u32, Option<String>)> = conn
+            .query_row(
+                "SELECT file, qualified_name, start_line, end_line, signature
+                 FROM symbols WHERE id = ?1",
+                params![sym_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some((file, qname, start_line, end_line, sig)) = db_sym {
+            if overlay.is_some_and(|ov| ov.shadows_path(&file)) {
+                return Ok(None);
+            }
+            let s = start_line.max(1);
+            let e = end_line.max(s);
+            return Ok(Some(EmbeddingMatch {
+                key: row.key.clone(),
+                canonical_key: format!("sym:{file}:{s}:{sym_id}"),
+                kind: row.kind.clone(),
+                path: Some(file),
+                blob_sha: row.blob_sha.clone(),
+                model: row.model.clone(),
+                start_line: s,
+                end_line: e,
+                title: Some(qname.clone()),
+                snippet: sig.or(Some(qname)),
+                score,
+            }));
+        }
+    }
+
+    // 4. Fallback for synthetic unit-test embedding records (`doc:a`, `doc:routing`, `sym:c`).
+    if let Some(ov) = overlay {
+        if let Some(ref p) = row.path {
+            if ov.shadows_path(p) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(EmbeddingMatch {
+        key: row.key.clone(),
+        canonical_key: row.key.clone(),
+        kind: row.kind.clone(),
+        path: row.path.clone(),
+        blob_sha: row.blob_sha.clone(),
+        model: row.model.clone(),
+        start_line: 1,
+        end_line: 1,
+        title: None,
+        snippet: None,
+        score,
+    }))
+}
+
 fn resolve_safe_worktree_path(worktree_dir: &Path, rel_path: &str) -> Result<PathBuf, StoreError> {
     let rel = Path::new(rel_path);
     if rel.is_absolute() {
@@ -3290,7 +4727,7 @@ mod tests {
         let scope = WorktreeScope::new("/repo/.git", "/repo");
 
         {
-            let conn_arc = store.connection_for_scope(&scope).expect("conn");
+            let conn_arc = store.writer_connection_for_scope(&scope).expect("conn");
             let conn = lock_conn(&conn_arc).expect("lock");
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('status', 'ready'), ('complete', '1'), ('base_sha', 'abc123')",
@@ -3322,9 +4759,9 @@ mod tests {
             2,
             "expected 1 normal doc + 1 ledger, got {ids:?}"
         );
-        assert!(chunks
-            .iter()
-            .any(|c| c.kind == "doc" && c.path == "docs/GUIDE.md"));
+        assert!(chunks.iter().any(|c| c.kind == "doc"
+            && c.path == "docs/GUIDE.md"
+            && c.item_id == "doc:docs/GUIDE.md:guide"));
         assert!(chunks
             .iter()
             .any(|c| c.kind == "ledger" && c.item_id == "ledger:VR-101"));
@@ -3336,6 +4773,47 @@ mod tests {
         );
 
         drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_embed_model_never_falls_back_across_models_when_configured() {
+        let dir = std::env::temp_dir().join(format!(
+            "aira-intel-embed-model-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".aira")).expect("mkdir");
+        fs::write(
+            dir.join(".aira/config"),
+            r#"{"schema":2,"intel":{"gpu":{"embed_model":"qwen3-embedding:0.6b"}}}"#,
+        )
+        .expect("write config");
+
+        // 1. Explicit env override takes precedence even if DB only has `mxbai-embed-large`.
+        assert_eq!(
+            resolve_embed_model_from_sources(
+                Some("nomic-embed-text"),
+                &dir,
+                Some("mxbai-embed-large")
+            ),
+            Some("nomic-embed-text".to_string())
+        );
+
+        // 2. `.aira/config` `intel.gpu.embed_model` is returned unconditionally even if DB only has `mxbai-embed-large`.
+        assert_eq!(
+            resolve_embed_model_from_sources(None, &dir, Some("mxbai-embed-large")),
+            Some("qwen3-embedding:0.6b".to_string())
+        );
+
+        // 3. Only when neither env nor config specifies a model do we fall back to `latest_cached_model`.
+        let _ = fs::remove_file(dir.join(".aira/config"));
+        assert_eq!(
+            resolve_embed_model_from_sources(None, &dir, Some("mxbai-embed-large")),
+            Some("mxbai-embed-large".to_string())
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

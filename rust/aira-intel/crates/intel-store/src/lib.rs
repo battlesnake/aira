@@ -14,6 +14,7 @@ use intel_proto::{
 };
 use thiserror::Error;
 
+pub use intel_parse::trailing_ident_segment;
 pub use schema::{
     cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,
 };
@@ -137,6 +138,15 @@ pub trait IndexStore: Send + Sync {
     /// Returns aggregated file, symbol, edge, doc, and embedding counts for `docs --op map`.
     fn repo_map_stats(&self, _scope: &WorktreeScope) -> Result<RepoMapStats, StoreError> {
         Ok(RepoMapStats::default())
+    }
+
+    /// Counts distinct symbol definitions sharing `short_name` across the repo (base + live overlay).
+    fn count_same_name_definitions(
+        &self,
+        _scope: &WorktreeScope,
+        _short_name: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(0)
     }
 }
 

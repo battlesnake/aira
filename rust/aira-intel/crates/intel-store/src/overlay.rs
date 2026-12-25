@@ -93,6 +93,7 @@ pub struct OverlaySnapshot {
     pub doc_bodies: HashMap<(String, String), String>,
     pub ledger_entries: HashMap<String, LedgerRecord>,
     pub plugin_edges: Vec<EdgeRecord>,
+    pub plugin_error: Option<String>,
 }
 
 impl OverlaySnapshot {
@@ -151,25 +152,28 @@ pub fn count_overlay_files(
 
 /// Invokes a configured `intel.plugins.edges` JSON-stdio plugin in `Full` or `Delta` mode
 /// with strict wall-clock timeout and non-deadlocking stdio threads.
+///
+/// Returns `Err` on empty argv, spawn error, timeout, non-zero exit status, or invalid
+/// NDJSON stdout lines so callers can preserve prior stored plugin edges instead of
+/// silently treating failures as zero edges.
 pub fn run_edges_plugin(
     argv: &[String],
     worktree_dir: &Path,
     changed_files: &[String],
     mode: PluginMode,
-) -> Vec<EdgeRecord> {
+) -> Result<Vec<EdgeRecord>, String> {
     if argv.is_empty() || argv[0].trim().is_empty() {
-        return Vec::new();
+        return Err("edges plugin argv is empty".to_string());
     }
     let input = EdgesPluginInput {
         worktree_dir: worktree_dir.display().to_string(),
         changed_files: changed_files.to_vec(),
         mode,
     };
-    let Ok(payload) = serde_json::to_vec(&input) else {
-        return Vec::new();
-    };
+    let payload = serde_json::to_vec(&input)
+        .map_err(|e| format!("failed to serialize edges plugin input: {e}"))?;
 
-    let Ok(mut child) = Command::new(&argv[0])
+    let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(worktree_dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -179,9 +183,7 @@ pub fn run_edges_plugin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    else {
-        return Vec::new();
-    };
+        .map_err(|e| format!("failed to spawn edges plugin {:?}: {e}", argv[0]))?;
 
     let stdin_handle = child.stdin.take().map(|mut stdin| {
         thread::spawn(move || {
@@ -204,51 +206,83 @@ pub fn run_edges_plugin(
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+            buf
         })
     });
 
     let deadline = Instant::now() + Duration::from_millis(DEFAULT_PLUGIN_TIMEOUT_MS);
-    let exited_ok = loop {
+    enum WaitOutcome {
+        Exited(std::process::ExitStatus),
+        TimedOut,
+        WaitErr(String),
+    }
+    let wait_outcome = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
+            Ok(Some(status)) => break WaitOutcome::Exited(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break false;
+                    break WaitOutcome::TimedOut;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => break false,
+            Err(e) => break WaitOutcome::WaitErr(e.to_string()),
         }
     };
 
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let stdout_bytes = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
-    if !exited_ok {
-        return Vec::new();
+    match wait_outcome {
+        WaitOutcome::TimedOut => {
+            return Err(format!(
+                "edges plugin {:?} timed out after {}ms",
+                argv[0], DEFAULT_PLUGIN_TIMEOUT_MS
+            ));
+        }
+        WaitOutcome::WaitErr(e) => {
+            return Err(format!("edges plugin {:?} wait failed: {e}", argv[0]));
+        }
+        WaitOutcome::Exited(status) if !status.success() => {
+            let stderr_msg = String::from_utf8_lossy(&stderr_bytes);
+            let excerpt: String = stderr_msg.trim().chars().take(240).collect();
+            return if excerpt.is_empty() {
+                Err(format!("edges plugin {:?} exited with {status}", argv[0]))
+            } else {
+                Err(format!(
+                    "edges plugin {:?} exited with {status}: {excerpt}",
+                    argv[0]
+                ))
+            };
+        }
+        WaitOutcome::Exited(_) => {}
     }
 
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut edges = Vec::new();
-    for line in stdout.lines() {
+    for (idx, line) in stdout.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(parsed) = serde_json::from_str::<EdgesPluginLine>(trimmed) {
-            edges.push(EdgeRecord::from(parsed));
-        }
+        let parsed = serde_json::from_str::<EdgesPluginLine>(trimmed).map_err(|e| {
+            format!(
+                "edges plugin {:?} emitted invalid JSON on line {}: {e}",
+                argv[0],
+                idx + 1
+            )
+        })?;
+        edges.push(EdgeRecord::from(parsed));
     }
-    edges
+    Ok(edges)
 }
 
 /// Synchronously inspects `scope.worktree_dir` against `base_sha`, parsing ONLY
@@ -371,9 +405,13 @@ pub fn compute_overlay(
 
     // Run `edges` plugin in delta mode for modified worktree files so dirty edits
     // immediately update plugin-contributed edges (mesh_calls, contract_binds, etc.).
+    // On failure, record `plugin_error` so base plugin edges are preserved rather than wiped.
     if !modified_list.is_empty() {
         if let Some(ref argv) = intel_cfg.plugins.edges {
-            snap.plugin_edges = run_edges_plugin(argv, wt, &modified_list, PluginMode::Delta);
+            match run_edges_plugin(argv, wt, &modified_list, PluginMode::Delta) {
+                Ok(edges) => snap.plugin_edges = edges,
+                Err(err) => snap.plugin_error = Some(err),
+            }
         }
     }
 
@@ -478,10 +516,34 @@ mod tests {
             "-c".to_string(),
             r#"cat >/dev/null; printf '{"src":"%s","dst":"%s","kind":"%s","file":"a.py","line":1}\n' "$GIT_OPTIONAL_LOCKS" "$GIT_TERMINAL_PROMPT" "$PYTHONDONTWRITEBYTECODE""#.to_string(),
         ];
-        let edges = run_edges_plugin(&argv, Path::new("."), &[], PluginMode::Delta);
+        let edges = run_edges_plugin(&argv, Path::new("."), &[], PluginMode::Delta)
+            .expect("plugin succeeds");
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].src, "0");
         assert_eq!(edges[0].dst, "0");
         assert_eq!(edges[0].kind, "1");
+    }
+
+    #[test]
+    fn edges_plugin_returns_err_on_nonzero_exit_or_malformed_json() {
+        let fail_argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "cat >/dev/null; echo 'plugin boom' >&2; exit 2".to_string(),
+        ];
+        let err = run_edges_plugin(&fail_argv, Path::new("."), &[], PluginMode::Full).unwrap_err();
+        assert!(
+            err.contains("plugin boom"),
+            "expected stderr in error: {err}"
+        );
+
+        let bad_json_argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "cat >/dev/null; echo 'not-json'".to_string(),
+        ];
+        let jerr =
+            run_edges_plugin(&bad_json_argv, Path::new("."), &[], PluginMode::Full).unwrap_err();
+        assert!(jerr.contains("invalid JSON"), "expected JSON error: {jerr}");
     }
 }

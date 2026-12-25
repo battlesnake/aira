@@ -1487,7 +1487,7 @@ fn v2_schema_migration_v1_to_v2_preserves_rows_and_populates_fts_in_place() {
     let ver: i32 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(ver, intel_store::SCHEMA_VERSION);
     let citations_exists: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='citations'",
@@ -1658,9 +1658,11 @@ fn v2_incremental_embed_helpers_list_skip_retired_redact_and_prune() {
     let doc_chunks = store
         .list_embeddable_chunks(&scope, EmbedScope::Docs)
         .unwrap();
-    assert!(doc_chunks.iter().any(|c| c.item_id.starts_with("doc:")
-        && c.kind == "doc"
-        && c.path == "docs/active/spec.md"));
+    assert!(doc_chunks.iter().any(|c| {
+        c.item_id == "doc:docs/active/spec.md:active-spec"
+            && c.kind == "doc"
+            && c.path == "docs/active/spec.md"
+    }));
     assert!(
         doc_chunks.iter().all(|c| c.path != "docs/retired/old.md"),
         "retired doc sections must be skipped"
@@ -1668,9 +1670,12 @@ fn v2_incremental_embed_helpers_list_skip_retired_redact_and_prune() {
     assert!(doc_chunks
         .iter()
         .any(|c| c.item_id == "ledger:AIRA-42" && c.kind == "ledger"));
-    assert!(doc_chunks
-        .iter()
-        .any(|c| c.item_id.starts_with("commit:") && c.kind == "commit"));
+    assert!(
+        doc_chunks
+            .iter()
+            .all(|c| !c.item_id.starts_with("commit:") && c.kind != "commit"),
+        "commits must never be embedded into vector chunks (prevents PR file-list answer leakage)"
+    );
     assert!(doc_chunks.iter().all(|c| c.kind != "symbol"));
 
     // Secret redaction applied to embed chunk text
@@ -1780,4 +1785,845 @@ fn v2_incremental_embed_helpers_list_skip_retired_redact_and_prune() {
         .get_embedding(&scope, "doc:stale-removed")
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn v3_idx1_callers_found_for_go_methods_cross_pkg_go_rust_mod_and_python_receiver() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    // 1. Go receiver method + caller (`s.evaluateAdmitQueue`)
+    write_rel(
+        &repo,
+        "internal/daemon/queue.go",
+        r#"package daemon
+
+type Server struct{}
+
+func (s *Server) evaluateAdmitQueue() bool {
+	return true
+}
+"#,
+    );
+    write_rel(
+        &repo,
+        "internal/daemon/server.go",
+        r#"package daemon
+
+func (s *Server) Tick() bool {
+	return s.evaluateAdmitQueue()
+}
+"#,
+    );
+
+    // 2. Cross-package Go call (`codes.ExitForCode`) + aliased import (`errcodes.ExitForCode`)
+    write_rel(
+        &repo,
+        "internal/codes/codes.go",
+        r#"package codes
+
+func ExitForCode(code string) int {
+	return 2
+}
+"#,
+    );
+    write_rel(
+        &repo,
+        "cmd/aira/main.go",
+        r#"package main
+
+import "github.com/battlesnake/aira/internal/codes"
+
+func handleErr(code string) int {
+	return codes.ExitForCode(code)
+}
+"#,
+    );
+    write_rel(
+        &repo,
+        "cmd/aira/aliased.go",
+        r#"package main
+
+import errcodes "github.com/battlesnake/aira/internal/codes"
+
+func handleAliased(code string) int {
+	return errcodes.ExitForCode(code)
+}
+"#,
+    );
+
+    // 3. Rust `module::func()`
+    write_rel(
+        &repo,
+        "src/module.rs",
+        r#"pub fn func() -> i32 {
+    42
+}
+"#,
+    );
+    write_rel(
+        &repo,
+        "src/lib.rs",
+        r#"mod module;
+
+pub fn invoke_mod() -> i32 {
+    module::func()
+}
+"#,
+    );
+
+    // 4. Python `self.svc.charge()` + duplicate `charge` definition in another class
+    write_rel(
+        &repo,
+        "services/billing.py",
+        r#"class BillingService:
+    def charge(self, amount):
+        return amount
+
+class MockBilling:
+    def charge(self, amount):
+        return 0
+"#,
+    );
+    write_rel(
+        &repo,
+        "services/checkout.py",
+        r#"class CheckoutFlow:
+    def pay(self):
+        return self.svc.charge(100)
+"#,
+    );
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed v3 multi-lang callers"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // Go method call `s.evaluateAdmitQueue` -> found, tagged EdgeConfidence::Name
+    let go_method_callers = store
+        .edges_to(
+            &scope,
+            "internal/daemon/queue.go::Server.evaluateAdmitQueue",
+        )
+        .unwrap();
+    assert_eq!(go_method_callers.len(), 1);
+    assert_eq!(
+        go_method_callers[0].src,
+        "internal/daemon/server.go::Server.Tick"
+    );
+    assert_eq!(go_method_callers[0].dst, "s.evaluateAdmitQueue");
+    assert_eq!(go_method_callers[0].confidence, EdgeConfidence::Name);
+
+    // Cross-package Go calls `codes.ExitForCode` & `errcodes.ExitForCode` -> found, tagged EdgeConfidence::Ast!
+    let go_pkg_callers = store
+        .edges_to(&scope, "internal/codes/codes.go::ExitForCode")
+        .unwrap();
+    assert_eq!(go_pkg_callers.len(), 2, "got: {go_pkg_callers:?}");
+    assert!(go_pkg_callers.iter().any(|e| {
+        e.src == "cmd/aira/main.go::handleErr"
+            && e.dst == "codes.ExitForCode"
+            && e.confidence == EdgeConfidence::Ast
+    }));
+    assert!(go_pkg_callers.iter().any(|e| {
+        e.src == "cmd/aira/aliased.go::handleAliased"
+            && e.dst == "errcodes.ExitForCode"
+            && e.confidence == EdgeConfidence::Ast
+    }));
+
+    // Rust `module::func()` -> found, tagged EdgeConfidence::Ast!
+    let rust_callers = store.edges_to(&scope, "src/module.rs::func").unwrap();
+    assert_eq!(rust_callers.len(), 1, "got: {rust_callers:?}");
+    assert_eq!(rust_callers[0].src, "src/lib.rs::invoke_mod");
+    assert_eq!(rust_callers[0].dst, "module::func");
+    assert_eq!(rust_callers[0].confidence, EdgeConfidence::Ast);
+
+    // Python `self.svc.charge()` -> found, tagged EdgeConfidence::Name!
+    let py_callers = store
+        .edges_to(&scope, "services/billing.py::BillingService.charge")
+        .unwrap();
+    assert_eq!(py_callers.len(), 1, "got: {py_callers:?}");
+    assert_eq!(py_callers[0].src, "services/checkout.py::CheckoutFlow.pay");
+    assert_eq!(py_callers[0].dst, "self.svc.charge");
+    assert_eq!(py_callers[0].confidence, EdgeConfidence::Name);
+
+    // `count_same_name_definitions` counts both base definitions + overlay changes accurately.
+    assert_eq!(
+        store
+            .count_same_name_definitions(&scope, "evaluateAdmitQueue")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.count_same_name_definitions(&scope, "charge").unwrap(),
+        2
+    );
+
+    // Add a dirty uncommitted file defining a 3rd `charge` method AND calling `s.evaluateAdmitQueue()`.
+    write_rel(
+        &repo,
+        "services/extra_charge.py",
+        "class Extra:\n    def charge(self, x):\n        return x\n",
+    );
+    write_rel(
+        &repo,
+        "internal/daemon/extra.go",
+        "package daemon\nfunc (s *Server) Extra() bool { return s.evaluateAdmitQueue() }\n",
+    );
+    assert_eq!(
+        store.count_same_name_definitions(&scope, "charge").unwrap(),
+        3
+    );
+    let go_method_with_overlay = store
+        .edges_to(
+            &scope,
+            "internal/daemon/queue.go::Server.evaluateAdmitQueue",
+        )
+        .unwrap();
+    assert_eq!(go_method_with_overlay.len(), 2);
+}
+
+#[test]
+fn v3_schema_migration_v2_to_v3_backfills_dst_name_without_resync() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let db_path = tmp.path().join("v2.sqlite");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "pkg/svc.go",
+        "package pkg\ntype S struct{}\nfunc (s *S) Run() {}\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "v2 seed"]);
+    let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Construct a schema v2 database WITHOUT `edges.dst_name`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE files (path TEXT PRIMARY KEY, blob_sha TEXT NOT NULL, language TEXT NOT NULL, kind TEXT NOT NULL, line_count INTEGER NOT NULL, indexed_at INTEGER NOT NULL);
+            CREATE TABLE symbols (id TEXT PRIMARY KEY, name TEXT NOT NULL, qualified_name TEXT NOT NULL, kind TEXT NOT NULL, language TEXT NOT NULL, file TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT, parent_symbol TEXT, is_test INTEGER NOT NULL, blob_sha TEXT);
+            CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, file TEXT NOT NULL, line INTEGER NOT NULL, confidence TEXT NOT NULL, meta_json TEXT);
+            CREATE TABLE doc_sections (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, heading TEXT NOT NULL, level INTEGER NOT NULL, section_num TEXT, slug TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, token_estimate INTEGER NOT NULL, weight INTEGER NOT NULL, retired INTEGER NOT NULL, blob_sha TEXT, body_text TEXT NOT NULL DEFAULT '');
+            CREATE TABLE ledger_entries (id TEXT PRIMARY KEY, class TEXT, status TEXT NOT NULL, is_dead INTEGER NOT NULL, title TEXT NOT NULL, file TEXT NOT NULL, fields_json TEXT NOT NULL, body_excerpt TEXT, blob_sha TEXT);
+            CREATE TABLE commits (sha TEXT PRIMARY KEY, short_sha TEXT NOT NULL, author TEXT NOT NULL, timestamp INTEGER NOT NULL, subject TEXT NOT NULL, files_json TEXT NOT NULL, ledger_ids_json TEXT NOT NULL);
+            CREATE TABLE commit_files (sha TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (sha, path));
+            CREATE TABLE embeddings (key TEXT PRIMARY KEY, kind TEXT NOT NULL, path TEXT, blob_sha TEXT, model TEXT NOT NULL, dim INTEGER NOT NULL, encoding TEXT NOT NULL, vector_blob BLOB NOT NULL, updated_at INTEGER NOT NULL);
+            CREATE TABLE verified_cache (key TEXT PRIMARY KEY, cited_blobs_json TEXT NOT NULL, brief_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+            PRAGMA user_version = 2;
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('status', 'ready'), ('complete', '1'), ('base_sha', ?1)",
+            rusqlite::params![head_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha)
+             VALUES ('pkg/svc.go::S.Run', 'Run', 'S.Run', 'method', 'go', 'pkg/svc.go', 3, 3, 'func (s *S) Run()', 'S', 0, 'b1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges (src, dst, kind, file, line, confidence, meta_json)
+             VALUES ('pkg/caller.go::main', 's.Run', 'calls', 'pkg/caller.go', 10, 'ast', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let store = SqliteIndexStore::with_db_path(&db_path);
+
+    // Without re-syncing, v2->v3 migration backfilled `dst_name = 'Run'` so `edges_to` works immediately!
+    let callers = store.edges_to(&scope, "pkg/svc.go::S.Run").unwrap();
+    assert_eq!(callers.len(), 1);
+    assert_eq!(callers[0].src, "pkg/caller.go::main");
+    assert_eq!(callers[0].confidence, EdgeConfidence::Name);
+}
+
+#[test]
+fn v3_idx4_vector_hits_enrich_real_lines_filter_models_and_respect_overlay_deletes() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    write_rel(
+        &repo,
+        "docs/arch.md",
+        "# Top\n\nIntro.\n\n## Storage Layer\n\nLine 7 details.\nLine 8 details.\nLine 9 details.\n",
+    );
+    write_rel(
+        &repo,
+        ".aira/tickets/AIRA-99.md",
+        "---\n{\"schema\":1,\"id\":\"AIRA-99\",\"title\":\"Vector line spans\",\"status\":\"open\"}\n---\nJoin stable keys.\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "docs + ledger"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // Upsert stable `doc:<path>:<slug>` and `ledger:<id>` for model A, plus a distractor in model B.
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:docs/arch.md:storage-layer".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/arch.md".to_string()),
+                blob_sha: Some("b1".to_string()),
+                model: "qwen3-embedding:0.6b".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "ledger:AIRA-99".to_string(),
+                kind: "ledger".to_string(),
+                path: Some(".aira/tickets/AIRA-99.md".to_string()),
+                blob_sha: Some("b2".to_string()),
+                model: "qwen3-embedding:0.6b".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![0.8, 0.6, 0.0],
+            },
+        )
+        .unwrap();
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:docs/arch.md:top".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/arch.md".to_string()),
+                blob_sha: Some("b1".to_string()),
+                model: "legacy-other-model".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+
+    // Model filter strictly isolates `qwen3-embedding:0.6b` from `legacy-other-model`.
+    let qwen_hits = store
+        .search_embeddings_for_model(
+            &scope,
+            &[1.0, 0.0, 0.0],
+            None,
+            Some("qwen3-embedding:0.6b"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(qwen_hits.len(), 2);
+    assert!(qwen_hits.iter().all(|h| h.model == "qwen3-embedding:0.6b"));
+
+    // Verify real `start_line..end_line`, heading, snippet, and canonical RRF key!
+    let doc_hit = &qwen_hits[0];
+    assert_eq!(doc_hit.key, "doc:docs/arch.md:storage-layer");
+    assert_eq!(doc_hit.canonical_key, "doc:docs/arch.md:5:storage-layer");
+    assert_eq!(doc_hit.start_line, 5);
+    assert_eq!(doc_hit.end_line, 9);
+    assert_eq!(doc_hit.title.as_deref(), Some("Storage Layer"));
+    assert!(doc_hit
+        .snippet
+        .as_deref()
+        .unwrap_or("")
+        .contains("Line 7 details"));
+
+    let ledger_hit = &qwen_hits[1];
+    assert_eq!(ledger_hit.canonical_key, "ledger:AIRA-99");
+    assert!(ledger_hit.end_line >= 3);
+
+    // Shift `## Storage Layer` down by 3 lines in dirty worktree overlay -> live line range updates!
+    write_rel(
+        &repo,
+        "docs/arch.md",
+        "# Top\n\nIntro.\nExtra 1\nExtra 2\nExtra 3\n\n## Storage Layer\n\nLine 10 details.\n",
+    );
+    let shifted_hits = store
+        .search_embeddings_for_model(
+            &scope,
+            &[1.0, 0.0, 0.0],
+            None,
+            Some("qwen3-embedding:0.6b"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(shifted_hits[0].start_line, 8);
+    assert_eq!(
+        shifted_hits[0].canonical_key,
+        "doc:docs/arch.md:8:storage-layer"
+    );
+
+    // Delete `docs/arch.md` in worktree -> vector hit for deleted file is filtered out!
+    fs::remove_file(repo.join("docs/arch.md")).unwrap();
+    let after_del = store
+        .search_embeddings_for_model(
+            &scope,
+            &[1.0, 0.0, 0.0],
+            None,
+            Some("qwen3-embedding:0.6b"),
+            10,
+        )
+        .unwrap();
+    assert_eq!(after_del.len(), 1);
+    assert_eq!(after_del[0].key, "ledger:AIRA-99");
+}
+
+#[test]
+fn v3_nonblocking_wal_sync_failed_sync_preserves_ready_pins_default_branch_and_preserves_plugin_edges(
+) {
+    let tmp = test_temp_dir();
+    let main_repo = tmp.path().join("main-repo");
+    let feat_wt = tmp.path().join("feat-wt");
+    let cache = tmp.path().join("cache");
+    let plugin_flag = tmp.path().join("fail_plugin.flag");
+    init_git_repo(&main_repo);
+
+    // Configure an edges plugin that emits one domain edge when `fail_plugin.flag` is absent,
+    // and exits non-zero when `fail_plugin.flag` exists.
+    let plugin_script = format!(
+        r#"cat >/dev/null; if [ -f "{}" ]; then echo "plugin crashed" >&2; exit 1; fi; printf '{{"src":"svc/a.py::call","dst":"svc/b.py::handle","kind":"mesh_calls","file":"svc/a.py","line":2}}\n'"#,
+        plugin_flag.display()
+    );
+    let cfg_json = serde_json::json!({
+        "schema": 2,
+        "intel": {
+            "plugins": {
+                "edges": ["sh", "-c", plugin_script]
+            }
+        }
+    })
+    .to_string();
+
+    write_rel(&main_repo, ".aira/config", &cfg_json);
+    write_rel(&main_repo, "svc/a.py", "def call():\n    return 1\n");
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "main commit 1"]);
+    let main_sha = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    let common = fs::canonicalize(main_repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let main_scope = WorktreeScope::new(common.clone(), main_repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+
+    let st1 = store.sync(&main_scope, false).unwrap();
+    assert_eq!(st1.status, IndexStatus::Ready);
+    assert!(st1.complete);
+    assert_eq!(st1.base_sha.as_deref(), Some(main_sha.as_str()));
+    assert_eq!(st1.last_sync_error, None);
+
+    // Verify plugin edge was persisted.
+    let plugin_edges_before = store.edges_to(&main_scope, "svc/b.py::handle").unwrap();
+    assert_eq!(plugin_edges_before.len(), 1);
+    assert_eq!(plugin_edges_before[0].confidence, EdgeConfidence::Plugin);
+
+    // 1. Failing edges plugin during forced sync MUST preserve existing `confidence='plugin'` edges!
+    fs::write(&plugin_flag, "1").unwrap();
+    let st_plugin_fail = store.sync(&main_scope, true).unwrap();
+    assert_eq!(st_plugin_fail.status, IndexStatus::Ready);
+    assert!(st_plugin_fail.complete);
+    assert!(st_plugin_fail
+        .last_sync_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("plugin crashed"));
+    let plugin_edges_preserved = store.edges_to(&main_scope, "svc/b.py::handle").unwrap();
+    assert_eq!(
+        plugin_edges_preserved.len(),
+        1,
+        "failing edges plugin must preserve previously stored plugin edges"
+    );
+    let _ = fs::remove_file(&plugin_flag);
+
+    // 2. Failed sync (e.g. corrupt `.aira/config` or missing worktree) MUST keep prior ready index
+    //    servable (`status == Ready`, `complete == true`) and populate `last_sync_error`!
+    let missing_wt_scope = WorktreeScope::new(
+        common.clone(),
+        tmp.path().join("nonexistent-wt").to_string_lossy(),
+    );
+    assert!(store.sync(&missing_wt_scope, false).is_err());
+
+    let state_after_fail = store.index_state(&main_scope).unwrap();
+    assert_eq!(state_after_fail.status, IndexStatus::Ready);
+    assert!(state_after_fail.complete);
+    assert_eq!(
+        state_after_fail.base_sha.as_deref(),
+        Some(main_sha.as_str())
+    );
+    assert!(
+        state_after_fail.last_sync_error.is_some(),
+        "failed sync must populate last_sync_error without taking index offline"
+    );
+    assert_eq!(
+        store.find_symbols(&main_scope, "call", 5).unwrap().len(),
+        1,
+        "previous ready index must remain 100% servable after failed sync"
+    );
+
+    // Subsequent clean sync clears `last_sync_error`!
+    let st_recovered = store.sync(&main_scope, false).unwrap();
+    assert_eq!(st_recovered.last_sync_error, None);
+    assert_eq!(
+        store.index_state(&main_scope).unwrap().last_sync_error,
+        None
+    );
+
+    // 3. Linked feature worktree sync MUST pin `base_sha` to `refs/heads/main` (never overwriting base)!
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/branch",
+            feat_wt.to_str().unwrap(),
+        ],
+    );
+    write_rel(
+        &feat_wt,
+        "svc/feat_only.py",
+        "def feat_fn():\n    return 99\n",
+    );
+    run_git(&feat_wt, &["add", "."]);
+    run_git(&feat_wt, &["commit", "-m", "feature commit"]);
+    let feat_sha = run_git(&feat_wt, &["rev-parse", "HEAD"]);
+    assert_ne!(feat_sha, main_sha);
+
+    let feat_scope = WorktreeScope::new(common, feat_wt.to_string_lossy());
+    let feat_synced = store.sync(&feat_scope, false).unwrap();
+    assert_eq!(
+        feat_synced.base_sha.as_deref(),
+        Some(main_sha.as_str()),
+        "sync from feature worktree must stay pinned to refs/heads/main"
+    );
+    assert_eq!(store.index_state(&main_scope).unwrap().overlay_files, 0);
+    assert!(store
+        .find_symbols(&main_scope, "feat_fn", 5)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.find_symbols(&feat_scope, "feat_fn", 5).unwrap().len(),
+        1
+    );
+
+    // 4. Non-blocking WAL reader isolation: holding an uncommitted `BEGIN IMMEDIATE` write lock
+    //    on the SQLite DB must NOT block concurrent reader queries!
+    let db_file = store.db_path_for_scope(&main_scope);
+    let ext_writer = rusqlite::Connection::open(&db_file).unwrap();
+    ext_writer.execute_batch("BEGIN IMMEDIATE; INSERT OR REPLACE INTO meta (key, value) VALUES ('scratch_write', '1');").unwrap();
+
+    let t0 = std::time::Instant::now();
+    let syms_during_write = store.find_symbols(&main_scope, "call", 5).unwrap();
+    let read_elapsed = t0.elapsed();
+    assert_eq!(syms_during_write.len(), 1);
+    assert!(
+        read_elapsed < std::time::Duration::from_millis(500),
+        "reader query blocked on writer tx ({read_elapsed:?})"
+    );
+    ext_writer.execute_batch("ROLLBACK;").unwrap();
+}
+
+#[test]
+fn v3_idx1_prevents_false_ast_across_go_packages_rust_crates_and_unimported_calls() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_git_repo(&repo);
+
+    // 1. Ambiguous Go `func New()` across two packages + caller importing ONLY `pkgB`.
+    write_rel(
+        &repo,
+        "internal/pkgA/a.go",
+        "package pkgA\n\nfunc New() int { return 1 }\n",
+    );
+    write_rel(
+        &repo,
+        "internal/pkgB/b.go",
+        "package pkgB\n\nfunc New() int { return 2 }\n",
+    );
+    write_rel(
+        &repo,
+        "cmd/app/main.go",
+        "package main\n\nimport \"github.com/battlesnake/aira/internal/pkgB\"\n\nfunc build() int {\n\treturn pkgB.New()\n}\n",
+    );
+
+    // 2. Top-level `codes/codes.go` vs nested `internal/codes/codes.go` longest-suffix disambiguation.
+    write_rel(
+        &repo,
+        "codes/codes.go",
+        "package codes\n\nfunc ExitForCode() int { return 10 }\n",
+    );
+    write_rel(
+        &repo,
+        "internal/codes/codes.go",
+        "package codes\n\nfunc ExitForCode() int { return 20 }\n",
+    );
+    write_rel(
+        &repo,
+        "cmd/cli/main.go",
+        "package main\n\nimport \"github.com/battlesnake/aira/internal/codes\"\n\nfunc runCli() int {\n\treturn codes.ExitForCode()\n}\n",
+    );
+
+    // 3. Unimported cross-file bare call in Python vs same-file direct call.
+    write_rel(
+        &repo,
+        "services/billing.py",
+        "def unique_helper():\n    return 42\n\ndef same_file_caller():\n    return unique_helper()\n",
+    );
+    write_rel(
+        &repo,
+        "scripts/other.py",
+        "def unimported_caller():\n    return unique_helper()\n",
+    );
+
+    // 4. Multi-crate Rust workspace: `crate-a` vs `crate-b` with `use crate::util::parse` vs `use crate_a::util::parse`.
+    write_rel(
+        &repo,
+        "crates/crate-a/src/util.rs",
+        "pub fn parse() -> i32 {\n    1\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/crate-b/src/util.rs",
+        "pub fn parse() -> i32 {\n    2\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/crate-b/src/lib.rs",
+        "pub mod util;\nuse crate::util::parse;\n\npub fn run_b() -> i32 {\n    parse()\n}\n",
+    );
+    write_rel(
+        &repo,
+        "crates/crate-c/src/lib.rs",
+        "use crate_a::util::parse;\n\npub fn run_c() -> i32 {\n    parse()\n}\n",
+    );
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "seed disambiguation fixtures"]);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+
+    // 1a. `internal/pkgA/a.go::New` has ZERO callers (`pkgB.New()` is excluded).
+    let pkga_callers = store.edges_to(&scope, "internal/pkgA/a.go::New").unwrap();
+    assert!(
+        pkga_callers.is_empty(),
+        "pkgB.New() must not match pkgA::New: {pkga_callers:?}"
+    );
+
+    // 1b. `internal/pkgB/b.go::New` resolves `cmd/app/main.go::build` as `Ast`.
+    let pkgb_callers = store.edges_to(&scope, "internal/pkgB/b.go::New").unwrap();
+    assert_eq!(pkgb_callers.len(), 1);
+    assert_eq!(pkgb_callers[0].src, "cmd/app/main.go::build");
+    assert_eq!(pkgb_callers[0].confidence, EdgeConfidence::Ast);
+
+    // 1c. Ambiguous un-file-qualified `edges_to("New")` MUST tag as `Name` (never `Ast`),
+    //     so `inspect`/`impact` querying both `sym.id` and `sym.qualified_name` cannot
+    //     upgrade `pkgB.New()` into an `Ast` caller of `pkgA::New`!
+    let bare_new_callers = store.edges_to(&scope, "New").unwrap();
+    assert_eq!(bare_new_callers.len(), 1);
+    assert_eq!(
+        bare_new_callers[0].confidence,
+        EdgeConfidence::Name,
+        "ambiguous un-file-qualified edges_to(\"New\") must never return EdgeConfidence::Ast"
+    );
+
+    // 2. Longest Go `target_dir` suffix: `.../internal/codes` matches `internal/codes/codes.go`, NOT `codes/codes.go`!
+    let top_codes = store
+        .edges_to(&scope, "codes/codes.go::ExitForCode")
+        .unwrap();
+    assert!(
+        top_codes.is_empty(),
+        "import .../internal/codes must not match top-level codes/codes.go: {top_codes:?}"
+    );
+    let internal_codes = store
+        .edges_to(&scope, "internal/codes/codes.go::ExitForCode")
+        .unwrap();
+    assert_eq!(internal_codes.len(), 1);
+    assert_eq!(internal_codes[0].src, "cmd/cli/main.go::runCli");
+    assert_eq!(internal_codes[0].confidence, EdgeConfidence::Ast);
+
+    // 3. Unimported cross-file Python call -> `EdgeConfidence::Name` on both qualified and bare queries.
+    for query in ["services/billing.py::unique_helper", "unique_helper"] {
+        let py_callers = store.edges_to(&scope, query).unwrap();
+        assert_eq!(py_callers.len(), 2, "query {query}: {py_callers:?}");
+        let same_file = py_callers
+            .iter()
+            .find(|e| e.src == "services/billing.py::same_file_caller")
+            .unwrap();
+        assert_eq!(same_file.confidence, EdgeConfidence::Ast);
+        let cross_unimported = py_callers
+            .iter()
+            .find(|e| e.src == "scripts/other.py::unimported_caller")
+            .unwrap();
+        assert_eq!(
+            cross_unimported.confidence,
+            EdgeConfidence::Name,
+            "unimported cross-file Python call must be Name for query {query}"
+        );
+    }
+
+    // 4. Multi-crate Rust workspace boundary: `crate-b`'s `use crate::util::parse` must NEVER match `crate-a`!
+    let crate_a_edges = store
+        .edges_to(&scope, "crates/crate-a/src/util.rs::parse")
+        .unwrap();
+    assert!(
+        crate_a_edges
+            .iter()
+            .all(|e| e.file == "crates/crate-c/src/lib.rs" && e.confidence == EdgeConfidence::Ast),
+        "expected only crate-c Ast edges for crate-a::util::parse, got: {crate_a_edges:?}"
+    );
+    let crate_a_calls: Vec<_> = crate_a_edges
+        .iter()
+        .filter(|e| e.kind == edge_kind::CALLS)
+        .collect();
+    assert_eq!(crate_a_calls.len(), 1);
+    assert_eq!(crate_a_calls[0].src, "crates/crate-c/src/lib.rs::run_c");
+
+    let crate_b_edges = store
+        .edges_to(&scope, "crates/crate-b/src/util.rs::parse")
+        .unwrap();
+    assert!(
+        crate_b_edges
+            .iter()
+            .all(|e| e.file == "crates/crate-b/src/lib.rs" && e.confidence == EdgeConfidence::Ast),
+        "expected only crate-b Ast edges for crate-b::util::parse, got: {crate_b_edges:?}"
+    );
+    let crate_b_calls: Vec<_> = crate_b_edges
+        .iter()
+        .filter(|e| e.kind == edge_kind::CALLS)
+        .collect();
+    assert_eq!(crate_b_calls.len(), 1);
+    assert_eq!(crate_b_calls[0].src, "crates/crate-b/src/lib.rs::run_b");
+}
+
+#[test]
+fn v3_idx4_configured_embed_model_with_zero_rows_does_not_fallback_and_git_honors_master_head() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+
+    // Initialize repo directly on `master` AND create an older side `main` branch (no `origin/HEAD`).
+    run_git(&repo, &["init", "-b", "master"]);
+    run_git(&repo, &["config", "user.email", "test@aira.local"]);
+    run_git(&repo, &["config", "user.name", "AIRA Test"]);
+
+    write_rel(&repo, "docs/guide.md", "# Guide\n\nVector model test.\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial on master"]);
+    let stale_main_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["branch", "main", &stale_main_sha]);
+
+    // Advance `master` with `.aira/config` configuring `qwen3-embedding:0.6b`.
+    write_rel(
+        &repo,
+        ".aira/config",
+        r#"{
+  "schema": 2,
+  "intel": {
+    "gpu": {
+      "embed_model": "qwen3-embedding:0.6b"
+    }
+  }
+}"#,
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "configure qwen3 on master"]);
+    let master_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(master_sha, stale_main_sha);
+
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let scope = WorktreeScope::new(common, repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    let synced = store.sync(&scope, false).unwrap();
+    assert_eq!(
+        synced.base_sha.as_deref(),
+        Some(master_sha.as_str()),
+        "local repo with HEAD -> refs/heads/master must prefer master over stale main"
+    );
+
+    // Populate DB ONLY with same-dimension rows from an incompatible model (`mxbai-embed-large`).
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:docs/guide.md:guide".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/guide.md".to_string()),
+                blob_sha: Some("b1".to_string()),
+                model: "mxbai-embed-large".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+
+    // `search_embeddings` (without explicit model_filter) resolves `.aira/config`'s
+    // `qwen3-embedding:0.6b` and MUST return 0 hits rather than mixing `mxbai-embed-large`!
+    let hits_before_embed = store
+        .search_embeddings(&scope, &[1.0, 0.0, 0.0], None, 10)
+        .unwrap();
+    assert!(
+        hits_before_embed.is_empty(),
+        "configured model with 0 rows must not fall back to mxbai-embed-large: {hits_before_embed:?}"
+    );
+
+    // Once `qwen3-embedding:0.6b` is embedded, `search_embeddings` returns ONLY `qwen3` hits.
+    store
+        .upsert_embedding(
+            &scope,
+            &EmbeddingRecord {
+                key: "doc:docs/guide.md:guide".to_string(),
+                kind: "doc".to_string(),
+                path: Some("docs/guide.md".to_string()),
+                blob_sha: Some("b1".to_string()),
+                model: "qwen3-embedding:0.6b".to_string(),
+                encoding: VectorEncoding::F16,
+                vector: vec![1.0, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+    let hits_after_embed = store
+        .search_embeddings(&scope, &[1.0, 0.0, 0.0], None, 10)
+        .unwrap();
+    assert_eq!(hits_after_embed.len(), 1);
+    assert_eq!(hits_after_embed[0].model, "qwen3-embedding:0.6b");
 }

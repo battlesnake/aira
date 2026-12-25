@@ -1,7 +1,7 @@
 use intel_parse::{
     github_slug, resolve_doc_metadata, scip_proto, symbol_info_kind, symbol_role,
-    DefaultMarkdownExtractor, DefaultScipIngester, MarkdownExtractor, ParseError, ParserRegistry,
-    ScipIngester,
+    trailing_ident_segment, DefaultMarkdownExtractor, DefaultScipIngester, MarkdownExtractor,
+    ParseError, ParserRegistry, ScipIngester,
 };
 use intel_proto::{
     edge_kind, CitationsConfig, DocWeightRule, DocsConfig, EdgeConfidence, IntelConfig, SymbolKind,
@@ -749,4 +749,161 @@ fn python_async_and_tsx_components_parse_cleanly() {
         .symbols
         .iter()
         .any(|s| s.name == "Badge" && s.kind == SymbolKind::Function));
+}
+
+#[test]
+fn trailing_ident_segment_and_per_file_import_aliases_across_languages() {
+    assert_eq!(
+        trailing_ident_segment("s.evaluateAdmitQueue"),
+        "evaluateAdmitQueue"
+    );
+    assert_eq!(trailing_ident_segment("codes.ExitForCode"), "ExitForCode");
+    assert_eq!(trailing_ident_segment("mod::fn"), "fn");
+    assert_eq!(trailing_ident_segment("self.svc.charge"), "charge");
+    assert_eq!(
+        trailing_ident_segment("internal/daemon/queue.go::Server.evaluateAdmitQueue"),
+        "evaluateAdmitQueue"
+    );
+    assert_eq!(trailing_ident_segment("mod::parse::<u32>"), "parse");
+    assert_eq!(trailing_ident_segment("ptr->dispatch"), "dispatch");
+    assert_eq!(trailing_ident_segment("crate::my_macro!"), "my_macro");
+    assert_eq!(trailing_ident_segment("VR-207"), "VR-207");
+
+    let reg = ParserRegistry::new();
+
+    // Go: default package alias + explicit alias + blank import + receiver method call
+    let go_src = r#"package main
+
+import (
+	"github.com/battlesnake/aira/internal/codes"
+	errcodes "github.com/battlesnake/aira/internal/errpkg/v2"
+	_ "github.com/battlesnake/aira/internal/sideeffect"
+)
+
+func run(s *Server) int {
+	s.evaluateAdmitQueue()
+	_ = errcodes.Format("bad")
+	return codes.ExitForCode("E_NOT_FOUND")
+}
+"#;
+    let go_parsed = reg.parse_file("cmd/aira/main.go", go_src, None).unwrap();
+    assert!(go_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "codes" && i.target == "github.com/battlesnake/aira/internal/codes"));
+    assert!(go_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "errcodes"
+            && i.target == "github.com/battlesnake/aira/internal/errpkg/v2"));
+    assert!(go_parsed.imports.iter().all(|i| i.alias != "_"));
+
+    let exit_edge = go_parsed
+        .edges
+        .iter()
+        .find(|e| e.kind == edge_kind::CALLS && e.dst == "codes.ExitForCode")
+        .unwrap();
+    assert_eq!(
+        exit_edge.meta.as_ref().unwrap()["import_target"].as_str(),
+        Some("github.com/battlesnake/aira/internal/codes")
+    );
+    let recv_edge = go_parsed
+        .edges
+        .iter()
+        .find(|e| e.kind == edge_kind::CALLS && e.dst == "s.evaluateAdmitQueue")
+        .unwrap();
+    assert!(
+        recv_edge.meta.is_none(),
+        "receiver variable is not an import alias"
+    );
+
+    // Rust: use tree + alias + mod decl
+    let rs_src = r#"mod submod;
+use crate::codes::{ExitForCode, helper as h};
+use crate::billing as bill;
+
+pub fn caller() {
+    submod::func();
+    bill::charge();
+    ExitForCode();
+    h();
+}
+"#;
+    let rs_parsed = reg.parse_file("src/caller.rs", rs_src, None).unwrap();
+    assert!(rs_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "submod" && i.target == "submod"));
+    assert!(rs_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "bill" && i.target == "crate::billing"));
+    assert!(rs_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "h" && i.target == "crate::codes::helper"));
+    let sub_call = rs_parsed
+        .edges
+        .iter()
+        .find(|e| e.kind == edge_kind::CALLS && e.dst == "submod::func")
+        .unwrap();
+    assert_eq!(
+        sub_call.meta.as_ref().unwrap()["import_target"].as_str(),
+        Some("submod")
+    );
+
+    // Python: import as + from import + unresolved self.svc.charge
+    let py_src = r#"import services.billing as bill
+from services.auth import verify as check_auth
+
+class Handler:
+    def handle(self):
+        check_auth()
+        bill.invoice()
+        return self.svc.charge()
+"#;
+    let py_parsed = reg.parse_file("services/handler.py", py_src, None).unwrap();
+    assert!(py_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "bill" && i.target == "services.billing"));
+    assert!(py_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "check_auth" && i.target == "services.auth.verify"));
+    let bill_call = py_parsed
+        .edges
+        .iter()
+        .find(|e| e.kind == edge_kind::CALLS && e.dst == "bill.invoice")
+        .unwrap();
+    assert_eq!(
+        bill_call.meta.as_ref().unwrap()["import_target"].as_str(),
+        Some("services.billing")
+    );
+    let self_call = py_parsed
+        .edges
+        .iter()
+        .find(|e| e.kind == edge_kind::CALLS && e.dst == "self.svc.charge")
+        .unwrap();
+    assert!(self_call.meta.is_none());
+
+    // TypeScript: namespace + named + default imports
+    let ts_src = r#"import * as api from "./api";
+import { Helper as H } from "./helper";
+
+export function run(svc: any) {
+    api.send();
+    H();
+    svc.charge();
+}
+"#;
+    let ts_parsed = reg.parse_file("web/app.ts", ts_src, None).unwrap();
+    assert!(ts_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "api" && i.target == "./api"));
+    assert!(ts_parsed
+        .imports
+        .iter()
+        .any(|i| i.alias == "H" && i.target == "./helper::Helper"));
 }
