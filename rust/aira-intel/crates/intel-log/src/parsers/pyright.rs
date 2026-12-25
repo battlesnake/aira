@@ -59,7 +59,8 @@ pub fn parse(content: &str, worktree_dir: &str) -> Vec<RawFailure> {
         let line = lines[i];
         if let Some(caps) = PYRIGHT_LINE_RE.captures(line) {
             let severity = caps[4].to_ascii_lowercase();
-            if severity == "information" {
+            // Exclude both `information` and `warning` diagnostics from failure counts.
+            if severity != "error" {
                 i += 1;
                 continue;
             }
@@ -142,7 +143,7 @@ fn try_parse_json(content: &str, worktree_dir: &str) -> Option<Vec<RawFailure>> 
     let mut out = Vec::new();
     for diag in parsed.general_diagnostics {
         let sev = diag.severity.to_ascii_lowercase();
-        if sev == "information" {
+        if sev != "error" {
             continue;
         }
         let file = normalize_repo_path(&diag.file, worktree_dir);

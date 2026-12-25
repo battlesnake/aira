@@ -14,6 +14,18 @@ pub const DEFAULT_SCOUT_TIMEOUT_MS: u64 = 9_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 1024;
 pub const DEFAULT_MAX_INPUT_PROMPT_TOKENS: u32 = 4096;
 
+/// Optional read-only environment variable overriding `intel.gpu.embed_url`.
+/// Must be loopback-only (`http://127.0.0.1...`, `http://localhost...`, `http://[::1]...`),
+/// or empty (`""`) to explicitly disable embeddings without editing `.aira/config`.
+pub const ENV_AIRA_INTEL_EMBED_URL: &str = "AIRA_INTEL_EMBED_URL";
+/// Optional read-only environment variable setting the model name sent to `/v1/embeddings`.
+pub const ENV_AIRA_INTEL_EMBED_MODEL: &str = "AIRA_INTEL_EMBED_MODEL";
+/// Optional read-only environment variable overriding `intel.gpu.llm_url`.
+/// Must be loopback-only, or empty (`""`) to explicitly disable the local LLM.
+pub const ENV_AIRA_INTEL_LLM_URL: &str = "AIRA_INTEL_LLM_URL";
+/// Optional read-only environment variable setting the model name sent to `/v1/chat/completions`.
+pub const ENV_AIRA_INTEL_LLM_MODEL: &str = "AIRA_INTEL_LLM_MODEL";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("E_CONFIG_INVALID: {0}")]
@@ -107,6 +119,18 @@ impl IntelConfig {
                 }
             }
         }
+        for (field, model_opt) in [
+            ("intel.gpu.llm_model", &self.gpu.llm_model),
+            ("intel.gpu.embed_model", &self.gpu.embed_model),
+        ] {
+            if let Some(model) = model_opt {
+                if !is_valid_gpu_model_name(model) {
+                    return Err(ConfigError::Invalid(format!(
+                    "{field} must be a non-empty model identifier <= {MAX_GPU_MODEL_NAME_LEN} chars without leading/trailing whitespace or control characters (got {model:?})"
+                )));
+                }
+            }
+        }
         if let Some(slots) = self.gpu.max_slots {
             if slots == 0 {
                 return Err(ConfigError::Invalid(
@@ -145,9 +169,35 @@ impl IntelConfig {
             .as_deref()
             .unwrap_or(DEFAULT_VERIFIES_REGEX)
     }
+
+    /// Applies read-only loopback-validated `AIRA_INTEL_{EMBED,LLM}_{URL,MODEL}`
+    /// environment overrides onto `self.gpu`.
+    pub fn apply_gpu_env_overrides(&mut self) -> Result<(), ConfigError> {
+        self.gpu.apply_env_overrides()
+    }
+
+    /// Pure, unit-testable helper for [`IntelConfig::apply_gpu_env_overrides`].
+    pub fn apply_gpu_env_overrides_from<F>(&mut self, get_env: F) -> Result<(), ConfigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        self.gpu.apply_env_overrides_from(get_env)
+    }
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
+pub const MAX_GPU_MODEL_NAME_LEN: usize = 256;
+
+/// Returns `true` iff `model` is a bounded, trimmed, control-char-free model identifier.
+pub fn is_valid_gpu_model_name(model: &str) -> bool {
+    !model.is_empty()
+        && model == model.trim()
+        && model.len() <= MAX_GPU_MODEL_NAME_LEN
+        && !model.chars().any(char::is_control)
+}
+
+/// Returns `true` iff `url` is a plain `http://` URL targeting loopback only
+/// (`127.0.0.1`, `localhost`, or `[::1]`) with no whitespace, userinfo, or port 0.
+pub fn is_loopback_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return false;
@@ -266,6 +316,14 @@ pub struct GpuConfig {
     pub scout_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Optional model name sent to `/v1/chat/completions` (configurable in `.aira/config`
+    /// or overridden at runtime via `AIRA_INTEL_LLM_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    /// Optional model name sent to `/v1/embeddings` (configurable in `.aira/config`
+    /// or overridden at runtime via `AIRA_INTEL_EMBED_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_model: Option<String>,
 }
 
 impl GpuConfig {
@@ -276,6 +334,72 @@ impl GpuConfig {
             && self.max_slots.is_none()
             && self.scout_timeout_ms.is_none()
             && self.max_output_tokens.is_none()
+            && self.llm_model.is_none()
+            && self.embed_model.is_none()
+    }
+
+    /// Applies optional read-only `AIRA_INTEL_{EMBED,LLM}_{URL,MODEL}` environment
+    /// overrides in-place. Rejects any non-loopback URL via [`is_loopback_http_url`].
+    /// An explicit empty string (`""` or whitespace-only) clears the endpoint/model so
+    /// A/B arms can disable endpoints without editing `.aira/config`.
+    pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
+        self.apply_env_overrides_from(|key| std::env::var(key).ok())
+    }
+
+    /// Pure, unit-testable helper for [`GpuConfig::apply_env_overrides`].
+    pub fn apply_env_overrides_from<F>(&mut self, mut get_env: F) -> Result<(), ConfigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if let Some(raw) = get_env(ENV_AIRA_INTEL_EMBED_URL) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.embed_url = None;
+            } else if !is_loopback_http_url(trimmed) {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_AIRA_INTEL_EMBED_URL} must be a localhost/127.0.0.1 HTTP URL (got {raw:?})"
+                )));
+            } else {
+                self.embed_url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw) = get_env(ENV_AIRA_INTEL_LLM_URL) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.llm_url = None;
+            } else if !is_loopback_http_url(trimmed) {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_AIRA_INTEL_LLM_URL} must be a localhost/127.0.0.1 HTTP URL (got {raw:?})"
+                )));
+            } else {
+                self.llm_url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw) = get_env(ENV_AIRA_INTEL_EMBED_MODEL) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.embed_model = None;
+            } else if !is_valid_gpu_model_name(trimmed) {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_AIRA_INTEL_EMBED_MODEL} must be <= {MAX_GPU_MODEL_NAME_LEN} chars without control characters (got {raw:?})"
+                )));
+            } else {
+                self.embed_model = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw) = get_env(ENV_AIRA_INTEL_LLM_MODEL) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.llm_model = None;
+            } else if !is_valid_gpu_model_name(trimmed) {
+                return Err(ConfigError::Invalid(format!(
+                    "{ENV_AIRA_INTEL_LLM_MODEL} must be <= {MAX_GPU_MODEL_NAME_LEN} chars without control characters (got {raw:?})"
+                )));
+            } else {
+                self.llm_model = Some(trimmed.to_string());
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_max_slots(&self) -> usize {
@@ -371,4 +495,162 @@ pub struct EntryKeyConfig {
     pub key_type: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map_env(pairs: &[(&str, &str)]) -> impl FnMut(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn gpu_env_overrides_validate_loopback_urls() {
+        for ok_url in [
+            "http://127.0.0.1:18422/v1",
+            "http://localhost:18422/v1",
+            "http://[::1]:18422/v1",
+        ] {
+            let mut cfg = IntelConfig::default();
+            cfg.apply_gpu_env_overrides_from(map_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, ok_url),
+                (ENV_AIRA_INTEL_LLM_URL, ok_url),
+            ]))
+            .expect("loopback url accepted");
+            assert_eq!(cfg.gpu.embed_url.as_deref(), Some(ok_url));
+            assert_eq!(cfg.gpu.llm_url.as_deref(), Some(ok_url));
+            cfg.validate().expect("config remains valid");
+        }
+
+        for bad_url in [
+            "https://127.0.0.1:18422/v1",
+            "http://example.com:18422/v1",
+            "https://api.openai.com/v1",
+            "http://0.0.0.0:18422/v1",
+            "http://192.168.1.10:18422/v1",
+            "http://127.0.0.1@evil.com:18422/v1",
+            "http://localhost.evil.com:18422/v1",
+            "http://127.0.0.1:0/v1",
+        ] {
+            let mut cfg_embed = IntelConfig::default();
+            assert!(
+                cfg_embed
+                    .apply_gpu_env_overrides_from(map_env(&[(ENV_AIRA_INTEL_EMBED_URL, bad_url)]))
+                    .is_err(),
+                "must reject non-loopback embed url {bad_url:?}"
+            );
+            let mut cfg_llm = IntelConfig::default();
+            assert!(
+                cfg_llm
+                    .apply_gpu_env_overrides_from(map_env(&[(ENV_AIRA_INTEL_LLM_URL, bad_url)]))
+                    .is_err(),
+                "must reject non-loopback llm url {bad_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_env_overrides_support_clean_arm1_arm2_arm3_switching() {
+        let base_from_file = IntelConfig {
+            gpu: GpuConfig {
+                embed_url: Some("http://127.0.0.1:9999/v1".to_string()),
+                llm_url: Some("http://127.0.0.1:9998/v1".to_string()),
+                ..GpuConfig::default()
+            },
+            ..IntelConfig::default()
+        };
+
+        // Arm 1: both endpoints explicitly disabled via empty strings even when `.aira/config` sets them.
+        let mut arm1 = base_from_file.clone();
+        arm1.apply_gpu_env_overrides_from(map_env(&[
+            (ENV_AIRA_INTEL_EMBED_URL, ""),
+            (ENV_AIRA_INTEL_LLM_URL, "   "),
+        ]))
+        .expect("arm1 overrides");
+        assert_eq!(arm1.gpu.embed_url, None);
+        assert_eq!(arm1.gpu.llm_url, None);
+        assert_eq!(arm1.gpu.embed_model, None);
+        assert_eq!(arm1.gpu.llm_model, None);
+
+        // Arm 2: embeddings only, LLM explicitly disabled.
+        let mut arm2 = base_from_file.clone();
+        arm2.apply_gpu_env_overrides_from(map_env(&[
+            (ENV_AIRA_INTEL_EMBED_URL, "http://127.0.0.1:18422/v1"),
+            (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+            (ENV_AIRA_INTEL_LLM_URL, ""),
+        ]))
+        .expect("arm2 overrides");
+        assert_eq!(
+            arm2.gpu.embed_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm2.gpu.embed_model.as_deref(),
+            Some("qwen3-embedding:0.6b")
+        );
+        assert_eq!(arm2.gpu.llm_url, None);
+
+        // Arm 3: both embeddings and LLM enabled with explicit models.
+        let mut arm3 = IntelConfig::default();
+        arm3.apply_gpu_env_overrides_from(map_env(&[
+            (ENV_AIRA_INTEL_EMBED_URL, "http://127.0.0.1:18422/v1"),
+            (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+            (ENV_AIRA_INTEL_LLM_URL, "http://127.0.0.1:18422/v1"),
+            (ENV_AIRA_INTEL_LLM_MODEL, "qwen2.5-coder:7b-instruct-q4_K_M"),
+        ]))
+        .expect("arm3 overrides");
+        assert_eq!(
+            arm3.gpu.embed_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm3.gpu.embed_model.as_deref(),
+            Some("qwen3-embedding:0.6b")
+        );
+        assert_eq!(
+            arm3.gpu.llm_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm3.gpu.llm_model.as_deref(),
+            Some("qwen2.5-coder:7b-instruct-q4_K_M")
+        );
+
+        // Blank, padded, control-char, or oversized (>256 chars) model names are rejected.
+        for bad_model in [
+            "".to_string(),
+            "   ".to_string(),
+            " leading-space".to_string(),
+            "bad\nmodel".to_string(),
+            "bad\0model".to_string(),
+            "m".repeat(MAX_GPU_MODEL_NAME_LEN + 1),
+        ] {
+            let bad_cfg = IntelConfig {
+                gpu: GpuConfig {
+                    embed_model: Some(bad_model.clone()),
+                    ..GpuConfig::default()
+                },
+                ..IntelConfig::default()
+            };
+            assert!(
+                bad_cfg.validate().is_err(),
+                "expected validate() to reject embed_model {bad_model:?}"
+            );
+        }
+        let mut env_cfg = IntelConfig::default();
+        assert!(env_cfg
+            .apply_gpu_env_overrides_from(map_env(&[(ENV_AIRA_INTEL_EMBED_MODEL, "bad\rmodel")]))
+            .is_err());
+        assert!(env_cfg
+            .apply_gpu_env_overrides_from(map_env(&[(
+                ENV_AIRA_INTEL_LLM_MODEL,
+                &"x".repeat(MAX_GPU_MODEL_NAME_LEN + 1)
+            )]))
+            .is_err());
+    }
 }

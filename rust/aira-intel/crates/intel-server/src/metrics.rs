@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 /// Environment variable overriding the local metrics JSONL file path (primarily for tests).
 pub const ENV_AIRA_INTEL_METRICS_PATH: &str = "AIRA_INTEL_METRICS_PATH";
 
+/// Environment variable disabling local telemetry writes when set to `1`/`true`/`yes`/`on`.
+pub const ENV_AIRA_INTEL_METRICS_DISABLE: &str = "AIRA_INTEL_METRICS_DISABLE";
+
 /// Maximum file size (10 MiB) before `intel-metrics.jsonl` auto-rotates to `.1`.
 pub const MAX_METRICS_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -99,16 +102,75 @@ impl MetricsRecord {
     }
 }
 
+/// Returns `true` when `AIRA_INTEL_METRICS_DISABLE` requests telemetry suppression.
+pub fn is_metrics_disabled_for_env(disable_val: Option<&str>) -> bool {
+    matches!(
+        disable_val.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+    )
+}
+
+/// Returns `true` when `AIRA_INTEL_METRICS_DISABLE` is active in the current process environment.
+pub fn is_metrics_disabled() -> bool {
+    is_metrics_disabled_for_env(env::var(ENV_AIRA_INTEL_METRICS_DISABLE).ok().as_deref())
+}
+
+/// Returns `true` when running inside a `rustc --test` unit, integration, or bin-test harness.
+///
+/// Cargo places every `rustc --test` executable under `target/<profile>/deps/<name>-<hash>`,
+/// whereas real `aira-intel` builds live directly in `target/<profile>/aira-intel` or `$BINDIR`.
+/// Checking both `cfg!(test)` and the `deps` harness directory ensures integration tests in
+/// `tests/*.rs` and bin tests in `src/main.rs` never pollute the user's real `$XDG_STATE_HOME`.
+pub fn is_test_harness_binary() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|dir| dir == "deps")
+        })
+        .unwrap_or(false)
+}
+
 /// Resolves the metrics JSONL path:
-/// 1. `$AIRA_INTEL_METRICS_PATH`
-/// 2. `$XDG_STATE_HOME/aira/intel-metrics.jsonl`
-/// 3. `$HOME/.local/state/aira/intel-metrics.jsonl`
+/// - Returns `None` whenever `AIRA_INTEL_METRICS_DISABLE=1` is set.
+/// - Returns `Some($AIRA_INTEL_METRICS_PATH)` when explicitly provided.
+/// - Returns `None` under `#[cfg(test)]` or `cargo test` harness binaries so tests never touch
+///   the user's real `$XDG_STATE_HOME/aira/intel-metrics.jsonl`.
+/// - Otherwise resolves `$XDG_STATE_HOME/aira/intel-metrics.jsonl` or
+///   `$HOME/.local/state/aira/intel-metrics.jsonl`.
 pub fn resolve_metrics_path() -> Option<PathBuf> {
-    resolve_metrics_path_from(
+    resolve_metrics_path_with_gate(
         env::var(ENV_AIRA_INTEL_METRICS_PATH).ok().as_deref(),
+        env::var(ENV_AIRA_INTEL_METRICS_DISABLE).ok().as_deref(),
+        is_test_harness_binary(),
         env::var("XDG_STATE_HOME").ok().as_deref(),
         env::var("HOME").ok().as_deref(),
     )
+}
+
+/// Gate-aware pure precedence helper for [`resolve_metrics_path`].
+pub fn resolve_metrics_path_with_gate(
+    explicit: Option<&str>,
+    disable_env: Option<&str>,
+    in_test_harness: bool,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if is_metrics_disabled_for_env(disable_env) {
+        return None;
+    }
+    if let Some(val) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(val));
+    }
+    if in_test_harness {
+        return None;
+    }
+    resolve_metrics_path_from(None, xdg_state_home, home)
 }
 
 /// Pure precedence helper for [`resolve_metrics_path`] (testable without mutating env).
@@ -602,5 +664,100 @@ mod tests {
             gpu_used: false,
         };
         append_metrics_record(tmp.path(), &rec);
+    }
+
+    #[test]
+    fn test_runs_and_disable_env_never_touch_user_state_dir_by_default() {
+        let tmp = make_tmp();
+        let fake_xdg = tmp.path().join("user-xdg-state");
+        let fake_home = tmp.path().join("user-home");
+        let fake_xdg_str = fake_xdg.display().to_string();
+        let fake_home_str = fake_home.display().to_string();
+
+        // 1. Under test harness without explicit override path, default resolution is None.
+        assert_eq!(
+            resolve_metrics_path_with_gate(
+                None,
+                None,
+                true,
+                Some(&fake_xdg_str),
+                Some(&fake_home_str),
+            ),
+            None
+        );
+        // Live `resolve_metrics_path()` inside `cargo test` (without AIRA_INTEL_METRICS_PATH) is None.
+        if env::var_os(ENV_AIRA_INTEL_METRICS_PATH).is_none() {
+            assert_eq!(resolve_metrics_path(), None);
+        }
+
+        // 2. Explicit temp override path in tests IS honored unless disabled via AIRA_INTEL_METRICS_DISABLE=1.
+        let explicit_tmp = tmp.path().join("custom-test-metrics.jsonl");
+        let explicit_str = explicit_tmp.display().to_string();
+        assert_eq!(
+            resolve_metrics_path_with_gate(
+                Some(&explicit_str),
+                None,
+                true,
+                Some(&fake_xdg_str),
+                Some(&fake_home_str),
+            ),
+            Some(explicit_tmp)
+        );
+        assert_eq!(
+            resolve_metrics_path_with_gate(
+                Some(&explicit_str),
+                Some("1"),
+                false,
+                Some(&fake_xdg_str),
+                Some(&fake_home_str),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_metrics_path_with_gate(
+                None,
+                Some("true"),
+                false,
+                Some(&fake_xdg_str),
+                Some(&fake_home_str),
+            ),
+            None
+        );
+        // Production binary (`in_test_harness = false`, not disabled) still resolves XDG_STATE_HOME.
+        assert_eq!(
+            resolve_metrics_path_with_gate(
+                None,
+                Some("0"),
+                false,
+                Some(&fake_xdg_str),
+                Some(&fake_home_str),
+            ),
+            Some(fake_xdg.join("aira").join("intel-metrics.jsonl"))
+        );
+
+        // 3. Dispatching RPCs through a default IntelServer (metrics_path: None) in tests
+        //    is a complete telemetry no-op and never creates or writes user state dirs.
+        let srv = crate::IntelServer::new(
+            crate::ServerConfig::new(tmp.path().join("intel.sock")),
+            std::sync::Arc::new(crate::WorkspaceBackend::with_stubs()),
+        );
+        let ping_resp = srv.dispatch(&RpcRequest::new(
+            "t6-ping",
+            "",
+            "",
+            ToolName::Ping,
+            json!({}),
+        ));
+        assert!(ping_resp.ok);
+        let met_resp = srv.dispatch(&RpcRequest::new(
+            "t6-met",
+            "",
+            "",
+            ToolName::Metrics,
+            json!({ "since_hours": 1 }),
+        ));
+        assert!(met_resp.ok);
+        assert!(!fake_xdg.exists(), "must never create fake XDG_STATE_HOME");
+        assert!(!fake_home.exists(), "must never create fake HOME state dir");
     }
 }

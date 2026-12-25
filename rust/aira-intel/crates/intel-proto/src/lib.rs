@@ -15,18 +15,23 @@ pub mod verify;
 
 pub use budget::{estimate_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS};
 pub use config::{
-    AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig, EntryClassConfig, EntryKeyConfig,
-    EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig, ProjectConfigSubset, UnitGlob,
-    DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT, DEFAULT_MAX_INPUT_PROMPT_TOKENS,
-    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS, DEFAULT_VERIFIES_REGEX,
-    DEFAULT_VRAM_BUDGET,
+    is_loopback_http_url, AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig,
+    EntryClassConfig, EntryKeyConfig, EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig,
+    ProjectConfigSubset, UnitGlob, DEFAULT_COVERS_REGEX, DEFAULT_DOC_WEIGHT,
+    DEFAULT_MAX_INPUT_PROMPT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_SLOTS,
+    DEFAULT_SCOUT_TIMEOUT_MS, DEFAULT_VERIFIES_REGEX, DEFAULT_VRAM_BUDGET,
+    ENV_AIRA_INTEL_EMBED_MODEL, ENV_AIRA_INTEL_EMBED_URL, ENV_AIRA_INTEL_LLM_MODEL,
+    ENV_AIRA_INTEL_LLM_URL,
 };
 pub use domain::{
     edge_kind, CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
     LedgerClassSchema, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
 };
 pub use glob::{glob_matches, normalize_rel_path};
-pub use ident::{escape_fts5_term, expand_fts_or_query, split_identifier_tokens, MAX_FTS_OR_TERMS};
+pub use ident::{
+    escape_fts5_term, expand_fts_or_query, is_fts_stop_word, split_identifier_tokens,
+    MAX_FTS_OR_TERMS,
+};
 pub use plugin::{
     EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput, LogParserPluginInput,
     LogParserPluginOutput, PluginLogFailure, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
@@ -40,12 +45,13 @@ pub use rpc::{
     MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use tools::{
-    CallerGroups, CitationDiff, ConflictHunk, DiagnoseParams, DiagnoseResult, DiagnosticFinding,
-    DiffDiagnosticsReport, DocsOperation, DocsParams, DocsResult, ExclusionsSummary, GpuMapSummary,
-    ImpactNode, ImpactOperation, ImpactParams, ImpactResult, IndexHint, InspectBatchItem,
-    InspectOperation, InspectParams, InspectResult, LanguageCount, LedgerDetail, PrSnapshotReport,
-    PreflightReport, RepoMapResult, ScoutParams, StructuredQueryResult, TestCoverageItem,
-    TestCoverageKind, TopDocSummary, UnitCount, MAX_INSPECT_BATCH,
+    CallerGroups, CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk, DiagnoseParams,
+    DiagnoseResult, DiagnosticFinding, DiffDiagnosticsReport, DocsOperation, DocsParams,
+    DocsResult, ExclusionsSummary, GpuMapSummary, ImpactNode, ImpactOperation, ImpactParams,
+    ImpactResult, IndexHint, InspectBatchItem, InspectOperation, InspectParams, InspectResult,
+    LanguageCount, LedgerDetail, PrSnapshotReport, PreflightReport, RepoMapResult, ScoutParams,
+    StructuredQueryResult, TestCoverageItem, TestCoverageKind, TopDocSummary, UnitCount,
+    MAX_INSPECT_BATCH,
 };
 pub use vector::{
     cosine_similarity, cosine_similarity_f16, decode_f16_le, encode_f16_le, f16_to_f32, f32_to_f16,

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,9 +19,9 @@ use intel_proto::{
     SyncParams, VerifiedBrief, MAX_BUDGET_TOKENS,
 };
 use intel_scout::{
-    compute_cited_blobs, git_blob_sha, run_pr_eval, warm_cache, GpuSlotPool, LocalScoutEngine,
-    PrEvalCase, ScoredVectorHit, ScoutEngine, ScoutError, StubScout, VectorIndex, VectorItem,
-    VerifiedBriefCache, WarmCacheReport, WarmTarget, DEFAULT_SCOUT_MAX_TOKENS,
+    compute_cited_blobs, git_blob_sha, run_pr_eval_with_engine, warm_cache, GpuSlotPool,
+    LocalScoutEngine, PrEvalCase, ScoredVectorHit, ScoutEngine, ScoutError, StubScout, VectorIndex,
+    VectorItem, VerifiedBriefCache, WarmCacheReport, WarmTarget, DEFAULT_SCOUT_MAX_TOKENS,
 };
 use intel_store::{
     git, EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
@@ -34,27 +34,173 @@ use thiserror::Error;
 
 use crate::embed::{run_embed, EmbedChunkSource, SqliteEmbedSource};
 
-/// Minimum overlay file count that triggers a debounced background auto-sync.
-pub const AUTO_SYNC_OVERLAY_THRESHOLD: usize = 25;
-
 /// Minimum seconds between background auto-sync triggers for the same repo.
 pub const AUTO_SYNC_DEBOUNCE_SECS: u64 = 120;
 
 /// Set `AIRA_INTEL_AUTO_SYNC=0` to disable debounced background auto-sync.
 pub const ENV_AIRA_INTEL_AUTO_SYNC: &str = "AIRA_INTEL_AUTO_SYNC";
 
-/// Per-`repo_common_dir` debounce and in-flight tracking state for background auto-sync.
-#[derive(Debug, Clone)]
-pub struct AutoSyncState {
-    pub last_triggered: Instant,
-    pub in_flight: Arc<AtomicBool>,
+fn is_git_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Coordinates debounced, non-blocking background auto-sync per `repo_common_dir`.
+fn read_packed_ref(common_dir: &Path, ref_name: &str) -> Option<String> {
+    let raw = fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(sha), Some(rname)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if rname == ref_name && is_git_hex_oid(sha) {
+            return Some(sha.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_origin_head_branch(common_dir: &Path) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD")) {
+        let trimmed = raw.trim();
+        let sym = trimmed
+            .strip_prefix("ref:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Some(branch) = sym
+            .strip_prefix("refs/remotes/origin/")
+            .or_else(|| sym.strip_prefix("refs/heads/"))
+            .filter(|b| !b.is_empty())
+        {
+            return Some(branch.to_string());
+        }
+    }
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(common_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sym = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    sym.strip_prefix("refs/remotes/origin/")
+        .or_else(|| sym.strip_prefix("refs/heads/"))
+        .filter(|b| !b.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_ref_in_common_dir(common_dir: &Path, ref_name: &str) -> Option<String> {
+    // 1. Fast path: loose ref file `<common_dir>/refs/heads/<branch>` (~5µs, zero subprocesses).
+    if let Ok(raw) = fs::read_to_string(common_dir.join(ref_name)) {
+        let trimmed = raw.trim();
+        if is_git_hex_oid(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    // 2. Pure-Rust `<common_dir>/packed-refs` lookup.
+    if let Some(sha) = read_packed_ref(common_dir, ref_name) {
+        return Some(sha);
+    }
+    // 3. Fallback to `git --git-dir` (covers symbolic refs and git reftables).
+    let spec = format!("{ref_name}^{{commit}}");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(common_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    is_git_hex_oid(&sha).then_some(sha)
+}
+
+/// Resolves the repository's default branch commit SHA strictly from `repo_common_dir`
+/// (honoring `refs/remotes/origin/HEAD` first to match `intel-store`, then
+/// `refs/heads/main` / `refs/heads/master`), NEVER from a caller's feature worktree `HEAD`.
+pub fn resolve_default_branch_sha(repo_common_dir: &Path) -> Option<String> {
+    if !repo_common_dir.exists() {
+        return None;
+    }
+    if let Some(origin_branch) = resolve_origin_head_branch(repo_common_dir) {
+        let local_ref = format!("refs/heads/{origin_branch}");
+        if let Some(sha) = resolve_ref_in_common_dir(repo_common_dir, &local_ref) {
+            return Some(sha);
+        }
+    }
+
+    let prefer_master = fs::read_to_string(repo_common_dir.join("HEAD"))
+        .ok()
+        .is_some_and(|h| h.trim() == "ref: refs/heads/master");
+
+    let candidates = if prefer_master {
+        ["refs/heads/master", "refs/heads/main"]
+    } else {
+        ["refs/heads/main", "refs/heads/master"]
+    };
+    candidates
+        .into_iter()
+        .find_map(|r| resolve_ref_in_common_dir(repo_common_dir, r))
+}
+
+type SharedSyncResult = Result<(IndexState, SyncData), BackendError>;
+type EmbedJobKey = (intel_proto::EmbedScope, bool, Option<usize>, Option<usize>);
+type SharedEmbedResult = Result<(IndexState, EmbedResult), BackendError>;
+
+#[derive(Debug, Default)]
+struct SyncSlot {
+    in_flight: bool,
+    in_flight_force: bool,
+    generation: u64,
+    last_triggered: Option<Instant>,
+    last_outcome: Option<(u64, Option<SharedSyncResult>)>,
+}
+
+#[derive(Debug, Default)]
+struct EmbedSlot {
+    in_flight: bool,
+    in_flight_key: Option<EmbedJobKey>,
+    generation: u64,
+    last_outcome: Option<(u64, SharedEmbedResult)>,
+}
+
+/// Per-`repo_common_dir` synchronization state enforcing at most `1` active sync
+/// and `1` active embed per repository across background auto-sync and explicit RPCs.
+#[derive(Debug, Default)]
+pub struct AutoSyncState {
+    sync_lock: Mutex<SyncSlot>,
+    sync_cvar: Condvar,
+    embed_lock: Mutex<EmbedSlot>,
+    embed_cvar: Condvar,
+}
+
+impl AutoSyncState {
+    fn is_sync_in_flight(&self) -> bool {
+        self.sync_lock.lock().map(|s| s.in_flight).unwrap_or(false)
+    }
+
+    fn is_embed_in_flight(&self) -> bool {
+        self.embed_lock.lock().map(|s| s.in_flight).unwrap_or(false)
+    }
+}
+
+/// Coordinates debounced, non-blocking background auto-sync and per-`repo_common_dir`
+/// single-flight `sync` (`1` active) and `embed` (`1` active) execution.
 #[derive(Debug)]
 pub struct AutoSyncController {
     debounce: Duration,
-    states: Mutex<HashMap<String, AutoSyncState>>,
+    states: Mutex<HashMap<String, Arc<AutoSyncState>>>,
 }
 
 impl Default for AutoSyncController {
@@ -84,127 +230,364 @@ impl AutoSyncController {
         Self::is_enabled_for_env(env::var(ENV_AIRA_INTEL_AUTO_SYNC).ok().as_deref())
     }
 
-    /// Evaluates trigger conditions and, if eligible, atomically acquires the repo's
-    /// `in_flight` guard and spawns `sync_fn` on a detached background thread.
+    fn entry_for(&self, repo_common_dir: &str) -> Option<Arc<AutoSyncState>> {
+        let mut guard = self.states.lock().ok()?;
+        Some(Arc::clone(
+            guard
+                .entry(repo_common_dir.to_string())
+                .or_insert_with(|| Arc::new(AutoSyncState::default())),
+        ))
+    }
+
+    /// Evaluates default-branch drift and, if eligible, atomically acquires the repo's
+    /// single-flight sync slot and spawns `sync_fn` on a detached background thread.
     ///
-    /// Returns `true` if a background sync thread was spawned, `false` otherwise.
+    /// Never triggers on `overlay_files` count or feature worktree `HEAD` — triggers
+    /// strictly when `default_ref_lookup()` (`refs/heads/main` or `refs/heads/master`)
+    /// moved past `index_state.base_sha`.
     pub fn maybe_spawn<F>(
         &self,
         repo_common_dir: &str,
         index_state: &IndexState,
-        wt_head_lookup: impl FnOnce() -> Option<String>,
+        default_ref_lookup: impl FnOnce() -> Option<String>,
         enabled: bool,
         sync_fn: F,
     ) -> bool
     where
         F: FnOnce() + Send + 'static,
     {
+        self.maybe_spawn_with_result(
+            repo_common_dir,
+            index_state,
+            default_ref_lookup,
+            enabled,
+            move || {
+                sync_fn();
+                None
+            },
+        )
+    }
+
+    fn maybe_spawn_with_result<F>(
+        &self,
+        repo_common_dir: &str,
+        index_state: &IndexState,
+        default_ref_lookup: impl FnOnce() -> Option<String>,
+        enabled: bool,
+        sync_fn: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Option<SharedSyncResult> + Send + 'static,
+    {
         if !enabled || !index_state.complete || repo_common_dir.trim().is_empty() {
             return false;
         }
 
         let now = Instant::now();
-        let needs_overlay_sync = index_state.overlay_files >= AUTO_SYNC_OVERLAY_THRESHOLD;
-
-        // Fast-path pre-check under lock before invoking `wt_head_lookup`.
-        {
-            let Ok(guard) = self.states.lock() else {
-                return false;
-            };
-            if let Some(st) = guard.get(repo_common_dir) {
-                if st.in_flight.load(Ordering::Acquire) {
-                    return false;
-                }
-                if !needs_overlay_sync
-                    && now.saturating_duration_since(st.last_triggered) < self.debounce
-                {
-                    return false;
+        // Fast-path pre-check under lock before reading refs.
+        if let Ok(guard) = self.states.lock() {
+            if let Some(entry) = guard.get(repo_common_dir) {
+                if let Ok(slot) = entry.sync_lock.lock() {
+                    if slot.in_flight {
+                        return false;
+                    }
+                    if slot
+                        .last_triggered
+                        .is_some_and(|t| now.saturating_duration_since(t) < self.debounce)
+                    {
+                        return false;
+                    }
                 }
             }
         }
 
-        let should_sync = if needs_overlay_sync {
-            true
-        } else {
-            match (index_state.base_sha.as_deref(), wt_head_lookup()) {
-                (Some(base), Some(head)) => !base.is_empty() && !head.is_empty() && base != head,
-                _ => false,
+        let should_sync = match (index_state.base_sha.as_deref(), default_ref_lookup()) {
+            (Some(base), Some(default_sha)) => {
+                !base.is_empty() && !default_sha.is_empty() && base != default_sha
             }
+            _ => false,
         };
-
         if !should_sync {
             return false;
         }
 
-        let in_flight = {
-            let Ok(mut guard) = self.states.lock() else {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return false;
+        };
+        {
+            let Ok(mut slot) = entry.sync_lock.lock() else {
                 return false;
             };
-            if let Some(st) = guard.get_mut(repo_common_dir) {
-                if st.in_flight.load(Ordering::Acquire) {
-                    return false;
-                }
-                if now.saturating_duration_since(st.last_triggered) < self.debounce {
-                    return false;
-                }
-                if st
-                    .in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return false;
-                }
-                st.last_triggered = now;
-                Arc::clone(&st.in_flight)
-            } else {
-                let flag = Arc::new(AtomicBool::new(true));
-                guard.insert(
-                    repo_common_dir.to_string(),
-                    AutoSyncState {
-                        last_triggered: now,
-                        in_flight: Arc::clone(&flag),
-                    },
-                );
-                flag
+            if slot.in_flight {
+                return false;
             }
-        };
-
-        struct InFlightResetGuard {
-            flag: Arc<AtomicBool>,
-        }
-        impl Drop for InFlightResetGuard {
-            fn drop(&mut self) {
-                self.flag.store(false, Ordering::Release);
+            if slot
+                .last_triggered
+                .is_some_and(|t| now.saturating_duration_since(t) < self.debounce)
+            {
+                return false;
             }
+            slot.in_flight = true;
+            slot.in_flight_force = false;
+            slot.last_triggered = Some(now);
         }
 
+        let entry_bg = Arc::clone(&entry);
         let spawn_res = thread::Builder::new()
             .name("intel-autosync".to_string())
             .spawn(move || {
-                let _reset = InFlightResetGuard { flag: in_flight };
-                sync_fn();
+                let mut guard = SyncInFlightGuard::new(Arc::clone(&entry_bg));
+                let outcome = sync_fn();
+                guard.finish(outcome);
             });
         if spawn_res.is_err() {
-            if let Ok(guard) = self.states.lock() {
-                if let Some(st) = guard.get(repo_common_dir) {
-                    st.in_flight.store(false, Ordering::Release);
-                }
+            if let Ok(mut slot) = entry.sync_lock.lock() {
+                slot.in_flight = false;
+                slot.in_flight_force = false;
+                entry.sync_cvar.notify_all();
             }
             return false;
         }
         true
     }
 
-    /// Returns whether an auto-sync is currently in flight for `repo_common_dir`.
+    /// Runs or joins an active sync for `repo_common_dir`, guaranteeing at most `1`
+    /// active sync per repository at all times.
+    pub fn run_or_join_sync<F>(
+        &self,
+        repo_common_dir: &str,
+        force: bool,
+        run_fn: F,
+    ) -> SharedSyncResult
+    where
+        F: FnOnce() -> SharedSyncResult,
+    {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return run_fn();
+        };
+
+        {
+            let mut slot = entry
+                .sync_lock
+                .lock()
+                .map_err(|_| BackendError::Internal("repo sync slot lock poisoned".to_string()))?;
+            if slot.in_flight {
+                let can_join = !force || slot.in_flight_force;
+                let observed_gen = slot.generation;
+                while slot.in_flight && slot.generation == observed_gen {
+                    slot = entry.sync_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo sync condvar poisoned".to_string())
+                    })?;
+                }
+                if can_join {
+                    if let Some((done_gen, Some(ref shared_res))) = slot.last_outcome {
+                        if done_gen == observed_gen + 1 {
+                            return shared_res.clone();
+                        }
+                    }
+                }
+                while slot.in_flight {
+                    slot = entry.sync_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo sync condvar poisoned".to_string())
+                    })?;
+                }
+            }
+            slot.in_flight = true;
+            slot.in_flight_force = force;
+            slot.last_triggered = Some(Instant::now());
+        }
+
+        let mut guard = SyncInFlightGuard::new(entry);
+        let res = run_fn();
+        guard.finish(Some(res.clone()));
+        res
+    }
+
+    /// Runs an exclusive index/SCIP write operation under the repo's single-flight sync slot.
+    pub fn run_exclusive_sync_op<T, F>(
+        &self,
+        repo_common_dir: &str,
+        force: bool,
+        run_fn: F,
+    ) -> Result<T, BackendError>
+    where
+        F: FnOnce() -> Result<T, BackendError>,
+    {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return run_fn();
+        };
+        {
+            let mut slot = entry
+                .sync_lock
+                .lock()
+                .map_err(|_| BackendError::Internal("repo sync slot lock poisoned".to_string()))?;
+            while slot.in_flight {
+                slot = entry.sync_cvar.wait(slot).map_err(|_| {
+                    BackendError::Internal("repo sync condvar poisoned".to_string())
+                })?;
+            }
+            slot.in_flight = true;
+            slot.in_flight_force = force;
+            slot.last_triggered = Some(Instant::now());
+        }
+        let mut guard = SyncInFlightGuard::new(entry);
+        let res = run_fn();
+        guard.finish(None);
+        res
+    }
+
+    /// Runs or joins an active embedding job for `repo_common_dir`, guaranteeing at
+    /// most `1` active embed per repository at all times.
+    pub fn run_or_join_embed<F>(
+        &self,
+        repo_common_dir: &str,
+        params: &EmbedParams,
+        run_fn: F,
+    ) -> SharedEmbedResult
+    where
+        F: FnOnce() -> SharedEmbedResult,
+    {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return run_fn();
+        };
+        let key: EmbedJobKey = (
+            params.scope,
+            params.force,
+            params.batch_size,
+            params.max_chunks,
+        );
+
+        {
+            let mut slot = entry
+                .embed_lock
+                .lock()
+                .map_err(|_| BackendError::Internal("repo embed slot lock poisoned".to_string()))?;
+            if slot.in_flight {
+                let can_join = !params.force && slot.in_flight_key == Some(key);
+                let observed_gen = slot.generation;
+                while slot.in_flight && slot.generation == observed_gen {
+                    slot = entry.embed_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo embed condvar poisoned".to_string())
+                    })?;
+                }
+                if can_join {
+                    if let Some((done_gen, ref shared_res)) = slot.last_outcome {
+                        if done_gen == observed_gen + 1 {
+                            return shared_res.clone();
+                        }
+                    }
+                }
+                while slot.in_flight {
+                    slot = entry.embed_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo embed condvar poisoned".to_string())
+                    })?;
+                }
+            }
+            slot.in_flight = true;
+            slot.in_flight_key = Some(key);
+        }
+
+        let mut guard = EmbedInFlightGuard::new(entry);
+        let res = run_fn();
+        guard.finish(res.clone());
+        res
+    }
+
+    /// Returns whether a sync (background auto-sync or explicit sync/index) is currently in flight.
     pub fn is_in_flight(&self, repo_common_dir: &str) -> bool {
         self.states
             .lock()
             .ok()
-            .and_then(|g| {
-                g.get(repo_common_dir)
-                    .map(|s| s.in_flight.load(Ordering::Acquire))
-            })
+            .and_then(|g| g.get(repo_common_dir).map(|s| s.is_sync_in_flight()))
             .unwrap_or(false)
+    }
+
+    /// Returns whether an embed job is currently in flight for `repo_common_dir`.
+    pub fn is_embed_in_flight(&self, repo_common_dir: &str) -> bool {
+        self.states
+            .lock()
+            .ok()
+            .and_then(|g| g.get(repo_common_dir).map(|s| s.is_embed_in_flight()))
+            .unwrap_or(false)
+    }
+}
+
+struct SyncInFlightGuard {
+    entry: Arc<AutoSyncState>,
+    completed: bool,
+}
+
+impl SyncInFlightGuard {
+    fn new(entry: Arc<AutoSyncState>) -> Self {
+        Self {
+            entry,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, outcome: Option<SharedSyncResult>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Ok(mut slot) = self.entry.sync_lock.lock() {
+            slot.generation = slot.generation.wrapping_add(1);
+            let next_gen = slot.generation;
+            slot.last_outcome = Some((next_gen, outcome));
+            slot.in_flight = false;
+            slot.in_flight_force = false;
+            slot.last_triggered = Some(Instant::now());
+            self.entry.sync_cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for SyncInFlightGuard {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+struct EmbedInFlightGuard {
+    entry: Arc<AutoSyncState>,
+    completed: bool,
+}
+
+impl EmbedInFlightGuard {
+    fn new(entry: Arc<AutoSyncState>) -> Self {
+        Self {
+            entry,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, outcome: SharedEmbedResult) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Ok(mut slot) = self.entry.embed_lock.lock() {
+            slot.generation = slot.generation.wrapping_add(1);
+            let next_gen = slot.generation;
+            slot.last_outcome = Some((next_gen, outcome));
+            slot.in_flight = false;
+            slot.in_flight_key = None;
+            self.entry.embed_cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for EmbedInFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            if let Ok(mut slot) = self.entry.embed_lock.lock() {
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.in_flight = false;
+                slot.in_flight_key = None;
+                self.entry.embed_cvar.notify_all();
+            }
+        }
     }
 }
 
@@ -264,7 +647,7 @@ impl<T> BackendOutput<T> {
 
 /// Structured errors returned by [`ToolBackend`] implementations, mapped onto
 /// protocol v1 tri-state envelopes and stable AIRA codes.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum BackendError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
@@ -798,6 +1181,7 @@ impl ToolBackend for WorkspaceBackend {
 struct SqliteVectorIndexAdapter {
     store: Arc<SqliteIndexStore>,
     scope: WorktreeScope,
+    embed_model: Option<String>,
 }
 
 impl VectorIndex for SqliteVectorIndexAdapter {
@@ -840,30 +1224,61 @@ impl VectorIndex for SqliteVectorIndexAdapter {
     ) -> Vec<ScoredVectorHit> {
         let matches = self
             .store
-            .search_embeddings(
+            .search_embeddings_for_model(
                 &self.scope,
                 query_vec,
                 None,
+                self.embed_model.as_deref(),
                 top_k.saturating_mul(2).max(top_k),
             )
             .unwrap_or_default();
+        let wt_root = Path::new(&self.scope.worktree_dir);
+        let mut doc_cache: HashMap<String, Vec<intel_proto::DocSection>> = HashMap::new();
+        let mut sym_cache: HashMap<String, Vec<intel_proto::SymbolRecord>> = HashMap::new();
+
         matches
             .into_iter()
             .filter_map(|m| {
-                let path = m.path?;
-                if let Some(g) = scope_glob {
-                    if !intel_verify::glob_matches(g, &path) {
-                        return None;
-                    }
+                let path = intel_proto::normalize_rel_path(m.path.as_deref()?);
+                if path.is_empty() {
+                    return None;
                 }
+                if !intel_scout::path_in_scope(&path, scope_glob) {
+                    return None;
+                }
+                // Filter out paths deleted or escaping outside the caller's live worktree.
+                if !intel_verify::resolve_worktree_path(wt_root, &path)
+                    .is_some_and(|full| full.is_file())
+                {
+                    return None;
+                }
+
+                let (id, start_line, end_line, preview) =
+                    if !m.canonical_key.is_empty() && m.start_line > 0 {
+                        (
+                            m.canonical_key,
+                            m.start_line,
+                            m.end_line.max(m.start_line),
+                            m.snippet.or(m.title).unwrap_or_default(),
+                        )
+                    } else {
+                        self.enrich_vector_hit_metadata(
+                            &m.key,
+                            &m.kind,
+                            &path,
+                            &mut doc_cache,
+                            &mut sym_cache,
+                        )
+                    };
+
                 Some(ScoredVectorHit {
                     item: VectorItem {
-                        id: m.key,
+                        id,
                         path,
-                        start_line: 1,
-                        end_line: 1,
+                        start_line,
+                        end_line,
                         kind: m.kind,
-                        preview: String::new(),
+                        preview,
                     },
                     score: m.score,
                 })
@@ -873,11 +1288,94 @@ impl VectorIndex for SqliteVectorIndexAdapter {
     }
 
     fn len(&self) -> usize {
-        // Count via zero-allocation check is not required by hybrid retrieval;
-        // returning 1 when embeddings exist or 0 otherwise is cheap if needed.
-        // We probe with a 1-element dummy only if empty check is invoked; safer
-        // to report non-zero so `retrieve_hybrid` delegates to `search(...)`.
-        1
+        self.store.count_embeddings(&self.scope).unwrap_or(0)
+    }
+}
+
+impl SqliteVectorIndexAdapter {
+    fn enrich_vector_hit_metadata(
+        &self,
+        raw_key: &str,
+        kind: &str,
+        path: &str,
+        doc_cache: &mut HashMap<String, Vec<intel_proto::DocSection>>,
+        sym_cache: &mut HashMap<String, Vec<intel_proto::SymbolRecord>>,
+    ) -> (String, u32, u32, String) {
+        if kind == "doc" || raw_key.starts_with("doc:") {
+            let sections = doc_cache.entry(path.to_string()).or_insert_with(|| {
+                self.store
+                    .doc_sections(&self.scope, path)
+                    .unwrap_or_default()
+            });
+            let matched = sections
+                .iter()
+                .find(|sec| {
+                    raw_key == format!("doc:{}:{}:{}", sec.path, sec.start_line, sec.slug)
+                        || raw_key == format!("doc:{}:{}", sec.path, sec.slug)
+                        || (!sec.slug.is_empty() && raw_key.ends_with(&format!(":{}", sec.slug)))
+                })
+                .or_else(|| (sections.len() == 1).then(|| &sections[0]));
+            if let Some(sec) = matched {
+                let start = sec.start_line.max(1);
+                let end = sec.end_line.max(start);
+                let canonical_id = format!("doc:{}:{}:{}", sec.path, start, sec.slug);
+                return (canonical_id, start, end, sec.heading.clone());
+            }
+        } else if kind == "ledger" || raw_key.starts_with("ledger:") {
+            let lid = raw_key.strip_prefix("ledger:").unwrap_or(raw_key);
+            if let Ok(Some(entry)) = self.store.ledger_entry(&self.scope, lid) {
+                let end = self
+                    .store
+                    .read_worktree_lines(&self.scope, path, 1, 60)
+                    .ok()
+                    .map(|sl| sl.end_line.max(1))
+                    .unwrap_or(1);
+                let preview = match entry
+                    .body_excerpt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(excerpt) => format!("{}: {excerpt}", entry.title),
+                    None => entry.title,
+                };
+                return (format!("ledger:{}", entry.id), 1, end, preview);
+            }
+        } else if kind == "symbol" || raw_key.starts_with("sym:") {
+            let syms = sym_cache.entry(path.to_string()).or_insert_with(|| {
+                self.store
+                    .symbols_in_file(&self.scope, path)
+                    .unwrap_or_default()
+            });
+            let matched = syms.iter().find(|sym| {
+                raw_key == format!("sym:{}", sym.id)
+                    || raw_key == format!("sym:{}:{}:{}", sym.file, sym.start_line, sym.id)
+                    || raw_key.ends_with(&format!(":{}", sym.name))
+            });
+            if let Some(sym) = matched {
+                let start = sym.start_line.max(1);
+                let end = sym.end_line.max(start);
+                let preview = sym
+                    .signature
+                    .clone()
+                    .unwrap_or_else(|| sym.qualified_name.clone());
+                let canonical_id = format!("sym:{}:{}:{}", sym.file, start, sym.id);
+                return (canonical_id, start, end, preview);
+            }
+        }
+
+        if let Ok(slice) = self.store.read_worktree_lines(&self.scope, path, 1, 20) {
+            let end = slice.end_line.max(1);
+            let first_line = slice
+                .content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            return (raw_key.to_string(), 1, end, first_line);
+        }
+        (raw_key.to_string(), 1, 1, String::new())
     }
 }
 
@@ -892,12 +1390,14 @@ pub struct LiveBackend {
     verified_cache: Arc<VerifiedBriefCache>,
     slot_pools: Mutex<HashMap<usize, Arc<GpuSlotPool>>>,
     auto_sync: Arc<AutoSyncController>,
+    enable_auto_sync: bool,
     gpu_configured: AtomicBool,
 }
 
 impl std::fmt::Debug for LiveBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveBackend")
+            .field("enable_auto_sync", &self.enable_auto_sync)
             .field(
                 "gpu_configured",
                 &self.gpu_configured.load(Ordering::Relaxed),
@@ -912,28 +1412,60 @@ impl Default for LiveBackend {
     }
 }
 
-fn probe_cwd_gpu_configured() -> bool {
-    let Ok(cwd) = std::env::current_dir() else {
-        return false;
+fn load_intel_config_from_dir_with_env<F>(
+    worktree_dir: &Path,
+    get_env: F,
+) -> Result<IntelConfig, BackendError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let cfg_path = worktree_dir.join(".aira").join("config");
+    let mut intel = if cfg_path.is_file() {
+        let raw = fs::read_to_string(&cfg_path).map_err(|e| {
+            BackendError::ConfigInvalid(format!("failed to read {}: {e}", cfg_path.display()))
+        })?;
+        let subset: AiraConfigSubset = serde_json::from_str(&raw).map_err(|e| {
+            BackendError::ConfigInvalid(format!("invalid {}: {e}", cfg_path.display()))
+        })?;
+        subset.intel.unwrap_or_default()
+    } else {
+        IntelConfig::default()
     };
-    let mut cur = cwd.as_path();
-    loop {
-        let cfg_path = cur.join(".aira").join("config");
-        if cfg_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&cfg_path) {
-                if let Ok(subset) = serde_json::from_str::<AiraConfigSubset>(&raw) {
-                    if let Some(intel) = subset.intel {
-                        return intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some();
+    intel
+        .apply_gpu_env_overrides_from(get_env)
+        .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
+    intel
+        .validate()
+        .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
+    Ok(intel)
+}
+
+fn probe_cwd_gpu_configured() -> bool {
+    let mut intel = IntelConfig::default();
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = cwd.as_path();
+        loop {
+            let cfg_path = cur.join(".aira").join("config");
+            if cfg_path.is_file() {
+                if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                    if let Ok(subset) = serde_json::from_str::<AiraConfigSubset>(&raw) {
+                        if let Some(cfg) = subset.intel {
+                            intel = cfg;
+                        }
                     }
                 }
+                break;
             }
-            return false;
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
         }
-        let Some(parent) = cur.parent() else {
-            return false;
-        };
-        cur = parent;
     }
+    if intel.apply_gpu_env_overrides().is_err() {
+        return false;
+    }
+    intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some()
 }
 
 impl LiveBackend {
@@ -950,6 +1482,7 @@ impl LiveBackend {
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
             auto_sync: Arc::new(AutoSyncController::default()),
+            enable_auto_sync: false,
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
@@ -966,6 +1499,7 @@ impl LiveBackend {
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
             auto_sync: Arc::new(AutoSyncController::default()),
+            enable_auto_sync: false,
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
     }
@@ -982,8 +1516,24 @@ impl LiveBackend {
             verified_cache: Arc::new(VerifiedBriefCache::new()),
             slot_pools: Mutex::new(HashMap::new()),
             auto_sync: Arc::new(AutoSyncController::default()),
+            enable_auto_sync: false,
             gpu_configured: AtomicBool::new(probe_cwd_gpu_configured()),
         }
+    }
+
+    /// Enables or disables debounced background auto-sync on read RPCs.
+    ///
+    /// Defaults to `false` so one-shot `--direct` CLI invocations never spawn
+    /// a background sync thread that could be terminated mid-flight on process
+    /// exit (leaving `meta.status = 'building'`). Long-lived `aira-intel serve`
+    /// daemons explicitly opt in with `.with_auto_sync(true)`.
+    pub fn with_auto_sync(mut self, enabled: bool) -> Self {
+        self.enable_auto_sync = enabled;
+        self
+    }
+
+    pub fn is_auto_sync_enabled(&self) -> bool {
+        self.enable_auto_sync
     }
 
     pub fn with_embed_source(mut self, source: Arc<dyn EmbedChunkSource>) -> Self {
@@ -1004,17 +1554,60 @@ impl LiveBackend {
         &self.auto_sync
     }
 
+    fn stamp_index_state(&self, scope: &WorktreeScope, mut state: IndexState) -> IndexState {
+        if self.auto_sync.is_in_flight(&scope.repo_common_dir) {
+            state.syncing = true;
+        }
+        state
+    }
+
+    fn default_branch_sync_scope(scope: &WorktreeScope, default_sha: &str) -> WorktreeScope {
+        let common_path = Path::new(&scope.repo_common_dir);
+        if common_path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            if let Some(main_root) = common_path.parent().filter(|p| p.is_dir()) {
+                if git::head_sha(main_root).ok().as_deref() == Some(default_sha) {
+                    return WorktreeScope::new(
+                        scope.repo_common_dir.clone(),
+                        main_root.display().to_string(),
+                    );
+                }
+            }
+        }
+        scope.clone()
+    }
+
     fn maybe_trigger_auto_sync(&self, scope: &WorktreeScope, index_state: &IndexState) {
+        if !self.enable_auto_sync {
+            return;
+        }
         let store = Arc::clone(&self.store);
         let scope_owned = scope.clone();
-        let wt_dir = PathBuf::from(&scope.worktree_dir);
-        self.auto_sync.maybe_spawn(
+        let common_path = PathBuf::from(&scope.repo_common_dir);
+        let resolved_default = Arc::new(Mutex::new(None::<String>));
+        let resolved_for_lookup = Arc::clone(&resolved_default);
+
+        self.auto_sync.maybe_spawn_with_result(
             &scope.repo_common_dir,
             index_state,
-            || git::head_sha(&wt_dir).ok(),
+            move || {
+                let sha = resolve_default_branch_sha(&common_path);
+                if let Ok(mut slot) = resolved_for_lookup.lock() {
+                    *slot = sha.clone();
+                }
+                sha
+            },
             AutoSyncController::is_enabled(),
             move || {
-                let _ = store.sync_with_report_shared(&scope_owned, false);
+                let target_scope = resolved_default
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|sha| Self::default_branch_sync_scope(&scope_owned, &sha))
+                    .unwrap_or_else(|| scope_owned.clone());
+                let res = store
+                    .sync_with_report_shared(&target_scope, false)
+                    .map_err(|e| map_store_error(store.as_ref(), &target_scope, e));
+                Some(res)
             },
         );
     }
@@ -1030,23 +1623,13 @@ impl LiveBackend {
     }
 
     fn load_worktree_config(&self, scope: &WorktreeScope) -> Result<IntelConfig, BackendError> {
-        let cfg_path = Path::new(&scope.worktree_dir).join(".aira").join("config");
-        if !cfg_path.is_file() {
-            return Ok(IntelConfig::default());
-        }
-        let raw = fs::read_to_string(&cfg_path).map_err(|e| {
-            BackendError::ConfigInvalid(format!("failed to read {}: {e}", cfg_path.display()))
+        let intel = load_intel_config_from_dir_with_env(Path::new(&scope.worktree_dir), |k| {
+            env::var(k).ok()
         })?;
-        let subset: AiraConfigSubset = serde_json::from_str(&raw).map_err(|e| {
-            BackendError::ConfigInvalid(format!("invalid {}: {e}", cfg_path.display()))
-        })?;
-        let intel = subset.intel.unwrap_or_default();
-        intel
-            .validate()
-            .map_err(|e| BackendError::ConfigInvalid(e.to_string()))?;
-        if intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some() {
-            self.gpu_configured.store(true, Ordering::Relaxed);
-        }
+        self.gpu_configured.store(
+            intel.gpu.llm_url.is_some() || intel.gpu.embed_url.is_some(),
+            Ordering::Relaxed,
+        );
         Ok(intel)
     }
 
@@ -1111,10 +1694,12 @@ impl LiveBackend {
     }
 
     fn require_ready_index(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
-        let state = self
-            .store
-            .index_state(scope)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+        let state = self.stamp_index_state(
+            scope,
+            self.store
+                .index_state(scope)
+                .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?,
+        );
         match state.status {
             IndexStatus::Ready if state.complete => Ok(state),
             IndexStatus::Building => Err(BackendError::IndexBuilding(
@@ -1133,9 +1718,11 @@ impl LiveBackend {
     }
 
     fn current_index_state(&self, scope: &WorktreeScope) -> IndexState {
-        self.store
+        let state = self
+            .store
             .index_state(scope)
-            .unwrap_or_else(|_| IndexState::missing())
+            .unwrap_or_else(|_| IndexState::missing());
+        self.stamp_index_state(scope, state)
     }
 }
 
@@ -1146,9 +1733,11 @@ impl ToolBackend for LiveBackend {
 
     fn index_state(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
         let _ = self.load_worktree_config(scope);
-        self.store
+        let state = self
+            .store
             .index_state(scope)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))
+            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+        Ok(self.stamp_index_state(scope, state))
     }
 
     fn sync(
@@ -1157,11 +1746,21 @@ impl ToolBackend for LiveBackend {
         params: &SyncParams,
     ) -> Result<BackendOutput<SyncData>, BackendError> {
         let _ = self.load_worktree_config(scope)?;
-        let (state, report) = self
-            .store
-            .sync_with_report_shared(scope, params.force)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
-        Ok(BackendOutput::ok(report, state, false))
+        let (leader_state, report) =
+            self.auto_sync
+                .run_or_join_sync(&scope.repo_common_dir, params.force, || {
+                    self.store
+                        .sync_with_report_shared(scope, params.force)
+                        .map_err(|e| map_store_error(self.store.as_ref(), scope, e))
+                })?;
+        // Refresh caller-scoped `overlay_files` in case this caller joined a sync
+        // initiated from another worktree sharing the same `repo_common_dir`.
+        let caller_state = self.store.index_state(scope).unwrap_or(leader_state);
+        Ok(BackendOutput::ok(
+            report,
+            self.stamp_index_state(scope, caller_state),
+            false,
+        ))
     }
 
     fn index(
@@ -1170,26 +1769,35 @@ impl ToolBackend for LiveBackend {
         params: &IndexParams,
     ) -> Result<BackendOutput<IndexData>, BackendError> {
         let _ = self.load_worktree_config(scope)?;
-        let (state, report) = self
-            .store
-            .sync_with_report_shared(scope, params.force)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
-        let scip_edges_ingested = if let Some(ref scip_path) = params.scip_path {
-            self.store
-                .ingest_scip_file_shared(scope, Path::new(scip_path))
-                .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?
-        } else {
-            0
-        };
-        let data = IndexData {
-            base_sha: report.base_sha.or_else(|| state.base_sha.clone()),
-            files_indexed: report.files_indexed,
-            files_skipped: report.files_skipped,
-            symbols_indexed: report.symbols_indexed,
-            edges_indexed: report.edges_indexed,
-            scip_edges_ingested,
-        };
-        Ok(BackendOutput::ok(data, state, false))
+        let (state, data) =
+            self.auto_sync
+                .run_exclusive_sync_op(&scope.repo_common_dir, params.force, || {
+                    let (state, report) =
+                        self.store
+                            .sync_with_report_shared(scope, params.force)
+                            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+                    let scip_edges_ingested = if let Some(ref scip_path) = params.scip_path {
+                        self.store
+                            .ingest_scip_file_shared(scope, Path::new(scip_path))
+                            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?
+                    } else {
+                        0
+                    };
+                    let data = IndexData {
+                        base_sha: report.base_sha.or_else(|| state.base_sha.clone()),
+                        files_indexed: report.files_indexed,
+                        files_skipped: report.files_skipped,
+                        symbols_indexed: report.symbols_indexed,
+                        edges_indexed: report.edges_indexed,
+                        scip_edges_ingested,
+                    };
+                    Ok((state, data))
+                })?;
+        Ok(BackendOutput::ok(
+            data,
+            self.stamp_index_state(scope, state),
+            false,
+        ))
     }
 
     fn inspect(
@@ -1208,11 +1816,15 @@ impl ToolBackend for LiveBackend {
             .inspect_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
-        Ok(BackendOutput::ok(
-            outcome.data,
-            outcome.index_state,
-            outcome.truncated,
-        ))
+        let state = self.stamp_index_state(scope, outcome.index_state);
+        Ok(BackendOutput {
+            data: outcome.data,
+            index_state: state,
+            truncated: outcome.truncated,
+            status: outcome.status,
+            code: outcome.code.map(str::to_string),
+            message: outcome.message,
+        })
     }
 
     fn docs(
@@ -1231,11 +1843,15 @@ impl ToolBackend for LiveBackend {
             .docs_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
-        Ok(BackendOutput::ok(
-            outcome.data,
-            outcome.index_state,
-            outcome.truncated,
-        ))
+        let state = self.stamp_index_state(scope, outcome.index_state);
+        Ok(BackendOutput {
+            data: outcome.data,
+            index_state: state,
+            truncated: outcome.truncated,
+            status: outcome.status,
+            code: outcome.code.map(str::to_string),
+            message: outcome.message,
+        })
     }
 
     fn impact(
@@ -1254,11 +1870,15 @@ impl ToolBackend for LiveBackend {
             .impact_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
-        Ok(BackendOutput::ok(
-            outcome.data,
-            outcome.index_state,
-            outcome.truncated,
-        ))
+        let state = self.stamp_index_state(scope, outcome.index_state);
+        Ok(BackendOutput {
+            data: outcome.data,
+            index_state: state,
+            truncated: outcome.truncated,
+            status: outcome.status,
+            code: outcome.code.map(str::to_string),
+            message: outcome.message,
+        })
     }
 
     fn diagnose(
@@ -1275,9 +1895,17 @@ impl ToolBackend for LiveBackend {
         }
         let resp = handle_diagnose(self.store.as_ref(), scope, &config, effective)
             .map_err(|e| map_log_error(self.store.as_ref(), scope, e))?;
-        let state = self.current_index_state(scope);
-        self.maybe_trigger_auto_sync(scope, &state);
-        Ok(BackendOutput::ok(resp.result, state, resp.truncated))
+        let raw_state = self.current_index_state(scope);
+        self.maybe_trigger_auto_sync(scope, &raw_state);
+        let state = self.stamp_index_state(scope, raw_state);
+        Ok(BackendOutput {
+            data: resp.result,
+            index_state: state,
+            truncated: resp.truncated,
+            status: resp.status,
+            code: resp.code,
+            message: resp.message,
+        })
     }
 
     fn scout(
@@ -1306,7 +1934,7 @@ impl ToolBackend for LiveBackend {
         // Check in-memory and SQLite persisted verified caches before calling GPU/retrieval.
         if let Some(cached) = self.verified_cache.get(scope, &cache_key) {
             if cached.budget_tokens_used <= max_tokens {
-                return map_scout_brief(cached, state);
+                return map_scout_brief(cached, self.stamp_index_state(scope, state));
             }
         }
         if let Some(cached) = self.lookup_sqlite_verified_cache(scope, &cache_key, max_tokens) {
@@ -1318,13 +1946,14 @@ impl ToolBackend for LiveBackend {
                 cached.clone(),
                 max_tokens,
             );
-            return map_scout_brief(cached, state);
+            return map_scout_brief(cached, self.stamp_index_state(scope, state));
         }
 
         let verifier = MechanicalVerifier::new(config.clone());
         let adapter: Arc<dyn VectorIndex> = Arc::new(SqliteVectorIndexAdapter {
             store: Arc::clone(&self.store),
             scope: scope.clone(),
+            embed_model: config.gpu.embed_model.clone(),
         });
         let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
         let engine = LocalScoutEngine::new(config)
@@ -1343,7 +1972,7 @@ impl ToolBackend for LiveBackend {
             .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
         self.persist_verified_brief(scope, &cache_key, &brief);
         self.maybe_trigger_auto_sync(scope, &state);
-        map_scout_brief(brief, state)
+        map_scout_brief(brief, self.stamp_index_state(scope, state))
     }
 
     fn embed(
@@ -1351,17 +1980,27 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &EmbedParams,
     ) -> Result<BackendOutput<EmbedResult>, BackendError> {
-        let _overlay_guard = self.store.begin_rpc_overlay_scope();
-        let state = self.require_ready_index(scope)?;
-        let config = self.load_worktree_config(scope)?;
-        let result = run_embed(
-            self.embed_source.as_ref(),
-            scope,
-            &config,
-            params,
-            state.clone(),
-        )?;
-        Ok(BackendOutput::ok(result, state, false))
+        let (leader_state, result) =
+            self.auto_sync
+                .run_or_join_embed(&scope.repo_common_dir, params, || {
+                    let _overlay_guard = self.store.begin_rpc_overlay_scope();
+                    let state = self.require_ready_index(scope)?;
+                    let config = self.load_worktree_config(scope)?;
+                    let result = run_embed(
+                        self.embed_source.as_ref(),
+                        scope,
+                        &config,
+                        params,
+                        state.clone(),
+                    )?;
+                    Ok((state, result))
+                })?;
+        let caller_state = self.store.index_state(scope).unwrap_or(leader_state);
+        Ok(BackendOutput::ok(
+            result,
+            self.stamp_index_state(scope, caller_state),
+            false,
+        ))
     }
 
     fn eval(
@@ -1374,8 +2013,20 @@ impl ToolBackend for LiveBackend {
         let config = self.load_worktree_config(scope)?;
         let limit = params.limit.unwrap_or(10).clamp(1, 200);
         let cases = collect_pr_eval_cases(scope, params.base_ref.as_deref(), limit)?;
-        let report = run_pr_eval(self.store.as_ref(), scope, &config, &cases)
-            .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
+        let verifier = MechanicalVerifier::new(config.clone());
+        let adapter: Arc<dyn VectorIndex> = Arc::new(SqliteVectorIndexAdapter {
+            store: Arc::clone(&self.store),
+            scope: scope.clone(),
+            embed_model: config.gpu.embed_model.clone(),
+        });
+        let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
+        let engine = LocalScoutEngine::new(config)
+            .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?
+            .with_vector_index(adapter)
+            .with_slot_pool(slot_pool);
+        let report =
+            run_pr_eval_with_engine(&engine, self.store.as_ref(), &verifier, scope, &cases)
+                .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
         let value = serde_json::to_value(&report)
             .map_err(|e| BackendError::Internal(format!("serialize eval report: {e}")))?;
         Ok(BackendOutput::ok(value, state, false))
@@ -1616,20 +2267,35 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn auto_sync_debounce_and_in_flight_prevent_duplicate_concurrent_syncs() {
+    fn auto_sync_ignores_heavy_overlay_and_only_triggers_on_default_branch_drift() {
         let ctrl = AutoSyncController::new(Duration::from_secs(120));
-        let state = IndexState::ready("sha-base", AUTO_SYNC_OVERLAY_THRESHOLD);
+        let heavy_overlay_same_sha = IndexState::ready("sha-main-v1", 250);
+
+        // 0. Heavy overlay (250 files >= old 25 threshold) with unchanged default branch
+        //    ref MUST NOT spawn auto-sync!
+        let spawned_overlay = ctrl.maybe_spawn(
+            "/repo/.git",
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v1".to_string()),
+            true,
+            || panic!("must never sync when default branch ref did not move"),
+        );
+        assert!(
+            !spawned_overlay,
+            "heavy overlay alone must never trigger background auto-sync"
+        );
+        assert!(!ctrl.is_in_flight("/repo/.git"));
 
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let sync_calls = Arc::new(AtomicUsize::new(0));
 
-        // 1. First trigger spawns one background sync thread.
+        // 1. Default branch ref moved (`sha-main-v1` -> `sha-main-v2`) -> spawns 1 background sync.
         let calls_1 = Arc::clone(&sync_calls);
         let spawned_1 = ctrl.maybe_spawn(
             "/repo/.git",
-            &state,
-            || None,
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v2".to_string()),
             true,
             move || {
                 calls_1.fetch_add(1, Ordering::SeqCst);
@@ -1637,7 +2303,7 @@ mod tests {
                 let _ = release_rx.recv_timeout(Duration::from_secs(5));
             },
         );
-        assert!(spawned_1, "first eligible trigger should spawn sync");
+        assert!(spawned_1, "default branch ref drift should spawn sync");
         started_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("background sync started");
@@ -1647,8 +2313,8 @@ mod tests {
         let calls_2 = Arc::clone(&sync_calls);
         let spawned_2 = ctrl.maybe_spawn(
             "/repo/.git",
-            &state,
-            || None,
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v3".to_string()),
             true,
             move || {
                 calls_2.fetch_add(1, Ordering::SeqCst);
@@ -1672,8 +2338,8 @@ mod tests {
         let calls_3 = Arc::clone(&sync_calls);
         let spawned_3 = ctrl.maybe_spawn(
             "/repo/.git",
-            &state,
-            || None,
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v3".to_string()),
             true,
             move || {
                 calls_3.fetch_add(1, Ordering::SeqCst);
@@ -1681,19 +2347,22 @@ mod tests {
         );
         assert!(!spawned_3, "debounce window must skip immediate re-trigger");
 
-        // 4. Separate repo with wt_head != base_sha triggers independently.
-        let low_overlay = IndexState::ready("sha-old", 1);
+        // 4. Separate repo with default branch drift triggers independently.
+        let other_state = IndexState::ready("sha-old", 1);
         let (done_tx, done_rx) = mpsc::channel();
         let spawned_other = ctrl.maybe_spawn(
             "/other/.git",
-            &low_overlay,
+            &other_state,
             || Some("sha-new".to_string()),
             true,
             move || {
                 let _ = done_tx.send(());
             },
         );
-        assert!(spawned_other, "head drift on new repo should trigger sync");
+        assert!(
+            spawned_other,
+            "default branch drift on new repo should trigger sync"
+        );
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("other repo sync ran");
@@ -1707,6 +2376,332 @@ mod tests {
             true,
             || {}
         ));
+    }
+
+    #[test]
+    fn live_backend_auto_sync_pins_to_default_branch_not_feature_worktree_and_marks_syncing() {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-autosync-pin-")
+            .tempdir()
+            .expect("tempdir");
+        let main_repo = tmp.path().join("main-repo");
+        let feat_wt = tmp.path().join("feat-wt");
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let git_in = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@aira.local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@aira.local")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_in(&main_repo, &["init", "-b", "main"]);
+        fs::write(
+            main_repo.join("app.py"),
+            "def hello() -> int:\n    return 1\n",
+        )
+        .unwrap();
+        git_in(&main_repo, &["add", "."]);
+        git_in(&main_repo, &["commit", "-m", "main v1"]);
+        let main_v1 = git_in(&main_repo, &["rev-parse", "HEAD"]);
+
+        // Create linked feature worktree with a diverging branch commit AND 30 untracked files!
+        git_in(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/diverged",
+                feat_wt.to_str().unwrap(),
+            ],
+        );
+        fs::write(
+            feat_wt.join("app.py"),
+            "def hello() -> int:\n    return 2\n",
+        )
+        .unwrap();
+        git_in(&feat_wt, &["add", "app.py"]);
+        git_in(&feat_wt, &["commit", "-m", "feat commit"]);
+        let feat_sha = git_in(&feat_wt, &["rev-parse", "HEAD"]);
+        assert_ne!(main_v1, feat_sha);
+        for i in 0..30 {
+            fs::write(
+                feat_wt.join(format!("dirty_{i}.py")),
+                format!("X_{i} = {i}\n"),
+            )
+            .unwrap();
+        }
+
+        let common_dir = fs::canonicalize(main_repo.join(".git")).unwrap();
+        let main_canon = fs::canonicalize(&main_repo).unwrap();
+        let feat_canon = fs::canonicalize(&feat_wt).unwrap();
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(main_v1.as_str())
+        );
+
+        let main_scope = WorktreeScope::new(
+            common_dir.display().to_string(),
+            main_canon.display().to_string(),
+        );
+        let feat_scope = WorktreeScope::new(
+            common_dir.display().to_string(),
+            feat_canon.display().to_string(),
+        );
+
+        let mut backend = LiveBackend::with_cache_dir(&cache_dir).with_auto_sync(true);
+        backend.auto_sync = Arc::new(AutoSyncController::new(Duration::ZERO));
+
+        // Initial sync on main -> base_sha == main_v1.
+        let init_sync = backend
+            .sync(&main_scope, &SyncParams { force: false })
+            .expect("initial sync");
+        assert_eq!(
+            init_sync.index_state.base_sha.as_deref(),
+            Some(main_v1.as_str())
+        );
+
+        // 1. Inspect from feature worktree (`HEAD = feat_sha != main_v1`, `overlay_files >= 30`)
+        //    MUST NOT trigger auto-sync because `refs/heads/main` is still `main_v1`!
+        let insp_feat = backend
+            .inspect(
+                &feat_scope,
+                &InspectParams {
+                    target: "app.py".to_string(),
+                    targets: Vec::new(),
+                    operation: intel_proto::InspectOperation::Outline,
+                    names: None,
+                    include_slices: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+                None,
+            )
+            .expect("inspect feat");
+        assert!(insp_feat.index_state.overlay_files >= 30);
+        assert!(!insp_feat.index_state.syncing);
+        assert!(!backend
+            .auto_sync_controller()
+            .is_in_flight(&feat_scope.repo_common_dir));
+        assert_eq!(
+            backend
+                .index_state(&main_scope)
+                .unwrap()
+                .base_sha
+                .as_deref(),
+            Some(main_v1.as_str())
+        );
+
+        // 2. Advance `refs/heads/main` in `main_repo` (including packed-refs coverage!)
+        //    and query again from `feat_wt` -> triggers auto-sync to `main_v2` (NOT `feat_sha`)!
+        fs::write(
+            main_repo.join("new_on_main.py"),
+            "def added() -> int:\n    return 3\n",
+        )
+        .unwrap();
+        git_in(&main_repo, &["add", "new_on_main.py"]);
+        git_in(&main_repo, &["commit", "-m", "main v2"]);
+        let main_v2 = git_in(&main_repo, &["rev-parse", "HEAD"]);
+        git_in(&main_repo, &["pack-refs", "--all"]);
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(main_v2.as_str())
+        );
+
+        let _ = backend
+            .inspect(
+                &feat_scope,
+                &InspectParams {
+                    target: "app.py".to_string(),
+                    targets: Vec::new(),
+                    operation: intel_proto::InspectOperation::Outline,
+                    names: None,
+                    include_slices: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+                None,
+            )
+            .expect("inspect feat after main moved");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend
+            .auto_sync_controller()
+            .is_in_flight(&feat_scope.repo_common_dir)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Wait briefly for background thread completion if it just spawned.
+        let mut updated_base = backend.index_state(&main_scope).unwrap().base_sha;
+        while updated_base.as_deref() != Some(main_v2.as_str()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            updated_base = backend.index_state(&main_scope).unwrap().base_sha;
+        }
+        assert_eq!(
+            updated_base.as_deref(),
+            Some(main_v2.as_str()),
+            "shared base index must advance to refs/heads/main, never feature HEAD"
+        );
+
+        // 3. Explicit `sync` on dirty `feat_scope` preserves `feat_scope`'s live `overlay_files >= 30`.
+        let feat_sync = backend
+            .sync(&feat_scope, &SyncParams { force: false })
+            .expect("sync from feat_scope");
+        assert!(
+            feat_sync.index_state.overlay_files >= 30,
+            "caller-scoped overlay_files must reflect feat_scope, got {:?}",
+            feat_sync.index_state
+        );
+    }
+
+    #[test]
+    fn single_flight_sync_and_embed_join_per_common_dir() {
+        use std::sync::Barrier;
+
+        let ctrl = AutoSyncController::new(Duration::from_secs(60));
+        let active_syncs = Arc::new(AtomicUsize::new(0));
+        let max_active_syncs = Arc::new(AtomicUsize::new(0));
+        let total_sync_runs = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(4));
+        let (leader_entered_tx, leader_entered_rx) = mpsc::channel();
+        let (release_leader_tx, release_leader_rx) = mpsc::channel();
+        let release_shared = Arc::new(Mutex::new(release_leader_rx));
+
+        let ctrl_arc = Arc::new(ctrl);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&ctrl_arc);
+            let act = Arc::clone(&active_syncs);
+            let max_act = Arc::clone(&max_active_syncs);
+            let runs = Arc::clone(&total_sync_runs);
+            let bar = Arc::clone(&start_barrier);
+            let entered = leader_entered_tx.clone();
+            let rel = Arc::clone(&release_shared);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                c.run_or_join_sync("/same/.git", false, || {
+                    let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_act.fetch_max(cur, Ordering::SeqCst);
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered.send(());
+                    let _ = rel.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    act.fetch_sub(1, Ordering::SeqCst);
+                    Ok((
+                        IndexState::ready("joined-sha", 0),
+                        SyncData {
+                            base_sha: Some("joined-sha".to_string()),
+                            files_indexed: 7,
+                            ..SyncData::default()
+                        },
+                    ))
+                })
+            }));
+        }
+        leader_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader entered sync");
+        // Give the 3 barrier-aligned peer threads a brief window to park on `sync_cvar`
+        // before releasing the leader so the test never flakes under heavy VM CPU load.
+        thread::sleep(Duration::from_millis(100));
+        let _ = release_leader_tx.send(());
+
+        for h in handles {
+            let (st, data) = h.join().unwrap().expect("joined sync ok");
+            assert_eq!(st.base_sha.as_deref(), Some("joined-sha"));
+            assert_eq!(data.files_indexed, 7);
+        }
+        assert_eq!(max_active_syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            total_sync_runs.load(Ordering::SeqCst),
+            1,
+            "concurrent force=false syncs on same common_dir must coalesce into 1 run"
+        );
+    }
+
+    #[test]
+    fn resolve_default_branch_sha_honors_origin_head_over_stale_main_and_tolerates_malformed_packed_refs(
+    ) {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-origin-head-")
+            .tempdir()
+            .expect("tempdir");
+        let common_dir = tmp.path().join(".git");
+        fs::create_dir_all(common_dir.join("refs/heads")).unwrap();
+        fs::create_dir_all(common_dir.join("refs/remotes/origin")).unwrap();
+
+        let sha_stale_main = "1111111111111111111111111111111111111111";
+        let sha_master = "2222222222222222222222222222222222222222";
+        let sha_trunk = "3333333333333333333333333333333333333333";
+
+        // Common dir HEAD is detached (NOT `ref: refs/heads/master`), a stale loose `main`
+        // exists, `master` and `trunk` live in `packed-refs` AFTER a malformed 1-token line,
+        // and `refs/remotes/origin/HEAD` points to `refs/remotes/origin/master`.
+        fs::write(
+            common_dir.join("HEAD"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("refs/heads/main"),
+            format!("{sha_stale_main}\n"),
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("packed-refs"),
+            format!(
+                "# pack-refs with: peeled fully-peeled sorted\nmalformed_single_token_line\n{sha_master} refs/heads/master\n{sha_trunk} refs/heads/trunk\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/master\n",
+        )
+        .unwrap();
+
+        // 1. `origin/HEAD -> origin/master` wins over stale `refs/heads/main` and survives malformed packed-refs line!
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(sha_master)
+        );
+
+        // 2. `origin/HEAD -> origin/trunk` resolves custom default branch `refs/heads/trunk`!
+        fs::write(
+            common_dir.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/trunk\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(sha_trunk)
+        );
+
+        // 3. Repository with neither `origin/HEAD` nor `main`/`master` returns `None` (never feature HEAD).
+        let _ = fs::remove_file(common_dir.join("refs/remotes/origin/HEAD"));
+        let _ = fs::remove_file(common_dir.join("refs/heads/main"));
+        fs::write(
+            common_dir.join("packed-refs"),
+            format!("{sha_trunk} refs/heads/feat-only\n"),
+        )
+        .unwrap();
+        assert_eq!(resolve_default_branch_sha(&common_dir), None);
     }
 
     #[test]
@@ -1732,5 +2727,231 @@ mod tests {
         );
         assert!(!spawned, "AIRA_INTEL_AUTO_SYNC=0 must suppress auto-sync");
         assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn load_worktree_config_applies_gpu_env_overrides_without_editing_aira_config() {
+        use intel_proto::{
+            ENV_AIRA_INTEL_EMBED_MODEL, ENV_AIRA_INTEL_EMBED_URL, ENV_AIRA_INTEL_LLM_MODEL,
+            ENV_AIRA_INTEL_LLM_URL,
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-gpu-env-")
+            .tempdir()
+            .expect("tempdir");
+        let aira_dir = tmp.path().join(".aira");
+        fs::create_dir_all(&aira_dir).unwrap();
+        let raw_cfg = serde_json::json!({
+            "schema": 2,
+            "project": { "slug": "demo" },
+            "intel": {
+                "gpu": {
+                    "embed_url": "http://127.0.0.1:19001/v1",
+                    "llm_url": "http://127.0.0.1:19002/v1"
+                }
+            }
+        })
+        .to_string();
+        fs::write(aira_dir.join("config"), &raw_cfg).unwrap();
+
+        let mk_env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // Arm 1: both explicitly disabled via empty env strings.
+        let arm1 = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[(ENV_AIRA_INTEL_EMBED_URL, ""), (ENV_AIRA_INTEL_LLM_URL, "")]),
+        )
+        .expect("arm1");
+        assert_eq!(arm1.gpu.embed_url, None);
+        assert_eq!(arm1.gpu.llm_url, None);
+
+        // Arm 2: embed enabled + model, llm explicitly disabled.
+        let arm2 = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, "http://127.0.0.1:18422/v1"),
+                (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+                (ENV_AIRA_INTEL_LLM_URL, ""),
+            ]),
+        )
+        .expect("arm2");
+        assert_eq!(
+            arm2.gpu.embed_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm2.gpu.embed_model.as_deref(),
+            Some("qwen3-embedding:0.6b")
+        );
+        assert_eq!(arm2.gpu.llm_url, None);
+
+        // Arm 3: both enabled with models.
+        let arm3 = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, "http://127.0.0.1:18422/v1"),
+                (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+                (ENV_AIRA_INTEL_LLM_URL, "http://127.0.0.1:18422/v1"),
+                (ENV_AIRA_INTEL_LLM_MODEL, "qwen2.5-coder:7b-instruct-q4_K_M"),
+            ]),
+        )
+        .expect("arm3");
+        assert_eq!(
+            arm3.gpu.embed_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm3.gpu.llm_url.as_deref(),
+            Some("http://127.0.0.1:18422/v1")
+        );
+        assert_eq!(
+            arm3.gpu.llm_model.as_deref(),
+            Some("qwen2.5-coder:7b-instruct-q4_K_M")
+        );
+
+        // Non-loopback env URL fails closed with ConfigInvalid.
+        let bad = load_intel_config_from_dir_with_env(
+            tmp.path(),
+            mk_env(&[(ENV_AIRA_INTEL_EMBED_URL, "https://api.example.com/v1")]),
+        )
+        .unwrap_err();
+        assert!(matches!(bad, BackendError::ConfigInvalid(_)));
+
+        // `.aira/config` remained untouched on disk.
+        assert_eq!(
+            fs::read_to_string(aira_dir.join("config")).unwrap(),
+            raw_cfg
+        );
+
+        // Works even when `.aira/config` does not exist at all.
+        let no_cfg = tempfile::Builder::new()
+            .prefix("ai-gpu-nocfg-")
+            .tempdir()
+            .expect("tempdir");
+        let loaded = load_intel_config_from_dir_with_env(
+            no_cfg.path(),
+            mk_env(&[
+                (ENV_AIRA_INTEL_EMBED_URL, "http://localhost:18422/v1"),
+                (ENV_AIRA_INTEL_EMBED_MODEL, "qwen3-embedding:0.6b"),
+            ]),
+        )
+        .expect("env without .aira/config");
+        assert_eq!(
+            loaded.gpu.embed_url.as_deref(),
+            Some("http://localhost:18422/v1")
+        );
+        assert_eq!(
+            loaded.gpu.embed_model.as_deref(),
+            Some("qwen3-embedding:0.6b")
+        );
+    }
+
+    #[test]
+    fn direct_mode_default_backend_disables_auto_sync_and_preserves_ready_status() {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-direct-no-autosync-")
+            .tempdir()
+            .expect("tempdir");
+        let backend = LiveBackend::with_cache_dir(tmp.path());
+        assert!(!backend.is_auto_sync_enabled());
+        assert!(LiveBackend::with_cache_dir(tmp.path())
+            .with_auto_sync(true)
+            .is_auto_sync_enabled());
+
+        // Even with a drifted/heavy-overlay ready IndexState, calling
+        // maybe_trigger_auto_sync on a default (--direct) backend must be a no-op
+        // so one-shot CLI calls never spawn a sync thread or leave status='building'.
+        let scope = WorktreeScope::new("/repo/.git", "/repo");
+        let heavy_overlay_state = IndexState::ready("0000000000000000", 50);
+        backend.maybe_trigger_auto_sync(&scope, &heavy_overlay_state);
+
+        assert!(!backend.auto_sync_controller().is_in_flight("/repo/.git"));
+        assert!(backend
+            .auto_sync_controller()
+            .states
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn sqlite_vector_adapter_accepts_directory_prefix_and_empty_scopes() {
+        use intel_store::{EmbeddingRecord, EmbeddingStore, IndexWriter, VectorEncoding};
+
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-vec-scope-")
+            .tempdir()
+            .expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(repo.join("rust/aira-intel/src")).expect("mkdir");
+        fs::write(
+            repo.join("rust/aira-intel/src/main.rs"),
+            "fn main() {}\nfn run_cli() {}\n",
+        )
+        .expect("write");
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@aira.local"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let common = fs::canonicalize(repo.join(".git"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let scope = WorktreeScope::new(common, repo.to_string_lossy());
+        let mut store = SqliteIndexStore::with_cache_dir(&cache);
+        store.sync(&scope, false).expect("sync");
+        store
+            .upsert_embedding(
+                &scope,
+                &EmbeddingRecord {
+                    key: "sym:rust/aira-intel/src/main.rs::run_cli".to_string(),
+                    kind: "symbol".to_string(),
+                    path: Some("rust/aira-intel/src/main.rs".to_string()),
+                    blob_sha: Some("b1".to_string()),
+                    model: "qwen3-embedding:0.6b".to_string(),
+                    encoding: VectorEncoding::F16,
+                    vector: vec![1.0, 0.0],
+                },
+            )
+            .expect("upsert_embedding");
+
+        let adapter = SqliteVectorIndexAdapter {
+            store: Arc::new(store),
+            scope,
+            embed_model: Some("default".to_string()),
+        };
+
+        // Plain directory prefix (no trailing `/**`) and empty scope `""` must both match,
+        // while `"default"` embed_model must resolve to the stored `"qwen3-embedding:0.6b"` rows.
+        assert_eq!(
+            adapter
+                .search(&[1.0, 0.0], 5, Some("rust/aira-intel"))
+                .len(),
+            1
+        );
+        assert_eq!(adapter.search(&[1.0, 0.0], 5, Some("")).len(), 1);
+        assert!(adapter.search(&[1.0, 0.0], 5, Some("cmd/aira")).is_empty());
     }
 }

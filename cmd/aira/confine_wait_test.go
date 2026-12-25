@@ -127,6 +127,22 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 		if diagReq.Tool != intelclient.ToolDiagnose {
 			t.Fatalf("expected aira_diagnose tool, got %q", diagReq.Tool)
 		}
+		var sentParams struct {
+			JobName       string `json:"job_name"`
+			LogPath       string `json:"log_path"`
+			IncludeSlices *bool  `json:"include_slices"`
+			ExitCode      *int   `json:"exit_code"`
+			TerminatedBy  string `json:"terminated_by"`
+		}
+		if err := json.Unmarshal(diagReq.Params, &sentParams); err != nil {
+			t.Fatalf("unmarshal diagnose params: %v", err)
+		}
+		if sentParams.JobName != waitPayload.ScopeID || sentParams.LogPath != "" {
+			t.Fatalf("must send exact ScopeID as job_name without single log_path override, got job_name=%q log_path=%q", sentParams.JobName, sentParams.LogPath)
+		}
+		if sentParams.ExitCode == nil || *sentParams.ExitCode != 1 || sentParams.TerminatedBy != "normal" {
+			t.Fatalf("must forward exit_code and terminated_by, got %+v", sentParams)
+		}
 		var got struct {
 			Diagnosis intelclient.Response `json:"diagnosis"`
 		}
@@ -135,6 +151,89 @@ func TestConfineWaitWithDiagnoseGracefulWhenIntelAbsentAndPresent(t *testing.T) 
 		}
 		if !got.Diagnosis.OK || got.Diagnosis.Status != intelclient.StatusOK {
 			t.Fatalf("expected ok diagnosis, got %+v", got.Diagnosis)
+		}
+	})
+
+	t.Run("diagnose-human-output-renders-clusters-and-preserves-job-exit-code", func(t *testing.T) {
+		exitOOM := 137
+		oomPayload := waitPayload
+		oomPayload.ExitCode = &exitOOM
+		oomPayload.TerminatedBy = "oom"
+		oomDispatcher := dispatcherFunc(func(_ context.Context, _ daemon.WorktreeScope, _ core.Request) core.Response {
+			return core.Response{OK: true, Code: "OK", Data: oomPayload}
+		})
+
+		var gotParams map[string]any
+		sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+			_ = json.Unmarshal(req.Params, &gotParams)
+			data, _ := json.Marshal(map[string]any{
+				"source":         "job:gate",
+				"tool":           "multi:confine,pytest",
+				"total_failures": 3,
+				"clusters": []map[string]any{
+					{
+						"id":      "killed",
+						"count":   1,
+						"summary": "killed: oom (exit 137)",
+					},
+					{
+						"id":          "c1",
+						"count":       2,
+						"summary":     "tests/test_app.py::test_calc: ZeroDivisionError",
+						"file":        "tests/test_app.py",
+						"line":        14,
+						"callee_file": "src/calc.py",
+						"callee_line": 18,
+						"rerun_cmd":   "pytest tests/test_app.py::test_calc",
+					},
+				},
+				"warnings": []string{"head+tail truncated"},
+			})
+			return intelclient.Response{
+				ProtocolVersion: intelclient.ProtocolVersion,
+				RequestID:       req.RequestID,
+				OK:              true,
+				Status:          intelclient.StatusOK,
+				IndexState:      &intelclient.IndexState{Complete: true, Status: intelclient.IndexStatusReady},
+				Data:            data,
+				ElapsedMS:       7,
+			}
+		})
+		origClient := newIntelClient
+		newIntelClient = func() *intelclient.Client {
+			return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+		}
+		defer func() { newIntelClient = origClient }()
+
+		var stdout, stderr bytes.Buffer
+		gotExit := runConfineWaitCommand(
+			context.Background(),
+			map[string]string{"wait": "gate", "diagnose": "true", "owner": "sess-a"},
+			false,
+			&stdout,
+			&stderr,
+			oomDispatcher,
+		)
+		if gotExit != 137 {
+			t.Fatalf("human --wait --diagnose must preserve job exit 137, got %d (stdout=%q stderr=%q)", gotExit, stdout.String(), stderr.String())
+		}
+		if gotParams["terminated_by"] != "oom" || gotParams["job_name"] != oomPayload.ScopeID {
+			t.Fatalf("unexpected wire params: %+v", gotParams)
+		}
+		if _, hasLogPath := gotParams["log_path"]; hasLogPath {
+			t.Fatalf("log_path must not be sent when job_name is present: %+v", gotParams)
+		}
+		rendered := stdout.String()
+		for _, want := range []string{
+			"confine: diagnose=ok tool=multi:confine,pytest failures=3 clusters=2 elapsed=7ms",
+			"confine:   [killed] killed: oom (exit 137)",
+			"confine:   [c1] (x2) tests/test_app.py::test_calc: ZeroDivisionError [tests/test_app.py:14 -> src/calc.py:18]",
+			"confine:     rerun: pytest tests/test_app.py::test_calc",
+			"confine:   warning: head+tail truncated",
+		} {
+			if !strings.Contains(rendered, want) {
+				t.Fatalf("human diagnose output missing %q:\n%s", want, rendered)
+			}
 		}
 	})
 

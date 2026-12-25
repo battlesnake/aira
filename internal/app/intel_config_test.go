@@ -2,7 +2,6 @@ package app
 
 import (
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -37,7 +36,9 @@ func fullIntelConfigBlock() map[string]any {
 		},
 		"gpu": map[string]any{
 			"llm_url":           "http://127.0.0.1:18421/v1",
+			"llm_model":         "qwen2.5-coder:7b",
 			"embed_url":         "http://127.0.0.1:18422/v1",
+			"embed_model":       "qwen3-embedding:0.6b",
 			"vram_budget":       "9G",
 			"max_slots":         2,
 			"scout_timeout_ms":  9000,
@@ -46,8 +47,10 @@ func fullIntelConfigBlock() map[string]any {
 	}
 }
 
-func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
-	t.Run("schema1-with-full-intel", func(t *testing.T) {
+func TestIntelConfigOpaqueObjectInSchema1AndSchema2(t *testing.T) {
+	t.Run("schema1-with-full-and-future-intel-keys", func(t *testing.T) {
+		intel := fullIntelConfigBlock()
+		intel["future_v4_setting"] = map[string]any{"enabled": true}
 		doc := map[string]any{
 			"schema": 1,
 			"project": map[string]any{
@@ -55,7 +58,7 @@ func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
 				"prefixes": []string{"DEMO"},
 			},
 			"lease": map[string]any{"ttl_seconds": 900, "heartbeat_seconds": 30},
-			"intel": fullIntelConfigBlock(),
+			"intel": intel,
 		}
 		raw, err := json.Marshal(doc)
 		if err != nil {
@@ -63,38 +66,32 @@ func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
 		}
 		cfg, err := readConfig(writeTempConfig(t, string(raw)))
 		if err != nil {
-			t.Fatalf("readConfig schema 1 with intel failed: %v", err)
+			t.Fatalf("readConfig schema 1 with opaque intel object failed: %v", err)
 		}
-		if cfg.Intel == nil {
-			t.Fatal("expected non-nil Intel config")
+		if len(cfg.Intel) == 0 {
+			t.Fatal("expected non-empty raw Intel JSON object")
 		}
-		if !reflect.DeepEqual(cfg.Intel.Languages, []string{"python", "javascript", "markdown"}) {
-			t.Fatalf("languages = %v", cfg.Intel.Languages)
+		var decoded map[string]any
+		if err := json.Unmarshal(cfg.Intel, &decoded); err != nil {
+			t.Fatalf("unmarshal cfg.Intel: %v", err)
 		}
-		if len(cfg.Intel.UnitGlobs) != 2 || cfg.Intel.UnitGlobs[0].Kind != "service" {
-			t.Fatalf("unit_globs = %+v", cfg.Intel.UnitGlobs)
-		}
-		if cfg.Intel.Docs == nil || len(cfg.Intel.Docs.Weights) != 2 || !cfg.Intel.Docs.Weights[1].Retired {
-			t.Fatalf("docs = %+v", cfg.Intel.Docs)
-		}
-		if cfg.Intel.GPU == nil || cfg.Intel.GPU.MaxSlots != 2 || cfg.Intel.GPU.ScoutTimeoutMS != 9000 || cfg.Intel.GPU.MaxOutputTokens != 1024 {
-			t.Fatalf("gpu = %+v", cfg.Intel.GPU)
-		}
-		if len(cfg.Intel.Checkers["ruff"]) != 3 {
-			t.Fatalf("checkers = %+v", cfg.Intel.Checkers)
+		if _, ok := decoded["future_v4_setting"]; !ok {
+			t.Fatalf("expected additive intel key to round-trip, got %v", decoded)
 		}
 	})
 
-	t.Run("schema2-with-full-intel", func(t *testing.T) {
+	t.Run("schema2-with-full-and-future-intel-keys", func(t *testing.T) {
 		raw := mutateSchema2JSON(t, func(doc map[string]any) {
-			doc["intel"] = fullIntelConfigBlock()
+			intel := fullIntelConfigBlock()
+			intel["experimental_reranker"] = "bge-reranker-v2"
+			doc["intel"] = intel
 		})
 		cfg, err := readConfig(writeTempConfig(t, raw))
 		if err != nil {
-			t.Fatalf("readConfig schema 2 with intel failed: %v", err)
+			t.Fatalf("readConfig schema 2 with opaque intel object failed: %v", err)
 		}
-		if cfg.Intel == nil || cfg.Intel.Plugins == nil || len(cfg.Intel.Plugins.Edges) != 2 {
-			t.Fatalf("intel = %+v", cfg.Intel)
+		if len(cfg.Intel) == 0 {
+			t.Fatal("expected non-empty raw Intel JSON object")
 		}
 	})
 
@@ -103,12 +100,12 @@ func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
 		if err != nil {
 			t.Fatalf("readConfig without intel failed: %v", err)
 		}
-		if cfg.Intel != nil {
-			t.Fatalf("expected nil Intel when absent, got %+v", cfg.Intel)
+		if len(cfg.Intel) != 0 {
+			t.Fatalf("expected empty Intel when absent, got %s", string(cfg.Intel))
 		}
 	})
 
-	t.Run("empty-intel-block-valid", func(t *testing.T) {
+	t.Run("empty-intel-object-valid", func(t *testing.T) {
 		raw := mutateSchema2JSON(t, func(doc map[string]any) {
 			doc["intel"] = map[string]any{}
 		})
@@ -116,147 +113,80 @@ func TestIntelConfigParsesInSchema1AndSchema2(t *testing.T) {
 		if err != nil {
 			t.Fatalf("empty intel block failed: %v", err)
 		}
-		if cfg.Intel == nil {
-			t.Fatal("expected non-nil empty IntelConfig")
-		}
-	})
-
-	t.Run("loopback-ipv6-and-localhost-urls-valid", func(t *testing.T) {
-		raw := mutateSchema2JSON(t, func(doc map[string]any) {
-			doc["intel"] = map[string]any{
-				"gpu": map[string]any{
-					"llm_url":   "http://localhost:18421/v1",
-					"embed_url": "http://[::1]:18422/v1",
-				},
-			}
-		})
-		cfg, err := readConfig(writeTempConfig(t, raw))
-		if err != nil {
-			t.Fatalf("valid loopback GPU URLs failed: %v", err)
-		}
-		if cfg.Intel == nil || cfg.Intel.GPU == nil || cfg.Intel.GPU.EmbedURL != "http://[::1]:18422/v1" {
-			t.Fatalf("gpu = %+v", cfg.Intel)
+		if strings.TrimSpace(string(cfg.Intel)) != "{}" {
+			t.Fatalf("expected {}, got %s", string(cfg.Intel))
 		}
 	})
 }
 
-func TestIntelConfigStrictValidationAndUnknownFields(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(map[string]any)
-		want   string
+func TestIntelConfigRejectsNonObjectAndPreservesOuterStrictness(t *testing.T) {
+	nonObjectCases := []struct {
+		name  string
+		value any
 	}{
-		{
-			name:   "unknown-field-outside-intel-still-rejected",
-			mutate: func(doc map[string]any) { doc["unexpected"] = true },
-			want:   "unknown field",
-		},
-		{
-			name:   "unknown-field-inside-intel-rejected",
-			mutate: func(doc map[string]any) { doc["intel"] = map[string]any{"bogus": 1} },
-			want:   "intel.bogus: unknown field",
-		},
-		{
-			name: "unknown-field-inside-gpu-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"unknown_gpu": true}}
-			},
-			want: "intel.gpu.unknown_gpu: unknown field",
-		},
-		{
-			name: "invalid-covers-regex-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"citations": map[string]any{"covers_regex": "[unclosed"}}
-			},
-			want: "intel.citations.covers_regex",
-		},
-		{
-			name: "empty-unit-glob-kind-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"unit_globs": []map[string]any{{"kind": "", "glob": "a/**"}}}
-			},
-			want: "intel.unit_globs[0].kind",
-		},
-		{
-			name: "empty-checker-command-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"checkers": map[string]any{"ruff": []string{}}}
-			},
-			want: "intel.checkers.ruff",
-		},
-		{
-			name: "negative-max-slots-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"max_slots": -1}}
-			},
-			want: "intel.gpu.max_slots",
-		},
-		{
-			name: "excessive-max-output-tokens-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"max_output_tokens": 9000}}
-			},
-			want: "intel.gpu.max_output_tokens",
-		},
-		{
-			name: "non-loopback-llm-url-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"llm_url": "http://192.168.1.10:18421/v1"}}
-			},
-			want: "intel.gpu.llm_url",
-		},
-		{
-			name: "https-loopback-embed-url-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"embed_url": "https://127.0.0.1:18422/v1"}}
-			},
-			want: "intel.gpu.embed_url",
-		},
-		{
-			name: "userinfo-spoof-llm-url-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"llm_url": "http://127.0.0.1@evil.example/v1"}}
-			},
-			want: "intel.gpu.llm_url",
-		},
-		{
-			name: "zero-port-embed-url-rejected",
-			mutate: func(doc map[string]any) {
-				doc["intel"] = map[string]any{"gpu": map[string]any{"embed_url": "http://localhost:0/v1"}}
-			},
-			want: "intel.gpu.embed_url",
-		},
+		{"null", nil},
+		{"array", []any{"python"}},
+		{"string", "enabled"},
+		{"number", 42},
+		{"boolean", true},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := mutateSchema2JSON(t, tc.mutate)
+	for _, tc := range nonObjectCases {
+		t.Run("schema2-"+tc.name, func(t *testing.T) {
+			raw := mutateSchema2JSON(t, func(doc map[string]any) {
+				doc["intel"] = tc.value
+			})
 			_, err := readConfig(writeTempConfig(t, raw))
 			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tc.want)
+				t.Fatalf("expected E_CONFIG_INVALID for intel=%v, got nil", tc.value)
 			}
-			if !strings.Contains(err.Error(), "E_CONFIG_INVALID") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %q, want E_CONFIG_INVALID and %q", err.Error(), tc.want)
+			if !strings.Contains(err.Error(), "E_CONFIG_INVALID") || !strings.Contains(err.Error(), "intel must be a JSON object") {
+				t.Fatalf("error = %q, want E_CONFIG_INVALID: intel must be a JSON object", err.Error())
 			}
 			if !IsSchema2ConfigError(err) {
 				t.Fatalf("expected schema2 error tag, got %v", err)
 			}
 		})
+
+		t.Run("schema1-"+tc.name, func(t *testing.T) {
+			doc := map[string]any{
+				"schema":  1,
+				"project": map[string]any{"slug": "demo", "prefixes": []string{"DEMO"}},
+				"lease":   map[string]any{"ttl_seconds": 900, "heartbeat_seconds": 30},
+				"intel":   tc.value,
+			}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = readConfig(writeTempConfig(t, string(raw)))
+			if err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID") {
+				t.Fatalf("expected E_CONFIG_INVALID for schema1 intel=%v, got %v", tc.value, err)
+			}
+			if IsSchema2ConfigError(err) {
+				t.Fatalf("schema1 error must not be tagged as schema2: %v", err)
+			}
+		})
 	}
 
-	t.Run("schema1-unknown-top-field-still-rejected", func(t *testing.T) {
+	t.Run("unknown-field-outside-intel-still-rejected-schema2", func(t *testing.T) {
+		raw := mutateSchema2JSON(t, func(doc map[string]any) {
+			doc["unexpected"] = true
+		})
+		_, err := readConfig(writeTempConfig(t, raw))
+		if err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID") || !strings.Contains(err.Error(), "unknown field") {
+			t.Fatalf("expected unknown top-level field error, got %v", err)
+		}
+		if !IsSchema2ConfigError(err) {
+			t.Fatalf("expected schema2 error tag, got %v", err)
+		}
+	})
+
+	t.Run("schema1-case-mismatched-top-field-still-rejected", func(t *testing.T) {
 		raw := `{"schema":1,"project":{"slug":"demo","prefixes":["DEMO"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30},"Intel":{}}`
 		_, err := readConfig(writeTempConfig(t, raw))
 		if err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID") {
 			t.Fatalf("expected case-mismatched Intel to fail in schema 1, got %v", err)
-		}
-	})
-
-	t.Run("schema1-unknown-nested-intel-field-rejected", func(t *testing.T) {
-		raw := `{"schema":1,"project":{"slug":"demo","prefixes":["DEMO"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30},"intel":{"bogus":true}}`
-		_, err := readConfig(writeTempConfig(t, raw))
-		if err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID") {
-			t.Fatalf("expected unknown nested intel field to fail in schema 1, got %v", err)
 		}
 	})
 }

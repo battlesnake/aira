@@ -825,3 +825,319 @@ fn fastest_ee_reference_config_validates_against_intel_proto() {
         .validate()
         .expect("fastest-ee intel config must pass IntelConfig::validate()");
 }
+
+/// ARCH-2 fast-pool isolation test:
+/// Concurrent slow `sync` and `embed` calls occupy `sync_pool` and `embed_pool`
+/// for 500 ms while `fast_pool` has only 2 workers. Fast deterministic RPCs
+/// (`aira_inspect`, `aira_docs`, `aira_impact`, and repo-scoped `health`) MUST
+/// complete promptly (< 250 ms) without ever queueing behind `sync` or `embed`.
+#[test]
+fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_state() {
+    use intel_proto::{EmbedParams, EmbedResult, EmbedScope, IndexStatus};
+
+    struct SlowSyncEmbedBackend {
+        delay: Duration,
+        sync_active: Arc<(Mutex<usize>, Condvar)>,
+        embed_active: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    impl SlowSyncEmbedBackend {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                sync_active: Arc::new((Mutex::new(0), Condvar::new())),
+                embed_active: Arc::new((Mutex::new(0), Condvar::new())),
+            }
+        }
+
+        fn wait_active(
+            pair: &Arc<(Mutex<usize>, Condvar)>,
+            expected: usize,
+            timeout: Duration,
+        ) -> bool {
+            let (lock, cvar) = &**pair;
+            let deadline = Instant::now() + timeout;
+            let mut guard = lock.lock().unwrap();
+            while *guard < expected {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (g, res) = cvar.wait_timeout(guard, deadline - now).unwrap();
+                guard = g;
+                if res.timed_out() && *guard < expected {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    impl ToolBackend for SlowSyncEmbedBackend {
+        fn index_state(&self, _scope: &WorktreeScope) -> Result<IndexState, BackendError> {
+            let syncing = *self.sync_active.0.lock().unwrap() > 0;
+            let mut st = IndexState::ready("cafebabe", 2);
+            st.syncing = syncing;
+            Ok(st)
+        }
+
+        fn sync(
+            &self,
+            _scope: &WorktreeScope,
+            _params: &SyncParams,
+        ) -> Result<BackendOutput<SyncData>, BackendError> {
+            {
+                let (lock, cvar) = &*self.sync_active;
+                let mut g = lock.lock().unwrap();
+                *g += 1;
+                cvar.notify_all();
+            }
+            thread::sleep(self.delay);
+            {
+                let (lock, cvar) = &*self.sync_active;
+                let mut g = lock.lock().unwrap();
+                *g = g.saturating_sub(1);
+                cvar.notify_all();
+            }
+            Ok(BackendOutput::ok(
+                SyncData {
+                    base_sha: Some("cafebabe".to_string()),
+                    files_indexed: 5,
+                    ..SyncData::default()
+                },
+                IndexState::ready("cafebabe", 0),
+                false,
+            ))
+        }
+
+        fn index(
+            &self,
+            _scope: &WorktreeScope,
+            _params: &IndexParams,
+        ) -> Result<BackendOutput<IndexData>, BackendError> {
+            Ok(BackendOutput::ok(
+                IndexData::default(),
+                IndexState::ready("cafebabe", 0),
+                false,
+            ))
+        }
+
+        fn inspect(
+            &self,
+            scope: &WorktreeScope,
+            params: &InspectParams,
+            budget_tokens: Option<u32>,
+        ) -> Result<BackendOutput<InspectResult>, BackendError> {
+            let mut out = MockBackend::fast().inspect(scope, params, budget_tokens)?;
+            out.index_state = self.index_state(scope)?;
+            Ok(out)
+        }
+
+        fn docs(
+            &self,
+            scope: &WorktreeScope,
+            params: &DocsParams,
+            budget_tokens: Option<u32>,
+        ) -> Result<BackendOutput<DocsResult>, BackendError> {
+            MockBackend::fast().docs(scope, params, budget_tokens)
+        }
+
+        fn impact(
+            &self,
+            scope: &WorktreeScope,
+            params: &ImpactParams,
+            budget_tokens: Option<u32>,
+        ) -> Result<BackendOutput<ImpactResult>, BackendError> {
+            MockBackend::fast().impact(scope, params, budget_tokens)
+        }
+
+        fn diagnose(
+            &self,
+            scope: &WorktreeScope,
+            params: &DiagnoseParams,
+            budget_tokens: Option<u32>,
+        ) -> Result<BackendOutput<DiagnoseResult>, BackendError> {
+            MockBackend::fast().diagnose(scope, params, budget_tokens)
+        }
+
+        fn scout(
+            &self,
+            scope: &WorktreeScope,
+            params: &ScoutParams,
+            budget_tokens: Option<u32>,
+        ) -> Result<BackendOutput<VerifiedBrief>, BackendError> {
+            MockBackend::fast().scout(scope, params, budget_tokens)
+        }
+
+        fn embed(
+            &self,
+            _scope: &WorktreeScope,
+            params: &EmbedParams,
+        ) -> Result<BackendOutput<EmbedResult>, BackendError> {
+            {
+                let (lock, cvar) = &*self.embed_active;
+                let mut g = lock.lock().unwrap();
+                *g += 1;
+                cvar.notify_all();
+            }
+            thread::sleep(self.delay);
+            {
+                let (lock, cvar) = &*self.embed_active;
+                let mut g = lock.lock().unwrap();
+                *g = g.saturating_sub(1);
+                cvar.notify_all();
+            }
+            Ok(BackendOutput::ok(
+                EmbedResult {
+                    scope: params.scope,
+                    model: "mock-embed".to_string(),
+                    chunks_embedded: 4,
+                    total_embeddings: 4,
+                    ..EmbedResult::default()
+                },
+                IndexState::ready("cafebabe", 0),
+                false,
+            ))
+        }
+    }
+
+    let dir = TestSocketDir::new("sync-embed-iso");
+    let sock = dir.socket_path();
+    let backend = Arc::new(SlowSyncEmbedBackend::new(Duration::from_millis(500)));
+    let mut cfg = ServerConfig::new(&sock);
+    cfg.fast_workers = 2; // Tiny fast_pool: 3 slow jobs on fast_pool would completely starve it!
+    cfg.gpu_slots = 1;
+
+    let server = Arc::new(IntelServer::new(
+        cfg,
+        Arc::clone(&backend) as Arc<dyn ToolBackend>,
+    ));
+    let handle = server.spawn().expect("spawn server");
+
+    let mut slow_handles = Vec::new();
+    for idx in 0..3 {
+        let s = sock.clone();
+        slow_handles.push(thread::spawn(move || {
+            UnixRpcClient::call(
+                &s,
+                &RpcRequest::new(
+                    format!("slow-sync-{idx}"),
+                    format!("/repo-{idx}/.git"),
+                    format!("/repo-{idx}"),
+                    ToolName::Sync,
+                    serde_json::json!({"force": false}),
+                ),
+                Duration::from_secs(3),
+            )
+            .expect("slow sync completes")
+        }));
+    }
+    for idx in 0..2 {
+        let s = sock.clone();
+        slow_handles.push(thread::spawn(move || {
+            UnixRpcClient::call(
+                &s,
+                &RpcRequest::new(
+                    format!("slow-embed-{idx}"),
+                    format!("/repo-{idx}/.git"),
+                    format!("/repo-{idx}"),
+                    ToolName::Embed,
+                    serde_json::to_value(EmbedParams {
+                        scope: EmbedScope::Docs,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                Duration::from_secs(3),
+            )
+            .expect("slow embed completes")
+        }));
+    }
+
+    assert!(
+        SlowSyncEmbedBackend::wait_active(&backend.sync_active, 3, Duration::from_secs(2)),
+        "all 3 syncs should run on sync_pool concurrently"
+    );
+    assert!(
+        SlowSyncEmbedBackend::wait_active(&backend.embed_active, 2, Duration::from_secs(2)),
+        "both embeds should run on embed_pool concurrently"
+    );
+
+    // Measure fast_pool RPCs + scoped health while 3 syncs + 2 embeds are actively blocked!
+    let fast_start = Instant::now();
+    let insp = UnixRpcClient::call(
+        &sock,
+        &RpcRequest::new(
+            "fast-insp",
+            "/repo-0/.git",
+            "/repo-0",
+            ToolName::AiraInspect,
+            serde_json::json!({"target": "src/main.rs", "operation": "target"}),
+        ),
+        Duration::from_secs(1),
+    )
+    .expect("fast inspect");
+    let docs = UnixRpcClient::call(
+        &sock,
+        &RpcRequest::new(
+            "fast-docs",
+            "/repo-0/.git",
+            "/repo-0",
+            ToolName::AiraDocs,
+            serde_json::json!({"operation": "map"}),
+        ),
+        Duration::from_secs(1),
+    )
+    .expect("fast docs");
+    let impact = UnixRpcClient::call(
+        &sock,
+        &RpcRequest::new(
+            "fast-impact",
+            "/repo-0/.git",
+            "/repo-0",
+            ToolName::AiraImpact,
+            serde_json::json!({"operation": "preflight"}),
+        ),
+        Duration::from_secs(1),
+    )
+    .expect("fast impact");
+    let scoped_health = UnixRpcClient::call(
+        &sock,
+        &RpcRequest::new(
+            "fast-scoped-health",
+            "/repo-0/.git",
+            "/repo-0",
+            ToolName::Health,
+            serde_json::json!({}),
+        ),
+        Duration::from_secs(1),
+    )
+    .expect("scoped health");
+    let fast_elapsed = fast_start.elapsed();
+
+    assert!(insp.ok && docs.ok && impact.ok && scoped_health.ok);
+    assert!(
+        insp.index_state.syncing,
+        "inspect must observe syncing=true while sync is running"
+    );
+    assert_eq!(scoped_health.index_state.status, IndexStatus::Ready);
+    assert!(
+        scoped_health.index_state.syncing,
+        "scoped health (`aira intel status`) must report real index_state + syncing=true"
+    );
+    let health_data: HealthData = serde_json::from_value(scoped_health.data.unwrap()).unwrap();
+    assert_eq!(
+        health_data.gpu_slots_in_use, 0,
+        "embed_pool must not consume scout_pool slots"
+    );
+    assert!(
+        fast_elapsed < Duration::from_millis(250),
+        "fast_pool queries took {:?} while 3 syncs + 2 embeds stalled 500ms",
+        fast_elapsed
+    );
+
+    for h in slow_handles {
+        assert!(h.join().unwrap().ok);
+    }
+    handle.shutdown().unwrap();
+}

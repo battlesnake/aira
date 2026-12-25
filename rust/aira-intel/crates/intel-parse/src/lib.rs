@@ -15,7 +15,7 @@ pub use markdown::{
 };
 pub use registry::ParserRegistry;
 pub use scip::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role, DefaultScipIngester};
-pub use treesitter::{SupportedLanguage, TreeSitterExtractor};
+pub use treesitter::{trailing_ident_segment, SupportedLanguage, TreeSitterExtractor};
 
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -29,6 +29,13 @@ pub enum ParseError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportAlias {
+    pub alias: String,
+    pub target: String,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFile {
     pub path: String,
@@ -37,6 +44,7 @@ pub struct ParsedFile {
     pub symbols: Vec<SymbolRecord>,
     pub edges: Vec<EdgeRecord>,
     pub citations: Vec<CitationSite>,
+    pub imports: Vec<ImportAlias>,
 }
 
 #[derive(Debug, Clone, Default)]

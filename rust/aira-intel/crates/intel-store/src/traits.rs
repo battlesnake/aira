@@ -54,9 +54,16 @@ pub struct EmbeddingRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmbeddingMatch {
     pub key: String,
+    /// Canonical RRF fusion key (`doc:<path>:<start_line>:<slug>`, `ledger:<id>`, `sym:<file>:<start_line>:<id>`).
+    pub canonical_key: String,
     pub kind: String,
     pub path: Option<String>,
     pub blob_sha: Option<String>,
+    pub model: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub title: Option<String>,
+    pub snippet: Option<String>,
     pub score: f32,
 }
 
@@ -92,6 +99,18 @@ pub trait EmbeddingStore: Send + Sync {
         kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<EmbeddingMatch>, StoreError>;
+
+    fn search_embeddings_for_model(
+        &self,
+        scope: &WorktreeScope,
+        query_vec: &[f32],
+        kind: Option<&str>,
+        model_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EmbeddingMatch>, StoreError> {
+        let _ = model_filter;
+        self.search_embeddings(scope, query_vec, kind, limit)
+    }
 
     fn delete_embeddings_for_path(
         &self,

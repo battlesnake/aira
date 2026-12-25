@@ -173,49 +173,60 @@ pub fn run_doctor(
 
 fn check_worktree_config(worktree_dir: &Path) -> (DoctorCheck, Option<IntelConfig>) {
     let cfg_path = worktree_dir.join(".aira").join("config");
-    if !cfg_path.is_file() {
+    let (detail_ok, mut intel) = if !cfg_path.is_file() {
+        (
+            format!(
+                "no .aira/config in {} (using defaults)",
+                worktree_dir.display()
+            ),
+            IntelConfig::default(),
+        )
+    } else {
+        let raw = match fs::read_to_string(&cfg_path) {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    DoctorCheck {
+                        name: "scope.config".to_string(),
+                        status: "error".to_string(),
+                        detail: format!("failed to read {}: {err}", cfg_path.display()),
+                    },
+                    None,
+                );
+            }
+        };
+
+        let subset: AiraConfigSubset = match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(err) => {
+                return (
+                    DoctorCheck {
+                        name: "scope.config".to_string(),
+                        status: "error".to_string(),
+                        detail: format!("invalid JSON in {}: {err}", cfg_path.display()),
+                    },
+                    None,
+                );
+            }
+        };
+
+        (
+            format!("valid {}", cfg_path.display()),
+            subset.intel.unwrap_or_default(),
+        )
+    };
+
+    if let Err(err) = intel.apply_gpu_env_overrides() {
         return (
             DoctorCheck {
                 name: "scope.config".to_string(),
-                status: "ok".to_string(),
-                detail: format!(
-                    "no .aira/config in {} (using defaults)",
-                    worktree_dir.display()
-                ),
+                status: "error".to_string(),
+                detail: err.to_string(),
             },
-            Some(IntelConfig::default()),
+            None,
         );
     }
 
-    let raw = match fs::read_to_string(&cfg_path) {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                DoctorCheck {
-                    name: "scope.config".to_string(),
-                    status: "error".to_string(),
-                    detail: format!("failed to read {}: {err}", cfg_path.display()),
-                },
-                None,
-            );
-        }
-    };
-
-    let subset: AiraConfigSubset = match serde_json::from_str(&raw) {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                DoctorCheck {
-                    name: "scope.config".to_string(),
-                    status: "error".to_string(),
-                    detail: format!("invalid JSON in {}: {err}", cfg_path.display()),
-                },
-                None,
-            );
-        }
-    };
-
-    let intel = subset.intel.unwrap_or_default();
     if let Err(err) = intel.validate() {
         return (
             DoctorCheck {
@@ -231,7 +242,7 @@ fn check_worktree_config(worktree_dir: &Path) -> (DoctorCheck, Option<IntelConfi
         DoctorCheck {
             name: "scope.config".to_string(),
             status: "ok".to_string(),
-            detail: format!("valid {}", cfg_path.display()),
+            detail: detail_ok,
         },
         Some(intel),
     )

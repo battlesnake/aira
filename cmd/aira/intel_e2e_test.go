@@ -18,27 +18,153 @@ import (
 
 func findAiraIntelBinary(t *testing.T) string {
 	t.Helper()
-	if envBin := strings.TrimSpace(os.Getenv("AIRA_INTEL_BIN")); envBin != "" {
-		if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
-			return envBin
-		}
-		t.Fatalf("AIRA_INTEL_BIN=%q does not exist", envBin)
-	}
+	rustRoot, _ := filepath.Abs(filepath.Join("..", "..", "rust", "aira-intel"))
 	candidates := []string{
-		filepath.Join("..", "..", "rust", "aira-intel", "target", "release", "aira-intel"),
-		filepath.Join("..", "..", "rust", "aira-intel", "target", "debug", "aira-intel"),
+		filepath.Join(rustRoot, "target", "release", "aira-intel"),
+		filepath.Join(rustRoot, "target", "debug", "aira-intel"),
 	}
+	bin, skipReason, err := resolveAiraIntelBinary(os.Getenv("AIRA_INTEL_BIN"), candidates, rustRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipReason != "" {
+		t.Skip(skipReason)
+	}
+	return bin
+}
+
+func resolveAiraIntelBinary(envBin string, candidates []string, rustRoot string) (string, string, error) {
+	newestSrcPath, newestSrcMod := newestRustSourceModTime(rustRoot)
+
+	if trimmed := strings.TrimSpace(envBin); trimmed != "" {
+		info, err := os.Stat(trimmed)
+		if err != nil || info.IsDir() {
+			return "", "", fmt.Errorf("AIRA_INTEL_BIN=%q does not exist or is a directory", trimmed)
+		}
+		if info.Mode()&0o111 == 0 {
+			return "", "", fmt.Errorf("AIRA_INTEL_BIN=%q is not executable", trimmed)
+		}
+		if !newestSrcMod.IsZero() && newestSrcMod.After(info.ModTime().Add(time.Second)) {
+			return "", "", fmt.Errorf("AIRA_INTEL_BIN=%q (mtime %s) is older than Rust source %s (mtime %s); rebuild `aira-intel` first",
+				trimmed, info.ModTime().Format(time.RFC3339), newestSrcPath, newestSrcMod.Format(time.RFC3339))
+		}
+		return trimmed, "", nil
+	}
+
+	var bestPath string
+	var bestMod time.Time
 	for _, cand := range candidates {
 		abs, err := filepath.Abs(cand)
 		if err != nil {
 			continue
 		}
-		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
-			return abs
+		info, err := os.Stat(abs)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		if bestPath == "" || info.ModTime().After(bestMod) {
+			bestPath = abs
+			bestMod = info.ModTime()
 		}
 	}
-	t.Skip("aira-intel Rust binary not built (run `make build-intel` or set AIRA_INTEL_BIN to enable Go<->Rust E2E test)")
-	return ""
+	if bestPath == "" {
+		return "", "aira-intel Rust binary not built (run `make build-intel` or set AIRA_INTEL_BIN to enable Go<->Rust E2E test)", nil
+	}
+	if !newestSrcMod.IsZero() && newestSrcMod.After(bestMod.Add(time.Second)) {
+		return "", "", fmt.Errorf("local aira-intel binary %q (mtime %s) is older than Rust source %s (mtime %s); rebuild `aira-intel` or remove stale target binary",
+			bestPath, bestMod.Format(time.RFC3339), newestSrcPath, newestSrcMod.Format(time.RFC3339))
+	}
+	return bestPath, "", nil
+}
+
+func newestRustSourceModTime(rustRoot string) (string, time.Time) {
+	if strings.TrimSpace(rustRoot) == "" {
+		return "", time.Time{}
+	}
+	info, err := os.Stat(rustRoot)
+	if err != nil || !info.IsDir() {
+		return "", time.Time{}
+	}
+	var newestPath string
+	var newestTime time.Time
+	_ = filepath.WalkDir(rustRoot, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == "target" || strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".rs") && name != "Cargo.toml" && name != "Cargo.lock" {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if newestPath == "" || fi.ModTime().After(newestTime) {
+			newestPath = path
+			newestTime = fi.ModTime()
+		}
+		return nil
+	})
+	return newestPath, newestTime
+}
+
+func TestResolveAiraIntelBinaryFailsOnMissingEnvAndStaleLocalBinary(t *testing.T) {
+	tmp := t.TempDir()
+	rustRoot := filepath.Join(tmp, "rust", "aira-intel")
+	srcFile := filepath.Join(rustRoot, "src", "main.rs")
+	if err := os.MkdirAll(filepath.Dir(srcFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcFile, []byte("fn main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Explicit AIRA_INTEL_BIN pointing to missing path -> hard error (never skip!).
+	if _, skip, err := resolveAiraIntelBinary(filepath.Join(tmp, "missing-bin"), nil, rustRoot); err == nil || skip != "" {
+		t.Fatalf("expected hard error for missing AIRA_INTEL_BIN, got skip=%q err=%v", skip, err)
+	}
+
+	// 2. Unset AIRA_INTEL_BIN and no built candidate -> clean skip.
+	if bin, skip, err := resolveAiraIntelBinary("", []string{filepath.Join(tmp, "no-bin")}, rustRoot); err != nil || bin != "" || skip == "" {
+		t.Fatalf("expected skip when local binary not built, got bin=%q skip=%q err=%v", bin, skip, err)
+	}
+
+	// 3. Stale local binary older than Rust source -> hard error (never false-pass against stale daemon!).
+	localBin := filepath.Join(tmp, "aira-intel")
+	if err := os.WriteFile(localBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	oldTime := now.Add(-1 * time.Hour)
+	if err := os.Chtimes(localBin, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(srcFile, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, skip, err := resolveAiraIntelBinary("", []string{localBin}, rustRoot); err == nil || !strings.Contains(err.Error(), "older than Rust source") || skip != "" {
+		t.Fatalf("expected stale binary error, got skip=%q err=%v", skip, err)
+	}
+	if _, skip, err := resolveAiraIntelBinary(localBin, nil, rustRoot); err == nil || !strings.Contains(err.Error(), "older than Rust source") || skip != "" {
+		t.Fatalf("expected stale AIRA_INTEL_BIN error, got skip=%q err=%v", skip, err)
+	}
+
+	// 4. Fresh binary newer than Rust source -> succeeds!
+	freshTime := now.Add(10 * time.Second)
+	if err := os.Chtimes(localBin, freshTime, freshTime); err != nil {
+		t.Fatal(err)
+	}
+	gotBin, skip, err := resolveAiraIntelBinary("", []string{localBin}, rustRoot)
+	if err != nil || skip != "" || gotBin != localBin {
+		t.Fatalf("expected fresh binary %q, got bin=%q skip=%q err=%v", localBin, gotBin, skip, err)
+	}
 }
 
 func runGitE2E(t *testing.T, dir string, args ...string) {
@@ -565,5 +691,83 @@ FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
 	})
 	if !isErr || delResp.OK || delResp.Code != "E_NOT_FOUND" {
 		t.Fatalf("deleted file must fail closed with E_NOT_FOUND: isErr=%v resp=%+v", isErr, delResp)
+	}
+
+	// 4g. v3 Go<->Rust honesty & security regressions over live Unix socket:
+	// - non-zero exit with 0 matched failures -> `unevaluated` (CLI exit 3, MCP isError=true) + tail excerpt
+	// - `terminated_by: "oom"` -> `killed: oom` first cluster
+	// - Rust 1.95.0 `(tid)` panic format + `AWS_SECRET_ACCESS_KEY` redaction
+	// - `diff_diagnostics` with 0 configured checkers -> `unevaluated`
+	// - `preflight` with 0 resolved targets -> `E_NOT_FOUND`
+	// - `.env` path denial -> `E_INVALID_PARAM`
+	unmatchedLog := filepath.Join(sockDir, "unmatched-fail.log")
+	if err := os.WriteFile(unmatchedLog, []byte("custom runner step 1\ncustom runner fatal abort without standard frame\n"), 0o644); err != nil {
+		t.Fatalf("write unmatched-fail.log: %v", err)
+	}
+	isErr, unevalDiag := mcpCall(12, "aira_diagnose", map[string]any{
+		"log_path":  unmatchedLog,
+		"exit_code": 1,
+		"scope_dir": mainCanon,
+	})
+	if !isErr || unevalDiag.OK || unevalDiag.Status != intelclient.StatusUnevaluated || !strings.Contains(string(unevalDiag.Data), "custom runner fatal abort") {
+		t.Fatalf("expected unevaluated diagnose for exit_code=1 with 0 clusters: isErr=%v resp=%+v data=%s", isErr, unevalDiag, string(unevalDiag.Data))
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", mainCanon, "intel", "diagnose", "--log-path", unmatchedLog, "--exit-code", "1"}, &stdout, &stderr); code != 3 {
+		t.Fatalf("CLI diagnose exit_code=1 with 0 clusters exit=%d, want 3; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	isErr, oomDiag := mcpCall(13, "aira_diagnose", map[string]any{
+		"log_path":      unmatchedLog,
+		"exit_code":     137,
+		"terminated_by": "oom",
+		"scope_dir":     mainCanon,
+	})
+	if isErr || !oomDiag.OK || !strings.Contains(string(oomDiag.Data), "killed: oom") {
+		t.Fatalf("expected killed: oom cluster for terminated_by=oom: isErr=%v resp=%+v data=%s", isErr, oomDiag, string(oomDiag.Data))
+	}
+
+	rust195Log := filepath.Join(sockDir, "rust195.log")
+	rust195Body := "thread 'webhook::tests::boom' (54321) panicked at src/webhook.rs:2:5:\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+	if err := os.WriteFile(rust195Log, []byte(rust195Body), 0o644); err != nil {
+		t.Fatalf("write rust195.log: %v", err)
+	}
+	isErr, rust195Diag := mcpCall(14, "aira_diagnose", map[string]any{
+		"log_path":  rust195Log,
+		"exit_code": 101,
+		"scope_dir": mainCanon,
+	})
+	rust195Data := string(rust195Diag.Data)
+	if isErr || !rust195Diag.OK || !strings.Contains(rust195Data, "webhook::tests::boom") || strings.Contains(rust195Data, "wJalrXUtnFEMI") {
+		t.Fatalf("Rust 1.95 panic / AWS secret redaction mismatch: isErr=%v resp=%+v data=%s", isErr, rust195Diag, rust195Data)
+	}
+
+	isErr, diffUneval := mcpCall(15, "aira_impact", map[string]any{
+		"operation": "diff_diagnostics",
+		"scope_dir": mainCanon,
+	})
+	if !isErr || diffUneval.OK || diffUneval.Status != intelclient.StatusUnevaluated {
+		t.Fatalf("diff_diagnostics with 0 checkers must be unevaluated: isErr=%v resp=%+v data=%s", isErr, diffUneval, string(diffUneval.Data))
+	}
+
+	isErr, preflightMissing := mcpCall(16, "aira_impact", map[string]any{
+		"operation": "preflight",
+		"targets":   []string{"NoSuchSymbolAnywhere999"},
+		"scope_dir": mainCanon,
+	})
+	if !isErr || preflightMissing.OK || preflightMissing.Code != "E_NOT_FOUND" {
+		t.Fatalf("preflight with 0 resolved targets must return E_NOT_FOUND: isErr=%v resp=%+v data=%s", isErr, preflightMissing, string(preflightMissing.Data))
+	}
+
+	writeFixtureFile(t, mainRepo, ".env", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n")
+	isErr, envInspect := mcpCall(17, "aira_inspect", map[string]any{
+		"target":         ".env",
+		"operation":      "outline",
+		"include_slices": true,
+		"scope_dir":      mainCanon,
+	})
+	if !isErr || envInspect.OK || strings.Contains(string(envInspect.Data), "wJalrXUtnFEMI") {
+		t.Fatalf("inspect on .env must be denied: isErr=%v resp=%+v data=%s", isErr, envInspect, string(envInspect.Data))
 	}
 }

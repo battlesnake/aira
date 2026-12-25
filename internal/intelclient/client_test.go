@@ -372,3 +372,378 @@ func TestClientV2WireParamsAndTools(t *testing.T) {
 		t.Fatalf("doctor wire = %s %s", got[4].Tool, string(got[4].Params))
 	}
 }
+
+func TestCanonicalizePathTildeRelativeBaseDirSymlinksAndErrors(t *testing.T) {
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeHome := filepath.Join(tmpResolved, "home-user")
+	baseDir := filepath.Join(tmpResolved, "workspace", "sub")
+	if err := os.MkdirAll(filepath.Join(fakeHome, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	// 1. Empty / whitespace path fails closed with E_ARGUMENT_INVALID.
+	if _, err := CanonicalizePath("   ", baseDir); err == nil || !strings.Contains(err.Error(), CodeIntelArgumentInvalid) {
+		t.Fatalf("expected E_ARGUMENT_INVALID on blank path, got %v", err)
+	}
+
+	// 2. `~` and `~/...` expand against HOME regardless of baseDir.
+	gotHome, err := CanonicalizePath("~", baseDir)
+	if err != nil || gotHome != fakeHome {
+		t.Fatalf("CanonicalizePath(~) = %q, %v; want %q", gotHome, err, fakeHome)
+	}
+	gotTildeFile, err := CanonicalizePath("~/logs/../logs/run.log", baseDir)
+	if err != nil || gotTildeFile != filepath.Join(fakeHome, "logs", "run.log") {
+		t.Fatalf("CanonicalizePath(~/...) = %q, %v", gotTildeFile, err)
+	}
+
+	// 3. Relative path resolves against explicit baseDir (`scope_dir` / caller cwd) and cleans `..`.
+	gotRel, err := CanonicalizePath("../docs/GUIDE.md", baseDir)
+	wantRel := filepath.Join(tmpResolved, "workspace", "docs", "GUIDE.md")
+	if err != nil || gotRel != wantRel {
+		t.Fatalf("CanonicalizePath(relative, baseDir) = %q, %v; want %q", gotRel, err, wantRel)
+	}
+
+	// 4. Relative path with empty baseDir resolves against caller cwd.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwdResolved, _ := filepath.EvalSymlinks(cwd)
+	gotCwdRel, err := CanonicalizePath("client.go", "")
+	if err != nil || gotCwdRel != filepath.Join(cwdResolved, "client.go") {
+		t.Fatalf("CanonicalizePath(relative, empty) = %q, %v; want %q", gotCwdRel, err, filepath.Join(cwdResolved, "client.go"))
+	}
+
+	// 5. Symlinked ancestor directory resolves to physical path even when leaf file doesn't exist yet.
+	symLinkDir := filepath.Join(tmpResolved, "sym-workspace")
+	if err := os.Symlink(filepath.Join(tmpResolved, "workspace"), symLinkDir); err != nil {
+		t.Fatal(err)
+	}
+	gotSymLeaf, err := CanonicalizePath("nonexistent/future.go", filepath.Join(symLinkDir, "sub"))
+	wantSymLeaf := filepath.Join(baseDir, "nonexistent", "future.go")
+	if err != nil || gotSymLeaf != wantSymLeaf {
+		t.Fatalf("CanonicalizePath(symlinked base) = %q, %v; want %q", gotSymLeaf, err, wantSymLeaf)
+	}
+}
+
+func TestClientCanonicalizesWirePathsFromSubdirectoryAndTildeWithoutCorruptingSymbols(t *testing.T) {
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeHome := filepath.Join(tmpResolved, "home")
+	repoRoot := filepath.Join(fakeHome, "repo")
+	subDir := filepath.Join(repoRoot, "cmd", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoRoot, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoRoot}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	localFile := filepath.Join(subDir, "handler.go")
+	if err := os.WriteFile(localFile, []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "init")
+
+	// ResolveRepoScope with `~/repo` expands tilde cleanly.
+	tildeScope, err := ResolveRepoScope(context.Background(), "~/repo", "")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope(~/repo): %v", err)
+	}
+	if tildeScope.WorktreeDir != repoRoot {
+		t.Fatalf("WorktreeDir = %q, want %q", tildeScope.WorktreeDir, repoRoot)
+	}
+
+	sock := shortSocketPath(t)
+	var mu sync.Mutex
+	var got []Request
+	startFakeIntelServer(t, sock, func(req Request) Response {
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		return Response{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, OK: true, Status: StatusOK}
+	})
+	client := &Client{SocketPath: sock, Timeout: DefaultTimeout}
+
+	// Simulate CLI caller standing inside subdirectory `repo/cmd/sub` (no explicit scopeDir).
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(subDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	subScope, err := ResolveRepoScope(context.Background(), "", "handler.go")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope from subdir: %v", err)
+	}
+	if subScope.WorktreeDir != repoRoot {
+		t.Fatalf("subScope.WorktreeDir = %q, want %q", subScope.WorktreeDir, repoRoot)
+	}
+
+	// 1. Inspect local filename in subdir -> canonicalized to `/.../repo/cmd/sub/handler.go`!
+	_ = client.Inspect(context.Background(), subScope, InspectParams{Target: "handler.go", Operation: "outline"})
+	// 2. Inspect bare symbol name & natural-language query -> preserved verbatim (NOT turned into paths)!
+	_ = client.Inspect(context.Background(), subScope, InspectParams{
+		Target:    "webhook signature",
+		Targets:   []string{"compute_score", "intel_server::IntelServer", "./handler.go::Serve"},
+		Operation: "target",
+	})
+	// 3. Docs, Impact, Diagnose (`~/...`), and Sync (`--scip ./index.scip`) all send canonical absolute paths!
+	_ = client.Docs(context.Background(), subScope, DocsParams{Operation: "toc", Path: "../../docs/GUIDE.md"})
+	_ = client.Impact(context.Background(), subScope, ImpactParams{Operation: "query_structured", Path: "../affected.toml", Selector: "suites"})
+	_ = client.Diagnose(context.Background(), tildeScope, DiagnoseParams{LogPath: "~/tmp/pytest.log"})
+	_ = client.Sync(context.Background(), subScope, SyncParams{SCIPPath: "./index.scip"})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 6 {
+		t.Fatalf("got %d requests, want 6", len(got))
+	}
+
+	var p0, p1 InspectParams
+	_ = json.Unmarshal(got[0].Params, &p0)
+	if p0.Target != localFile {
+		t.Fatalf("subdir inspect target = %q, want %q", p0.Target, localFile)
+	}
+	_ = json.Unmarshal(got[1].Params, &p1)
+	if p1.Target != "webhook signature" ||
+		p1.Targets[0] != "compute_score" ||
+		p1.Targets[1] != "intel_server::IntelServer" ||
+		p1.Targets[2] != localFile+"::Serve" {
+		t.Fatalf("symbol preservation / file::sym mismatch: %+v", p1)
+	}
+
+	var dp DocsParams
+	_ = json.Unmarshal(got[2].Params, &dp)
+	if dp.Path != filepath.Join(repoRoot, "docs", "GUIDE.md") {
+		t.Fatalf("docs path = %q, want %q", dp.Path, filepath.Join(repoRoot, "docs", "GUIDE.md"))
+	}
+
+	var imp ImpactParams
+	_ = json.Unmarshal(got[3].Params, &imp)
+	if imp.Path != filepath.Join(repoRoot, "cmd", "affected.toml") {
+		t.Fatalf("impact path = %q, want %q", imp.Path, filepath.Join(repoRoot, "cmd", "affected.toml"))
+	}
+
+	var diag DiagnoseParams
+	_ = json.Unmarshal(got[4].Params, &diag)
+	if diag.LogPath != filepath.Join(fakeHome, "tmp", "pytest.log") {
+		t.Fatalf("diagnose log_path = %q, want %q", diag.LogPath, filepath.Join(fakeHome, "tmp", "pytest.log"))
+	}
+
+	var sp SyncParams
+	_ = json.Unmarshal(got[5].Params, &sp)
+	if got[5].Tool != ToolIndex || sp.SCIPPath != filepath.Join(subDir, "index.scip") {
+		t.Fatalf("sync scip_path = (%s, %q), want (%s, %q)", got[5].Tool, sp.SCIPPath, ToolIndex, filepath.Join(subDir, "index.scip"))
+	}
+
+	// Verify long-job timeout selection: 15s for fast reads, 5m for sync/index/embed, custom small timeout respected.
+	defaultClient := NewClient()
+	if got := defaultClient.timeoutForTool(ToolInspect); got != DefaultTimeout {
+		t.Fatalf("inspect timeout = %v, want %v", got, DefaultTimeout)
+	}
+	for _, longTool := range []string{ToolSync, ToolIndex, ToolEmbed} {
+		if got := defaultClient.timeoutForTool(longTool); got != DefaultLongJobTimeout {
+			t.Fatalf("%s timeout = %v, want %v", longTool, got, DefaultLongJobTimeout)
+		}
+		if got := client.timeoutForTool(longTool); got != DefaultLongJobTimeout {
+			t.Fatalf("15s-client %s timeout = %v, want %v", longTool, got, DefaultLongJobTimeout)
+		}
+	}
+	shortClient := &Client{Timeout: 80 * time.Millisecond}
+	if got := shortClient.timeoutForTool(ToolSync); got != 80*time.Millisecond {
+		t.Fatalf("short test client sync timeout = %v, want 80ms", got)
+	}
+}
+
+func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTarget(t *testing.T) {
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoA := filepath.Join(tmpResolved, "repo-a")
+	repoB := filepath.Join(tmpResolved, "repo-b")
+	subInternal := filepath.Join(repoB, "internal")
+	subStoreDir := filepath.Join(subInternal, "store")
+	docsDevDir := filepath.Join(repoB, "docs", "dev")
+	airaDir := filepath.Join(repoB, ".aira")
+	cmdAiraDir := filepath.Join(repoB, "cmd", "aira")
+	for _, d := range []string{repoA, subStoreDir, docsDevDir, airaDir, cmdAiraDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	initRepo := func(dir string) {
+		t.Helper()
+		for _, args := range [][]string{
+			{"init", "-q"},
+			{"-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "init"},
+		} {
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+	}
+	initRepo(repoA)
+	initRepo(repoB)
+
+	styleGuide := filepath.Join(docsDevDir, "docs-style-guide.md")
+	airaCfg := filepath.Join(airaDir, "config")
+	intelGo := filepath.Join(cmdAiraDir, "intel.go")
+	repoBMod := filepath.Join(repoB, "go.mod")
+	for p, body := range map[string]string{
+		styleGuide: "# Style\n",
+		airaCfg:    "{}\n",
+		intelGo:    "package main\n",
+		repoBMod:   "module repob\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sock := shortSocketPath(t)
+	var mu sync.Mutex
+	var got []Request
+	startFakeIntelServer(t, sock, func(req Request) Response {
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		return Response{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, OK: true, Status: StatusOK}
+	})
+	client := &Client{SocketPath: sock, Timeout: DefaultTimeout}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Counterexamples 1 & 2: Standing in `<repoB>/internal` (where `internal/store` is a directory!).
+	if err := os.Chdir(subInternal); err != nil {
+		t.Fatal(err)
+	}
+	internalScope, err := ResolveRepoScope(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope in internal: %v", err)
+	}
+
+	// 1a. Repo-root-relative Docs.Path & Impact.Path from a subdirectory must fall back to WorktreeDir!
+	_ = client.Docs(context.Background(), internalScope, DocsParams{Operation: "toc", Path: "docs/dev/docs-style-guide.md"})
+	_ = client.Impact(context.Background(), internalScope, ImpactParams{Operation: "query_structured", Path: ".aira/config", Selector: "intel"})
+
+	// 1b. Directory-name collision (`internal/store` is a dir): `Inspect(Target: "store")` MUST stay `"store"` (symbol lookup)!
+	//     And `Foo.Bar` MUST stay `"Foo.Bar"`.
+	_ = client.Inspect(context.Background(), internalScope, InspectParams{
+		Target:    "store",
+		Targets:   []string{"Foo.Bar"},
+		Operation: "target",
+	})
+
+	// 1c. Mid-path `..` in `Inspect` (`cmd/aira/../aira/intel.go`) from repo root / scope_dir MUST be collapsed!
+	rootScope, err := ResolveRepoScope(context.Background(), repoB, "")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope(repoB): %v", err)
+	}
+	_ = client.Inspect(context.Background(), rootScope, InspectParams{
+		Target:    "cmd/aira/../aira/intel.go",
+		Operation: "outline",
+	})
+
+	// 1d. Standing in external `repoA` while targeting a file in `repoB` (`scopeDir == ""`) MUST NOT leak `repoA` into `inWorktreeDir`!
+	if err := os.Chdir(repoA); err != nil {
+		t.Fatal(err)
+	}
+	crossScope, err := ResolveRepoScope(context.Background(), "", intelGo)
+	if err != nil {
+		t.Fatalf("ResolveRepoScope cross-repo target: %v", err)
+	}
+	if crossScope.WorktreeDir != repoB {
+		t.Fatalf("crossScope.WorktreeDir = %q, want %q", crossScope.WorktreeDir, repoB)
+	}
+	_ = client.Docs(context.Background(), crossScope, DocsParams{Operation: "toc", Path: "docs/dev/docs-style-guide.md"})
+	_ = client.Impact(context.Background(), crossScope, ImpactParams{Operation: "preflight", Targets: []string{"go.mod", "cmd/aira/../aira/intel.go"}})
+
+	// 1e. DiagnoseParams v1.2 `exit_code` and `terminated_by` wire serialization.
+	exitCode := 137
+	_ = client.Diagnose(context.Background(), rootScope, DiagnoseParams{
+		JobName:      "oom-job",
+		ExitCode:     &exitCode,
+		TerminatedBy: "oom",
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 7 {
+		t.Fatalf("got %d requests, want 7", len(got))
+	}
+
+	var dp0 DocsParams
+	_ = json.Unmarshal(got[0].Params, &dp0)
+	if dp0.Path != styleGuide {
+		t.Fatalf("subdir repo-relative Docs.Path = %q, want %q", dp0.Path, styleGuide)
+	}
+
+	var imp1 ImpactParams
+	_ = json.Unmarshal(got[1].Params, &imp1)
+	if imp1.Path != airaCfg {
+		t.Fatalf("subdir repo-relative Impact.Path = %q, want %q", imp1.Path, airaCfg)
+	}
+
+	var insp2 InspectParams
+	_ = json.Unmarshal(got[2].Params, &insp2)
+	if insp2.Target != "store" || len(insp2.Targets) != 1 || insp2.Targets[0] != "Foo.Bar" {
+		t.Fatalf("directory collision / symbol target corrupted: %+v", insp2)
+	}
+
+	var insp3 InspectParams
+	_ = json.Unmarshal(got[3].Params, &insp3)
+	if insp3.Target != intelGo {
+		t.Fatalf("mid-path .. Target = %q, want %q", insp3.Target, intelGo)
+	}
+
+	var dp4 DocsParams
+	_ = json.Unmarshal(got[4].Params, &dp4)
+	if dp4.Path != styleGuide {
+		t.Fatalf("cross-repo Docs.Path leaked external cwd: got %q, want %q", dp4.Path, styleGuide)
+	}
+
+	var imp5 ImpactParams
+	_ = json.Unmarshal(got[5].Params, &imp5)
+	if len(imp5.Targets) != 2 || imp5.Targets[0] != "go.mod" || imp5.Targets[1] != intelGo {
+		t.Fatalf("cross-repo Impact.Targets = %v, want [go.mod %s]", imp5.Targets, intelGo)
+	}
+
+	var diag6 DiagnoseParams
+	_ = json.Unmarshal(got[6].Params, &diag6)
+	if diag6.ExitCode == nil || *diag6.ExitCode != 137 || diag6.TerminatedBy != "oom" {
+		t.Fatalf("DiagnoseParams v1.2 wire mismatch: %+v", diag6)
+	}
+}

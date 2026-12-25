@@ -7,20 +7,21 @@ pub mod parsers;
 pub mod plugin;
 pub mod source;
 
-use intel_proto::{codes, DiagnoseParams, DiagnoseResult, IntelConfig};
+use intel_proto::{codes, DiagnoseParams, DiagnoseResult, IntelConfig, ResponseStatus};
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::diagnose::{
-    cluster_failures, diagnose_with_options, fetch_worktree_slice, DiagnoseOptions,
+    cluster_failures, diagnose_with_options, fetch_worktree_slice, redact_log_secrets,
+    redact_log_secrets_str, DiagnoseOptions,
 };
 pub use crate::parsers::{parse_log_content, ParsedLog, RawFailure};
 pub use crate::plugin::run_log_parser_plugin;
 pub use crate::source::{
-    default_confine_detach_dir, read_log_bounded, resolve_source, strip_ansi, JobLogResolver,
-    LoadedLogFile, ResolvedSource, SystemJobLogResolver, DEFAULT_HEAD_BYTES, DEFAULT_MAX_LOG_BYTES,
-    DEFAULT_TAIL_BYTES,
+    default_confine_detach_dir, is_denied_secret_path, read_log_bounded, resolve_source,
+    strip_ansi, JobLogResolver, LoadedLogFile, ResolvedSource, SystemJobLogResolver,
+    DEFAULT_HEAD_BYTES, DEFAULT_MAX_LOG_BYTES, DEFAULT_TAIL_BYTES,
 };
 
 #[derive(Debug, Error)]
@@ -51,12 +52,22 @@ impl LogError {
     }
 }
 
+fn default_response_status() -> ResponseStatus {
+    ResponseStatus::Ok
+}
+
 /// Complete `aira_diagnose` response carrying the protocol [`DiagnoseResult`] payload
-/// alongside the envelope-level `truncated` flag for `RpcResponse`.
+/// alongside the envelope-level `truncated` flag and honest tri-state `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnoseResponse {
     pub result: DiagnoseResult,
     pub truncated: bool,
+    #[serde(default = "default_response_status")]
+    pub status: ResponseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// Clean public entrypoint for `aira_diagnose` consumed by `intel-server`.

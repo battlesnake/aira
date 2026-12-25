@@ -22,8 +22,10 @@ static PY_EXC_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RUST_PANIC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^thread '([^']+)' panicked at (?:(?:'(.+)',\s*)?([^:\s]+\.rs):(\d+):(\d+))")
-        .expect("valid generic rust panic regex")
+    Regex::new(
+        r"^thread '([^']+)'(?:\s+\(\d+\))? panicked at (?:(?:'(.+)',\s*)?([^:\s]+\.rs):(\d+):(\d+))",
+    )
+    .expect("valid generic rust panic regex")
 });
 
 static GO_STACK_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -36,30 +38,42 @@ static GENERIC_ERR_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid generic error regex")
 });
 
-/// Parses generic Python / Rust / Go tracebacks when no specific runner matched.
-/// Returns `(tool_name, failures)`.
-pub fn parse(content: &str, worktree_dir: &str) -> (String, Vec<RawFailure>) {
+/// Parses generic Python / Rust / Go tracebacks across `content`, returning
+/// every non-empty `(tool_name, failures)` group so mixed logs never hide one
+/// language's traceback behind another.
+pub fn parse_all(content: &str, worktree_dir: &str) -> Vec<(String, Vec<RawFailure>)> {
+    let mut groups = Vec::new();
+
     let py = parse_python_tracebacks(content, worktree_dir);
     if !py.is_empty() {
-        return ("python-traceback".to_string(), py);
+        groups.push(("python-traceback".to_string(), py));
     }
 
     let rust = parse_rust_panics(content, worktree_dir);
     if !rust.is_empty() {
-        return ("rust-traceback".to_string(), rust);
+        groups.push(("rust-traceback".to_string(), rust));
     }
 
     let go = parse_go_panics(content, worktree_dir);
     if !go.is_empty() {
-        return ("go-traceback".to_string(), go);
+        groups.push(("go-traceback".to_string(), go));
     }
 
     let generic = parse_generic_errors(content, worktree_dir);
     if !generic.is_empty() {
-        return ("generic-error".to_string(), generic);
+        groups.push(("generic-error".to_string(), generic));
     }
 
-    ("unknown".to_string(), Vec::new())
+    groups
+}
+
+/// Parses generic Python / Rust / Go tracebacks when no specific runner matched.
+/// Returns `(tool_name, failures)`.
+pub fn parse(content: &str, worktree_dir: &str) -> (String, Vec<RawFailure>) {
+    parse_all(content, worktree_dir)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ("unknown".to_string(), Vec::new()))
 }
 
 fn parse_python_tracebacks(content: &str, worktree_dir: &str) -> Vec<RawFailure> {

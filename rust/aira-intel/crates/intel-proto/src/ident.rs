@@ -4,23 +4,27 @@
 use std::collections::HashSet;
 
 /// Maximum number of high-signal terms emitted by [`expand_fts_or_query`].
-pub const MAX_FTS_OR_TERMS: usize = 12;
+pub const MAX_FTS_OR_TERMS: usize = 7;
 
-/// Common grammatical stop words excluded from natural-language FTS5 `OR` queries.
+/// Common grammatical and PR/git noise stop words excluded from natural-language
+/// FTS5 `OR` queries so giant common-word posting lists are not scanned.
 const STOP_WORDS: &[&str] = &[
-    "a", "about", "above", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be",
-    "been", "before", "being", "below", "between", "both", "but", "by", "can", "could", "did",
-    "do", "does", "down", "during", "each", "else", "every", "for", "from", "had", "has", "have",
-    "he", "her", "here", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "may",
-    "me", "might", "more", "most", "must", "my", "no", "nor", "not", "of", "off", "on", "only",
-    "onto", "or", "other", "our", "out", "over", "own", "per", "same", "shall", "she", "should",
-    "so", "some", "such", "than", "that", "the", "their", "them", "then", "there", "these", "they",
-    "this", "those", "through", "to", "too", "under", "up", "upon", "very", "via", "was", "we",
-    "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with",
-    "would", "you", "your",
+    "a", "about", "above", "add", "after", "all", "also", "an", "and", "any", "are", "as", "at",
+    "be", "been", "before", "being", "below", "between", "both", "branch", "bump", "but", "by",
+    "can", "chore", "commit", "could", "did", "do", "docs", "does", "down", "during", "each",
+    "else", "every", "feat", "fix", "for", "from", "had", "has", "have", "he", "her", "here",
+    "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "main", "master", "may",
+    "me", "merge", "might", "more", "most", "must", "my", "no", "nor", "not", "of", "off", "on",
+    "only", "onto", "or", "other", "our", "out", "over", "own", "per", "pr", "pull", "refactor",
+    "request", "same", "shall", "she", "should", "so", "some", "such", "test", "tests", "than",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "through",
+    "to", "too", "under", "up", "update", "upon", "very", "via", "was", "we", "were", "what",
+    "when", "where", "which", "while", "who", "whom", "why", "will", "with", "would", "you",
+    "your",
 ];
 
-fn is_stop_word(tok: &str) -> bool {
+/// Returns `true` if `tok` (expected lowercase) is a grammatical or PR/git noise stop word.
+pub fn is_fts_stop_word(tok: &str) -> bool {
     STOP_WORDS.binary_search(&tok).is_ok()
 }
 
@@ -102,43 +106,74 @@ pub fn escape_fts5_term(term: &str) -> String {
 /// Expands a natural-language or identifier query into stop-word-filtered,
 /// identifier-split, FTS5-escaped terms suitable for joining with `" OR "`,
 /// capped at [`MAX_FTS_OR_TERMS`] high-signal terms.
+///
+/// Prioritizes first-line / title tokens, compound identifiers, mixed alphanumeric
+/// identifiers, and longer/rarer tokens over body tokens and bare numeric tokens.
 pub fn expand_fts_or_query(query: &str) -> Vec<String> {
-    let all_tokens = collect_identifier_tokens(query);
+    let (first_line, rest) = match query.split_once('\n') {
+        Some((head, tail)) => (head, tail),
+        None => (query, ""),
+    };
+
+    let mut all_tokens: Vec<(usize, bool, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tok in collect_identifier_tokens(first_line) {
+        if seen.insert(tok.clone()) {
+            let idx = all_tokens.len();
+            all_tokens.push((idx, true, tok));
+        }
+    }
+    if !rest.is_empty() {
+        for tok in collect_identifier_tokens(rest) {
+            if seen.insert(tok.clone()) {
+                let idx = all_tokens.len();
+                all_tokens.push((idx, false, tok));
+            }
+        }
+    }
     if all_tokens.is_empty() {
         return Vec::new();
     }
 
-    let mut filtered: Vec<(usize, String)> = all_tokens
+    let mut filtered: Vec<(usize, bool, String)> = all_tokens
         .iter()
-        .enumerate()
-        .filter(|(_, tok)| tok.chars().count() >= 2 && !is_stop_word(tok))
-        .map(|(idx, tok)| (idx, tok.clone()))
+        .filter(|(_, _, tok)| tok.chars().count() >= 2 && !is_fts_stop_word(tok))
+        .cloned()
         .collect();
 
     // If every token was a stop word or single char (e.g. a single-letter symbol query),
     // fall back to all non-empty tokens rather than returning an empty query.
     if filtered.is_empty() {
-        filtered = all_tokens.into_iter().enumerate().collect();
+        filtered = all_tokens;
     }
 
     if filtered.len() > MAX_FTS_OR_TERMS {
-        // Retain the highest-signal terms (compound identifiers and longer words),
-        // then restore original query order for deterministic FTS5 expression output.
-        filtered.sort_by(|(idx_a, a), (idx_b, b)| {
+        // Retain the highest-signal terms: non-numeric over bare PR numbers,
+        // first-line/title over body, compound & mixed-alnum identifiers, then longer/rarer words.
+        filtered.sort_by(|(idx_a, title_a, a), (idx_b, title_b, b)| {
+            let non_digits_a = !a.chars().all(|c| c.is_ascii_digit());
+            let non_digits_b = !b.chars().all(|c| c.is_ascii_digit());
             let compound_a = a.contains('_') || a.contains('-');
             let compound_b = b.contains('_') || b.contains('-');
-            compound_b
-                .cmp(&compound_a)
+            let alnum_mix_a =
+                a.chars().any(char::is_alphabetic) && a.chars().any(|c| c.is_ascii_digit());
+            let alnum_mix_b =
+                b.chars().any(char::is_alphabetic) && b.chars().any(|c| c.is_ascii_digit());
+            non_digits_b
+                .cmp(&non_digits_a)
+                .then_with(|| title_b.cmp(title_a))
+                .then_with(|| compound_b.cmp(&compound_a))
+                .then_with(|| alnum_mix_b.cmp(&alnum_mix_a))
                 .then_with(|| b.len().cmp(&a.len()))
                 .then_with(|| idx_a.cmp(idx_b))
         });
         filtered.truncate(MAX_FTS_OR_TERMS);
-        filtered.sort_by_key(|(idx, _)| *idx);
+        filtered.sort_by_key(|(idx, _, _)| *idx);
     }
 
     filtered
         .into_iter()
-        .map(|(_, tok)| escape_fts5_term(&tok))
+        .map(|(_, _, tok)| escape_fts5_term(&tok))
         .collect()
 }
 
@@ -226,6 +261,36 @@ mod tests {
 
         // Stop-word-only query still falls back to non-empty terms
         assert_eq!(expand_fts_or_query("the for"), vec!["\"the\"", "\"for\""]);
+        assert_eq!(expand_fts_or_query("fix"), vec!["\"fix\""]);
         assert!(expand_fts_or_query("   ").is_empty());
+    }
+
+    #[test]
+    fn expand_fts_or_query_filters_pr_git_noise_and_prioritizes_title_tokens() {
+        let pr = "Fix webhook signature verification #4821\n\
+                  Merge pull request from chore/update-docs-branch into main master\n\
+                  Add tests refactor bump commit feat pr superlongbodyidentifier_xyz anotherbodyword";
+        let terms = expand_fts_or_query(pr);
+        assert!(terms.len() <= MAX_FTS_OR_TERMS);
+        // First-line / title tokens are always retained over long body tokens.
+        assert!(terms.contains(&"\"webhook\"".to_string()));
+        assert!(terms.contains(&"\"signature\"".to_string()));
+        assert!(terms.contains(&"\"verification\"".to_string()));
+        // PR/git noise stop words are stripped.
+        for noise in [
+            "fix", "add", "update", "merge", "pull", "request", "feat", "chore", "docs", "test",
+            "tests", "refactor", "bump", "pr", "commit", "branch", "master", "main",
+        ] {
+            let quoted = escape_fts5_term(noise);
+            assert!(
+                !terms.contains(&quoted),
+                "PR noise word {noise:?} should be filtered: {terms:?}"
+            );
+        }
+        // Bare PR number should not displace real identifiers.
+        assert!(
+            !terms.contains(&"\"4821\"".to_string()),
+            "bare PR number should rank below real identifiers: {terms:?}"
+        );
     }
 }

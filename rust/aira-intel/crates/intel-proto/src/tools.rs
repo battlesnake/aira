@@ -42,6 +42,10 @@ pub struct InspectParams {
     pub scope_dir: Option<String>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CallerGroups {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -52,6 +56,16 @@ pub struct CallerGroups {
     pub mesh_or_contract: Vec<EdgeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test: Vec<EdgeRecord>,
+    /// Number of callers matched by trailing identifier segment (`confidence: "name"`)
+    /// rather than import/AST-resolved qualified target.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unresolved_name_matches: usize,
+    /// Number of distinct symbol definitions in the repository sharing the target's bare name.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub same_name_definitions: usize,
+    /// Optional human/agent diagnostic note explaining name-only caller ambiguity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +321,8 @@ pub struct PreflightReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blast_radius: Vec<ImpactNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suites: Vec<String>,
@@ -324,6 +340,23 @@ pub struct PreflightReport {
     pub citation_diff: CitationDiff,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckerStatus {
+    Ran,
+    Failed,
+    TimedOut,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckerOutcome {
+    pub name: String,
+    pub outcome: CheckerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +378,8 @@ pub struct DiffDiagnosticsReport {
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkers_run: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkers: Vec<CheckerOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_findings: Vec<DiagnosticFinding>,
     #[serde(default)]
@@ -418,6 +453,10 @@ pub struct DiagnoseParams {
     pub job_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_slices: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminated_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

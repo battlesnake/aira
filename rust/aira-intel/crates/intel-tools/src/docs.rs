@@ -17,7 +17,8 @@ use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
     doc_weight_and_retired, git_recent_commits, load_aira_config, normalize_rel_path,
-    read_redacted_slice, require_complete_index, resolve_worktree_path, unit_prefix_from_glob,
+    read_redacted_slice, redact_tool_secrets_str, require_complete_index, resolve_worktree_path,
+    unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -102,10 +103,10 @@ fn load_doc_sections(
     rel_path: &str,
     docs_cfg: &DocsConfig,
 ) -> Result<Vec<DocSection>, ToolError> {
+    let full = resolve_worktree_path(worktree_dir, rel_path)?;
     let (weight, retired) = doc_weight_and_retired(rel_path, docs_cfg);
     let mut sections = store.doc_sections(scope, rel_path)?;
     if sections.is_empty() {
-        let full = resolve_worktree_path(worktree_dir, rel_path)?;
         let content = std::fs::read_to_string(&full).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ToolError::NotFound(format!("document not found: {rel_path}"))
@@ -151,6 +152,7 @@ fn handle_section(
             ToolError::InvalidArgument("docs `section` requires non-empty `section`".to_string())
         })?;
 
+    let _ = resolve_worktree_path(worktree_dir, raw_path)?;
     let rel_path = normalize_rel_path(worktree_dir, raw_path);
     let sections = load_doc_sections(store, scope, worktree_dir, &rel_path, docs_cfg)?;
     let matched = match_section(&sections, query).ok_or_else(|| {
@@ -178,8 +180,8 @@ fn handle_section(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Section,
             sections: vec![matched],
             slices: vec![slice],
@@ -190,7 +192,7 @@ fn handle_section(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 /// Deterministic section lookup priority:
@@ -310,6 +312,7 @@ fn handle_toc(
         .ok_or_else(|| {
             ToolError::InvalidArgument("docs `toc` requires non-empty `path`".to_string())
         })?;
+    let _ = resolve_worktree_path(worktree_dir, raw_path)?;
     let rel_path = normalize_rel_path(worktree_dir, raw_path);
     let all_sections = load_doc_sections(store, scope, worktree_dir, &rel_path, docs_cfg)?;
 
@@ -332,8 +335,8 @@ fn handle_toc(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Toc,
             sections: out,
             slices: Vec::new(),
@@ -344,7 +347,7 @@ fn handle_toc(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn handle_ledger(
@@ -372,6 +375,11 @@ fn handle_ledger(
         let id = raw_id.trim();
         if id.is_empty() {
             continue;
+        }
+        if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+            return Err(ToolError::InvalidArgument(format!(
+                "invalid ledger id {id:?}: must not contain path separators or `..`"
+            )));
         }
 
         let mut record = match store.ledger_entry(scope, id)? {
@@ -550,8 +558,8 @@ fn handle_ledger(
         }
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Ledger,
             sections: Vec::new(),
             slices: Vec::new(),
@@ -562,7 +570,7 @@ fn handle_ledger(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 /// Minimal fallback parser for an `entry-v1` file on disk in `<worktree>/<store.dir>/`.
@@ -571,15 +579,27 @@ fn load_ledger_entry_from_disk(
     aira_cfg: &intel_proto::AiraConfigSubset,
     id: &str,
 ) -> Option<LedgerRecord> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return None;
+    }
     let store_cfg = aira_cfg.store.as_ref()?;
-    let store_dir = worktree_dir.join(&store_cfg.dir);
+    let store_dir = resolve_worktree_path(worktree_dir, &store_cfg.dir).ok()?;
     let candidates = [
         store_dir.join(format!("{id}.md")),
         store_dir.join(format!("{id}.txt")),
         store_dir.join(id),
     ];
-    let file_path = candidates.into_iter().find(|p| p.is_file())?;
-    let raw = std::fs::read_to_string(&file_path).ok()?;
+    let file_path = candidates.into_iter().find_map(|cand| {
+        let resolved = resolve_worktree_path(worktree_dir, &cand.to_string_lossy()).ok()?;
+        resolved.is_file().then_some(resolved)
+    })?;
+    let raw_disk = std::fs::read_to_string(&file_path).ok()?;
+    let raw = redact_tool_secrets_str(&raw_disk);
     let rel = normalize_rel_path(worktree_dir, &file_path.to_string_lossy());
 
     let mut fields: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -597,13 +617,13 @@ fn load_ledger_entry_from_disk(
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
-                let val = v.trim();
+                let val = redact_tool_secrets_str(v.trim());
                 match key.as_str() {
-                    "title" => title = val.to_string(),
-                    "status" => status = val.to_string(),
-                    "class" => class = Some(val.to_string()),
+                    "title" => title = val,
+                    "status" => status = val,
+                    "class" => class = Some(val),
                     _ => {
-                        fields.insert(key, serde_json::Value::String(val.to_string()));
+                        fields.insert(key, serde_json::Value::String(val));
                     }
                 }
             }
@@ -615,7 +635,7 @@ fn load_ledger_entry_from_disk(
     let body_excerpt = if body.is_empty() {
         None
     } else {
-        Some(intel_proto::redact_secrets_str(&body))
+        Some(redact_tool_secrets_str(&body))
     };
 
     Some(LedgerRecord {
@@ -712,8 +732,8 @@ fn handle_search(
         }
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Search,
             sections,
             slices: Vec::new(),
@@ -724,7 +744,7 @@ fn handle_search(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 /// Read-only index insertion analyzer for `docs/README.md`, `docs/plans/README.md`,
@@ -736,11 +756,19 @@ fn handle_index_hint(
     budget: &mut TokenBudget,
     index_state: IndexState,
 ) -> Result<ToolOutcome<DocsResult>, ToolError> {
-    let target_doc = params
+    let target_doc = match params
         .path
         .as_deref()
-        .map(|p| normalize_rel_path(worktree_dir, p))
-        .filter(|s| !s.is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let _ = resolve_worktree_path(worktree_dir, raw)?;
+            let norm = normalize_rel_path(worktree_dir, raw);
+            (!norm.is_empty()).then_some(norm)
+        }
+        None => None,
+    };
 
     let configured: Vec<String> = if docs_cfg.index_files.is_empty() {
         DEFAULT_INDEX_FILES
@@ -797,8 +825,8 @@ fn handle_index_hint(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::IndexHint,
             sections: Vec::new(),
             slices: Vec::new(),
@@ -809,7 +837,7 @@ fn handle_index_hint(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn analyze_index_file(index_file: &str, content: &str, target_doc: Option<&str>) -> IndexHint {
@@ -1260,8 +1288,8 @@ fn handle_map(
         gpu,
     };
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Map,
             sections: Vec::new(),
             slices: Vec::new(),
@@ -1272,7 +1300,7 @@ fn handle_map(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn is_notable_exclusion_glob(glob: &str) -> bool {

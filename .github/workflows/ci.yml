@@ -72,3 +72,30 @@ jobs:
       # AIRA_REAL_CGROUP / AIRA_REAL_PYTEST are unset.
       - name: go test -race
         run: make race
+
+  rust-intel:
+    name: rust-intel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/aira-intel -> target"
+      - name: cargo fmt
+        run: cargo fmt --manifest-path rust/aira-intel/Cargo.toml --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --manifest-path rust/aira-intel/Cargo.toml --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --manifest-path rust/aira-intel/Cargo.toml --all-targets
+      - name: cargo build release
+        run: cargo build --release --manifest-path rust/aira-intel/Cargo.toml --bin aira-intel
+      - name: go-rust live unix socket e2e
+        run: AIRA_INTEL_BIN=$PWD/rust/aira-intel/target/release/aira-intel go test -v ./cmd/aira -run TestGoRustIntelLiveUnixSocketE2E

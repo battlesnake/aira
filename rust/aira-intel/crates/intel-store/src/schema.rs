@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use intel_parse::trailing_ident_segment;
 use intel_proto::{decode_f16_le, encode_f16_le, split_identifier_tokens};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -13,9 +14,10 @@ use crate::StoreError;
 
 pub use intel_proto::cosine_similarity;
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 pub const DEFAULT_MMAP_BYTES: i64 = 64 * 1024 * 1024; // 64 MiB shared mmap (bounds daemon VmHWM)
-pub const DEFAULT_CACHE_SIZE_KIB: i64 = -16_000; // 16 MiB cap per SQLite connection
+pub const DEFAULT_CACHE_SIZE_KIB: i64 = -16_000; // 16 MiB cap per writer SQLite connection
+pub const READER_CACHE_SIZE_KIB: i64 = -4_000; // 4 MiB cap per pooled reader SQLite connection
 pub const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000;
 
 /// Resolves the shared SQLite DB path for `repo_common_dir`:
@@ -70,6 +72,25 @@ pub fn open_and_migrate(db_path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// Opens a dedicated read-only WAL snapshot connection without issuing write-locking
+/// `journal_mode` switches or migrations, so reader queries never block while a sync
+/// transaction is writing on the writer connection.
+pub fn open_reader_connection(db_path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open(db_path).map_err(|e| {
+        StoreError::Backend(format!("open reader sqlite {}: {e}", db_path.display()))
+    })?;
+    conn.execute_batch(&format!(
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
+         PRAGMA foreign_keys = ON;
+         PRAGMA mmap_size = {DEFAULT_MMAP_BYTES};
+         PRAGMA cache_size = {READER_CACHE_SIZE_KIB};
+         PRAGMA temp_store = MEMORY;"
+    ))
+    .map_err(|e| StoreError::Backend(format!("configure sqlite reader pragmas: {e}")))?;
+    Ok(conn)
+}
+
 fn configure_pragmas(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
@@ -98,33 +119,127 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         .map_err(|e| StoreError::Backend(format!("begin schema migration tx: {e}")))?;
 
     tx.execute_batch(SCHEMA_V2_BASE_SQL)
-        .map_err(|e| StoreError::Backend(format!("apply schema v2 base tables: {e}")))?;
+        .map_err(|e| StoreError::Backend(format!("apply schema base tables: {e}")))?;
 
     ensure_embeddings_blob_sha_column(&tx)?;
+    ensure_edges_dst_name_column_and_backfill(&tx)?;
 
-    // Drop unused legacy `citations` table (covers/verifies live in `edges`).
-    tx.execute_batch(
-        "DROP INDEX IF EXISTS idx_citations_ledger;
-         DROP INDEX IF EXISTS idx_citations_file;
-         DROP TABLE IF EXISTS citations;",
-    )
-    .map_err(|e| StoreError::Backend(format!("drop legacy citations table: {e}")))?;
+    if version < 2 {
+        // Drop unused legacy `citations` table (covers/verifies live in `edges`).
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_citations_ledger;
+             DROP INDEX IF EXISTS idx_citations_file;
+             DROP TABLE IF EXISTS citations;",
+        )
+        .map_err(|e| StoreError::Backend(format!("drop legacy citations table: {e}")))?;
 
-    // Drop and recreate FTS5 tables with v2 identifier/path/heading token columns,
-    // then populate them in-place from existing base rows so v1 DBs upgrade
-    // instantaneously without requiring a full re-parse.
-    tx.execute_batch(SCHEMA_V2_FTS_RESET_SQL)
-        .map_err(|e| StoreError::Backend(format!("recreate v2 FTS5 tables: {e}")))?;
+        // Drop and recreate FTS5 tables with v2 identifier/path/heading token columns,
+        // then populate them in-place from existing base rows so v1 DBs upgrade
+        // instantaneously without requiring a full re-parse.
+        tx.execute_batch(SCHEMA_V2_FTS_RESET_SQL)
+            .map_err(|e| StoreError::Backend(format!("recreate v2 FTS5 tables: {e}")))?;
 
-    rebuild_fts_symbols(&tx)?;
-    rebuild_fts_docs(&tx)?;
-    rebuild_fts_files(&tx)?;
+        rebuild_fts_symbols(&tx)?;
+        rebuild_fts_docs(&tx)?;
+        rebuild_fts_files(&tx)?;
+    }
+
+    if version > 0 && version < 3 {
+        // Clear cached code-file blob hashes on pre-v3 upgrades so the next normal `sync`
+        // (without `--force`) re-extracts v3 Go/Rust/Python import-alias edge metadata and
+        // upgrades cross-package callers from `name` to `ast`, while keeping `status = ready`
+        // and backfilled `edges.dst_name` queries immediately operational.
+        tx.execute("UPDATE files SET blob_sha = '' WHERE kind = 'code';", [])
+            .map_err(|e| {
+                StoreError::Backend(format!("invalidate pre-v3 code file blob hashes: {e}"))
+            })?;
+    }
 
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| StoreError::Backend(format!("set user_version: {e}")))?;
 
     tx.commit()
         .map_err(|e| StoreError::Backend(format!("commit schema migration tx: {e}")))?;
+    Ok(())
+}
+
+/// Computes `edges.dst_name` (the trailing identifier segment of `dst`, or of the
+/// resolved `import_target` for direct aliased symbol calls such as `from x import y as z`).
+pub fn compute_edge_dst_name(dst: &str, meta_json: Option<&str>) -> String {
+    if let Some(raw_meta) = meta_json {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_meta) {
+            if val.get("imported_symbol").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(imp) = val.get("import_target").and_then(|v| v.as_str()) {
+                    let seg = trailing_ident_segment(imp);
+                    if !seg.is_empty() {
+                        return seg.to_string();
+                    }
+                }
+            }
+        }
+    }
+    trailing_ident_segment(dst).to_string()
+}
+
+fn ensure_edges_dst_name_column_and_backfill(tx: &Connection) -> Result<(), StoreError> {
+    let mut stmt = tx
+        .prepare("PRAGMA table_info(edges);")
+        .map_err(|e| StoreError::Backend(format!("inspect edges columns: {e}")))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| StoreError::Backend(format!("read edges columns: {e}")))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| StoreError::Backend(format!("collect edges columns: {e}")))?;
+    drop(stmt);
+
+    if !cols.iter().any(|c| c == "dst_name") {
+        tx.execute(
+            "ALTER TABLE edges ADD COLUMN dst_name TEXT NOT NULL DEFAULT '';",
+            [],
+        )
+        .map_err(|e| StoreError::Backend(format!("add edges.dst_name column: {e}")))?;
+    }
+
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_edges_dst_name ON edges(dst_name);",
+        [],
+    )
+    .map_err(|e| StoreError::Backend(format!("create idx_edges_dst_name: {e}")))?;
+
+    // Backfill any pre-v3 rows whose `dst_name` is empty.
+    let pending: Vec<(i64, String, Option<String>)> = {
+        let mut scan = tx
+            .prepare("SELECT id, dst, meta_json FROM edges WHERE dst_name = '' AND dst != ''")
+            .map_err(|e| {
+                StoreError::Backend(format!("prepare edges.dst_name backfill scan: {e}"))
+            })?;
+        let mapped = scan
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| StoreError::Backend(format!("scan edges for dst_name backfill: {e}")))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(format!("collect edges for dst_name backfill: {e}")))?
+    };
+
+    if !pending.is_empty() {
+        let mut upd = tx
+            .prepare("UPDATE edges SET dst_name = ?1 WHERE id = ?2")
+            .map_err(|e| StoreError::Backend(format!("prepare edges.dst_name update: {e}")))?;
+        for (id, dst, meta_json) in pending {
+            let seg = compute_edge_dst_name(&dst, meta_json.as_deref());
+            if !seg.is_empty() {
+                upd.execute(params![seg, id])
+                    .map_err(|e| StoreError::Backend(format!("backfill edges.dst_name: {e}")))?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -328,6 +443,7 @@ CREATE TABLE IF NOT EXISTS edges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     src TEXT NOT NULL,
     dst TEXT NOT NULL,
+    dst_name TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL,
     file TEXT NOT NULL,
     line INTEGER NOT NULL,
@@ -356,6 +472,7 @@ CREATE TABLE IF NOT EXISTS doc_sections (
 );
 CREATE INDEX IF NOT EXISTS idx_doc_sections_path ON doc_sections(path);
 CREATE INDEX IF NOT EXISTS idx_doc_sections_slug ON doc_sections(slug);
+CREATE INDEX IF NOT EXISTS idx_doc_sections_path_slug ON doc_sections(path, slug);
 
 CREATE TABLE IF NOT EXISTS ledger_entries (
     id TEXT PRIMARY KEY,
@@ -416,6 +533,33 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_commits USING fts5(
     author,
     files,
     ledger_ids
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
+    symbol_id UNINDEXED,
+    name,
+    ident_tokens,
+    qualified_name,
+    file,
+    path_tokens,
+    signature
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(
+    section_id UNINDEXED,
+    path,
+    path_tokens,
+    heading,
+    heading_tokens,
+    slug,
+    body_text
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_files USING fts5(
+    path UNINDEXED,
+    path_exact,
+    path_tokens,
+    language
 );
 "#;
 

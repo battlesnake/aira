@@ -21,14 +21,104 @@ import (
 )
 
 const (
-	// DefaultTimeout bounds a single RPC call when the caller's context has no
-	// tighter deadline.
+	// DefaultTimeout bounds a single fast RPC call when the caller's context
+	// has no tighter deadline.
 	DefaultTimeout = 15 * time.Second
+
+	// DefaultLongJobTimeout bounds explicit long-running background RPCs
+	// (`sync`, `index`, `embed`) executed on the daemon's dedicated background
+	// job pools when the caller's context has no tighter deadline.
+	DefaultLongJobTimeout = 5 * time.Minute
 
 	autoStartWaitBudget = 2 * time.Second
 )
 
 var requestSeq atomic.Uint64
+
+func expandTilde(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "~" && !strings.HasPrefix(trimmed, "~/") {
+		return trimmed, nil
+	}
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		resolvedHome, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(resolvedHome) == "" {
+			return "", fmt.Errorf("%s: cannot expand ~ in %q: home directory unavailable", CodeIntelArgumentInvalid, raw)
+		}
+		home = strings.TrimSpace(resolvedHome)
+	}
+	if !filepath.IsAbs(home) {
+		absHome, err := filepath.Abs(home)
+		if err != nil {
+			return "", fmt.Errorf("%s: resolve home directory %q: %w", CodeIntelArgumentInvalid, home, err)
+		}
+		home = absHome
+	}
+	if trimmed == "~" {
+		return filepath.Clean(home), nil
+	}
+	return filepath.Join(home, trimmed[2:]), nil
+}
+
+func evalExistingAncestorSymlinks(cleanedAbs string) string {
+	if resolved, err := filepath.EvalSymlinks(cleanedAbs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := cleanedAbs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleanedAbs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+	}
+}
+
+// CanonicalizePath expands leading `~` / `~/`, resolves relative paths against
+// baseDir (falling back to the caller's working directory when baseDir is
+// empty), cleans `.` / `..` segments, and resolves symlinks on existing
+// directory ancestors so the `aira-intel` daemon never resolves relative paths
+// against the wrong working directory.
+func CanonicalizePath(raw, baseDir string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s: path must not be empty", CodeIntelArgumentInvalid)
+	}
+	expanded, err := expandTilde(trimmed)
+	if err != nil {
+		return "", err
+	}
+	var abs string
+	if filepath.IsAbs(expanded) {
+		abs = filepath.Clean(expanded)
+	} else if trimmedBase := strings.TrimSpace(baseDir); trimmedBase != "" {
+		expandedBase, err := expandTilde(trimmedBase)
+		if err != nil {
+			return "", err
+		}
+		absBase, err := filepath.Abs(expandedBase)
+		if err != nil {
+			return "", fmt.Errorf("%s: resolve base directory %q: %w", CodeIntelArgumentInvalid, baseDir, err)
+		}
+		abs = filepath.Join(absBase, expanded)
+	} else {
+		resolvedAbs, err := filepath.Abs(expanded)
+		if err != nil {
+			return "", fmt.Errorf("%s: resolve path %q: %w", CodeIntelArgumentInvalid, raw, err)
+		}
+		abs = resolvedAbs
+	}
+	return evalExistingAncestorSymlinks(filepath.Clean(abs)), nil
+}
 
 // DefaultSocketPath resolves the `aira-intel` Unix domain socket path:
 //  1. AIRA_INTEL_SOCKET env override (if non-empty)
@@ -36,15 +126,24 @@ var requestSeq atomic.Uint64
 //  3. $XDG_STATE_HOME/aira/intel.sock or ~/.local/state/aira/intel.sock
 func DefaultSocketPath() string {
 	if override := strings.TrimSpace(os.Getenv(EnvSocketPath)); override != "" {
-		return override
+		if canon, err := CanonicalizePath(override, ""); err == nil {
+			return canon
+		}
+		return filepath.Clean(override)
 	}
 	if runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
+		if canon, err := CanonicalizePath(filepath.Join(runtimeDir, "aira", "intel.sock"), ""); err == nil {
+			return canon
+		}
 		return filepath.Join(runtimeDir, "aira", "intel.sock")
 	}
 	if stateHome := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); stateHome != "" {
+		if canon, err := CanonicalizePath(filepath.Join(stateHome, "aira", "intel.sock"), ""); err == nil {
+			return canon
+		}
 		return filepath.Join(stateHome, "aira", "intel.sock")
 	}
-	home, err := os.UserHomeDir()
+	home, err := expandTilde("~")
 	if err != nil || strings.TrimSpace(home) == "" {
 		return filepath.Join(".local", "state", "aira", "intel.sock")
 	}
@@ -56,6 +155,52 @@ func DefaultSocketPath() string {
 type RepoScope struct {
 	RepoCommonDir string
 	WorktreeDir   string
+	// inWorktreeDir is the caller's base directory when (and only when) it lies
+	// inside WorktreeDir (e.g. CLI cwd inside a subdir of WorktreeDir, or an
+	// explicit scope_dir inside WorktreeDir). Never points into a different repo.
+	inWorktreeDir string
+	// callerDir is the caller's explicit scope_dir or cwd for host-anywhere
+	// paths (such as standalone Diagnose.LogPath or Sync.SCIPPath).
+	callerDir string
+}
+
+func isWithinOrEqualDir(candidate, root string) bool {
+	c := strings.TrimSpace(candidate)
+	r := strings.TrimSpace(root)
+	if c == "" || r == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(r), filepath.Clean(c))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (s RepoScope) inWorktreeBase() string {
+	if strings.TrimSpace(s.inWorktreeDir) != "" {
+		return s.inWorktreeDir
+	}
+	if strings.TrimSpace(s.WorktreeDir) != "" {
+		return s.WorktreeDir
+	}
+	if strings.TrimSpace(s.callerDir) != "" {
+		return s.callerDir
+	}
+	return ""
+}
+
+func (s RepoScope) hostPathBase() string {
+	if strings.TrimSpace(s.callerDir) != "" {
+		return s.callerDir
+	}
+	if strings.TrimSpace(s.inWorktreeDir) != "" {
+		return s.inWorktreeDir
+	}
+	if strings.TrimSpace(s.WorktreeDir) != "" {
+		return s.WorktreeDir
+	}
+	return ""
 }
 
 // ResolveRepoScope resolves repo_common_dir and worktree_dir from:
@@ -66,38 +211,73 @@ type RepoScope struct {
 func ResolveRepoScope(ctx context.Context, scopeDir, targetPath string) (RepoScope, error) {
 	dir := strings.TrimSpace(scopeDir)
 	if dir != "" {
-		info, err := os.Stat(dir)
+		canonDir, err := CanonicalizePath(dir, "")
+		if err != nil {
+			return RepoScope{}, fmt.Errorf("E_NOT_PROJECT: scope directory %q is invalid: %w", dir, err)
+		}
+		info, err := os.Stat(canonDir)
 		if err != nil {
 			return RepoScope{}, fmt.Errorf("E_NOT_PROJECT: scope directory %q is unavailable: %v", dir, err)
 		}
 		if !info.IsDir() {
 			return RepoScope{}, fmt.Errorf("E_NOT_PROJECT: scope directory %q is not a directory", dir)
 		}
-		return gitRepoScope(ctx, dir)
+		scope, err := gitRepoScope(ctx, canonDir)
+		if err != nil {
+			return RepoScope{}, err
+		}
+		scope.callerDir = canonDir
+		if isWithinOrEqualDir(canonDir, scope.WorktreeDir) {
+			scope.inWorktreeDir = canonDir
+		} else {
+			scope.inWorktreeDir = scope.WorktreeDir
+		}
+		return scope, nil
 	}
-	if candidate := enclosingDirIfExists(targetPath); candidate != "" {
+	cwdCanon, _ := CanonicalizePath(".", "")
+	if candidate := enclosingDirIfExists(targetPath, cwdCanon); candidate != "" {
 		if scope, err := gitRepoScope(ctx, candidate); err == nil {
+			scope.callerDir = cwdCanon
+			if isWithinOrEqualDir(cwdCanon, scope.WorktreeDir) {
+				scope.inWorktreeDir = cwdCanon
+			} else {
+				scope.inWorktreeDir = scope.WorktreeDir
+			}
 			return scope, nil
 		}
 	}
-	return gitRepoScope(ctx, ".")
+	scope, err := gitRepoScope(ctx, ".")
+	if err != nil {
+		return RepoScope{}, err
+	}
+	scope.callerDir = cwdCanon
+	if isWithinOrEqualDir(cwdCanon, scope.WorktreeDir) {
+		scope.inWorktreeDir = cwdCanon
+	} else {
+		scope.inWorktreeDir = scope.WorktreeDir
+	}
+	return scope, nil
 }
 
-func enclosingDirIfExists(targetPath string) string {
+func enclosingDirIfExists(targetPath, baseDir string) string {
 	trimmed := strings.TrimSpace(targetPath)
 	if trimmed == "" {
 		return ""
 	}
-	info, err := os.Stat(trimmed)
+	resolved, err := CanonicalizePath(trimmed, baseDir)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(resolved)
 	if err == nil {
 		if info.IsDir() {
-			return trimmed
+			return resolved
 		}
-		return filepath.Dir(trimmed)
+		return filepath.Dir(resolved)
 	}
 	// If targetPath looks like a path inside an existing parent dir, try its parent.
-	if strings.ContainsRune(trimmed, filepath.Separator) {
-		parent := filepath.Dir(trimmed)
+	if strings.ContainsRune(trimmed, filepath.Separator) || strings.HasPrefix(trimmed, "~") {
+		parent := filepath.Dir(resolved)
 		if pInfo, pErr := os.Stat(parent); pErr == nil && pInfo.IsDir() {
 			return parent
 		}
@@ -110,7 +290,7 @@ func readOnlyGitEnv() []string {
 }
 
 func gitRepoScope(ctx context.Context, dir string) (RepoScope, error) {
-	absDir, err := filepath.Abs(dir)
+	absDir, err := CanonicalizePath(dir, "")
 	if err != nil {
 		return RepoScope{}, fmt.Errorf("E_NOT_PROJECT: resolve directory %q: %w", dir, err)
 	}
@@ -131,15 +311,14 @@ func gitRepoScope(ctx context.Context, dir string) (RepoScope, error) {
 	if len(lines) != 2 || lines[0] == "" || lines[1] == "" {
 		return RepoScope{}, fmt.Errorf("E_NOT_PROJECT: unexpected git rev-parse output for %q", absDir)
 	}
-	worktreeDir, err := filepath.Abs(lines[0])
+	worktreeDir, err := CanonicalizePath(lines[0], absDir)
 	if err != nil {
 		return RepoScope{}, err
 	}
-	commonDir := lines[1]
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(absDir, commonDir)
+	commonDir, err := CanonicalizePath(lines[1], absDir)
+	if err != nil {
+		return RepoScope{}, err
 	}
-	commonDir = filepath.Clean(commonDir)
 	return RepoScope{
 		RepoCommonDir: commonDir,
 		WorktreeDir:   worktreeDir,
@@ -148,19 +327,22 @@ func gitRepoScope(ctx context.Context, dir string) (RepoScope, error) {
 
 // Client speaks NDJSON-RPC v1 to `aira-intel` over a local Unix socket.
 type Client struct {
-	SocketPath  string
-	Timeout     time.Duration
-	AutoStart   bool
-	StartServer func(ctx context.Context, socketPath string) error
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	Now         func() time.Time
+	SocketPath     string
+	Timeout        time.Duration
+	LongJobTimeout time.Duration
+	AutoStart      bool
+	StartServer    func(ctx context.Context, socketPath string) error
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+	Now            func() time.Time
 }
 
-// NewClient constructs a Client using DefaultSocketPath and DefaultTimeout.
+// NewClient constructs a Client using DefaultSocketPath, DefaultTimeout, and
+// DefaultLongJobTimeout.
 func NewClient() *Client {
 	return &Client{
-		SocketPath: DefaultSocketPath(),
-		Timeout:    DefaultTimeout,
+		SocketPath:     DefaultSocketPath(),
+		Timeout:        DefaultTimeout,
+		LongJobTimeout: DefaultLongJobTimeout,
 	}
 }
 
@@ -173,7 +355,11 @@ func (c *Client) now() time.Time {
 
 func (c *Client) socketPath() string {
 	if c != nil && strings.TrimSpace(c.SocketPath) != "" {
-		return strings.TrimSpace(c.SocketPath)
+		raw := strings.TrimSpace(c.SocketPath)
+		if canon, err := CanonicalizePath(raw, ""); err == nil {
+			return canon
+		}
+		return raw
 	}
 	return DefaultSocketPath()
 }
@@ -183,6 +369,21 @@ func (c *Client) timeout() time.Duration {
 		return c.Timeout
 	}
 	return DefaultTimeout
+}
+
+func (c *Client) timeoutForTool(tool string) time.Duration {
+	switch tool {
+	case ToolSync, ToolIndex, ToolEmbed:
+		if c != nil && c.LongJobTimeout > 0 {
+			return c.LongJobTimeout
+		}
+		if c != nil && c.Timeout > 0 && c.Timeout != DefaultTimeout {
+			return c.Timeout
+		}
+		return DefaultLongJobTimeout
+	default:
+		return c.timeout()
+	}
 }
 
 func (c *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
@@ -226,7 +427,7 @@ func (c *Client) Call(ctx context.Context, req Request) Response {
 	callCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		callCtx, cancel = context.WithTimeout(ctx, c.timeout())
+		callCtx, cancel = context.WithTimeout(ctx, c.timeoutForTool(req.Tool))
 		defer cancel()
 	}
 
@@ -456,15 +657,133 @@ func (c *Client) Ping(ctx context.Context, scope RepoScope) Response {
 	return c.CallTool(ctx, scope, ToolPing, nil, nil)
 }
 
+func isExplicitRelativeOrHomePath(p string) bool {
+	return p == "~" ||
+		strings.HasPrefix(p, "~/") ||
+		strings.HasPrefix(p, "./") ||
+		strings.HasPrefix(p, "../") ||
+		p == "." ||
+		p == ".." ||
+		filepath.IsAbs(p)
+}
+
+// resolveRepoScopedPath resolves a file path parameter intended to refer to a
+// file inside scope.WorktreeDir (`Docs.Path`, `Impact.Path`, or path-shaped
+// `Inspect`/`Impact` targets):
+//   - Explicit `./`, `../`, `~/`, or absolute paths resolve against the
+//     caller's in-worktree base directory (`inWorktreeBase`).
+//   - Bare relative paths from a subdirectory (`inWorktreeBase != WorktreeDir`)
+//     prefer `<inWorktreeBase>/<raw>` when an existing regular file (not a
+//     directory) lives there, and otherwise fall back to `<WorktreeDir>/<raw>`
+//     so repo-root-relative paths (`docs/GUIDE.md`, `.aira/config`) continue to
+//     work from any subdirectory.
+func resolveRepoScopedPath(raw string, scope RepoScope) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s: path must not be empty", CodeIntelArgumentInvalid)
+	}
+	inWT := scope.inWorktreeBase()
+	wt := strings.TrimSpace(scope.WorktreeDir)
+	if isExplicitRelativeOrHomePath(trimmed) {
+		return CanonicalizePath(trimmed, inWT)
+	}
+	if inWT != "" && wt != "" && filepath.Clean(inWT) != filepath.Clean(wt) {
+		if cand, err := CanonicalizePath(trimmed, inWT); err == nil {
+			if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+				return cand, nil
+			}
+		}
+		return CanonicalizePath(trimmed, wt)
+	}
+	return CanonicalizePath(trimmed, inWT)
+}
+
+func canonicalizeTargetIfPath(raw string, scope RepoScope) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return trimmed
+	}
+	pathPart := trimmed
+	symSuffix := ""
+	if idx := strings.Index(trimmed, "::"); idx > 0 {
+		left := trimmed[:idx]
+		// Only treat `left::right` as `file_path::symbol` when `left` looks like a
+		// file path (`/` or `.` or `~`), never a Rust module path (`crate::Type`).
+		if strings.ContainsAny(left, "/\\.~") {
+			pathPart = left
+			symSuffix = trimmed[idx:]
+		} else {
+			return trimmed
+		}
+	}
+
+	inWT := scope.inWorktreeBase()
+	wt := strings.TrimSpace(scope.WorktreeDir)
+
+	if isExplicitRelativeOrHomePath(pathPart) {
+		if canon, err := CanonicalizePath(pathPart, inWT); err == nil {
+			return canon + symSuffix
+		}
+		return trimmed
+	}
+
+	// Multi-segment path containing `/` or `\`: always canonicalize (collapsing
+	// mid-path `..` and symlinks, and resolving subdir vs repo-root paths). If
+	// pathPart is already an exact clean worktree-relative path with no `..` or
+	// symlink indirection (`rel == pathPart`), keep it compact; otherwise send
+	// the canonical absolute path so Rust sees the true resolved path.
+	if strings.ContainsAny(pathPart, "/\\") {
+		if canon, err := resolveRepoScopedPath(pathPart, scope); err == nil {
+			if wt != "" {
+				if rel, relErr := filepath.Rel(filepath.Clean(wt), canon); relErr == nil && filepath.ToSlash(rel) == filepath.ToSlash(pathPart) {
+					return trimmed
+				}
+			}
+			return canon + symSuffix
+		}
+		return trimmed
+	}
+
+	// Bare single-segment token (could be a local filename like `handler.go`, a
+	// root symlink, or a symbol like `store` / `Foo.Bar`): only rewrite to a
+	// canonical path when it resolves to an existing *non-directory* file whose
+	// canonical worktree-relative path differs from `pathPart` (subdirectory
+	// file or symlink), never when a same-named directory exists!
+	if inWT != "" && wt != "" && filepath.Clean(inWT) != filepath.Clean(wt) {
+		if canon, err := CanonicalizePath(pathPart, inWT); err == nil {
+			if info, statErr := os.Stat(canon); statErr == nil && !info.IsDir() {
+				return canon + symSuffix
+			}
+		}
+	} else if wt != "" {
+		if canon, err := CanonicalizePath(pathPart, wt); err == nil {
+			if info, statErr := os.Stat(canon); statErr == nil && !info.IsDir() {
+				if rel, relErr := filepath.Rel(filepath.Clean(wt), canon); relErr != nil || filepath.ToSlash(rel) != pathPart {
+					return canon + symSuffix
+				}
+			}
+		}
+	}
+	return trimmed
+}
+
 func (c *Client) Sync(ctx context.Context, scope RepoScope, params SyncParams) Response {
 	tool := ToolSync
 	if strings.TrimSpace(params.SCIPPath) != "" {
 		tool = ToolIndex
+		if canon, err := CanonicalizePath(params.SCIPPath, scope.hostPathBase()); err == nil {
+			params.SCIPPath = canon
+		}
 	}
 	return c.CallTool(ctx, scope, tool, params, nil)
 }
 
 func (c *Client) Index(ctx context.Context, scope RepoScope, params SyncParams) Response {
+	if strings.TrimSpace(params.SCIPPath) != "" {
+		if canon, err := CanonicalizePath(params.SCIPPath, scope.hostPathBase()); err == nil {
+			params.SCIPPath = canon
+		}
+	}
 	return c.CallTool(ctx, scope, ToolIndex, params, nil)
 }
 
@@ -481,18 +800,50 @@ func (c *Client) Doctor(ctx context.Context, scope RepoScope) Response {
 }
 
 func (c *Client) Inspect(ctx context.Context, scope RepoScope, params InspectParams) Response {
+	if params.Target != "" {
+		params.Target = canonicalizeTargetIfPath(params.Target, scope)
+	}
+	if len(params.Targets) > 0 {
+		out := make([]string, len(params.Targets))
+		for i, t := range params.Targets {
+			out[i] = canonicalizeTargetIfPath(t, scope)
+		}
+		params.Targets = out
+	}
 	return c.CallTool(ctx, scope, ToolInspect, params, params.BudgetTokens)
 }
 
 func (c *Client) Docs(ctx context.Context, scope RepoScope, params DocsParams) Response {
+	if strings.TrimSpace(params.Path) != "" {
+		if canon, err := resolveRepoScopedPath(params.Path, scope); err == nil {
+			params.Path = canon
+		}
+	}
 	return c.CallTool(ctx, scope, ToolDocs, params, params.BudgetTokens)
 }
 
 func (c *Client) Impact(ctx context.Context, scope RepoScope, params ImpactParams) Response {
+	if strings.TrimSpace(params.Path) != "" {
+		if canon, err := resolveRepoScopedPath(params.Path, scope); err == nil {
+			params.Path = canon
+		}
+	}
+	if len(params.Targets) > 0 {
+		out := make([]string, len(params.Targets))
+		for i, t := range params.Targets {
+			out[i] = canonicalizeTargetIfPath(t, scope)
+		}
+		params.Targets = out
+	}
 	return c.CallTool(ctx, scope, ToolImpact, params, params.BudgetTokens)
 }
 
 func (c *Client) Diagnose(ctx context.Context, scope RepoScope, params DiagnoseParams) Response {
+	if strings.TrimSpace(params.LogPath) != "" {
+		if canon, err := CanonicalizePath(params.LogPath, scope.hostPathBase()); err == nil {
+			params.LogPath = canon
+		}
+	}
 	return c.CallTool(ctx, scope, ToolDiagnose, params, params.BudgetTokens)
 }
 

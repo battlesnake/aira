@@ -153,6 +153,10 @@ pub enum IndexStatus {
     Error,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +166,14 @@ pub struct IndexState {
     #[serde(default)]
     pub complete: bool,
     pub status: IndexStatus,
+    /// `true` while a background sync is refreshing the shared base index
+    /// while readers continue serving the last complete WAL snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub syncing: bool,
+    /// Most recent background sync failure diagnostic, if any, preserved
+    /// without clobbering `status: "ready"` on an existing complete snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_error: Option<String>,
 }
 
 impl IndexState {
@@ -171,6 +183,8 @@ impl IndexState {
             overlay_files,
             complete: true,
             status: IndexStatus::Ready,
+            syncing: false,
+            last_sync_error: None,
         }
     }
 
@@ -180,6 +194,8 @@ impl IndexState {
             overlay_files: 0,
             complete: false,
             status: IndexStatus::Building,
+            syncing: true,
+            last_sync_error: None,
         }
     }
 
@@ -189,6 +205,8 @@ impl IndexState {
             overlay_files: 0,
             complete: false,
             status: IndexStatus::Missing,
+            syncing: false,
+            last_sync_error: None,
         }
     }
 
@@ -198,6 +216,8 @@ impl IndexState {
             overlay_files: 0,
             complete: false,
             status: IndexStatus::Error,
+            syncing: false,
+            last_sync_error: None,
         }
     }
 }
@@ -395,6 +415,9 @@ pub struct EmbedParams {
     pub force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
+    /// Optional cap on chunks embedded in a single polite pass (resumable incrementally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chunks: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
