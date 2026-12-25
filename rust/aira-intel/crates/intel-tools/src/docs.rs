@@ -17,7 +17,8 @@ use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
     doc_weight_and_retired, git_recent_commits, load_aira_config, normalize_rel_path,
-    read_redacted_slice, require_complete_index, resolve_worktree_path, unit_prefix_from_glob,
+    read_redacted_slice, redact_tool_secrets_str, require_complete_index, resolve_worktree_path,
+    unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -102,10 +103,10 @@ fn load_doc_sections(
     rel_path: &str,
     docs_cfg: &DocsConfig,
 ) -> Result<Vec<DocSection>, ToolError> {
+    let full = resolve_worktree_path(worktree_dir, rel_path)?;
     let (weight, retired) = doc_weight_and_retired(rel_path, docs_cfg);
     let mut sections = store.doc_sections(scope, rel_path)?;
     if sections.is_empty() {
-        let full = resolve_worktree_path(worktree_dir, rel_path)?;
         let content = std::fs::read_to_string(&full).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ToolError::NotFound(format!("document not found: {rel_path}"))
@@ -178,8 +179,8 @@ fn handle_section(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Section,
             sections: vec![matched],
             slices: vec![slice],
@@ -190,7 +191,7 @@ fn handle_section(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 /// Deterministic section lookup priority:
@@ -332,8 +333,8 @@ fn handle_toc(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Toc,
             sections: out,
             slices: Vec::new(),
@@ -344,7 +345,7 @@ fn handle_toc(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn handle_ledger(
@@ -550,8 +551,8 @@ fn handle_ledger(
         }
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Ledger,
             sections: Vec::new(),
             slices: Vec::new(),
@@ -562,7 +563,7 @@ fn handle_ledger(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 /// Minimal fallback parser for an `entry-v1` file on disk in `<worktree>/<store.dir>/`.
@@ -615,7 +616,7 @@ fn load_ledger_entry_from_disk(
     let body_excerpt = if body.is_empty() {
         None
     } else {
-        Some(intel_proto::redact_secrets_str(&body))
+        Some(redact_tool_secrets_str(&body))
     };
 
     Some(LedgerRecord {
@@ -712,8 +713,8 @@ fn handle_search(
         }
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Search,
             sections,
             slices: Vec::new(),
@@ -724,7 +725,7 @@ fn handle_search(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 /// Read-only index insertion analyzer for `docs/README.md`, `docs/plans/README.md`,
@@ -797,8 +798,8 @@ fn handle_index_hint(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::IndexHint,
             sections: Vec::new(),
             slices: Vec::new(),
@@ -809,7 +810,7 @@ fn handle_index_hint(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn analyze_index_file(index_file: &str, content: &str, target_doc: Option<&str>) -> IndexHint {
@@ -1260,8 +1261,8 @@ fn handle_map(
         gpu,
     };
 
-    Ok(ToolOutcome {
-        data: DocsResult {
+    Ok(ToolOutcome::ok(
+        DocsResult {
             operation: DocsOperation::Map,
             sections: Vec::new(),
             slices: Vec::new(),
@@ -1272,7 +1273,7 @@ fn handle_map(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn is_notable_exclusion_glob(glob: &str) -> bool {

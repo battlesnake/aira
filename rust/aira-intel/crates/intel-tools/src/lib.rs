@@ -9,7 +9,7 @@ mod util;
 
 use intel_proto::{
     codes, DocsParams, DocsResult, ImpactParams, ImpactResult, IndexState, InspectParams,
-    InspectResult,
+    InspectResult, ResponseStatus,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 use thiserror::Error;
@@ -18,15 +18,52 @@ pub use docs::handle_docs;
 pub use impact::{handle_impact, handle_impact_with_state, parse_checker_json, CheckerBlobCache};
 pub use inspect::{handle_inspect, handle_inspect_with_runner};
 pub use plugin_runner::{PluginError, PluginKind, PluginRunResult, PluginRunner};
+pub use util::{
+    find_executable_in_path, is_denied_secret_path, redact_tool_secrets, redact_tool_secrets_str,
+    resolve_worktree_path, should_confine_checker, strip_confine_stderr_lines,
+    wrap_checker_argv_with_confine,
+};
 
 /// Structured output returned by deterministic tool handlers, carrying the
-/// typed result alongside envelope metadata (`truncated`, `index_state`) for
-/// `intel-server` RPC dispatch.
+/// typed result alongside envelope metadata (`truncated`, `index_state`, `status`)
+/// for `intel-server` RPC dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutcome<T> {
     pub data: T,
     pub truncated: bool,
     pub index_state: IndexState,
+    pub status: ResponseStatus,
+    pub code: Option<&'static str>,
+    pub message: Option<String>,
+}
+
+impl<T> ToolOutcome<T> {
+    pub fn ok(data: T, truncated: bool, index_state: IndexState) -> Self {
+        Self {
+            data,
+            truncated,
+            index_state,
+            status: ResponseStatus::Ok,
+            code: None,
+            message: None,
+        }
+    }
+
+    pub fn partial_facts(
+        data: T,
+        truncated: bool,
+        index_state: IndexState,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            data,
+            truncated,
+            index_state,
+            status: ResponseStatus::PartialFactsOnly,
+            code: Some(codes::W_INTEL_PARTIAL_FACTS),
+            message: Some(message.into()),
+        }
+    }
 }
 
 #[derive(Debug, Error)]

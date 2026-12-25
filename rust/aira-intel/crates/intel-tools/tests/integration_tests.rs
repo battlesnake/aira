@@ -2541,3 +2541,436 @@ else:
     // Merge-base blob cache populated for both files!
     assert_eq!(engine.checker_cache().len(), 2);
 }
+
+// ===========================================================================
+// 7. AIRA Intel v3 Hardening Tests (Checker Honesty, Preflight Target
+//    Resolution, CallerGroups Name-Match Notes, Confine Wrapping & Security)
+// ===========================================================================
+
+#[test]
+fn v3_diff_diagnostics_checker_outcomes_and_tri_state_honesty() {
+    use intel_proto::{CheckerStatus, ResponseStatus};
+
+    let wt = TempGitWorktree::new("v3-checker-honesty");
+    wt.write_file("src/app.py", "x = 1\n");
+    wt.commit_all("base");
+    wt.git(&["checkout", "-b", "feat/honesty"]);
+    wt.write_file("src/app.py", "x = 2  # NEW_LINT\n");
+
+    let engine = ToolsEngine::default();
+    let store = MockIndexStore::ready();
+    let params = ImpactParams {
+        operation: ImpactOperation::DiffDiagnostics,
+        targets: None,
+        base: Some("main".into()),
+        checkers: None,
+        path: None,
+        selector: None,
+        budget_tokens: Some(1500),
+        scope_dir: None,
+    };
+
+    // 1. 0 checkers configured -> MUST return Unevaluated (never fake ok!)
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema": 1, "intel": {"checkers": {}}}"#,
+    );
+    let err_no_chk = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .unwrap_err();
+    assert!(err_no_chk.is_unevaluated());
+    assert_eq!(err_no_chk.aira_code(), codes::U_INTEL_UNEVALUATED);
+
+    // 2. All matching checkers fail -> MUST return Unevaluated (never fake ok with empty findings!)
+    wt.write_file(
+        "scripts/broken_chk.py",
+        "import sys\nsys.stderr.write('ImportError: missing linter')\nsys.exit(2)\n",
+    );
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema": 1, "intel": {"checkers": {"pyright": ["python3", "scripts/broken_chk.py"]}}}"#,
+    );
+    let err_all_fail = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .unwrap_err();
+    assert!(err_all_fail.is_unevaluated());
+    assert_eq!(err_all_fail.aira_code(), codes::U_INTEL_UNEVALUATED);
+
+    // 3. Partial run: `ruff` runs cleanly, `pyright` fails, `clippy` skipped (no .rs changed)
+    //    -> returns `PartialFactsOnly`, `checkers_run == ["ruff"]`, and structured `checkers`!
+    wt.write_file(
+        "scripts/good_ruff.py",
+        r#"import json, sys
+out = []
+for f in sys.argv[1:]:
+    if f.endswith(".py"):
+        out.append({"filename": f, "code": "F401", "message": "unused x", "location": {"row": 1, "column": 1}})
+print(json.dumps(out))
+sys.exit(0)
+"#,
+    );
+    wt.write_file(
+        ".aira/config",
+        r#"{
+  "schema": 1,
+  "intel": {
+    "checkers": {
+      "clippy": ["cargo", "clippy", "--message-format=json"],
+      "pyright": ["python3", "scripts/broken_chk.py"],
+      "ruff": ["python3", "scripts/good_ruff.py"]
+    }
+  }
+}"#,
+    );
+    let partial = engine
+        .impact_outcome(&store, &wt.scope(), &params)
+        .expect("partial checker outcome");
+    assert_eq!(partial.status, ResponseStatus::PartialFactsOnly);
+    assert_eq!(partial.code, Some(codes::W_INTEL_PARTIAL_FACTS));
+    let diag = partial.data.diagnostics.expect("diagnostics report");
+    assert_eq!(
+        diag.checkers_run,
+        vec!["ruff"],
+        "checkers_run must ONLY list checkers that actually ran cleanly"
+    );
+    assert_eq!(diag.checkers.len(), 3);
+    assert!(diag
+        .checkers
+        .iter()
+        .any(|c| c.name == "clippy" && c.outcome == CheckerStatus::Skipped));
+    assert!(diag.checkers.iter().any(|c| c.name == "pyright"
+        && c.outcome == CheckerStatus::Failed
+        && c.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("ImportError"))));
+    assert!(diag
+        .checkers
+        .iter()
+        .any(|c| c.name == "ruff" && c.outcome == CheckerStatus::Ran));
+}
+
+#[test]
+fn v3_preflight_target_resolution_unresolved_targets_and_e_not_found() {
+    let wt = TempGitWorktree::new("v3-preflight");
+    wt.write_file(
+        "services/auth/core.py",
+        "def verify_token(tok):\n    return True\n",
+    );
+    wt.write_file(
+        "services/api/routes.py",
+        "def handle():\n    return verify_token('x')\n",
+    );
+    wt.commit_all("base");
+
+    let mut store = MockIndexStore::ready();
+    let sym = make_sym(
+        "services/auth/core.py",
+        "verify_token",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    );
+    store.add_symbol(sym.clone());
+    store.add_edge(EdgeRecord {
+        src: "services/api/routes.py::handle".into(),
+        dst: sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "services/api/routes.py".into(),
+        line: 2,
+        confidence: EdgeConfidence::Ast,
+        meta: None,
+    });
+
+    // 1. Zero targets resolve -> E_NOT_FOUND!
+    let err = handle_impact(
+        &store,
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec![
+                "services/missing/nope.py".into(),
+                "CompletelyUnknownSymbol".into(),
+            ]),
+            base: None,
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.aira_code(), codes::E_NOT_FOUND);
+
+    // 2. Symbol target + unresolved target -> resolves symbol blast radius AND populates `unresolved_targets`!
+    let out = handle_impact(
+        &store,
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec!["verify_token".into(), "GhostSymbol".into()]),
+            base: None,
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: Some(1200),
+            scope_dir: None,
+        },
+    )
+    .expect("partial preflight");
+    let pf = out.data.preflight.expect("preflight");
+    assert_eq!(pf.changed_paths, vec!["services/auth/core.py"]);
+    assert_eq!(pf.unresolved_targets, vec!["GhostSymbol"]);
+    assert!(pf
+        .blast_radius
+        .iter()
+        .any(|n| n.file == "services/api/routes.py"));
+    assert!(pf.warnings.iter().any(|w| w.contains("GhostSymbol")));
+}
+
+#[test]
+fn v3_inspect_caller_groups_populates_unresolved_name_matches_and_note() {
+    let wt = TempGitWorktree::new("v3-caller-note");
+    wt.write_file("internal/a/svc.go", "package a\nfunc Charge() {}\n");
+    wt.write_file("internal/b/other.go", "package b\nfunc Charge() {}\n");
+    wt.write_file("cmd/main.go", "package main\nfunc main() { s.Charge() }\n");
+    wt.commit_all("go methods");
+
+    let mut store = MockIndexStore::ready();
+    let target_sym = make_sym(
+        "internal/a/svc.go",
+        "Charge",
+        SymbolKind::Method,
+        "go",
+        2,
+        2,
+        false,
+    );
+    let homonym_sym = make_sym(
+        "internal/b/other.go",
+        "Charge",
+        SymbolKind::Method,
+        "go",
+        2,
+        2,
+        false,
+    );
+    store.add_symbol(target_sym.clone());
+    store.add_symbol(homonym_sym);
+
+    // Unresolved receiver call (`s.Charge`) matched by trailing segment (`EdgeConfidence::Name`)
+    store.add_edge(EdgeRecord {
+        src: "cmd/main.go::main".into(),
+        dst: target_sym.id.clone(),
+        kind: edge_kind::CALLS.into(),
+        file: "cmd/main.go".into(),
+        line: 2,
+        confidence: EdgeConfidence::Name,
+        meta: None,
+    });
+
+    let out = handle_inspect(
+        &store,
+        &wt.scope(),
+        &InspectParams {
+            target: "internal/a/svc.go".into(),
+            targets: Vec::new(),
+            operation: InspectOperation::Target,
+            names: None,
+            include_slices: Some(false),
+            budget_tokens: Some(1000),
+            scope_dir: None,
+        },
+    )
+    .expect("inspect go method callers");
+
+    assert_eq!(out.data.callers.cross_tree.len(), 1);
+    assert_eq!(out.data.callers.unresolved_name_matches, 1);
+    assert_eq!(out.data.callers.same_name_definitions, 2);
+    let note = out
+        .data
+        .callers
+        .caller_note
+        .as_deref()
+        .expect("caller_note must be populated for name-only matches");
+    assert!(
+        note.contains("1 of 1")
+            && note.contains("confidence: \"name\"")
+            && note.contains("2 definitions"),
+        "unexpected caller_note: {note}"
+    );
+}
+
+#[test]
+fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
+    use intel_tools::{
+        find_executable_in_path, should_confine_checker, strip_confine_stderr_lines,
+        wrap_checker_argv_with_confine,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let wt = TempGitWorktree::new("v3-confine-wrap");
+    let mock_aira = wt.path().join("bin").join("aira");
+    wt.write_file("bin/aira", "#!/bin/sh\nexit 0\n");
+    let mut perms = std::fs::metadata(&mock_aira).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_aira, perms).unwrap();
+
+    let found = find_executable_in_path("aira", Some(wt.path().join("bin").as_os_str()));
+    assert_eq!(found.as_deref(), Some(mock_aira.as_path()));
+
+    // 1. Eligible daemon environment (`AIRA_INTEL_NO_CONFINE` unset, `AIRA_CONFINE_SCOPE_ID` unset)
+    let raw_argv = vec![
+        "pyright".to_string(),
+        "--outputjson".to_string(),
+        "src/a.py".to_string(),
+    ];
+    let (wrapped, meta) =
+        wrap_checker_argv_with_confine("pyright", &raw_argv, Some(&mock_aira), None, None);
+    let (bin, job_name) = meta.expect("confine metadata");
+    assert_eq!(bin, mock_aira);
+    assert!(job_name.starts_with("intel-chk-pyright-"));
+    assert_eq!(wrapped[0], mock_aira.to_string_lossy());
+    assert_eq!(wrapped[1], "confine");
+    assert_eq!(wrapped[2], "--name");
+    assert_eq!(wrapped[3], job_name);
+    assert_eq!(wrapped[4], "--memory-reserve");
+    assert_eq!(wrapped[5], "1024M");
+    assert_eq!(wrapped[6], "--");
+    assert_eq!(&wrapped[7..], &raw_argv[..]);
+
+    // 2. Fallback when `AIRA_INTEL_NO_CONFINE=1`, nested inside `AIRA_CONFINE_SCOPE_ID`, or `aira` absent
+    assert!(!should_confine_checker(Some("1"), None));
+    assert!(!should_confine_checker(
+        None,
+        Some("CONFINE-outer-1-abc@s1")
+    ));
+    assert!(should_confine_checker(Some("0"), None));
+    let (unwrapped, none_meta) =
+        wrap_checker_argv_with_confine("pyright", &raw_argv, None, None, None);
+    assert_eq!(unwrapped, raw_argv);
+    assert!(none_meta.is_none());
+
+    // 3. `confine:` trailer lines stripped cleanly before parsing `go vet` stderr
+    let govet_stderr = "# aira/internal/app\n./internal/app/a.go:12:4: unreachable code\nconfine: mode=real slice=aira.slice peak-rss=48M cpu=0.1s+0.02s\n";
+    let cleaned = strip_confine_stderr_lines(govet_stderr);
+    let parsed = intel_tools::parse_checker_json("govet", &cleaned, Path::new("/repo"))
+        .expect("go vet parses cleanly after stripping confine trailer");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].line, 12);
+}
+
+#[test]
+fn v3_security_worktree_path_guard_env_deny_and_expanded_redaction() {
+    use intel_tools::{redact_tool_secrets, resolve_worktree_path};
+    use std::os::unix::fs::symlink;
+
+    let wt = TempGitWorktree::new("v3-sec-tools");
+    let outside = TempGitWorktree::new("v3-sec-outside");
+    outside.write_file("secret.py", "OUTSIDE_SECRET = 1\n");
+
+    wt.write_file(
+        ".env",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+    );
+    wt.write_file(".env.local", "TOKEN=abc\n");
+    wt.write_file("tls/cert.pem", "CERT\n");
+    wt.write_file("tls/private.key", "KEY\n");
+    wt.write_file("ssh/id_rsa", "RSA\n");
+    wt.write_file("ssh/id_ed25519.pub", "ED25519\n");
+    wt.write_file("src/ok.py", "def ok():\n    return 1\n");
+    symlink(
+        outside.path().join("secret.py"),
+        wt.path().join("src/escape_link.py"),
+    )
+    .expect("create escaping symlink");
+    symlink(wt.path().join(".env"), wt.path().join("src/env_link.txt"))
+        .expect("create symlink to .env");
+
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "src/ok.py",
+        "ok",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+
+    // 1. Every escape / secret-file path must fail closed with `E_ARGUMENT_INVALID`!
+    for bad in [
+        "../v3-sec-outside/secret.py",
+        "/etc/passwd",
+        "src/escape_link.py",
+        "src/env_link.txt",
+        ".env",
+        ".env.local",
+        "tls/cert.pem",
+        "tls/private.key",
+        "ssh/id_rsa",
+        "ssh/id_ed25519.pub",
+    ] {
+        let err = resolve_worktree_path(wt.path(), bad).unwrap_err();
+        assert_eq!(
+            err.aira_code(),
+            codes::E_ARGUMENT_INVALID,
+            "resolve_worktree_path must reject {bad:?}, got {err:?}"
+        );
+
+        let insp_err = handle_inspect(
+            &store,
+            &wt.scope(),
+            &InspectParams {
+                target: bad.to_string(),
+                targets: Vec::new(),
+                operation: InspectOperation::Outline,
+                names: None,
+                include_slices: Some(true),
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            insp_err.aira_code(),
+            codes::E_ARGUMENT_INVALID,
+            "handle_inspect must reject {bad:?}, got {insp_err:?}"
+        );
+    }
+
+    // 2. Valid in-worktree path still resolves cleanly
+    assert!(resolve_worktree_path(wt.path(), "src/ok.py").is_ok());
+
+    // 3. Expanded secret redaction catches AWS_SECRET_ACCESS_KEY, AKIA, ghp_, github_pat_, sk-, Bearer, and truncated PEM
+    let raw_secrets = "\
+AWS_SECRET_ACCESS_KEY = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+id = AKIA1234567890ABCDEF
+gh1 = ghp_1234567890abcdefghij
+gh2 = github_pat_11ABCDEFG0123456789abcdef
+oa = sk-live-1234567890abcdefghij
+auth = Bearer shortTok98765
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
+";
+    let res = redact_tool_secrets(raw_secrets);
+    assert!(res.redacted);
+    for forbidden in [
+        "wJalrXUtnFEMI",
+        "AKIA1234567890ABCDEF",
+        "ghp_1234567890abcdefghij",
+        "github_pat_11ABCDEFG",
+        "sk-live-1234567890abcdefghij",
+        "shortTok98765",
+        "BEGIN EC PRIVATE KEY",
+        "MHcCAQEEIN8x2a3b",
+    ] {
+        assert!(
+            !res.text.contains(forbidden),
+            "secret {forbidden:?} leaked in redact_tool_secrets: {}",
+            res.text
+        );
+    }
+}

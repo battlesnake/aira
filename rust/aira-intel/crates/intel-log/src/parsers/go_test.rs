@@ -1,5 +1,6 @@
-//! Deterministic parser for `go test` output: failing tests, subtests,
-//! `file_test.go:line:` assertions, panic stacks, race detector stacks, and build errors.
+//! Deterministic parser for `go test` (text & `-json`), `=== CONT` / `=== PAUSE`,
+//! subtests, `file_test.go:line:` assertions, panic stacks, unattributed `DATA RACE`
+//! stacks, `go build`, and `go vet` diagnostics.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -7,24 +8,38 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::Deserialize;
 
 use crate::parsers::{
     clip_excerpt, is_in_repo_path, is_test_path, normalize_repo_path, shell_quote_if_needed,
     split_test_and_callee_frames, RawFailure,
 };
 
-static GO_RUN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^=== RUN\s+(\S+)\s*$").expect("valid go run regex"));
+static GO_RUN_OR_CONT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^=== (?:RUN|CONT)\s+(\S+)\s*$").expect("valid go run/cont regex")
+});
+
+static GO_PAUSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^=== PAUSE\s+(\S+)\s*$").expect("valid go pause regex"));
 
 static GO_FAIL_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*--- FAIL:\s+(\S+)\s+\([^)]*\)\s*$").expect("valid go fail test regex")
 });
 
+static GO_PASS_OR_SKIP_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*--- (?:PASS|SKIP):\s+(\S+)\s+\([^)]*\)\s*$")
+        .expect("valid go pass/skip test regex")
+});
+
 static GO_PKG_FAIL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^FAIL\t([^\t\s]+)(?:\t|\s)").expect("valid go pkg fail regex"));
+    LazyLock::new(|| Regex::new(r"^FAIL\t([^\t\s]+)(?:\t|\s|$)").expect("valid go pkg fail regex"));
+
+static GO_PKG_OK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:ok|\?)\s+\t?([^\t\s]+)(?:\t|\s|$)").expect("valid go pkg ok regex")
+});
 
 static GO_TEST_LOG_LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+([A-Za-z0-9_./-]+\.go):(\d+):\s*(.*)$").expect("valid go test loc regex")
+    Regex::new(r"^\s+([A-Za-z0-9_./\\-]+\.go):(\d+):\s*(.*)$").expect("valid go test loc regex")
 });
 
 static GO_STACK_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -32,15 +47,27 @@ static GO_STACK_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid go stack file regex")
 });
 
-static GO_BUILD_HDR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#\s+([^\s]+)").expect("valid go build hdr regex"));
+static GO_STACK_TEST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+\S+[./](Test[A-Za-z0-9_]+)(?:\.[A-Za-z0-9_]+)*\(")
+        .expect("valid go stack test fn regex")
+});
 
-static GO_BUILD_ERR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([^\s:]+\.go):(\d+)(?::(\d+))?:\s+(.+)$").expect("valid go build err regex")
+static GO_BUILD_HDR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#\s+\[?([^\s\]]+)\]?").expect("valid go build hdr regex"));
+
+// Matches `path/file.go:line:col: message` (go build / go vet) or top-level `path/file.go:line: message`
+static GO_DIAG_COL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\./)?([^\s:]+\.go):(\d+):(\d+):\s+(.+)$")
+        .expect("valid go build/vet col regex")
+});
+
+static GO_DIAG_NOCOL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\./)?([^\s:]+\.go):(\d+):\s+(.+)$").expect("valid go build/vet nocol regex")
 });
 
 #[derive(Debug, Default, Clone)]
 struct TestCapture {
+    saw_run_header: bool,
     lines: Vec<String>,
     assertion_loc: Option<(String, u32)>,
     assertion_msg: Option<String>,
@@ -49,17 +76,49 @@ struct TestCapture {
     panic_msg: Option<String>,
 }
 
-/// Parses `go test` logs into structured [`RawFailure`] records.
+#[derive(Debug, Clone)]
+struct OrphanRace {
+    summary: String,
+    frames: Vec<(String, u32)>,
+    excerpt_lines: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoTestJsonEvent {
+    #[serde(rename = "Action")]
+    action: String,
+    #[serde(rename = "Package", default)]
+    package: Option<String>,
+    #[serde(rename = "ImportPath", default)]
+    import_path: Option<String>,
+    #[serde(rename = "Test", default)]
+    test: Option<String>,
+    #[serde(rename = "Output", default)]
+    output: Option<String>,
+}
+
+/// Parses `go test` (text and `-json`), `go build`, and `go vet` logs into structured [`RawFailure`] records.
 pub fn parse(content: &str, worktree_dir: &str) -> Vec<RawFailure> {
-    if !looks_like_go_test(content) {
+    let module_path = read_go_module_path(worktree_dir);
+
+    // 1. Check for `go test -json` NDJSON event stream (either pure or mixed with wrapper lines).
+    if looks_like_go_test_json(content) {
+        let json_failures = parse_go_test_json(content, module_path.as_deref(), worktree_dir);
+        if !json_failures.is_empty() {
+            return json_failures;
+        }
+    }
+
+    if !looks_like_go_output(content) {
         return Vec::new();
     }
 
-    let module_path = read_go_module_path(worktree_dir);
+    let is_vet_only = looks_like_standalone_go_vet(content);
+    let is_build_only = !is_vet_only && !has_go_test_runner_markers(content);
+
     let lines: Vec<&str> = content.lines().map(|l| l.trim_end_matches('\r')).collect();
 
-    // First pass: map test blocks to their package via `FAIL\t<pkg>` lines.
-    // `go test ./...` outputs package blocks sequentially; each `FAIL\t<pkg>` closes the current package.
+    // Map blocks to their package via `FAIL\t<pkg>` or `ok\t<pkg>` lines.
     let mut pkg_blocks: Vec<(Option<String>, Vec<&str>)> = Vec::new();
     let mut current_lines: Vec<&str> = Vec::new();
     for line in &lines {
@@ -67,6 +126,9 @@ pub fn parse(content: &str, worktree_dir: &str) -> Vec<RawFailure> {
         if let Some(caps) = GO_PKG_FAIL_RE.captures(line) {
             let pkg = caps[1].to_string();
             pkg_blocks.push((Some(pkg), std::mem::take(&mut current_lines)));
+        } else if GO_PKG_OK_RE.is_match(line) {
+            // Close a passing package block so its `=== RUN` state never bleeds into the next package.
+            pkg_blocks.push((None, std::mem::take(&mut current_lines)));
         }
     }
     if !current_lines.is_empty() {
@@ -82,7 +144,10 @@ pub fn parse(content: &str, worktree_dir: &str) -> Vec<RawFailure> {
             &block_lines,
             pkg.as_deref(),
             rel_pkg.as_deref(),
+            module_path.as_deref(),
             worktree_dir,
+            is_vet_only,
+            is_build_only,
             &mut failures,
         );
     }
@@ -90,118 +155,406 @@ pub fn parse(content: &str, worktree_dir: &str) -> Vec<RawFailure> {
     failures
 }
 
-fn looks_like_go_test(content: &str) -> bool {
+fn looks_like_go_test_json(content: &str) -> bool {
+    content.contains("\"Action\"")
+        && (content.contains("\"Package\"") || content.contains("\"ImportPath\""))
+}
+
+fn has_go_test_runner_markers(content: &str) -> bool {
     content.contains("--- FAIL:")
-        || content.contains("=== RUN   ")
+        || content.contains("=== RUN")
+        || content.contains("=== CONT")
         || content.contains("WARNING: DATA RACE")
         || content.lines().any(|l| GO_PKG_FAIL_RE.is_match(l))
 }
 
+fn looks_like_standalone_go_vet(content: &str) -> bool {
+    if has_go_test_runner_markers(content) {
+        return false;
+    }
+    content.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("vet:") || (!t.contains("[build failed]") && t.starts_with("# ["))
+    })
+}
+
+fn looks_like_go_output(content: &str) -> bool {
+    if has_go_test_runner_markers(content) {
+        return true;
+    }
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        // Must start at column 0 (not indented stack trace frames `    foo.go:12 +0x34`).
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if GO_DIAG_COL_RE.is_match(line) {
+            return true;
+        }
+        if line.starts_with("# ") && content.contains(".go:") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reconstructs clean per-(Package, Test) text blocks from `go test -json` NDJSON
+/// so parallel interleaved subtests and package outputs never misattribute lines.
+fn parse_go_test_json(
+    content: &str,
+    module_path: Option<&str>,
+    worktree_dir: &str,
+) -> Vec<RawFailure> {
+    let mut pkg_order: Vec<String> = Vec::new();
+    let mut pkg_seen: HashSet<String> = HashSet::new();
+    let mut pkg_test_order: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pkg_test_lines: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut pkg_failed_tests: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut pkg_level_lines: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pkg_failed: HashSet<String> = HashSet::new();
+    let mut parsed_events = 0usize;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<GoTestJsonEvent>(trimmed) else {
+            continue;
+        };
+        let Some(pkg) = ev.package.or(ev.import_path) else {
+            continue;
+        };
+        parsed_events += 1;
+        if pkg_seen.insert(pkg.clone()) {
+            pkg_order.push(pkg.clone());
+        }
+
+        match ev.action.as_str() {
+            "run" | "cont" => {
+                if let Some(test) = ev.test {
+                    let order = pkg_test_order.entry(pkg.clone()).or_default();
+                    if !order.contains(&test) {
+                        order.push(test);
+                    }
+                }
+            }
+            "output" | "build-output" => {
+                if let Some(out_str) = ev.output {
+                    let clean_line = out_str.trim_end_matches(['\r', '\n']).to_string();
+                    if let Some(test) = ev.test {
+                        let order = pkg_test_order.entry(pkg.clone()).or_default();
+                        if !order.contains(&test) {
+                            order.push(test.clone());
+                        }
+                        pkg_test_lines
+                            .entry((pkg, test))
+                            .or_default()
+                            .push(clean_line);
+                    } else {
+                        pkg_level_lines.entry(pkg).or_default().push(clean_line);
+                    }
+                }
+            }
+            "fail" => {
+                if let Some(test) = ev.test {
+                    let order = pkg_test_order.entry(pkg.clone()).or_default();
+                    if !order.contains(&test) {
+                        order.push(test.clone());
+                    }
+                    pkg_failed_tests.entry(pkg).or_default().insert(test);
+                } else {
+                    pkg_failed.insert(pkg);
+                }
+            }
+            "build-fail" => {
+                pkg_failed.insert(pkg);
+            }
+            _ => {}
+        }
+    }
+
+    if parsed_events == 0 {
+        return Vec::new();
+    }
+
+    let mut failures = Vec::new();
+    for pkg in pkg_order {
+        let failed_tests = pkg_failed_tests.remove(&pkg).unwrap_or_default();
+        let pkg_did_fail = pkg_failed.contains(&pkg) || !failed_tests.is_empty();
+        if !pkg_did_fail {
+            continue;
+        }
+
+        let mut synth: Vec<String> = Vec::new();
+        if let Some(plines) = pkg_level_lines.remove(&pkg) {
+            for l in plines {
+                if !GO_PKG_FAIL_RE.is_match(&l) && l.trim() != "FAIL" {
+                    synth.push(l);
+                }
+            }
+        }
+        if let Some(tests) = pkg_test_order.remove(&pkg) {
+            for t in tests {
+                let t_failed = failed_tests.contains(&t);
+                let t_lines = pkg_test_lines
+                    .remove(&(pkg.clone(), t.clone()))
+                    .unwrap_or_default();
+                let has_race_or_panic = t_lines
+                    .iter()
+                    .any(|l| l.contains("WARNING: DATA RACE") || l.starts_with("panic: "));
+                if !t_failed && !has_race_or_panic {
+                    continue;
+                }
+                synth.push(format!("=== RUN   {t}"));
+                for l in t_lines {
+                    if GO_RUN_OR_CONT_RE.is_match(l.trim())
+                        || GO_PAUSE_RE.is_match(l.trim())
+                        || GO_PASS_OR_SKIP_TEST_RE.is_match(&l)
+                    {
+                        continue;
+                    }
+                    synth.push(l);
+                }
+                if t_failed
+                    && !synth
+                        .last()
+                        .is_some_and(|last| GO_FAIL_TEST_RE.is_match(last))
+                {
+                    synth.push(format!("--- FAIL: {t} (0.00s)"));
+                }
+            }
+        }
+        synth.push(format!("FAIL\t{pkg}\t0.00s"));
+
+        let refs: Vec<&str> = synth.iter().map(String::as_str).collect();
+        let rel_pkg = resolve_go_pkg_rel_dir(&pkg, module_path, worktree_dir);
+        parse_package_block(
+            &refs,
+            Some(&pkg),
+            Some(&rel_pkg),
+            module_path,
+            worktree_dir,
+            false,
+            false,
+            &mut failures,
+        );
+    }
+
+    failures
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_package_block(
     lines: &[&str],
     raw_pkg: Option<&str>,
     rel_pkg: Option<&str>,
+    module_path: Option<&str>,
     worktree_dir: &str,
+    is_vet_only: bool,
+    is_build_only: bool,
     out: &mut Vec<RawFailure>,
 ) {
-    // Check for build failure lines (`# pkg` + `file.go:line:col: msg`).
+    // 1. Parse `go build` and `go vet` errors (`# pkg` + `file.go:line:col: msg` or standalone `file.go:line:col: msg`).
     let mut in_build_section = false;
+    let mut section_is_vet = is_vet_only;
     let mut build_pkg: Option<String> = None;
-    let mut build_errors: Vec<RawFailure> = Vec::new();
+    let mut in_test_run = false;
+
     for line in lines {
+        let trimmed = line.trim();
+        if GO_RUN_OR_CONT_RE.is_match(trimmed) {
+            in_test_run = true;
+            in_build_section = false;
+        } else if line.starts_with("FAIL\t") || GO_PKG_OK_RE.is_match(line) {
+            in_test_run = false;
+            in_build_section = false;
+        }
+
         if let Some(caps) = GO_BUILD_HDR_RE.captures(line) {
             in_build_section = true;
+            if line.starts_with("# [") {
+                // `# [pkg]` header is emitted by `go vet` when analyzing test binaries
+                section_is_vet = is_vet_only || !lines.iter().any(|l| l.contains("[build failed]"));
+            }
             build_pkg = Some(caps[1].to_string());
             continue;
         }
-        if in_build_section {
-            if line.starts_with("FAIL\t") || line.starts_with("=== RUN") || line.starts_with("--- ")
-            {
-                in_build_section = false;
-                continue;
-            }
-            if let Some(caps) = GO_BUILD_ERR_RE.captures(line.trim()) {
-                let file = normalize_repo_path(&caps[1], worktree_dir);
-                let line_no = caps[2].parse::<u32>().ok();
-                let msg = caps[4].trim().to_string();
-                let pkg_arg = rel_pkg
-                    .map(format_go_pkg_arg)
-                    .or_else(|| {
-                        build_pkg.as_deref().map(|p| {
-                            format_go_pkg_arg(&resolve_go_pkg_rel_dir(p, None, worktree_dir))
-                        })
-                    })
-                    .unwrap_or_else(|| "./...".to_string());
-                build_errors.push(RawFailure {
-                    id_hint: None,
-                    tool: "go_test".to_string(),
-                    summary: format!("go build error at {file}:{}: {msg}", line_no.unwrap_or(0)),
-                    fingerprint_hint: Some(format!(
-                        "go_build:{}:{}:{}",
-                        file,
-                        line_no.unwrap_or(0),
-                        msg
-                    )),
-                    file: Some(file),
-                    line: line_no,
-                    callee_file: None,
-                    callee_line: None,
-                    rule_doc: None,
-                    rerun_cmd: Some(format!("go test {}", shell_quote_if_needed(&pkg_arg))),
-                    raw_excerpt: Some(line.trim().to_string()),
-                });
-            }
-        }
-    }
-    out.extend(build_errors);
-
-    // Track per-test output lines, assertion locations, panics, and race stacks.
-    let mut captures: HashMap<String, TestCapture> = HashMap::new();
-    let mut failed_order: Vec<String> = Vec::new();
-    let mut current_test: Option<String> = None;
-    let mut in_race = false;
-    let mut race_header_lines: Vec<String> = Vec::new();
-    let mut race_frames: Vec<(String, u32)> = Vec::new();
-    let mut orphan_race_frames: Vec<(String, u32)> = Vec::new();
-    let mut orphan_race_summary: Option<String> = None;
-    let mut in_panic = false;
-    let mut panic_msg: Option<String> = None;
-    let mut panic_frames: Vec<(String, u32)> = Vec::new();
-
-    for line in lines {
-        if let Some(caps) = GO_RUN_RE.captures(line.trim()) {
-            let name = caps[1].to_string();
-            captures.entry(name.clone()).or_default();
-            current_test = Some(name);
+        if trimmed.starts_with("vet:") {
+            section_is_vet = true;
+            in_build_section = true;
             continue;
         }
 
-        if line.trim() == "WARNING: DATA RACE" {
+        // Top-level (unindented) `file.go:line:col: msg` is ALWAYS a Go compiler or `go vet` diagnostic
+        // (test assertion logs are indented with 4 spaces, and stack traces end with `+0x...`).
+        let is_unindented = !line.starts_with(' ') && !line.starts_with('\t');
+        let diag_match: Option<(String, Option<u32>, String)> = if is_unindented {
+            if let Some(caps) = GO_DIAG_COL_RE.captures(line) {
+                Some((
+                    normalize_repo_path(&caps[1], worktree_dir),
+                    caps[2].parse::<u32>().ok(),
+                    caps[4].trim().to_string(),
+                ))
+            } else if (in_build_section || is_vet_only || is_build_only) && !in_test_run {
+                GO_DIAG_NOCOL_RE.captures(line).and_then(|caps| {
+                    let msg = caps[3].trim();
+                    if msg.starts_with("+0x") {
+                        None
+                    } else {
+                        Some((
+                            normalize_repo_path(&caps[1], worktree_dir),
+                            caps[2].parse::<u32>().ok(),
+                            msg.to_string(),
+                        ))
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((file, line_no, msg)) = diag_match {
+            let inferred_pkg_dir = Path::new(&file)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
+            let pkg_arg = rel_pkg
+                .map(format_go_pkg_arg)
+                .or_else(|| {
+                    build_pkg.as_deref().map(|p| {
+                        format_go_pkg_arg(&resolve_go_pkg_rel_dir(p, module_path, worktree_dir))
+                    })
+                })
+                .or_else(|| inferred_pkg_dir.as_deref().map(format_go_pkg_arg))
+                .unwrap_or_else(|| "./...".to_string());
+
+            let (kind_label, fp_prefix, subcmd, rule_doc) = if section_is_vet {
+                ("go vet", "go_vet", "go vet", Some("go:vet".to_string()))
+            } else if is_build_only {
+                ("go build", "go_build", "go build", None)
+            } else {
+                ("go build", "go_build", "go test", None)
+            };
+
+            out.push(RawFailure {
+                id_hint: None,
+                tool: "go_test".to_string(),
+                summary: format!(
+                    "{kind_label} error at {file}:{}: {msg}",
+                    line_no.unwrap_or(0)
+                ),
+                fingerprint_hint: Some(format!(
+                    "{fp_prefix}:{}:{}:{}",
+                    file,
+                    line_no.unwrap_or(0),
+                    msg
+                )),
+                file: Some(file),
+                line: line_no,
+                callee_file: None,
+                callee_line: None,
+                rule_doc,
+                rerun_cmd: Some(format!("{subcmd} {}", shell_quote_if_needed(&pkg_arg))),
+                raw_excerpt: Some(trimmed.to_string()),
+            });
+        }
+    }
+
+    // 2. Track per-test output lines, `=== CONT` / `=== PAUSE`, assertion locations, panics, and race stacks.
+    let mut captures: HashMap<String, TestCapture> = HashMap::new();
+    let mut failed_order: Vec<String> = Vec::new();
+    let mut current_test: Option<String> = None;
+    let mut post_fail_indent_only = false;
+
+    let mut in_race = false;
+    let mut race_header_lines: Vec<String> = Vec::new();
+    let mut race_frames: Vec<(String, u32)> = Vec::new();
+    let mut race_raw_lines: Vec<String> = Vec::new();
+    let mut race_stack_tests: Vec<String> = Vec::new();
+    let mut orphan_races: Vec<OrphanRace> = Vec::new();
+
+    let mut in_panic = false;
+    let mut panic_msg: Option<String> = None;
+    let mut panic_frames: Vec<(String, u32)> = Vec::new();
+    let mut panic_owner: Option<String> = None;
+
+    for line in lines {
+        let trimmed = line.trim();
+
+        if let Some(caps) = GO_RUN_OR_CONT_RE.captures(trimmed) {
+            let name = caps[1].to_string();
+            let entry = captures.entry(name.clone()).or_default();
+            entry.saw_run_header = true;
+            current_test = Some(name);
+            post_fail_indent_only = false;
+            continue;
+        }
+
+        if let Some(caps) = GO_PAUSE_RE.captures(trimmed) {
+            let paused = &caps[1];
+            if current_test.as_deref() == Some(paused) {
+                current_test = None;
+                post_fail_indent_only = false;
+            }
+            continue;
+        }
+
+        if let Some(caps) = GO_PASS_OR_SKIP_TEST_RE.captures(line) {
+            let finished = &caps[1];
+            if current_test.as_deref() == Some(finished) {
+                current_test = None;
+                post_fail_indent_only = false;
+            }
+            continue;
+        }
+
+        // In non-verbose `go test`, indented log lines follow `--- FAIL: TestFoo`,
+        // so clear `current_test` as soon as a non-indented line begins.
+        if post_fail_indent_only && !line.starts_with("    ") && !line.starts_with('\t') {
+            current_test = None;
+            post_fail_indent_only = false;
+        }
+
+        if trimmed == "WARNING: DATA RACE" {
             in_race = true;
             race_header_lines.clear();
             race_frames.clear();
+            race_raw_lines.clear();
+            race_stack_tests.clear();
+            race_raw_lines.push((*line).to_string());
             continue;
         }
 
         if in_race {
-            if line.trim().starts_with("==================") {
+            race_raw_lines.push((*line).to_string());
+            if trimmed.starts_with("==================") {
                 in_race = false;
                 let summary = if race_header_lines.is_empty() {
                     "WARNING: DATA RACE".to_string()
                 } else {
                     format!("WARNING: DATA RACE ({})", race_header_lines.join(" vs "))
                 };
-                if let Some(ref test_name) = current_test {
-                    let cap = captures.entry(test_name.clone()).or_default();
+
+                // Determine whether this race belongs to `current_test` or is unattributed / from a different test.
+                let attributed_test =
+                    resolve_race_attribution(current_test.as_deref(), &race_stack_tests);
+                if let Some(owner_test) = attributed_test {
+                    let cap = captures.entry(owner_test).or_default();
                     cap.race_summary = Some(summary);
                     cap.stack_frames.extend(race_frames.iter().cloned());
+                    cap.lines.extend(race_raw_lines.iter().cloned());
                 } else {
-                    orphan_race_summary = Some(summary);
-                    orphan_race_frames.extend(race_frames.iter().cloned());
+                    orphan_races.push(OrphanRace {
+                        summary,
+                        frames: race_frames.clone(),
+                        excerpt_lines: race_raw_lines.clone(),
+                    });
                 }
                 continue;
             }
-            let trimmed = line.trim();
             if race_header_lines.len() < 2
                 && (trimmed.starts_with("Write at ")
                     || trimmed.starts_with("Read at ")
@@ -209,6 +562,12 @@ fn parse_package_block(
                     || trimmed.starts_with("Previous read at "))
             {
                 race_header_lines.push(trimmed.trim_end_matches(':').to_string());
+            }
+            if let Some(caps) = GO_STACK_TEST_FN_RE.captures(line) {
+                let fn_name = caps[1].to_string();
+                if !race_stack_tests.contains(&fn_name) {
+                    race_stack_tests.push(fn_name);
+                }
             }
             if let Some(caps) = GO_STACK_FILE_RE.captures(line) {
                 if let Ok(line_no) = caps[2].parse::<u32>() {
@@ -218,11 +577,6 @@ fn parse_package_block(
                     }
                 }
             }
-            if let Some(ref test_name) = current_test {
-                if let Some(cap) = captures.get_mut(test_name) {
-                    cap.lines.push((*line).to_string());
-                }
-            }
             continue;
         }
 
@@ -230,7 +584,8 @@ fn parse_package_block(
             in_panic = true;
             panic_msg = Some(rest.trim().to_string());
             panic_frames.clear();
-            if let Some(ref test_name) = current_test {
+            panic_owner = current_test.clone();
+            if let Some(ref test_name) = panic_owner {
                 if let Some(cap) = captures.get_mut(test_name) {
                     cap.panic_msg = panic_msg.clone();
                     cap.lines.push((*line).to_string());
@@ -240,32 +595,50 @@ fn parse_package_block(
         }
 
         if in_panic {
-            if line.starts_with("FAIL\t") || line.starts_with("exit status") {
+            if line.starts_with("FAIL\t")
+                || line.starts_with("exit status")
+                || GO_RUN_OR_CONT_RE.is_match(trimmed)
+                || GO_FAIL_TEST_RE.is_match(line)
+            {
                 in_panic = false;
-            } else if let Some(caps) = GO_STACK_FILE_RE.captures(line) {
-                if let Ok(line_no) = caps[2].parse::<u32>() {
-                    let p = normalize_repo_path(&caps[1], worktree_dir);
-                    if is_in_repo_path(&p, worktree_dir) {
-                        panic_frames.push((p, line_no));
+            } else {
+                if let Some(caps) = GO_STACK_FILE_RE.captures(line) {
+                    if let Ok(line_no) = caps[2].parse::<u32>() {
+                        let p = normalize_repo_path(&caps[1], worktree_dir);
+                        if is_in_repo_path(&p, worktree_dir) {
+                            panic_frames.push((p, line_no));
+                        }
                     }
                 }
-            }
-            if let Some(ref test_name) = current_test {
-                if let Some(cap) = captures.get_mut(test_name) {
-                    cap.lines.push((*line).to_string());
+                if let Some(ref test_name) = panic_owner {
+                    if let Some(cap) = captures.get_mut(test_name) {
+                        cap.lines.push((*line).to_string());
+                    }
                 }
+                continue;
             }
-            continue;
         }
 
         if let Some(caps) = GO_FAIL_TEST_RE.captures(line) {
             let test_name = caps[1].to_string();
-            captures.entry(test_name.clone()).or_default();
+            let saw_run = captures
+                .entry(test_name.clone())
+                .or_default()
+                .saw_run_header;
             if !failed_order.contains(&test_name) {
                 failed_order.push(test_name.clone());
             }
-            // Also attach any indented lines directly following `--- FAIL:` if `go test` was non-verbose.
-            current_test = Some(test_name);
+            if saw_run {
+                // Verbose mode (`-v`): test output preceded `--- FAIL:`, so test is now finished.
+                if current_test.as_deref() == Some(test_name.as_str()) {
+                    current_test = None;
+                }
+                post_fail_indent_only = false;
+            } else {
+                // Non-verbose `go test`: indented lines directly follow `--- FAIL:`.
+                current_test = Some(test_name);
+                post_fail_indent_only = true;
+            }
             continue;
         }
 
@@ -297,7 +670,7 @@ fn parse_package_block(
 
     // If a panic aborted the test binary before `--- FAIL:` could print, still emit the test failure.
     if let Some(pmsg) = panic_msg {
-        let test_name = current_test.clone().unwrap_or_else(|| {
+        let test_name = panic_owner.or(current_test).unwrap_or_else(|| {
             raw_pkg
                 .map(|p| format!("panic@{p}"))
                 .unwrap_or_else(|| "go_panic".to_string())
@@ -305,44 +678,10 @@ fn parse_package_block(
         if !failed_order.contains(&test_name) {
             let cap = captures.entry(test_name.clone()).or_default();
             cap.panic_msg = Some(pmsg);
-            cap.stack_frames.extend(panic_frames.clone());
+            cap.stack_frames.extend(panic_frames);
             failed_order.push(test_name);
         } else if let Some(cap) = captures.get_mut(&test_name) {
-            cap.stack_frames.extend(panic_frames.clone());
-        }
-    }
-
-    // If a race detector fired without an enclosing `--- FAIL:` line, emit it directly.
-    if failed_order.is_empty() {
-        if let Some(rsummary) = orphan_race_summary {
-            let mut frames = orphan_race_frames;
-            frames.reverse();
-            let (file_frame, callee_frame) = split_test_and_callee_frames(&frames, worktree_dir);
-            let pkg_arg = rel_pkg
-                .map(format_go_pkg_arg)
-                .unwrap_or_else(|| "./...".to_string());
-            out.push(RawFailure {
-                id_hint: None,
-                tool: "go_test".to_string(),
-                summary: rsummary.clone(),
-                fingerprint_hint: Some(format!(
-                    "go_race:{}:{}",
-                    callee_frame
-                        .as_ref()
-                        .or(file_frame.as_ref())
-                        .map(|(f, l)| format!("{f}:{l}"))
-                        .unwrap_or_default(),
-                    rsummary
-                )),
-                file: file_frame.as_ref().map(|(f, _)| f.clone()),
-                line: file_frame.as_ref().map(|(_, l)| *l),
-                callee_file: callee_frame.as_ref().map(|(f, _)| f.clone()),
-                callee_line: callee_frame.as_ref().map(|(_, l)| *l),
-                rule_doc: Some("go:race".to_string()),
-                rerun_cmd: Some(format!("go test -race {}", shell_quote_if_needed(&pkg_arg))),
-                raw_excerpt: Some(clip_excerpt(&lines.join("\n"), 12, 600)),
-            });
-            return;
+            cap.stack_frames.extend(panic_frames);
         }
     }
 
@@ -435,6 +774,52 @@ fn parse_package_block(
             rerun_cmd: Some(rerun_cmd),
             raw_excerpt: Some(excerpt),
         });
+    }
+
+    // Always emit any unattributed `DATA RACE` blocks (even when other tests also failed)
+    // without misattributing them to an unrelated test.
+    for race in orphan_races {
+        let mut frames = race.frames;
+        frames.reverse();
+        let (file_frame, callee_frame) = split_test_and_callee_frames(&frames, worktree_dir);
+        out.push(RawFailure {
+            id_hint: None,
+            tool: "go_test".to_string(),
+            summary: race.summary.clone(),
+            fingerprint_hint: Some(format!(
+                "go_race:{}:{}",
+                callee_frame
+                    .as_ref()
+                    .or(file_frame.as_ref())
+                    .map(|(f, l)| format!("{f}:{l}"))
+                    .unwrap_or_default(),
+                race.summary
+            )),
+            file: file_frame.as_ref().map(|(f, _)| f.clone()),
+            line: file_frame.as_ref().map(|(_, l)| *l),
+            callee_file: callee_frame.as_ref().map(|(f, _)| f.clone()),
+            callee_line: callee_frame.as_ref().map(|(_, l)| *l),
+            rule_doc: Some("go:race".to_string()),
+            rerun_cmd: Some(format!("go test -race {}", shell_quote_if_needed(&pkg_arg))),
+            raw_excerpt: Some(clip_excerpt(&race.excerpt_lines.join("\n"), 12, 600)),
+        });
+    }
+}
+
+/// Attributes a `WARNING: DATA RACE` block to `current_test` ONLY when `current_test`
+/// is active AND the race stack does not exclusively point to a different `Test...` function
+/// (preventing leaked goroutines from `TestA` from being misattributed to `TestB`).
+fn resolve_race_attribution(
+    current_test: Option<&str>,
+    race_stack_tests: &[String],
+) -> Option<String> {
+    let cur = current_test?;
+    let cur_root = cur.split('/').next().unwrap_or(cur);
+    if race_stack_tests.is_empty() || race_stack_tests.iter().any(|t| t == cur_root) {
+        Some(cur.to_string())
+    } else {
+        // Stack explicitly names a different Test function and NOT `current_test`: leave unattributed.
+        None
     }
 }
 

@@ -80,6 +80,8 @@ func registerIntelMCPTools(server *mcpServer) {
 					"log_path":       {Type: "string", Description: "Path to a failure log file or gate output directory"},
 					"job_name":       {Type: "string", Description: "`aira confine` job name or scope ID"},
 					"include_slices": {Type: "boolean", Description: "Include source slices around failing test and production callee"},
+					"exit_code":      {Type: "integer", Description: "Optional observed subprocess exit code so failed jobs with 0 matched failures report unevaluated"},
+					"terminated_by":  {Type: "string", Description: "Optional confine termination reason (e.g. oom, sigkill, timeout)"},
 					"budget_tokens":  {Type: "integer", Description: "Hard output token budget cap"},
 					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
 				},
@@ -214,6 +216,21 @@ func decodeOptUint32(values map[string]json.RawMessage, name string) (*uint32, e
 	}
 	v := uint32(n)
 	return &v, nil
+}
+
+func decodeOptInt(values map[string]json.RawMessage, name string) (*int, error) {
+	raw, ok := values[name]
+	if !ok {
+		return nil, nil
+	}
+	if string(raw) == "null" {
+		return nil, fmt.Errorf("E_ARGUMENT_INVALID: argument %q cannot be null", name)
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return nil, fmt.Errorf("E_ARGUMENT_INVALID: argument %q must be an integer", name)
+	}
+	return &n, nil
 }
 
 func checkEnumValue(name, val string, allowed []string) error {
@@ -399,7 +416,7 @@ func handleMCPImpact(ctx context.Context, values map[string]json.RawMessage, sco
 	if errResp != nil {
 		return *errResp, nil
 	}
-	return newIntelClient().Impact(ctx, scope, intelclient.ImpactParams{
+	return normalizeIntelImpactResponse(newIntelClient().Impact(ctx, scope, intelclient.ImpactParams{
 		Operation:    op,
 		Targets:      targets,
 		Base:         base,
@@ -407,7 +424,7 @@ func handleMCPImpact(ctx context.Context, values map[string]json.RawMessage, sco
 		Path:         path,
 		Selector:     selector,
 		BudgetTokens: budget,
-	}), nil
+	})), nil
 }
 
 func handleMCPDiagnose(ctx context.Context, values map[string]json.RawMessage, scopeDir string) (intelclient.Response, error) {
@@ -426,6 +443,14 @@ func handleMCPDiagnose(ctx context.Context, values map[string]json.RawMessage, s
 	if err != nil {
 		return intelclient.Response{}, err
 	}
+	exitCode, err := decodeOptInt(values, "exit_code")
+	if err != nil {
+		return intelclient.Response{}, err
+	}
+	terminatedBy, err := decodeOptString(values, "terminated_by")
+	if err != nil {
+		return intelclient.Response{}, err
+	}
 	budget, err := decodeOptUint32(values, "budget_tokens")
 	if err != nil {
 		return intelclient.Response{}, err
@@ -434,10 +459,12 @@ func handleMCPDiagnose(ctx context.Context, values map[string]json.RawMessage, s
 	if errResp != nil {
 		return *errResp, nil
 	}
-	return newIntelClient().Diagnose(ctx, scope, intelclient.DiagnoseParams{
+	return callIntelDiagnose(ctx, scope, diagnoseRPCParams{
 		LogPath:       logPath,
 		JobName:       jobName,
 		IncludeSlices: includeSlices,
+		ExitCode:      exitCode,
+		TerminatedBy:  terminatedBy,
 		BudgetTokens:  budget,
 	}), nil
 }

@@ -1318,3 +1318,489 @@ fn cli_job_resolver_passing_log_ansi_and_path_traversal_guard() {
     );
     assert_eq!(go_build_resp.result.clusters[0].line, Some(14));
 }
+
+#[test]
+fn v3_rust_195_panic_thread_id_cargo_and_generic_regression() {
+    let wt = TempWorktree::new("rust-195");
+    wt.write(
+        "src/engine.rs",
+        &numbered_lines("// engine", 30, 19, "    panic!(\"index out of bounds\");"),
+    );
+    wt.write(
+        "tests/engine_test.rs",
+        &numbered_lines("// test", 25, 11, "    run_engine(0);"),
+    );
+
+    // 1. Cargo test with Rust 1.95.0 `(12345)` thread ID format
+    let cargo_195 = wt.write(
+        "cargo_195.log",
+        r#"running 1 test
+test engine::test_bounds ... FAILED
+
+failures:
+
+---- engine::test_bounds stdout ----
+thread 'engine::test_bounds' (48291) panicked at src/engine.rs:19:5:
+index out of bounds: the len is 0 but the index is 1
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/1.95.0/library/std/src/panicking.rs:695:5
+   1: demo::engine::run_engine
+             at ./src/engine.rs:19:5
+   2: engine_test::engine::test_bounds
+             at ./tests/engine_test.rs:11:5
+
+failures:
+    engine::test_bounds
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored
+"#,
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(cargo_195.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("cargo 1.95 panic");
+    assert_eq!(resp.result.tool.as_deref(), Some("cargo"));
+    assert_eq!(
+        resp.result.total_failures, 1,
+        "generic parser must not duplicate cargo panic"
+    );
+    let c = &resp.result.clusters[0];
+    assert!(c.summary.contains("index out of bounds"));
+    assert_eq!(c.file.as_deref(), Some("tests/engine_test.rs"));
+    assert_eq!(c.line, Some(11));
+    assert_eq!(c.callee_file.as_deref(), Some("src/engine.rs"));
+    assert_eq!(c.callee_line, Some(19));
+
+    // 2. Standalone binary crash with Rust 1.95.0 `(1)` thread ID (generic fallback)
+    let raw_195 = wt.write(
+        "raw_rust_195.log",
+        "thread 'main' (1) panicked at src/engine.rs:19:5:\nindex out of bounds\nnote: run with `RUST_BACKTRACE=1`\n",
+    );
+    let gen_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(raw_195.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("generic rust 1.95 panic");
+    assert_eq!(gen_resp.result.tool.as_deref(), Some("rust-traceback"));
+    assert_eq!(gen_resp.result.total_failures, 1);
+    assert_eq!(
+        gen_resp.result.clusters[0].file.as_deref(),
+        Some("src/engine.rs")
+    );
+    assert_eq!(gen_resp.result.clusters[0].line, Some(19));
+    assert!(gen_resp.result.clusters[0]
+        .summary
+        .contains("index out of bounds"));
+}
+
+#[test]
+fn v3_go_cont_json_standalone_build_vet_and_unattributed_race() {
+    let wt = TempWorktree::new("go-v3");
+    let wt_str = wt.path().to_string_lossy();
+    wt.write("go.mod", "module github.com/acme/demo\n\ngo 1.24\n");
+    wt.write(
+        "internal/q/q_test.go",
+        &numbered_lines("// q test", 40, 27, "\tt.Fatalf(\"parallel mismatch\")"),
+    );
+    wt.write(
+        "internal/q/q.go",
+        &numbered_lines("// q prod", 40, 15, "\tq.count++"),
+    );
+
+    // 1. Parallel `=== PAUSE` / `=== CONT` + unattributed background `WARNING: DATA RACE`
+    //    must attribute line 27 to TestParallelB (never TestOther!) AND keep the orphan race!
+    let cont_log = wt.write(
+        "go_cont_race.log",
+        &format!(
+            r#"=== RUN   TestParallelB
+=== PAUSE TestParallelB
+=== RUN   TestOther
+--- PASS: TestOther (0.00s)
+=== CONT  TestParallelB
+    q_test.go:27: parallel mismatch
+--- FAIL: TestParallelB (0.01s)
+==================
+WARNING: DATA RACE
+Write at 0x00c0000140a0 by goroutine 19:
+  github.com/acme/demo/internal/q.(*Queue).Push()
+      {wt_str}/internal/q/q.go:15 +0x38
+Previous write at 0x00c0000140a0 by goroutine 20:
+  github.com/acme/demo/internal/q.(*Queue).Push()
+      {wt_str}/internal/q/q.go:15 +0x38
+==================
+FAIL
+FAIL	github.com/acme/demo/internal/q	0.025s
+"#
+        ),
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(cont_log.to_string_lossy().into_owned()),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("go cont + orphan race");
+    assert_eq!(resp.result.tool.as_deref(), Some("go_test"));
+    assert_eq!(resp.result.total_failures, 2);
+    assert!(
+        !resp
+            .result
+            .clusters
+            .iter()
+            .any(|c| c.summary.contains("TestOther")),
+        "passing test before === CONT must never be blamed"
+    );
+    let b_cluster = resp
+        .result
+        .clusters
+        .iter()
+        .find(|c| c.summary.contains("TestParallelB"))
+        .expect("TestParallelB cluster");
+    assert_eq!(b_cluster.file.as_deref(), Some("internal/q/q_test.go"));
+    assert_eq!(b_cluster.line, Some(27));
+    assert!(
+        !b_cluster.summary.contains("DATA RACE"),
+        "post-finish orphan race must not overwrite TestParallelB assertion"
+    );
+    let race_cluster = resp
+        .result
+        .clusters
+        .iter()
+        .find(|c| c.summary.contains("WARNING: DATA RACE"))
+        .expect("orphan race cluster");
+    assert_eq!(race_cluster.file.as_deref(), Some("internal/q/q.go"));
+    assert_eq!(race_cluster.line, Some(15));
+    assert_eq!(race_cluster.rule_doc.as_deref(), Some("go:race"));
+
+    // 2. Interleaved parallel `go test -json`
+    let json_log = wt.write(
+        "go_json.log",
+        r#"{"Time":"2026-12-25T00:00:00Z","Action":"run","Package":"github.com/acme/demo/internal/q","Test":"TestPass"}
+{"Time":"2026-12-25T00:00:00Z","Action":"run","Package":"github.com/acme/demo/internal/q","Test":"TestBroken"}
+{"Time":"2026-12-25T00:00:00Z","Action":"output","Package":"github.com/acme/demo/internal/q","Test":"TestPass","Output":"    q_test.go:5: harmless log\n"}
+{"Time":"2026-12-25T00:00:00Z","Action":"output","Package":"github.com/acme/demo/internal/q","Test":"TestBroken","Output":"    q_test.go:27: json assertion boom\n"}
+{"Time":"2026-12-25T00:00:00Z","Action":"pass","Package":"github.com/acme/demo/internal/q","Test":"TestPass","Elapsed":0.01}
+{"Time":"2026-12-25T00:00:00Z","Action":"fail","Package":"github.com/acme/demo/internal/q","Test":"TestBroken","Elapsed":0.01}
+{"Time":"2026-12-25T00:00:00Z","Action":"fail","Package":"github.com/acme/demo/internal/q","Elapsed":0.02}
+"#,
+    );
+    let json_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(json_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("go test -json");
+    assert_eq!(json_resp.result.total_failures, 1);
+    assert!(json_resp.result.clusters[0]
+        .summary
+        .contains("FAIL TestBroken: json assertion boom"));
+    assert_eq!(json_resp.result.clusters[0].line, Some(27));
+
+    // 3. Standalone `go build` & `go vet` without `FAIL\t` runner lines
+    let standalone_build = wt.write(
+        "standalone_build.log",
+        "# github.com/acme/demo/internal/q\ninternal/q/q.go:15:4: undefined: badIdent\n",
+    );
+    let sb_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(standalone_build.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("standalone go build");
+    assert_eq!(sb_resp.result.total_failures, 1);
+    assert_eq!(
+        sb_resp.result.clusters[0].file.as_deref(),
+        Some("internal/q/q.go")
+    );
+    assert_eq!(sb_resp.result.clusters[0].line, Some(15));
+    assert_eq!(
+        sb_resp.result.clusters[0].rerun_cmd.as_deref(),
+        Some("go build ./internal/q")
+    );
+
+    let standalone_vet = wt.write(
+        "standalone_vet.log",
+        "# [github.com/acme/demo/internal/q]\nvet: internal/q/q.go:15:4: unreachable code\ninternal/q/q.go:15:4: printf format %d has arg of wrong type\n",
+    );
+    let sv_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(standalone_vet.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("standalone go vet");
+    assert_eq!(sv_resp.result.total_failures, 1);
+    assert_eq!(
+        sv_resp.result.clusters[0].rule_doc.as_deref(),
+        Some("go:vet")
+    );
+    assert_eq!(
+        sv_resp.result.clusters[0].rerun_cmd.as_deref(),
+        Some("go vet ./internal/q")
+    );
+}
+
+#[test]
+fn v3_pyright_warnings_excluded_and_all_matchers_plus_plugins_merge() {
+    let wt = TempWorktree::new("merge-matchers");
+    let wt_str = wt.path().to_string_lossy();
+    wt.write(
+        "src/app.py",
+        &numbered_lines("# app", 30, 14, "    raise RuntimeError('crash')"),
+    );
+
+    // 1. Pyright warnings do NOT count as failures AND never hide a real Python traceback!
+    let mixed_log = wt.write(
+        "mixed.log",
+        &format!(
+            "{wt_str}/src/app.py:4:1 - warning: Import \"typing\" is not accessed (reportUnusedImport)\n0 errors, 1 warning, 0 informations\nTraceback (most recent call last):\n  File \"{wt_str}/src/app.py\", line 14, in main\n    raise RuntimeError('crash')\nRuntimeError: crash\n"
+        ),
+    );
+    // Also configure a plugin returning `handled: true` with 0 failures — must NOT hide the traceback!
+    let cfg = IntelConfig {
+        plugins: PluginsConfig {
+            log_parsers: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                r#"cat >/dev/null; printf '{"handled":true,"tool":"empty-plugin","failures":[]}'"#
+                    .to_string(),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &cfg,
+        DiagnoseParams {
+            log_path: Some(mixed_log.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("pyright warning + empty plugin + traceback");
+    assert_eq!(resp.result.tool.as_deref(), Some("python-traceback"));
+    assert_eq!(resp.result.total_failures, 1);
+    assert!(resp.result.clusters[0]
+        .summary
+        .contains("RuntimeError: crash"));
+    assert_eq!(resp.result.clusters[0].line, Some(14));
+}
+
+#[test]
+fn v3_terminated_by_primary_cluster_and_unevaluated_tail_on_unparsed_failure() {
+    use intel_proto::ResponseStatus;
+
+    let wt = TempWorktree::new("honesty");
+    let log = wt.write(
+        "oom_and_tail.log",
+        &(1..=40)
+            .map(|i| format!("step {i:02}: custom C++ build line"))
+            .chain(std::iter::once(
+                "confine: mode=real slice=aira.slice peak-rss=2048M cpu=4.1s+0.5s".to_string(),
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+
+    // 1. Non-normal `terminated_by` ("oom") emits `killed: oom` as FIRST cluster!
+    let oom_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            exit_code: Some(137),
+            terminated_by: Some("oom".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("oom diagnose");
+    assert_eq!(oom_resp.status, ResponseStatus::Ok);
+    assert!(oom_resp.result.total_failures >= 1);
+    assert!(oom_resp.result.clusters[0]
+        .summary
+        .starts_with("killed: oom"));
+
+    // 2. Non-zero exit_code (2) with normal termination and 0 matched clusters ->
+    //    MUST return `ResponseStatus::Unevaluated` + last 30 non-trailer lines (NEVER fake ok!).
+    let uneval_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(log.to_string_lossy().into_owned()),
+            exit_code: Some(2),
+            terminated_by: Some("normal".to_string()),
+            budget_tokens: Some(1200),
+            ..Default::default()
+        },
+    )
+    .expect("unparsed non-zero diagnose");
+    assert_eq!(uneval_resp.status, ResponseStatus::Unevaluated);
+    assert_eq!(
+        uneval_resp.code.as_deref(),
+        Some(codes::U_INTEL_UNEVALUATED)
+    );
+    assert_eq!(uneval_resp.result.total_failures, 0);
+    assert!(uneval_resp.result.clusters.is_empty());
+    let joined_warnings = uneval_resp.result.warnings.join("\n");
+    assert!(joined_warnings.contains(codes::U_INTEL_UNEVALUATED));
+    assert!(
+        joined_warnings.contains("step 40:") && joined_warnings.contains("step 11:"),
+        "expected last 30 non-trailer lines in warnings: {joined_warnings}"
+    );
+    assert!(
+        !joined_warnings.contains("step 10:") && !joined_warnings.contains("peak-rss="),
+        "must cap at 30 lines and exclude confine trailer: {joined_warnings}"
+    );
+}
+
+#[test]
+fn v3_security_secret_file_deny_symlink_escape_and_expanded_redaction() {
+    use std::os::unix::fs::symlink;
+
+    let wt = TempWorktree::new("sec-log");
+    let outside = TempWorktree::new("sec-outside");
+    let outside_secret = outside.write("outside.txt", "TOP_SECRET_OUTSIDE_CONTENT\n");
+
+    wt.write(
+        ".env",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+    );
+    wt.write(".env.production", "DB_PASS=supersecret12345\n");
+    wt.write(
+        "certs/server.pem",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n",
+    );
+    wt.write("certs/tls.key", "PRIVATE_KEY_MATERIAL\n");
+    wt.write("keys/id_rsa", "SSH_RSA_KEY\n");
+    wt.write("keys/id_ed25519_deploy", "SSH_ED25519_KEY\n");
+    symlink(&outside_secret, wt.path().join("escaped_link.py")).expect("create escaping symlink");
+
+    // 1. Direct `log_path` pointing to `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `..`, or escaping symlink MUST be rejected!
+    for forbidden in [
+        ".env",
+        ".env.production",
+        "certs/server.pem",
+        "certs/tls.key",
+        "keys/id_rsa",
+        "keys/id_ed25519_deploy",
+        "escaped_link.py",
+        "../sec-outside/outside.txt",
+    ] {
+        let err = handle_diagnose(
+            &StubStore,
+            &wt.scope(),
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(forbidden.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            codes::E_ARGUMENT_INVALID,
+            "expected E_ARGUMENT_INVALID for {forbidden}, got {err:?}"
+        );
+    }
+
+    // 2. Stack trace referencing `.env` or an escaping symlink must NEVER attach a source slice!
+    let trick_log = wt.write(
+        "trick.log",
+        ".env:1:1: E501 bad\nescaped_link.py:1:1: E501 escape\n",
+    );
+    let trick_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(trick_log.to_string_lossy().into_owned()),
+            include_slices: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("trick log");
+    for c in &trick_resp.result.clusters {
+        assert!(c.test_slice.is_none() && c.callee_slice.is_none());
+    }
+    let trick_json = serde_json::to_string(&trick_resp).unwrap();
+    assert!(!trick_json.contains("TOP_SECRET_OUTSIDE_CONTENT"));
+    assert!(!trick_json.contains("wJalrXUtnFEMI"));
+
+    // 3. Expanded secret redaction catches AWS_SECRET_ACCESS_KEY, AKIA, ghp_, github_pat_, sk-, Bearer, and PEM headers!
+    wt.write(
+        "src/leak.py",
+        "\
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+aws_id = 'AKIA1234567890ABCDEF'
+gh1 = 'ghp_1234567890abcdefghij'
+gh2 = 'github_pat_11ABCDEFG0123456789abcdef'
+oa = 'sk-proj-abcdef1234567890abcdef'
+hdr = 'Bearer shortBearerTok123'
+pem = '''-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
+",
+    );
+    let leak_log = wt.write(
+        "leak.log",
+        "src/leak.py:2:1: E501 leak AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY Bearer shortBearerTok123\n",
+    );
+    let leak_resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some(leak_log.to_string_lossy().into_owned()),
+            include_slices: Some(true),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("leak redaction");
+    let raw_out = serde_json::to_string(&leak_resp).unwrap();
+    for secret_sub in [
+        "wJalrXUtnFEMI",
+        "AKIA1234567890ABCDEF",
+        "ghp_1234567890abcdefghij",
+        "github_pat_11ABCDEFG",
+        "sk-proj-abcdef1234567890abcdef",
+        "shortBearerTok123",
+        "BEGIN OPENSSH PRIVATE KEY",
+        "b3BlbnNzaC1rZXktdjE",
+    ] {
+        assert!(
+            !raw_out.contains(secret_sub),
+            "unredacted secret {secret_sub:?} leaked in diagnose output: {raw_out}"
+        );
+    }
+}

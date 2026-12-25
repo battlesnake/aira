@@ -131,7 +131,7 @@ func runConfineWaitCommand(ctx context.Context, options map[string]string, rende
 		return codes.ExitForCode(runner.CodeConfineOutcomeUnknown)
 	}
 
-	if options["diagnose"] == "true" && result.ExitCode != nil && *result.ExitCode != 0 {
+	if options["diagnose"] == "true" && shouldDiagnoseConfineWait(result) {
 		result.Diagnosis = runConfineWaitDiagnose(ctx, result)
 	}
 
@@ -145,11 +145,7 @@ func runConfineWaitCommand(ctx context.Context, options map[string]string, rende
 	} else {
 		_, _ = fmt.Fprintln(stdout, runner.FormatConfineWaitResult(result))
 		if diag, ok := result.Diagnosis.(intelclient.Response); ok {
-			if diag.Status == intelclient.StatusUnevaluated {
-				_, _ = fmt.Fprintf(stdout, "confine: diagnose=unevaluated code=%s (%s)\n", diag.Code, diag.Message)
-			} else {
-				_, _ = fmt.Fprintf(stdout, "confine: diagnose=%s elapsed=%dms\n", diag.Status, diag.ElapsedMS)
-			}
+			_, _ = fmt.Fprint(stdout, formatConfineWaitDiagnosis(diag))
 		}
 	}
 
@@ -183,19 +179,125 @@ func decodeConfineWaitResult(resp core.Response) (runner.ConfineWaitResult, bool
 	return runner.ConfineWaitResult{}, false
 }
 
+func shouldDiagnoseConfineWait(result runner.ConfineWaitResult) bool {
+	if result.ExitCode != nil && *result.ExitCode != 0 {
+		return true
+	}
+	term := strings.TrimSpace(strings.ToLower(result.TerminatedBy))
+	return term != "" && term != "normal" && term != "never-ran"
+}
+
 func runConfineWaitDiagnose(ctx context.Context, result runner.ConfineWaitResult) intelclient.Response {
 	jobName := result.Name
 	if jobName == "" {
 		jobName = result.ScopeID
+	}
+	// Do NOT pass a single log_path when job_name is available; Rust's job
+	// resolver reads BOTH stdout and stderr streams from the confine record.
+	logPath := ""
+	if jobName == "" {
+		logPath = result.LogPath
 	}
 	scope, err := intelclient.ResolveRepoScope(ctx, "", result.LogPath)
 	if err != nil {
 		scope = intelclient.RepoScope{}
 	}
 	includeSlices := true
-	return newIntelClient().Diagnose(ctx, scope, intelclient.DiagnoseParams{
+	return callIntelDiagnose(ctx, scope, diagnoseRPCParams{
 		JobName:       jobName,
-		LogPath:       result.LogPath,
+		LogPath:       logPath,
 		IncludeSlices: &includeSlices,
+		ExitCode:      result.ExitCode,
+		TerminatedBy:  result.TerminatedBy,
 	})
+}
+
+type diagnoseClusterView struct {
+	ID         string `json:"id"`
+	Count      int    `json:"count"`
+	Summary    string `json:"summary"`
+	File       string `json:"file"`
+	Line       uint32 `json:"line"`
+	CalleeFile string `json:"callee_file"`
+	CalleeLine uint32 `json:"callee_line"`
+	RerunCmd   string `json:"rerun_cmd"`
+	RawExcerpt string `json:"raw_excerpt"`
+}
+
+type diagnoseDataView struct {
+	Source        string                `json:"source"`
+	Tool          string                `json:"tool"`
+	TotalFailures int                   `json:"total_failures"`
+	Clusters      []diagnoseClusterView `json:"clusters"`
+	Warnings      []string              `json:"warnings"`
+}
+
+func formatConfineWaitDiagnosis(diag intelclient.Response) string {
+	var out strings.Builder
+	var parsed diagnoseDataView
+	hasStructured := len(diag.Data) > 0 && json.Unmarshal(diag.Data, &parsed) == nil &&
+		(parsed.Source != "" || len(parsed.Clusters) > 0 || len(parsed.Warnings) > 0)
+
+	if diag.Status == intelclient.StatusUnevaluated {
+		fmt.Fprintf(&out, "confine: diagnose=unevaluated code=%s (%s)\n", diag.Code, diag.Message)
+	} else if hasStructured {
+		fmt.Fprintf(&out, "confine: diagnose=%s", diag.Status)
+		if parsed.Tool != "" {
+			fmt.Fprintf(&out, " tool=%s", parsed.Tool)
+		}
+		fmt.Fprintf(&out, " failures=%d clusters=%d elapsed=%dms\n", parsed.TotalFailures, len(parsed.Clusters), diag.ElapsedMS)
+	} else {
+		fmt.Fprintf(&out, "confine: diagnose=%s elapsed=%dms\n", diag.Status, diag.ElapsedMS)
+	}
+
+	if !hasStructured {
+		return out.String()
+	}
+
+	for idx, c := range parsed.Clusters {
+		id := c.ID
+		if id == "" {
+			id = fmt.Sprintf("c%d", idx+1)
+		}
+		countTag := ""
+		if c.Count > 1 {
+			countTag = fmt.Sprintf(" (x%d)", c.Count)
+		}
+		var locParts []string
+		if c.File != "" {
+			if c.Line > 0 {
+				locParts = append(locParts, fmt.Sprintf("%s:%d", c.File, c.Line))
+			} else {
+				locParts = append(locParts, c.File)
+			}
+		}
+		if c.CalleeFile != "" {
+			if c.CalleeLine > 0 {
+				locParts = append(locParts, fmt.Sprintf("%s:%d", c.CalleeFile, c.CalleeLine))
+			} else {
+				locParts = append(locParts, c.CalleeFile)
+			}
+		}
+		locTag := ""
+		if len(locParts) > 0 {
+			locTag = " [" + strings.Join(locParts, " -> ") + "]"
+		}
+		fmt.Fprintf(&out, "confine:   [%s]%s %s%s\n", id, countTag, c.Summary, locTag)
+		if c.RerunCmd != "" {
+			fmt.Fprintf(&out, "confine:     rerun: %s\n", c.RerunCmd)
+		}
+	}
+
+	for _, w := range parsed.Warnings {
+		lines := strings.Split(strings.TrimRight(w, "\n"), "\n")
+		for i, line := range lines {
+			if i == 0 {
+				fmt.Fprintf(&out, "confine:   warning: %s\n", line)
+			} else {
+				fmt.Fprintf(&out, "confine:     %s\n", line)
+			}
+		}
+	}
+
+	return out.String()
 }

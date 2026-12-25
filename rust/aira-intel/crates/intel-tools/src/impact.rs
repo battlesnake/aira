@@ -6,13 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use intel_proto::{
-    edge_kind, estimate_tokens, redact_secrets_str, CitationDiff, ConflictHunk, DiagnosticFinding,
-    DiffDiagnosticsReport, ImpactNode, ImpactOperation, ImpactParams, ImpactPluginInput,
-    ImpactResult, IndexState, IntelConfig, PrSnapshotReport, PreflightReport,
+    codes, edge_kind, estimate_tokens, CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk,
+    DiagnosticFinding, DiffDiagnosticsReport, ImpactNode, ImpactOperation, ImpactParams,
+    ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport, PreflightReport,
     StructuredQueryResult, TokenBudget,
 };
 use intel_store::{IndexStore, WorktreeScope};
@@ -20,10 +20,13 @@ use serde_json::Value;
 
 use crate::plugin_runner::PluginRunner;
 use crate::util::{
-    classify_unit, extract_citation_id_sets, fnv1a_hash_hex, git_ahead_behind, git_blob_sha,
-    git_changed_files, git_current_branch, git_dirty_files, git_resolve_base, git_show_file,
-    git_unmerged_files, is_doc_path, is_git_worktree, is_test_path, load_aira_config,
-    normalize_rel_path, require_complete_index, resolve_worktree_path, run_command_with_timeout,
+    classify_unit, extract_citation_id_sets, find_aira_on_path, fnv1a_hash_hex, git_ahead_behind,
+    git_blob_sha, git_changed_files, git_current_branch, git_dirty_files, git_resolve_base,
+    git_show_file, git_unmerged_files, is_denied_secret_path, is_doc_path, is_git_worktree,
+    is_test_path, load_aira_config, normalize_rel_path, redact_tool_secrets_str,
+    require_complete_index, resolve_worktree_path, run_command_with_timeout,
+    run_command_with_timeout_and_confine, strip_confine_stderr_lines,
+    wrap_checker_argv_with_confine,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -34,6 +37,7 @@ const GH_TIMEOUT_MS: u64 = 2_000;
 const CONFLICT_CONTEXT_LINES: usize = 2;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+static CONFINE_RUNTIME_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// Thread-safe cache of merge-base checker findings keyed by `(checker_name, argv_hash, base_blob_sha)`.
 #[derive(Debug, Default)]
@@ -163,39 +167,95 @@ fn handle_preflight(
     let index_state = require_complete_index(store, scope)?;
 
     let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref());
-    let changed_paths: Vec<String> = match params.targets {
-        Some(ref t) if !t.is_empty() => t
-            .iter()
-            .map(|p| normalize_rel_path(worktree_dir, p))
-            .filter(|p| !p.is_empty())
-            .collect(),
-        _ => git_changed_files(worktree_dir, base_sha.as_deref()),
-    };
+
+    let mut seeds: VecDeque<(String, u8)> = VecDeque::new();
+    let mut visited_keys: HashSet<String> = HashSet::new();
+    let mut unresolved_targets: Vec<String> = Vec::new();
+    let mut changed_paths: Vec<String> = Vec::new();
+
+    match params.targets {
+        Some(ref requested) if !requested.is_empty() => {
+            let mut seen_files: BTreeSet<String> = BTreeSet::new();
+            let mut resolved_count = 0usize;
+
+            for raw_target in requested {
+                let trimmed = raw_target.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_denied_secret_path(Path::new(trimmed)) {
+                    return Err(ToolError::InvalidArgument(format!(
+                        "refusing to inspect sensitive secret/key file `{trimmed}`"
+                    )));
+                }
+                let file_part_opt = trimmed.split_once("::").map(|(f, _)| f);
+                let path_check = file_part_opt.unwrap_or(trimmed);
+                if path_check.starts_with('/') || path_check.contains("..") {
+                    let _ = resolve_worktree_path(worktree_dir, path_check)?;
+                }
+
+                if let Some(resolved_target) = resolve_preflight_target(
+                    store,
+                    scope,
+                    worktree_dir,
+                    trimmed,
+                    base_sha.as_deref(),
+                )? {
+                    resolved_count += 1;
+                    for f in resolved_target.files {
+                        if seen_files.insert(f.clone()) {
+                            changed_paths.push(f);
+                        }
+                    }
+                    for k in resolved_target.seed_keys {
+                        if visited_keys.insert(k.clone()) {
+                            seeds.push_back((k, 0));
+                        }
+                    }
+                } else {
+                    unresolved_targets.push(trimmed.to_string());
+                }
+            }
+
+            if resolved_count == 0 {
+                return Err(ToolError::NotFound(format!(
+                    "none of the requested preflight targets resolved in worktree or index: {}",
+                    unresolved_targets.join(", ")
+                )));
+            }
+        }
+        _ => {
+            changed_paths = git_changed_files(worktree_dir, base_sha.as_deref())
+                .into_iter()
+                .filter(|p| !is_denied_secret_path(Path::new(p)))
+                .collect();
+            for target in &changed_paths {
+                if visited_keys.insert(target.clone()) {
+                    seeds.push_back((target.clone(), 0));
+                }
+                for sym in store.symbols_in_file(scope, target)? {
+                    if visited_keys.insert(sym.id.clone()) {
+                        seeds.push_back((sym.id, 0));
+                    }
+                    if visited_keys.insert(sym.qualified_name.clone()) {
+                        seeds.push_back((sym.qualified_name, 0));
+                    }
+                }
+            }
+        }
+    }
 
     let mut report = PreflightReport {
         changed_paths: changed_paths.clone(),
+        unresolved_targets: unresolved_targets.clone(),
         docs_only: !changed_paths.is_empty() && changed_paths.iter().all(|p| is_doc_path(p)),
         ..PreflightReport::default()
     };
-
-    // Multi-hop BFS blast radius over `IndexStore` edges.
-    let mut seeds: VecDeque<(String, u8)> = VecDeque::new();
-    let mut visited_keys: HashSet<String> = HashSet::new();
-    let mut seed_files: HashSet<String> = HashSet::new();
-
-    for target in &changed_paths {
-        seed_files.insert(target.clone());
-        if visited_keys.insert(target.clone()) {
-            seeds.push_back((target.clone(), 0));
-        }
-        for sym in store.symbols_in_file(scope, target)? {
-            if visited_keys.insert(sym.id.clone()) {
-                seeds.push_back((sym.id.clone(), 0));
-            }
-            if visited_keys.insert(sym.qualified_name.clone()) {
-                seeds.push_back((sym.qualified_name.clone(), 0));
-            }
-        }
+    if !unresolved_targets.is_empty() {
+        report.warnings.push(format!(
+            "unresolved preflight target(s): {}",
+            unresolved_targets.join(", ")
+        ));
     }
 
     let mut best_nodes: BTreeMap<(String, String), ImpactNode> = BTreeMap::new();
@@ -334,8 +394,8 @@ fn handle_preflight(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: ImpactResult {
+    Ok(ToolOutcome::ok(
+        ImpactResult {
             operation: ImpactOperation::Preflight,
             preflight: Some(report),
             diagnostics: None,
@@ -344,7 +404,153 @@ fn handle_preflight(
         },
         truncated,
         index_state,
-    })
+    ))
+}
+
+fn preflight_looks_like_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("::") {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        ".py",
+        ".pyi",
+        ".rs",
+        ".go",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".md",
+        ".markdown",
+        ".toml",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".sh",
+        ".txt",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+struct ResolvedPreflightTarget {
+    files: Vec<String>,
+    seed_keys: Vec<String>,
+}
+
+/// Resolves one `preflight` target string against worktree files and indexed symbols,
+/// returning `Ok(Some(ResolvedPreflightTarget))` when matched or `Ok(None)` when unresolved.
+fn resolve_preflight_target(
+    store: &dyn IndexStore,
+    scope: &WorktreeScope,
+    worktree_dir: &Path,
+    raw_target: &str,
+    base_sha: Option<&str>,
+) -> Result<Option<ResolvedPreflightTarget>, ToolError> {
+    // 1. `file::symbol` syntax
+    if let Some((file_part, sym_part)) = raw_target.split_once("::") {
+        if preflight_looks_like_file_path(file_part) {
+            let _ = resolve_worktree_path(worktree_dir, file_part)?;
+        }
+        let file_norm = normalize_rel_path(worktree_dir, file_part);
+        let file_syms = store.symbols_in_file(scope, &file_norm)?;
+        let matching: Vec<_> = file_syms
+            .into_iter()
+            .filter(|s| {
+                s.name == sym_part
+                    || s.qualified_name == raw_target
+                    || s.qualified_name.ends_with(sym_part)
+            })
+            .collect();
+        if !matching.is_empty() {
+            let mut seed_keys = Vec::new();
+            for s in matching {
+                seed_keys.push(s.id);
+                seed_keys.push(s.qualified_name);
+            }
+            return Ok(Some(ResolvedPreflightTarget {
+                files: vec![file_norm],
+                seed_keys,
+            }));
+        }
+        if preflight_looks_like_file_path(file_part) {
+            return Ok(None);
+        }
+    }
+
+    // 2. File path in store, on worktree disk, or deleted vs `base_sha`
+    let norm = normalize_rel_path(worktree_dir, raw_target);
+    let on_disk = if preflight_looks_like_file_path(raw_target)
+        || worktree_dir.join(&norm).symlink_metadata().is_ok()
+    {
+        let resolved = resolve_worktree_path(worktree_dir, raw_target)?;
+        resolved.is_file()
+    } else {
+        false
+    };
+
+    let file_syms = store.symbols_in_file(scope, &norm)?;
+    let in_store = !file_syms.is_empty()
+        || !store.doc_sections(scope, &norm)?.is_empty()
+        || !store.edges_to(scope, &norm)?.is_empty()
+        || !store.edges_from(scope, &norm)?.is_empty();
+    let in_base = base_sha
+        .and_then(|sha| git_blob_sha(worktree_dir, sha, &norm))
+        .is_some();
+
+    if on_disk || in_store || in_base {
+        let mut seed_keys = vec![norm.clone()];
+        for sym in file_syms {
+            seed_keys.push(sym.id);
+            seed_keys.push(sym.qualified_name);
+        }
+        return Ok(Some(ResolvedPreflightTarget {
+            files: vec![norm],
+            seed_keys,
+        }));
+    }
+
+    if preflight_looks_like_file_path(raw_target) {
+        return Ok(None);
+    }
+
+    // 3. Symbol name / qualified_name in store
+    let found = store.find_symbols(scope, raw_target, 32)?;
+    if !found.is_empty() {
+        let exact: Vec<_> = found
+            .iter()
+            .filter(|s| {
+                s.id == raw_target || s.qualified_name == raw_target || s.name == raw_target
+            })
+            .cloned()
+            .collect();
+        let chosen = if !exact.is_empty() { exact } else { found };
+        let mut files = Vec::new();
+        let mut seed_keys = Vec::new();
+        for s in chosen {
+            if !files.contains(&s.file) {
+                files.push(s.file);
+            }
+            seed_keys.push(s.id);
+            seed_keys.push(s.qualified_name);
+        }
+        return Ok(Some(ResolvedPreflightTarget { files, seed_keys }));
+    }
+
+    Ok(None)
 }
 
 fn classify_impact_relation(edge: &intel_proto::EdgeRecord) -> &'static str {
@@ -497,12 +703,18 @@ fn handle_diff_diagnostics(
         _ => git_changed_files(worktree_dir, base_sha.as_deref()),
     };
 
-    // Only keep files that actually exist in the current worktree for head checking.
-    let existing_targets: Vec<String> = target_files
-        .iter()
-        .filter(|rel| worktree_dir.join(rel).is_file())
-        .cloned()
-        .collect();
+    // Only keep safe files inside the current worktree for head checking.
+    let mut existing_targets: Vec<String> = Vec::new();
+    for rel in &target_files {
+        if is_denied_secret_path(Path::new(rel)) {
+            continue;
+        }
+        if let Ok(full) = resolve_worktree_path(worktree_dir, rel) {
+            if full.is_file() {
+                existing_targets.push(rel.clone());
+            }
+        }
+    }
 
     let mut report = DiffDiagnosticsReport {
         base_sha: base_sha.clone(),
@@ -535,50 +747,57 @@ fn handle_diff_diagnostics(
         }
     };
 
+    // Honest unevaluated when 0 checkers are configured in `.aira/config`.
     if selected_checkers.is_empty() {
-        report
-            .warnings
-            .push("no checkers configured in `.aira/config` `intel.checkers`".to_string());
-        return Ok(ToolOutcome {
-            data: ImpactResult {
-                operation: ImpactOperation::DiffDiagnostics,
-                preflight: None,
-                diagnostics: Some(report),
-                pr_snapshot: None,
-                structured: None,
-            },
-            truncated: false,
+        return Err(ToolError::Unevaluated {
+            code: codes::U_INTEL_UNEVALUATED,
+            message: "no checkers configured in `.aira/config` `intel.checkers`".to_string(),
             index_state,
         });
     }
 
     if existing_targets.is_empty() {
-        return Ok(ToolOutcome {
-            data: ImpactResult {
+        for (checker_name, _) in selected_checkers {
+            report.checkers.push(CheckerOutcome {
+                name: checker_name,
+                outcome: CheckerStatus::Skipped,
+                detail: Some("no changed target files present in worktree".to_string()),
+            });
+        }
+        return Ok(ToolOutcome::ok(
+            ImpactResult {
                 operation: ImpactOperation::DiffDiagnostics,
                 preflight: None,
                 diagnostics: Some(report),
                 pr_snapshot: None,
                 structured: None,
             },
-            truncated: false,
+            false,
             index_state,
-        });
+        ));
     }
 
     let mut all_new_findings: Vec<DiagnosticFinding> = Vec::new();
+    let mut failure_details: Vec<String> = Vec::new();
+    let mut any_timed_out = false;
+    let mut any_base_degraded = false;
 
     for (checker_name, checker_argv) in selected_checkers {
         let checker_targets =
             filter_targets_for_checker(&checker_name, &checker_argv, &existing_targets);
         if checker_targets.is_empty() {
+            report.checkers.push(CheckerOutcome {
+                name: checker_name,
+                outcome: CheckerStatus::Skipped,
+                detail: Some("no matching language target files changed".to_string()),
+            });
             continue;
         }
-        report.checkers_run.push(checker_name.clone());
+
         let argv_refs: Vec<&str> = checker_argv.iter().map(String::as_str).collect();
         let argv_hash = fnv1a_hash_hex(&argv_refs);
 
-        // 1. Run checker on live worktree files.
+        // 1. Run checker on live worktree files (confined via `aira confine` when available).
         let head_findings = match run_checker(
             &checker_name,
             &checker_argv,
@@ -587,11 +806,30 @@ fn handle_diff_diagnostics(
             &checker_targets,
         ) {
             Ok(f) => f,
-            Err(warn) => {
-                report.warnings.push(warn);
+            Err(CheckerRunError::TimedOut(detail)) => {
+                any_timed_out = true;
+                failure_details.push(detail.clone());
+                report.warnings.push(detail.clone());
+                report.checkers.push(CheckerOutcome {
+                    name: checker_name,
+                    outcome: CheckerStatus::TimedOut,
+                    detail: Some(detail),
+                });
+                continue;
+            }
+            Err(CheckerRunError::Failed(detail)) => {
+                failure_details.push(detail.clone());
+                report.warnings.push(detail.clone());
+                report.checkers.push(CheckerOutcome {
+                    name: checker_name,
+                    outcome: CheckerStatus::Failed,
+                    detail: Some(detail),
+                });
                 continue;
             }
         };
+
+        let mut checker_detail: Option<String> = None;
 
         // 2. Collect base findings (from merge-base blob cache, or by staging uncached base blobs).
         let mut base_findings_by_file: HashMap<String, Vec<DiagnosticFinding>> = HashMap::new();
@@ -623,8 +861,6 @@ fn handle_diff_diagnostics(
                         }
                     }
 
-                    // Rewrite any relative checker script path in argv[0..] against worktree_dir
-                    // so running with cwd=staging.path still finds repo-local checker scripts!
                     let abs_argv = absolutize_checker_argv(&checker_argv, worktree_dir);
                     match run_checker(
                         &checker_name,
@@ -650,20 +886,33 @@ fn handle_diff_diagnostics(
                                 base_findings_by_file.insert(rel, per_file);
                             }
                         }
-                        Err(warn) => {
-                            report
-                                .warnings
-                                .push(format!("base comparison warning ({checker_name}): {warn}"));
+                        Err(err) => {
+                            let warn = format!(
+                                "base comparison warning ({checker_name}): {}",
+                                err.detail()
+                            );
+                            any_base_degraded = true;
+                            checker_detail = Some(warn.clone());
+                            report.warnings.push(warn);
                         }
                     }
                 }
                 Err(e) => {
-                    report
-                        .warnings
-                        .push(format!("failed to stage merge-base files: {e}"));
+                    let warn = format!("failed to stage merge-base files: {e}");
+                    any_base_degraded = true;
+                    checker_detail = Some(warn.clone());
+                    report.warnings.push(warn);
                 }
             }
         }
+
+        // Only record in `checkers_run` after the checker actually ran cleanly on HEAD!
+        report.checkers_run.push(checker_name.clone());
+        report.checkers.push(CheckerOutcome {
+            name: checker_name,
+            outcome: CheckerStatus::Ran,
+            detail: checker_detail,
+        });
 
         // 3. Diff head findings against base findings per file (multiset comparison by (rule, message)).
         let target_set: HashSet<&str> = checker_targets.iter().map(String::as_str).collect();
@@ -686,6 +935,20 @@ fn handle_diff_diagnostics(
             report.unchanged_count += unchanged;
             report.fixed_count += fixed;
         }
+    }
+
+    // If any checker failed or timed out and 0 checkers ran cleanly, return honest `Unevaluated`!
+    if !failure_details.is_empty() && report.checkers_run.is_empty() {
+        let code = if any_timed_out {
+            codes::U_INTEL_TIMEOUT
+        } else {
+            codes::U_INTEL_UNEVALUATED
+        };
+        return Err(ToolError::Unevaluated {
+            code,
+            message: failure_details.join("; "),
+            index_state,
+        });
     }
 
     all_new_findings.sort_by(|a, b| {
@@ -718,17 +981,31 @@ fn handle_diff_diagnostics(
         ));
     }
 
-    Ok(ToolOutcome {
-        data: ImpactResult {
-            operation: ImpactOperation::DiffDiagnostics,
-            preflight: None,
-            diagnostics: Some(report),
-            pr_snapshot: None,
-            structured: None,
-        },
-        truncated,
-        index_state,
-    })
+    let impact_res = ImpactResult {
+        operation: ImpactOperation::DiffDiagnostics,
+        preflight: None,
+        diagnostics: Some(report),
+        pr_snapshot: None,
+        structured: None,
+    };
+
+    if !failure_details.is_empty() {
+        Ok(ToolOutcome::partial_facts(
+            impact_res,
+            truncated,
+            index_state,
+            failure_details.join("; "),
+        ))
+    } else if any_base_degraded {
+        Ok(ToolOutcome::partial_facts(
+            impact_res,
+            truncated,
+            index_state,
+            "merge-base comparison degraded for one or more checkers",
+        ))
+    } else {
+        Ok(ToolOutcome::ok(impact_res, truncated, index_state))
+    }
 }
 
 /// Filters target file paths by checker language when `checker_name` or
@@ -871,29 +1148,94 @@ fn build_checker_argv(base_argv: &[String], target_files: &[String]) -> Vec<Stri
     full_argv
 }
 
+#[derive(Debug, Clone)]
+enum CheckerRunError {
+    TimedOut(String),
+    Failed(String),
+}
+
+impl CheckerRunError {
+    fn detail(&self) -> &str {
+        match self {
+            Self::TimedOut(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
 fn run_checker(
     checker_name: &str,
     base_argv: &[String],
     cwd: &Path,
     rel_root: &Path,
     target_files: &[String],
-) -> Result<Vec<DiagnosticFinding>, String> {
+) -> Result<Vec<DiagnosticFinding>, CheckerRunError> {
     let full_argv = build_checker_argv(base_argv, target_files);
+    let no_confine = std::env::var("AIRA_INTEL_NO_CONFINE").ok();
+    let parent_scope = std::env::var("AIRA_CONFINE_SCOPE_ID").ok();
+    let aira_bin = if CONFINE_RUNTIME_UNAVAILABLE.load(Ordering::Relaxed) {
+        None
+    } else {
+        find_aira_on_path()
+    };
+    let (effective_argv, mut confine_meta) = wrap_checker_argv_with_confine(
+        checker_name,
+        &full_argv,
+        aira_bin.as_deref(),
+        no_confine.as_deref(),
+        parent_scope.as_deref(),
+    );
+    let kill_ref = confine_meta
+        .as_ref()
+        .map(|(bin, job)| (bin.as_path(), job.as_str()));
 
-    let out = run_command_with_timeout(&full_argv, cwd, None, DEFAULT_CHECKER_TIMEOUT_MS)
-        .map_err(|e| format!("checker `{checker_name}` spawn failed: {e}"))?;
+    let mut out = run_command_with_timeout_and_confine(
+        &effective_argv,
+        cwd,
+        None,
+        DEFAULT_CHECKER_TIMEOUT_MS,
+        kill_ref,
+    )
+    .map_err(|e| CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}")))?;
+
+    // If `aira` is on PATH in CI/container/sandbox where `aira.slice` is unavailable
+    // (`confine: ran=no code=E_CONFINE_UNAVAILABLE`), remember that confinement is
+    // unavailable in this runtime and fall back cleanly to direct execution.
+    if confine_meta.is_some() && !out.timed_out {
+        let probe_err = String::from_utf8_lossy(&out.stderr);
+        if probe_err.contains("ran=no") && probe_err.contains("E_CONFINE_UNAVAILABLE") {
+            CONFINE_RUNTIME_UNAVAILABLE.store(true, Ordering::Relaxed);
+            confine_meta = None;
+            out = run_command_with_timeout_and_confine(
+                &full_argv,
+                cwd,
+                None,
+                DEFAULT_CHECKER_TIMEOUT_MS,
+                None,
+            )
+            .map_err(|e| {
+                CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
+            })?;
+        }
+    }
+
     if out.timed_out {
-        return Err(format!(
+        return Err(CheckerRunError::TimedOut(format!(
             "checker `{checker_name}` timed out after {DEFAULT_CHECKER_TIMEOUT_MS} ms"
-        ));
+        )));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let raw_stderr = String::from_utf8_lossy(&out.stderr);
+    let cleaned_stderr = if confine_meta.is_some() {
+        strip_confine_stderr_lines(&raw_stderr)
+    } else {
+        raw_stderr.into_owned()
+    };
     let trimmed_out = stdout.trim();
-    let trimmed_err = stderr.trim();
+    let trimmed_err = cleaned_stderr.trim();
 
     if !trimmed_out.is_empty() {
-        return parse_checker_json(checker_name, trimmed_out, rel_root);
+        return parse_checker_json(checker_name, trimmed_out, rel_root)
+            .map_err(CheckerRunError::Failed);
     }
 
     // Tools like `go vet -json` and plain `go vet` emit their diagnostics on stderr.
@@ -906,10 +1248,11 @@ fn run_checker(
     if out.status_code == Some(0) {
         return Ok(Vec::new());
     }
-    Err(format!(
+    Err(CheckerRunError::Failed(format!(
         "checker `{checker_name}` exited with {:?} and empty stdout: {}",
-        out.status_code, trimmed_err
-    ))
+        out.status_code,
+        redact_tool_secrets_str(trimmed_err)
+    )))
 }
 
 /// Parse diagnostic output from:
@@ -1020,7 +1363,7 @@ fn parse_pyright_diagnostics(
             column,
             severity,
             rule,
-            message: redact_secrets_str(&message),
+            message: redact_tool_secrets_str(&message),
         });
     }
     findings
@@ -1074,7 +1417,7 @@ fn parse_generic_diagnostics(
             column,
             severity,
             rule,
-            message: redact_secrets_str(&message),
+            message: redact_tool_secrets_str(&message),
         });
     }
     findings
@@ -1168,7 +1511,7 @@ fn try_parse_cargo_clippy_ndjson(
             column,
             severity,
             rule,
-            message: redact_secrets_str(&message),
+            message: redact_tool_secrets_str(&message),
         });
     }
 
@@ -1228,7 +1571,7 @@ fn try_parse_go_vet_object(
                     column,
                     severity: "warning".to_string(),
                     rule: Some(analyzer_name.clone()),
-                    message: redact_secrets_str(message),
+                    message: redact_tool_secrets_str(message),
                 });
             }
         }
@@ -1326,7 +1669,7 @@ fn parse_go_vet_text_line(
         column: col_no,
         severity: "warning".to_string(),
         rule: None,
-        message: redact_secrets_str(msg.trim()),
+        message: redact_tool_secrets_str(msg.trim()),
     })
 }
 
@@ -1428,7 +1771,12 @@ fn handle_pr_snapshot(
 
     let mut all_hunks = Vec::new();
     for rel in conflict_candidates {
-        let full = worktree_dir.join(&rel);
+        if is_denied_secret_path(Path::new(&rel)) {
+            continue;
+        }
+        let Ok(full) = resolve_worktree_path(worktree_dir, &rel) else {
+            continue;
+        };
         if let Ok(content) = std::fs::read_to_string(&full) {
             if content.contains("<<<<<<<") {
                 all_hunks.extend(extract_conflict_hunks(&rel, &content));
@@ -1484,8 +1832,8 @@ fn handle_pr_snapshot(
         pr_meta,
     };
 
-    Ok(ToolOutcome {
-        data: ImpactResult {
+    Ok(ToolOutcome::ok(
+        ImpactResult {
             operation: ImpactOperation::PrSnapshot,
             preflight: None,
             diagnostics: None,
@@ -1494,7 +1842,7 @@ fn handle_pr_snapshot(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 fn extract_conflict_hunks(rel_path: &str, content: &str) -> Vec<ConflictHunk> {
@@ -1515,7 +1863,7 @@ fn extract_conflict_hunks(rel_path: &str, content: &str) -> Vec<ConflictHunk> {
             }
             let ctx_start = start_idx.saturating_sub(CONFLICT_CONTEXT_LINES);
             let ctx_end = (end_idx + CONFLICT_CONTEXT_LINES).min(lines.len().saturating_sub(1));
-            let excerpt = redact_secrets_str(&lines[ctx_start..=ctx_end].join("\n"));
+            let excerpt = redact_tool_secrets_str(&lines[ctx_start..=ctx_end].join("\n"));
             hunks.push(ConflictHunk {
                 file: rel_path.to_string(),
                 start_line: (ctx_start + 1) as u32,
@@ -1664,8 +2012,8 @@ fn handle_query_structured(
         }
     }
 
-    Ok(ToolOutcome {
-        data: ImpactResult {
+    Ok(ToolOutcome::ok(
+        ImpactResult {
             operation: ImpactOperation::QueryStructured,
             preflight: None,
             diagnostics: None,
@@ -1679,7 +2027,7 @@ fn handle_query_structured(
         },
         truncated,
         index_state,
-    })
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1912,7 +2260,7 @@ fn matches_filter(item: &Value, field_path: &str, op: &FilterOp, expected: &str)
 
 fn redact_json_value(val: Value) -> Value {
     match val {
-        Value::String(s) => Value::String(redact_secrets_str(&s)),
+        Value::String(s) => Value::String(redact_tool_secrets_str(&s)),
         Value::Array(arr) => Value::Array(arr.into_iter().map(redact_json_value).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()

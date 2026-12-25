@@ -8,22 +8,25 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use intel_proto::{
-    estimate_tokens, redact_secrets, redact_secrets_str, DiagnoseParams, DiagnoseResult,
-    FailureCluster, IntelConfig, LogParserPluginInput, PluginLogFailure, SourceSlice, TokenBudget,
-    DEFAULT_BUDGET_TOKENS, DEFAULT_PLUGIN_TIMEOUT_MS,
+    codes, estimate_tokens, redact_secrets, DiagnoseParams, DiagnoseResult, FailureCluster,
+    IntelConfig, LogParserPluginInput, PluginLogFailure, RedactionResult, ResponseStatus,
+    SourceSlice, TokenBudget, DEFAULT_BUDGET_TOKENS, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use regex::Regex;
 
-use crate::parsers::{normalize_repo_path, parse_log_content, RawFailure};
+use crate::parsers::{clip_excerpt, normalize_repo_path, parse_log_content, RawFailure};
 use crate::plugin::run_log_parser_plugin;
-use crate::source::{resolve_source, JobLogResolver, DEFAULT_MAX_LOG_BYTES};
+use crate::source::{
+    is_denied_secret_path, resolve_source, JobLogResolver, LoadedLogFile, DEFAULT_MAX_LOG_BYTES,
+};
 use crate::{DiagnoseResponse, LogError};
 
 const SLICE_CONTEXT_BEFORE: u32 = 4;
 const SLICE_CONTEXT_AFTER: u32 = 5;
 const MIN_PARTIAL_SLICE_TOKENS: u32 = 25;
 const MIN_PARTIAL_EXCERPT_TOKENS: u32 = 15;
+const UNPARSED_TAIL_LINES: usize = 30;
 
 static HEX_ADDR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"0x[0-9a-fA-F]{6,}").expect("valid hex addr regex"));
@@ -40,6 +43,95 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static WS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
+
+static EXTRA_ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:AWS_SECRET_ACCESS_KEY|[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)\s*[:=]\s*['"]?)([^\s'"]{8,})(['"]?)"#,
+    )
+    .expect("valid extra env secret regex")
+});
+
+static EXTRA_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid extra bearer regex")
+});
+
+static EXTRA_TOKEN_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})\b",
+    )
+    .expect("valid extra token prefix regex")
+});
+
+static EXTRA_PEM_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[A-Za-z0-9+/=\r\n \t:-]*)",
+    )
+    .expect("valid extra PEM header regex")
+});
+
+/// Expanded secret redaction covering `intel_proto::redact_secrets` plus
+/// `AWS_SECRET_ACCESS_KEY` (and `*_SECRET*` / `*_ACCESS_KEY*` assignments),
+/// shorter `Bearer ` / `sk-` / `ghp_` / `github_pat_` tokens, and truncated
+/// PEM private key blocks whose `END` footer fell outside a slice window.
+pub fn redact_log_secrets(text: &str) -> RedactionResult {
+    let base = redact_secrets(text);
+    let mut current = base.text;
+    let mut count = base.count;
+
+    let pem_matches = EXTRA_PEM_HEADER_RE.find_iter(&current).count();
+    if pem_matches > 0 {
+        count += pem_matches;
+        current = EXTRA_PEM_HEADER_RE
+            .replace_all(&current, "[REDACTED]")
+            .into_owned();
+    }
+
+    let tok_matches = EXTRA_TOKEN_PREFIX_RE.find_iter(&current).count();
+    if tok_matches > 0 {
+        count += tok_matches;
+        current = EXTRA_TOKEN_PREFIX_RE
+            .replace_all(&current, "[REDACTED]")
+            .into_owned();
+    }
+
+    let bearer_matches = EXTRA_BEARER_RE.find_iter(&current).count();
+    if bearer_matches > 0 {
+        count += bearer_matches;
+        current = EXTRA_BEARER_RE
+            .replace_all(&current, "${1}[REDACTED]")
+            .into_owned();
+    }
+
+    let env_matches = EXTRA_ENV_SECRET_RE
+        .captures_iter(&current)
+        .filter(|caps| caps.get(2).map(|m| m.as_str()) != Some("[REDACTED]"))
+        .count();
+    if env_matches > 0 {
+        count += env_matches;
+        current = EXTRA_ENV_SECRET_RE
+            .replace_all(&current, |caps: &regex::Captures<'_>| {
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                if val == "[REDACTED]" || val.starts_with("[REDACTED]") {
+                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                } else {
+                    format!("{prefix}[REDACTED]{suffix}")
+                }
+            })
+            .into_owned();
+    }
+
+    RedactionResult {
+        text: current,
+        redacted: count > 0,
+        count,
+    }
+}
+
+pub fn redact_log_secrets_str(text: &str) -> String {
+    redact_log_secrets(text).text
+}
 
 /// Runtime options for [`diagnose_with_options`], making limits and resolvers injectable in tests.
 #[derive(Debug, Clone, Copy)]
@@ -83,41 +175,109 @@ pub fn diagnose_with_options(
     let mut warnings = resolved.warnings;
     let mut tool_names: Vec<String> = Vec::new();
     let mut raw_failures: Vec<RawFailure> = Vec::new();
-    let mut handled_by_plugin = false;
 
+    // 1. Run `intel.plugins.log_parsers` additively across resolved log files (never
+    //    suppressing built-in matchers when a plugin returns `handled: true` with 0
+    //    failures or partial coverage!).
     if let Some(ref argv) = config.plugins.log_parsers {
         if !argv.is_empty() {
-            let plugin_input = LogParserPluginInput {
-                log_path: resolved.primary_path.to_string_lossy().into_owned(),
-                worktree_dir: scope.worktree_dir.clone(),
-            };
-            let plugin_out = run_log_parser_plugin(argv, &plugin_input, options.plugin_timeout_ms)?;
-            if plugin_out.handled {
-                handled_by_plugin = true;
-                let tool = plugin_out.tool.unwrap_or_else(|| "plugin".to_string());
-                tool_names.push(tool.clone());
-                for f in plugin_out.failures {
-                    raw_failures.push(plugin_failure_to_raw(f, &tool, &scope.worktree_dir));
+            for log_file in &resolved.files {
+                let plugin_input = LogParserPluginInput {
+                    log_path: log_file.path.to_string_lossy().into_owned(),
+                    worktree_dir: scope.worktree_dir.clone(),
+                };
+                let plugin_out =
+                    run_log_parser_plugin(argv, &plugin_input, options.plugin_timeout_ms)?;
+                if plugin_out.handled && !plugin_out.failures.is_empty() {
+                    let tool = plugin_out.tool.unwrap_or_else(|| "plugin".to_string());
+                    if !tool_names.contains(&tool) {
+                        tool_names.push(tool.clone());
+                    }
+                    for f in plugin_out.failures {
+                        raw_failures.push(plugin_failure_to_raw(f, &tool, &scope.worktree_dir));
+                    }
                 }
             }
         }
     }
 
-    if !handled_by_plugin {
-        for log_file in &resolved.files {
-            let parsed = parse_log_content(&log_file.content, &scope.worktree_dir);
-            for t in parsed.tools {
-                if !tool_names.contains(&t) {
-                    tool_names.push(t);
-                }
+    // 2. Always run built-in + generic parsers across all resolved files and merge
+    //    any failures not already covered at the same `(file, line)` by a plugin.
+    let plugin_failure_count = raw_failures.len();
+    for log_file in &resolved.files {
+        let parsed = parse_log_content(&log_file.content, &scope.worktree_dir);
+        warnings.extend(parsed.warnings);
+        for cand in parsed.failures {
+            if is_covered_by_plugin(&cand, &raw_failures[..plugin_failure_count]) {
+                continue;
             }
-            warnings.extend(parsed.warnings);
-            raw_failures.extend(parsed.failures);
+            if !tool_names.contains(&cand.tool) {
+                tool_names.push(cand.tool.clone());
+            }
+            raw_failures.push(cand);
         }
     }
 
-    let total_failures = raw_failures.len();
+    let mut total_failures = raw_failures.len();
     let mut clusters = cluster_failures(raw_failures);
+
+    // 3. Honor `terminated_by` & `exit_code` (explicit params override observed detach record).
+    let effective_exit_code = params.exit_code.or(resolved.observed_exit_code);
+    let effective_terminated_by = params
+        .terminated_by
+        .as_deref()
+        .or(resolved.observed_terminated_by.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(kill_reason) = normalize_abnormal_termination(effective_terminated_by) {
+        let summary = match effective_exit_code {
+            Some(code) => format!("killed: {kill_reason} (exit {code})"),
+            None => format!("killed: {kill_reason}"),
+        };
+        let tail = extract_non_trailer_tail(&resolved.files, 15);
+        let kill_cluster = FailureCluster {
+            id: "killed".to_string(),
+            fingerprint: format!("confine:killed:{kill_reason}"),
+            count: 1,
+            summary,
+            file: None,
+            line: None,
+            callee_file: None,
+            callee_line: None,
+            test_slice: None,
+            callee_slice: None,
+            rule_doc: Some(format!("confine:{kill_reason}")),
+            rerun_cmd: None,
+            raw_excerpt: (!tail.is_empty()).then(|| clip_excerpt(&tail, 15, 700)),
+        };
+        clusters.insert(0, kill_cluster);
+        total_failures += 1;
+        if !tool_names.iter().any(|t| t == "confine") {
+            tool_names.insert(0, "confine".to_string());
+        }
+    }
+
+    let mut status = ResponseStatus::Ok;
+    let mut resp_code = None;
+    let mut resp_message = None;
+
+    if clusters.is_empty() {
+        if let Some(code) = effective_exit_code.filter(|&c| c != 0) {
+            status = ResponseStatus::Unevaluated;
+            resp_code = Some(codes::U_INTEL_UNEVALUATED.to_string());
+            let msg = format!(
+                "{}: process exited with code {code} but no structured failure pattern matched",
+                codes::U_INTEL_UNEVALUATED
+            );
+            resp_message = Some(msg.clone());
+            warnings.insert(0, msg);
+            let tail = extract_non_trailer_tail(&resolved.files, UNPARSED_TAIL_LINES);
+            if !tail.is_empty() {
+                warnings.insert(1, format!("tail excerpt (last <=30 lines):\n{tail}"));
+            }
+        }
+    }
 
     let include_slices = params.include_slices.unwrap_or(true);
     if include_slices {
@@ -127,9 +287,12 @@ pub fn diagnose_with_options(
     }
 
     // Mandatory secret redaction across ALL returned fields before budget/serialization.
-    let redacted_source = redact_secrets_str(&resolved.source_label);
+    let redacted_source = redact_log_secrets_str(&resolved.source_label);
     for w in &mut warnings {
-        *w = redact_secrets_str(w);
+        *w = redact_log_secrets_str(w);
+    }
+    if let Some(ref mut m) = resp_message {
+        *m = redact_log_secrets_str(m);
     }
     for cluster in &mut clusters {
         redact_cluster(cluster);
@@ -152,7 +315,62 @@ pub fn diagnose_with_options(
     let budget_limit = params.budget_tokens.unwrap_or(DEFAULT_BUDGET_TOKENS);
     let truncated = enforce_budget(&mut result, budget_limit);
 
-    Ok(DiagnoseResponse { result, truncated })
+    Ok(DiagnoseResponse {
+        result,
+        truncated,
+        status,
+        code: resp_code,
+        message: resp_message,
+    })
+}
+
+fn is_covered_by_plugin(cand: &RawFailure, plugin_failures: &[RawFailure]) -> bool {
+    if plugin_failures.is_empty() {
+        return false;
+    }
+    plugin_failures
+        .iter()
+        .any(|pf| match (&pf.file, pf.line, &cand.file, cand.line) {
+            (Some(p_file), Some(p_line), Some(c_file), Some(c_line)) => {
+                p_file == c_file && p_line == c_line
+            }
+            (Some(p_file), None, Some(c_file), _) => p_file == c_file && pf.summary == cand.summary,
+            _ => pf.summary == cand.summary,
+        })
+}
+
+fn normalize_abnormal_termination(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() || matches!(s.as_str(), "normal" | "exited" | "none" | "ok") {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn is_confine_trailer_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("confine:")
+        && (t.contains("peak-rss=")
+            || t.contains("ran=")
+            || t.contains("scope=")
+            || t.contains("slice=")
+            || t.contains("mode="))
+}
+
+fn extract_non_trailer_tail(files: &[LoadedLogFile], max_lines: usize) -> String {
+    let mut collected: Vec<&str> = Vec::new();
+    for f in files {
+        for line in f.content.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.trim().is_empty() || is_confine_trailer_line(trimmed) {
+                continue;
+            }
+            collected.push(trimmed);
+        }
+    }
+    let start = collected.len().saturating_sub(max_lines);
+    collected[start..].join("\n")
 }
 
 fn plugin_failure_to_raw(f: PluginLogFailure, tool: &str, worktree_dir: &str) -> RawFailure {
@@ -323,6 +541,7 @@ fn enrich_cluster_slices(
 
 /// Fetches an 8-12 line (10-line centered) window from the caller's worktree via
 /// [`IndexStore::read_worktree_lines`] with direct worktree filesystem fallback.
+/// Refuses parent/symlink escapes outside `worktree_dir` and sensitive `.env`/key files.
 pub fn fetch_worktree_slice(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
@@ -330,6 +549,9 @@ pub fn fetch_worktree_slice(
     target_line: u32,
 ) -> Option<SourceSlice> {
     if rel_path.trim().is_empty() || target_line == 0 {
+        return None;
+    }
+    if !is_safe_worktree_slice_path(&scope.worktree_dir, rel_path) {
         return None;
     }
 
@@ -356,19 +578,14 @@ pub fn fetch_worktree_slice(
     Some(slice)
 }
 
-fn read_worktree_file_lines(
-    worktree_dir: &str,
-    rel_path: &str,
-    start_line: u32,
-    end_line: u32,
-) -> Option<SourceSlice> {
-    let wt = worktree_dir.trim();
-    if wt.is_empty() {
-        return None;
+fn is_safe_worktree_slice_path(worktree_dir: &str, rel_path: &str) -> bool {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
     }
-
-    let rel = Path::new(rel_path);
-    if rel.is_absolute()
+    let rel = Path::new(trimmed);
+    if is_denied_secret_path(rel)
+        || rel.is_absolute()
         || rel.components().any(|c| {
             matches!(
                 c,
@@ -376,13 +593,46 @@ fn read_worktree_file_lines(
             )
         })
     {
+        return false;
+    }
+
+    let wt = worktree_dir.trim();
+    if wt.is_empty() {
+        return true;
+    }
+    let Ok(wt_canon) = std::fs::canonicalize(wt) else {
+        return true;
+    };
+    let candidate = wt_canon.join(rel);
+    if candidate.symlink_metadata().is_ok() {
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            return false;
+        };
+        if !canon.starts_with(&wt_canon) || is_denied_secret_path(&canon) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_worktree_file_lines(
+    worktree_dir: &str,
+    rel_path: &str,
+    start_line: u32,
+    end_line: u32,
+) -> Option<SourceSlice> {
+    let wt = worktree_dir.trim();
+    if wt.is_empty() || !is_safe_worktree_slice_path(wt, rel_path) {
         return None;
     }
 
     let wt_canon = std::fs::canonicalize(wt).ok()?;
-    let full_path = wt_canon.join(rel);
+    let full_path = wt_canon.join(rel_path);
     let full_canon = std::fs::canonicalize(&full_path).ok()?;
-    if !full_canon.starts_with(&wt_canon) || !full_canon.is_file() {
+    if !full_canon.starts_with(&wt_canon)
+        || !full_canon.is_file()
+        || is_denied_secret_path(&full_canon)
+    {
         return None;
     }
 
@@ -420,23 +670,23 @@ fn read_worktree_file_lines(
 }
 
 fn redact_cluster(cluster: &mut FailureCluster) {
-    cluster.summary = redact_secrets_str(&cluster.summary);
+    cluster.summary = redact_log_secrets_str(&cluster.summary);
     if let Some(ref mut doc) = cluster.rule_doc {
-        *doc = redact_secrets_str(doc);
+        *doc = redact_log_secrets_str(doc);
     }
     if let Some(ref mut cmd) = cluster.rerun_cmd {
-        *cmd = redact_secrets_str(cmd);
+        *cmd = redact_log_secrets_str(cmd);
     }
     if let Some(ref mut excerpt) = cluster.raw_excerpt {
-        *excerpt = redact_secrets_str(excerpt);
+        *excerpt = redact_log_secrets_str(excerpt);
     }
     if let Some(ref mut slice) = cluster.test_slice {
-        let res = redact_secrets(&slice.content);
+        let res = redact_log_secrets(&slice.content);
         slice.content = res.text;
         slice.redacted = slice.redacted || res.redacted;
     }
     if let Some(ref mut slice) = cluster.callee_slice {
-        let res = redact_secrets(&slice.content);
+        let res = redact_log_secrets(&slice.content);
         slice.content = res.text;
         slice.redacted = slice.redacted || res.redacted;
     }
@@ -461,12 +711,25 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
         let _ = budget.try_consume(half);
     }
 
-    // Keep warnings bounded inside envelope budget.
+    // Keep warnings bounded inside envelope budget (when clusters are empty, e.g.
+    // unevaluated tail excerpt, allow warnings to use full remaining budget cleanly).
+    let no_clusters = result.clusters.is_empty();
     let mut kept_warnings = Vec::new();
     for w in std::mem::take(&mut result.warnings) {
         let cost = estimate_tokens(&w);
-        if cost <= budget.remaining() / 4 && budget.try_consume(cost) {
+        let max_share = if no_clusters {
+            budget.remaining()
+        } else {
+            budget.remaining() / 4
+        };
+        if cost <= max_share && budget.try_consume(cost) {
             kept_warnings.push(w);
+        } else if no_clusters && budget.remaining() >= MIN_PARTIAL_EXCERPT_TOKENS {
+            let (cut, was_cut) = budget.truncate_text(&w);
+            if !cut.is_empty() {
+                kept_warnings.push(cut);
+            }
+            truncated = truncated || was_cut;
         } else {
             truncated = true;
         }
