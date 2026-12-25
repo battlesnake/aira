@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -34,11 +35,12 @@ type watchdogTargetResult struct {
 //
 // Each target is held by pidfd from before the first signal to the last check, so
 // neither a signal nor a verdict can reach a process that reused the PID.
-// afterTerm runs once the SIGTERM round is out. It must not write audit rows:
+// afterTerm runs once the SIGTERM round is out, with the number of targets it was
+// delivered to, and not at all when that is none. It must not write audit rows:
 // SIGKILL is still to come.
 //
 // covers: AIRA-419
-func signalTree(ctx context.Context, deps watchdogDeps, targets []watchdogProc, afterTerm func()) []watchdogTargetResult {
+func signalTree(ctx context.Context, deps watchdogDeps, targets []watchdogProc, afterTerm func(delivered int)) []watchdogTargetResult {
 	results := make([]watchdogTargetResult, len(targets))
 	fds := make([]int, len(targets))
 	pending := make([]int, 0, len(targets)) // indexes with no outcome yet
@@ -91,7 +93,9 @@ func signalTree(ctx context.Context, deps watchdogDeps, targets []watchdogProc, 
 	}
 
 	round(unix.SIGTERM, "TERM")
-	afterTerm()
+	if delivered := countWatchdogSignal(results, "TERM"); delivered > 0 {
+		afterTerm(delivered)
+	}
 	if len(pending) > 0 {
 		switch {
 		case !deps.sleep(ctx, deps.grace):
@@ -122,6 +126,17 @@ func signalTree(ctx context.Context, deps watchdogDeps, targets []watchdogProc, 
 		}
 	}
 	return results
+}
+
+// countWatchdogSignal is the number of targets that signal was delivered to.
+func countWatchdogSignal(results []watchdogTargetResult, signal string) int {
+	count := 0
+	for _, result := range results {
+		if slices.Contains(strings.Split(result.Signals, ","), signal) {
+			count++
+		}
+	}
+	return count
 }
 
 // noteWatchdogTargets records why a target that turns out to be alive was left

@@ -18,7 +18,7 @@ agent and not only Claude, runs beside the current one and only logs. You decide
 | Timing kept in two counters and two booleans | `watchdogEpisode` (`watchdog_episode.go`): idle, arming, acting, critical, hold. `Sample` takes a reading, `Settle` takes the result of an action, one table declares the edges. Same timing. |
 | A supervisor in the victim's tree got SIGTERM and SIGKILL, ending its capped job | Confine supervisors and everything in `aira.slice` are never victims, checked at selection and again before each signal |
 | Two copies of the signal code; a survivor was "unresolved" | `signalTree` (`watchdog_signal.go`): `exited`, `killed`, `survived`, `skipped` or `unresolved` per target, read from the pidfd |
-| Database rows written before SIGTERM and before SIGKILL | All rows written when the action is over: one `outcome` row for the tree, with every target in it |
+| Database rows written before SIGTERM and before SIGKILL | All rows written when the action is over: one `outcome` row for the tree, with every target in it. A `signalled` line or row appears only if a SIGTERM was delivered, and the outcome line counts delivered signals (`signals=term:1,kill:0`), so a victim that left on its own does not read like a kill |
 | 8, 16 and 2 GiB fixed | 10.2%, 20.4% and 2.55% of MemTotal, at most 8, 16 and 2 GiB |
 | Each action ran `systemctl is-active whale-watchdog` | Removed; the lock between daemons stays |
 
@@ -71,8 +71,10 @@ original choice does not run; deleting `watchdog_select_ancestor.go`, its test a
    - `differ`: which of the two would you have killed?
    - `only the existing choice`: something is wrongly spared. Do not switch until it is explained.
    - A victim you want to keep: a long-lived user service, or an agent program missing from the session table.
-     Cap the service, or add the agent to the table. On 2026-12-25 the heaviest candidate on this machine was
-     `agentmux.service` at 1.2 GiB; it becomes eligible at 2 GiB.
+     Cap the service, or add the agent to the table. **Do this for `agentmux.service` first:** on 2026-12-25 its
+     processes summed to 2.4 GiB, above the 2 GiB floor and the heaviest candidate on this machine, so a trip
+     with no larger runaway would end it.
+   - `opencode.exe`: OpenCode keeps its memory in this child process (0.6 GiB), which the table does not spare.
 4. Switch: `systemctl --user edit aira-daemon`, add `Environment=AIRA_DAEMON_WATCHDOG_SELECT_MODE=enforce`
    under `[Service]`, restart the daemon. Signals are sent only if `AIRA_DAEMON_WATCHDOG_MODE` is `enforce` too.
    To go back, remove the line and restart.
@@ -80,6 +82,11 @@ original choice does not run; deleting `watchdog_select_ancestor.go`, its test a
 ## Accepted gaps
 
 - A leak in the harness process itself is never stopped, as before. The kernel remains.
+- Workers started directly by an agent process are one tree each, so a fan-out of small ones finds no victim.
+  Workers under a shared parent (a test runner, make) are summed. Look for `agree: no victim` during a trip.
+- An agent missing from the session table is ordinary work: it can be the victim, with its children.
+- Supervisors are spared by the watchdog's own signals only. A victim that passes SIGTERM on to its children
+  (make, timeout) still ends an `aira confine` below it.
 - A job started outside any agent that itself launches an uncapped agent counts as that agent's host and is
   spared.
 - Summed RSS counts shared pages once per process, so a forked pool looks larger than it is. It affects
@@ -87,4 +94,5 @@ original choice does not run; deleting `watchdog_select_ancestor.go`, its test a
 - A queued job whose `aira` binary has another name is not recognised as a supervisor until it runs.
 - `survived` means present when the check ran, up to one second after SIGKILL. A very large process may still be
   releasing its memory.
+- A daemon that crashes during an action leaves only the log lines. One that is stopped still writes the rows.
 - The slice ceiling still compares `freeMin` with 8 GiB, not with the smaller trip of a smaller machine.

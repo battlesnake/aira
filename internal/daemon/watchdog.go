@@ -271,9 +271,9 @@ func relieveMemory(ctx context.Context, mode watchdogMode, deps watchdogDeps, re
 	}
 	defer release()
 	event.Decision = "outcome"
-	event.Targets = signalTree(ctx, deps, choice.targets, func() {
+	event.Targets = signalTree(ctx, deps, choice.targets, func(delivered int) {
 		signalled := choice.event()
-		signalled.Decision, signalled.Reason = "signalled", fmt.Sprintf("SIGTERM round done over %d processes; SIGKILL follows after %s if memory is still low", len(choice.targets), deps.grace)
+		signalled.Decision, signalled.Reason = "signalled", fmt.Sprintf("SIGTERM delivered to %d of %d processes; SIGKILL follows after %s if memory is still low", delivered, len(choice.targets), deps.grace)
 		report.add(signalled)
 	})
 	event.Outcome, event.Reason = event.Targets[0].Outcome, event.Targets[0].Reason
@@ -349,10 +349,13 @@ func (r *watchdogReport) compare(acted, byCgroup watchdogChoice) {
 	r.add(event)
 }
 
+// audit outlives ctx: a daemon stopping during an action must still record the
+// signals it delivered. Shutdown waits for the watchdog before the store closes.
 func (r *watchdogReport) audit(ctx context.Context) {
+	ctx = context.WithoutCancel(ctx)
 	for _, event := range r.events {
 		emitCtx, cancel := context.WithTimeout(ctx, watchdogEmitTimeout)
-		if err := r.deps.emitEvent(emitCtx, event); err != nil && !errors.Is(err, context.Canceled) {
+		if err := r.deps.emitEvent(emitCtx, event); err != nil {
 			log.Printf("aira daemon: watchdog audit: %v", err)
 		}
 		cancel()
@@ -388,6 +391,8 @@ func (e watchdogEvent) logLine() string {
 			}
 			victim += fmt.Sprintf("%s:%d", outcome, counts[outcome])
 		}
+		// Delivered signals: "exited" alone does not say that the watchdog did it.
+		victim += fmt.Sprintf(" signals=term:%d,kill:%d", countWatchdogSignal(e.Targets, "TERM"), countWatchdogSignal(e.Targets, "KILL"))
 	}
 	return fmt.Sprintf("%s: %s mem_avail=%s psi_avg10=%s%s", e.Decision, detail, mem, psi, victim)
 }

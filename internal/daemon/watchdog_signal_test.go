@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -38,7 +39,7 @@ func (w *signalWorld) record(fd int, signal unix.Signal) {
 }
 
 func (w *signalWorld) run() watchdogTargetResult {
-	return signalTree(context.Background(), w.deps, []watchdogProc{eligibleTree()[20]}, func() {})[0]
+	return signalTree(context.Background(), w.deps, []watchdogProc{eligibleTree()[20]}, func(int) {})[0]
 }
 
 // verifies: AIRA-419 — the closed outcome set, one row per way a target can end.
@@ -139,7 +140,7 @@ func TestSignalTreeClosesEveryPidfdAndKeepsGoing(t *testing.T) {
 		return pid + 1000, nil
 	}
 	d.closeFD = func(fd int) error { delete(open, fd); return nil }
-	results := signalTree(context.Background(), d, []watchdogProc{procs[20], procs[21]}, func() {})
+	results := signalTree(context.Background(), d, []watchdogProc{procs[20], procs[21]}, func(int) {})
 	if results[0].Outcome != "unresolved" || results[1].Signals != "TERM,KILL" || len(*signals) != 2 {
 		t.Fatalf("results=%+v signals=%v", results, *signals)
 	}
@@ -200,6 +201,96 @@ func TestEnforceAuditsAfterTheSignalsWithTheRealOutcome(t *testing.T) {
 	}
 	if !strings.Contains(outcome.logLine(), "survived:1") {
 		t.Fatalf("log line %q does not name the survivor", outcome.logLine())
+	}
+}
+
+// verifies: AIRA-419 — neither the audit nor the daemon log may claim a signal
+// that was not delivered. The log is the only record if the daemon dies during
+// the action, so a victim that left on its own must not read like a kill there.
+func TestEnforceReportsOnlyDeliveredSignals(t *testing.T) {
+	exitInGrace := func(w *signalWorld) {
+		w.deps.sleep = func(context.Context, time.Duration) bool { delete(w.procs, 20); return true }
+	}
+	for _, tc := range []struct {
+		name      string
+		arrange   func(*signalWorld)
+		signalled string // reason of the "signalled" record, empty for no record
+		outcome   string // fragments of the outcome log line
+		signals   string
+	}{
+		{"already gone", func(w *signalWorld) {
+			w.deps.pidfdOpen = func(int) (int, error) { return -1, unix.ESRCH }
+		}, "", "outcome: exited ", "signals=term:0,kill:0"},
+		{"exits on SIGTERM", exitInGrace, "SIGTERM delivered to 1 of 1 processes;", "outcome: exited ", "signals=term:1,kill:0"},
+		{"every signal refused", func(w *signalWorld) {
+			w.deps.pidfdSignal = func(int, unix.Signal) error { return unix.EPERM }
+		}, "", "outcome: survived; SIGKILL: operation not permitted ", "signals=term:0,kill:0"},
+		{"one of two refused", func(w *signalWorld) {
+			w.procs[21] = eligibleTree()[21]
+			w.deps.pidfdSignal = func(fd int, _ unix.Signal) error {
+				if fd == 1021 {
+					return unix.EPERM
+				}
+				return nil
+			}
+		}, "SIGTERM delivered to 1 of 2 processes;", "outcome: survived; ", "signals=term:1,kill:1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSignalWorld()
+			tc.arrange(w)
+			var logs []string
+			w.deps.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+			_, rows := relieve(watchdogEnforce, w.deps)
+
+			var decisions []string
+			for _, row := range rows {
+				decisions = append(decisions, row.Decision)
+			}
+			want := []string{"outcome"}
+			if tc.signalled != "" {
+				want = []string{"signalled", "outcome"}
+				if !strings.HasPrefix(rows[0].Reason, tc.signalled) {
+					t.Errorf("signalled row=%q want %q", rows[0].Reason, tc.signalled)
+				}
+			}
+			if !reflect.DeepEqual(decisions, want) {
+				t.Fatalf("rows=%v want %v", decisions, want)
+			}
+			journal := strings.Join(logs, "\n")
+			if got := strings.Contains(journal, "watchdog signalled: "+tc.signalled); got != (tc.signalled != "") {
+				t.Errorf("signalled line present=%v in\n%s", got, journal)
+			}
+			for _, fragment := range []string{"watchdog " + tc.outcome, tc.signals} {
+				if !strings.Contains(journal, fragment) {
+					t.Errorf("no %q in\n%s", fragment, journal)
+				}
+			}
+		})
+	}
+}
+
+// verifies: AIRA-419 — a daemon that stops during the grace still records the
+// SIGTERM it delivered.
+func TestAuditOutlivesTheWatchdogContext(t *testing.T) {
+	w := newSignalWorld()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.deps.sleep = func(context.Context, time.Duration) bool { cancel(); return false }
+	var rows []string
+	w.deps.emitEvent = func(ctx context.Context, event watchdogEvent) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, bounded := ctx.Deadline(); !bounded {
+			t.Error("audit write has no deadline")
+		}
+		rows = append(rows, event.Decision)
+		return nil
+	}
+	w.deps.debounce = 1
+	evaluateWatchdog(ctx, watchdogEnforce, &watchdogEpisode{}, w.deps)
+	if want := []string{"trip", "signalled", "outcome", "choice"}; !reflect.DeepEqual(rows, want) {
+		t.Fatalf("rows=%v want %v", rows, want)
 	}
 }
 
