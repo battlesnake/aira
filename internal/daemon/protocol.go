@@ -296,6 +296,10 @@ const (
 	// refused with this code again (the daemon's cancelled-scope record).
 	CodeAdmitCancelled = "U_ADMIT_CANCELLED"
 
+	// CodeReDeclareNotHolder refuses a re-anchor whose peer is not the process that
+	// holds the lease, or whose identity could not be established (AIRA-417).
+	CodeReDeclareNotHolder = "E_REDECLARE_NOT_HOLDER"
+
 	// CodeAdmitExclusiveUnestablished refuses an --exclusive request UP FRONT when
 	// the daemon cannot establish that the slice is empty (AIRA-101). After S14 it
 	// is raised in exactly two places, both before the request is queued: ci-shim

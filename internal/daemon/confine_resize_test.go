@@ -508,9 +508,9 @@ func TestConfineResizeIsDroppedByAReDeclare(t *testing.T) {
 	reDeclare := func(t *testing.T, server *Server, lease *admitWaiter) {
 		t.Helper()
 		conn := testAnchorConn()
-		_, got, code, err := server.enqueueReDeclare("/slice", 8*gib, "pinned:client", admitRequest{
+		_, got, code, err := server.enqueueReDeclare("/slice", 8*gib, "pinned:client", asHolder(admitRequest{
 			scopeID: scopeID, name: "job", owner: "s-1", cpu: 1, peerSameUID: true, conn: conn,
-		})
+		}))
 		if err != nil || code != "" || got != lease || lease.anchor != conn {
 			t.Fatalf("re-declare: code=%q err=%v re-anchored=%v", code, err, got == lease)
 		}
@@ -568,9 +568,9 @@ func TestConfineResizeIsDroppedByAReDeclare(t *testing.T) {
 		if _, _, err := restarted.resizeRunningConfine("/slice", "job", "2G", "s-1", false); errorCode(err) != runner.CodeConfineNotFound {
 			t.Fatalf("resize on a restarted daemon err=%v, want %s (nothing survives a restart)", err, runner.CodeConfineNotFound)
 		}
-		if _, _, code, err := restarted.enqueueReDeclare("/slice", 8*gib, "pinned:client", admitRequest{
+		if _, _, code, err := restarted.enqueueReDeclare("/slice", 8*gib, "pinned:client", asHolder(admitRequest{
 			scopeID: scopeID, name: "job", owner: "s-1", cpu: 1, peerSameUID: true, conn: testAnchorConn(),
-		}); err != nil || code != "" {
+		})); err != nil || code != "" {
 			t.Fatalf("survivor re-declare: code=%q err=%v", code, err)
 		}
 		if got := restarted.GrantedLeasesForTest()[scopeID]; got != 8*gib {

@@ -146,6 +146,7 @@ AIRA splits cleanly into **machine-wide** tools that work in any directory (`con
 | [docs/guide/coordination.md](docs/guide/coordination.md) | Tickets, `ready`, leases, worktree audit, review findings, requirements, `check`, `rant`, `spend`, `insights` |
 | [docs/specs/aira-board-protocol-v1.md](docs/specs/aira-board-protocol-v1.md) | Frozen SQLite v3 schema, wire JSON, error codes, and 8 state machines for `aira msg` |
 | [docs/specs/aira-intel-protocol-v1.md](docs/specs/aira-intel-protocol-v1.md) | Frozen Unix-socket NDJSON-RPC v1, plugin stdio contracts, and Mechanical Verifier spec |
+| [docs/security-model.md](docs/security-model.md) | Why ownership checks between sessions of one user are accident guards, not security boundaries |
 | `aira skill guide [<topic>]` | Built-in agent guide generated directly from the live dispatch tables (`about`, `confine`, `aitest`, `intel`, `board`, ...) |
 
 ## Requirements and Status

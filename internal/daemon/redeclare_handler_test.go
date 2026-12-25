@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/runner"
 	"aira/internal/testdeadline"
 )
 
@@ -35,9 +36,9 @@ func reDeclareTestServer() *Server {
 		return 0, 0, 0, false, "no-memory (a re-declare skips the ceiling)"
 	}
 	server.peerCredential = func(net.Conn) (int, int, error) { return os.Geteuid(), os.Getpid(), nil }
+	server.peerInScope = func(int, string) bool { return false }
 	// These tests exercise the ledger/ack, not the S2a §16b worker teardown, and some
-	// frames (the golden one: scope "child", parent "parent") have the worker-lease
-	// shape that arms the peer-EOF kill. Stub it to a no-op so they do not invoke the
+	// scopes are workers, whose peer EOF arms the kill. Stub it to a no-op so they do not invoke the
 	// real cgroupfs helper against a synthetic scope id.
 	server.workerScopeKill = func(context.Context, string, string) error { return nil }
 	return server
@@ -91,21 +92,24 @@ func withReDeclareLease(t *testing.T, server *Server, scopeID string, fn func(*a
 	fn(w)
 }
 
-// TestReDeclareGateEstablishesLedgerFromGoldenFrame is the S9 GATE TEST (plan item 7):
-// it drives the HAND-WRITTEN golden ARDR frame through serveConnection against a REAL
-// ledger and asserts the LEDGER (not charge()) holds EXACTLY {scope:"child", ram:5 GiB,
-// cpu:2, parent:"parent"} and Σleases moved by exactly that.
+// TestReDeclareGateEstablishesLedger is the S9 GATE TEST (plan item 7): it drives a
+// worker's ARDR frame through serveConnection against a REAL ledger and asserts the
+// LEDGER (not charge()) holds EXACTLY the frame's {scope, 5 GiB, 2 cores, parent} and
+// Σleases moved by exactly that. (The frozen golden bytes name a scope no holder can be
+// read from; TestReDeclareGoldenBytesCharge pins them.)
 //
 // MUTATION: the handler ignores parent_scope_id (establish sets parentScopeID="") → the
 // parent assertion reds. A second, independent mutation — routing the absent-lease
 // re-declare to the QUEUED fresh insert — reds the granted/Σ assertions here too (the
 // fail-closed memory reader keeps the mutant's queued waiter ungranted, so Σ stays 0).
-func TestReDeclareGateEstablishesLedgerFromGoldenFrame(t *testing.T) {
+func TestReDeclareGateEstablishesLedger(t *testing.T) {
 	server := reDeclareTestServer()
-	clientConn, done := driveReDeclare(t, server, goldenReDeclareFrame)
+	worker, parent := runner.MintWorkerScopeID(1, os.Getpid(), ""), jobScopeOf("parent", os.Getpid())
+	server.peerInScope = func(pid int, scope string) bool { return pid == os.Getpid() && scope == parent }
+	clientConn, done := driveReDeclare(t, server, mustReDeclareFrame(t, reDeclareRecord{ScopeID: worker, RAMBytes: 5 << 30, CPUCores: 2, ParentScopeID: parent}))
 	readReDeclareAck(t, clientConn)
 
-	withReDeclareLease(t, server, "child", func(w *admitWaiter) {
+	withReDeclareLease(t, server, worker, func(w *admitWaiter) {
 		if w.state != admitGranted || !w.accounted {
 			t.Fatalf("established lease must be granted && accounted, state=%v accounted=%v", w.state, w.accounted)
 		}
@@ -115,8 +119,8 @@ func TestReDeclareGateEstablishesLedgerFromGoldenFrame(t *testing.T) {
 		if w.cpu != 2 {
 			t.Fatalf("ledger CPU = %d, want 2", w.cpu)
 		}
-		if w.parentScopeID != "parent" {
-			t.Fatalf("ledger parent_scope_id = %q, want %q (mutation tell: the handler ignores parent_scope_id)", w.parentScopeID, "parent")
+		if w.parentScopeID != parent {
+			t.Fatalf("ledger parent_scope_id = %q, want %q (mutation tell: the handler ignores parent_scope_id)", w.parentScopeID, parent)
 		}
 		// A grant framed to a runner must pass validRunnerAdmitGrant: basis non-empty and
 		// outcome in the closed set {immediate,waited,unevaluated}. An establish minting a
@@ -138,24 +142,26 @@ func TestReDeclareGateEstablishesLedgerFromGoldenFrame(t *testing.T) {
 }
 
 // TestReDeclareReanchorParentMismatchNotGated pins the §4 decision that a re-anchor LEAVES
-// the established parent_scope_id alone and a MISMATCH is logged, NOT gated: a second
-// re-declare of the same scope with a DIFFERENT parent is ACCEPTED, refreshes the resource
+// the established parent_scope_id alone and a MISMATCH is NOT gated: the holder's second
+// re-declare of the same worker scope with a DIFFERENT parent is ACCEPTED, refreshes the resource
 // vector, and leaves the original parent in the ledger.
 func TestReDeclareReanchorParentMismatchNotGated(t *testing.T) {
 	server := reDeclareTestServer()
-	c1, d1 := driveReDeclare(t, server, goldenReDeclareFrame) // scope "child", parent "parent"
+	worker, parent := runner.MintWorkerScopeID(1, os.Getpid(), ""), jobScopeOf("parent", os.Getpid())
+	server.peerInScope = func(_ int, scope string) bool { return scope == parent }
+	c1, d1 := driveReDeclare(t, server, mustReDeclareFrame(t, reDeclareRecord{ScopeID: worker, RAMBytes: 5 << 30, CPUCores: 2, ParentScopeID: parent}))
 	readReDeclareAck(t, c1)
 
-	frame2, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "child", RAMBytes: 3 << 30, CPUCores: 1, ParentScopeID: "other-parent"})
+	frame2, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: worker, RAMBytes: 3 << 30, CPUCores: 1, ParentScopeID: "other-parent"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c2, d2 := driveReDeclare(t, server, frame2)
 	readReDeclareAck(t, c2) // ACCEPTED despite the parent disagreement — not gated
 
-	withReDeclareLease(t, server, "child", func(w *admitWaiter) {
-		if w.parentScopeID != "parent" {
-			t.Fatalf("a re-anchor must KEEP the established parent %q, got %q", "parent", w.parentScopeID)
+	withReDeclareLease(t, server, worker, func(w *admitWaiter) {
+		if w.parentScopeID != parent {
+			t.Fatalf("a re-anchor must KEEP the established parent %q, got %q", parent, w.parentScopeID)
 		}
 		if w.reserve != 3<<30 || w.cpu != 1 {
 			t.Fatalf("a re-anchor must refresh the vector: reserve=%d cpu=%d", w.reserve, w.cpu)
@@ -185,9 +191,9 @@ func TestReDeclareAbsentLeaseEstablishesGrantedAvailableNegative(t *testing.T) {
 	const ceiling = 4 * gib
 	reserves := []int64{3 * gib, 3 * gib} // sum 6 GiB > 4 GiB ceiling
 	for i, reserve := range reserves {
-		_, waiter, code, err := server.enqueueReDeclare("/slice", reserve, "redeclare", admitRequest{
-			scopeID: "scope-" + formatInt64(int64(i)), cpu: 1, peerSameUID: true, conn: testAnchorConn(),
-		})
+		_, waiter, code, err := server.enqueueReDeclare("/slice", reserve, "redeclare", asHolder(admitRequest{
+			scopeID: jobScopeOf("scope", i+1), cpu: 1, peerSameUID: true, conn: testAnchorConn(),
+		}))
 		if err != nil || code != "" {
 			t.Fatalf("absent-lease re-declare %d refused: code=%q err=%v", i, code, err)
 		}
@@ -209,20 +215,20 @@ func TestReDeclareAbsentLeaseEstablishesGrantedAvailableNegative(t *testing.T) {
 	}
 }
 
-// TestReDeclareAcceptedForHolderOutsideOwnScope pins design §4 gate P2-C: the ONLY gate
-// is SO_PEERCRED same-uid — NO cgroup-membership check — because a confine/aitest holder
-// lawfully lives OUTSIDE the scope it holds a lease for. A same-uid re-declare for a scope
-// the peer is demonstrably not a member of (this test process is in no aira scope) is
-// ACCEPTED. A build that added a scope→cgroup-membership check would reject it.
+// TestReDeclareAcceptedForHolderOutsideOwnScope: a job's supervisor lawfully lives OUTSIDE
+// the scope it holds a lease for, so its re-declare is ACCEPTED although it is in no aira
+// scope (the test server's peerInScope is always false). A build that asked a job holder
+// for membership of its own scope would reject it.
 func TestReDeclareAcceptedForHolderOutsideOwnScope(t *testing.T) {
 	server := reDeclareTestServer()
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "confine-outside-scope", RAMBytes: 2 << 30, CPUCores: 1})
+	outside := jobScopeOf("outside", os.Getpid())
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: outside, RAMBytes: 2 << 30, CPUCores: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	clientConn, done := driveReDeclare(t, server, frame)
 	readReDeclareAck(t, clientConn) // ACCEPTED, holder outside its scope
-	withReDeclareLease(t, server, "confine-outside-scope", func(w *admitWaiter) {
+	withReDeclareLease(t, server, outside, func(w *admitWaiter) {
 		if w.state != admitGranted {
 			t.Fatalf("a same-uid holder outside its scope must be granted, state=%v", w.state)
 		}
@@ -238,7 +244,7 @@ func TestReDeclareAcceptedForHolderOutsideOwnScope(t *testing.T) {
 func TestReDeclareOtherUIDRefusedNoAck(t *testing.T) {
 	server := reDeclareTestServer()
 	server.peerCredential = func(net.Conn) (int, int, error) { return os.Geteuid() + 1, os.Getpid(), nil }
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "other-uid-scope", RAMBytes: 2 << 30, CPUCores: 1})
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: jobScopeOf("other-uid", os.Getpid()), RAMBytes: 2 << 30, CPUCores: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +274,7 @@ func TestReDeclareOtherUIDRefusedNoAck(t *testing.T) {
 func TestReDeclareClearsReadDeadlineSoHeldLeaseSurvives(t *testing.T) {
 	server := reDeclareTestServer()
 	server.deadlines.Connect = 100 * time.Millisecond
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "held-scope", RAMBytes: 2 << 30, CPUCores: 1})
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: jobScopeOf("held", os.Getpid()), RAMBytes: 2 << 30, CPUCores: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +287,7 @@ func TestReDeclareClearsReadDeadlineSoHeldLeaseSurvives(t *testing.T) {
 	// path has NO timing dependency — only the mutant needs the deadline to elapse.
 	time.Sleep(500 * time.Millisecond)
 
-	withReDeclareLease(t, server, "held-scope", func(w *admitWaiter) {
+	withReDeclareLease(t, server, jobScopeOf("held", os.Getpid()), func(w *admitWaiter) {
 		if w.state != admitGranted {
 			t.Fatalf("held lease dropped before its EOF, state=%v (mutation: the read-deadline clear is missing)", w.state)
 		}
@@ -326,7 +332,7 @@ func TestReDeclarePostSetErrorHoldsLeaseEOFReleases(t *testing.T) {
 	wrapped := &ackErrConn{Conn: serverConn, wroteAck: make(chan struct{})}
 	done := make(chan struct{})
 	go func() { defer close(done); server.serveConnection(context.Background(), wrapped) }()
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "post-set-err", RAMBytes: 2 << 30, CPUCores: 1})
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: jobScopeOf("post-set-err", os.Getpid()), RAMBytes: 2 << 30, CPUCores: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +350,7 @@ func TestReDeclarePostSetErrorHoldsLeaseEOFReleases(t *testing.T) {
 		t.Fatal("handler RETURNED after the ack-write error — the error path released the established lease instead of holding it (EOF must release, not the write error)")
 	case <-time.After(250 * time.Millisecond): // a negative wait: plain timer, never testdeadline.After
 	}
-	withReDeclareLease(t, server, "post-set-err", func(w *admitWaiter) {
+	withReDeclareLease(t, server, jobScopeOf("post-set-err", os.Getpid()), func(w *admitWaiter) {
 		if w.state != admitGranted {
 			t.Fatalf("established lease dropped on the ack error, state=%v", w.state)
 		}
@@ -372,7 +378,7 @@ func TestReDeclarePostSetErrorHoldsLeaseEOFReleases(t *testing.T) {
 func TestReDeclareUnreadableCredentialFailsClosedNoAck(t *testing.T) {
 	server := reDeclareTestServer()
 	server.peerCredential = func(net.Conn) (int, int, error) { return 0, 0, errors.New("unreadable credential") }
-	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: "unreadable-cred-scope", RAMBytes: 2 << 30, CPUCores: 1})
+	frame, err := encodeReDeclareFrame(reDeclareRecord{ScopeID: jobScopeOf("unreadable-cred", os.Getpid()), RAMBytes: 2 << 30, CPUCores: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,9 +410,9 @@ func TestReDeclareCrashRestartFloodSkipsMaxWaiters(t *testing.T) {
 	server := reDeclareTestServer()
 	n := admitMaxWaiters + 44 // comfortably past the gate
 	for i := 0; i < n; i++ {
-		_, waiter, code, err := server.enqueueReDeclare("/slice", 1*gib, "redeclare", admitRequest{
-			scopeID: "flood-" + formatInt64(int64(i)), cpu: 1, peerSameUID: true, conn: testAnchorConn(),
-		})
+		_, waiter, code, err := server.enqueueReDeclare("/slice", 1*gib, "redeclare", asHolder(admitRequest{
+			scopeID: jobScopeOf("flood", i+1), cpu: 1, peerSameUID: true, conn: testAnchorConn(),
+		}))
 		if err != nil || code != "" {
 			t.Fatalf("crash-restart re-declare %d/%d refused (code=%q err=%v) — a survivor past maxWaiters was dropped", i, n, code, err)
 		}
@@ -422,7 +428,7 @@ func TestReDeclareCrashRestartFloodSkipsMaxWaiters(t *testing.T) {
 func TestReDeclareGateEstablishesAndReanchorsVRAM(t *testing.T) {
 	server := reDeclareTestServer()
 	frame1, err := encodeReDeclareFrame(reDeclareRecord{
-		ScopeID:   "gpu-child",
+		ScopeID:   jobScopeOf("gpu-child", os.Getpid()),
 		RAMBytes:  4 << 30,
 		CPUCores:  2,
 		VRAMBytes: 6 << 30,
@@ -433,7 +439,7 @@ func TestReDeclareGateEstablishesAndReanchorsVRAM(t *testing.T) {
 	c1, d1 := driveReDeclare(t, server, frame1)
 	readReDeclareAck(t, c1)
 
-	withReDeclareLease(t, server, "gpu-child", func(w *admitWaiter) {
+	withReDeclareLease(t, server, jobScopeOf("gpu-child", os.Getpid()), func(w *admitWaiter) {
 		if w.vram != 6<<30 {
 			t.Fatalf("established vram=%d, want 6 GiB", w.vram)
 		}
@@ -443,7 +449,7 @@ func TestReDeclareGateEstablishesAndReanchorsVRAM(t *testing.T) {
 	}
 
 	frame2, err := encodeReDeclareFrame(reDeclareRecord{
-		ScopeID:   "gpu-child",
+		ScopeID:   jobScopeOf("gpu-child", os.Getpid()),
 		RAMBytes:  4 << 30,
 		CPUCores:  2,
 		VRAMBytes: 8 << 30,
@@ -454,7 +460,7 @@ func TestReDeclareGateEstablishesAndReanchorsVRAM(t *testing.T) {
 	c2, d2 := driveReDeclare(t, server, frame2)
 	readReDeclareAck(t, c2)
 
-	withReDeclareLease(t, server, "gpu-child", func(w *admitWaiter) {
+	withReDeclareLease(t, server, jobScopeOf("gpu-child", os.Getpid()), func(w *admitWaiter) {
 		if w.vram != 8<<30 {
 			t.Fatalf("re-anchored vram=%d, want 8 GiB", w.vram)
 		}

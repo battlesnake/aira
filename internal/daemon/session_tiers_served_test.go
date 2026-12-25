@@ -186,9 +186,9 @@ func TestSessionTiersT12MarksSurviveARestart(t *testing.T) {
 		t.Fatalf("restarted table %v, want {field: high}", published)
 	}
 	// A survivor re-declares: granted at once, its reserve unchanged.
-	_, survivor, code, err := restarted.enqueueReDeclare("/survivors", 2*qGiB, "pinned:client", admitRequest{
+	_, survivor, code, err := restarted.enqueueReDeclare("/survivors", 2*qGiB, "pinned:client", asHolder(admitRequest{
 		reserve: 2 * qGiB, cpu: 1, scopeID: "CONFINE-survivor-6100-a@field", name: "survivor", owner: "field", peerSameUID: true, signature: "plain",
-	})
+	}))
 	if err != nil || survivor == nil || survivor.state != admitGranted || survivor.reserve != 2*qGiB {
 		t.Fatalf("survivor re-declare: code %s err %v waiter %+v", code, err, survivor)
 	}

@@ -305,6 +305,7 @@ type Server struct {
 	admitBeforeWrite     func(*admitWaiter)
 	admitPeakHistory     func(context.Context, string) (runner.PeakRSSStats, error)
 	peerCredential       func(net.Conn) (int, int, error)
+	peerInScope          func(pid int, scopeID string) bool // nil: runner.PIDInConfineScope
 	storeOpAppendTimeout time.Duration
 	storeOpHeavyTimeout  time.Duration
 	// deadlines is the transport's one deadline convention (AIRA-84); see
@@ -1267,18 +1268,19 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 	_ = conn.SetReadDeadline(time.Time{})
 	charge := redeclareChargeOf(rec)
 
-	// (2) Resolve the anchor inputs from THIS connection; (6) SO_PEERCRED same-uid gate,
-	// fail-CLOSED on an unreadable credential (peerSameUID stays false), NO cgroup-
-	// membership check — a confine/aitest holder lawfully lives OUTSIDE its own scope, so
-	// a scope→cgroup-membership check would reject every legitimate re-declare. conn is
+	// (2) Resolve the anchor inputs from THIS connection; (6) the holder gate reads them
+	// (redeclare_holder.go) and fails CLOSED on an unreadable credential. conn is
 	// carried to BOTH the SET/establish and the release so compare-and-release keys on
 	// this one connection's identity.
 	request := admitRequest{
-		scopeID:       charge.ScopeID,
-		cpu:           charge.CPU,
-		vram:          charge.VRAM,
-		parentScopeID: charge.ParentScopeID,
-		conn:          conn,
+		scopeID: charge.ScopeID,
+		cpu:     charge.CPU,
+		vram:    charge.VRAM,
+		conn:    conn,
+	}
+	// A job lease has no parent, whatever the frame says.
+	if isWorkerScopeID(charge.ScopeID) {
+		request.parentScopeID = charge.ParentScopeID
 	}
 	if charge.VRAM > 0 {
 		if s.vramReader != nil {
@@ -1297,6 +1299,9 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 			if tick, ok, _ := readProcStartTime(pid); ok {
 				request.processStartTick = tick
 			}
+			if request.parentScopeID != "" {
+				request.peerInParentJob = s.peerInParentJob(pid, charge.ScopeID, request.parentScopeID)
+			}
 		}
 	}
 
@@ -1312,21 +1317,21 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 	// the crash; re-declaring them reclaims space the ledger already forgot.
 	path, ok, reason := s.sliceResolver()(runner.DefaultConfineSlice)
 	if !ok {
-		log.Printf("aira daemon: re-declare for scope %q: slice unresolved (%s); refusing", charge.ScopeID, reason)
+		logReDeclare(reDeclareRefused, CodeUnavailable, request, fmt.Errorf("slice unresolved (%s)", reason))
 		return
 	}
 
 	// (1) charge() straight to the SET/establish. basis is a non-empty diagnostic label
 	// (validRunnerAdmitGrant requires non-empty, were this lease ever framed by a later
 	// plain re-anchor); it participates in no admission decision and no prefix classifier.
-	queue, waiter, code, enqueueErr := s.enqueueReDeclare(path, charge.RAM, "redeclare", request)
+	queue, waiter, _, enqueueErr := s.enqueueReDeclare(path, charge.RAM, "redeclare", request)
 	if enqueueErr != nil {
-		// (4) A REFUSE (not-owner / queued-or-rejected dup / exclusive): NO lease is
+		// (4) A REFUSE (not-holder / queued-or-rejected dup / exclusive): NO lease is
 		// anchored to this connection, so there is no waiter to release — releasing a nil
 		// waiter would nil-deref — and closing the connection (deferred, in
 		// serveConnection) is correct. No ack: the peer reads EOF. release is defined
-		// ONLY past this point, so the refuse path can never reach it.
-		log.Printf("aira daemon: re-declare for scope %q refused: %s: %v", charge.ScopeID, code, enqueueErr)
+		// ONLY past this point, so the refuse path can never reach it. The enqueue
+		// logged the refusal.
 		return
 	}
 
@@ -1362,12 +1367,12 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 	// snapshot granted leases BEFORE close(stopping), or a held lease is lost from the dump.
 	select {
 	case <-peerCtx.Done():
-		// S2a §16.1 (P1-A): a WORKER lease — scopeID != "" AND parentScopeID != "", a
-		// shape a scoped ORDINARY admit never has (it carries no parent_scope_id) — gets
-		// the SAME peer-EOF kill+rmdir the fresh path installs, so a parent-kill AFTER a
-		// restart does not re-orphan a mid-test worker. Never in shim mode (no cgroup),
-		// never on s.stopping (a restart must not kill live workers — re-checked below).
-		if !s.shimMode() && charge.ScopeID != "" && charge.ParentScopeID != "" {
+		// S2a §16.1 (P1-A): a WORKER lease gets the SAME peer-EOF kill+rmdir the fresh
+		// path installs, so a parent-kill AFTER a restart does not re-orphan a mid-test
+		// worker. The kind is the stored lease's, never the frame's parent field
+		// (AIRA-417). Never in shim mode (no cgroup), never on s.stopping (a restart
+		// must not kill live workers — re-checked below).
+		if !s.shimMode() && isWorkerScopeID(waiter.scopeID) {
 			release()
 			// Anchor-gate (§16.2 P1-B), same as the fresh path: kill only when THIS
 			// connection's release actually discharged. A reconnect re-anchors the live
@@ -1376,7 +1381,7 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 			case <-s.stopping:
 			default:
 				if discharged {
-					s.killWorkerScope(path, charge.ScopeID)
+					s.killWorkerScope(path, waiter.scopeID)
 				}
 			}
 		}

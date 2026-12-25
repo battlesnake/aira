@@ -393,10 +393,8 @@ type admitWaiter struct {
 	//
 	// clientPID / processStartTick are the peer's pid and /proc start-tick, read
 	// from the connection at anchor time (zero when the peer credential is unreadable,
-	// e.g. a net.Pipe test connection with no injected credential seam). Since S13
-	// deleted the dump/reload layer they are diagnostic only — no restart path reads
-	// them back — but a granted lease is always anchored to a live connection, so they
-	// remain the identity of that connection's peer.
+	// e.g. a net.Pipe test connection with no injected credential seam). They are the
+	// lease's holder: only the same pid and start tick may re-anchor it (AIRA-417).
 	anchor           net.Conn
 	clientPID        int
 	processStartTick uint64
@@ -1176,13 +1174,15 @@ type admitRequest struct {
 	// fails the re-declare same-uid gate closed, so a build or test that never resolves
 	// it cannot accidentally authorise a re-anchor — whereas a zero uid int equals
 	// root's euid and would fail OPEN if anything ever ran as root. It is true only when
-	// the SO_PEERCRED read succeeded AND the peer uid equals the daemon's euid (design
-	// §4 gate P2-C: SO_PEERCRED same-uid only, NO cgroup-membership check — both confine
-	// and aitest holders live outside their own scope).
+	// the SO_PEERCRED read succeeded AND the peer uid equals the daemon's euid.
+	//
+	// peerInParentJob fails closed the same way. serveReDeclare sets it, for a worker
+	// scope only (redeclare_holder.go).
 	conn             net.Conn
 	clientPID        int
 	processStartTick uint64
 	peerSameUID      bool
+	peerInParentJob  bool
 
 	// S9. reDeclare marks the request as an ARDR re-declare (serveReDeclare), NOT a
 	// fresh admit. It changes exactly ONE thing in enqueueAdmitInternal: when the lease
@@ -2263,7 +2263,7 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 	// the request so enqueueAdmitInternal can anchor the lease atomically with the SET.
 	// A fresh admit does NOT gate on uid (behaviour preserved; net.Pipe test connections
 	// with no injected credential seam simply anchor with pid 0). peerSameUID is set true
-	// only for a same-uid peer and is the gate the idempotent re-declare SET checks.
+	// only for a same-uid peer and is part of the holder gate the idempotent re-declare SET checks.
 	request.conn = conn
 	if uid, pid, credErr := s.peerCredentialOf(conn); credErr == nil {
 		request.peerSameUID = uid == os.Geteuid()
@@ -2472,9 +2472,8 @@ func leaseByScopeIDLocked(queue *sliceQueue, scopeID string) *admitWaiter {
 // anchorLeaseLocked (re-)anchors w to conn (design §3, Inv 4). It is the ONE place a
 // lease is anchored, called identically for a fresh insert and for a re-declare
 // re-anchor, so the anchor identity is established uniformly. It overwrites the anchor
-// connection and records the peer pid and process start-tick (diagnostic identity of the
-// anchoring connection's peer since S13 deleted the dump/reload/kill-probe layer that
-// used to read them back).
+// connection and records the peer pid and process start-tick, the holder identity a
+// later re-anchor must match (reDeclareRefusal).
 //
 // It MUST run inside enqueueAdmitInternal's queue.mu critical section, atomically with
 // the idempotent SET: the overwrite and the SET being one critical section is what makes
@@ -2535,7 +2534,7 @@ func watchPeerEOF(conn net.Conn) (context.Context, context.CancelFunc) {
 // seam (s.peerCredential, defaulting to unixPeerCredential), the same mechanism the
 // supervisor-lease handler uses. Read BEFORE taking queue.mu (no getsockopt under the
 // hot lock). A failure (e.g. a net.Pipe test connection with no injected seam) returns
-// an error the caller tolerates on the fresh-admit path; only the re-declare same-uid
+// an error the caller tolerates on the fresh-admit path; only the re-declare holder
 // gate depends on it, and an unreadable credential there fails closed (peerSameUID
 // stays false).
 func (s *Server) peerCredentialOf(conn net.Conn) (uid, pid int, err error) {
@@ -2665,7 +2664,18 @@ func (s *Server) enqueueReDeclare(path string, reserve int64, basis string, requ
 	return s.enqueueAdmitInternal(path, reserve, basis, 0, false, request)
 }
 
-func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, maximum int64, enforceCeiling bool, request admitRequest) (*sliceQueue, *admitWaiter, string, error) {
+func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, maximum int64, enforceCeiling bool, request admitRequest) (queue *sliceQueue, waiter *admitWaiter, code string, err error) {
+	// Every re-anchor decision is logged once, after the locks below are released
+	// (this defer is registered first, so it runs last).
+	reAnchor := ""
+	if request.reDeclare {
+		reAnchor = reDeclareRefused
+	}
+	defer func() {
+		if reAnchor != "" {
+			logReDeclare(reAnchor, code, request, err)
+		}
+	}()
 	if request.discountable && s.pinChargeMode == pinChargeEnforce && !s.shimMode() && !request.statsLoaded && request.signature != "" {
 		s.populateAdmitPeakStats(&request)
 	}
@@ -2678,7 +2688,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 		s.admitRegistryMu.Unlock()
 		return nil, nil, CodeAdmitCancelled, fmt.Errorf("%s: scope %s was cancelled by `aira confine --kill` while queued", CodeAdmitCancelled, request.scopeID)
 	}
-	queue, err := s.admitQueueLocked(path)
+	queue, err = s.admitQueueLocked(path)
 	if err != nil {
 		s.admitRegistryMu.Unlock()
 		return nil, nil, CodeUnavailable, err
@@ -2704,13 +2714,11 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 				// preserves granted && accounted and the re-derive below keeps counting
 				// it.
 				//
-				// Same-uid gate (design §4 gate P2-C): SO_PEERCRED same-uid only, NO
-				// cgroup-membership check — both confine and aitest lease holders live
-				// OUTSIDE their own scope, so a scope→cgroup-membership check would
-				// reject every legitimate re-declare. peerSameUID fails closed when the
-				// credential was unreadable.
-				if !request.peerSameUID {
-					return nil, nil, CodeProtocol, fmt.Errorf("%s: re-declare peer is not the lease owner", CodeProtocol)
+				// Holder gate (AIRA-417): only the process recorded at the last anchor
+				// may re-anchor. A plain dup-scope admit takes the same gate.
+				reAnchor = reDeclareRefused
+				if refusal := reDeclareRefusal(existing, request); refusal != "" {
+					return nil, nil, CodeReDeclareNotHolder, fmt.Errorf("%s: %s", CodeReDeclareNotHolder, refusal)
 				}
 				// P2-D: an exclusive lease is LOST on reconnect — the client reports
 				// exclusive=lost and does NOT re-declare it. Refuse the re-declare if
@@ -2725,16 +2733,9 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 				if request.exclusive || existing.exclusive {
 					return nil, nil, CodeProtocol, fmt.Errorf("%s: an exclusive lease is never re-declared (exclusive=lost on reconnect)", CodeProtocol)
 				}
-				// S9 parent_scope_id (design §4): a re-anchor LEAVES the established
-				// parentScopeID alone — the lease's parent is a property of the original
-				// establish, not of the reconnecting client. A mismatch is LOGGED, never
-				// gated (gating would refuse a legitimate re-declare over a cosmetic
-				// disagreement). Only logged when BOTH are non-empty, so an empty parent on
-				// either side (legal by design) is silent.
-				if existing.parentScopeID != "" && request.parentScopeID != "" && existing.parentScopeID != request.parentScopeID {
-					log.Printf("aira daemon: re-declare for scope %q carries parent_scope_id %q but the established lease has %q; keeping the established value (not gated)",
-						request.scopeID, request.parentScopeID, existing.parentScopeID)
-				}
+				// The established parentScopeID is left alone: it is a property of the
+				// original establish, and the frame's value decides nothing here.
+				//
 				// Idempotent SET of the resource vector + re-anchor to the new
 				// connection. reserve and cpu are the two ledger resources (§2); the
 				// re-derive folds the refreshed vector back into the per-slice ledger.
@@ -2754,6 +2755,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 				// a waiter that now fits is not stalled to the next poll tick (the
 				// fresh-insert path signals for the same reason).
 				queue.signal()
+				reAnchor = reDeclareReanchored
 				return queue, existing, "", nil
 			}
 			// A queued lease means the original connection is still establishing this
@@ -2775,14 +2777,13 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 			// new daemon always opens an EMPTY ledger and EVERY live client's keeper
 			// re-declare is absent-lease. They MUST re-establish GRANTED — queuing them
 			// behind the new-admission freeze would time them out and drop live leases.
-			// SAME-UID gated (fail-closed: peerSameUID is false on an unreadable
-			// credential, so a build that never resolves it cannot establish a lease for a
-			// peer it could not authenticate — design §4 gate P2-C).
+			// HOLDER gated (AIRA-417, fail-closed): the peer must be the supervisor the
+			// scope id names, or for a worker a process inside the parent job's scope.
 			//
 			// A plain dup-scope admit (reDeclare false) falls through to the fresh QUEUED
 			// insert, a genuine new admission.
-			if !request.peerSameUID {
-				return nil, nil, CodeProtocol, fmt.Errorf("%s: re-declare peer is not the lease owner", CodeProtocol)
+			if refusal := reDeclareRefusal(nil, request); refusal != "" {
+				return nil, nil, CodeReDeclareNotHolder, fmt.Errorf("%s: %s", CodeReDeclareNotHolder, refusal)
 			}
 			if queue.seq == math.MaxInt64 {
 				return nil, nil, CodeProtocol, fmt.Errorf("%s: admission arrival sequence overflow", CodeProtocol)
@@ -2806,6 +2807,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 			// empty (AIRA-228, runEvaluator) and resumes only on a kick. Without it a
 			// queue populated only by establishes would go unpolled.
 			queue.signal()
+			reAnchor = reDeclareEstablished
 			return queue, waiter, "", nil
 		}
 	}
@@ -2831,7 +2833,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter := &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), historyKey: s.admitHistoryKeyOf(request)}
+	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), historyKey: s.admitHistoryKeyOf(request)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats
@@ -4342,6 +4344,11 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		}
 		if embeddedName != nameText {
 			return admitRequest{}, fmt.Errorf("%s: admit name does not match scope_id", CodeProtocol)
+		}
+		// The key is the lease's kind (isWorkerScopeID), and a worker lease's scope is
+		// killed when its holder disconnects. Only worker-admit mints such an id.
+		if runner.IsAitestWorkerScopeName(embeddedName) {
+			return admitRequest{}, fmt.Errorf("%s: admit scope_id %q is reserved for aitest workers", CodeProtocol, scopeText)
 		}
 		if !ownerOK || runner.ValidateConfineOwner(ownerText) != nil {
 			return admitRequest{}, fmt.Errorf("%s: admit owner is invalid", CodeProtocol)

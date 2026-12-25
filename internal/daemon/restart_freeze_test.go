@@ -28,7 +28,7 @@ func TestRestartFreezeBlocksNewAdmissionWhileReDeclareAnchors(t *testing.T) {
 	seeded := &admitWaiter{
 		seq: 1, reserve: 2 * gib, cpu: 0, state: admitGranted, accounted: true,
 		grantedCh: closedCh(), scopeID: "CONFINE-s@x", basis: "redeclare",
-		anchor: connSeed,
+		anchor: connSeed, clientPID: 4321, processStartTick: 99,
 	}
 	newAdmit := queuedWaiter(2, 1*gib, now)
 	queue := &sliceQueue{
@@ -126,9 +126,9 @@ func TestRestartFreezeExemptsAbsentLeaseEstablish(t *testing.T) {
 	// Empty ledger, a NEW scope re-declare (absent lease): establish GRANTED immediately.
 	conn := testAnchorConn()
 	defer conn.Close()
-	_, got, code, err := server.enqueueReDeclare("/slice", 2*gib, "redeclare", admitRequest{
-		scopeID: "CONFINE-absent@x", peerSameUID: true, conn: conn, cpu: 1,
-	})
+	_, got, code, err := server.enqueueReDeclare("/slice", 2*gib, "redeclare", asHolder(admitRequest{
+		scopeID: "CONFINE-absent-7-a@x", peerSameUID: true, conn: conn, cpu: 1,
+	}))
 	if err != nil || code != "" {
 		t.Fatalf("absent-lease re-declare during the freeze refused: code=%q err=%v", code, err)
 	}

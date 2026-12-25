@@ -117,7 +117,7 @@ func TestConfineKillQueuedCancelRefusesTheScopeAtEnqueue(t *testing.T) {
 	if _, handled, err := server.cancelQueuedConfine("/slice", "target", "s-1", false); !handled || err != nil {
 		t.Fatalf("cancel: handled=%v err=%v", handled, err)
 	}
-	request := admitRequest{scopeID: target.scopeID, peerSameUID: true}
+	request := asHolder(admitRequest{scopeID: target.scopeID, peerSameUID: true})
 	if _, _, code, err := server.enqueueResolvedConfineAdmit("/slice", qGiB, "pinned", 64*qGiB, request); code != CodeAdmitCancelled {
 		t.Fatalf("in-window reconnect: code=%q err=%v, want %s", code, err, CodeAdmitCancelled)
 	}
@@ -130,7 +130,7 @@ func TestConfineKillQueuedCancelRefusesTheScopeAtEnqueue(t *testing.T) {
 	if _, _, code, err := server.enqueueResolvedConfineAdmit("/slice", qGiB, "pinned", 64*qGiB, request); code != CodeAdmitCancelled {
 		t.Fatalf("post-release reconnect: code=%q err=%v, want %s", code, err, CodeAdmitCancelled)
 	}
-	fresh := admitRequest{scopeID: "CONFINE-fresh-6100-zz@s-1", peerSameUID: true}
+	fresh := asHolder(admitRequest{scopeID: "CONFINE-fresh-6100-zz@s-1", peerSameUID: true})
 	if _, waiter, code, err := server.enqueueResolvedConfineAdmit("/slice", qGiB, "pinned", 64*qGiB, fresh); err != nil || waiter == nil {
 		t.Fatalf("an uncancelled scope was refused: code=%q err=%v", code, err)
 	}

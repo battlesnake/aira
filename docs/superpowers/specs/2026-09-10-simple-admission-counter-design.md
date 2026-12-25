@@ -208,7 +208,8 @@ sequenceDiagram
   - **Freeze SEMANTICS, not just layout**: the per-build test feeds an old frame to the new parser and asserts
     the resulting **ledger charge**, not field deserialization.
   - **A frozen 1-byte ack**; **`SO_PEERCRED` same-uid only** (gate P2-C: a scope-id→cgroup-membership check
-    would reject every legitimate re-declare — both confine and aitest holders live *outside* their own scope);
+    would reject every legitimate re-declare — both confine and aitest holders live *outside* their own scope;
+    superseded by [the holder check](2026-12-25-redeclare-holder-design.md), 2026-12-25);
     **order-independent**.
   - Frame: `magic(4B "ARDR") | frame_len(u32) | scope_id(len-prefixed utf8) | ram_bytes(u64) |
     cpu_cores(u32 integer) | parent_scope_id(len-prefixed utf8, "" if none)`.

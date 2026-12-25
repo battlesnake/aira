@@ -460,7 +460,7 @@ func TestPinChargeReDeclareLifecycle(t *testing.T) {
 		current := int64(0)
 		server := pinServer(t, pinChargeEnforce, 64*gi, &current, &now)
 		server.admitManualEvaluation = true
-		request := admitRequest{scopeID: "CONFINE-job-123-a", name: "job", owner: runner.ConfineUnknownOwner, discountable: true, peerSameUID: true, cpu: 1}
+		request := asHolder(admitRequest{scopeID: "CONFINE-job-123-a", name: "job", owner: runner.ConfineUnknownOwner, discountable: true, peerSameUID: true, cpu: 1})
 		queue, waiter, _, err := server.enqueueResolvedConfineAdmit("/slice", 10*gi, "pinned:client", 64*gi, request)
 		if err != nil {
 			t.Fatal(err)
@@ -481,7 +481,7 @@ func TestPinChargeReDeclareLifecycle(t *testing.T) {
 			t.Fatalf("resize: %v booking %d", err, waiter.ledgerCharge())
 		}
 		// The keeper re-declares the GRANTED reserve, the pin, with no eligibility.
-		_, again, _, err := server.enqueueReDeclare("/slice", 10*gi, "redeclare", admitRequest{scopeID: waiter.scopeID, peerSameUID: true, cpu: 1})
+		_, again, _, err := server.enqueueReDeclare("/slice", 10*gi, "redeclare", asHolder(admitRequest{scopeID: waiter.scopeID, peerSameUID: true, cpu: 1}))
 		if err != nil || again != waiter {
 			t.Fatalf("re-declare: %v same=%v", err, again == waiter)
 		}
@@ -498,7 +498,7 @@ func TestPinChargeReDeclareLifecycle(t *testing.T) {
 		server.admitManualEvaluation = true
 		var leases []*admitWaiter
 		for i, id := range []string{"CONFINE-a-1-a", "CONFINE-b-2-a", "CONFINE-c-3-a"} {
-			_, lease, _, err := server.enqueueReDeclare("/slice", 8*gi+int64(i), "redeclare", admitRequest{scopeID: id, peerSameUID: true, cpu: 1})
+			_, lease, _, err := server.enqueueReDeclare("/slice", 8*gi+int64(i), "redeclare", asHolder(admitRequest{scopeID: id, peerSameUID: true, cpu: 1}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -626,7 +626,7 @@ func runPinScenario(t *testing.T, mode pinChargeMode) pinScenarioResult {
 		result.Snapshots = append(result.Snapshots, fmt.Sprintf("%d %d %d %v %v", snap.outstanding, snap.queuedAheadBytes, snap.queuedReserveBytes, snap.scopeReserves, snap.scopePins))
 	}
 	enqueue := func(i int, pin int64, discountable bool) {
-		request := admitRequest{scopeID: fmt.Sprintf("CONFINE-j%d-%d-a", i, 100+i), name: fmt.Sprintf("j%d", i), owner: runner.ConfineUnknownOwner, discountable: discountable, pinned: true, peerSameUID: true, cpu: 1}
+		request := asHolder(admitRequest{scopeID: fmt.Sprintf("CONFINE-j%d-%d-a", i, 100+i), name: fmt.Sprintf("j%d", i), owner: runner.ConfineUnknownOwner, discountable: discountable, pinned: true, peerSameUID: true, cpu: 1})
 		_, w, _, err := server.enqueueResolvedConfineAdmit("/slice", pin, "pinned:client", 32*gi, request)
 		if err != nil {
 			t.Fatal(err)
@@ -651,7 +651,7 @@ func runPinScenario(t *testing.T, mode pinChargeMode) pinScenarioResult {
 	releaseAdmitWaiterLocked(queue, waiters[0])
 	queue.mu.Unlock()
 	pass()
-	if _, _, _, err := server.enqueueReDeclare("/slice", waiters[1].reserve, "redeclare", admitRequest{scopeID: waiters[1].scopeID, peerSameUID: true, cpu: 1}); err != nil && waiters[1].state == admitGranted {
+	if _, _, _, err := server.enqueueReDeclare("/slice", waiters[1].reserve, "redeclare", asHolder(admitRequest{scopeID: waiters[1].scopeID, peerSameUID: true, cpu: 1})); err != nil && waiters[1].state == admitGranted {
 		t.Fatal(err)
 	}
 	enqueue(4, 4*gi+9, true)

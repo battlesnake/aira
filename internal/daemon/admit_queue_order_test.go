@@ -622,9 +622,9 @@ func TestAdmitRestartDropsPushesAndBudgets(t *testing.T) {
 	if pushSeq, bypassed := readFields(q1, fresh); pushSeq != 0 || bypassed != 0 {
 		t.Fatalf("fresh waiter pushSeq=%d bypassed=%d, want 0/0", pushSeq, bypassed)
 	}
-	q2, survivor, code, err := restarted.enqueueReDeclare("/slice", 2*qGiB, "pinned:client", admitRequest{
+	q2, survivor, code, err := restarted.enqueueReDeclare("/slice", 2*qGiB, "pinned:client", asHolder(admitRequest{
 		scopeID: frontWaiter(2, "survivor", "s-1").scopeID, name: "survivor", owner: "s-1", cpu: 1, peerSameUID: true,
-	})
+	}))
 	if err != nil || code != "" {
 		t.Fatalf("re-declare code=%q err=%v", code, err)
 	}

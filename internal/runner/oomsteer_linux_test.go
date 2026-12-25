@@ -210,3 +210,26 @@ func TestPidInConfineScopeMatchesWholeElements(t *testing.T) {
 		t.Fatal("pidInConfineScope reported membership for a pid that does not exist")
 	}
 }
+
+// PIDInConfineScope takes a scope id and must look for the directory name confine gives
+// that scope. The positive half needs a run under `aira confine`.
+//
+// verifies: AIRA-417
+func TestPIDInConfineScopeMatchesTheScopeDirectory(t *testing.T) {
+	if PIDInConfineScope(os.Getpid(), "CONFINE-not-a-real-scope-1-a") {
+		t.Fatal("PIDInConfineScope matched a scope this process is not in")
+	}
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Skipf("cannot read /proc/self/cgroup: %v", err)
+	}
+	for _, element := range strings.Split(strings.TrimSpace(string(data)), "/") {
+		if id, ok := strings.CutPrefix(element, ".aira-"); ok {
+			if !PIDInConfineScope(os.Getpid(), id) {
+				t.Fatalf("PIDInConfineScope(self, %q) = false, but this process runs in %q", id, element)
+			}
+			return
+		}
+	}
+	t.Skip("this process is not in a confine scope")
+}
