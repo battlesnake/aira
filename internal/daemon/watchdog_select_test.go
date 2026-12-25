@@ -148,6 +148,45 @@ func TestChooseByCgroup(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-420 — narrowing measures against the winning tree, not the last
+// subtree taken, and stops above the minimum victim size (100 here).
+func TestChooseByCgroupNarrowingBounds(t *testing.T) {
+	// Each tree is a chain: rss[0] is the root's own, the last is the leaf's own.
+	chain := func(rss ...int64) map[int]watchdogProc {
+		var procs []watchdogProc
+		for i, own := range rss {
+			parent := 1
+			if i > 0 {
+				parent = 39 + i
+			}
+			procs = append(procs, proc(40+i, parent, "p", own, paneA))
+		}
+		return procTable(procs...)
+	}
+	for _, tc := range []struct {
+		name  string
+		procs map[int]watchdogProc
+		want  []int
+	}{
+		// 5 GiB tree, 3 GiB subtree, 1.6 GiB leaf, 2 GiB floor, scaled by 50.
+		{"leaf holds over half of the subtree but not of the tree", chain(100, 70, 80), []int{41, 42}},
+		{"the same shape well above the floor", chain(1000, 700, 800), []int{41, 42}},
+		{"exactly half of the tree", chain(200, 200), []int{40, 41}},
+		{"just over half of the tree", chain(199, 200), []int{41}},
+		{"over half through two levels", chain(100, 100, 300), []int{42}},
+		{"over half of the tree but below the floor", chain(20, 99), []int{40, 41}},
+		{"over half of the tree and exactly at the floor", chain(20, 100), []int{41}},
+		{"stops at the last level above the floor", chain(10, 10, 95), []int{41, 42}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := chooseByCgroup(tc.procs, selectDeps(tc.procs))
+			if !slices.Equal(choicePIDs(got), tc.want) {
+				t.Fatalf("targets=%v want %v", choicePIDs(got), tc.want)
+			}
+		})
+	}
+}
+
 // verifies: AIRA-419 — in every mode and with either choice, a confine
 // supervisor inside the victim's tree gets no signal, nor does its capped job.
 // Before, the supervisor got SIGTERM and SIGKILL, which took the job with it.
@@ -193,6 +232,8 @@ func TestIsConfineSupervisorCmdline(t *testing.T) {
 		"aira confine --name x -- make ci":                                     true,
 		"/home/u/.local/bin/aira --scope-dir /x confine -- make":               true,
 		"/proc/self/exe " + runner.ConfineSupervisorVerb + " --control c -- x": true,
+		"aira CONFINE -- x":        true, // the CLI lowercases its verb (AIRA-420)
+		"aira run -- CONFINE":      false,
 		"aira mcp":                 false,
 		"aira run -- echo confine": false,
 		"aira":                     false,

@@ -271,3 +271,30 @@ func TestRealCgroupOOMSteerFlipsTheFavouredVictimToTheOffender(t *testing.T) {
 		t.Fatalf("state still records %v after every scope returned to its baseline", state.applied)
 	}
 }
+
+// verifies: AIRA-420 — production deps, a real process left at 1000 by an earlier
+// daemon, an empty ledger (no supervisor has re-declared yet) and a slice with
+// room: the first pass writes the class baseline back.
+func TestRealCgroupOOMSteerRestoresARaisedScopeAfterRestart(t *testing.T) {
+	slice := cgrouptest.IsolatedScopeParent(t)
+	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+memory"), 0o644); err != nil {
+		cgrouptest.SkipOrFailRealCgroup(t, "memory controller not delegated to %s: %v", slice, err)
+	}
+	if err := os.WriteFile(filepath.Join(slice, "memory.max"), []byte(strconv.Itoa(1<<30)), 0o644); err != nil {
+		cgrouptest.SkipOrFailRealCgroup(t, "cannot set memory.max on %s: %v", slice, err)
+	}
+	scopePath, _ := steerRealScope(t, slice, "raised")
+	pid := steerRealJob(t, scopePath, 1<<20, runner.ConfineMaxOOMScoreAdj)
+	if got := steerReadAdj(t, pid); got != runner.ConfineMaxOOMScoreAdj {
+		t.Fatalf("setup: oom_score_adj = %d", got)
+	}
+
+	server := NewServer(Paths{})
+	server.admitResolveSlice = func(string) (string, bool, string) { return slice, true, "" }
+	state := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &state, realOOMSteerDeps(server))
+
+	if got := steerReadAdj(t, pid); got != runner.ConfineOOMScoreAdj {
+		t.Fatalf("after a restart the job still carries oom_score_adj %d, want %d", got, runner.ConfineOOMScoreAdj)
+	}
+}

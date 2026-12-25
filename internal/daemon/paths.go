@@ -255,10 +255,12 @@ func sliceCeilingIntervalFromEnv() (time.Duration, error) {
 }
 
 // AIRA-113. The oom-steer subsystem's two settings, in the same
-// mode-then-the-rest shape as the slice ceiling's pair above and default-OFF for
-// the same reason: it writes /proc/<pid>/oom_score_adj for processes it does not
-// own, so "off is exactly today's behaviour" must stay true, and a typo in the
-// interval must not refuse to start a daemon that did not ask for the subsystem.
+// mode-then-the-rest shape as the slice ceiling's pair above. The default is
+// ENFORCE (owner decision, AIRA-420): job caps may add up to more than the slice
+// limit, and docs/superpowers/specs/2026-11-15-cap-headroom-design.md makes
+// steering a precondition for that. Without it an OOM at the slice limit kills
+// the largest job rather than the one over its booking. Only an explicit "off"
+// skips the interval check.
 func oomSteerModeFromEnv() (oomSteerMode, error) {
 	mode := oomSteerMode(strings.TrimSpace(os.Getenv("AIRA_DAEMON_OOM_STEER_MODE")))
 	if mode == "" {

@@ -248,7 +248,8 @@ func TestTwoClientsWithDifferentRuntimeDirsGetOneDaemon(t *testing.T) {
 		command.Dir = project
 		command.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "XDG_STATE_HOME=" + state,
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@invalid",
-			"AIRA_DAEMON_SCOPE_REAP_INTERVAL=disabled", "AIRA_DAEMON_REAP_INTERVAL=disabled"}
+			"AIRA_DAEMON_SCOPE_REAP_INTERVAL=disabled", "AIRA_DAEMON_REAP_INTERVAL=disabled",
+			"AIRA_DAEMON_OOM_STEER_MODE=off"}
 		if runtime != "" {
 			command.Env = append(command.Env, "XDG_RUNTIME_DIR="+runtime)
 		}

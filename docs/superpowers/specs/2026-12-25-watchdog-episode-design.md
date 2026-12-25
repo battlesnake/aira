@@ -54,7 +54,8 @@ pressure. The lock file half is kept: two daemons with different state directori
    (terminal, shell, multiplexer) are spared; its children are not. Killing those ends the session, which is
    what the removed systemd-oomd policy did wrong.
 3. Trees stay inside one cgroup and are ranked by summed RSS, so sixteen 1.5 GiB workers count as 24 GiB.
-4. Within the heaviest tree, the victim is the innermost process that still holds more than half of it.
+4. Within the heaviest tree, the victim is the innermost process whose subtree still holds more than half of
+   that whole tree and is not below the smallest victim size.
 
 In observe, each action logs a `watchdog choice:` line beside what the original choice did. In enforce the
 original choice does not run; deleting `watchdog_select_ancestor.go`, its test and the mode is one commit.
