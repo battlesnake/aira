@@ -1,5 +1,8 @@
 # AIRA watchdog — MemAvailable-authoritative trip (whale-watchdog parity) + observe visibility
 
+Amended 2026-12-25 by `2026-12-25-watchdog-episode-design.md`: the thresholds are now shares of MemTotal, and
+the episode state and audit rows below are no longer as described here.
+
 Status: PLAN v4 (builder-ready) — folds three gate rounds to convergence: Sol v1 GATE-FAIL
 (direction: MemAvailable-authoritative, not OR-hybrid) → Sol v2 GATE-FAIL (no P0; core
 confirmed sound) → Sol confirm (2 enforce-path items, below) and Fable v1/v2/confirm

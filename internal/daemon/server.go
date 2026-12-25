@@ -400,6 +400,10 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	if err != nil {
 		return err
 	}
+	watchdogSelect, err := watchdogSelectModeFromEnv()
+	if err != nil {
+		return err
+	}
 	sliceCeilingMode, sliceCeilingInterval, sliceCeilingPolicyFromEnv, err := sliceCeilingConfigFromEnv()
 	if err != nil {
 		return err
@@ -639,7 +643,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	watchdogDone := make(chan struct{})
 	watchdogRuntimeDeps := watchdogDeps{}
 	if watchdogMode != watchdogOff {
-		watchdogRuntimeDeps = realWatchdogDeps(s)
+		watchdogRuntimeDeps = realWatchdogDeps(s, watchdogSelect)
 	}
 	go func() {
 		defer close(watchdogDone)

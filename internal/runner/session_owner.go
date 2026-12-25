@@ -10,6 +10,9 @@ import (
 // an agent harness names the session a command runs in, and the prefix that
 // makes it an AIRA identity.
 type SessionHarness struct {
+	// Name is also the harness's process name (comm). The memory watchdog spares
+	// processes by it, but not a helper with another name (OpenCode's
+	// opencode.exe server).
 	Name    string
 	Prefix  string
 	EnvVars []string
