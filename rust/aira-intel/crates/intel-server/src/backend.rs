@@ -52,8 +52,9 @@ fn read_packed_ref(common_dir: &Path, ref_name: &str) -> Option<String> {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let sha = parts.next()?;
-        let rname = parts.next()?;
+        let (Some(sha), Some(rname)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         if rname == ref_name && is_git_hex_oid(sha) {
             return Some(sha.to_string());
         }
@@ -61,8 +62,42 @@ fn read_packed_ref(common_dir: &Path, ref_name: &str) -> Option<String> {
     None
 }
 
+fn resolve_origin_head_branch(common_dir: &Path) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD")) {
+        let trimmed = raw.trim();
+        let sym = trimmed
+            .strip_prefix("ref:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Some(branch) = sym
+            .strip_prefix("refs/remotes/origin/")
+            .or_else(|| sym.strip_prefix("refs/heads/"))
+            .filter(|b| !b.is_empty())
+        {
+            return Some(branch.to_string());
+        }
+    }
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(common_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sym = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    sym.strip_prefix("refs/remotes/origin/")
+        .or_else(|| sym.strip_prefix("refs/heads/"))
+        .filter(|b| !b.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn resolve_ref_in_common_dir(common_dir: &Path, ref_name: &str) -> Option<String> {
-    // 1. Fast path: loose ref file `<common_dir>/refs/heads/{main,master}` (~5µs, zero subprocesses).
+    // 1. Fast path: loose ref file `<common_dir>/refs/heads/<branch>` (~5µs, zero subprocesses).
     if let Ok(raw) = fs::read_to_string(common_dir.join(ref_name)) {
         let trimmed = raw.trim();
         if is_git_hex_oid(trimmed) {
@@ -92,14 +127,21 @@ fn resolve_ref_in_common_dir(common_dir: &Path, ref_name: &str) -> Option<String
 }
 
 /// Resolves the repository's default branch commit SHA strictly from `repo_common_dir`
-/// (`refs/heads/main` or `refs/heads/master`), NEVER from a caller's feature worktree `HEAD`.
+/// (honoring `refs/remotes/origin/HEAD` first to match `intel-store`, then
+/// `refs/heads/main` / `refs/heads/master`), NEVER from a caller's feature worktree `HEAD`.
 pub fn resolve_default_branch_sha(repo_common_dir: &Path) -> Option<String> {
     if !repo_common_dir.exists() {
         return None;
     }
+    if let Some(origin_branch) = resolve_origin_head_branch(repo_common_dir) {
+        let local_ref = format!("refs/heads/{origin_branch}");
+        if let Some(sha) = resolve_ref_in_common_dir(repo_common_dir, &local_ref) {
+            return Some(sha);
+        }
+    }
+
     let prefer_master = fs::read_to_string(repo_common_dir.join("HEAD"))
         .ok()
-        .or_else(|| fs::read_to_string(repo_common_dir.join("refs/remotes/origin/HEAD")).ok())
         .is_some_and(|h| h.trim() == "ref: refs/heads/master");
 
     let candidates = if prefer_master {
@@ -1697,16 +1739,19 @@ impl ToolBackend for LiveBackend {
         params: &SyncParams,
     ) -> Result<BackendOutput<SyncData>, BackendError> {
         let _ = self.load_worktree_config(scope)?;
-        let (state, report) =
+        let (leader_state, report) =
             self.auto_sync
                 .run_or_join_sync(&scope.repo_common_dir, params.force, || {
                     self.store
                         .sync_with_report_shared(scope, params.force)
                         .map_err(|e| map_store_error(self.store.as_ref(), scope, e))
                 })?;
+        // Refresh caller-scoped `overlay_files` in case this caller joined a sync
+        // initiated from another worktree sharing the same `repo_common_dir`.
+        let caller_state = self.store.index_state(scope).unwrap_or(leader_state);
         Ok(BackendOutput::ok(
             report,
-            self.stamp_index_state(scope, state),
+            self.stamp_index_state(scope, caller_state),
             false,
         ))
     }
@@ -1899,7 +1944,7 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &EmbedParams,
     ) -> Result<BackendOutput<EmbedResult>, BackendError> {
-        let (state, result) =
+        let (leader_state, result) =
             self.auto_sync
                 .run_or_join_embed(&scope.repo_common_dir, params, || {
                     let _overlay_guard = self.store.begin_rpc_overlay_scope();
@@ -1914,9 +1959,10 @@ impl ToolBackend for LiveBackend {
                     )?;
                     Ok((state, result))
                 })?;
+        let caller_state = self.store.index_state(scope).unwrap_or(leader_state);
         Ok(BackendOutput::ok(
             result,
-            self.stamp_index_state(scope, state),
+            self.stamp_index_state(scope, caller_state),
             false,
         ))
     }
@@ -2476,14 +2522,30 @@ mod tests {
             Some(main_v2.as_str()),
             "shared base index must advance to refs/heads/main, never feature HEAD"
         );
+
+        // 3. Explicit `sync` on dirty `feat_scope` preserves `feat_scope`'s live `overlay_files >= 30`.
+        let feat_sync = backend
+            .sync(&feat_scope, &SyncParams { force: false })
+            .expect("sync from feat_scope");
+        assert!(
+            feat_sync.index_state.overlay_files >= 30,
+            "caller-scoped overlay_files must reflect feat_scope, got {:?}",
+            feat_sync.index_state
+        );
     }
 
     #[test]
     fn single_flight_sync_and_embed_join_per_common_dir() {
+        use std::sync::Barrier;
+
         let ctrl = AutoSyncController::new(Duration::from_secs(60));
         let active_syncs = Arc::new(AtomicUsize::new(0));
         let max_active_syncs = Arc::new(AtomicUsize::new(0));
         let total_sync_runs = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(4));
+        let (leader_entered_tx, leader_entered_rx) = mpsc::channel();
+        let (release_leader_tx, release_leader_rx) = mpsc::channel();
+        let release_shared = Arc::new(Mutex::new(release_leader_rx));
 
         let ctrl_arc = Arc::new(ctrl);
         let mut handles = Vec::new();
@@ -2492,12 +2554,17 @@ mod tests {
             let act = Arc::clone(&active_syncs);
             let max_act = Arc::clone(&max_active_syncs);
             let runs = Arc::clone(&total_sync_runs);
+            let bar = Arc::clone(&start_barrier);
+            let entered = leader_entered_tx.clone();
+            let rel = Arc::clone(&release_shared);
             handles.push(thread::spawn(move || {
+                bar.wait();
                 c.run_or_join_sync("/same/.git", false, || {
                     let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
                     max_act.fetch_max(cur, Ordering::SeqCst);
                     runs.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(Duration::from_millis(80));
+                    let _ = entered.send(());
+                    let _ = rel.lock().unwrap().recv_timeout(Duration::from_secs(5));
                     act.fetch_sub(1, Ordering::SeqCst);
                     Ok((
                         IndexState::ready("joined-sha", 0),
@@ -2510,6 +2577,14 @@ mod tests {
                 })
             }));
         }
+        leader_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader entered sync");
+        // Give the 3 barrier-aligned peer threads a brief window to park on `sync_cvar`
+        // before releasing the leader so the test never flakes under heavy VM CPU load.
+        thread::sleep(Duration::from_millis(100));
+        let _ = release_leader_tx.send(());
+
         for h in handles {
             let (st, data) = h.join().unwrap().expect("joined sync ok");
             assert_eq!(st.base_sha.as_deref(), Some("joined-sha"));
@@ -2521,6 +2596,75 @@ mod tests {
             1,
             "concurrent force=false syncs on same common_dir must coalesce into 1 run"
         );
+    }
+
+    #[test]
+    fn resolve_default_branch_sha_honors_origin_head_over_stale_main_and_tolerates_malformed_packed_refs(
+    ) {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-origin-head-")
+            .tempdir()
+            .expect("tempdir");
+        let common_dir = tmp.path().join(".git");
+        fs::create_dir_all(common_dir.join("refs/heads")).unwrap();
+        fs::create_dir_all(common_dir.join("refs/remotes/origin")).unwrap();
+
+        let sha_stale_main = "1111111111111111111111111111111111111111";
+        let sha_master = "2222222222222222222222222222222222222222";
+        let sha_trunk = "3333333333333333333333333333333333333333";
+
+        // Common dir HEAD is detached (NOT `ref: refs/heads/master`), a stale loose `main`
+        // exists, `master` and `trunk` live in `packed-refs` AFTER a malformed 1-token line,
+        // and `refs/remotes/origin/HEAD` points to `refs/remotes/origin/master`.
+        fs::write(
+            common_dir.join("HEAD"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("refs/heads/main"),
+            format!("{sha_stale_main}\n"),
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("packed-refs"),
+            format!(
+                "# pack-refs with: peeled fully-peeled sorted\nmalformed_single_token_line\n{sha_master} refs/heads/master\n{sha_trunk} refs/heads/trunk\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            common_dir.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/master\n",
+        )
+        .unwrap();
+
+        // 1. `origin/HEAD -> origin/master` wins over stale `refs/heads/main` and survives malformed packed-refs line!
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(sha_master)
+        );
+
+        // 2. `origin/HEAD -> origin/trunk` resolves custom default branch `refs/heads/trunk`!
+        fs::write(
+            common_dir.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/trunk\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(sha_trunk)
+        );
+
+        // 3. Repository with neither `origin/HEAD` nor `main`/`master` returns `None` (never feature HEAD).
+        let _ = fs::remove_file(common_dir.join("refs/remotes/origin/HEAD"));
+        let _ = fs::remove_file(common_dir.join("refs/heads/main"));
+        fs::write(
+            common_dir.join("packed-refs"),
+            format!("{sha_trunk} refs/heads/feat-only\n"),
+        )
+        .unwrap();
+        assert_eq!(resolve_default_branch_sha(&common_dir), None);
     }
 
     #[test]

@@ -579,3 +579,171 @@ func TestClientCanonicalizesWirePathsFromSubdirectoryAndTildeWithoutCorruptingSy
 		t.Fatalf("short test client sync timeout = %v, want 80ms", got)
 	}
 }
+
+func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTarget(t *testing.T) {
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoA := filepath.Join(tmpResolved, "repo-a")
+	repoB := filepath.Join(tmpResolved, "repo-b")
+	subInternal := filepath.Join(repoB, "internal")
+	subStoreDir := filepath.Join(subInternal, "store")
+	docsDevDir := filepath.Join(repoB, "docs", "dev")
+	airaDir := filepath.Join(repoB, ".aira")
+	cmdAiraDir := filepath.Join(repoB, "cmd", "aira")
+	for _, d := range []string{repoA, subStoreDir, docsDevDir, airaDir, cmdAiraDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	initRepo := func(dir string) {
+		t.Helper()
+		for _, args := range [][]string{
+			{"init", "-q"},
+			{"-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "init"},
+		} {
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+	}
+	initRepo(repoA)
+	initRepo(repoB)
+
+	styleGuide := filepath.Join(docsDevDir, "docs-style-guide.md")
+	airaCfg := filepath.Join(airaDir, "config")
+	intelGo := filepath.Join(cmdAiraDir, "intel.go")
+	repoBMod := filepath.Join(repoB, "go.mod")
+	for p, body := range map[string]string{
+		styleGuide: "# Style\n",
+		airaCfg:    "{}\n",
+		intelGo:    "package main\n",
+		repoBMod:   "module repob\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sock := shortSocketPath(t)
+	var mu sync.Mutex
+	var got []Request
+	startFakeIntelServer(t, sock, func(req Request) Response {
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		return Response{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, OK: true, Status: StatusOK}
+	})
+	client := &Client{SocketPath: sock, Timeout: DefaultTimeout}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Counterexamples 1 & 2: Standing in `<repoB>/internal` (where `internal/store` is a directory!).
+	if err := os.Chdir(subInternal); err != nil {
+		t.Fatal(err)
+	}
+	internalScope, err := ResolveRepoScope(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope in internal: %v", err)
+	}
+
+	// 1a. Repo-root-relative Docs.Path & Impact.Path from a subdirectory must fall back to WorktreeDir!
+	_ = client.Docs(context.Background(), internalScope, DocsParams{Operation: "toc", Path: "docs/dev/docs-style-guide.md"})
+	_ = client.Impact(context.Background(), internalScope, ImpactParams{Operation: "query_structured", Path: ".aira/config", Selector: "intel"})
+
+	// 1b. Directory-name collision (`internal/store` is a dir): `Inspect(Target: "store")` MUST stay `"store"` (symbol lookup)!
+	//     And `Foo.Bar` MUST stay `"Foo.Bar"`.
+	_ = client.Inspect(context.Background(), internalScope, InspectParams{
+		Target:    "store",
+		Targets:   []string{"Foo.Bar"},
+		Operation: "target",
+	})
+
+	// 1c. Mid-path `..` in `Inspect` (`cmd/aira/../aira/intel.go`) from repo root / scope_dir MUST be collapsed!
+	rootScope, err := ResolveRepoScope(context.Background(), repoB, "")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope(repoB): %v", err)
+	}
+	_ = client.Inspect(context.Background(), rootScope, InspectParams{
+		Target:    "cmd/aira/../aira/intel.go",
+		Operation: "outline",
+	})
+
+	// 1d. Standing in external `repoA` while targeting a file in `repoB` (`scopeDir == ""`) MUST NOT leak `repoA` into `inWorktreeDir`!
+	if err := os.Chdir(repoA); err != nil {
+		t.Fatal(err)
+	}
+	crossScope, err := ResolveRepoScope(context.Background(), "", intelGo)
+	if err != nil {
+		t.Fatalf("ResolveRepoScope cross-repo target: %v", err)
+	}
+	if crossScope.WorktreeDir != repoB {
+		t.Fatalf("crossScope.WorktreeDir = %q, want %q", crossScope.WorktreeDir, repoB)
+	}
+	_ = client.Docs(context.Background(), crossScope, DocsParams{Operation: "toc", Path: "docs/dev/docs-style-guide.md"})
+	_ = client.Impact(context.Background(), crossScope, ImpactParams{Operation: "preflight", Targets: []string{"go.mod", "cmd/aira/../aira/intel.go"}})
+
+	// 1e. DiagnoseParams v1.2 `exit_code` and `terminated_by` wire serialization.
+	exitCode := 137
+	_ = client.Diagnose(context.Background(), rootScope, DiagnoseParams{
+		JobName:      "oom-job",
+		ExitCode:     &exitCode,
+		TerminatedBy: "oom",
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 7 {
+		t.Fatalf("got %d requests, want 7", len(got))
+	}
+
+	var dp0 DocsParams
+	_ = json.Unmarshal(got[0].Params, &dp0)
+	if dp0.Path != styleGuide {
+		t.Fatalf("subdir repo-relative Docs.Path = %q, want %q", dp0.Path, styleGuide)
+	}
+
+	var imp1 ImpactParams
+	_ = json.Unmarshal(got[1].Params, &imp1)
+	if imp1.Path != airaCfg {
+		t.Fatalf("subdir repo-relative Impact.Path = %q, want %q", imp1.Path, airaCfg)
+	}
+
+	var insp2 InspectParams
+	_ = json.Unmarshal(got[2].Params, &insp2)
+	if insp2.Target != "store" || len(insp2.Targets) != 1 || insp2.Targets[0] != "Foo.Bar" {
+		t.Fatalf("directory collision / symbol target corrupted: %+v", insp2)
+	}
+
+	var insp3 InspectParams
+	_ = json.Unmarshal(got[3].Params, &insp3)
+	if insp3.Target != intelGo {
+		t.Fatalf("mid-path .. Target = %q, want %q", insp3.Target, intelGo)
+	}
+
+	var dp4 DocsParams
+	_ = json.Unmarshal(got[4].Params, &dp4)
+	if dp4.Path != styleGuide {
+		t.Fatalf("cross-repo Docs.Path leaked external cwd: got %q, want %q", dp4.Path, styleGuide)
+	}
+
+	var imp5 ImpactParams
+	_ = json.Unmarshal(got[5].Params, &imp5)
+	if len(imp5.Targets) != 2 || imp5.Targets[0] != "go.mod" || imp5.Targets[1] != intelGo {
+		t.Fatalf("cross-repo Impact.Targets = %v, want [go.mod %s]", imp5.Targets, intelGo)
+	}
+
+	var diag6 DiagnoseParams
+	_ = json.Unmarshal(got[6].Params, &diag6)
+	if diag6.ExitCode == nil || *diag6.ExitCode != 137 || diag6.TerminatedBy != "oom" {
+		t.Fatalf("DiagnoseParams v1.2 wire mismatch: %+v", diag6)
+	}
+}

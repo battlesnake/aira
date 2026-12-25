@@ -261,6 +261,11 @@ pub fn run_embed(
     params: &EmbedParams,
     index_state: IndexState,
 ) -> Result<EmbedResult, BackendError> {
+    if params.max_chunks == Some(0) {
+        return Err(BackendError::InvalidArgument(
+            "embed `max_chunks` must be >= 1".to_string(),
+        ));
+    }
     let start = Instant::now();
     let Some(embed_url) = config
         .gpu
@@ -1097,12 +1102,28 @@ mod tests {
                 batch_size: Some(2),
                 max_chunks: Some(2),
             },
-            idx_state,
+            idx_state.clone(),
         )
         .expect("pass 4");
         assert_eq!(p4.chunks_embedded, 0);
         assert_eq!(p4.chunks_skipped, 5);
         assert_eq!(p4.total_embeddings, 5);
         assert_eq!(srv.embed_calls.load(Ordering::Acquire), 3);
+
+        // max_chunks: Some(0) over RPC rejected with BackendError::InvalidArgument (matching CLI).
+        let zero_err = run_embed(
+            &source,
+            &scope,
+            &cfg,
+            &EmbedParams {
+                scope: EmbedScope::Docs,
+                force: false,
+                batch_size: Some(2),
+                max_chunks: Some(0),
+            },
+            idx_state,
+        )
+        .unwrap_err();
+        assert!(matches!(zero_err, BackendError::InvalidArgument(_)));
     }
 }

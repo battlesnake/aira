@@ -754,15 +754,22 @@ fn value_output_to_response(
                 out.truncated,
                 elapsed_ms,
             ),
-            ResponseStatus::Unevaluated => RpcResponse::unevaluated(
-                request_id,
-                out.code
-                    .unwrap_or_else(|| codes::U_INTEL_UNEVALUATED.to_string()),
-                out.message
-                    .unwrap_or_else(|| "result could not be established".to_string()),
-                out.index_state,
-                elapsed_ms,
-            ),
+            ResponseStatus::Unevaluated => {
+                let mut resp = RpcResponse::unevaluated(
+                    request_id,
+                    out.code
+                        .unwrap_or_else(|| codes::U_INTEL_UNEVALUATED.to_string()),
+                    out.message
+                        .unwrap_or_else(|| "result could not be established".to_string()),
+                    out.index_state,
+                    elapsed_ms,
+                );
+                if !out.data.is_null() {
+                    resp.data = Some(out.data);
+                    resp.truncated = out.truncated;
+                }
+                resp
+            }
             ResponseStatus::Error => RpcResponse::error(
                 request_id,
                 out.code

@@ -133,6 +133,8 @@ type DiagnoseParams struct {
 	LogPath       string  `json:"log_path,omitempty"`
 	JobName       string  `json:"job_name,omitempty"`
 	IncludeSlices *bool   `json:"include_slices,omitempty"`
+	ExitCode      *int    `json:"exit_code,omitempty"`
+	TerminatedBy  string  `json:"terminated_by,omitempty"`
 	BudgetTokens  *uint32 `json:"budget_tokens,omitempty"`
 }
 
