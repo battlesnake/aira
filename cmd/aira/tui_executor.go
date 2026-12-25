@@ -244,9 +244,11 @@ func (e *tuiExecutor) worker() {
 		case job := <-e.jobs:
 			switch {
 			case job.Palette != nil:
+				countTUIVerbUse(job.Palette.Verb)
 				result := executePaletteRequest(e.ctx, e.dispatcher, e.scope, *job.Palette)
 				e.deliver(tuiMessage{Kind: msgPaletteResult, PaletteResult: result.Text, PaletteDetails: result.Details, PaletteOutcome: result.Outcome})
 			case job.Search != "":
+				countTUIVerbUse("grep")
 				e.deliver(tuiMessage{Kind: msgBoardSearchResult, BoardSearch: fetchBoardSearch(e.ctx, e.dispatcher, e.scope, job.Search)})
 			case job.Get != "":
 				e.deliver(tuiMessage{Kind: msgBoardGetResult, BoardGet: fetchBoardGet(e.ctx, e.dispatcher, e.scope, job.Get)})

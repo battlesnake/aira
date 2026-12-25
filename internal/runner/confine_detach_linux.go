@@ -868,7 +868,7 @@ func SuperviseConfineDetached(ctx context.Context, controlPath string, readyFD, 
 	cwd, _ := os.Getwd()
 	record := ConfineDetachRecord{
 		Schema: ConfineDetachSchema, ScopeID: scopeID,
-		Name: request.Name, Owner: request.Owner, Argv: append([]string(nil), request.Argv...),
+		Name: request.Name, Owner: request.Owner, Argv: RedactArgv(request.Argv),
 		Cwd: cwd, DelegateRAM: request.DelegateRAM, EnvDigest: confineEnvironmentDigest(request.Env),
 		Supervisor: supervisor,
 		Phase:      ConfineDetachPhaseStarting, StartedAt: nowString(nil),

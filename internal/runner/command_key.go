@@ -210,25 +210,18 @@ func isCommandToken(token string) bool {
 	return true
 }
 
-// CommandPreview renders a human-readable bounded preview of argv with common
-// secret-bearing flags, assignments, HTTP auth/cookie headers, and URL userinfo
-// redacted (including inside multi-token shell strings).
-func CommandPreview(argv []string) string {
-	redacted := redactPreviewTokens(argv)
-	preview := strings.Join(redacted, " ")
-	runes := []rune(preview)
-	if len(runes) > 240 {
-		return string(runes[:237]) + "..."
-	}
-	return preview
-}
-
-func redactPreviewTokens(tokens []string) []string {
-	redacted := make([]string, 0, len(tokens))
+// RedactArgv returns a copy of argv with common secret-bearing flags,
+// assignments, HTTP auth/cookie headers and URL userinfo redacted (including
+// inside multi-token shell strings). Every command line AIRA stores goes through
+// it before it is written; the argv that is launched never does.
+//
+// covers: AIRA-418
+func RedactArgv(argv []string) []string {
+	redacted := make([]string, 0, len(argv))
 	redactNext := false
 	headerNext := false
 	bearerNext := false
-	for _, token := range tokens {
+	for _, token := range argv {
 		if redactNext {
 			redacted = append(redacted, "<redacted>")
 			redactNext = false
@@ -373,7 +366,12 @@ func redactShellString(script string) string {
 			tokens = append(tokens, sp.token)
 		}
 	}
-	redactedTokens := redactPreviewTokens(tokens)
+	if len(tokens) == 1 && tokens[0] == script && strings.ContainsAny(script, " \t\r\n") {
+		// The only whitespace is inside quotes (`X='a b'`), so splitting gained
+		// nothing and handing the token back would recurse for ever.
+		return redactQuotedParts(script)
+	}
+	redactedTokens := RedactArgv(tokens)
 	var b strings.Builder
 	b.Grow(len(script))
 	ti := 0
@@ -383,6 +381,29 @@ func redactShellString(script string) string {
 			b.WriteString(redactedTokens[ti])
 			ti++
 		}
+	}
+	return b.String()
+}
+
+// redactQuotedParts redacts the contents of each quoted part of one shell word.
+func redactQuotedParts(word string) string {
+	var b strings.Builder
+	b.Grow(len(word))
+	for i := 0; i < len(word); {
+		quote := word[i]
+		b.WriteByte(quote)
+		i++
+		if quote != '\'' && quote != '"' {
+			continue
+		}
+		start := i
+		for i < len(word) && word[i] != quote {
+			if word[i] == '\\' && quote == '"' && i+1 < len(word) {
+				i++
+			}
+			i++
+		}
+		b.WriteString(redactShellString(word[start:i]))
 	}
 	return b.String()
 }

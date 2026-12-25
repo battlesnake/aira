@@ -36,6 +36,8 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "__confine-setup" {
 		os.Exit(runner.RunConfineSetup(os.Args[2:], os.Stderr))
 	}
+	countVerbUse = sendVerbUse
+	countCLIVerbUse(os.Args[1:])
 	os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -1482,8 +1484,10 @@ func runConfineReportCommand(ctx context.Context, options map[string]string, std
 		}
 	}
 	report := runner.ConfinePeakReport{
-		Kind:        kind,
-		Signature:   options["signature"],
+		Kind: kind,
+		// A pytest-worker subject is the pytest command line joined by \x1f, and it is
+		// stored (AIRA-418).
+		Signature:   strings.Join(runner.RedactArgv(strings.Split(options["signature"], "\x1f")), "\x1f"),
 		OOM:         options["oom"] == "true",
 		BudgetBasis: options["budget-basis"],
 		Repo:        strings.TrimSpace(options["repo"]),

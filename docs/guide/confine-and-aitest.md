@@ -62,10 +62,12 @@ Every confined scope runs with:
 
 ## Detached Jobs, Logs, and Event-Driven Waits
 
-Use `--detach` for long runs (gates, corpus runs, sims) so the supervisor runs session-independently and captures stdout/stderr to durable files:
+Use `--detach` for long runs (gates, corpus runs, sims) so the supervisor runs session-independently and captures stdout/stderr to durable files. It is the default for an agent session whose harness does not report the end of a long command: start detached, follow the log, then take the exit status from `--wait`. If the harness cuts the wait off, the job keeps running; repeat the wait.
 
 ```sh
 aira confine --detach --name ci-gate -- make ci
+aira confine-log ci-gate --follow   # returns when the job ends
+aira confine --wait ci-gate         # exits with the job's status
 ```
 
 `--detach` exits `0` once the supervisor launches — **not** when the job finishes. Use AIRA's event-driven waiter and log reader instead of polling `pgrep` (polling `pgrep -f` routinely matches its own shell loop and deadlocks):

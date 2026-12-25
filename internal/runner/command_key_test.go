@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -47,21 +48,21 @@ func TestNormaliseCommandKey(t *testing.T) {
 	}
 }
 
-func TestCommandPreviewRedactsSecretsAndBoundsLength(t *testing.T) {
-	got := CommandPreview([]string{"curl", "--token", "secret-val", "API_KEY=xyz", "--header=ok"})
+func TestFormatArgvPreviewRedactsSecretsAndBoundsLength(t *testing.T) {
+	got := FormatArgvPreview([]string{"curl", "--token", "secret-val", "API_KEY=xyz", "--header=ok"})
 	if strings.Contains(got, "secret-val") || strings.Contains(got, "xyz") {
-		t.Fatalf("CommandPreview leaked secret: %q", got)
+		t.Fatalf("FormatArgvPreview leaked secret: %q", got)
 	}
 	if got != "curl --token <redacted> API_KEY=<redacted> --header=ok" {
-		t.Fatalf("CommandPreview = %q", got)
+		t.Fatalf("FormatArgvPreview = %q", got)
 	}
 
-	shellGot := CommandPreview([]string{"sh", "-c", "FOO=1 API_KEY=sk-secret --api-token=tok-123 pytest"})
+	shellGot := FormatArgvPreview([]string{"sh", "-c", "FOO=1 API_KEY=sk-secret --api-token=tok-123 pytest"})
 	if strings.Contains(shellGot, "sk-secret") || strings.Contains(shellGot, "tok-123") || !strings.Contains(shellGot, "FOO=1") {
-		t.Fatalf("CommandPreview shell string redaction failed: %q", shellGot)
+		t.Fatalf("FormatArgvPreview shell string redaction failed: %q", shellGot)
 	}
 
-	headerGot := CommandPreview([]string{
+	headerGot := FormatArgvPreview([]string{
 		"curl",
 		"-H", "Authorization: Bearer secret-jwt",
 		"-H", "Cookie: sid=cookie-secret",
@@ -70,26 +71,26 @@ func TestCommandPreviewRedactsSecretsAndBoundsLength(t *testing.T) {
 	})
 	for _, leaked := range []string{"secret-jwt", "cookie-secret", "inline-secret"} {
 		if strings.Contains(headerGot, leaked) {
-			t.Fatalf("CommandPreview leaked header secret %q in %q", leaked, headerGot)
+			t.Fatalf("FormatArgvPreview leaked header secret %q in %q", leaked, headerGot)
 		}
 	}
 	if !strings.Contains(headerGot, "Accept: application/json") {
-		t.Fatalf("CommandPreview over-redacted safe header: %q", headerGot)
+		t.Fatalf("FormatArgvPreview over-redacted safe header: %q", headerGot)
 	}
 
-	urlGot := CommandPreview([]string{"git", "clone", "https://user:secret@host/path"})
+	urlGot := FormatArgvPreview([]string{"git", "clone", "https://user:secret@host/path"})
 	if urlGot != "git clone https://[REDACTED]@host/path" {
-		t.Fatalf("CommandPreview URL userinfo = %q, want %q", urlGot, "git clone https://[REDACTED]@host/path")
+		t.Fatalf("FormatArgvPreview URL userinfo = %q, want %q", urlGot, "git clone https://[REDACTED]@host/path")
 	}
 
-	shellComposite := CommandPreview([]string{"bash", "-lc", `curl -H "Authorization: Bearer sh-secret" https://u:pw@example.com/p`})
+	shellComposite := FormatArgvPreview([]string{"bash", "-lc", `curl -H "Authorization: Bearer sh-secret" https://u:pw@example.com/p`})
 	if strings.Contains(shellComposite, "sh-secret") || strings.Contains(shellComposite, "u:pw") || !strings.Contains(shellComposite, "https://[REDACTED]@example.com/p") {
-		t.Fatalf("CommandPreview composite shell redaction failed: %q", shellComposite)
+		t.Fatalf("FormatArgvPreview composite shell redaction failed: %q", shellComposite)
 	}
 
-	long := CommandPreview([]string{"cmd", strings.Repeat("a", 300)})
-	if len([]rune(long)) != 240 || !strings.HasSuffix(long, "...") {
-		t.Fatalf("CommandPreview bound failed: len=%d %q", len([]rune(long)), long)
+	long := FormatArgvPreview([]string{"cmd", strings.Repeat("a", 300)})
+	if len([]rune(long)) != maxArgvPreviewRunes+len("...") || !strings.HasSuffix(long, "...") {
+		t.Fatalf("FormatArgvPreview bound failed: len=%d %q", len([]rune(long)), long)
 	}
 }
 
@@ -182,5 +183,33 @@ func TestEstimateMemoryReserveWithFallback(t *testing.T) {
 	reserve, ok, basis = EstimateMemoryReserveWithFallback(exactCold, PeakRSSStats{}, 0)
 	if ok || reserve != 0 || !strings.HasPrefix(basis, "fallback:") {
 		t.Fatalf("both cold = (%d, %v, %q), want fallback", reserve, ok, basis)
+	}
+}
+
+// verifies: AIRA-418 — a shell word whose only whitespace is inside quotes used to
+// recurse until the stack overflowed, which would have crashed every launch of
+// such a script once the redactor was called; its contents are still redacted.
+func TestRedactArgvTerminatesOnQuotedShellWords(t *testing.T) {
+	for _, tc := range []struct{ script, want string }{
+		{`X='a b'`, `X='a b'`},
+		{`X="a b`, `X="a b`},
+		{`echo;'curl --token abc'`, `echo;'curl --token <redacted>'`},
+		{`--opts="-k x API_KEY=abc"`, `--opts="-k x API_KEY=<redacted>"`},
+		{`"a b"'c d'`, `"a b"'c d'`},
+	} {
+		if got := RedactArgv([]string{"sh", "-c", tc.script})[2]; got != tc.want {
+			t.Errorf("RedactArgv(%s) = %s, want %s", tc.script, got, tc.want)
+		}
+	}
+	random := rand.New(rand.NewPCG(1, 2))
+	const alphabet = `ab '"\=-: ;`
+	for range 200_000 {
+		script := make([]byte, 1+random.IntN(12))
+		for i := range script {
+			script[i] = alphabet[random.IntN(len(alphabet))]
+		}
+		if got := RedactArgv([]string{string(script)}); got[0] != string(script) {
+			t.Fatalf("RedactArgv(%q) = %q, but it holds no secret", script, got[0])
+		}
 	}
 }

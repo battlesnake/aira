@@ -810,6 +810,8 @@ func withOldDaemonManagementHint(verb string, response core.Response) core.Respo
 		command = "aira confine --resize"
 	case "confine-session-tier":
 		command = "aira confine-session-tier"
+	case daemon.VerbUseRead:
+		command = "aira daemon verb-use"
 	}
 	response.Error += " (the running aira daemon may predate `" + command + "`; restart it with `systemctl --user restart aira-daemon.service`)"
 	return response

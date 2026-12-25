@@ -52,12 +52,13 @@ type ConfineRunReport struct {
 
 const maxArgvPreviewRunes = 240
 
-// FormatArgvPreview builds a compact, single-line preview of argv for confine_runs.
+// FormatArgvPreview builds a compact, single-line, redacted preview of argv for
+// confine_runs.
 func FormatArgvPreview(argv []string) string {
 	if len(argv) == 0 {
 		return ""
 	}
-	joined := strings.Join(argv, " ")
+	joined := strings.Join(RedactArgv(argv), " ")
 	var clean strings.Builder
 	clean.Grow(min(len(joined), maxArgvPreviewRunes+8))
 	count := 0

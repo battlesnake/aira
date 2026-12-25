@@ -279,6 +279,7 @@ func dispatchExecuteLaunch(ctx context.Context, dispatcher Dispatcher, scope dae
 	if dispatcher == nil || !launch.Entry.Enabled {
 		return executeReport{Execution: "not launched: execute unavailable"}
 	}
+	countTUIVerbUse(launch.Entry.Verb)
 	return classifyExecuteResponse(launch.Entry.Verb, dispatcher.Dispatch(ctx, scope, launch.Request))
 }
 
