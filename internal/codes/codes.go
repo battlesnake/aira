@@ -404,11 +404,14 @@ var ExitCodes = map[string]int{
 	"E_LOCK_TIMEOUT":      1,
 	"E_ID_EXISTS":         1,
 	// AIRA Code & Repo Intelligence (`aira` <-> `aira-intel` bridge).
-	// Unreachable or timed-out intel daemon reports unevaluated (exit 3), never a
-	// silent pass; protocol and argument errors exit 2 alongside their daemon/confine peers.
-	"U_INTEL_UNAVAILABLE": 3,
-	"U_INTEL_TIMEOUT":     3,
-	"E_INTEL_PROTOCOL":    2,
+	// Unreachable, timed-out, or fail-closed intel operations report unevaluated
+	// (exit 3), never a silent pass; partial deterministic facts exit 0 as a
+	// warning; protocol and argument errors exit 2 alongside their daemon/confine peers.
+	"U_INTEL_UNAVAILABLE":   3,
+	"U_INTEL_TIMEOUT":       3,
+	"U_INTEL_UNEVALUATED":   3,
+	"W_INTEL_PARTIAL_FACTS": 0,
+	"E_INTEL_PROTOCOL":      2,
 	// AIRA Global Agent Messageboard (`aira msg` / `aira_msg`, protocol v1).
 	// State conflicts exit 1 (change durable state and the same well-formed request
 	// succeeds); bad requests, malformed inputs, and invalid targets exit 2; quiet
