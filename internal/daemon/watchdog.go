@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,23 +18,39 @@ import (
 )
 
 const (
-	watchdogLowMemAvailable     = int64(8 << 30)
-	watchdogRecoverMemAvailable = int64(16 << 30)
-	watchdogMinVictimRSS        = int64(2 << 30)
-	watchdogDebounce            = 3
-	watchdogGrace               = 5 * time.Second
-	watchdogPostKillSettle      = time.Second
-	watchdogEmitTimeout         = 250 * time.Millisecond
+	// The trip is a share of MemTotal (watchdogThresholdsFor); this is its upper
+	// bound, reached at a MemTotal of 78.43 GiB. The slice ceiling's freeMin
+	// default sits on it, so a trip that kept growing would put that default
+	// inside the kill band on a larger host.
+	watchdogLowMemAvailable = int64(8 << 30)
+	// 102/1000 of MemTotal available is the trip.
+	watchdogLowPermille    = int64(102)
+	watchdogDebounce       = 3
+	watchdogGrace          = 5 * time.Second
+	watchdogPostKillSettle = time.Second
+	watchdogEmitTimeout    = 250 * time.Millisecond
 	// Approximately ceil(postKillSettle/interval). This is 1 because the
 	// one-second settle is no longer than the minimum legal watchdog interval.
 	watchdogReArmCooldown = max(1, int((watchdogPostKillSettle+defaultWatchdogInterval-1)/defaultWatchdogInterval))
 )
 
-type pressureSample struct {
-	avg10  float64
-	total  uint64
-	ok     bool
-	reason string
+// watchdogThresholds are the byte figures one daemon runs with, fixed at start.
+type watchdogThresholds struct {
+	lowMemAvailable     int64 // below this, consecutive samples arm the watchdog
+	recoverMemAvailable int64 // at or above this, an episode that acted is over
+	minVictimRSS        int64 // smaller victims would not relieve the machine
+	debounce            int   // consecutive low samples before the first action
+}
+
+// watchdogThresholdsFor scales the thresholds with the machine: trip at 10.2% of
+// MemTotal available, recover at twice that, victims of at least a quarter of it,
+// never above 8, 16 and 2 GiB. An unestablished MemTotal yields zeros, which
+// validWatchdogDeps refuses.
+//
+// covers: AIRA-419
+func watchdogThresholdsFor(memTotal int64) watchdogThresholds {
+	low := min(memTotal/1000*watchdogLowPermille, watchdogLowMemAvailable)
+	return watchdogThresholds{lowMemAvailable: low, recoverMemAvailable: 2 * low, minVictimRSS: low / 4, debounce: watchdogDebounce}
 }
 
 type watchdogCgroup struct {
@@ -51,60 +65,55 @@ type watchdogProc struct {
 	rss       int64
 	startTime uint64
 	cgroup    watchdogCgroup
+	uid       int
+	// confineSupervisor is set by markConfineSupervisors.
+	confineSupervisor bool
 }
 
-type watchdogPredicates struct {
-	Uncapped          bool `json:"uncapped"`
-	AgentAttributable bool `json:"agent_attributable"`
-	Heavy             bool `json:"heavy"`
-	NotProtected      bool `json:"not_protected"`
-}
-
+// watchdogEvent is one audit record. PID, Comm, RSS and StartTime describe the
+// victim, TreeRSS the whole tree that is signalled with it.
 type watchdogEvent struct {
-	At           time.Time          `json:"at"`
-	Mode         watchdogMode       `json:"mode"`
-	Decision     string             `json:"decision"`
-	Reason       string             `json:"reason,omitempty"`
-	PSIAvg10     *float64           `json:"psi_full_avg10,omitempty"`
-	PSITotal     *uint64            `json:"psi_full_total_us,omitempty"`
-	MemAvailable int64              `json:"mem_available_bytes,omitempty"`
-	PID          int                `json:"pid,omitempty"`
-	Comm         string             `json:"comm,omitempty"`
-	RSS          int64              `json:"rss_bytes,omitempty"`
-	StartTime    uint64             `json:"start_time,omitempty"`
-	Predicates   watchdogPredicates `json:"predicates"`
-	Outcome      string             `json:"outcome,omitempty"`
+	At           time.Time              `json:"at"`
+	Mode         watchdogMode           `json:"mode"`
+	SelectMode   watchdogSelectMode     `json:"select_mode,omitempty"`
+	Decision     string                 `json:"decision"`
+	Reason       string                 `json:"reason,omitempty"`
+	PSIAvg10     *float64               `json:"psi_full_avg10,omitempty"`
+	PSITotal     *uint64                `json:"psi_full_total_us,omitempty"`
+	MemAvailable int64                  `json:"mem_available_bytes,omitempty"`
+	PID          int                    `json:"pid,omitempty"`
+	Comm         string                 `json:"comm,omitempty"`
+	RSS          int64                  `json:"rss_bytes,omitempty"`
+	TreeRSS      int64                  `json:"tree_rss_bytes,omitempty"`
+	StartTime    uint64                 `json:"start_time,omitempty"`
+	Cgroup       string                 `json:"cgroup,omitempty"`
+	Outcome      string                 `json:"outcome,omitempty"`
+	Targets      []watchdogTargetResult `json:"targets,omitempty"`
 }
 
 type watchdogDeps struct {
-	readPressure        func() (float64, uint64, bool, string)
-	readMemAvailable    func() (int64, bool, string)
-	snapshotProcs       func() (map[int]watchdogProc, error)
-	pidfdOpen           func(int) (int, error)
-	pidfdSignal         func(int, unix.Signal) error
-	closeFD             func(int) error
-	startTime           func(int) (uint64, bool, string)
-	cgroupOf            func(int) (watchdogCgroup, bool, string)
-	interlockOK         func() (release func(), ok bool, reason string)
-	emitEvent           func(context.Context, watchdogEvent) error
-	logf                func(format string, args ...any)
-	sleep               func(context.Context, time.Duration) bool
-	now                 func() time.Time
-	minVictimRSS        int64
-	lowMemAvailable     int64
-	recoverMemAvailable int64
-	debounce            int
-	grace               time.Duration
-	postKillSettle      time.Duration
-	daemonPID           int
-	daemonCgroup        string
-}
-
-type watchdogState struct {
-	armCount    int  // debounce counter for critical-run entry only
-	latched     bool // acted and not yet fully recovered; gates recovered emission only
-	criticalRun bool // already acted during the current continuous below-low run
-	cooldown    int  // settle polls remaining before the next action in a critical run
+	readPressure      func() (float64, uint64, bool, string)
+	readMemAvailable  func() (int64, bool, string)
+	snapshotProcs     func() (map[int]watchdogProc, error)
+	pidfdOpen         func(int) (int, error)
+	pidfdSignal       func(int, unix.Signal) error
+	pidfdExited       func(int) (bool, error)
+	closeFD           func(int) error
+	startTime         func(int) (uint64, bool, string)
+	cgroupOf          func(int) (watchdogCgroup, bool, string)
+	confineSupervisor func(int) bool
+	interlockOK       func() (release func(), ok bool, reason string)
+	emitEvent         func(context.Context, watchdogEvent) error
+	logf              func(format string, args ...any)
+	sleep             func(context.Context, time.Duration) bool
+	now               func() time.Time
+	watchdogThresholds
+	selectMode     watchdogSelectMode
+	grace          time.Duration
+	postKillSettle time.Duration
+	uid            int
+	daemonPID      int
+	daemonCgroup   string
 }
 
 func readHostPressureFull() (float64, uint64, bool, string) {
@@ -165,17 +174,19 @@ func runWatchdog(ctx context.Context, mode watchdogMode, interval time.Duration,
 		return
 	}
 	if !validWatchdogDeps(deps) {
-		log.Printf("aira daemon: watchdog disabled: invalid dependencies (low_mem=%d recover_mem=%d debounce=%d); watchdog will not run", deps.lowMemAvailable, deps.recoverMemAvailable, deps.debounce)
+		log.Printf("aira daemon: watchdog disabled: invalid dependencies (low_mem=%d recover_mem=%d debounce=%d; the thresholds are zero when MemTotal could not be read); watchdog will not run", deps.lowMemAvailable, deps.recoverMemAvailable, deps.debounce)
 		return
 	}
-	state := watchdogState{}
+	log.Printf("aira daemon: watchdog mode=%s select=%s trip=%.2fGiB recover=%.2fGiB min_victim=%.2fGiB", mode, deps.selectMode,
+		bytesToGiB(deps.lowMemAvailable), bytesToGiB(deps.recoverMemAvailable), bytesToGiB(deps.minVictimRSS))
+	episode := watchdogEpisode{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		evaluateWatchdog(ctx, mode, &state, deps)
+		evaluateWatchdog(ctx, mode, &episode, deps)
 		if !deps.sleep(ctx, interval) {
 			return
 		}
@@ -192,9 +203,11 @@ func validWatchdogDeps(deps watchdogDeps) bool {
 		deps.emitEvent != nil &&
 		deps.pidfdOpen != nil &&
 		deps.pidfdSignal != nil &&
+		deps.pidfdExited != nil &&
 		deps.closeFD != nil &&
 		deps.startTime != nil &&
 		deps.cgroupOf != nil &&
+		deps.confineSupervisor != nil &&
 		deps.interlockOK != nil &&
 		deps.now != nil &&
 		deps.sleep != nil
@@ -204,460 +217,214 @@ func (s *Server) runWatchdog(ctx context.Context, mode watchdogMode, interval ti
 	runWatchdog(ctx, mode, interval, deps)
 }
 
-func evaluateWatchdog(ctx context.Context, mode watchdogMode, state *watchdogState, deps watchdogDeps) {
-	available, memOK, memReason := deps.readMemAvailable()
-	base := watchdogEvent{At: deps.now(), Mode: mode, MemAvailable: available}
-	readPSI := func() pressureSample {
-		avg, total, ok, reason := deps.readPressure()
-		if !ok && reason == "" {
-			reason = "unavailable"
-		}
-		return pressureSample{avg10: avg, total: total, ok: ok, reason: reason}
-	}
-	act := func(entry bool) {
-		if entry {
-			// HOLD or an unreadable memory sample can start another debounced entry
-			// while an earlier earned latch is still waiting for full recovery. Those
-			// entries each trip, but the latched period closes with one recovered event.
-			base.Decision = "trip"
-			emitWatchdog(ctx, deps, base)
-		}
-		// A just-signalled offender can remain in /proc until it is reaped and be
-		// selected again. That is benign: per-target revalidation, ESRCH handling,
-		// and the cooldown make the retry safe and paced.
-		procs, err := deps.snapshotProcs()
-		if err != nil {
-			state.armCount = 0
-			base.Decision, base.Reason = "unevaluated", "process-snapshot:"+err.Error()
-			emitWatchdog(ctx, deps, eventWithPSI(base, readPSI()))
-			return
-		}
-		psi := pressureSample{}
-		if mode == watchdogObserve {
-			psi = readPSI()
-		}
-		acted := handleArmed(ctx, mode, deps, psi, available, procs)
-		if acted {
-			state.latched = true
-			state.criticalRun = true
-			state.cooldown = watchdogReArmCooldown
-		} else {
-			state.criticalRun = false
-			state.cooldown = 0
-		}
-		state.armCount = 0
-	}
-	if !memOK {
-		state.armCount = 0
-		state.criticalRun = false
-		state.cooldown = 0
-		base.Decision, base.Reason = "unevaluated", "memavailable:"+memReason
-		emitWatchdog(ctx, deps, eventWithPSI(base, readPSI()))
+// evaluateWatchdog takes one sample and does what the episode asks for.
+func evaluateWatchdog(ctx context.Context, mode watchdogMode, episode *watchdogEpisode, deps watchdogDeps) {
+	available, ok, reason := deps.readMemAvailable()
+	report := &watchdogReport{deps: deps, mode: mode, available: available}
+	defer report.audit(ctx)
+	action := episode.Sample(available, ok, deps.watchdogThresholds)
+	if !ok {
+		report.add(watchdogEvent{Decision: "unevaluated", Reason: "memavailable:" + reason})
 		return
 	}
-	if available >= deps.recoverMemAvailable {
-		wasLatched := state.latched
-		state.armCount = 0
-		state.latched = false
-		state.criticalRun = false
-		state.cooldown = 0
-		if wasLatched {
-			base.Decision = "recovered"
-			emitWatchdog(ctx, deps, eventWithPSI(base, readPSI()))
-		}
-		return
+	switch action {
+	case watchdogRecovered:
+		report.add(watchdogEvent{Decision: "recovered"})
+	case watchdogTrip, watchdogActAgain:
+		report.trip = action == watchdogTrip
+		episode.Settle(relieveMemory(ctx, mode, deps, report))
 	}
-	if available >= deps.lowMemAvailable {
-		state.armCount = 0
-		state.criticalRun = false
-		state.cooldown = 0
-		return
-	}
-	if state.criticalRun {
-		if state.cooldown > 0 {
-			state.cooldown--
-			return
-		}
-		act(false)
-		return
-	}
-	state.armCount++
-	if state.armCount < deps.debounce {
-		return
-	}
-	act(true)
 }
 
-func eventWithPSI(event watchdogEvent, psi pressureSample) watchdogEvent {
-	if !psi.ok {
-		return event
+// relieveMemory chooses one victim tree and, in enforce mode, ends it. Nothing is
+// logged or audited before the first round of signals.
+//
+// A victim that is still being torn down can be chosen again by the next action.
+// That is benign: every signal revalidates its target, and the episode paces them.
+func relieveMemory(ctx context.Context, mode watchdogMode, deps watchdogDeps, report *watchdogReport) watchdogActResult {
+	procs, err := deps.snapshotProcs()
+	if err != nil {
+		report.add(watchdogEvent{Decision: "unevaluated", Reason: "process-snapshot:" + err.Error()})
+		return watchdogUnevaluated
 	}
-	avg, total := psi.avg10, psi.total
-	event.PSIAvg10, event.PSITotal = &avg, &total
-	return event
-}
-
-func claudeDescendants(procs map[int]watchdogProc) map[int]bool {
-	children := make(map[int][]int)
-	queue := make([]int, 0)
-	for pid, proc := range procs {
-		children[proc.ppid] = append(children[proc.ppid], pid)
-		if proc.comm == "claude" {
-			queue = append(queue, pid)
-		}
+	choice := chooseWatchdogVictim(deps.selectMode, procs, deps)
+	if deps.selectMode == watchdogSelectObserve {
+		// Last, so that the comparison delays nothing.
+		defer func() { report.compare(choice, chooseByCgroup(procs, deps)) }()
 	}
-	for ppid := range children {
-		sort.Ints(children[ppid])
+	if choice.none() {
+		report.add(watchdogEvent{Decision: "defer", Reason: "no eligible victim; deferring to the kernel"})
+		return watchdogNoVictim
 	}
-	seen := make(map[int]bool)
-	for len(queue) > 0 {
-		pid := queue[0]
-		queue = queue[1:]
-		for _, child := range children[pid] {
-			if seen[child] {
-				continue
-			}
-			seen[child] = true
-			queue = append(queue, child)
-		}
-	}
-	for pid, proc := range procs {
-		if proc.comm == "claude" {
-			delete(seen, pid)
-		}
-	}
-	return seen
-}
-
-// selectOffender applies the four-predicate false-positive guard. Uncapped is
-// decided solely by classifyWatchdogCgroup's ancestry walk: an AIRA-created
-// scope used to be force-exempted here on the assumption that every such scope
-// is self-capped, which is not true (AIRA-16) — a genuinely uncapped one is the
-// offender, not an exception.
-func selectOffender(procs map[int]watchdogProc, minRSS int64, daemonPID int, daemonCgroup string) (*watchdogProc, map[int]watchdogPredicates) {
-	descendants := claudeDescendants(procs)
-	verdicts := make(map[int]watchdogPredicates, len(procs))
-	var selected *watchdogProc
-	for pid, proc := range procs {
-		verdict := watchdogPredicates{
-			Uncapped:          proc.cgroup.uncapped,
-			AgentAttributable: descendants[pid],
-			Heavy:             proc.rss >= minRSS,
-			NotProtected:      !watchdogProtected(pid, proc.cgroup.path, daemonPID, daemonCgroup),
-		}
-		verdicts[pid] = verdict
-		if !verdict.Uncapped || !verdict.AgentAttributable || !verdict.Heavy || !verdict.NotProtected {
-			continue
-		}
-		if selected == nil || proc.rss > selected.rss || (proc.rss == selected.rss && pid < selected.pid) {
-			copy := proc
-			selected = &copy
-		}
-	}
-	return selected, verdicts
-}
-
-func handleArmed(ctx context.Context, mode watchdogMode, deps watchdogDeps, psi pressureSample, available int64, procs map[int]watchdogProc) bool {
-	psiSampled := psi.ok || psi.reason != ""
-	samplePSI := func() pressureSample {
-		if !psiSampled {
-			psi.avg10, psi.total, psi.ok, psi.reason = deps.readPressure()
-			psiSampled = true
-		}
-		return psi
-	}
-	offender, verdicts := selectOffender(procs, deps.minVictimRSS, deps.daemonPID, deps.daemonCgroup)
-	if offender == nil {
-		event := watchdogEvent{At: deps.now(), Mode: mode, Decision: "defer", Reason: "pressure elsewhere; deferring to oomd/kernel", MemAvailable: available}
-		emitWatchdog(ctx, deps, eventWithPSI(event, samplePSI()))
-		return false
-	}
-	base := watchdogEvent{At: deps.now(), Mode: mode, MemAvailable: available, PID: offender.pid, Comm: offender.comm, RSS: offender.rss, StartTime: offender.startTime, Predicates: verdicts[offender.pid]}
-	if mode == watchdogObserve {
-		base.Decision, base.Outcome = "would_signal", "would_signal: SIGTERM; SIGKILL after grace if still alive and MemAvailable remains < 8 GiB"
-		emitWatchdog(ctx, deps, eventWithPSI(base, samplePSI()))
-		return true
+	event := choice.event()
+	wouldSignal := fmt.Sprintf("would_signal: SIGTERM; SIGKILL after grace if still alive and MemAvailable remains < %.2f GiB", bytesToGiB(deps.lowMemAvailable))
+	if mode != watchdogEnforce {
+		event.Decision, event.Outcome = "would_signal", wouldSignal
+		report.add(event)
+		return watchdogActed
 	}
 	release, allowed, reason := deps.interlockOK()
-	if !allowed {
-		base.Decision, base.Reason, base.Outcome = "would_signal", "interlock: "+reason, "degraded_to_observe; would_signal: SIGTERM; SIGKILL after grace if still alive and MemAvailable remains < 8 GiB"
-		emitWatchdog(ctx, deps, eventWithPSI(base, samplePSI()))
-		return true
-	}
-	if release == nil {
-		base.Decision, base.Reason, base.Outcome = "would_signal", "interlock: missing authority release", "degraded_to_observe; would_signal: SIGTERM; SIGKILL after grace if still alive and MemAvailable remains < 8 GiB"
-		emitWatchdog(ctx, deps, eventWithPSI(base, samplePSI()))
-		return true
+	if !allowed || release == nil {
+		event.Decision, event.Reason, event.Outcome = "would_signal", "interlock: "+reason, "degraded_to_observe; "+wouldSignal
+		report.add(event)
+		return watchdogActed
 	}
 	defer release()
-	// offenderSubtree establishes ancestry only. Before every signal below,
-	// revalidateWatchdogTarget freshly re-checks the safety predicates (still
-	// uncapped, still not protected, and process identity) for each target. The
-	// remaining revalidate-to-signal gap is unavoidable and deliberately kept minimal.
-	targets := offenderSubtree(procs, offender.pid)
-	type openedTarget struct {
-		proc watchdogProc
-		fd   int
+	event.Decision = "outcome"
+	event.Targets = signalTree(ctx, deps, choice.targets, func() {
+		signalled := choice.event()
+		signalled.Decision, signalled.Reason = "signalled", fmt.Sprintf("SIGTERM round done over %d processes; SIGKILL follows after %s if memory is still low", len(choice.targets), deps.grace)
+		report.add(signalled)
+	})
+	event.Outcome, event.Reason = event.Targets[0].Outcome, event.Targets[0].Reason
+	report.add(event)
+	if !watchdogTreeActed(event.Targets) {
+		return watchdogNoVictim
 	}
-	opened := make([]openedTarget, 0, len(targets))
-	terminalTargets := 0
-	delivered := false
-	unsupported := false
-	defer func() {
-		for _, target := range opened {
-			_ = deps.closeFD(target.fd)
-		}
-	}()
-	for _, proc := range targets {
-		fd, err := deps.pidfdOpen(proc.pid)
-		if errors.Is(err, unix.ENOSYS) {
-			base.Decision, base.Reason, base.Outcome = "degraded", "pidfd_open unsupported", "degraded_no_signal"
-			emitWatchdog(ctx, deps, eventWithPSI(base, samplePSI()))
-			return true
-		}
-		if errors.Is(err, unix.ESRCH) {
-			terminalTargets++
-			outcome := base
-			outcome.PID, outcome.Decision, outcome.Outcome = proc.pid, "outcome", "exited"
-			emitWatchdog(ctx, deps, outcome)
-			continue
-		}
-		if err != nil {
-			outcome := base
-			outcome.PID, outcome.Decision, outcome.Reason, outcome.Outcome = proc.pid, "outcome", err.Error(), "failure"
-			emitWatchdog(ctx, deps, outcome)
-			continue
-		}
-		opened = append(opened, openedTarget{proc: proc, fd: fd})
-	}
-	if len(opened) == 0 {
-		return terminalTargets == len(targets)
-	}
-	survivors := make([]openedTarget, 0, len(opened))
-	for _, target := range opened {
-		if valid, reason := revalidateWatchdogTarget(target.proc, deps); !valid {
-			outcome := eventForTarget(base, target.proc)
-			outcome.Decision, outcome.Outcome, outcome.Reason = "outcome", "skipped", reason
-			emitWatchdog(ctx, deps, outcome)
-			continue
-		}
-		intent := eventForTarget(base, target.proc)
-		intent.Decision, intent.Outcome = "intent", "about_to_sigterm"
-		emitWatchdog(ctx, deps, intent)
-		err := deps.pidfdSignal(target.fd, unix.SIGTERM)
-		outcome := eventForTarget(base, target.proc)
-		outcome.Decision = "outcome"
-		switch {
-		case err == nil:
-			delivered = true
-			outcome.Outcome = "signal_sent,delivered"
-			survivors = append(survivors, target)
-		case errors.Is(err, unix.ESRCH):
-			terminalTargets++
-			outcome.Outcome = "already_exited"
-		case errors.Is(err, unix.ENOSYS):
-			outcome.Outcome, outcome.Reason = "degraded_no_signal", "pidfd_send_signal unsupported"
-			emitWatchdog(ctx, deps, eventWithPSI(outcome, samplePSI()))
-			return true
-		default:
-			outcome.Outcome, outcome.Reason = "signal_failed", err.Error()
-			survivors = append(survivors, target)
-		}
-		emitWatchdog(ctx, deps, eventWithPSI(outcome, samplePSI()))
-	}
-	if len(survivors) == 0 || !deps.sleep(ctx, deps.grace) {
-		return delivered || terminalTargets == len(targets)
-	}
-	if !pressureStillTripped(deps) {
-		for _, target := range survivors {
-			outcome := eventForTarget(base, target.proc)
-			outcome.Decision, outcome.Outcome = "outcome", targetStateAfterGrace(target.proc, deps)
-			emitWatchdog(ctx, deps, eventWithPSI(outcome, samplePSI()))
-		}
-		return delivered || terminalTargets == len(targets)
-	}
-	escalated := make([]openedTarget, 0, len(survivors))
-	for _, target := range survivors {
-		if valid, reason := revalidateWatchdogTarget(target.proc, deps); !valid {
-			outcome := eventForTarget(base, target.proc)
-			outcome.Decision, outcome.Outcome, outcome.Reason = "outcome", targetStateAfterGrace(target.proc, deps), reason
-			emitWatchdog(ctx, deps, eventWithPSI(outcome, samplePSI()))
-			continue
-		}
-		intent := eventForTarget(base, target.proc)
-		intent.Decision, intent.Outcome = "intent", "about_to_sigkill"
-		emitWatchdog(ctx, deps, intent)
-		err := deps.pidfdSignal(target.fd, unix.SIGKILL)
-		outcome := eventForTarget(base, target.proc)
-		outcome.Decision = "outcome"
-		switch {
-		case err == nil:
-			delivered = true
-			outcome.Outcome = "signal_sent,delivered,escalated_sigkill"
-			escalated = append(escalated, target)
-		case errors.Is(err, unix.ESRCH):
-			terminalTargets++
-			outcome.Outcome = "already_exited"
-		case errors.Is(err, unix.ENOSYS):
-			unsupported = true
-			outcome.Outcome, outcome.Reason = "degraded_no_signal", "pidfd_send_signal unsupported"
-		default:
-			outcome.Outcome, outcome.Reason = "signal_failed", err.Error()
-		}
-		emitWatchdog(ctx, deps, eventWithPSI(outcome, samplePSI()))
-	}
-	if len(escalated) > 0 && deps.sleep(ctx, deps.postKillSettle) {
-		for _, target := range escalated {
-			final := eventForTarget(base, target.proc)
-			final.Decision, final.Outcome = "outcome", targetStateAfterGrace(target.proc, deps)
-			emitWatchdog(ctx, deps, eventWithPSI(final, samplePSI()))
-		}
-	}
-	return delivered || terminalTargets == len(targets) || unsupported
+	return watchdogActed
 }
 
-func eventForTarget(base watchdogEvent, proc watchdogProc) watchdogEvent {
-	base.PID, base.Comm, base.RSS, base.StartTime = proc.pid, proc.comm, proc.rss, proc.startTime
-	return base
+// event describes a choice; the caller sets the decision.
+func (c watchdogChoice) event() watchdogEvent {
+	return watchdogEvent{PID: c.victim.pid, Comm: c.victim.comm, RSS: c.victim.rss, TreeRSS: c.treeRSS(),
+		StartTime: c.victim.startTime, Cgroup: c.victim.cgroup.path}
 }
 
-func targetStateAfterGrace(proc watchdogProc, deps watchdogDeps) string {
-	start, ok, reason := deps.startTime(proc.pid)
-	if !ok && reason == "exited" {
-		return "exited"
-	}
-	if !ok || start != proc.startTime {
-		return "unresolved"
-	}
-	return "unresolved"
+// watchdogReport collects the events of one evaluation. Each is written to the
+// daemon log as it happens. The audit rows go out together when the evaluation
+// ends, because writing one takes the server's lock and a database transaction
+// per project, and no signal may wait for that.
+type watchdogReport struct {
+	deps      watchdogDeps
+	mode      watchdogMode
+	available int64
+	trip      bool // the first event is preceded by one "trip"
+	psi       *watchdogEvent
+	events    []watchdogEvent
 }
 
-func pressureStillTripped(deps watchdogDeps) bool {
-	available, ok, _ := deps.readMemAvailable()
-	return ok && available < deps.lowMemAvailable
-}
-
-func revalidateWatchdogTarget(proc watchdogProc, deps watchdogDeps) (bool, string) {
-	start, ok, reason := deps.startTime(proc.pid)
-	if !ok {
-		return false, "start-time:" + reason
+func (r *watchdogReport) add(event watchdogEvent) {
+	if r.trip {
+		r.trip = false
+		r.add(watchdogEvent{Decision: "trip"})
 	}
-	if start != proc.startTime {
-		return false, "start-time-mismatch"
-	}
-	cgroup, ok, reason := deps.cgroupOf(proc.pid)
-	if !ok {
-		return false, "cgroup:" + reason
-	}
-	if !cgroup.uncapped {
-		return false, "cgroup-now-capped"
-	}
-	if watchdogProtected(proc.pid, cgroup.path, deps.daemonPID, deps.daemonCgroup) {
-		return false, "target-now-protected"
-	}
-	return true, ""
-}
-
-func offenderSubtree(procs map[int]watchdogProc, root int) []watchdogProc {
-	children := make(map[int][]int)
-	for pid, proc := range procs {
-		children[proc.ppid] = append(children[proc.ppid], pid)
-	}
-	for ppid := range children {
-		sort.Ints(children[ppid])
-	}
-	queue := []int{root}
-	result := make([]watchdogProc, 0)
-	seen := make(map[int]bool)
-	for len(queue) > 0 {
-		pid := queue[0]
-		queue = queue[1:]
-		if seen[pid] {
-			continue
-		}
-		seen[pid] = true
-		if proc, ok := procs[pid]; ok {
-			result = append(result, proc)
-			queue = append(queue, children[pid]...)
+	if r.psi == nil {
+		// Read once, and only here: after the first signals, never before them.
+		r.psi = &watchdogEvent{}
+		if avg, total, ok, _ := r.deps.readPressure(); ok {
+			r.psi.PSIAvg10, r.psi.PSITotal = &avg, &total
 		}
 	}
-	return result
-}
-
-func watchdogProtected(pid int, cgroup string, daemonPID int, daemonCgroup string) bool {
-	if pid == 1 || pid == daemonPID || (daemonCgroup != "" && filepath.Clean(cgroup) == filepath.Clean(daemonCgroup)) {
-		return true
-	}
-	for _, component := range strings.Split(filepath.Clean(cgroup), string(filepath.Separator)) {
-		if component == "system.slice" || component == "init.scope" {
-			return true
-		}
-	}
-	return false
-}
-
-func emitWatchdog(ctx context.Context, deps watchdogDeps, event watchdogEvent) {
-	if deps.logf != nil {
-		detail := event.Outcome
-		if detail == "" {
-			detail = event.Reason
-		}
-		if detail == "" {
-			detail = "-"
-		}
-		psi := "?"
-		if event.PSIAvg10 != nil {
-			psi = strconv.FormatFloat(*event.PSIAvg10, 'f', -1, 64)
-		}
-		// An unestablished MemAvailable (mem-read failure → available==0) must not render
-		// as a concrete "0.00GiB": that is a fabricated zero on the operator surface. Show
-		// "?" — consistent with the JSON audit, whose mem_available_bytes is omitempty (a
-		// live /proc read never returns exactly 0 before the box is dead).
-		mem := "?"
-		if event.MemAvailable != 0 {
-			mem = fmt.Sprintf("%.2fGiB", float64(event.MemAvailable)/(1<<30))
-		}
-		victim := ""
-		if event.PID != 0 {
-			victim = fmt.Sprintf(" victim pid=%d comm=%s rss=%d", event.PID, event.Comm, event.RSS)
-		}
-		deps.logf("aira daemon: watchdog %s: %s mem_avail=%s psi_avg10=%s%s", event.Decision, detail, mem, psi, victim)
-	}
-	if deps.emitEvent == nil {
-		return
-	}
-	emitCtx, cancel := context.WithTimeout(ctx, watchdogEmitTimeout)
-	defer cancel()
-	if err := deps.emitEvent(emitCtx, event); err != nil && !errors.Is(err, context.Canceled) {
-		log.Printf("aira daemon: watchdog audit: %v", err)
+	event.At, event.Mode, event.SelectMode, event.MemAvailable = r.deps.now(), r.mode, r.deps.selectMode, r.available
+	event.PSIAvg10, event.PSITotal = r.psi.PSIAvg10, r.psi.PSITotal
+	r.events = append(r.events, event)
+	if r.deps.logf != nil {
+		r.deps.logf("aira daemon: watchdog %s", event.logLine())
 	}
 }
 
-func realWatchdogDeps(s *Server) watchdogDeps {
+// compare records, beside the choice that was acted on, what choosing by cgroup
+// would have done with the same process table. This is the evidence for moving
+// AIRA_DAEMON_WATCHDOG_SELECT_MODE to enforce.
+func (r *watchdogReport) compare(acted, byCgroup watchdogChoice) {
+	event := byCgroup.event()
+	event.Decision = "choice"
+	switch {
+	case acted.none() && byCgroup.none():
+		event.Outcome = "agree: no victim"
+	case acted.none():
+		event.Outcome = "only by-cgroup finds a victim"
+	case byCgroup.none():
+		event.Outcome = "only the existing choice finds a victim"
+	case acted.victim.pid == byCgroup.victim.pid:
+		event.Outcome = "agree"
+	default:
+		event.Outcome = "differ"
+	}
+	existing := "none"
+	if !acted.none() {
+		existing = describeWatchdogVictim(acted.event()) + fmt.Sprintf(" processes=%d", len(acted.targets))
+	}
+	event.Reason = fmt.Sprintf("existing: %s; by-cgroup processes=%d", existing, len(byCgroup.targets))
+	r.add(event)
+}
+
+func (r *watchdogReport) audit(ctx context.Context) {
+	for _, event := range r.events {
+		emitCtx, cancel := context.WithTimeout(ctx, watchdogEmitTimeout)
+		if err := r.deps.emitEvent(emitCtx, event); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("aira daemon: watchdog audit: %v", err)
+		}
+		cancel()
+	}
+}
+
+// logLine renders an event for the daemon log. A figure that was not established
+// prints as "?", never as a zero.
+func (e watchdogEvent) logLine() string {
+	detail := strings.Trim(e.Outcome+"; "+e.Reason, "; ")
+	if detail == "" {
+		detail = "-"
+	}
+	psi, mem, victim := "?", "?", ""
+	if e.PSIAvg10 != nil {
+		psi = strconv.FormatFloat(*e.PSIAvg10, 'f', -1, 64)
+	}
+	if e.MemAvailable != 0 {
+		mem = fmt.Sprintf("%.2fGiB", bytesToGiB(e.MemAvailable))
+	}
+	if e.PID != 0 {
+		victim = " victim " + describeWatchdogVictim(e)
+	}
+	if len(e.Targets) > 0 {
+		counts := map[string]int{}
+		for _, target := range e.Targets {
+			counts[target.Outcome]++
+		}
+		victim += " targets="
+		for i, outcome := range []string{watchdogExited, watchdogKilled, watchdogSurvived, watchdogSkipped, watchdogUnresolved} {
+			if i > 0 {
+				victim += ","
+			}
+			victim += fmt.Sprintf("%s:%d", outcome, counts[outcome])
+		}
+	}
+	return fmt.Sprintf("%s: %s mem_avail=%s psi_avg10=%s%s", e.Decision, detail, mem, psi, victim)
+}
+
+func describeWatchdogVictim(e watchdogEvent) string {
+	return fmt.Sprintf("pid=%d comm=%s rss=%.2fGiB tree_rss=%.2fGiB cgroup=%s", e.PID, e.Comm, bytesToGiB(e.RSS), bytesToGiB(e.TreeRSS), e.Cgroup)
+}
+
+func bytesToGiB(bytes int64) float64 { return float64(bytes) / (1 << 30) }
+
+func realWatchdogDeps(s *Server, selectMode watchdogSelectMode) watchdogDeps {
 	mount, mountErr := runner.UnifiedCgroupMount()
+	memTotal, _ := readMemTotal()
 	daemonGroup, _, _ := watchdogCgroupForPID(os.Getpid(), mount, mountErr)
 	return watchdogDeps{
-		readPressure:        readHostPressureFull,
-		readMemAvailable:    readMemAvailable,
-		snapshotProcs:       func() (map[int]watchdogProc, error) { return snapshotWatchdogProcs(mount, mountErr) },
-		pidfdOpen:           func(pid int) (int, error) { return unix.PidfdOpen(pid, 0) },
-		pidfdSignal:         func(fd int, signal unix.Signal) error { return unix.PidfdSendSignal(fd, signal, nil, 0) },
-		closeFD:             unix.Close,
-		startTime:           readProcStartTime,
-		cgroupOf:            func(pid int) (watchdogCgroup, bool, string) { return watchdogCgroupForPID(pid, mount, mountErr) },
-		interlockOK:         realWatchdogInterlock,
-		emitEvent:           s.emitWatchdogEvent,
-		logf:                log.Printf,
-		sleep:               watchdogSleep,
-		now:                 time.Now,
-		minVictimRSS:        watchdogMinVictimRSS,
-		lowMemAvailable:     watchdogLowMemAvailable,
-		recoverMemAvailable: watchdogRecoverMemAvailable,
-		debounce:            watchdogDebounce,
-		grace:               watchdogGrace,
-		postKillSettle:      watchdogPostKillSettle,
-		daemonPID:           os.Getpid(),
-		daemonCgroup:        daemonGroup.path,
+		readPressure:       readHostPressureFull,
+		readMemAvailable:   readMemAvailable,
+		snapshotProcs:      func() (map[int]watchdogProc, error) { return snapshotWatchdogProcs(mount, mountErr) },
+		pidfdOpen:          func(pid int) (int, error) { return unix.PidfdOpen(pid, 0) },
+		pidfdSignal:        func(fd int, signal unix.Signal) error { return unix.PidfdSendSignal(fd, signal, nil, 0) },
+		pidfdExited:        pidfdExited,
+		closeFD:            unix.Close,
+		startTime:          readProcStartTime,
+		cgroupOf:           func(pid int) (watchdogCgroup, bool, string) { return watchdogCgroupForPID(pid, mount, mountErr) },
+		confineSupervisor:  procIsConfineSupervisor,
+		interlockOK:        realWatchdogInterlock,
+		emitEvent:          s.emitWatchdogEvent,
+		logf:               log.Printf,
+		sleep:              watchdogSleep,
+		now:                time.Now,
+		watchdogThresholds: watchdogThresholdsFor(memTotal),
+		selectMode:         selectMode,
+		grace:              watchdogGrace,
+		postKillSettle:     watchdogPostKillSettle,
+		uid:                os.Geteuid(),
+		daemonPID:          os.Getpid(),
+		daemonCgroup:       daemonGroup.path,
 	}
 }
 
@@ -687,7 +454,7 @@ func snapshotWatchdogProcs(mount string, mountErr error) (map[int]watchdogProc, 
 		if err != nil {
 			continue
 		}
-		comm, ppid, rss, ok := parseProcStatus(status)
+		comm, ppid, uid, rss, ok := parseProcStatus(status)
 		if !ok {
 			continue
 		}
@@ -703,13 +470,14 @@ func snapshotWatchdogProcs(mount string, mountErr error) (map[int]watchdogProc, 
 		// the Uncapped predicate. That invariant is load-bearing — a killer fails
 		// closed — and is pinned by the classifier's own unevaluated tests.
 		cgroup, _, _ := watchdogCgroupForPID(pid, mount, mountErr)
-		procs[pid] = watchdogProc{pid: pid, ppid: ppid, comm: comm, rss: rss, startTime: start, cgroup: cgroup}
+		procs[pid] = watchdogProc{pid: pid, ppid: ppid, comm: comm, rss: rss, startTime: start, cgroup: cgroup, uid: uid}
 	}
+	markConfineSupervisors(procs, commIsConfineSupervisor)
 	return procs, nil
 }
 
-func parseProcStatus(data []byte) (comm string, ppid int, rss int64, ok bool) {
-	haveName, havePPID, haveRSS := false, false, false
+func parseProcStatus(data []byte) (comm string, ppid, uid int, rss int64, ok bool) {
+	haveName, havePPID, haveUID, haveRSS := false, false, false, false
 	for _, line := range strings.Split(string(data), "\n") {
 		key, value, found := strings.Cut(line, ":")
 		if !found {
@@ -723,6 +491,13 @@ func parseProcStatus(data []byte) (comm string, ppid int, rss int64, ok bool) {
 			if err == nil && parsed >= 0 {
 				ppid, havePPID = parsed, true
 			}
+		case "Uid": // real, effective, saved, filesystem
+			if fields := strings.Fields(value); len(fields) == 4 {
+				parsed, err := strconv.Atoi(fields[0])
+				if err == nil && parsed >= 0 {
+					uid, haveUID = parsed, true
+				}
+			}
 		case "VmRSS":
 			fields := strings.Fields(value)
 			if len(fields) == 2 && fields[1] == "kB" {
@@ -733,7 +508,7 @@ func parseProcStatus(data []byte) (comm string, ppid int, rss int64, ok bool) {
 			}
 		}
 	}
-	return comm, ppid, rss, haveName && havePPID && haveRSS
+	return comm, ppid, uid, rss, haveName && havePPID && haveUID && haveRSS
 }
 
 func readProcStartTime(pid int) (uint64, bool, string) {
@@ -848,74 +623,33 @@ func effectiveWatchdogCapEvaluated(mount, path string) (int64, bool, bool) {
 	return best, found, true
 }
 
+// realWatchdogInterlock keeps two daemons (each state directory may have its own)
+// from ending two victims for one shortage: a held lock degrades the action to
+// observe. It is taken per action, and released when the tree is done.
 func realWatchdogInterlock() (func(), bool, string) {
 	runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
 	if runtimeDir == "" {
 		return nil, false, "XDG_RUNTIME_DIR unset"
 	}
-	return machineInterlock(runtimeDir, systemctlWatchdogStatus)
+	return machineInterlock(runtimeDir)
 }
 
-func systemctlWatchdogStatus(ctx context.Context) (string, error) {
-	output, err := exec.CommandContext(ctx, "systemctl", "--user", "is-active", "whale-watchdog").Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			return string(output), err
-		}
-		// is-active uses non-zero status for inactive/failed. Preserve only an
-		// exact, positive state answer; empty bus failures remain errors.
-		if _, ok := exactInactiveState(string(output)); !ok {
-			return string(output), err
-		}
-	}
-	return string(output), nil
-}
-
-func machineInterlock(runtimeDir string, status func(context.Context) (string, error)) (func(), bool, string) {
-	if strings.TrimSpace(runtimeDir) == "" {
-		return nil, false, "runtime directory unset"
-	}
-	lockPath := filepath.Join(runtimeDir, "aira-memory-watchdog.lock")
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+func machineInterlock(runtimeDir string) (func(), bool, string) {
+	lock, err := os.OpenFile(filepath.Join(runtimeDir, "aira-memory-watchdog.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, false, "lock open: " + err.Error()
 	}
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = lock.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, false, "watchdog authority lock held"
 		}
 		return nil, false, "lock acquire: " + err.Error()
 	}
-	release := func() {
+	return func() {
 		_ = unix.Flock(int(lock.Fd()), unix.LOCK_UN)
 		_ = lock.Close()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	output, err := status(ctx)
-	if err != nil {
-		release()
-		return nil, false, "cannot confirm whale-watchdog inactive: " + err.Error()
-	}
-	_, inactive := exactInactiveState(output)
-	if !inactive {
-		release()
-		return nil, false, fmt.Sprintf("whale-watchdog state %q", strings.TrimSpace(output))
-	}
-	return release, true, ""
-}
-
-func exactInactiveState(output string) (string, bool) {
-	switch output {
-	case "inactive", "inactive\n":
-		return "inactive", true
-	case "failed", "failed\n":
-		return "failed", true
-	default:
-		return "", false
-	}
+	}, true, ""
 }
 
 func (s *Server) emitWatchdogEvent(ctx context.Context, event watchdogEvent) error {

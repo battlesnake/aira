@@ -143,7 +143,7 @@ func (s *Server) tripFailfast(path, triggerScopeID string) (int, error) {
 // if that supervisor exited and its pid was recycled before PidfdOpen, this
 // signals the WRONG process. It does NOT revalidate the process start-time after
 // opening, so it is deliberately weaker than the watchdog's revalidateWatchdogTarget
-// (watchdog.go), which re-reads readProcStartTime against a captured start-tick.
+// (watchdog_signal.go), which re-reads readProcStartTime against a captured start-tick.
 // This is an ACCEPTED best-effort residual: the whole sweep is best-effort (a shim
 // daemon cannot confirm a kill), it runs single-tenant in a ci-shim container where
 // the pid is the CI run's own, and the recycle window is a pid-space wraparound in

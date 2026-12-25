@@ -75,7 +75,7 @@ const (
 	// It sits EXACTLY on watchdogLowMemAvailable, the memory watchdog's SIGKILL
 	// trip, and that is a deliberate, recorded consequence of taking the owner's
 	// number rather than an oversight. AIRA-103's reserve coincided instead with
-	// watchdogRecoverMemAvailable (16 GiB), which made "the throttle's target
+	// the watchdog's recovery threshold (16 GiB), which made "the throttle's target
 	// state is one in which the watchdog is quiescent" an invariant; this policy
 	// gives up that margin. What survives is the floor: a freeMin BELOW the trip
 	// would target a state inside the kill band, and sliceCeilingPolicy.refusal

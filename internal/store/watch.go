@@ -84,7 +84,7 @@ import (
 //
 // Measured on this machine, 2026-09-04: 245 of this project's 541 events (45.3%)
 // are journaled=0, and every one of them is an `aira-watchdog` actor row
-// (watchdog.trip / .intent / .outcome / .recovered / .defer). No other producer
+// (watchdog.trip / .signalled / .outcome / .recovered / .defer / .choice ...). No other producer
 // leaves an unjournaled event.
 func (s *Store) AppendWatchdogEvent(ctx context.Context, verb, target string) error {
 	return s.withImmediate(ctx, func(conn *sql.Conn) error {

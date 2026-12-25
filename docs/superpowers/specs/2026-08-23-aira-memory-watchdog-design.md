@@ -1,5 +1,8 @@
 # AIRA memory watchdog — host-OOM bypass-killer (whale→AIRA)
 
+Amended 2026-12-25 by `2026-12-25-watchdog-episode-design.md`: thresholds, victim selection, outcomes, and the
+whale interlock below are no longer as described here.
+
 Status: PLAN v3 — **Fable RE-GATE GATE-PASS** on the hardened kill-safety (v2 machinery
 confirmed buildable+correct against the code; the 3 re-gate must-fixes now folded:
 interlock **cannot-confirm→refuse** [`is-active` empty/bus-fail must NOT read as

@@ -435,7 +435,7 @@ func TestSliceCeilingSubQuantumMovementIsIgnored(t *testing.T) {
 // verifies (AIRA-106): the OWNER'S OWN numbers, and the one invariant that
 // survives replacing AIRA-103's blended reserve with them.
 //
-// AIRA-103 tied its reserve to watchdogRecoverMemAvailable so the throttle's
+// AIRA-103 tied its reserve to the watchdog's recovery threshold so the throttle's
 // target state was one in which the watchdog was quiescent. The owner's freeMin
 // is 8 GiB, which is watchdogLowMemAvailable -- the watchdog's KILL trip -- so
 // that margin is deliberately given up and only the floor remains: freeMin must
@@ -453,7 +453,7 @@ func TestSliceCeilingDefaultsAreTheOwnersNumbers(t *testing.T) {
 		t.Fatalf("freeMin default=%d is below the watchdog's %d kill threshold: the throttle would target a state inside the kill band",
 			sliceCeilingFreeMinDefault, watchdogLowMemAvailable)
 	}
-	if watchdogRecoverMemAvailable <= watchdogLowMemAvailable {
+	if machine := watchdogThresholdsFor(78 << 30); machine.recoverMemAvailable <= machine.lowMemAvailable {
 		t.Fatal("the watchdog's recovery threshold must sit above its kill threshold")
 	}
 	// The shipped default must itself be accepted by the guard, or the subsystem

@@ -129,6 +129,27 @@ func watchdogModeFromEnv() (watchdogMode, error) {
 	}
 }
 
+// watchdogSelectMode says which victim choice acts. observe keeps the original
+// one (chooseByAncestor) and records beside it what choosing by cgroup would have
+// done; enforce acts on the choice by cgroup and never runs the original.
+type watchdogSelectMode string
+
+const (
+	watchdogSelectObserve watchdogSelectMode = "observe"
+	watchdogSelectEnforce watchdogSelectMode = "enforce"
+)
+
+func watchdogSelectModeFromEnv() (watchdogSelectMode, error) {
+	switch mode := watchdogSelectMode(strings.TrimSpace(os.Getenv("AIRA_DAEMON_WATCHDOG_SELECT_MODE"))); mode {
+	case "", watchdogSelectObserve:
+		return watchdogSelectObserve, nil
+	case watchdogSelectEnforce:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("E_CONFIG_INVALID: AIRA_DAEMON_WATCHDOG_SELECT_MODE must be observe or enforce")
+	}
+}
+
 func watchdogIntervalFromEnv() (time.Duration, error) {
 	value := strings.TrimSpace(os.Getenv("AIRA_DAEMON_WATCHDOG_INTERVAL"))
 	if value == "" {

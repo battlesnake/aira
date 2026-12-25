@@ -61,6 +61,14 @@ func TestParseProcStartTimeAfterLastParen(t *testing.T) {
 	}
 }
 
+// pressureSample is one fake reading of /proc/pressure/memory.
+type pressureSample struct {
+	avg10  float64
+	total  uint64
+	ok     bool
+	reason string
+}
+
 func baseWatchdogDeps(readings []pressureSample, available int64, procs map[int]watchdogProc) (watchdogDeps, *[]watchdogEvent, *[]unix.Signal) {
 	index := 0
 	events := []watchdogEvent{}
@@ -82,6 +90,10 @@ func baseWatchdogDeps(readings []pressureSample, available int64, procs map[int]
 			signals = append(signals, sig)
 			return nil
 		},
+		pidfdExited: func(fd int) (bool, error) {
+			_, alive := procs[fd-1000]
+			return !alive, nil
+		},
 		closeFD: func(int) error { return nil },
 		startTime: func(pid int) (uint64, bool, string) {
 			p, ok := procs[pid]
@@ -97,23 +109,35 @@ func baseWatchdogDeps(readings []pressureSample, available int64, procs map[int]
 			}
 			return p.cgroup, true, ""
 		},
-		interlockOK: func() (func(), bool, string) { return func() {}, true, "" },
+		confineSupervisor: func(pid int) bool { return procs[pid].confineSupervisor },
+		interlockOK:       func() (func(), bool, string) { return func() {}, true, "" },
 		emitEvent: func(_ context.Context, event watchdogEvent) error {
 			events = append(events, event)
 			return nil
 		},
-		sleep:               func(context.Context, time.Duration) bool { return true },
-		now:                 time.Now,
-		minVictimRSS:        100,
-		lowMemAvailable:     1000,
-		recoverMemAvailable: 2000,
-		debounce:            3,
-		grace:               time.Millisecond,
-		postKillSettle:      time.Millisecond,
-		daemonPID:           999,
-		daemonCgroup:        "/user.slice/aira.service",
+		sleep:              func(context.Context, time.Duration) bool { return true },
+		now:                time.Now,
+		watchdogThresholds: watchdogThresholds{lowMemAvailable: 1000, recoverMemAvailable: 2000, minVictimRSS: 100, debounce: 3},
+		selectMode:         watchdogSelectObserve,
+		grace:              time.Millisecond,
+		postKillSettle:     time.Millisecond,
+		daemonPID:          999,
+		daemonCgroup:       "/user.slice/aira.service",
 	}
 	return d, &events, &signals
+}
+
+// relieve runs one action outside any episode, and returns its events without the
+// "choice" comparison rows, which TestSelectObserve covers.
+func relieve(mode watchdogMode, d watchdogDeps) (watchdogActResult, []watchdogEvent) {
+	available, _, _ := d.readMemAvailable()
+	report := &watchdogReport{deps: d, mode: mode, available: available}
+	result := relieveMemory(context.Background(), mode, d, report)
+	return result, withoutChoices(report.events)
+}
+
+func withoutChoices(events []watchdogEvent) []watchdogEvent {
+	return slices.DeleteFunc(slices.Clone(events), func(e watchdogEvent) bool { return e.Decision == "choice" })
 }
 
 func eligibleTree() map[int]watchdogProc {
@@ -146,7 +170,7 @@ func countWatchdogDecision(events []watchdogEvent, decision string) int {
 func TestMemLowAloneTripsAfterDebounce(t *testing.T) {
 	readings := []pressureSample{{0, 100, true, ""}, {0, 100, true, ""}, {0, 100, true, ""}}
 	d, events, _ := baseWatchdogDeps(readings, 10, eligibleTree())
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range readings {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
@@ -198,7 +222,7 @@ func TestTriggerUsesOnlyConsecutiveLowMemory(t *testing.T) {
 		// A healthy read between lows must RESET the debounce count — otherwise a run of
 		// scattered transient dips accumulates to K and false-kills a legitimate heavy job.
 		// [low, healthy, low, low] @ debounce=3: consecutive impl peaks at run 2 (no trip);
-		// a cumulative impl (drop the else-reset at watchdog.go:237) reaches 3 and trips.
+		// a cumulative impl (one that does not reset in rest) reaches 3 and trips.
 		{"interleaved dips never reach K", []pressureSample{{20, 101, true, ""}}, []struct {
 			value  int64
 			ok     bool
@@ -219,7 +243,7 @@ func TestTriggerUsesOnlyConsecutiveLowMemory(t *testing.T) {
 				memIndex++
 				return reading.value, reading.ok, reading.reason
 			}
-			state := watchdogState{}
+			state := watchdogEpisode{}
 			for range tc.available {
 				evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 			}
@@ -248,7 +272,7 @@ func TestTriggerLatchesUntilMemoryRecoveryThreshold(t *testing.T) {
 		index++
 		return value, true, ""
 	}
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range available {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
@@ -281,7 +305,7 @@ func TestEnforcePursuesDistinctOffendersWhileMemoryStaysCritical(t *testing.T) {
 		}
 		return nil
 	}
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 5 {
 		evaluateWatchdog(context.Background(), watchdogEnforce, &state, d)
 	}
@@ -300,7 +324,7 @@ func TestWatchdogHoldBandStopsActionsAndRecoveryFullyResets(t *testing.T) {
 	available := int64(10)
 	d, events, signals := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, available, eligibleTree())
 	d.readMemAvailable = func() (int64, bool, string) { return available, true, "" }
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 3 {
 		evaluateWatchdog(context.Background(), watchdogEnforce, &state, d)
 	}
@@ -312,12 +336,12 @@ func TestWatchdogHoldBandStopsActionsAndRecoveryFullyResets(t *testing.T) {
 	if len(*signals) != actedSignals {
 		t.Fatalf("HOLD initiated another action: before=%d after=%d events=%+v", actedSignals, len(*signals), *events)
 	}
-	if !state.latched || state.criticalRun || state.armCount != 0 || state.cooldown != 0 {
+	if state != (watchdogEpisode{phase: watchdogHold, latched: true}) {
 		t.Fatalf("HOLD transition state=%+v", state)
 	}
 	available = d.recoverMemAvailable
 	evaluateWatchdog(context.Background(), watchdogEnforce, &state, d)
-	if countWatchdogDecision(*events, "recovered") != 1 || state != (watchdogState{}) {
+	if countWatchdogDecision(*events, "recovered") != 1 || state != (watchdogEpisode{}) {
 		t.Fatalf("recovery did not emit and fully reset: state=%+v events=%+v", state, *events)
 	}
 }
@@ -326,13 +350,13 @@ func TestWatchdogHoldBandBreaksCriticalRunAndRequiresFreshDebounce(t *testing.T)
 	available := int64(10)
 	d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, available, eligibleTree())
 	d.readMemAvailable = func() (int64, bool, string) { return available, true, "" }
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 3 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
 	available = d.lowMemAvailable
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
-	if !state.latched || state.criticalRun || state.armCount != 0 || state.cooldown != 0 {
+	if state != (watchdogEpisode{phase: watchdogHold, latched: true}) {
 		t.Fatalf("HOLD did not break the critical run: state=%+v", state)
 	}
 	available = 10
@@ -350,21 +374,21 @@ func TestWatchdogHoldBandBreaksCriticalRunAndRequiresFreshDebounce(t *testing.T)
 
 func TestWatchdogReArmCooldownHasExactEveryOtherPollCadence(t *testing.T) {
 	d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, eligibleTree())
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 3 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
 	if got := countWatchdogDecision(*events, "would_signal"); got != 1 {
 		t.Fatalf("entry cadence: would_signal=%d events=%+v", got, *events)
 	}
-	if !state.latched || !state.criticalRun || state.cooldown != watchdogReArmCooldown {
+	if state != (watchdogEpisode{phase: watchdogCritical, latched: true, cooldown: watchdogReArmCooldown}) {
 		t.Fatalf("acted transition state=%+v", state)
 	}
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	if got := countWatchdogDecision(*events, "would_signal"); got != 1 {
 		t.Fatalf("first post-action poll bypassed cooldown: would_signal=%d events=%+v", got, *events)
 	}
-	if state.cooldown != 0 || !state.criticalRun {
+	if state != (watchdogEpisode{phase: watchdogCritical, latched: true}) {
 		t.Fatalf("cooldown transition state=%+v", state)
 	}
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
@@ -376,7 +400,7 @@ func TestWatchdogReArmCooldownHasExactEveryOtherPollCadence(t *testing.T) {
 func TestObserveCooldownPursuesDistinctOffenders(t *testing.T) {
 	procs := twoEligibleOffenders()
 	d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, procs)
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 3 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
@@ -396,7 +420,7 @@ func TestObserveCooldownPursuesDistinctOffenders(t *testing.T) {
 
 func TestWatchdogEmitsOneTripAcrossContinuousMultiActRun(t *testing.T) {
 	d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, eligibleTree())
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 5 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
@@ -415,11 +439,11 @@ func TestWatchdogSnapshotErrorMidCriticalRunStaysLatchedAndRetries(t *testing.T)
 		}
 		return eligibleTree(), nil
 	}
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 5 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
-	if countWatchdogDecision(*events, "unevaluated") != 1 || !state.latched || !state.criticalRun || state.cooldown != 0 {
+	if countWatchdogDecision(*events, "unevaluated") != 1 || state != (watchdogEpisode{phase: watchdogCritical, latched: true}) {
 		t.Fatalf("snapshot error ended earned latch: calls=%d state=%+v events=%+v", snapshotCalls, state, *events)
 	}
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
@@ -433,7 +457,7 @@ func TestWatchdogDeferDuringLatchedRunPreservesRecoveryEvent(t *testing.T) {
 	available := int64(10)
 	d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, available, procs)
 	d.readMemAvailable = func() (int64, bool, string) { return available, true, "" }
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 3 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
@@ -442,12 +466,12 @@ func TestWatchdogDeferDuringLatchedRunPreservesRecoveryEvent(t *testing.T) {
 	}
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
-	if countWatchdogDecision(*events, "defer") != 1 || !state.latched || state.criticalRun || state.cooldown != 0 {
+	if countWatchdogDecision(*events, "defer") != 1 || state != (watchdogEpisode{phase: watchdogHold, latched: true}) {
 		t.Fatalf("defer did not preserve earned latch: state=%+v events=%+v", state, *events)
 	}
 	available = d.recoverMemAvailable
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
-	if countWatchdogDecision(*events, "recovered") != 1 || state != (watchdogState{}) {
+	if countWatchdogDecision(*events, "recovered") != 1 || state != (watchdogEpisode{}) {
 		t.Fatalf("earned latch did not close with recovered: state=%+v events=%+v", state, *events)
 	}
 }
@@ -461,13 +485,13 @@ func TestWatchdogMemReadFailureBreaksCriticalRunAndRedebounces(t *testing.T) {
 		}
 		return available, true, ""
 	}
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 3 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
 	memOK, memReason = false, "read-error"
 	evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
-	if !state.latched || state.criticalRun || state.armCount != 0 || state.cooldown != 0 {
+	if state != (watchdogEpisode{phase: watchdogHold, latched: true}) {
 		t.Fatalf("mem failure transition state=%+v", state)
 	}
 	memOK, memReason = true, ""
@@ -484,8 +508,8 @@ func TestWatchdogMemReadFailureBreaksCriticalRunAndRedebounces(t *testing.T) {
 }
 
 func TestFreshWatchdogStateHasNoEpisodeState(t *testing.T) {
-	state := watchdogState{}
-	if state.armCount != 0 || state.latched || state.criticalRun || state.cooldown != 0 {
+	state := watchdogEpisode{}
+	if state.phase != watchdogIdle || state != (watchdogEpisode{}) {
 		t.Fatalf("fresh state carried episode data: %+v", state)
 	}
 }
@@ -495,7 +519,7 @@ func TestUnavailablePSIIsAbsentFromEventJSON(t *testing.T) {
 	var logs []string
 	d.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	d.readMemAvailable = func() (int64, bool, string) { return 0, false, "read-error" }
-	evaluateWatchdog(context.Background(), watchdogObserve, &watchdogState{}, d)
+	evaluateWatchdog(context.Background(), watchdogObserve, &watchdogEpisode{}, d)
 	if len(*events) != 1 {
 		t.Fatalf("events=%+v", *events)
 	}
@@ -523,7 +547,7 @@ func TestUnavailablePSIIsAbsentFromEventJSON(t *testing.T) {
 
 func TestDeferDoesNotLatchAndRearms(t *testing.T) {
 	d, events, _ := baseWatchdogDeps([]pressureSample{{0, 100, true, ""}}, 10, nil)
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 6 {
 		evaluateWatchdog(context.Background(), watchdogObserve, &state, d)
 	}
@@ -535,78 +559,6 @@ func TestDeferDoesNotLatchAndRearms(t *testing.T) {
 	}
 	if deferred != 2 || state.latched {
 		t.Fatalf("deferred=%d state=%+v events=%+v", deferred, state, *events)
-	}
-}
-
-func TestSelectOffenderEveryPredicateGates(t *testing.T) {
-	base := eligibleTree()
-	if got, _ := selectOffender(base, 100, 999, "/user.slice/aira.service"); got == nil || got.pid != 20 {
-		t.Fatalf("got=%+v", got)
-	}
-	mutations := []struct {
-		name   string
-		mutate func(map[int]watchdogProc)
-	}{
-		{"finite ancestor", func(p map[int]watchdogProc) {
-			q := p[20]
-			q.cgroup.uncapped = false
-			p[20] = q
-			q = p[21]
-			q.rss = 0
-			p[21] = q
-		}},
-		{"non agent", func(p map[int]watchdogProc) { delete(p, 10) }},
-		{"light", func(p map[int]watchdogProc) {
-			q := p[20]
-			q.rss = 99
-			p[20] = q
-			q = p[21]
-			q.rss = 99
-			p[21] = q
-		}},
-		{"protected", func(p map[int]watchdogProc) {
-			q := p[20]
-			q.cgroup.path = "/system.slice/db.service"
-			p[20] = q
-			q = p[21]
-			q.rss = 0
-			p[21] = q
-		}},
-	}
-	for _, tc := range mutations {
-		t.Run(tc.name, func(t *testing.T) {
-			p := eligibleTree()
-			tc.mutate(p)
-			if got, _ := selectOffender(p, 100, 999, "/user.slice/aira.service"); got != nil {
-				t.Fatalf("selected %+v", got)
-			}
-		})
-	}
-}
-
-// verifies: AIRA-16 (first half) — a GENUINELY uncapped `.aira-` scope is a
-// valid watchdog target, not blanket-exempt. Before this, `uncapped` was forced
-// false for every path with a `.aira-` component, on the assumption that every
-// AIRA scope is self-capped. That assumption does not hold: `aira run` creates
-// `.aira-<id>` scopes in the caller's ambient cgroup with no finite-cap
-// precondition, so an uncapped ancestry leaves a heavy agent runaway invisible
-// to the watchdog. Capping is now the ONLY exemption — which is exactly the
-// design's own predicate-1 rationale (bounded work cannot drive host OOM).
-func TestSelectOffenderTargetsUncappedAIRAScopeAndSpares(t *testing.T) {
-	airaTree := func(uncapped bool) map[int]watchdogProc {
-		p := eligibleTree()
-		for _, pid := range []int{20, 21} {
-			q := p[pid]
-			q.cgroup = watchdogCgroup{path: "/aira.slice/.aira-CONFINE-job.scope", uncapped: uncapped}
-			p[pid] = q
-		}
-		return p
-	}
-	if got, _ := selectOffender(airaTree(true), 100, 999, "/user.slice/aira.service"); got == nil || got.pid != 20 {
-		t.Fatalf("genuinely uncapped .aira- scope must be selectable: got=%+v", got)
-	}
-	if got, _ := selectOffender(airaTree(false), 100, 999, "/user.slice/aira.service"); got != nil {
-		t.Fatalf("capped .aira- scope must stay exempt: selected %+v", got)
 	}
 }
 
@@ -626,10 +578,10 @@ func TestRevalidateAcceptsUncappedAIRATargetAndRejectsCappedOne(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := eligibleTree()
 			q := p[20]
-			q.cgroup = watchdogCgroup{path: "/aira.slice/.aira-CONFINE-job.scope", uncapped: tc.uncapped}
+			q.cgroup = watchdogCgroup{path: "/user.slice/.aira-CONFINE-job.scope", uncapped: tc.uncapped}
 			p[20] = q
 			d, _, _ := baseWatchdogDeps([]pressureSample{{20, 105, true, ""}}, 10, p)
-			valid, why := revalidateWatchdogTarget(p[20], d)
+			_, valid, why := revalidateWatchdogTarget(p[20], 1020, d)
 			if valid != tc.wantValid || why != tc.wantWhy {
 				t.Fatalf("valid=%v why=%q want valid=%v why=%q", valid, why, tc.wantValid, tc.wantWhy)
 			}
@@ -726,42 +678,19 @@ func TestClassifyWatchdogCgroupAIRAScopeCapsOnly(t *testing.T) {
 	})
 }
 
-func TestSelectOffenderBiggestRSSWithPIDAscendingTieBreakAndCriticalProtection(t *testing.T) {
-	p := eligibleTree()
-	for _, pid := range []int{30, 19} {
-		p[pid] = watchdogProc{pid: pid, ppid: 10, comm: "worker", rss: 700, startTime: uint64(pid), cgroup: watchdogCgroup{path: "/user.slice/session.scope", uncapped: true}}
-	}
-	selected, _ := selectOffender(p, 100, 999, "/user.slice/aira.service")
-	if selected == nil || selected.pid != 19 {
-		t.Fatalf("selected=%+v want pid 19", selected)
-	}
-	for _, proc := range []watchdogProc{
-		{pid: 1, ppid: 10, comm: "worker", rss: 900, startTime: 1, cgroup: watchdogCgroup{path: "/user.slice/session.scope", uncapped: true}},
-		{pid: 999, ppid: 10, comm: "worker", rss: 900, startTime: 999, cgroup: watchdogCgroup{path: "/user.slice/session.scope", uncapped: true}},
-		{pid: 31, ppid: 10, comm: "worker", rss: 900, startTime: 31, cgroup: watchdogCgroup{path: "/user.slice/aira.service", uncapped: true}},
-	} {
-		p := eligibleTree()
-		p[proc.pid] = proc
-		selected, _ := selectOffender(p, 100, 999, "/user.slice/aira.service")
-		if selected == nil || selected.pid != 20 {
-			t.Fatalf("critical candidate %+v displaced safe selection: %+v", proc, selected)
-		}
-	}
-}
-
 func TestObserveAndInterlockedEnforceNeverSignal(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		mode      watchdogMode
 		interlock bool
 	}{
-		{"observe", watchdogObserve, true}, {"active whale", watchdogEnforce, false},
+		{"observe", watchdogObserve, true}, {"another daemon acts", watchdogEnforce, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := []pressureSample{{0, 100, true, ""}, {11, 101, true, ""}, {11, 102, true, ""}, {11, 103, true, ""}}
 			d, events, signals := baseWatchdogDeps(r, 10, eligibleTree())
-			d.interlockOK = func() (func(), bool, string) { return func() {}, tc.interlock, "whale-watchdog active" }
-			state := watchdogState{}
+			d.interlockOK = func() (func(), bool, string) { return func() {}, tc.interlock, "watchdog authority lock held" }
+			state := watchdogEpisode{}
 			for range r {
 				evaluateWatchdog(context.Background(), tc.mode, &state, d)
 			}
@@ -781,37 +710,6 @@ func TestObserveAndInterlockedEnforceNeverSignal(t *testing.T) {
 	}
 }
 
-func TestEnforceRevalidatesEveryTargetAndReportsHonestFacets(t *testing.T) {
-	r := []pressureSample{{20, 105, true, ""}}
-	procs := eligibleTree()
-	d, events, signals := baseWatchdogDeps(r, 10, procs)
-	d.startTime = func(pid int) (uint64, bool, string) {
-		if pid == 20 {
-			return 999, true, ""
-		}
-		return procs[pid].startTime, true, ""
-	}
-	handleArmed(context.Background(), watchdogEnforce, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, procs)
-	if len(*signals) != 2 || (*signals)[0] != unix.SIGTERM || (*signals)[1] != unix.SIGKILL {
-		t.Fatalf("signals=%v", *signals)
-	}
-	for _, e := range *events {
-		if strings.Contains(e.Outcome, "killed") {
-			t.Fatalf("nil signal syscall falsely claimed killed: %+v", e)
-		}
-	}
-	seenIntent, seenDelivered := false, false
-	seenUnresolved := false
-	for _, e := range *events {
-		seenIntent = seenIntent || e.Decision == "intent"
-		seenDelivered = seenDelivered || strings.Contains(e.Outcome, "delivered")
-		seenUnresolved = seenUnresolved || e.Outcome == "unresolved"
-	}
-	if !seenIntent || !seenDelivered || !seenUnresolved {
-		t.Fatalf("events=%+v", *events)
-	}
-}
-
 func TestEnforceOrdersTermGraceKillAndSettle(t *testing.T) {
 	p := eligibleTree()
 	delete(p, 21)
@@ -822,7 +720,7 @@ func TestEnforceOrdersTermGraceKillAndSettle(t *testing.T) {
 		sleeps = append(sleeps, duration)
 		return true
 	}
-	handleArmed(context.Background(), watchdogEnforce, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, p)
+	relieve(watchdogEnforce, d)
 	if len(*signals) != 2 || (*signals)[0] != unix.SIGTERM || (*signals)[1] != unix.SIGKILL {
 		t.Fatalf("signals=%v", *signals)
 	}
@@ -853,7 +751,7 @@ func TestEnforceRejectsChangedCgroupAndProtectedSubtreeMember(t *testing.T) {
 			p := eligibleTree()
 			d, _, signals := baseWatchdogDeps([]pressureSample{{20, 105, true, ""}}, 10, p)
 			d.cgroupOf = func(pid int) (watchdogCgroup, bool, string) { return tc.change(pid, p[pid].cgroup), true, "" }
-			handleArmed(context.Background(), watchdogEnforce, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, p)
+			relieve(watchdogEnforce, d)
 			if len(*signals) != 2 {
 				t.Fatalf("signals=%v want only child pid 21 TERM+KILL", *signals)
 			}
@@ -861,52 +759,8 @@ func TestEnforceRejectsChangedCgroupAndProtectedSubtreeMember(t *testing.T) {
 	}
 }
 
-func TestSignalErrorsAreHonest(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		failOn    unix.Signal
-		err       error
-		wantExact string
-	}{{"term already exited", unix.SIGTERM, unix.ESRCH, "already_exited"}, {"term failed", unix.SIGTERM, unix.EPERM, "signal_failed"}, {"term unsupported", unix.SIGTERM, unix.ENOSYS, "degraded_no_signal"}, {"kill already exited", unix.SIGKILL, unix.ESRCH, "already_exited"}, {"kill failed", unix.SIGKILL, unix.EPERM, "signal_failed"}} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := eligibleTree()
-			delete(p, 21)
-			d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, p)
-			d.pidfdSignal = func(_ int, signal unix.Signal) error {
-				if signal == tc.failOn {
-					return tc.err
-				}
-				return nil
-			}
-			handleArmed(context.Background(), watchdogEnforce, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, p)
-			found := false
-			for _, e := range *events {
-				if e.Outcome == tc.wantExact {
-					found = true
-				}
-				if e.Outcome == "signal_sent,exited" || e.Outcome == "signal_sent,failure" {
-					t.Fatalf("signal error overclaimed delivery: %+v", e)
-				}
-			}
-			if !found {
-				t.Fatalf("events=%+v want exact outcome %q", *events, tc.wantExact)
-			}
-		})
-	}
-	t.Run("pidfd open already exited", func(t *testing.T) {
-		p := eligibleTree()
-		delete(p, 21)
-		d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, p)
-		d.pidfdOpen = func(int) (int, error) { return -1, unix.ESRCH }
-		handleArmed(context.Background(), watchdogEnforce, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, p)
-		if len(*events) != 1 || (*events)[0].Outcome != "exited" {
-			t.Fatalf("pidfd_open ESRCH outcome changed: events=%+v", *events)
-		}
-	})
-}
-
 func TestObserveOutcomesDescribeConditionalSignalSequence(t *testing.T) {
-	const wouldSignal = "would_signal: SIGTERM; SIGKILL after grace if still alive and MemAvailable remains < 8 GiB"
+	const wouldSignal = "would_signal: SIGTERM; SIGKILL after grace if still alive and MemAvailable remains < 0.00 GiB"
 	for _, tc := range []struct {
 		name      string
 		mode      watchdogMode
@@ -915,89 +769,23 @@ func TestObserveOutcomesDescribeConditionalSignalSequence(t *testing.T) {
 	}{
 		{name: "observe", mode: watchdogObserve, want: wouldSignal},
 		{name: "interlock denied", mode: watchdogEnforce, interlock: func() (func(), bool, string) {
-			return nil, false, "whale-watchdog active"
+			return nil, false, "watchdog authority lock held"
 		}, want: "degraded_to_observe; " + wouldSignal},
 		{name: "missing release", mode: watchdogEnforce, interlock: func() (func(), bool, string) {
 			return nil, true, ""
 		}, want: "degraded_to_observe; " + wouldSignal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, events, signals := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, eligibleTree())
+			d, _, signals := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, eligibleTree())
 			if tc.interlock != nil {
 				d.interlockOK = tc.interlock
 			}
-			if acted := handleArmed(context.Background(), tc.mode, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, eligibleTree()); !acted {
+			result, got := relieve(tc.mode, d)
+			if result != watchdogActed {
 				t.Fatal("observe/degraded action did not count as acted")
 			}
-			if len(*signals) != 0 || len(*events) != 1 || (*events)[0].Decision != "would_signal" || (*events)[0].Outcome != tc.want {
-				t.Fatalf("signals=%v events=%+v want outcome %q", *signals, *events, tc.want)
-			}
-		})
-	}
-}
-
-func TestEnforceReadsPSIOnlyAfterFirstSignal(t *testing.T) {
-	p := eligibleTree()
-	delete(p, 21)
-	d, events, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, p)
-	var order []string
-	psiReads := 0
-	d.readPressure = func() (float64, uint64, bool, string) {
-		psiReads++
-		order = append(order, "psi")
-		return 20, 104, true, ""
-	}
-	d.pidfdSignal = func(int, unix.Signal) error {
-		order = append(order, "signal")
-		return nil
-	}
-	state := watchdogState{}
-	for range d.debounce {
-		evaluateWatchdog(context.Background(), watchdogEnforce, &state, d)
-	}
-	if len(order) == 0 || order[0] != "signal" {
-		t.Fatalf("operation order=%v; /proc PSI read must not precede signal", order)
-	}
-	if !slicesContain(order, "psi") {
-		t.Fatalf("post-signal outcome did not collect observational PSI: order=%v", order)
-	}
-	if psiReads != 1 {
-		t.Fatalf("PSI reads=%d want exactly one per emitting poll", psiReads)
-	}
-	observedOutcome := false
-	for _, event := range *events {
-		if (event.Decision == "trip" || event.Decision == "intent") && (event.PSIAvg10 != nil || event.PSITotal != nil) {
-			t.Fatalf("pre-signal event carried PSI: %+v", event)
-		}
-		if event.Decision == "outcome" && event.PSIAvg10 != nil && event.PSITotal != nil {
-			observedOutcome = true
-		}
-	}
-	if !observedOutcome {
-		t.Fatalf("post-signal outcome lacks PSI: events=%+v", *events)
-	}
-}
-
-func TestHandleArmedLatchOutcomes(t *testing.T) {
-	cases := []struct {
-		name      string
-		mode      watchdogMode
-		signalErr error
-		want      bool
-	}{
-		{"retryable failure", watchdogEnforce, unix.EPERM, false},
-		{"observe would signal", watchdogObserve, nil, true},
-		{"ENOSYS degrade", watchdogEnforce, unix.ENOSYS, true},
-		{"all terminal", watchdogEnforce, unix.ESRCH, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := eligibleTree()
-			delete(p, 21)
-			d, _, _ := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, p)
-			d.pidfdSignal = func(int, unix.Signal) error { return tc.signalErr }
-			if got := handleArmed(context.Background(), tc.mode, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, p); got != tc.want {
-				t.Fatalf("acted=%v want=%v", got, tc.want)
+			if len(*signals) != 0 || len(got) != 1 || got[0].Decision != "would_signal" || got[0].Outcome != tc.want {
+				t.Fatalf("signals=%v events=%+v want outcome %q", *signals, got, tc.want)
 			}
 		})
 	}
@@ -1012,22 +800,13 @@ func TestRetryableEnforceFailureRearmsNextCycle(t *testing.T) {
 		signalCalls++
 		return unix.EPERM
 	}
-	state := watchdogState{}
+	state := watchdogEpisode{}
 	for range 2 * d.debounce {
 		evaluateWatchdog(context.Background(), watchdogEnforce, &state, d)
 	}
 	if signalCalls != 4 || state.latched {
 		t.Fatalf("signalCalls=%d state=%+v; retryable failures must re-arm", signalCalls, state)
 	}
-}
-
-func slicesContain(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
 }
 
 func TestPressureStillTrippedUsesOnlyMemory(t *testing.T) {
@@ -1118,6 +897,8 @@ func TestWatchdogDepsInvariantRequiresEveryKillPathDependency(t *testing.T) {
 		{"pidfdSignal", func(d *watchdogDeps) { d.pidfdSignal = nil }},
 		{"closeFD", func(d *watchdogDeps) { d.closeFD = nil }},
 		{"startTime", func(d *watchdogDeps) { d.startTime = nil }},
+		{"pidfdExited", func(d *watchdogDeps) { d.pidfdExited = nil }},
+		{"confineSupervisor", func(d *watchdogDeps) { d.confineSupervisor = nil }},
 		{"cgroupOf", func(d *watchdogDeps) { d.cgroupOf = nil }},
 		{"interlockOK", func(d *watchdogDeps) { d.interlockOK = nil }},
 		{"now", func(d *watchdogDeps) { d.now = nil }},
@@ -1137,26 +918,6 @@ func TestWatchdogDepsInvariantRequiresEveryKillPathDependency(t *testing.T) {
 	}
 }
 
-func TestRealWatchdogDepsThresholdsAndInvariantWiring(t *testing.T) {
-	d := realWatchdogDeps(&Server{})
-	// Pin the whale-parity magnitudes, not just the wiring: `d.low == watchdogLow` is
-	// tautological (realWatchdogDeps assigns one from the other), so a mis-set constant
-	// (e.g. 8<<20) that preserves low<recover would sail through and re-introduce the exact
-	// #59 inertness this ticket fixes. Assert the literal 8 GiB / 16 GiB thresholds.
-	if watchdogLowMemAvailable != int64(8<<30) || watchdogRecoverMemAvailable != int64(16<<30) {
-		t.Fatalf("whale-parity thresholds drifted: low=%d recover=%d (want 8GiB/16GiB)", watchdogLowMemAvailable, watchdogRecoverMemAvailable)
-	}
-	if watchdogReArmCooldown != 1 {
-		t.Fatalf("re-arm cooldown=%d want one settle poll", watchdogReArmCooldown)
-	}
-	if d.lowMemAvailable != watchdogLowMemAvailable || d.recoverMemAvailable != watchdogRecoverMemAvailable || d.debounce != watchdogDebounce {
-		t.Fatalf("threshold wiring: low=%d recover=%d debounce=%d", d.lowMemAvailable, d.recoverMemAvailable, d.debounce)
-	}
-	if d.lowMemAvailable <= 0 || d.recoverMemAvailable <= d.lowMemAvailable || d.debounce < 1 || d.logf == nil {
-		t.Fatalf("invalid production watchdog deps: %+v", d)
-	}
-}
-
 func TestWatchdogDecisionLoggingAndIdleDoesNotReadPSI(t *testing.T) {
 	d, events, _ := baseWatchdogDeps([]pressureSample{{12.5, 123, true, ""}}, 5000, eligibleTree())
 	var logs []string
@@ -1166,12 +927,12 @@ func TestWatchdogDecisionLoggingAndIdleDoesNotReadPSI(t *testing.T) {
 		psiReads++
 		return 12.5, 123, true, ""
 	}
-	evaluateWatchdog(context.Background(), watchdogObserve, &watchdogState{}, d)
+	evaluateWatchdog(context.Background(), watchdogObserve, &watchdogEpisode{}, d)
 	if len(*events) != 0 || len(logs) != 0 || psiReads != 0 {
 		t.Fatalf("idle poll emitted or read PSI: events=%+v logs=%v psiReads=%d", *events, logs, psiReads)
 	}
 	d.readMemAvailable = func() (int64, bool, string) { return 0, false, "read-error" }
-	evaluateWatchdog(context.Background(), watchdogObserve, &watchdogState{}, d)
+	evaluateWatchdog(context.Background(), watchdogObserve, &watchdogEpisode{}, d)
 	if len(*events) != 1 || len(logs) != 1 || psiReads != 1 {
 		t.Fatalf("decision observability: events=%+v logs=%v psiReads=%d", *events, logs, psiReads)
 	}
@@ -1212,39 +973,6 @@ func TestFiniteMemoryMaxAncestorWalk(t *testing.T) {
 	// cgroup2 mount root itself has no memory.max (build-review P1).
 	if cap, finite, evaluated := effectiveWatchdogCapEvaluated(root, leaf); !evaluated || !finite || cap != 4096 {
 		t.Fatalf("leaf without memory.max: cap=%d finite=%v evaluated=%v; want cap=4096 finite=true evaluated=true (bounded by the ancestor slice)", cap, finite, evaluated)
-	}
-}
-
-func TestMachineInterlockCannotConfirmAndHeldLock(t *testing.T) {
-	runtime := t.TempDir()
-	for _, tc := range []struct {
-		name, out string
-		err       error
-		hold      bool
-		want      bool
-	}{
-		{"inactive", "inactive\n", nil, false, true}, {"failed", "failed\n", nil, false, true},
-		{"active", "active\n", nil, false, false}, {"empty", "", errors.New("exit status 1"), false, false},
-		{"other", "activating\n", nil, false, false}, {"padded", " inactive\n", nil, false, false},
-		{"held", "inactive\n", nil, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var held *os.File
-			if tc.hold {
-				held, _ = os.OpenFile(filepath.Join(runtime, "aira-memory-watchdog.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-				if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-					t.Fatal(err)
-				}
-				defer held.Close()
-			}
-			release, ok, _ := machineInterlock(runtime, func(context.Context) (string, error) { return tc.out, tc.err })
-			if release != nil {
-				defer release()
-			}
-			if ok != tc.want {
-				t.Fatalf("ok=%v want=%v", ok, tc.want)
-			}
-		})
 	}
 }
 
@@ -1312,11 +1040,11 @@ func TestRealProcObserveSelectsClaudeChildWithoutSignalling(t *testing.T) {
 	child.rss = 1 << 62
 	procs[childPID] = child
 	// Where the test itself runs in system.slice (GitHub's hosted runner runs
-	// the job in a system.slice service), the real child is protected by its
-	// cgroup path. Check that verdict on the real path, with every other
-	// predicate met, then place the child outside system.slice so the rest of
-	// the test can check selection and observe mode.
-	if slices.Contains(strings.Split(child.cgroup.path, "/"), "system.slice") {
+	// the job in a system.slice service) or in aira.slice (under aira confine),
+	// the real child is protected by its cgroup path. Check that verdict on the
+	// real path, with every other predicate met, then place the child outside so
+	// the rest of the test can check selection and observe mode.
+	if inCgroupUnit(child.cgroup.path, "system.slice") || inCgroupUnit(child.cgroup.path, runner.DefaultConfineSlice) {
 		selected, verdicts := selectOffender(procs, 1024, os.Getpid(), "/not-the-helper")
 		want := watchdogPredicates{Uncapped: true, AgentAttributable: true, Heavy: true, NotProtected: false}
 		if (selected != nil && selected.pid == childPID) || verdicts[childPID] != want {
@@ -1328,36 +1056,20 @@ func TestRealProcObserveSelectsClaudeChildWithoutSignalling(t *testing.T) {
 	if selected, _ := selectOffender(procs, 1024, os.Getpid(), "/not-the-helper"); selected == nil || selected.pid != childPID {
 		t.Fatalf("selected=%+v want child pid %d", selected, childPID)
 	}
-	deps, events, signals := baseWatchdogDeps([]pressureSample{{20, 2, true, ""}}, 10, procs)
+	deps, _, signals := baseWatchdogDeps([]pressureSample{{20, 2, true, ""}}, 10, procs)
 	deps.minVictimRSS = 1024
 	deps.daemonPID, deps.daemonCgroup = os.Getpid(), "/not-the-helper"
-	if !handleArmed(context.Background(), watchdogObserve, deps, pressureSample{avg10: 20, total: 2, ok: true}, 10, procs) {
+	result, events := relieve(watchdogObserve, deps)
+	if result != watchdogActed {
 		t.Fatal("observe did not produce an armed decision")
 	}
-	if len(*signals) != 0 || len(*events) != 1 || (*events)[0].Decision != "would_signal" || (*events)[0].PID != childPID {
-		t.Fatalf("events=%+v signals=%v", *events, *signals)
+	if len(*signals) != 0 || len(events) != 1 || events[0].Decision != "would_signal" || events[0].PID != childPID {
+		t.Fatalf("events=%+v signals=%v", events, *signals)
 	}
 	child.cgroup.uncapped = false
 	procs[childPID] = child
 	if selected, _ := selectOffender(procs, 1024, os.Getpid(), "/not-the-helper"); selected != nil && selected.pid == childPID {
 		t.Fatalf("capped real child selected: %+v", selected)
-	}
-}
-
-func TestPidfdOpenENOSYSDegradesWithoutSignal(t *testing.T) {
-	p := eligibleTree()
-	d, events, signals := baseWatchdogDeps([]pressureSample{{20, 104, true, ""}}, 10, p)
-	d.pidfdOpen = func(int) (int, error) { return -1, unix.ENOSYS }
-	handleArmed(context.Background(), watchdogEnforce, d, pressureSample{avg10: 20, total: 104, ok: true}, 10, p)
-	if len(*signals) != 0 {
-		t.Fatalf("signals=%v", *signals)
-	}
-	joined := ""
-	for _, e := range *events {
-		joined += e.Outcome + e.Reason
-	}
-	if !strings.Contains(joined, "degraded") {
-		t.Fatalf("events=%+v", *events)
 	}
 }
 
