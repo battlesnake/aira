@@ -15,8 +15,8 @@ use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::plugin_runner::PluginRunner;
 use crate::util::{
-    classify_test_kind, extract_citation_id_sets, git_recent_commits, is_test_path,
-    load_aira_config, normalize_rel_path, package_group_key, read_redacted_slice,
+    classify_test_kind, extract_citation_id_sets, git_recent_commits, is_denied_secret_path,
+    is_test_path, load_aira_config, normalize_rel_path, package_group_key, read_redacted_slice,
     require_complete_index, resolve_worktree_path,
 };
 use crate::{ToolError, ToolOutcome};
@@ -131,8 +131,8 @@ pub fn handle_inspect_with_runner(
             }
         }
 
-        return Ok(ToolOutcome {
-            data: InspectResult {
+        return Ok(ToolOutcome::ok(
+            InspectResult {
                 target: String::new(),
                 operation: params.operation,
                 resolved_path: None,
@@ -148,9 +148,9 @@ pub fn handle_inspect_with_runner(
                 warnings: Vec::new(),
                 batch,
             },
-            truncated: any_truncated,
+            any_truncated,
             index_state,
-        });
+        ));
     }
 
     // Single-target mode: retains exact fail-closed behavior.
@@ -172,11 +172,7 @@ pub fn handle_inspect_with_runner(
         budget_limit,
     )?;
     data.target = params.target.clone();
-    Ok(ToolOutcome {
-        data,
-        truncated,
-        index_state,
-    })
+    Ok(ToolOutcome::ok(data, truncated, index_state))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -401,7 +397,8 @@ fn inspect_single_target(
         .into_iter()
         .partition(|e| e.kind == edge_kind::COVERS || e.kind == edge_kind::VERIFIES);
 
-    // 7. Split callers into `same_pkg`, `cross_tree`, `mesh_or_contract`, and `test`.
+    // 7. Split callers into `same_pkg`, `cross_tree`, `mesh_or_contract`, and `test`,
+    //    populating `unresolved_name_matches`, `same_name_definitions`, and `caller_note`.
     let target_pkg_key = resolved_path
         .as_deref()
         .map(|p| package_group_key(p, &intel_cfg.unit_globs))
@@ -411,6 +408,7 @@ fn inspect_single_target(
         store,
         scope,
         &dep_callers,
+        &selected_symbols,
         &target_pkg_key,
         intel_cfg,
         &mut sym_test_cache,
@@ -526,7 +524,42 @@ fn resolve_target(
     worktree_dir: &Path,
     raw_target: &str,
 ) -> Result<ResolvedTarget, ToolError> {
+    let trimmed_target = raw_target.trim();
+    if is_denied_secret_path(Path::new(trimmed_target)) {
+        return Err(ToolError::InvalidArgument(format!(
+            "refusing to inspect sensitive secret/key file `{raw_target}`"
+        )));
+    }
+    if let Some((file_part, _)) = trimmed_target.split_once("::") {
+        if is_denied_secret_path(Path::new(file_part)) {
+            return Err(ToolError::InvalidArgument(format!(
+                "refusing to inspect sensitive secret/key file `{file_part}`"
+            )));
+        }
+        if file_part.starts_with('/')
+            || file_part.contains("..")
+            || looks_like_file_path(file_part)
+            || worktree_dir
+                .join(normalize_rel_path(worktree_dir, file_part))
+                .symlink_metadata()
+                .is_ok()
+        {
+            let _ = resolve_worktree_path(worktree_dir, file_part)?;
+        }
+    }
+
     let norm = normalize_rel_path(worktree_dir, raw_target);
+    let is_path_shaped = !trimmed_target.contains("::")
+        && (trimmed_target.starts_with('/')
+            || trimmed_target.contains("..")
+            || looks_like_file_path(trimmed_target)
+            || worktree_dir.join(&norm).symlink_metadata().is_ok());
+
+    let validated_disk_path = if is_path_shaped {
+        Some(resolve_worktree_path(worktree_dir, raw_target)?)
+    } else {
+        None
+    };
 
     // Case A: target is a known indexed file path.
     let syms_in_file = store.symbols_in_file(scope, &norm)?;
@@ -539,7 +572,11 @@ fn resolve_target(
     }
 
     // Case B: target is an existing file on disk in the worktree (even if 0 symbols).
-    if let Ok(full_path) = resolve_worktree_path(worktree_dir, raw_target) {
+    let disk_candidate = match validated_disk_path {
+        Some(p) => Some(p),
+        None => resolve_worktree_path(worktree_dir, raw_target).ok(),
+    };
+    if let Some(full_path) = disk_candidate {
         if full_path.is_file() {
             return Ok(ResolvedTarget {
                 path: Some(norm),
@@ -559,7 +596,7 @@ fn resolve_target(
                 .filter(|s| {
                     s.name == sym_part
                         || s.qualified_name == raw_target
-                        || s.qualified_name.ends_with(sym_part)
+                        || crate::util::qualified_name_matches_suffix(&s.qualified_name, sym_part)
                 })
                 .cloned()
                 .collect();
@@ -696,9 +733,18 @@ fn collect_edges_from(
     Ok(edges)
 }
 
+fn edge_confidence_rank(c: EdgeConfidence) -> u8 {
+    match c {
+        EdgeConfidence::Scip => 3,
+        EdgeConfidence::Plugin => 2,
+        EdgeConfidence::Ast => 1,
+        EdgeConfidence::Name => 0,
+    }
+}
+
 fn dedup_edges(edges: Vec<EdgeRecord>) -> Vec<EdgeRecord> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut index_by_key: HashMap<(String, String, String, String, u32), usize> = HashMap::new();
+    let mut out: Vec<EdgeRecord> = Vec::new();
     for e in edges {
         let key = (
             e.src.clone(),
@@ -707,7 +753,12 @@ fn dedup_edges(edges: Vec<EdgeRecord>) -> Vec<EdgeRecord> {
             e.file.clone(),
             e.line,
         );
-        if seen.insert(key) {
+        if let Some(&idx) = index_by_key.get(&key) {
+            if edge_confidence_rank(e.confidence) > edge_confidence_rank(out[idx].confidence) {
+                out[idx] = e;
+            }
+        } else {
+            index_by_key.insert(key, out.len());
             out.push(e);
         }
     }
@@ -773,12 +824,18 @@ fn group_callers(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
     edges: &[EdgeRecord],
+    selected_symbols: &[SymbolRecord],
     target_pkg_key: &str,
     cfg: &IntelConfig,
     sym_test_cache: &mut HashMap<String, bool>,
 ) -> CallerGroups {
     let mut groups = CallerGroups::default();
+    let mut name_only_count = 0usize;
+
     for edge in edges {
+        if edge.confidence == EdgeConfidence::Name {
+            name_only_count += 1;
+        }
         if is_mesh_or_contract_edge(edge) {
             groups.mesh_or_contract.push(edge.clone());
         } else if is_test_caller(store, scope, edge, sym_test_cache) {
@@ -792,6 +849,61 @@ fn group_callers(
             }
         }
     }
+
+    groups.unresolved_name_matches = name_only_count;
+    if name_only_count > 0 {
+        let mut bare_names = BTreeSet::new();
+        for edge in edges {
+            if edge.confidence == EdgeConfidence::Name {
+                let short = edge
+                    .dst
+                    .rsplit(['.', ':'])
+                    .next()
+                    .unwrap_or(&edge.dst)
+                    .trim()
+                    .trim_end_matches('!');
+                let short = short.split('<').next().unwrap_or(short).trim();
+                if !short.is_empty() {
+                    bare_names.insert(short.to_string());
+                }
+            }
+        }
+
+        let mut homonym_defs_total = 0usize;
+        for bare in &bare_names {
+            let mut defs_for_name: HashSet<(String, u32)> = HashSet::new();
+            for sym in selected_symbols {
+                if sym.name == *bare {
+                    defs_for_name.insert((sym.file.clone(), sym.start_line));
+                }
+            }
+            if let Ok(found) = store.find_symbols(scope, bare, 64) {
+                for s in found {
+                    if s.name == *bare {
+                        defs_for_name.insert((s.file, s.start_line));
+                    }
+                }
+            }
+            if defs_for_name.len() > 1 {
+                homonym_defs_total += defs_for_name.len();
+            }
+        }
+        groups.same_name_definitions = homonym_defs_total;
+
+        let total = edges.len();
+        let note = if groups.same_name_definitions > 1 {
+            format!(
+                "{name_only_count} of {total} caller(s) matched by trailing identifier name (`confidence: \"name\"`, not exact import/AST resolution); {} definitions share bare name(s) in this repo — verify receiver/package qualifier",
+                groups.same_name_definitions
+            )
+        } else {
+            format!(
+                "{name_only_count} of {total} caller(s) matched by trailing identifier name (`confidence: \"name\"`) rather than exact import/AST resolution — verify receiver/package qualifier"
+            )
+        };
+        groups.caller_note = Some(note);
+    }
+
     groups
 }
 

@@ -47,8 +47,9 @@ pub struct ParsedLog {
 type ParserFn = fn(&str, &str) -> Vec<RawFailure>;
 pub type FrameLoc = (String, u32);
 
-/// Runs all specialized deterministic parsers against `content`, falling back to
-/// the generic Python/Rust/Go traceback parser only when no specialized parser matched.
+/// Runs all specialized deterministic parsers AND generic Python/Rust/Go
+/// traceback matchers against `content`, merging non-duplicate generic failures
+/// so linter warnings/errors never hide uncaught tracebacks or panics.
 pub fn parse_log_content(content: &str, worktree_dir: &str) -> ParsedLog {
     let mut combined = ParsedLog::default();
 
@@ -72,15 +73,58 @@ pub fn parse_log_content(content: &str, worktree_dir: &str) -> ParsedLog {
         }
     }
 
-    if combined.failures.is_empty() {
-        let (fallback_tool, found) = generic::parse(content, worktree_dir);
-        if !found.is_empty() {
+    let existing_count = combined.failures.len();
+    for (fallback_tool, found) in generic::parse_all(content, worktree_dir) {
+        let mut added_for_tool = false;
+        for cand in found {
+            if !is_covered_by_specialized(&cand, &combined.failures[..existing_count]) {
+                combined.failures.push(cand);
+                added_for_tool = true;
+            }
+        }
+        if added_for_tool && !combined.tools.iter().any(|t| t == &fallback_tool) {
             combined.tools.push(fallback_tool);
-            combined.failures.extend(found);
         }
     }
 
     combined
+}
+
+fn is_covered_by_specialized(cand: &RawFailure, specialized: &[RawFailure]) -> bool {
+    if specialized.is_empty() {
+        return false;
+    }
+    let cand_locs: Vec<(&str, Option<u32>)> = [
+        cand.file.as_deref().map(|f| (f, cand.line)),
+        cand.callee_file.as_deref().map(|f| (f, cand.callee_line)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for spec in specialized {
+        for (cf, cl) in &cand_locs {
+            if (spec.file.as_deref() == Some(*cf) && (cl.is_none() || spec.line == *cl))
+                || (spec.callee_file.as_deref() == Some(*cf)
+                    && (cl.is_none() || spec.callee_line == *cl))
+            {
+                return true;
+            }
+        }
+        // Also avoid duplicating a pytest / cargo / go_test panic already parsed by its runner.
+        let runner_matched = (cand.tool == "python-traceback" && spec.tool == "pytest")
+            || (cand.tool == "rust-traceback" && spec.tool == "cargo")
+            || (cand.tool == "go-traceback" && spec.tool == "go_test");
+        let summary_matched = spec.summary.contains(&cand.summary)
+            || spec
+                .raw_excerpt
+                .as_deref()
+                .is_some_and(|ex| ex.contains(&cand.summary));
+        if runner_matched && summary_matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// Normalizes a file path extracted from logs to a clean POSIX worktree-relative path

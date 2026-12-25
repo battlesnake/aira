@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -57,12 +57,19 @@ pub struct ResolvedSource {
     pub primary_path: PathBuf,
     pub files: Vec<LoadedLogFile>,
     pub warnings: Vec<String>,
+    pub observed_exit_code: Option<i32>,
+    pub observed_terminated_by: Option<String>,
 }
 
 /// Strategy for resolving an `aira confine` job name / scope ID to log file path(s).
 /// Injectable so tests never depend on `$HOME` or a live `aira` binary.
 pub trait JobLogResolver: Send + Sync {
     fn resolve_job(&self, job_name: &str) -> Result<Vec<PathBuf>, LogError>;
+
+    /// Optional exit metadata `(exit_code, terminated_by)` observed on a terminal confine record.
+    fn resolve_job_meta(&self, _job_name: &str) -> (Option<i32>, Option<String>) {
+        (None, None)
+    }
 }
 
 /// Default `job_name` resolver: inspects AIRA's durable confine detach store
@@ -137,6 +144,24 @@ impl JobLogResolver for SystemJobLogResolver {
             "no confine log found for job_name {trimmed:?}"
         )))
     }
+
+    fn resolve_job_meta(&self, job_name: &str) -> (Option<i32>, Option<String>) {
+        let trimmed = job_name.trim();
+        if trimmed.is_empty() {
+            return (None, None);
+        }
+        if let Some(ref detach_dir) = self.detach_dir {
+            if let Some(rec) = find_detach_record(detach_dir, trimmed) {
+                let term = rec
+                    .status
+                    .and_then(|s| s.terminated_by)
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                return (rec.exit, term);
+            }
+        }
+        (None, None)
+    }
 }
 
 /// Computes AIRA's standard confine detach record root (`<state_home>/aira/confine`).
@@ -163,6 +188,12 @@ pub fn default_confine_detach_dir() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Deserialize)]
+struct ConfineDetachStatusSubset {
+    #[serde(default)]
+    terminated_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ConfineDetachRecordSubset {
     #[serde(default)]
     scope_id: String,
@@ -174,23 +205,21 @@ struct ConfineDetachRecordSubset {
     stdout_path: String,
     #[serde(default)]
     stderr_path: String,
+    #[serde(default)]
+    exit: Option<i32>,
+    #[serde(default)]
+    status: Option<ConfineDetachStatusSubset>,
 }
 
-fn resolve_in_detach_dir(
-    detach_dir: &Path,
-    job_name: &str,
-) -> Result<Option<Vec<PathBuf>>, LogError> {
+fn find_detach_record(detach_dir: &Path, job_name: &str) -> Option<ConfineDetachRecordSubset> {
     if !detach_dir.is_dir() {
-        return Ok(None);
+        return None;
     }
 
     let mut exact_scope: Option<ConfineDetachRecordSubset> = None;
     let mut name_matches: Vec<ConfineDetachRecordSubset> = Vec::new();
 
-    let entries = match fs::read_dir(detach_dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(None),
-    };
+    let entries = fs::read_dir(detach_dir).ok()?;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -213,16 +242,21 @@ fn resolve_in_detach_dir(
         }
     }
 
-    let chosen = exact_scope.or_else(|| {
+    exact_scope.or_else(|| {
         name_matches.sort_by(|a, b| {
             b.started_at
                 .cmp(&a.started_at)
                 .then_with(|| b.scope_id.cmp(&a.scope_id))
         });
         name_matches.into_iter().next()
-    });
+    })
+}
 
-    let Some(rec) = chosen else {
+fn resolve_in_detach_dir(
+    detach_dir: &Path,
+    job_name: &str,
+) -> Result<Option<Vec<PathBuf>>, LogError> {
+    let Some(rec) = find_detach_record(detach_dir, job_name) else {
         return Ok(None);
     };
 
@@ -379,13 +413,7 @@ pub fn resolve_source(
     let tail_bytes = max_bytes.saturating_sub(head_bytes).max(1024);
 
     if let Some(raw_path) = clean_log_path {
-        let resolved = resolve_log_path(raw_path, worktree_dir);
-        if !resolved.exists() {
-            return Err(LogError::NotFound(format!(
-                "log_path does not exist: {}",
-                resolved.display()
-            )));
-        }
+        let resolved = validate_and_resolve_log_path(raw_path, worktree_dir)?;
 
         if resolved.is_file() {
             let loaded = read_log_bounded(&resolved, max_bytes, head_bytes, tail_bytes)?;
@@ -401,6 +429,8 @@ pub fn resolve_source(
                 primary_path: resolved,
                 files: vec![loaded],
                 warnings,
+                observed_exit_code: None,
+                observed_terminated_by: None,
             });
         }
 
@@ -421,10 +451,14 @@ pub fn resolve_source(
             "job_name {job:?} resolved to no log files"
         )));
     }
+    let (observed_exit_code, observed_terminated_by) = resolver.resolve_job_meta(job);
 
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for p in resolved_paths.iter().take(MAX_SELECTED_LOG_FILES) {
+        if is_denied_secret_path(p) {
+            continue;
+        }
         if p.is_dir() {
             let dir_src = load_gate_directory(p, max_bytes, head_bytes, tail_bytes)?;
             warnings.extend(dir_src.warnings);
@@ -453,16 +487,184 @@ pub fn resolve_source(
         primary_path,
         files,
         warnings,
+        observed_exit_code,
+        observed_terminated_by,
     })
 }
 
-fn resolve_log_path(raw: &str, worktree_dir: &str) -> PathBuf {
-    let p = PathBuf::from(raw);
-    if p.is_absolute() || worktree_dir.trim().is_empty() {
-        p
-    } else {
-        Path::new(worktree_dir).join(p)
+/// Returns `true` if `path` names a secret/credential/private-key file that
+/// must NEVER be opened or sliced (`.env`, `.env.*`, `*.pem`, `*.key`,
+/// `id_rsa*`, `id_ed25519*`).
+pub fn is_denied_secret_path(path: &Path) -> bool {
+    for comp in path.components() {
+        let Component::Normal(os_name) = comp else {
+            continue;
+        };
+        let lower = os_name.to_string_lossy().to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.starts_with("id_rsa")
+            || lower.starts_with("id_ed25519")
+        {
+            return true;
+        }
     }
+    false
+}
+
+fn lexical_clean_path(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pref) => out.push(pref.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+            Component::ParentDir => {
+                if normal_depth == 0 {
+                    return None;
+                }
+                out.pop();
+                normal_depth -= 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn validate_and_resolve_log_path(raw: &str, worktree_dir: &str) -> Result<PathBuf, LogError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(LogError::InvalidArgument(
+            "log_path must not be empty or contain NUL bytes".to_string(),
+        ));
+    }
+    let raw_path = Path::new(trimmed);
+    if is_denied_secret_path(raw_path) {
+        return Err(LogError::InvalidArgument(format!(
+            "refusing to read sensitive secret/key file {raw:?}"
+        )));
+    }
+
+    let wt_trimmed = worktree_dir.trim();
+    let wt_canon = if !wt_trimmed.is_empty() {
+        fs::canonicalize(wt_trimmed).ok()
+    } else {
+        None
+    };
+
+    if !raw_path.is_absolute() {
+        let mut clean_rel = PathBuf::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => clean_rel.push(part),
+                Component::ParentDir => {
+                    if !clean_rel.pop() {
+                        return Err(LogError::InvalidArgument(format!(
+                            "log_path {raw:?} escapes worktree"
+                        )));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        let base = wt_canon
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(wt_trimmed));
+        let candidate = if wt_trimmed.is_empty() {
+            clean_rel
+        } else {
+            base.join(clean_rel)
+        };
+        if candidate.symlink_metadata().is_err() {
+            return Err(LogError::NotFound(format!(
+                "log_path does not exist: {}",
+                candidate.display()
+            )));
+        }
+        let canon = fs::canonicalize(&candidate).map_err(|_| {
+            LogError::NotFound(format!("log_path does not exist: {}", candidate.display()))
+        })?;
+        if let Some(ref wt_root) = wt_canon {
+            if !canon.starts_with(wt_root) {
+                return Err(LogError::InvalidArgument(format!(
+                    "log_path {raw:?} escapes worktree via symlink"
+                )));
+            }
+        }
+        if is_denied_secret_path(&canon) {
+            return Err(LogError::InvalidArgument(format!(
+                "refusing to read sensitive secret/key file {raw:?}"
+            )));
+        }
+        return Ok(canon);
+    }
+
+    // Absolute path: lexically clean any `..` (such as `CARGO_MANIFEST_DIR/../../target/...`);
+    // if `..` was present and does NOT resolve inside `worktree_dir`, reject traversal.
+    let had_parent_dir = raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    let Some(clean_abs) = lexical_clean_path(raw_path) else {
+        return Err(LogError::InvalidArgument(format!(
+            "log_path {raw:?} escapes root via parent-directory (`..`) traversal"
+        )));
+    };
+    if is_denied_secret_path(&clean_abs) {
+        return Err(LogError::InvalidArgument(format!(
+            "refusing to read sensitive secret/key file {raw:?}"
+        )));
+    }
+    if had_parent_dir {
+        let inside_wt_lex = !wt_trimmed.is_empty()
+            && lexical_clean_path(Path::new(wt_trimmed))
+                .is_some_and(|wt_clean| clean_abs.starts_with(&wt_clean));
+        let inside_wt_canon = wt_canon
+            .as_ref()
+            .is_some_and(|wt_root| clean_abs.starts_with(wt_root));
+        if !inside_wt_lex && !inside_wt_canon {
+            return Err(LogError::InvalidArgument(format!(
+                "log_path {raw:?} must not contain parent-directory (`..`) traversal outside worktree"
+            )));
+        }
+    }
+
+    if clean_abs.symlink_metadata().is_err() {
+        return Err(LogError::NotFound(format!(
+            "log_path does not exist: {}",
+            clean_abs.display()
+        )));
+    }
+    let canon = fs::canonicalize(&clean_abs).map_err(|_| {
+        LogError::NotFound(format!("log_path does not exist: {}", clean_abs.display()))
+    })?;
+    if is_denied_secret_path(&canon) {
+        return Err(LogError::InvalidArgument(format!(
+            "refusing to read sensitive secret/key file {raw:?}"
+        )));
+    }
+    // If the caller specified a path lexically inside `worktree_dir`, ensure
+    // symlinks inside the worktree do not escape outside `worktree_dir`.
+    if let Some(ref wt_root) = wt_canon {
+        let wt_lex = lexical_clean_path(Path::new(wt_trimmed));
+        let started_in_wt = clean_abs.starts_with(wt_root)
+            || wt_lex
+                .as_ref()
+                .is_some_and(|wt_clean| clean_abs.starts_with(wt_clean));
+        if started_in_wt && !canon.starts_with(wt_root) {
+            return Err(LogError::InvalidArgument(format!(
+                "log_path {raw:?} escapes worktree via symlink"
+            )));
+        }
+    }
+    Ok(canon)
 }
 
 /// Reads a log file safely with bounded memory (full read if `<= max_bytes`,
@@ -563,7 +765,8 @@ fn load_gate_directory(
     tail_bytes: usize,
 ) -> Result<ResolvedSource, LogError> {
     let mut all_files = Vec::new();
-    collect_dir_files(dir, 0, &mut all_files);
+    let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    collect_dir_files(&canon_dir, &canon_dir, 0, &mut all_files);
 
     if all_files.is_empty() {
         return Err(LogError::NotFound(format!(
@@ -657,10 +860,12 @@ fn load_gate_directory(
         primary_path: dir.to_path_buf(),
         files,
         warnings,
+        observed_exit_code: None,
+        observed_terminated_by: None,
     })
 }
 
-fn collect_dir_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_DIR_DEPTH || out.len() >= MAX_DIR_SCAN_FILES {
         return;
     }
@@ -678,10 +883,19 @@ fn collect_dir_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
                 continue;
             }
         }
-        if child.is_dir() {
-            collect_dir_files(&child, depth + 1, out);
-        } else if child.is_file() {
-            out.push(child);
+        if is_denied_secret_path(&child) {
+            continue;
+        }
+        let Ok(canon_child) = fs::canonicalize(&child) else {
+            continue;
+        };
+        if !canon_child.starts_with(root_canon) || is_denied_secret_path(&canon_child) {
+            continue;
+        }
+        if canon_child.is_dir() {
+            collect_dir_files(root_canon, &canon_child, depth + 1, out);
+        } else if canon_child.is_file() {
+            out.push(canon_child);
         }
     }
 }

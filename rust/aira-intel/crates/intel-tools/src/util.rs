@@ -2,15 +2,18 @@
 //! citation scanning, and timeout-bounded subprocesses.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, glob_matches, redact_secrets, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig,
-    IndexState, IndexStatus, IntelConfig, SourceSlice, TestCoverageKind, UnitGlob,
+    codes, glob_matches, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig, IndexState,
+    IndexStatus, IntelConfig, RedactionResult, SourceSlice, TestCoverageKind, UnitGlob,
     DEFAULT_DOC_WEIGHT,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
@@ -18,54 +21,482 @@ use regex::Regex;
 
 use crate::ToolError;
 
-/// Normalize a file path to a forward-slash relative path within `worktree_dir`.
-pub fn normalize_rel_path(worktree_dir: &Path, raw: &str) -> String {
-    let trimmed = raw.trim();
-    let candidate = Path::new(trimmed);
-    let rel = if candidate.is_absolute() {
-        candidate
-            .strip_prefix(worktree_dir)
-            .unwrap_or(candidate)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        trimmed.to_string()
-    };
-    let mut s = rel.replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s.trim_start_matches('/').to_string()
+static CONFINE_CHK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+static PEM_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\r?\n(?:Proc-Type|DEK-Info):[^\r\n]*)+(?:\r?\n[ \t]*)?)?(?:\r?\n[ \t]*[A-Za-z0-9+/=]{8,})*",
+    )
+    .expect("valid PEM secret regex")
+});
+
+static TOKEN_PREFIX_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
+    )
+    .expect("valid token prefix secret regex")
+});
+
+static BASIC_AUTH_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(https?://)([^:\s/@]+:[^@\s/]+)@").expect("valid basic auth URL regex")
+});
+
+static BEARER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer secret regex")
+});
+
+static UPPER_ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(\b(?:AWS_SECRET_ACCESS_KEY|[A-Z][A-Z0-9_]*(?:_SECRET|_TOKEN|_PASSWORD|_PASSWD|_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|SECRET_|PASSWORD_|PASSWD_)[A-Z0-9_]*)[ \t]*=[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
+    )
+    .expect("valid upper env secret regex")
+});
+
+static NAMED_CRED_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:aws_secret_access_key|api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|private[_-]?key|client[_-]?secret|(?:auth|access|refresh|session|api|bot|github|gitlab|slack|npm|pypi)[_-]?token|password|passwd)\b[ \t]*([:=])[ \t]*)(?:'([^'\r\n]{8,})'|"([^"\r\n]{8,})"|([A-Za-z0-9._~+/][A-Za-z0-9._~+/=@%-]{7,}))"#,
+    )
+    .expect("valid named cred secret regex")
+});
+
+fn is_non_secret_token_count_var(key: &str) -> bool {
+    key.ends_with("_TOKENS")
+        || key.ends_with("_TOKEN_BUDGET")
+        || key.ends_with("_TOKEN_LIMIT")
+        || key.ends_with("_TOKEN_COUNT")
 }
 
-/// Resolve a path inside `worktree_dir`, rejecting parent-directory traversal outside the worktree.
-pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<PathBuf, ToolError> {
-    let candidate = Path::new(rel_or_abs.trim());
-    if candidate.is_absolute() {
-        if candidate.starts_with(worktree_dir) {
-            return Ok(candidate.to_path_buf());
-        }
-        return Err(ToolError::InvalidArgument(format!(
-            "path {rel_or_abs:?} is outside worktree {}",
-            worktree_dir.display()
-        )));
+/// Expanded secret redaction covering `AWS_SECRET_ACCESS_KEY` (and `UPPER_SNAKE_CASE`
+/// secret/token/password env assignments), named credential assignments,
+/// `AKIA[0-9A-Z]{16}`, `ghp_`/`github_pat_`, `sk-`, `Bearer `, basic-auth URLs,
+/// and full or truncated PEM private key blocks without corrupting code identifiers.
+pub fn redact_tool_secrets(text: &str) -> RedactionResult {
+    let mut current = text.to_string();
+    let mut count = 0usize;
+
+    let pem_matches = PEM_SECRET_RE.find_iter(&current).count();
+    if pem_matches > 0 {
+        count += pem_matches;
+        current = PEM_SECRET_RE
+            .replace_all(&current, "[REDACTED]")
+            .into_owned();
     }
-    let mut clean = PathBuf::new();
-    for comp in candidate.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(part) => clean.push(part),
-            Component::ParentDir => {
-                if !clean.pop() {
-                    return Err(ToolError::InvalidArgument(format!(
-                        "path {rel_or_abs:?} escapes worktree"
-                    )));
+
+    let tok_matches = TOKEN_PREFIX_SECRET_RE.find_iter(&current).count();
+    if tok_matches > 0 {
+        count += tok_matches;
+        current = TOKEN_PREFIX_SECRET_RE
+            .replace_all(&current, "[REDACTED]")
+            .into_owned();
+    }
+
+    {
+        let mut url_hits = 0usize;
+        let replaced = BASIC_AUTH_URL_RE
+            .replace_all(&current, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let creds = &caps[2];
+                if creds.starts_with("[REDACTED]") {
+                    caps[0].to_string()
+                } else {
+                    url_hits += 1;
+                    format!("{prefix}[REDACTED]@")
+                }
+            })
+            .into_owned();
+        if url_hits > 0 {
+            count += url_hits;
+            current = replaced;
+        }
+    }
+
+    {
+        let mut bearer_hits = 0usize;
+        let replaced = BEARER_SECRET_RE
+            .replace_all(&current, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let tok = &caps[2];
+                let looks_like_token =
+                    tok.len() >= 20 || tok.bytes().any(|b| !b.is_ascii_alphabetic());
+                if tok.starts_with("[REDACTED]") || !looks_like_token {
+                    caps[0].to_string()
+                } else {
+                    bearer_hits += 1;
+                    format!("{prefix}[REDACTED]")
+                }
+            })
+            .into_owned();
+        if bearer_hits > 0 {
+            count += bearer_hits;
+            current = replaced;
+        }
+    }
+
+    {
+        let snap = current.clone();
+        let snap_bytes = snap.as_bytes();
+        let mut upper_hits = 0usize;
+        let replaced = UPPER_ENV_SECRET_RE
+            .replace_all(&snap, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).expect("full match");
+                let prefix = &caps[1];
+                let key = prefix.split('=').next().unwrap_or("").trim();
+                if is_non_secret_token_count_var(key) {
+                    return full.as_str().to_string();
+                }
+                let eq_rel = prefix.find('=').unwrap_or(0);
+                let eq_abs = full.start() + eq_rel;
+                if snap_bytes.get(eq_abs + 1) == Some(&b'=') {
+                    return full.as_str().to_string();
+                }
+                let (val, quote) = if let Some(m) = caps.get(2) {
+                    (m.as_str(), "'")
+                } else if let Some(m) = caps.get(3) {
+                    (m.as_str(), "\"")
+                } else if let Some(m) = caps.get(4) {
+                    (m.as_str(), "")
+                } else {
+                    return full.as_str().to_string();
+                };
+                if val.starts_with("[REDACTED]") || val == "REDACTED" {
+                    return full.as_str().to_string();
+                }
+                if quote.is_empty() {
+                    let next_b = snap_bytes.get(full.end()).copied();
+                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
+                        return full.as_str().to_string();
+                    }
+                }
+                upper_hits += 1;
+                format!("{prefix}{quote}[REDACTED]{quote}")
+            })
+            .into_owned();
+        if upper_hits > 0 {
+            count += upper_hits;
+            current = replaced;
+        }
+    }
+
+    {
+        let snap = current.clone();
+        let snap_bytes = snap.as_bytes();
+        let mut cred_hits = 0usize;
+        let replaced = NAMED_CRED_SECRET_RE
+            .replace_all(&snap, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).expect("full match");
+                let prefix = &caps[1];
+                let sep_m = caps.get(2).expect("sep match");
+                let before_sep = sep_m
+                    .start()
+                    .checked_sub(1)
+                    .and_then(|i| snap_bytes.get(i).copied());
+                let after_sep = snap_bytes.get(sep_m.end()).copied();
+                if matches!(before_sep, Some(b':' | b'!' | b'=' | b'<' | b'>'))
+                    || matches!(after_sep, Some(b':' | b'='))
+                {
+                    return full.as_str().to_string();
+                }
+                let (val, quote) = if let Some(m) = caps.get(3) {
+                    (m.as_str(), "'")
+                } else if let Some(m) = caps.get(4) {
+                    (m.as_str(), "\"")
+                } else if let Some(m) = caps.get(5) {
+                    (m.as_str(), "")
+                } else {
+                    return full.as_str().to_string();
+                };
+                if val.starts_with("[REDACTED]") || val == "REDACTED" {
+                    return full.as_str().to_string();
+                }
+                if quote.is_empty() {
+                    let next_b = snap_bytes.get(full.end()).copied();
+                    if matches!(next_b, Some(b'(' | b'<' | b':' | b'[')) || val.contains("::") {
+                        return full.as_str().to_string();
+                    }
+                    if sep_m.as_str() == ":"
+                        && val.as_bytes()[0].is_ascii_uppercase()
+                        && val.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        return full.as_str().to_string();
+                    }
+                }
+                cred_hits += 1;
+                format!("{prefix}{quote}[REDACTED]{quote}")
+            })
+            .into_owned();
+        if cred_hits > 0 {
+            count += cred_hits;
+            current = replaced;
+        }
+    }
+
+    RedactionResult {
+        text: current,
+        redacted: count > 0,
+        count,
+    }
+}
+
+pub fn redact_tool_secrets_str(text: &str) -> String {
+    redact_tool_secrets(text).text
+}
+
+/// Returns `true` if `path` names a secret/credential/private-key file that
+/// must NEVER be opened or sliced (`.env`, `.env.*`, `*.pem`, `*.key`,
+/// `id_rsa*`, `id_ed25519*`).
+pub fn is_denied_secret_path(path: &Path) -> bool {
+    for comp in path.components() {
+        let Component::Normal(os_name) = comp else {
+            continue;
+        };
+        let lower = os_name.to_string_lossy().to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.starts_with("id_rsa")
+            || lower.starts_with("id_ed25519")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize a file path to a forward-slash relative path within `worktree_dir`.
+///
+/// - For absolute paths inside `worktree_dir` (matching raw, lexically cleaned, or
+///   canonicalized `worktree_dir`), returns the cleaned relative path.
+/// - For absolute paths OUTSIDE `worktree_dir`, preserves the leading `/` intact
+///   so [`resolve_worktree_path`] rejects them with `E_ARGUMENT_INVALID`.
+/// - For relative paths, collapses `.` and internal `..` while preserving leading
+///   `..` at depth 0 so parent-directory escapes are still rejected.
+pub fn normalize_rel_path(worktree_dir: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        let Some(clean_cand) = lexical_clean_abs(candidate) else {
+            return trimmed.to_string();
+        };
+        let stripped = clean_cand
+            .strip_prefix(worktree_dir)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                lexical_clean_abs(worktree_dir)
+                    .and_then(|wt| clean_cand.strip_prefix(&wt).ok().map(Path::to_path_buf))
+            })
+            .or_else(|| {
+                std::fs::canonicalize(worktree_dir)
+                    .ok()
+                    .and_then(|wt| clean_cand.strip_prefix(&wt).ok().map(Path::to_path_buf))
+            });
+        if let Some(rel_sub) = stripped {
+            return rel_sub
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_string();
+        }
+        return clean_cand.to_string_lossy().into_owned();
+    }
+
+    let normalized_slashes = trimmed.replace('\\', "/");
+    let mut leading_parents = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized_slashes.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    leading_parents += 1;
                 }
             }
-            Component::RootDir | Component::Prefix(_) => {}
+            normal => parts.push(normal),
         }
     }
-    Ok(worktree_dir.join(clean))
+    let mut out = vec![".."; leading_parents];
+    out.extend(parts);
+    out.join("/")
+}
+
+/// Returns `true` if `qualified_name` equals `sym_part` or ends with `sym_part`
+/// immediately after a `::` or `.` qualifier separator.
+pub fn qualified_name_matches_suffix(qualified_name: &str, sym_part: &str) -> bool {
+    if qualified_name == sym_part {
+        return true;
+    }
+    let Some(prefix) = qualified_name.strip_suffix(sym_part) else {
+        return false;
+    };
+    prefix.ends_with("::") || prefix.ends_with('.')
+}
+
+fn lexical_clean_abs(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut depth = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pref) => out.push(pref.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                out.push(part);
+                depth += 1;
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                out.pop();
+                depth -= 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Resolve a path inside `worktree_dir`, canonicalizing symlinks, rejecting
+/// parent-directory or symlink escapes outside `worktree_dir`, and refusing
+/// `.env*` / private-key files.
+pub fn resolve_worktree_path(worktree_dir: &Path, rel_or_abs: &str) -> Result<PathBuf, ToolError> {
+    let trimmed = rel_or_abs.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ToolError::InvalidArgument(
+            "path must not be empty or contain NUL bytes".to_string(),
+        ));
+    }
+    let candidate = Path::new(trimmed);
+    if is_denied_secret_path(candidate) {
+        return Err(ToolError::InvalidArgument(format!(
+            "refusing to read sensitive secret/key file {rel_or_abs:?}"
+        )));
+    }
+
+    let wt_canon = std::fs::canonicalize(worktree_dir).ok();
+
+    let joined = if candidate.is_absolute() {
+        let Some(clean_cand) = lexical_clean_abs(candidate) else {
+            return Err(ToolError::InvalidArgument(format!(
+                "path {rel_or_abs:?} escapes root via parent-directory traversal"
+            )));
+        };
+        if is_denied_secret_path(&clean_cand) {
+            return Err(ToolError::InvalidArgument(format!(
+                "refusing to read sensitive secret/key file {rel_or_abs:?}"
+            )));
+        }
+        let wt_lex = lexical_clean_abs(worktree_dir);
+        let in_wt = clean_cand.starts_with(worktree_dir)
+            || wt_lex.as_ref().is_some_and(|wt| clean_cand.starts_with(wt))
+            || wt_canon
+                .as_ref()
+                .is_some_and(|wt| clean_cand.starts_with(wt));
+        if !in_wt {
+            return Err(ToolError::InvalidArgument(format!(
+                "path {rel_or_abs:?} is outside worktree {}",
+                worktree_dir.display()
+            )));
+        }
+        clean_cand
+    } else {
+        let mut clean = PathBuf::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => clean.push(part),
+                Component::ParentDir => {
+                    if let Some(ref wt_root) = wt_canon {
+                        let mid = wt_root.join(&clean);
+                        if mid
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            let canon_mid = std::fs::canonicalize(&mid).map_err(|_| {
+                                ToolError::InvalidArgument(format!(
+                                    "symlink {rel_or_abs:?} cannot be resolved inside worktree"
+                                ))
+                            })?;
+                            if !canon_mid.starts_with(wt_root) {
+                                return Err(ToolError::InvalidArgument(format!(
+                                    "path {rel_or_abs:?} escapes worktree via symlink"
+                                )));
+                            }
+                        }
+                    }
+                    if !clean.pop() {
+                        return Err(ToolError::InvalidArgument(format!(
+                            "path {rel_or_abs:?} escapes worktree"
+                        )));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        if is_denied_secret_path(&clean) {
+            return Err(ToolError::InvalidArgument(format!(
+                "refusing to read sensitive secret/key file {rel_or_abs:?}"
+            )));
+        }
+        match wt_canon {
+            Some(ref wt) => wt.join(clean),
+            None => worktree_dir.join(clean),
+        }
+    };
+
+    if let Some(ref wt_root) = wt_canon {
+        if let Ok(meta) = joined.symlink_metadata() {
+            let canon = std::fs::canonicalize(&joined).map_err(|_| {
+                if meta.file_type().is_symlink() {
+                    ToolError::InvalidArgument(format!(
+                        "symlink {rel_or_abs:?} cannot be resolved inside worktree"
+                    ))
+                } else {
+                    ToolError::NotFound(rel_or_abs.to_string())
+                }
+            })?;
+            if !canon.starts_with(wt_root) {
+                return Err(ToolError::InvalidArgument(format!(
+                    "path {rel_or_abs:?} escapes worktree via symlink"
+                )));
+            }
+            if is_denied_secret_path(&canon) {
+                return Err(ToolError::InvalidArgument(format!(
+                    "refusing to read sensitive secret/key file {rel_or_abs:?}"
+                )));
+            }
+            return Ok(canon);
+        }
+
+        // Leaf does not exist on disk yet: verify deepest existing ancestor stays inside `wt_root`.
+        let mut anc = joined.parent();
+        while let Some(cur) = anc {
+            if cur.symlink_metadata().is_ok() {
+                let canon_anc = std::fs::canonicalize(cur).map_err(|_| {
+                    ToolError::InvalidArgument(format!(
+                        "ancestor of {rel_or_abs:?} cannot be resolved inside worktree"
+                    ))
+                })?;
+                if !canon_anc.starts_with(wt_root) {
+                    return Err(ToolError::InvalidArgument(format!(
+                        "path {rel_or_abs:?} escapes worktree via symlinked directory"
+                    )));
+                }
+                if is_denied_secret_path(&canon_anc) {
+                    return Err(ToolError::InvalidArgument(format!(
+                        "refusing to read sensitive secret/key file {rel_or_abs:?}"
+                    )));
+                }
+                break;
+            }
+            anc = cur.parent();
+        }
+    }
+
+    Ok(joined)
 }
 
 /// Load and validate `<worktree_dir>/.aira/config` (returns default when absent).
@@ -257,7 +688,7 @@ pub fn is_doc_path(path: &str) -> bool {
 }
 
 /// Read lines `start_line..=end_line` (1-based inclusive) from store or worktree disk,
-/// always running deterministic secret redaction.
+/// enforcing worktree boundary & secret-file deny first and running deterministic secret redaction.
 pub fn read_redacted_slice(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
@@ -266,17 +697,14 @@ pub fn read_redacted_slice(
     end_line: u32,
     symbol: Option<String>,
 ) -> Result<SourceSlice, ToolError> {
+    let wt_dir = Path::new(&scope.worktree_dir);
+    let _validated = resolve_worktree_path(wt_dir, rel_path)?;
     let mut slice = match store.read_worktree_lines(scope, rel_path, start_line, end_line) {
         Ok(s) => s,
-        Err(StoreError::NotFound(_)) => read_disk_lines(
-            Path::new(&scope.worktree_dir),
-            rel_path,
-            start_line,
-            end_line,
-        )?,
+        Err(StoreError::NotFound(_)) => read_disk_lines(wt_dir, rel_path, start_line, end_line)?,
         Err(e) => return Err(ToolError::Store(e)),
     };
-    let red = redact_secrets(&slice.content);
+    let red = redact_tool_secrets(&slice.content);
     slice.content = red.text;
     slice.redacted = slice.redacted || red.redacted;
     if symbol.is_some() {
@@ -319,7 +747,7 @@ pub fn read_disk_lines(
     } else {
         lines[s - 1..e].join("\n")
     };
-    let red = redact_secrets(&sliced);
+    let red = redact_tool_secrets(&sliced);
     Ok(SourceSlice {
         path: rel_path.to_string(),
         start_line: s as u32,
@@ -423,13 +851,134 @@ pub struct CommandOutput {
     pub elapsed_ms: u64,
 }
 
+/// Search `path_os` (e.g. `PATH`) for an executable file named `bin_name`.
+pub fn find_executable_in_path(bin_name: &str, path_os: Option<&OsStr>) -> Option<PathBuf> {
+    let paths = path_os?;
+    for dir in std::env::split_paths(paths) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(bin_name);
+        let Ok(meta) = std::fs::metadata(&cand) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(cand);
+    }
+    None
+}
+
+/// Find `aira` executable on the current process `PATH`.
+pub fn find_aira_on_path() -> Option<PathBuf> {
+    find_executable_in_path("aira", std::env::var_os("PATH").as_deref())
+}
+
+/// Returns `true` when repo checkers should be isolated inside `aira confine`
+/// (i.e. `AIRA_INTEL_NO_CONFINE` is unset/falsy and we are not already nested
+/// inside an outer `AIRA_CONFINE_SCOPE_ID` scope per AIRA-187).
+pub fn should_confine_checker(
+    no_confine_env: Option<&str>,
+    parent_scope_env: Option<&str>,
+) -> bool {
+    if let Some(v) = no_confine_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(v, "0" | "false" | "FALSE" | "off" | "OFF") {
+            return false;
+        }
+    }
+    if parent_scope_env
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    true
+}
+
+/// Wraps `full_argv` in `aira confine --name intel-chk-<short> --memory-reserve 1024M -- <argv...>`
+/// when eligible, returning `(effective_argv, Option<(aira_bin, confine_job_name)>)`.
+pub fn wrap_checker_argv_with_confine(
+    checker_name: &str,
+    full_argv: &[String],
+    aira_bin: Option<&Path>,
+    no_confine_env: Option<&str>,
+    parent_scope_env: Option<&str>,
+) -> (Vec<String>, Option<(PathBuf, String)>) {
+    if !should_confine_checker(no_confine_env, parent_scope_env) {
+        return (full_argv.to_vec(), None);
+    }
+    let Some(bin) = aira_bin else {
+        return (full_argv.to_vec(), None);
+    };
+
+    let short: String = checker_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(12)
+        .collect();
+    let label = if short.is_empty() { "chk" } else { &short };
+    let seq = CONFINE_CHK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let job_name = format!("intel-chk-{label}-{}-{seq}", std::process::id());
+
+    let mut wrapped = Vec::with_capacity(full_argv.len() + 7);
+    wrapped.push(bin.to_string_lossy().into_owned());
+    wrapped.push("confine".to_string());
+    wrapped.push("--name".to_string());
+    wrapped.push(job_name.clone());
+    wrapped.push("--memory-reserve".to_string());
+    wrapped.push("1024M".to_string());
+    wrapped.push("--".to_string());
+    wrapped.extend(full_argv.iter().cloned());
+
+    (wrapped, Some((bin.to_path_buf(), job_name)))
+}
+
+/// Strips column-0 `confine: ` status/trailer lines emitted by `aira confine` on `stderr`
+/// so stderr-emitting checkers (`go vet`) parse cleanly without eating indented code snippets.
+pub fn strip_confine_stderr_lines(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|l| !l.starts_with("confine: "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Run an external command with optional stdin bytes and a strict wall-clock timeout.
-/// Drains stdout/stderr on concurrent threads so pipe buffers never deadlock.
+/// Spawns the child in its own Unix process group and kills the whole process group on timeout.
 pub fn run_command_with_timeout(
     argv: &[String],
     cwd: &Path,
     stdin_bytes: Option<&[u8]>,
     timeout_ms: u64,
+) -> Result<CommandOutput, std::io::Error> {
+    run_command_with_timeout_and_confine(argv, cwd, stdin_bytes, timeout_ms, None)
+}
+
+/// Like [`run_command_with_timeout`], additionally invoking `<aira_bin> confine --kill <job_name>`
+/// on timeout when the command was wrapped in `aira confine`.
+pub fn run_command_with_timeout_and_confine(
+    argv: &[String],
+    cwd: &Path,
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: u64,
+    confine_kill_target: Option<(&Path, &str)>,
 ) -> Result<CommandOutput, std::io::Error> {
     if argv.is_empty() {
         return Err(std::io::Error::new(
@@ -451,8 +1000,14 @@ pub fn run_command_with_timeout(
     } else {
         cmd.stdin(Stdio::null());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
 
     let stdin_handle = if let Some(payload) = stdin_bytes {
         let mut child_stdin = child.stdin.take();
@@ -495,8 +1050,10 @@ pub fn run_command_with_timeout(
             None => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Some((aira_bin, job_name)) = confine_kill_target {
+                        best_effort_confine_kill(aira_bin, job_name);
+                    }
+                    kill_process_group_and_child(&mut child, child_pid);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -518,6 +1075,51 @@ pub fn run_command_with_timeout(
         timed_out,
         elapsed_ms,
     })
+}
+
+fn best_effort_confine_kill(aira_bin: &Path, job_name: &str) {
+    let Ok(mut killer) = Command::new(aira_bin)
+        .args(["confine", "--kill", job_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let kill_deadline = Instant::now() + Duration::from_millis(1_500);
+    loop {
+        match killer.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < kill_deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = killer.kill();
+                let _ = killer.wait();
+                break;
+            }
+        }
+    }
+}
+
+fn kill_process_group_and_child(child: &mut std::process::Child, child_pid: u32) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        if let Ok(pgid) = std::ffi::c_int::try_from(child_pid) {
+            if pgid > 0 {
+                // Child was spawned with `process_group(0)`, so its PGID equals its PID.
+                unsafe {
+                    let _ = kill(-pgid, 9);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -585,8 +1187,12 @@ pub fn git_dirty_files(worktree_dir: &Path, pathspecs: &[String]) -> Option<Vec<
 }
 
 /// Return git blob SHA for `rel_path` at `git_ref` (e.g. `HEAD` or a merge-base SHA).
+/// Verifies `git cat-file -t` is `"blob"` so directory (`tree`) paths never falsely resolve as files.
 pub fn git_blob_sha(worktree_dir: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
     let spec = format!("{git_ref}:{rel_path}");
+    if run_git(worktree_dir, &["cat-file", "-t", &spec])?.trim() != "blob" {
+        return None;
+    }
     let out = run_git(worktree_dir, &["rev-parse", "--verify", &spec])?;
     let sha = out.trim();
     if sha.is_empty() {
@@ -782,5 +1388,24 @@ mod tests {
         assert!(!out.timed_out);
         assert_eq!(out.status_code, Some(0));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "0,0,1");
+    }
+
+    #[test]
+    fn process_group_timeout_kills_grandchild_holding_pipes() {
+        // Without `process_group(0)` + `kill(-pgid, 9)`, `sleep 30 &` keeps stdout open
+        // and `stdout_handle.join()` hangs for 30s!
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 30 &\nwait".to_string(),
+        ];
+        let start = Instant::now();
+        let out = run_command_with_timeout(&argv, Path::new("."), None, 120).expect("timeout run");
+        assert!(out.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "process group kill must not wait for background grandchild: {:?}",
+            start.elapsed()
+        );
     }
 }

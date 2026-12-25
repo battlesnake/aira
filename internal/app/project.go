@@ -30,7 +30,7 @@ type Config struct {
 	Lease   LeaseConfig              `json:"lease"`
 	Run     json.RawMessage          `json:"run,omitempty"`
 	Git     GitConfig                `json:"git,omitempty"`
-	Intel   *IntelConfig             `json:"intel,omitempty"`
+	Intel   json.RawMessage          `json:"intel,omitempty"`
 }
 
 // schema2ConfigError tags any config read or validation error originating from
@@ -591,7 +591,7 @@ type configSchema1Wire struct {
 	Lease   LeaseConfig     `json:"lease"`
 	Run     json.RawMessage `json:"run,omitempty"`
 	Git     GitConfig       `json:"git,omitempty"`
-	Intel   *IntelConfig    `json:"intel,omitempty"`
+	Intel   json.RawMessage `json:"intel,omitempty"`
 }
 
 // inspectDeclaredSchema extracts top-level "schema" from the single-decoded
@@ -1077,7 +1077,7 @@ func validateSchema1Config(config Config) error {
 			}
 		}
 	}
-	if err := validateIntelConfig(config.Intel); err != nil {
+	if err := validateIntelRaw(config.Intel); err != nil {
 		return err
 	}
 	return validateLeaseAndGitConfig(config, false)
@@ -1135,7 +1135,7 @@ func validateSchema2Config(config Config) error {
 			}
 		}
 	}
-	if err := validateIntelConfig(config.Intel); err != nil {
+	if err := validateIntelRaw(config.Intel); err != nil {
 		return err
 	}
 	return validateLeaseAndGitConfig(config, true)

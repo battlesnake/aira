@@ -30,15 +30,18 @@ static TEST_FAILED_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^test\s+([^\s]+)\s+\.\.\.\s+FAILED\s*$").expect("valid cargo test failed regex")
 });
 
-// Rust 1.73+: `thread 'foo::bar' panicked at crates/x/src/lib.rs:42:9:`
+// Rust 1.73+ & Rust 1.95+ (with optional `(tid)`):
+// `thread 'foo::bar' panicked at crates/x/src/lib.rs:42:9:`
+// `thread 'foo::bar' (12345) panicked at crates/x/src/lib.rs:42:9:`
 static PANIC_NEW_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^thread '([^']+)' panicked at ([^:\s]+):(\d+):(\d+):?\s*$")
+    Regex::new(r"^thread '([^']+)'(?:\s+\(\d+\))? panicked at ([^:\s]+):(\d+):(\d+):?\s*$")
         .expect("valid rust new panic regex")
 });
 
-// Older Rust: `thread 'foo::bar' panicked at 'msg', crates/x/src/lib.rs:42:9`
+// Older Rust (with optional `(tid)`):
+// `thread 'foo::bar' panicked at 'msg', crates/x/src/lib.rs:42:9`
 static PANIC_OLD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^thread '([^']+)' panicked at '(.+)', ([^:\s]+):(\d+):(\d+)\s*$")
+    Regex::new(r"^thread '([^']+)'(?:\s+\(\d+\))? panicked at '(.+)', ([^:\s]+):(\d+):(\d+)\s*$")
         .expect("valid rust old panic regex")
 });
 

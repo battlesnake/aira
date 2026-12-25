@@ -353,3 +353,79 @@ func TestCLIIntelV2WireParamsAndDoctorFormatting(t *testing.T) {
 		t.Fatalf("doctor down json: exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
 }
+
+func TestCLIIntelDiagnosePreservesJobNameAndForwardsDetachExitStatus(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	stateHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	// Write a terminal detached confine record with BOTH stdout and stderr captures.
+	scopeID := "CONFINE-pytest-suite-42-99@local"
+	recDir := filepath.Join(stateHome, "aira", "confine", scopeID)
+	if err := os.MkdirAll(recDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outLog := filepath.Join(recDir, "stdout")
+	errLog := filepath.Join(recDir, "stderr")
+	if err := os.WriteFile(outLog, []byte("FAILED tests/test_x.py::test_y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(errLog, []byte("1 warning\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recJSON := map[string]any{
+		"schema":      1,
+		"scope_id":    scopeID,
+		"name":        "pytest-suite",
+		"terminal":    true,
+		"exit":        137,
+		"stdout_path": outLog,
+		"stderr_path": errLog,
+		"status": map[string]any{
+			"terminated_by": "oom",
+		},
+	}
+	rawRec, _ := json.Marshal(recJSON)
+	if err := os.WriteFile(filepath.Join(recDir, "record.json"), rawRec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotParams map[string]any
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		_ = json.Unmarshal(req.Params, &gotParams)
+		data, _ := json.Marshal(map[string]any{
+			"source":         "job:pytest-suite",
+			"total_failures": 0,
+			"clusters":       []any{},
+			"warnings":       []string{"U_INTEL_UNEVALUATED: process exited with code 137"},
+		})
+		return intelclient.Response{
+			ProtocolVersion: intelclient.ProtocolVersion,
+			RequestID:       req.RequestID,
+			OK:              true,
+			Status:          intelclient.StatusOK,
+			Data:            data,
+			ElapsedMS:       4,
+		}
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	var stdout, stderr bytes.Buffer
+	exit := Run([]string{"--scope-dir", repo, "intel", "diagnose", "pytest-suite"}, &stdout, &stderr)
+	if exit != 3 {
+		t.Fatalf("expected exit 3 (unevaluated) on 0 clusters for failed job, got %d (stdout=%q stderr=%q)", exit, stdout.String(), stderr.String())
+	}
+	if gotParams["job_name"] != "pytest-suite" {
+		t.Fatalf("expected job_name=pytest-suite, got %+v", gotParams)
+	}
+	if _, hasLogPath := gotParams["log_path"]; hasLogPath {
+		t.Fatalf("runIntelDiagnose must NOT replace job_name with StderrPath, got %+v", gotParams)
+	}
+	if gotParams["exit_code"] != float64(137) || gotParams["terminated_by"] != "oom" {
+		t.Fatalf("expected exit_code=137 and terminated_by=oom forwarded from detach record, got %+v", gotParams)
+	}
+}

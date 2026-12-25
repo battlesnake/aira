@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -65,7 +66,7 @@ func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline] [--names a,b] [--slices] [--budget N]"},
 		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint|map] [--path P] [--section S] [--ids a,b] [--query Q] [--budget N]"},
 		{"subcommand": "impact", "usage": "aira intel impact [--op preflight|diff_diagnostics|pr_snapshot|query_structured] [--targets a,b] [--base REF] [--checkers a,b] [--path P] [--selector S] [--budget N]"},
-		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--slices] [--budget N]"},
+		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--exit-code CODE] [--terminated-by REASON] [--slices] [--budget N]"},
 		{"subcommand": "scout", "usage": "aira intel scout <question> [--scope S] [--max-tokens N]"},
 		{"subcommand": "status", "usage": "aira intel status"},
 		{"subcommand": "sync", "usage": "aira intel sync [--force] [--scip PATH]"},
@@ -461,7 +462,7 @@ func runIntelImpact(ctx context.Context, argv []string, scopeDirOption string, r
 	if err != nil {
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
 	}
-	resp := newIntelClient().Impact(ctx, scope, intelclient.ImpactParams{
+	resp := normalizeIntelImpactResponse(newIntelClient().Impact(ctx, scope, intelclient.ImpactParams{
 		Operation:    op,
 		Targets:      targets,
 		Base:         base,
@@ -469,14 +470,142 @@ func runIntelImpact(ctx context.Context, argv []string, scopeDirOption string, r
 		Path:         path,
 		Selector:     selector,
 		BudgetTokens: budget,
-	})
+	}))
 	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+}
+
+type diagnoseRPCParams struct {
+	LogPath       string  `json:"log_path,omitempty"`
+	JobName       string  `json:"job_name,omitempty"`
+	IncludeSlices *bool   `json:"include_slices,omitempty"`
+	ExitCode      *int    `json:"exit_code,omitempty"`
+	TerminatedBy  string  `json:"terminated_by,omitempty"`
+	BudgetTokens  *uint32 `json:"budget_tokens,omitempty"`
+}
+
+func callIntelDiagnose(ctx context.Context, scope intelclient.RepoScope, params diagnoseRPCParams) intelclient.Response {
+	resp := newIntelClient().CallTool(ctx, scope, intelclient.ToolDiagnose, params, params.BudgetTokens)
+	return normalizeIntelDiagnoseResponse(resp, params)
+}
+
+func normalizeIntelDiagnoseResponse(resp intelclient.Response, params diagnoseRPCParams) intelclient.Response {
+	if !resp.OK || resp.Status != intelclient.StatusOK || len(resp.Data) == 0 {
+		return resp
+	}
+	var view struct {
+		Source        string            `json:"source"`
+		TotalFailures int               `json:"total_failures"`
+		Clusters      []json.RawMessage `json:"clusters"`
+		Warnings      []string          `json:"warnings"`
+	}
+	if err := json.Unmarshal(resp.Data, &view); err != nil {
+		return resp
+	}
+	for _, w := range view.Warnings {
+		if strings.Contains(w, "U_INTEL_UNEVALUATED") {
+			resp.OK = false
+			resp.Status = intelclient.StatusUnevaluated
+			resp.Code = "U_INTEL_UNEVALUATED"
+			if resp.Message == "" {
+				resp.Message = w
+			}
+			return resp
+		}
+	}
+	if view.Source != "" && params.ExitCode != nil && *params.ExitCode != 0 && view.TotalFailures == 0 && len(view.Clusters) == 0 {
+		resp.OK = false
+		resp.Status = intelclient.StatusUnevaluated
+		resp.Code = "U_INTEL_UNEVALUATED"
+		if resp.Message == "" {
+			resp.Message = fmt.Sprintf("job exited with code %d but 0 failure clusters matched", *params.ExitCode)
+		}
+	}
+	return resp
+}
+
+func normalizeIntelImpactResponse(resp intelclient.Response) intelclient.Response {
+	if !resp.OK || resp.Status != intelclient.StatusOK || len(resp.Data) == 0 {
+		return resp
+	}
+	var view struct {
+		Diagnostics *struct {
+			CheckersRun []string `json:"checkers_run"`
+			Checkers    []struct {
+				Name    string `json:"name"`
+				Outcome string `json:"outcome"`
+				Detail  string `json:"detail"`
+			} `json:"checkers"`
+		} `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(resp.Data, &view); err != nil || view.Diagnostics == nil || len(view.Diagnostics.Checkers) == 0 {
+		return resp
+	}
+	var badDetails []string
+	var degradedDetails []string
+	hasTimeout := false
+	for _, c := range view.Diagnostics.Checkers {
+		switch c.Outcome {
+		case "timed_out":
+			hasTimeout = true
+			if c.Detail != "" {
+				badDetails = append(badDetails, c.Detail)
+			} else {
+				badDetails = append(badDetails, fmt.Sprintf("checker %q timed out", c.Name))
+			}
+		case "failed":
+			if c.Detail != "" {
+				badDetails = append(badDetails, c.Detail)
+			} else {
+				badDetails = append(badDetails, fmt.Sprintf("checker %q failed", c.Name))
+			}
+		case "ran":
+			if strings.Contains(c.Detail, "base comparison warning") || strings.Contains(c.Detail, "failed to stage merge-base") {
+				degradedDetails = append(degradedDetails, c.Detail)
+			}
+		}
+	}
+	if len(badDetails) == 0 && len(degradedDetails) == 0 {
+		return resp
+	}
+	msg := strings.Join(append(badDetails, degradedDetails...), "; ")
+	if len(view.Diagnostics.CheckersRun) == 0 {
+		resp.OK = false
+		resp.Status = intelclient.StatusUnevaluated
+		if hasTimeout {
+			resp.Code = intelclient.CodeIntelTimeout
+		} else {
+			resp.Code = "U_INTEL_UNEVALUATED"
+		}
+		if resp.Message == "" {
+			resp.Message = msg
+		}
+		return resp
+	}
+	resp.OK = true
+	resp.Status = intelclient.StatusPartialFactsOnly
+	resp.Code = "W_INTEL_PARTIAL_FACTS"
+	if resp.Message == "" {
+		resp.Message = msg
+	}
+	return resp
+}
+
+func parseIntFlag(vals []string, flagName string) (*int, error) {
+	raw := lastFlagValue(vals)
+	if raw == "" {
+		return nil, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: --%s must be an integer, got %q", intelclient.CodeIntelArgumentInvalid, flagName, raw)
+	}
+	return &n, nil
 }
 
 func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
 	flags, err := parseIntelFlags(argv,
 		map[string]bool{"slices": true, "include-slices": true},
-		map[string]bool{"log-path": true, "job-name": true, "job": true, "budget": true, "budget-tokens": true},
+		map[string]bool{"log-path": true, "job-name": true, "job": true, "exit-code": true, "terminated-by": true, "budget": true, "budget-tokens": true},
 	)
 	if err != nil {
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
@@ -500,17 +629,24 @@ func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string,
 	if logPath == "" && jobName == "" {
 		return renderIntelArgError(fmt.Errorf("%s: intel diagnose requires --log-path, --job-name, or a positional <log-path|job-name>", intelclient.CodeIntelArgumentInvalid), renderJSON, stdout, stderr)
 	}
-	// If job_name was given without log_path, best-effort resolve the detached
-	// job's captured log file locally so aira-intel receives both handles.
+	exitCode, err := parseIntFlag(flags.values["exit-code"], "exit-code")
+	if err != nil {
+		return renderIntelArgError(err, renderJSON, stdout, stderr)
+	}
+	terminatedBy := lastFlagValue(flags.values["terminated-by"])
+	// When diagnosing a confined job by name/scope, NEVER overwrite logPath with
+	// StderrPath — send job_name so Rust's job resolver loads BOTH stdout and
+	// stderr streams, while forwarding exit_code and terminated_by from the
+	// local detach record when terminal.
 	if jobName != "" && logPath == "" {
 		if paths, err := daemon.PathsFromEnv(); err == nil {
-			if owner, ownerErr := resolveConfineOwner(ctx, ""); ownerErr == nil {
-				if st, stErr := confineDetachStatusFor(paths.ConfineDetachDir, jobName, owner); stErr == nil {
-					logPath = st.Record.StderrPath
-					if logPath == "" {
-						logPath = st.Record.StdoutPath
-					}
-				}
+			owner, _ := resolveConfineOwner(ctx, "")
+			obsExit, obsTerm := lookupConfineDetachExitMeta(paths.ConfineDetachDir, jobName, owner)
+			if exitCode == nil && obsExit != nil {
+				exitCode = obsExit
+			}
+			if terminatedBy == "" && obsTerm != "" {
+				terminatedBy = obsTerm
 			}
 		}
 	}
@@ -532,13 +668,82 @@ func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string,
 		// Log diagnosis can still work against a standalone log path outside git.
 		scope = intelclient.RepoScope{}
 	}
-	resp := newIntelClient().Diagnose(ctx, scope, intelclient.DiagnoseParams{
+	resp := callIntelDiagnose(ctx, scope, diagnoseRPCParams{
 		LogPath:       logPath,
 		JobName:       jobName,
 		IncludeSlices: includeSlices,
+		ExitCode:      exitCode,
+		TerminatedBy:  terminatedBy,
 		BudgetTokens:  budget,
 	})
 	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+}
+
+func lookupConfineDetachExitMeta(detachDir, jobName, preferredOwner string) (*int, string) {
+	if strings.TrimSpace(detachDir) == "" || strings.TrimSpace(jobName) == "" {
+		return nil, ""
+	}
+	if preferredOwner != "" {
+		if st, err := confineDetachStatusFor(detachDir, jobName, preferredOwner); err == nil {
+			var code *int
+			if st.Record.Exit != nil {
+				v := *st.Record.Exit
+				code = &v
+			}
+			term := ""
+			if st.Record.Status != nil {
+				term = string(st.Record.Status.TerminatedBy)
+			}
+			if code != nil || term != "" {
+				return code, term
+			}
+		}
+	}
+	entries, err := os.ReadDir(detachDir)
+	if err != nil {
+		return nil, ""
+	}
+	type recMeta struct {
+		ScopeID   string `json:"scope_id"`
+		Name      string `json:"name"`
+		StartedAt string `json:"started_at"`
+		Exit      *int   `json:"exit"`
+		Status    *struct {
+			TerminatedBy string `json:"terminated_by"`
+		} `json:"status"`
+	}
+	var best *recMeta
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(detachDir, entry.Name(), "record.json"))
+		if err != nil {
+			continue
+		}
+		var rec recMeta
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		if rec.ScopeID == jobName {
+			best = &rec
+			break
+		}
+		if rec.Name == jobName {
+			if best == nil || rec.StartedAt > best.StartedAt || (rec.StartedAt == best.StartedAt && rec.ScopeID > best.ScopeID) {
+				r := rec
+				best = &r
+			}
+		}
+	}
+	if best == nil {
+		return nil, ""
+	}
+	term := ""
+	if best.Status != nil {
+		term = strings.TrimSpace(best.Status.TerminatedBy)
+	}
+	return best.Exit, term
 }
 
 func runIntelScout(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
