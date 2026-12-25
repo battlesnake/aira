@@ -860,6 +860,7 @@ fn cmd_diagnose(args: &[String]) -> i32 {
         include_slices,
         budget_tokens: budget,
         scope_dir: None,
+        ..Default::default()
     };
 
     let mut req = RpcRequest::new(
@@ -987,6 +988,7 @@ fn cmd_embed(args: &[String]) -> i32 {
         scope: embed_scope,
         force: parsed.has("force"),
         batch_size,
+        ..Default::default()
     };
 
     let req = RpcRequest::new(

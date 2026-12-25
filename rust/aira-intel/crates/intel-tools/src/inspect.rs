@@ -1220,6 +1220,9 @@ fn trim_caller_groups(
         cross_tree: trim_edges(groups.cross_tree, budget, truncated),
         mesh_or_contract: trim_edges(groups.mesh_or_contract, budget, truncated),
         test: trim_edges(groups.test, budget, truncated),
+        unresolved_name_matches: groups.unresolved_name_matches,
+        same_name_definitions: groups.same_name_definitions,
+        caller_note: groups.caller_note,
     }
 }
 

@@ -1,7 +1,7 @@
 # AIRA Code & Repo Intelligence Protocol v1 (`aira-intel-protocol-v1`)
 
-**Status:** Frozen (Wave 0 Contract + Additive v1.1 Extensions)  
-**Protocol Version:** `1` (additive v1.1 fields remain wire-compatible with v1 clients/servers)  
+**Status:** Frozen (Wave 0 Contract + Additive v1.1 / v1.2 Extensions)  
+**Protocol Version:** `1` (additive v1.1 / v1.2 fields remain wire-compatible with v1 clients/servers)  
 **Scope:** Wire, configuration, MCP tool, repo-plugin, verifier, and shared domain contracts between `aira` (Go, `CGO_ENABLED=0`) and `aira-intel` (Rust, `rust/aira-intel/`).
 
 ---
@@ -161,7 +161,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 | `status` | `string` | `"ok"` \| `"partial_facts_only"` \| `"unevaluated"` \| `"error"`. |
 | `code` | `string?` | Stable AIRA code (omitted when `null`). |
 | `message` | `string?` | Human-readable explanation when degraded/unevaluated/error. |
-| `index_state` | `object` | `{base_sha: string?, overlay_files: usize, complete: bool, status: "ready"\|"building"\|"missing"\|"error"}`. |
+| `index_state` | `object` | `{base_sha: string?, overlay_files: usize, complete: bool, status: "ready"\|"building"\|"missing"\|"error", syncing?: bool, last_sync_error?: string}`. |
 | `data` | `any?` | Typed tool result object (omitted when `null`). |
 | `truncated` | `bool` | `true` if output was trimmed to fit `budget_tokens`. |
 | `elapsed_ms` | `uint64` | Server-side wall-clock latency in milliseconds. |
@@ -189,7 +189,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 - **`health`**: `params: {}` -> `data: {"version": "<semver>", "pid": <u32>, "uptime_ms": <u64>, "socket_path": "<path>", "gpu_configured": <bool>, "gpu_slots_total": <usize>, "gpu_slots_in_use": <usize>}`.
 - **`sync`**: `params: {"force": false}` -> updates base index to current HEAD (incremental by blob SHA) and returns `data: {"base_sha": "<sha>", "files_indexed": <usize>, "files_skipped": <usize>, "symbols_indexed": <usize>, "edges_indexed": <usize>}` plus updated `index_state`.
 - **`index`**: `params: {"force": false, "scip_path": "<optional path>"}` -> full rebuild or SCIP ingestion; returns same `IndexData` shape as `sync` plus `scip_edges_ingested: usize`.
-- **`embed`** *(v1.1, repo-scoped)*: `params: {"scope": "docs"|"code"|"all", "force": false, "batch_size": <usize?>}` (`scope` defaults to `"docs"`) -> incrementally embeds chunks into SQLite and returns `EmbedResult`: `{"scope": "docs", "model": "<name>", "chunks_embedded": <usize>, "chunks_skipped": <usize>, "chunks_deleted": <usize>, "total_embeddings": <usize>, "elapsed_ms": <u64>}`.
+- **`embed`** *(v1.1/v1.2, repo-scoped)*: `params: {"scope": "docs"|"code"|"all", "force": false, "batch_size": <usize?>, "max_chunks": <usize?>}` (`scope` defaults to `"docs"`) -> incrementally embeds chunks into SQLite and returns `EmbedResult`: `{"scope": "docs", "model": "<name>", "chunks_embedded": <usize>, "chunks_skipped": <usize>, "chunks_deleted": <usize>, "total_embeddings": <usize>, "elapsed_ms": <u64>}`.
 - **`metrics`** *(v1.1, repo scope optional)*: `params: {"since_hours": <u64?>}` -> aggregates local RPC telemetry and returns `MetricsResult`: `{"since_hours": <u64>, "total_calls": <u64>, "by_tool": [{"tool", "calls", "ok", "partial", "unevaluated", "error", "p50_ms", "p95_ms", "mean_tokens"}], "log_path": "<path>"}`.
 - **`doctor`** *(v1.1, repo scope optional)*: `params: {}` -> inspects daemon, registered repos, indexes, and optional GPU sidecars, returning `DoctorResult`: `{"daemon_pid": <u32>, "version": "<semver>", "socket_path": "<path>", "checks": [{"name", "status", "detail"}]}`.
 
@@ -214,7 +214,7 @@ Inspects a file or symbol: outline, exact AST symbol body slices, grouped caller
   - `target`, `operation`, `resolved_path?`
   - `symbols: SymbolRecord[]`
   - `slices: SourceSlice[]`
-  - `callers: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[]}`
+  - `callers: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[], unresolved_name_matches?: usize, same_name_definitions?: usize, caller_note?: string}`
   - `callees: EdgeRecord[]`
   - `tests: {path: string, symbol?: string, kind: "test"|"fixture"|"helper", distance: u8}[]`
   - `covers_ids: string[]`, `verifies_ids: string[]`
@@ -257,8 +257,8 @@ Blast-radius preflight, merge-base differential checker findings, worktree/PR sn
   - `scope_dir?: string` (MCP face-only)
 - **Result (`ImpactResult`):**
   - `operation`
-  - `preflight?: PreflightReport` (`changed_paths`, `blast_radius`, `suites`, `test_paths`, `review_tier?`, `docs_only`, `boundaries`, `ratchets`, `citation_diff`, `warnings`)
-  - `diagnostics?: DiffDiagnosticsReport` (`base_sha?`, `checkers_run`, `new_findings`, `fixed_count`, `unchanged_count`, `warnings`)
+  - `preflight?: PreflightReport` (`changed_paths`, `unresolved_targets?`, `blast_radius`, `suites`, `test_paths`, `review_tier?`, `docs_only`, `boundaries`, `ratchets`, `citation_diff`, `warnings`)
+  - `diagnostics?: DiffDiagnosticsReport` (`base_sha?`, `checkers_run`, `checkers?: {name, outcome: "ran"|"failed"|"timed_out"|"skipped", detail?}[]`, `new_findings`, `fixed_count`, `unchanged_count`, `warnings`)
   - `pr_snapshot?: PrSnapshotReport` (`worktree`, `branch?`, `base_ref?`, `merge_base_sha?`, `ahead`, `behind`, `dirty_files`, `conflict_hunks`, `pr_meta?`)
   - `structured?: StructuredQueryResult` (`path`, `format`, `selector`, `matches`)
 
@@ -269,6 +269,8 @@ Deterministic failure-log parser with deduplicated clusters, dual source slices 
   - `log_path?: string` (path to log file or gate run directory)
   - `job_name?: string` (`aira confine` job name/scope ID resolved via `confine-log`)
   - `include_slices?: bool` (default `true`)
+  - `exit_code?: int32` *(v1.2)* (optional observed subprocess exit code so failed jobs with unparsed logs report `unevaluated` rather than fake `ok`)
+  - `terminated_by?: string` *(v1.2)* (optional confine termination reason, e.g. `"oom"` or signal name)
   - `budget_tokens?: uint32` (default `600`)
   - `scope_dir?: string` (MCP face-only)
   - *(At least one of `log_path` or `job_name` is required.)*

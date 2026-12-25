@@ -3,18 +3,18 @@ use std::collections::{BTreeMap, HashMap};
 use intel_proto::{
     codes, contains_secret, cosine_similarity, decode_f16_le, edge_kind, encode_f16_le,
     estimate_tokens, expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, redact_secrets,
-    split_identifier_tokens, AiraConfigSubset, CallerGroups, CitationsConfig, CommitRecord,
-    DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport, DocSection, DocWeightRule, DocsConfig,
-    DocsOperation, DocsParams, DocsResult, DoctorCheck, DoctorParams, DoctorResult, DraftCitation,
-    DraftClaim, DraftEdge, EdgeConfidence, EdgeRecord, EdgesPluginInput, EdgesPluginLine,
-    EmbedParams, EmbedResult, EmbedScope, ExclusionsSummary, FailureCluster, GpuConfig,
-    GpuMapSummary, HealthData, ImpactOperation, ImpactParams, ImpactPluginInput,
-    ImpactPluginOutput, ImpactResult, IndexState, IndexStatus, InspectBatchItem, InspectOperation,
-    InspectParams, InspectResult, IntelConfig, LanguageCount, LedgerRecord, LogParserPluginInput,
-    LogParserPluginOutput, MetricsParams, MetricsResult, MetricsToolSummary, PingData,
-    PluginLogFailure, PluginMode, PluginsConfig, PreflightReport, RepoMapResult, ResponseStatus,
-    RpcRequest, RpcResponse, ScoutDraft, ScoutParams, SourceSlice, SymbolKind, SymbolRecord,
-    TokenBudget, ToolName, TopDocSummary, UnitCount, UnitGlob, VerificationError,
+    split_identifier_tokens, AiraConfigSubset, CallerGroups, CheckerOutcome, CheckerStatus,
+    CitationsConfig, CommitRecord, DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport,
+    DocSection, DocWeightRule, DocsConfig, DocsOperation, DocsParams, DocsResult, DoctorCheck,
+    DoctorParams, DoctorResult, DraftCitation, DraftClaim, DraftEdge, EdgeConfidence, EdgeRecord,
+    EdgesPluginInput, EdgesPluginLine, EmbedParams, EmbedResult, EmbedScope, ExclusionsSummary,
+    FailureCluster, GpuConfig, GpuMapSummary, HealthData, ImpactOperation, ImpactParams,
+    ImpactPluginInput, ImpactPluginOutput, ImpactResult, IndexState, IndexStatus, InspectBatchItem,
+    InspectOperation, InspectParams, InspectResult, IntelConfig, LanguageCount, LedgerRecord,
+    LogParserPluginInput, LogParserPluginOutput, MetricsParams, MetricsResult, MetricsToolSummary,
+    PingData, PluginLogFailure, PluginMode, PluginsConfig, PreflightReport, RepoMapResult,
+    ResponseStatus, RpcRequest, RpcResponse, ScoutDraft, ScoutParams, SourceSlice, SymbolKind,
+    SymbolRecord, TokenBudget, ToolName, TopDocSummary, UnitCount, UnitGlob, VerificationError,
     VerificationErrorKind, VerifiedBrief, VerifiedCitation, DEFAULT_BUDGET_TOKENS,
     MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, PROTOCOL_VERSION,
 };
@@ -913,4 +913,117 @@ fn v1_1_additive_wire_contracts_roundtrip() {
     assert_eq!(decoded, vec![0.5, -1.0]);
     assert_eq!(f16_to_f32(f32_to_f16(1.5)), 1.5);
     assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn v1_2_v3_hardening_wire_contracts_roundtrip() {
+    // 1. IndexState: syncing + last_sync_error omitted when default, roundtripped when set.
+    let ready = IndexState::ready("abc123", 0);
+    let ready_wire = serde_json::to_string(&ready).unwrap();
+    assert!(!ready_wire.contains("syncing"));
+    assert!(!ready_wire.contains("last_sync_error"));
+    assert_eq!(
+        serde_json::from_str::<IndexState>(&ready_wire).unwrap(),
+        ready
+    );
+
+    let mut syncing_with_err = IndexState::ready("abc123", 2);
+    syncing_with_err.syncing = true;
+    syncing_with_err.last_sync_error = Some("git rev-parse failed".into());
+    let sw = serde_json::to_string(&syncing_with_err).unwrap();
+    assert!(sw.contains("\"syncing\":true"));
+    assert!(sw.contains("\"last_sync_error\":\"git rev-parse failed\""));
+    assert_eq!(
+        serde_json::from_str::<IndexState>(&sw).unwrap(),
+        syncing_with_err
+    );
+
+    // 2. EmbedParams: max_chunks optional & backwards-compatible.
+    let ep: EmbedParams = serde_json::from_value(json!({
+        "scope": "docs",
+        "max_chunks": 256
+    }))
+    .unwrap();
+    assert_eq!(ep.max_chunks, Some(256));
+    assert_eq!(
+        serde_json::from_str::<EmbedParams>(&serde_json::to_string(&ep).unwrap()).unwrap(),
+        ep
+    );
+
+    // 3. DiagnoseParams: exit_code & terminated_by optional & backwards-compatible.
+    let dp: DiagnoseParams = serde_json::from_value(json!({
+        "job_name": "pytest-engine",
+        "exit_code": 137,
+        "terminated_by": "oom"
+    }))
+    .unwrap();
+    assert_eq!(dp.exit_code, Some(137));
+    assert_eq!(dp.terminated_by.as_deref(), Some("oom"));
+    assert_eq!(
+        serde_json::from_str::<DiagnoseParams>(&serde_json::to_string(&dp).unwrap()).unwrap(),
+        dp
+    );
+
+    // 4. DiffDiagnosticsReport: structured CheckerOutcome + CheckerStatus.
+    let diag_report = DiffDiagnosticsReport {
+        base_sha: Some("deadbeef".into()),
+        checkers_run: vec!["ruff".into()],
+        checkers: vec![
+            CheckerOutcome {
+                name: "ruff".into(),
+                outcome: CheckerStatus::Ran,
+                detail: None,
+            },
+            CheckerOutcome {
+                name: "pyright".into(),
+                outcome: CheckerStatus::TimedOut,
+                detail: Some("exceeded 30s".into()),
+            },
+            CheckerOutcome {
+                name: "clippy".into(),
+                outcome: CheckerStatus::Failed,
+                detail: Some("exit 101".into()),
+            },
+            CheckerOutcome {
+                name: "govet".into(),
+                outcome: CheckerStatus::Skipped,
+                detail: Some("no .go targets".into()),
+            },
+        ],
+        ..Default::default()
+    };
+    let dr_wire = serde_json::to_string(&diag_report).unwrap();
+    assert!(dr_wire.contains("\"timed_out\""));
+    assert_eq!(
+        serde_json::from_str::<DiffDiagnosticsReport>(&dr_wire).unwrap(),
+        diag_report
+    );
+
+    // 5. PreflightReport: unresolved_targets omitted when empty, roundtripped when set.
+    let pf_empty = PreflightReport::default();
+    assert!(!serde_json::to_string(&pf_empty)
+        .unwrap()
+        .contains("unresolved_targets"));
+    let pf = PreflightReport {
+        unresolved_targets: vec!["no_such_symbol".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::from_str::<PreflightReport>(&serde_json::to_string(&pf).unwrap()).unwrap(),
+        pf
+    );
+
+    // 6. CallerGroups: unresolved_name_matches, same_name_definitions, caller_note.
+    let cg_default = CallerGroups::default();
+    assert_eq!(serde_json::to_string(&cg_default).unwrap(), "{}");
+    let cg = CallerGroups {
+        unresolved_name_matches: 4,
+        same_name_definitions: 2,
+        caller_note: Some("4 callers matched by bare name across 2 definitions".into()),
+        ..Default::default()
+    };
+    let cg_wire = serde_json::to_string(&cg).unwrap();
+    assert!(cg_wire.contains("\"unresolved_name_matches\":4"));
+    assert!(cg_wire.contains("\"same_name_definitions\":2"));
+    assert_eq!(serde_json::from_str::<CallerGroups>(&cg_wire).unwrap(), cg);
 }

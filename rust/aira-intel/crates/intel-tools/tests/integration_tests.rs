@@ -550,6 +550,7 @@ fn inspect_honest_unevaluated_when_index_incomplete() {
             overlay_files: 0,
             complete: false,
             status: intel_proto::IndexStatus::Ready,
+            ..Default::default()
         },
         ..MockIndexStore::default()
     };

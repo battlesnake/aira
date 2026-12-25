@@ -700,6 +700,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: false,
                 batch_size: Some(2),
+                ..Default::default()
             },
             idx_state.clone(),
         )
@@ -736,6 +737,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: false,
                 batch_size: Some(32),
+                ..Default::default()
             },
             idx_state.clone(),
         )
@@ -771,6 +773,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: false,
                 batch_size: None,
+                ..Default::default()
             },
             idx_state.clone(),
         )
@@ -789,6 +792,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: true,
                 batch_size: None,
+                ..Default::default()
             },
             idx_state.clone(),
         )
@@ -851,6 +855,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: false,
                 batch_size: Some(8),
+                ..Default::default()
             },
             idx_state,
         )
@@ -931,6 +936,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: false,
                 batch_size: Some(32),
+                ..Default::default()
             },
             idx_state,
         )
@@ -977,6 +983,7 @@ mod tests {
                 scope: EmbedScope::Docs,
                 force: false,
                 batch_size: Some(32),
+                ..Default::default()
             },
             idx_state,
         )

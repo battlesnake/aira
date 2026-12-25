@@ -2498,6 +2498,7 @@ fn read_base_index_state(conn: &Connection) -> Result<IndexState, StoreError> {
         overlay_files: 0,
         complete: status == IndexStatus::Ready && complete,
         status,
+        ..Default::default()
     })
 }
 

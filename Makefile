@@ -232,18 +232,32 @@ install-ollama-service:
 	@tmp="$(SYSTEMD_USER_DIR)/.aira-ollama.service.tmp.$$$$"; \
 	printf '%s\n' \
 		'[Unit]' \
-		'Description=AIRA Isolated Ollama GPU Sidecar (stutter-free)' \
+		'Description=AIRA Isolated Ollama GPU Sidecar (Win10/WSL2 GPU-friendly)' \
 		'After=default.target' \
 		'' \
 		'[Service]' \
 		'ExecStart=$(OLLAMA_BIN) serve' \
 		'Environment="OLLAMA_HOST=$(OLLAMA_HOST)"' \
 		'Environment="OLLAMA_MODELS=$(OLLAMA_MODELS)"' \
-		'Environment="OLLAMA_MAX_LOADED_MODELS=2"' \
-		'Environment="OLLAMA_NUM_PARALLEL=2"' \
+		'Environment="OLLAMA_NO_CLOUD=1"' \
+		'Environment="OLLAMA_LLM_LIBRARY=cuda_v13"' \
+		'Environment="OLLAMA_VULKAN=0"' \
+		'Environment="OLLAMA_IGPU_ENABLE=0"' \
+		'Environment="CUDA_VISIBLE_DEVICES=0"' \
+		'Environment="CUDA_DEVICE_ORDER=PCI_BUS_ID"' \
+		'Environment="GGML_CUDA_DISABLE_GRAPHS=1"' \
+		'Environment="GGML_CUDA_ENABLE_UNIFIED_MEMORY=0"' \
+		'Environment="LLAMA_ARG_BATCH=256"' \
+		'Environment="LLAMA_ARG_UBATCH=128"' \
+		'Environment="LLAMA_ARG_CACHE_RAM=512"' \
+		'Environment="OLLAMA_MAX_LOADED_MODELS=1"' \
+		'Environment="OLLAMA_NUM_PARALLEL=1"' \
+		'Environment="OLLAMA_GPU_OVERHEAD=4294967296"' \
+		'Environment="LLAMA_ARG_FIT_TARGET=4096"' \
+		'Environment="OLLAMA_CONTEXT_LENGTH=4096"' \
 		'Environment="OLLAMA_FLASH_ATTENTION=1"' \
 		'Environment="OLLAMA_KV_CACHE_TYPE=q8_0"' \
-		'Environment="OLLAMA_KEEP_ALIVE=10m"' \
+		'Environment="OLLAMA_KEEP_ALIVE=5m"' \
 		'Nice=10' \
 		'CPUWeight=50' \
 		'IOWeight=50' \
