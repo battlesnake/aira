@@ -48,6 +48,8 @@ type steerHarness struct {
 	budgets  map[string]int64
 	rss      map[string]int64
 	applyErr map[string]error
+	onDisk   []string // scope ids found in the slice directory
+	listErr  error
 
 	classErr error
 
@@ -90,7 +92,8 @@ func (h *steerHarness) deps() oomSteerDeps {
 			value, ok := h.rss[dir]
 			return value, ok
 		},
-		budgets: func(string) map[string]int64 { return h.budgets },
+		budgets:    func(string) map[string]int64 { return h.budgets },
+		listScopes: func(string) ([]string, error) { return h.onDisk, h.listErr },
 		classAdj: func(scopeID string) (int, error) {
 			if h.classErr != nil {
 				return 0, h.classErr
@@ -573,6 +576,134 @@ func TestOOMSteerUnevaluatedLogIsRateLimited(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-420 — a scope the previous daemon left at 1000 is written back
+// at start although the slice has room, and although its supervisor has not yet
+// re-declared: the ledger is empty at that moment, so the scopes come from disk.
+func TestOOMSteerRestoresAScopeLeftRaisedByThePreviousDaemon(t *testing.T) {
+	h := newSteerHarness()
+	h.atPercent(95)
+	h.onDisk = []string{steerNonDelegateScope, steerDelegateScope}
+	h.budgets[steerNonDelegateScope] = 1 << 30
+	h.rss[h.scopeDir(steerNonDelegateScope)] = 30 << 30
+	before := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &before, h.deps())
+	if before.applied[steerNonDelegateScope] != runner.ConfineMaxOOMScoreAdj {
+		t.Fatalf("setup: the scope was not raised: %v", before.applied)
+	}
+	h.takeWrites()
+
+	h.atPercent(50)
+	ledger := h.budgets
+	h.budgets = nil
+	after := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &after, h.deps())
+	h.assertWrites(t, "first pass after a restart",
+		steerWrite{dir: h.scopeDir(steerNonDelegateScope), adj: runner.ConfineOOMScoreAdj},
+		steerWrite{dir: h.scopeDir(steerDelegateScope), adj: runner.ConfineOOMScoreAdj})
+
+	// Once only, and steering then works as before.
+	evaluateOOMSteer(oomSteerEnforce, &after, h.deps())
+	h.assertWrites(t, "second pass")
+	h.budgets = ledger
+	h.atPercent(95)
+	evaluateOOMSteer(oomSteerEnforce, &after, h.deps())
+	h.assertWrites(t, "slice full again",
+		steerWrite{dir: h.scopeDir(steerNonDelegateScope), adj: runner.ConfineMaxOOMScoreAdj})
+}
+
+// A restart while the slice is still full must end with the offender raised.
+func TestOOMSteerBaselineAtStartDoesNotUndoARaise(t *testing.T) {
+	h := newSteerHarness()
+	h.atPercent(95)
+	h.onDisk = []string{steerNonDelegateScope}
+	h.budgets[steerNonDelegateScope] = 1 << 30
+	h.rss[h.scopeDir(steerNonDelegateScope)] = 30 << 30
+	state := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
+	h.assertWrites(t, "first pass on a full slice",
+		steerWrite{dir: h.scopeDir(steerNonDelegateScope), adj: runner.ConfineOOMScoreAdj},
+		steerWrite{dir: h.scopeDir(steerNonDelegateScope), adj: runner.ConfineMaxOOMScoreAdj})
+}
+
+// The baseline waits for a slice it can resolve, and observe mode writes nothing.
+func TestOOMSteerBaselineAtStartNeedsASliceAndEnforce(t *testing.T) {
+	h := newSteerHarness()
+	h.atPercent(50)
+	h.onDisk = []string{steerNonDelegateScope}
+	h.sliceOK, h.sliceReason = false, "slice-not-found"
+	state := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
+	h.assertWrites(t, "slice not resolved")
+	h.sliceOK = true
+	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
+	h.assertWrites(t, "slice resolved later",
+		steerWrite{dir: h.scopeDir(steerNonDelegateScope), adj: runner.ConfineOOMScoreAdj})
+
+	observed := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerObserve, &observed, h.deps())
+	h.assertWrites(t, "observe mode")
+}
+
+// verifies: AIRA-420 — a failed write or listing at start is logged, the other
+// scopes are still written, and steering goes on.
+func TestOOMSteerBaselineAtStartToleratesFailures(t *testing.T) {
+	h := newSteerHarness()
+	h.atPercent(50)
+	h.onDisk = []string{steerNonDelegateScope, steerDelegateScope}
+	h.applyErr[h.scopeDir(steerNonDelegateScope)] = errors.New("permission denied")
+	state := newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
+	h.assertWrites(t, "one scope refused",
+		steerWrite{dir: h.scopeDir(steerDelegateScope), adj: runner.ConfineOOMScoreAdj})
+	if logs := strings.Join(h.logs, "\n"); !strings.Contains(logs, steerNonDelegateScope) || !strings.Contains(logs, "permission denied") {
+		t.Fatalf("the failed write was not logged: %v", h.logs)
+	}
+
+	delete(h.applyErr, h.scopeDir(steerNonDelegateScope))
+	h.logs, h.listErr = nil, errors.New("input/output error")
+	state = newOOMSteerState("")
+	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
+	h.assertWrites(t, "slice not listable")
+	if len(h.logs) != 1 || !strings.Contains(h.logs[0], "input/output error") {
+		t.Fatalf("logs = %v, want the failed listing", h.logs)
+	}
+	h.atPercent(95)
+	h.budgets[steerNonDelegateScope] = 1 << 30
+	h.rss[h.scopeDir(steerNonDelegateScope)] = 30 << 30
+	evaluateOOMSteer(oomSteerEnforce, &state, h.deps())
+	h.assertWrites(t, "steering after a failed start",
+		steerWrite{dir: h.scopeDir(steerNonDelegateScope), adj: runner.ConfineMaxOOMScoreAdj})
+}
+
+// Only confine job scopes are listed: not aitest workers (never steered), other
+// cgroups, files or symlinks.
+func TestListSteerableScopes(t *testing.T) {
+	slice := t.TempDir()
+	job := "CONFINE-builder-4242-abcdef@owner"
+	for _, name := range []string{
+		confineScopeDirName(job),
+		confineScopeDirName(runner.MintWorkerScopeID(3, 4242, "owner")),
+		".aira-CONFINE-malformed", "other.scope",
+	} {
+		if err := os.Mkdir(filepath.Join(slice, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(slice, ".aira-CONFINE-file-1-a"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(slice, filepath.Join(slice, ".aira-CONFINE-link-1-a")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := listSteerableScopes(slice)
+	if err != nil || len(got) != 1 || got[0] != job {
+		t.Fatalf("listSteerableScopes = (%v, %v), want only %s", got, err, job)
+	}
+	if _, err := listSteerableScopes(filepath.Join(slice, "absent")); err == nil {
+		t.Fatal("an unreadable slice was reported as empty")
+	}
+}
+
 func TestOOMSteerFullBand(t *testing.T) {
 	const maximum = int64(1000)
 	for _, test := range []struct {
@@ -615,6 +746,7 @@ func TestRunOOMSteerParksWhenOffOrMisconfigured(t *testing.T) {
 		{"steer below the class floor", oomSteerEnforce, defaultOOMSteerInterval, func(d *oomSteerDeps) { d.steeredAdj = 100 }},
 		{"missing apply", oomSteerEnforce, defaultOOMSteerInterval, func(d *oomSteerDeps) { d.apply = nil }},
 		{"missing budgets", oomSteerEnforce, defaultOOMSteerInterval, func(d *oomSteerDeps) { d.budgets = nil }},
+		{"missing listScopes", oomSteerEnforce, defaultOOMSteerInterval, func(d *oomSteerDeps) { d.listScopes = nil }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := newSteerHarness()

@@ -18,7 +18,9 @@ import (
 // slab_unreclaimable) exceeds their ledger booking by more than overrunFloor
 // while the slice is under memory pressure. Never lowers below the class
 // baseline and short-circuits before locking admission state when the slice is
-// not full and no raises are active.
+// not full and no raises are active. The raises it made are known only in
+// memory, so in enforce mode the first pass on a slice writes the class baseline
+// to every job scope there (oomSteerWriteBaseline).
 
 type oomSteerMode string
 
@@ -41,6 +43,7 @@ type oomSteerDeps struct {
 	readSliceParts   func(string) (current, reclaimable, maximum int64, ok bool, reason string)
 	readScopeCurrent func(string) (int64, bool)
 	budgets          func(string) map[string]int64
+	listScopes       func(string) ([]string, error)
 	classAdj         func(string) (int, error)
 	apply            func(string, int) (runner.OOMScoreSteerResult, error)
 
@@ -136,6 +139,9 @@ func evaluateOOMSteer(mode oomSteerMode, state *oomSteerState, deps oomSteerDeps
 	}
 	if state.path != path {
 		*state = newOOMSteerState(path)
+		if mode == oomSteerEnforce {
+			oomSteerWriteBaseline(path, deps)
+		}
 	}
 	current, reclaimable, maximum, ok, reason := deps.readSliceParts(path)
 	if !ok {
@@ -244,6 +250,65 @@ func evaluateOOMSteer(mode oomSteerMode, state *oomSteerState, deps oomSteerDeps
 	}
 }
 
+// oomSteerWriteBaseline puts every job scope on the slice back to its class
+// baseline, once, before the first steering decision. A scope that an earlier
+// daemon left raised would otherwise stay the preferred OOM victim for the rest
+// of its life. The scopes come from the slice directory, not the ledger: right
+// after a restart the ledger is empty until the supervisors re-declare. A failure
+// is logged and leaves that scope as it was.
+//
+// covers: AIRA-420
+func oomSteerWriteBaseline(path string, deps oomSteerDeps) {
+	scopeIDs, err := deps.listScopes(path)
+	if err != nil {
+		deps.logf("aira daemon: oom-steer: cannot list scopes to write the class baseline at start: %v", err)
+		return
+	}
+	var scopes, written, failed int
+	for _, scopeID := range scopeIDs {
+		dir, ok := directChildScopeDir(path, scopeID)
+		if !ok {
+			continue
+		}
+		base, err := deps.classAdj(scopeID)
+		if err != nil {
+			deps.logf("aira daemon: oom-steer: no class baseline for %s at start: %v", scopeID, err)
+			continue
+		}
+		result, err := deps.apply(dir, base)
+		if err != nil {
+			deps.logf("aira daemon: oom-steer: cannot write the class baseline to %s at start: %v", scopeID, err)
+			continue
+		}
+		scopes++
+		written += result.Written
+		failed += result.Failed
+	}
+	if scopes > 0 {
+		deps.logf("aira daemon: oom-steer: wrote the class baseline to %d scopes at start (%d pids written, %d failed)", scopes, written, failed)
+	}
+}
+
+// listSteerableScopes names the job scopes in the slice directory. Aitest worker
+// scopes are left out, as admitScopeBudgets leaves them out: they are never raised.
+func listSteerableScopes(slicePath string) ([]string, error) {
+	entries, err := os.ReadDir(slicePath)
+	if err != nil {
+		return nil, err
+	}
+	var scopeIDs []string
+	for _, entry := range entries {
+		scopeID, ok := strings.CutPrefix(entry.Name(), confineScopeDirName(""))
+		if !ok || !entry.IsDir() {
+			continue
+		}
+		if name, _, _, _, ok := runner.ParseConfineScopeID(scopeID); ok && !runner.IsAitestWorkerScopeName(name) {
+			scopeIDs = append(scopeIDs, scopeID)
+		}
+	}
+	return scopeIDs, nil
+}
+
 func directChildScopeDir(slicePath, scopeID string) (string, bool) {
 	if scopeID == "" || strings.ContainsAny(scopeID, "/\\\x00") || scopeID == "." || scopeID == ".." {
 		return "", false
@@ -295,7 +360,7 @@ func validOOMSteerDeps(deps oomSteerDeps) bool {
 	return deps.enterPct > 0 && deps.enterPct <= 100 && deps.exitPct >= 0 && deps.exitPct <= deps.enterPct &&
 		deps.overrunFloor >= 0 && deps.steeredAdj >= runner.ConfineOOMScoreAdj && deps.steeredAdj <= runner.ConfineMaxOOMScoreAdj &&
 		deps.resolveSlice != nil && deps.readSliceParts != nil && deps.readScopeCurrent != nil &&
-		deps.budgets != nil && deps.classAdj != nil && deps.apply != nil &&
+		deps.budgets != nil && deps.listScopes != nil && deps.classAdj != nil && deps.apply != nil &&
 		deps.now != nil && deps.logf != nil && deps.sleep != nil
 }
 
@@ -311,6 +376,7 @@ func realOOMSteerDeps(s *Server) oomSteerDeps {
 		readSliceParts:   readSliceCeilingParts,
 		readScopeCurrent: readScopeMemoryAnon,
 		budgets:          s.admitScopeBudgets,
+		listScopes:       listSteerableScopes,
 		classAdj:         runner.ConfineClassOOMScoreAdj,
 		apply:            runner.SetSubtreeOOMScoreAdj,
 		enterPct:         oomSteerEnterPctDefault,
@@ -324,8 +390,9 @@ func realOOMSteerDeps(s *Server) oomSteerDeps {
 }
 
 // admitScopeBudgets reports the ledger booking for each granted scope-backed
-// job on this slice (including sibling worker scopes, which have their own
-// independent scope directories and budgets).
+// job on this slice. Aitest worker scopes are left out, so they are never
+// steered: they are sub-reservations of a job, in sibling scopes of their own,
+// and their bookings are not added to the parent job's either.
 func (s *Server) admitScopeBudgets(path string) map[string]int64 {
 	s.admitRegistryMu.Lock()
 	queue := s.admitQueueEntryLocked(path)

@@ -68,6 +68,8 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "__confine-detach-launch" {
 		os.Exit(runConfineDetachLauncher())
 	}
+	// AIRA-420: a test daemon must not write oom_score_adj to the machine's real jobs.
+	_ = os.Setenv("AIRA_DAEMON_OOM_STEER_MODE", "off")
 	os.Exit(m.Run())
 }
 

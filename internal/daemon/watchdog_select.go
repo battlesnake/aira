@@ -47,10 +47,11 @@ func chooseWatchdogVictim(mode watchdogSelectMode, procs map[int]watchdogProc, d
 //     the runaway. A harness's children each start a tree of their own.
 //   - A tree stays inside one cgroup and is ranked by the sum of its RSS, so a
 //     fan-out of small workers counts as one runaway.
-//   - The victim is then the innermost process that still holds more than half of
-//     that tree, so an outer shell does not go down with one heavy command.
+//   - The victim is then the innermost process whose subtree still holds more than
+//     half of that whole tree and is not below the minimum victim size, so an outer
+//     shell does not go down with one heavy command.
 //
-// covers: AIRA-419
+// covers: AIRA-419, AIRA-420
 func chooseByCgroup(procs map[int]watchdogProc, deps watchdogDeps) watchdogChoice {
 	hosts := watchdogSessionHosts(procs)
 	candidate := func(pid int) bool {
@@ -91,10 +92,11 @@ func chooseByCgroup(procs map[int]watchdogProc, deps watchdogDeps) watchdogChoic
 	if heaviest == 0 {
 		return watchdogChoice{}
 	}
+	winning := tree[heaviest]
 	for narrowed := true; narrowed; {
 		narrowed = false
 		for _, child := range children[heaviest] {
-			if tree[child] > tree[heaviest]/2 {
+			if tree[child] > winning/2 && tree[child] >= deps.minVictimRSS {
 				heaviest, narrowed = child, true
 				break
 			}
@@ -201,11 +203,12 @@ func commIsConfineSupervisor(pid int, comm string) bool {
 }
 
 // isConfineSupervisorCmdline looks for the confine verb before the job's own
-// argv. Management forms (`confine --list`) match too; they hold no memory.
+// argv, lowercased as the CLI lowercases it (cmd/aira/main.go). Management forms
+// (`confine --list`) match too; they hold no memory.
 func isConfineSupervisorCmdline(cmdline []byte) bool {
 	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
 	for _, arg := range args[1:] {
-		switch arg {
+		switch strings.ToLower(arg) {
 		case "--":
 			return false
 		case "confine", runner.ConfineSupervisorVerb:

@@ -27,6 +27,9 @@ func TestMain(m *testing.M) {
 		os.Exit(runner.RunConfineSetup(os.Args[2:], os.Stderr))
 	}
 	_ = os.Setenv("AIRA_DAEMON_SCOPE_REAP_INTERVAL", "disabled")
+	// AIRA-420: the same for oom-steer, whose first pass writes oom_score_adj to
+	// every job scope in the machine's real aira.slice.
+	_ = os.Setenv("AIRA_DAEMON_OOM_STEER_MODE", "off")
 	code := m.Run()
 	if airaBuild.dir != "" {
 		_ = os.RemoveAll(airaBuild.dir)

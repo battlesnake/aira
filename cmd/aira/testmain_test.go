@@ -31,5 +31,7 @@ func TestMain(m *testing.M) {
 			_ = os.Unsetenv(variable)
 		}
 	}
+	// AIRA-420: a test daemon must not write oom_score_adj to the machine's real jobs.
+	_ = os.Setenv("AIRA_DAEMON_OOM_STEER_MODE", "off")
 	os.Exit(m.Run())
 }

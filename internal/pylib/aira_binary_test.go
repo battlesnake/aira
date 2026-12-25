@@ -47,6 +47,8 @@ func TestMain(m *testing.M) {
 	// AIRA_AITEST_BATCH_MAX_TESTS exported for an A/B run would batch every one of
 	// them. A test that wants batching sets it on its own command.
 	_ = os.Unsetenv("AIRA_AITEST_BATCH_MAX_TESTS")
+	// AIRA-420: a test daemon must not write oom_score_adj to the machine's real jobs.
+	_ = os.Setenv("AIRA_DAEMON_OOM_STEER_MODE", "off")
 	code := m.Run()
 	if airaBuild.dir != "" {
 		_ = os.RemoveAll(airaBuild.dir)

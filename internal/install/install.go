@@ -50,8 +50,9 @@ const (
 	// "daemon subsystem mode" asserted a property — every subsystem defaults to
 	// this — that stopped being true the instant the two diverged, and would have
 	// silently handed a default nobody chose to the next subsystem that grows an
-	// install flag (AIRA_DAEMON_OOM_STEER_MODE already exists, forced off, with no
-	// flag yet).
+	// install flag. AIRA_DAEMON_OOM_STEER_MODE has none: a runtime install leaves it
+	// unset, so the daemon's own default, enforce, applies (oomSteerModeFromEnv says
+	// why); only the CI shim, which has no cgroup scopes, sets it off.
 	defaultSliceCeilingMode = "enforce"
 	defaultWatchdogInterval = 2 * time.Second
 	// AIRA-324. The pinned-job charge discount ships INSTALLED as observe: it
