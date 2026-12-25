@@ -18,7 +18,7 @@ use intel_server::{
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const EMBED_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+const LONG_JOB_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -89,7 +89,7 @@ SUBCOMMANDS:\n\
   diagnose    [--log-path PATH] [--job-name NAME] [--include-slices|--no-slices]\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   scout       <QUESTION> [--scope GLOB] [--max-tokens N] [--repo PATH] [--socket PATH] [--direct]\n\
-  embed       [--scope docs|code|all] [--force] [--batch-size N] [--repo PATH] [--socket PATH] [--direct]\n\
+  embed       [--scope docs|code|all] [--force] [--batch-size N] [--max-chunks N] [--repo PATH] [--socket PATH] [--direct]\n\
   metrics     [--since-hours N | --since 7d|24h] [--socket PATH] [--direct]\n\
   doctor      [--repo PATH] [--socket PATH] [--direct]\n\
   eval        [--repo PATH] [--limit N] [--base REF]\n\
@@ -466,7 +466,12 @@ fn cmd_index(args: &[String]) -> i32 {
         ToolName::Index,
         serde_json::to_value(params).expect("serialize IndexParams"),
     );
-    let resp = dispatch_cli_request(&req, parsed.get("socket"), parsed.has("direct"));
+    let resp = dispatch_cli_request_with_timeout(
+        &req,
+        parsed.get("socket"),
+        parsed.has("direct"),
+        LONG_JOB_RPC_TIMEOUT,
+    );
     emit_response(&resp)
 }
 
@@ -492,7 +497,12 @@ fn cmd_sync(args: &[String]) -> i32 {
         ToolName::Sync,
         serde_json::to_value(params).expect("serialize SyncParams"),
     );
-    let resp = dispatch_cli_request(&req, parsed.get("socket"), parsed.has("direct"));
+    let resp = dispatch_cli_request_with_timeout(
+        &req,
+        parsed.get("socket"),
+        parsed.has("direct"),
+        LONG_JOB_RPC_TIMEOUT,
+    );
     emit_response(&resp)
 }
 
@@ -948,9 +958,15 @@ fn cmd_embed(args: &[String]) -> i32 {
         Ok(p) => p,
         Err(e) => return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e),
     };
-    if let Err(e) =
-        parsed.validate_allowed(&["scope", "force", "batch-size", "repo", "socket", "direct"])
-    {
+    if let Err(e) = parsed.validate_allowed(&[
+        "scope",
+        "force",
+        "batch-size",
+        "max-chunks",
+        "repo",
+        "socket",
+        "direct",
+    ]) {
         return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e);
     }
 
@@ -979,6 +995,18 @@ fn cmd_embed(args: &[String]) -> i32 {
         Err(e) => return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e),
     };
 
+    let max_chunks = match parse_usize_opt(&parsed, "max-chunks") {
+        Ok(Some(0)) => {
+            return emit_error(
+                "cli-embed",
+                codes::E_ARGUMENT_INVALID,
+                "--max-chunks must be >= 1",
+            );
+        }
+        Ok(v) => v,
+        Err(e) => return emit_error("cli-embed", codes::E_ARGUMENT_INVALID, e),
+    };
+
     let scope = match resolve_git_scope(parsed.get("repo")) {
         Ok(s) => s,
         Err((code, msg)) => return emit_error("cli-embed", &code, msg),
@@ -988,7 +1016,7 @@ fn cmd_embed(args: &[String]) -> i32 {
         scope: embed_scope,
         force: parsed.has("force"),
         batch_size,
-        ..Default::default()
+        max_chunks,
     };
 
     let req = RpcRequest::new(
@@ -1002,7 +1030,7 @@ fn cmd_embed(args: &[String]) -> i32 {
         &req,
         parsed.get("socket"),
         parsed.has("direct"),
-        EMBED_RPC_TIMEOUT,
+        LONG_JOB_RPC_TIMEOUT,
     );
     emit_response(&resp)
 }
@@ -1316,6 +1344,14 @@ mod tests {
         );
         assert_eq!(
             run_cli(&[
+                "embed".to_string(),
+                "--max-chunks".to_string(),
+                "0".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
                 "metrics".to_string(),
                 "--since-hours".to_string(),
                 "abc".to_string()
@@ -1403,8 +1439,11 @@ mod tests {
         let sock = dir.join("intel.sock");
         let sock_str = sock.display().to_string();
 
+        let mut srv_cfg = ServerConfig::new(&sock);
+        srv_cfg.metrics_path = Some(dir.join("intel-metrics.jsonl"));
+        srv_cfg.installs_path = Some(dir.join("installs.json"));
         let server = Arc::new(IntelServer::new(
-            ServerConfig::new(&sock),
+            srv_cfg,
             Arc::new(WorkspaceBackend::with_stubs()),
         ));
         let handle = server.spawn().expect("spawn live server");

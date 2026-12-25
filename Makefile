@@ -273,12 +273,16 @@ install-ollama-service:
 install-no-intel: install-aira
 	$(strip $(BINDIR)/aira install $(AIRA_INSTALL_BOARD_HOOKS_FLAG))
 
-install: install-aira
-	@if [ "$(AIRA_INSTALL_INTEL)" != "0" ]; then \
+install: build-aira-bin
+	@set -e; \
+	if [ "$(AIRA_INSTALL_INTEL)" != "0" ]; then \
 		$(MAKE) install-intel; \
+		$(MAKE) install-aira; \
 		if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then \
 			$(MAKE) install-intel-service; \
 		fi; \
+	else \
+		$(MAKE) install-aira; \
 	fi
 	$(strip $(BINDIR)/aira install $(AIRA_INSTALL_BOARD_HOOKS_FLAG))
 

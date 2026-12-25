@@ -74,10 +74,12 @@ type Request struct {
 // IndexState reports the honesty state of the shared base index and caller
 // worktree overlay that produced a response.
 type IndexState struct {
-	BaseSHA      string `json:"base_sha,omitempty"`
-	OverlayFiles int    `json:"overlay_files"`
-	Complete     bool   `json:"complete"`
-	Status       string `json:"status"`
+	BaseSHA       string `json:"base_sha,omitempty"`
+	OverlayFiles  int    `json:"overlay_files"`
+	Complete      bool   `json:"complete"`
+	Status        string `json:"status"`
+	Syncing       bool   `json:"syncing,omitempty"`
+	LastSyncError string `json:"last_sync_error,omitempty"`
 }
 
 // Response is one NDJSON response line returned by `aira-intel` (or synthesized
@@ -152,6 +154,7 @@ type EmbedParams struct {
 	Scope     string  `json:"scope,omitempty"`
 	Force     bool    `json:"force,omitempty"`
 	BatchSize *uint32 `json:"batch_size,omitempty"`
+	MaxChunks *uint32 `json:"max_chunks,omitempty"`
 }
 
 // MetricsParams are the typed parameters for `metrics`.

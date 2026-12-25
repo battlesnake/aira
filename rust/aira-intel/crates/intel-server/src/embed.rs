@@ -20,10 +20,10 @@ use intel_store::{
 
 use crate::backend::BackendError;
 
-pub const DEFAULT_EMBED_BATCH_SIZE: usize = 32;
+pub const DEFAULT_EMBED_BATCH_SIZE: usize = 16;
 pub const MIN_EMBED_BATCH_SIZE: usize = 1;
 pub const MAX_EMBED_BATCH_SIZE: usize = 64;
-pub const INTER_BATCH_SLEEP_MS: u64 = 10;
+pub const INTER_BATCH_SLEEP_MS: u64 = 50;
 /// Bounded retry backoffs (2 retries = 3 total attempts) for transient local
 /// embedding server failures (e.g. Ollama internal `/tokenize` keepalive EOF).
 pub const EMBED_RETRY_BACKOFFS_MS: [u64; 2] = [250, 1_000];
@@ -311,6 +311,10 @@ pub fn run_embed(
         } else {
             to_embed.push(chunk);
         }
+    }
+
+    if let Some(max_chunks) = params.max_chunks {
+        to_embed.truncate(max_chunks);
     }
 
     let batch_size = params
@@ -993,5 +997,112 @@ mod tests {
             BackendError::Unevaluated { ref code, .. } if code == codes::U_INTEL_UNAVAILABLE
         ));
         assert_eq!(srv.embed_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn embed_gpu_friendly_defaults_and_max_chunks_bounded_resumable_passes() {
+        assert_eq!(DEFAULT_EMBED_BATCH_SIZE, 16);
+        assert_eq!(INTER_BATCH_SLEEP_MS, 50);
+
+        let srv = MockEmbedServer::start("qwen3-embedding:0.6b");
+        let scope = WorktreeScope::new("/repo/.git", "/repo");
+        let idx_state = IndexState::ready("abc123", 0);
+        let cfg = IntelConfig {
+            gpu: GpuConfig {
+                embed_url: Some(srv.url.clone()),
+                embed_model: Some("qwen3-embedding:0.6b".to_string()),
+                ..GpuConfig::default()
+            },
+            ..IntelConfig::default()
+        };
+
+        let chunks: Vec<EmbedChunk> = (1..=5)
+            .map(|i| EmbedChunk {
+                item_id: format!("doc:sec-{i}"),
+                kind: "doc".to_string(),
+                path: Some(format!("docs/sec_{i}.md")),
+                blob_sha: Some(format!("sha-{i}")),
+                text: format!("Section {i} body"),
+            })
+            .collect();
+        let source = InMemoryEmbedSource::new(chunks);
+
+        // Pass 1: max_chunks = 2 -> embeds 2 chunks, stops politely.
+        let p1 = run_embed(
+            &source,
+            &scope,
+            &cfg,
+            &EmbedParams {
+                scope: EmbedScope::Docs,
+                force: false,
+                batch_size: Some(2),
+                max_chunks: Some(2),
+            },
+            idx_state.clone(),
+        )
+        .expect("pass 1");
+        assert_eq!(p1.chunks_embedded, 2);
+        assert_eq!(p1.chunks_skipped, 0);
+        assert_eq!(p1.chunks_deleted, 0);
+        assert_eq!(p1.total_embeddings, 2);
+        assert_eq!(srv.embed_calls.load(Ordering::Acquire), 1);
+
+        // Pass 2: max_chunks = 2 -> skips first 2 cached chunks, embeds next 2.
+        let p2 = run_embed(
+            &source,
+            &scope,
+            &cfg,
+            &EmbedParams {
+                scope: EmbedScope::Docs,
+                force: false,
+                batch_size: Some(2),
+                max_chunks: Some(2),
+            },
+            idx_state.clone(),
+        )
+        .expect("pass 2");
+        assert_eq!(p2.chunks_embedded, 2);
+        assert_eq!(p2.chunks_skipped, 2);
+        assert_eq!(p2.chunks_deleted, 0);
+        assert_eq!(p2.total_embeddings, 4);
+        assert_eq!(srv.embed_calls.load(Ordering::Acquire), 2);
+
+        // Pass 3: max_chunks = 2 -> skips 4 cached chunks, embeds remaining 1.
+        let p3 = run_embed(
+            &source,
+            &scope,
+            &cfg,
+            &EmbedParams {
+                scope: EmbedScope::Docs,
+                force: false,
+                batch_size: Some(2),
+                max_chunks: Some(2),
+            },
+            idx_state.clone(),
+        )
+        .expect("pass 3");
+        assert_eq!(p3.chunks_embedded, 1);
+        assert_eq!(p3.chunks_skipped, 4);
+        assert_eq!(p3.total_embeddings, 5);
+        assert_eq!(srv.embed_calls.load(Ordering::Acquire), 3);
+
+        // Pass 4: all 5 cached -> 0 new HTTP embed calls.
+        let p4 = run_embed(
+            &source,
+            &scope,
+            &cfg,
+            &EmbedParams {
+                scope: EmbedScope::Docs,
+                force: false,
+                batch_size: Some(2),
+                max_chunks: Some(2),
+            },
+            idx_state,
+        )
+        .expect("pass 4");
+        assert_eq!(p4.chunks_embedded, 0);
+        assert_eq!(p4.chunks_skipped, 5);
+        assert_eq!(p4.total_embeddings, 5);
+        assert_eq!(srv.embed_calls.load(Ordering::Acquire), 3);
     }
 }

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,27 +34,131 @@ use thiserror::Error;
 
 use crate::embed::{run_embed, EmbedChunkSource, SqliteEmbedSource};
 
-/// Minimum overlay file count that triggers a debounced background auto-sync.
-pub const AUTO_SYNC_OVERLAY_THRESHOLD: usize = 25;
-
 /// Minimum seconds between background auto-sync triggers for the same repo.
 pub const AUTO_SYNC_DEBOUNCE_SECS: u64 = 120;
 
 /// Set `AIRA_INTEL_AUTO_SYNC=0` to disable debounced background auto-sync.
 pub const ENV_AIRA_INTEL_AUTO_SYNC: &str = "AIRA_INTEL_AUTO_SYNC";
 
-/// Per-`repo_common_dir` debounce and in-flight tracking state for background auto-sync.
-#[derive(Debug, Clone)]
-pub struct AutoSyncState {
-    pub last_triggered: Instant,
-    pub in_flight: Arc<AtomicBool>,
+fn is_git_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Coordinates debounced, non-blocking background auto-sync per `repo_common_dir`.
+fn read_packed_ref(common_dir: &Path, ref_name: &str) -> Option<String> {
+    let raw = fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let sha = parts.next()?;
+        let rname = parts.next()?;
+        if rname == ref_name && is_git_hex_oid(sha) {
+            return Some(sha.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_ref_in_common_dir(common_dir: &Path, ref_name: &str) -> Option<String> {
+    // 1. Fast path: loose ref file `<common_dir>/refs/heads/{main,master}` (~5µs, zero subprocesses).
+    if let Ok(raw) = fs::read_to_string(common_dir.join(ref_name)) {
+        let trimmed = raw.trim();
+        if is_git_hex_oid(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    // 2. Pure-Rust `<common_dir>/packed-refs` lookup.
+    if let Some(sha) = read_packed_ref(common_dir, ref_name) {
+        return Some(sha);
+    }
+    // 3. Fallback to `git --git-dir` (covers symbolic refs and git reftables).
+    let spec = format!("{ref_name}^{{commit}}");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(common_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    is_git_hex_oid(&sha).then_some(sha)
+}
+
+/// Resolves the repository's default branch commit SHA strictly from `repo_common_dir`
+/// (`refs/heads/main` or `refs/heads/master`), NEVER from a caller's feature worktree `HEAD`.
+pub fn resolve_default_branch_sha(repo_common_dir: &Path) -> Option<String> {
+    if !repo_common_dir.exists() {
+        return None;
+    }
+    let prefer_master = fs::read_to_string(repo_common_dir.join("HEAD"))
+        .ok()
+        .or_else(|| fs::read_to_string(repo_common_dir.join("refs/remotes/origin/HEAD")).ok())
+        .is_some_and(|h| h.trim() == "ref: refs/heads/master");
+
+    let candidates = if prefer_master {
+        ["refs/heads/master", "refs/heads/main"]
+    } else {
+        ["refs/heads/main", "refs/heads/master"]
+    };
+    candidates
+        .into_iter()
+        .find_map(|r| resolve_ref_in_common_dir(repo_common_dir, r))
+}
+
+type SharedSyncResult = Result<(IndexState, SyncData), BackendError>;
+type EmbedJobKey = (intel_proto::EmbedScope, bool, Option<usize>, Option<usize>);
+type SharedEmbedResult = Result<(IndexState, EmbedResult), BackendError>;
+
+#[derive(Debug, Default)]
+struct SyncSlot {
+    in_flight: bool,
+    in_flight_force: bool,
+    generation: u64,
+    last_triggered: Option<Instant>,
+    last_outcome: Option<(u64, Option<SharedSyncResult>)>,
+}
+
+#[derive(Debug, Default)]
+struct EmbedSlot {
+    in_flight: bool,
+    in_flight_key: Option<EmbedJobKey>,
+    generation: u64,
+    last_outcome: Option<(u64, SharedEmbedResult)>,
+}
+
+/// Per-`repo_common_dir` synchronization state enforcing at most `1` active sync
+/// and `1` active embed per repository across background auto-sync and explicit RPCs.
+#[derive(Debug, Default)]
+pub struct AutoSyncState {
+    sync_lock: Mutex<SyncSlot>,
+    sync_cvar: Condvar,
+    embed_lock: Mutex<EmbedSlot>,
+    embed_cvar: Condvar,
+}
+
+impl AutoSyncState {
+    fn is_sync_in_flight(&self) -> bool {
+        self.sync_lock.lock().map(|s| s.in_flight).unwrap_or(false)
+    }
+
+    fn is_embed_in_flight(&self) -> bool {
+        self.embed_lock.lock().map(|s| s.in_flight).unwrap_or(false)
+    }
+}
+
+/// Coordinates debounced, non-blocking background auto-sync and per-`repo_common_dir`
+/// single-flight `sync` (`1` active) and `embed` (`1` active) execution.
 #[derive(Debug)]
 pub struct AutoSyncController {
     debounce: Duration,
-    states: Mutex<HashMap<String, AutoSyncState>>,
+    states: Mutex<HashMap<String, Arc<AutoSyncState>>>,
 }
 
 impl Default for AutoSyncController {
@@ -84,127 +188,364 @@ impl AutoSyncController {
         Self::is_enabled_for_env(env::var(ENV_AIRA_INTEL_AUTO_SYNC).ok().as_deref())
     }
 
-    /// Evaluates trigger conditions and, if eligible, atomically acquires the repo's
-    /// `in_flight` guard and spawns `sync_fn` on a detached background thread.
+    fn entry_for(&self, repo_common_dir: &str) -> Option<Arc<AutoSyncState>> {
+        let mut guard = self.states.lock().ok()?;
+        Some(Arc::clone(
+            guard
+                .entry(repo_common_dir.to_string())
+                .or_insert_with(|| Arc::new(AutoSyncState::default())),
+        ))
+    }
+
+    /// Evaluates default-branch drift and, if eligible, atomically acquires the repo's
+    /// single-flight sync slot and spawns `sync_fn` on a detached background thread.
     ///
-    /// Returns `true` if a background sync thread was spawned, `false` otherwise.
+    /// Never triggers on `overlay_files` count or feature worktree `HEAD` — triggers
+    /// strictly when `default_ref_lookup()` (`refs/heads/main` or `refs/heads/master`)
+    /// moved past `index_state.base_sha`.
     pub fn maybe_spawn<F>(
         &self,
         repo_common_dir: &str,
         index_state: &IndexState,
-        wt_head_lookup: impl FnOnce() -> Option<String>,
+        default_ref_lookup: impl FnOnce() -> Option<String>,
         enabled: bool,
         sync_fn: F,
     ) -> bool
     where
         F: FnOnce() + Send + 'static,
     {
+        self.maybe_spawn_with_result(
+            repo_common_dir,
+            index_state,
+            default_ref_lookup,
+            enabled,
+            move || {
+                sync_fn();
+                None
+            },
+        )
+    }
+
+    fn maybe_spawn_with_result<F>(
+        &self,
+        repo_common_dir: &str,
+        index_state: &IndexState,
+        default_ref_lookup: impl FnOnce() -> Option<String>,
+        enabled: bool,
+        sync_fn: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Option<SharedSyncResult> + Send + 'static,
+    {
         if !enabled || !index_state.complete || repo_common_dir.trim().is_empty() {
             return false;
         }
 
         let now = Instant::now();
-        let needs_overlay_sync = index_state.overlay_files >= AUTO_SYNC_OVERLAY_THRESHOLD;
-
-        // Fast-path pre-check under lock before invoking `wt_head_lookup`.
-        {
-            let Ok(guard) = self.states.lock() else {
-                return false;
-            };
-            if let Some(st) = guard.get(repo_common_dir) {
-                if st.in_flight.load(Ordering::Acquire) {
-                    return false;
-                }
-                if !needs_overlay_sync
-                    && now.saturating_duration_since(st.last_triggered) < self.debounce
-                {
-                    return false;
+        // Fast-path pre-check under lock before reading refs.
+        if let Ok(guard) = self.states.lock() {
+            if let Some(entry) = guard.get(repo_common_dir) {
+                if let Ok(slot) = entry.sync_lock.lock() {
+                    if slot.in_flight {
+                        return false;
+                    }
+                    if slot
+                        .last_triggered
+                        .is_some_and(|t| now.saturating_duration_since(t) < self.debounce)
+                    {
+                        return false;
+                    }
                 }
             }
         }
 
-        let should_sync = if needs_overlay_sync {
-            true
-        } else {
-            match (index_state.base_sha.as_deref(), wt_head_lookup()) {
-                (Some(base), Some(head)) => !base.is_empty() && !head.is_empty() && base != head,
-                _ => false,
+        let should_sync = match (index_state.base_sha.as_deref(), default_ref_lookup()) {
+            (Some(base), Some(default_sha)) => {
+                !base.is_empty() && !default_sha.is_empty() && base != default_sha
             }
+            _ => false,
         };
-
         if !should_sync {
             return false;
         }
 
-        let in_flight = {
-            let Ok(mut guard) = self.states.lock() else {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return false;
+        };
+        {
+            let Ok(mut slot) = entry.sync_lock.lock() else {
                 return false;
             };
-            if let Some(st) = guard.get_mut(repo_common_dir) {
-                if st.in_flight.load(Ordering::Acquire) {
-                    return false;
-                }
-                if now.saturating_duration_since(st.last_triggered) < self.debounce {
-                    return false;
-                }
-                if st
-                    .in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return false;
-                }
-                st.last_triggered = now;
-                Arc::clone(&st.in_flight)
-            } else {
-                let flag = Arc::new(AtomicBool::new(true));
-                guard.insert(
-                    repo_common_dir.to_string(),
-                    AutoSyncState {
-                        last_triggered: now,
-                        in_flight: Arc::clone(&flag),
-                    },
-                );
-                flag
+            if slot.in_flight {
+                return false;
             }
-        };
-
-        struct InFlightResetGuard {
-            flag: Arc<AtomicBool>,
-        }
-        impl Drop for InFlightResetGuard {
-            fn drop(&mut self) {
-                self.flag.store(false, Ordering::Release);
+            if slot
+                .last_triggered
+                .is_some_and(|t| now.saturating_duration_since(t) < self.debounce)
+            {
+                return false;
             }
+            slot.in_flight = true;
+            slot.in_flight_force = false;
+            slot.last_triggered = Some(now);
         }
 
+        let entry_bg = Arc::clone(&entry);
         let spawn_res = thread::Builder::new()
             .name("intel-autosync".to_string())
             .spawn(move || {
-                let _reset = InFlightResetGuard { flag: in_flight };
-                sync_fn();
+                let mut guard = SyncInFlightGuard::new(Arc::clone(&entry_bg));
+                let outcome = sync_fn();
+                guard.finish(outcome);
             });
         if spawn_res.is_err() {
-            if let Ok(guard) = self.states.lock() {
-                if let Some(st) = guard.get(repo_common_dir) {
-                    st.in_flight.store(false, Ordering::Release);
-                }
+            if let Ok(mut slot) = entry.sync_lock.lock() {
+                slot.in_flight = false;
+                slot.in_flight_force = false;
+                entry.sync_cvar.notify_all();
             }
             return false;
         }
         true
     }
 
-    /// Returns whether an auto-sync is currently in flight for `repo_common_dir`.
+    /// Runs or joins an active sync for `repo_common_dir`, guaranteeing at most `1`
+    /// active sync per repository at all times.
+    pub fn run_or_join_sync<F>(
+        &self,
+        repo_common_dir: &str,
+        force: bool,
+        run_fn: F,
+    ) -> SharedSyncResult
+    where
+        F: FnOnce() -> SharedSyncResult,
+    {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return run_fn();
+        };
+
+        {
+            let mut slot = entry
+                .sync_lock
+                .lock()
+                .map_err(|_| BackendError::Internal("repo sync slot lock poisoned".to_string()))?;
+            if slot.in_flight {
+                let can_join = !force || slot.in_flight_force;
+                let observed_gen = slot.generation;
+                while slot.in_flight && slot.generation == observed_gen {
+                    slot = entry.sync_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo sync condvar poisoned".to_string())
+                    })?;
+                }
+                if can_join {
+                    if let Some((done_gen, Some(ref shared_res))) = slot.last_outcome {
+                        if done_gen == observed_gen + 1 {
+                            return shared_res.clone();
+                        }
+                    }
+                }
+                while slot.in_flight {
+                    slot = entry.sync_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo sync condvar poisoned".to_string())
+                    })?;
+                }
+            }
+            slot.in_flight = true;
+            slot.in_flight_force = force;
+            slot.last_triggered = Some(Instant::now());
+        }
+
+        let mut guard = SyncInFlightGuard::new(entry);
+        let res = run_fn();
+        guard.finish(Some(res.clone()));
+        res
+    }
+
+    /// Runs an exclusive index/SCIP write operation under the repo's single-flight sync slot.
+    pub fn run_exclusive_sync_op<T, F>(
+        &self,
+        repo_common_dir: &str,
+        force: bool,
+        run_fn: F,
+    ) -> Result<T, BackendError>
+    where
+        F: FnOnce() -> Result<T, BackendError>,
+    {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return run_fn();
+        };
+        {
+            let mut slot = entry
+                .sync_lock
+                .lock()
+                .map_err(|_| BackendError::Internal("repo sync slot lock poisoned".to_string()))?;
+            while slot.in_flight {
+                slot = entry.sync_cvar.wait(slot).map_err(|_| {
+                    BackendError::Internal("repo sync condvar poisoned".to_string())
+                })?;
+            }
+            slot.in_flight = true;
+            slot.in_flight_force = force;
+            slot.last_triggered = Some(Instant::now());
+        }
+        let mut guard = SyncInFlightGuard::new(entry);
+        let res = run_fn();
+        guard.finish(None);
+        res
+    }
+
+    /// Runs or joins an active embedding job for `repo_common_dir`, guaranteeing at
+    /// most `1` active embed per repository at all times.
+    pub fn run_or_join_embed<F>(
+        &self,
+        repo_common_dir: &str,
+        params: &EmbedParams,
+        run_fn: F,
+    ) -> SharedEmbedResult
+    where
+        F: FnOnce() -> SharedEmbedResult,
+    {
+        let Some(entry) = self.entry_for(repo_common_dir) else {
+            return run_fn();
+        };
+        let key: EmbedJobKey = (
+            params.scope,
+            params.force,
+            params.batch_size,
+            params.max_chunks,
+        );
+
+        {
+            let mut slot = entry
+                .embed_lock
+                .lock()
+                .map_err(|_| BackendError::Internal("repo embed slot lock poisoned".to_string()))?;
+            if slot.in_flight {
+                let can_join = !params.force && slot.in_flight_key == Some(key);
+                let observed_gen = slot.generation;
+                while slot.in_flight && slot.generation == observed_gen {
+                    slot = entry.embed_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo embed condvar poisoned".to_string())
+                    })?;
+                }
+                if can_join {
+                    if let Some((done_gen, ref shared_res)) = slot.last_outcome {
+                        if done_gen == observed_gen + 1 {
+                            return shared_res.clone();
+                        }
+                    }
+                }
+                while slot.in_flight {
+                    slot = entry.embed_cvar.wait(slot).map_err(|_| {
+                        BackendError::Internal("repo embed condvar poisoned".to_string())
+                    })?;
+                }
+            }
+            slot.in_flight = true;
+            slot.in_flight_key = Some(key);
+        }
+
+        let mut guard = EmbedInFlightGuard::new(entry);
+        let res = run_fn();
+        guard.finish(res.clone());
+        res
+    }
+
+    /// Returns whether a sync (background auto-sync or explicit sync/index) is currently in flight.
     pub fn is_in_flight(&self, repo_common_dir: &str) -> bool {
         self.states
             .lock()
             .ok()
-            .and_then(|g| {
-                g.get(repo_common_dir)
-                    .map(|s| s.in_flight.load(Ordering::Acquire))
-            })
+            .and_then(|g| g.get(repo_common_dir).map(|s| s.is_sync_in_flight()))
             .unwrap_or(false)
+    }
+
+    /// Returns whether an embed job is currently in flight for `repo_common_dir`.
+    pub fn is_embed_in_flight(&self, repo_common_dir: &str) -> bool {
+        self.states
+            .lock()
+            .ok()
+            .and_then(|g| g.get(repo_common_dir).map(|s| s.is_embed_in_flight()))
+            .unwrap_or(false)
+    }
+}
+
+struct SyncInFlightGuard {
+    entry: Arc<AutoSyncState>,
+    completed: bool,
+}
+
+impl SyncInFlightGuard {
+    fn new(entry: Arc<AutoSyncState>) -> Self {
+        Self {
+            entry,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, outcome: Option<SharedSyncResult>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Ok(mut slot) = self.entry.sync_lock.lock() {
+            slot.generation = slot.generation.wrapping_add(1);
+            let next_gen = slot.generation;
+            slot.last_outcome = Some((next_gen, outcome));
+            slot.in_flight = false;
+            slot.in_flight_force = false;
+            slot.last_triggered = Some(Instant::now());
+            self.entry.sync_cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for SyncInFlightGuard {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+struct EmbedInFlightGuard {
+    entry: Arc<AutoSyncState>,
+    completed: bool,
+}
+
+impl EmbedInFlightGuard {
+    fn new(entry: Arc<AutoSyncState>) -> Self {
+        Self {
+            entry,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, outcome: SharedEmbedResult) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Ok(mut slot) = self.entry.embed_lock.lock() {
+            slot.generation = slot.generation.wrapping_add(1);
+            let next_gen = slot.generation;
+            slot.last_outcome = Some((next_gen, outcome));
+            slot.in_flight = false;
+            slot.in_flight_key = None;
+            self.entry.embed_cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for EmbedInFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            if let Ok(mut slot) = self.entry.embed_lock.lock() {
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.in_flight = false;
+                slot.in_flight_key = None;
+                self.entry.embed_cvar.notify_all();
+            }
+        }
     }
 }
 
@@ -264,7 +605,7 @@ impl<T> BackendOutput<T> {
 
 /// Structured errors returned by [`ToolBackend`] implementations, mapped onto
 /// protocol v1 tri-state envelopes and stable AIRA codes.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum BackendError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
@@ -847,23 +1188,48 @@ impl VectorIndex for SqliteVectorIndexAdapter {
                 top_k.saturating_mul(2).max(top_k),
             )
             .unwrap_or_default();
+        let wt_root = Path::new(&self.scope.worktree_dir);
+        let mut doc_cache: HashMap<String, Vec<intel_proto::DocSection>> = HashMap::new();
+        let mut sym_cache: HashMap<String, Vec<intel_proto::SymbolRecord>> = HashMap::new();
+
         matches
             .into_iter()
             .filter_map(|m| {
-                let path = m.path?;
+                let path = intel_proto::normalize_rel_path(m.path.as_deref()?);
+                if path.is_empty() {
+                    return None;
+                }
                 if let Some(g) = scope_glob {
                     if !intel_verify::glob_matches(g, &path) {
                         return None;
                     }
                 }
+                // Filter out paths deleted or escaping outside the caller's live worktree.
+                if !intel_verify::resolve_worktree_path(wt_root, &path)
+                    .is_some_and(|full| full.is_file())
+                {
+                    return None;
+                }
+
+                // Resolve live overlay-aware line range, canonical RRF key, and snippet
+                // (note: if `EmbeddingMatch` gains `start_line`/`end_line`/`snippet` fields
+                // in `intel-store`, they can short-circuit here before consulting `IndexStore`).
+                let (id, start_line, end_line, preview) = self.enrich_vector_hit_metadata(
+                    &m.key,
+                    &m.kind,
+                    &path,
+                    &mut doc_cache,
+                    &mut sym_cache,
+                );
+
                 Some(ScoredVectorHit {
                     item: VectorItem {
-                        id: m.key,
+                        id,
                         path,
-                        start_line: 1,
-                        end_line: 1,
+                        start_line,
+                        end_line,
                         kind: m.kind,
-                        preview: String::new(),
+                        preview,
                     },
                     score: m.score,
                 })
@@ -874,6 +1240,93 @@ impl VectorIndex for SqliteVectorIndexAdapter {
 
     fn len(&self) -> usize {
         self.store.count_embeddings(&self.scope).unwrap_or(0)
+    }
+}
+
+impl SqliteVectorIndexAdapter {
+    fn enrich_vector_hit_metadata(
+        &self,
+        raw_key: &str,
+        kind: &str,
+        path: &str,
+        doc_cache: &mut HashMap<String, Vec<intel_proto::DocSection>>,
+        sym_cache: &mut HashMap<String, Vec<intel_proto::SymbolRecord>>,
+    ) -> (String, u32, u32, String) {
+        if kind == "doc" || raw_key.starts_with("doc:") {
+            let sections = doc_cache.entry(path.to_string()).or_insert_with(|| {
+                self.store
+                    .doc_sections(&self.scope, path)
+                    .unwrap_or_default()
+            });
+            let matched = sections
+                .iter()
+                .find(|sec| {
+                    raw_key == format!("doc:{}:{}:{}", sec.path, sec.start_line, sec.slug)
+                        || raw_key == format!("doc:{}:{}", sec.path, sec.slug)
+                        || (!sec.slug.is_empty() && raw_key.ends_with(&format!(":{}", sec.slug)))
+                })
+                .or_else(|| (sections.len() == 1).then(|| &sections[0]));
+            if let Some(sec) = matched {
+                let start = sec.start_line.max(1);
+                let end = sec.end_line.max(start);
+                let canonical_id = format!("doc:{}:{}:{}", sec.path, start, sec.slug);
+                return (canonical_id, start, end, sec.heading.clone());
+            }
+        } else if kind == "ledger" || raw_key.starts_with("ledger:") {
+            let lid = raw_key.strip_prefix("ledger:").unwrap_or(raw_key);
+            if let Ok(Some(entry)) = self.store.ledger_entry(&self.scope, lid) {
+                let end = self
+                    .store
+                    .read_worktree_lines(&self.scope, path, 1, 60)
+                    .ok()
+                    .map(|sl| sl.end_line.max(1))
+                    .unwrap_or(1);
+                let preview = match entry
+                    .body_excerpt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(excerpt) => format!("{}: {excerpt}", entry.title),
+                    None => entry.title,
+                };
+                return (format!("ledger:{}", entry.id), 1, end, preview);
+            }
+        } else if kind == "symbol" || raw_key.starts_with("sym:") {
+            let syms = sym_cache.entry(path.to_string()).or_insert_with(|| {
+                self.store
+                    .symbols_in_file(&self.scope, path)
+                    .unwrap_or_default()
+            });
+            let matched = syms.iter().find(|sym| {
+                raw_key == format!("sym:{}", sym.id)
+                    || raw_key == format!("sym:{}:{}:{}", sym.file, sym.start_line, sym.id)
+                    || raw_key.ends_with(&format!(":{}", sym.name))
+            });
+            if let Some(sym) = matched {
+                let start = sym.start_line.max(1);
+                let end = sym.end_line.max(start);
+                let preview = sym
+                    .signature
+                    .clone()
+                    .unwrap_or_else(|| sym.qualified_name.clone());
+                let canonical_id = format!("sym:{}:{}:{}", sym.file, start, sym.id);
+                return (canonical_id, start, end, preview);
+            }
+        }
+
+        if let Ok(slice) = self.store.read_worktree_lines(&self.scope, path, 1, 20) {
+            let end = slice.end_line.max(1);
+            let first_line = slice
+                .content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            return (raw_key.to_string(), 1, end, first_line);
+        }
+        (raw_key.to_string(), 1, 1, String::new())
     }
 }
 
@@ -1052,20 +1505,60 @@ impl LiveBackend {
         &self.auto_sync
     }
 
+    fn stamp_index_state(&self, scope: &WorktreeScope, mut state: IndexState) -> IndexState {
+        if self.auto_sync.is_in_flight(&scope.repo_common_dir) {
+            state.syncing = true;
+        }
+        state
+    }
+
+    fn default_branch_sync_scope(scope: &WorktreeScope, default_sha: &str) -> WorktreeScope {
+        let common_path = Path::new(&scope.repo_common_dir);
+        if common_path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            if let Some(main_root) = common_path.parent().filter(|p| p.is_dir()) {
+                if git::head_sha(main_root).ok().as_deref() == Some(default_sha) {
+                    return WorktreeScope::new(
+                        scope.repo_common_dir.clone(),
+                        main_root.display().to_string(),
+                    );
+                }
+            }
+        }
+        scope.clone()
+    }
+
     fn maybe_trigger_auto_sync(&self, scope: &WorktreeScope, index_state: &IndexState) {
         if !self.enable_auto_sync {
             return;
         }
         let store = Arc::clone(&self.store);
         let scope_owned = scope.clone();
-        let wt_dir = PathBuf::from(&scope.worktree_dir);
-        self.auto_sync.maybe_spawn(
+        let common_path = PathBuf::from(&scope.repo_common_dir);
+        let resolved_default = Arc::new(Mutex::new(None::<String>));
+        let resolved_for_lookup = Arc::clone(&resolved_default);
+
+        self.auto_sync.maybe_spawn_with_result(
             &scope.repo_common_dir,
             index_state,
-            || git::head_sha(&wt_dir).ok(),
+            move || {
+                let sha = resolve_default_branch_sha(&common_path);
+                if let Ok(mut slot) = resolved_for_lookup.lock() {
+                    *slot = sha.clone();
+                }
+                sha
+            },
             AutoSyncController::is_enabled(),
             move || {
-                let _ = store.sync_with_report_shared(&scope_owned, false);
+                let target_scope = resolved_default
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|sha| Self::default_branch_sync_scope(&scope_owned, &sha))
+                    .unwrap_or_else(|| scope_owned.clone());
+                let res = store
+                    .sync_with_report_shared(&target_scope, false)
+                    .map_err(|e| map_store_error(store.as_ref(), &target_scope, e));
+                Some(res)
             },
         );
     }
@@ -1152,10 +1645,12 @@ impl LiveBackend {
     }
 
     fn require_ready_index(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
-        let state = self
-            .store
-            .index_state(scope)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+        let state = self.stamp_index_state(
+            scope,
+            self.store
+                .index_state(scope)
+                .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?,
+        );
         match state.status {
             IndexStatus::Ready if state.complete => Ok(state),
             IndexStatus::Building => Err(BackendError::IndexBuilding(
@@ -1174,9 +1669,11 @@ impl LiveBackend {
     }
 
     fn current_index_state(&self, scope: &WorktreeScope) -> IndexState {
-        self.store
+        let state = self
+            .store
             .index_state(scope)
-            .unwrap_or_else(|_| IndexState::missing())
+            .unwrap_or_else(|_| IndexState::missing());
+        self.stamp_index_state(scope, state)
     }
 }
 
@@ -1187,9 +1684,11 @@ impl ToolBackend for LiveBackend {
 
     fn index_state(&self, scope: &WorktreeScope) -> Result<IndexState, BackendError> {
         let _ = self.load_worktree_config(scope);
-        self.store
+        let state = self
+            .store
             .index_state(scope)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))
+            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+        Ok(self.stamp_index_state(scope, state))
     }
 
     fn sync(
@@ -1198,11 +1697,18 @@ impl ToolBackend for LiveBackend {
         params: &SyncParams,
     ) -> Result<BackendOutput<SyncData>, BackendError> {
         let _ = self.load_worktree_config(scope)?;
-        let (state, report) = self
-            .store
-            .sync_with_report_shared(scope, params.force)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
-        Ok(BackendOutput::ok(report, state, false))
+        let (state, report) =
+            self.auto_sync
+                .run_or_join_sync(&scope.repo_common_dir, params.force, || {
+                    self.store
+                        .sync_with_report_shared(scope, params.force)
+                        .map_err(|e| map_store_error(self.store.as_ref(), scope, e))
+                })?;
+        Ok(BackendOutput::ok(
+            report,
+            self.stamp_index_state(scope, state),
+            false,
+        ))
     }
 
     fn index(
@@ -1211,26 +1717,35 @@ impl ToolBackend for LiveBackend {
         params: &IndexParams,
     ) -> Result<BackendOutput<IndexData>, BackendError> {
         let _ = self.load_worktree_config(scope)?;
-        let (state, report) = self
-            .store
-            .sync_with_report_shared(scope, params.force)
-            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
-        let scip_edges_ingested = if let Some(ref scip_path) = params.scip_path {
-            self.store
-                .ingest_scip_file_shared(scope, Path::new(scip_path))
-                .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?
-        } else {
-            0
-        };
-        let data = IndexData {
-            base_sha: report.base_sha.or_else(|| state.base_sha.clone()),
-            files_indexed: report.files_indexed,
-            files_skipped: report.files_skipped,
-            symbols_indexed: report.symbols_indexed,
-            edges_indexed: report.edges_indexed,
-            scip_edges_ingested,
-        };
-        Ok(BackendOutput::ok(data, state, false))
+        let (state, data) =
+            self.auto_sync
+                .run_exclusive_sync_op(&scope.repo_common_dir, params.force, || {
+                    let (state, report) =
+                        self.store
+                            .sync_with_report_shared(scope, params.force)
+                            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?;
+                    let scip_edges_ingested = if let Some(ref scip_path) = params.scip_path {
+                        self.store
+                            .ingest_scip_file_shared(scope, Path::new(scip_path))
+                            .map_err(|e| map_store_error(self.store.as_ref(), scope, e))?
+                    } else {
+                        0
+                    };
+                    let data = IndexData {
+                        base_sha: report.base_sha.or_else(|| state.base_sha.clone()),
+                        files_indexed: report.files_indexed,
+                        files_skipped: report.files_skipped,
+                        symbols_indexed: report.symbols_indexed,
+                        edges_indexed: report.edges_indexed,
+                        scip_edges_ingested,
+                    };
+                    Ok((state, data))
+                })?;
+        Ok(BackendOutput::ok(
+            data,
+            self.stamp_index_state(scope, state),
+            false,
+        ))
     }
 
     fn inspect(
@@ -1249,11 +1764,8 @@ impl ToolBackend for LiveBackend {
             .inspect_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
-        Ok(BackendOutput::ok(
-            outcome.data,
-            outcome.index_state,
-            outcome.truncated,
-        ))
+        let state = self.stamp_index_state(scope, outcome.index_state);
+        Ok(BackendOutput::ok(outcome.data, state, outcome.truncated))
     }
 
     fn docs(
@@ -1272,11 +1784,8 @@ impl ToolBackend for LiveBackend {
             .docs_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
-        Ok(BackendOutput::ok(
-            outcome.data,
-            outcome.index_state,
-            outcome.truncated,
-        ))
+        let state = self.stamp_index_state(scope, outcome.index_state);
+        Ok(BackendOutput::ok(outcome.data, state, outcome.truncated))
     }
 
     fn impact(
@@ -1295,11 +1804,8 @@ impl ToolBackend for LiveBackend {
             .impact_outcome(self.store.as_ref(), scope, &effective)
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
-        Ok(BackendOutput::ok(
-            outcome.data,
-            outcome.index_state,
-            outcome.truncated,
-        ))
+        let state = self.stamp_index_state(scope, outcome.index_state);
+        Ok(BackendOutput::ok(outcome.data, state, outcome.truncated))
     }
 
     fn diagnose(
@@ -1316,8 +1822,9 @@ impl ToolBackend for LiveBackend {
         }
         let resp = handle_diagnose(self.store.as_ref(), scope, &config, effective)
             .map_err(|e| map_log_error(self.store.as_ref(), scope, e))?;
-        let state = self.current_index_state(scope);
-        self.maybe_trigger_auto_sync(scope, &state);
+        let raw_state = self.current_index_state(scope);
+        self.maybe_trigger_auto_sync(scope, &raw_state);
+        let state = self.stamp_index_state(scope, raw_state);
         Ok(BackendOutput::ok(resp.result, state, resp.truncated))
     }
 
@@ -1347,7 +1854,7 @@ impl ToolBackend for LiveBackend {
         // Check in-memory and SQLite persisted verified caches before calling GPU/retrieval.
         if let Some(cached) = self.verified_cache.get(scope, &cache_key) {
             if cached.budget_tokens_used <= max_tokens {
-                return map_scout_brief(cached, state);
+                return map_scout_brief(cached, self.stamp_index_state(scope, state));
             }
         }
         if let Some(cached) = self.lookup_sqlite_verified_cache(scope, &cache_key, max_tokens) {
@@ -1359,7 +1866,7 @@ impl ToolBackend for LiveBackend {
                 cached.clone(),
                 max_tokens,
             );
-            return map_scout_brief(cached, state);
+            return map_scout_brief(cached, self.stamp_index_state(scope, state));
         }
 
         let verifier = MechanicalVerifier::new(config.clone());
@@ -1384,7 +1891,7 @@ impl ToolBackend for LiveBackend {
             .map_err(|e| map_scout_error(self.store.as_ref(), scope, e))?;
         self.persist_verified_brief(scope, &cache_key, &brief);
         self.maybe_trigger_auto_sync(scope, &state);
-        map_scout_brief(brief, state)
+        map_scout_brief(brief, self.stamp_index_state(scope, state))
     }
 
     fn embed(
@@ -1392,17 +1899,26 @@ impl ToolBackend for LiveBackend {
         scope: &WorktreeScope,
         params: &EmbedParams,
     ) -> Result<BackendOutput<EmbedResult>, BackendError> {
-        let _overlay_guard = self.store.begin_rpc_overlay_scope();
-        let state = self.require_ready_index(scope)?;
-        let config = self.load_worktree_config(scope)?;
-        let result = run_embed(
-            self.embed_source.as_ref(),
-            scope,
-            &config,
-            params,
-            state.clone(),
-        )?;
-        Ok(BackendOutput::ok(result, state, false))
+        let (state, result) =
+            self.auto_sync
+                .run_or_join_embed(&scope.repo_common_dir, params, || {
+                    let _overlay_guard = self.store.begin_rpc_overlay_scope();
+                    let state = self.require_ready_index(scope)?;
+                    let config = self.load_worktree_config(scope)?;
+                    let result = run_embed(
+                        self.embed_source.as_ref(),
+                        scope,
+                        &config,
+                        params,
+                        state.clone(),
+                    )?;
+                    Ok((state, result))
+                })?;
+        Ok(BackendOutput::ok(
+            result,
+            self.stamp_index_state(scope, state),
+            false,
+        ))
     }
 
     fn eval(
@@ -1668,20 +2184,35 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn auto_sync_debounce_and_in_flight_prevent_duplicate_concurrent_syncs() {
+    fn auto_sync_ignores_heavy_overlay_and_only_triggers_on_default_branch_drift() {
         let ctrl = AutoSyncController::new(Duration::from_secs(120));
-        let state = IndexState::ready("sha-base", AUTO_SYNC_OVERLAY_THRESHOLD);
+        let heavy_overlay_same_sha = IndexState::ready("sha-main-v1", 250);
+
+        // 0. Heavy overlay (250 files >= old 25 threshold) with unchanged default branch
+        //    ref MUST NOT spawn auto-sync!
+        let spawned_overlay = ctrl.maybe_spawn(
+            "/repo/.git",
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v1".to_string()),
+            true,
+            || panic!("must never sync when default branch ref did not move"),
+        );
+        assert!(
+            !spawned_overlay,
+            "heavy overlay alone must never trigger background auto-sync"
+        );
+        assert!(!ctrl.is_in_flight("/repo/.git"));
 
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let sync_calls = Arc::new(AtomicUsize::new(0));
 
-        // 1. First trigger spawns one background sync thread.
+        // 1. Default branch ref moved (`sha-main-v1` -> `sha-main-v2`) -> spawns 1 background sync.
         let calls_1 = Arc::clone(&sync_calls);
         let spawned_1 = ctrl.maybe_spawn(
             "/repo/.git",
-            &state,
-            || None,
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v2".to_string()),
             true,
             move || {
                 calls_1.fetch_add(1, Ordering::SeqCst);
@@ -1689,7 +2220,7 @@ mod tests {
                 let _ = release_rx.recv_timeout(Duration::from_secs(5));
             },
         );
-        assert!(spawned_1, "first eligible trigger should spawn sync");
+        assert!(spawned_1, "default branch ref drift should spawn sync");
         started_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("background sync started");
@@ -1699,8 +2230,8 @@ mod tests {
         let calls_2 = Arc::clone(&sync_calls);
         let spawned_2 = ctrl.maybe_spawn(
             "/repo/.git",
-            &state,
-            || None,
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v3".to_string()),
             true,
             move || {
                 calls_2.fetch_add(1, Ordering::SeqCst);
@@ -1724,8 +2255,8 @@ mod tests {
         let calls_3 = Arc::clone(&sync_calls);
         let spawned_3 = ctrl.maybe_spawn(
             "/repo/.git",
-            &state,
-            || None,
+            &heavy_overlay_same_sha,
+            || Some("sha-main-v3".to_string()),
             true,
             move || {
                 calls_3.fetch_add(1, Ordering::SeqCst);
@@ -1733,19 +2264,22 @@ mod tests {
         );
         assert!(!spawned_3, "debounce window must skip immediate re-trigger");
 
-        // 4. Separate repo with wt_head != base_sha triggers independently.
-        let low_overlay = IndexState::ready("sha-old", 1);
+        // 4. Separate repo with default branch drift triggers independently.
+        let other_state = IndexState::ready("sha-old", 1);
         let (done_tx, done_rx) = mpsc::channel();
         let spawned_other = ctrl.maybe_spawn(
             "/other/.git",
-            &low_overlay,
+            &other_state,
             || Some("sha-new".to_string()),
             true,
             move || {
                 let _ = done_tx.send(());
             },
         );
-        assert!(spawned_other, "head drift on new repo should trigger sync");
+        assert!(
+            spawned_other,
+            "default branch drift on new repo should trigger sync"
+        );
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("other repo sync ran");
@@ -1759,6 +2293,234 @@ mod tests {
             true,
             || {}
         ));
+    }
+
+    #[test]
+    fn live_backend_auto_sync_pins_to_default_branch_not_feature_worktree_and_marks_syncing() {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-autosync-pin-")
+            .tempdir()
+            .expect("tempdir");
+        let main_repo = tmp.path().join("main-repo");
+        let feat_wt = tmp.path().join("feat-wt");
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let git_in = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@aira.local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@aira.local")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_in(&main_repo, &["init", "-b", "main"]);
+        fs::write(
+            main_repo.join("app.py"),
+            "def hello() -> int:\n    return 1\n",
+        )
+        .unwrap();
+        git_in(&main_repo, &["add", "."]);
+        git_in(&main_repo, &["commit", "-m", "main v1"]);
+        let main_v1 = git_in(&main_repo, &["rev-parse", "HEAD"]);
+
+        // Create linked feature worktree with a diverging branch commit AND 30 untracked files!
+        git_in(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/diverged",
+                feat_wt.to_str().unwrap(),
+            ],
+        );
+        fs::write(
+            feat_wt.join("app.py"),
+            "def hello() -> int:\n    return 2\n",
+        )
+        .unwrap();
+        git_in(&feat_wt, &["add", "app.py"]);
+        git_in(&feat_wt, &["commit", "-m", "feat commit"]);
+        let feat_sha = git_in(&feat_wt, &["rev-parse", "HEAD"]);
+        assert_ne!(main_v1, feat_sha);
+        for i in 0..30 {
+            fs::write(
+                feat_wt.join(format!("dirty_{i}.py")),
+                format!("X_{i} = {i}\n"),
+            )
+            .unwrap();
+        }
+
+        let common_dir = fs::canonicalize(main_repo.join(".git")).unwrap();
+        let main_canon = fs::canonicalize(&main_repo).unwrap();
+        let feat_canon = fs::canonicalize(&feat_wt).unwrap();
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(main_v1.as_str())
+        );
+
+        let main_scope = WorktreeScope::new(
+            common_dir.display().to_string(),
+            main_canon.display().to_string(),
+        );
+        let feat_scope = WorktreeScope::new(
+            common_dir.display().to_string(),
+            feat_canon.display().to_string(),
+        );
+
+        let mut backend = LiveBackend::with_cache_dir(&cache_dir).with_auto_sync(true);
+        backend.auto_sync = Arc::new(AutoSyncController::new(Duration::ZERO));
+
+        // Initial sync on main -> base_sha == main_v1.
+        let init_sync = backend
+            .sync(&main_scope, &SyncParams { force: false })
+            .expect("initial sync");
+        assert_eq!(
+            init_sync.index_state.base_sha.as_deref(),
+            Some(main_v1.as_str())
+        );
+
+        // 1. Inspect from feature worktree (`HEAD = feat_sha != main_v1`, `overlay_files >= 30`)
+        //    MUST NOT trigger auto-sync because `refs/heads/main` is still `main_v1`!
+        let insp_feat = backend
+            .inspect(
+                &feat_scope,
+                &InspectParams {
+                    target: "app.py".to_string(),
+                    targets: Vec::new(),
+                    operation: intel_proto::InspectOperation::Outline,
+                    names: None,
+                    include_slices: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+                None,
+            )
+            .expect("inspect feat");
+        assert!(insp_feat.index_state.overlay_files >= 30);
+        assert!(!insp_feat.index_state.syncing);
+        assert!(!backend
+            .auto_sync_controller()
+            .is_in_flight(&feat_scope.repo_common_dir));
+        assert_eq!(
+            backend
+                .index_state(&main_scope)
+                .unwrap()
+                .base_sha
+                .as_deref(),
+            Some(main_v1.as_str())
+        );
+
+        // 2. Advance `refs/heads/main` in `main_repo` (including packed-refs coverage!)
+        //    and query again from `feat_wt` -> triggers auto-sync to `main_v2` (NOT `feat_sha`)!
+        fs::write(
+            main_repo.join("new_on_main.py"),
+            "def added() -> int:\n    return 3\n",
+        )
+        .unwrap();
+        git_in(&main_repo, &["add", "new_on_main.py"]);
+        git_in(&main_repo, &["commit", "-m", "main v2"]);
+        let main_v2 = git_in(&main_repo, &["rev-parse", "HEAD"]);
+        git_in(&main_repo, &["pack-refs", "--all"]);
+        assert_eq!(
+            resolve_default_branch_sha(&common_dir).as_deref(),
+            Some(main_v2.as_str())
+        );
+
+        let _ = backend
+            .inspect(
+                &feat_scope,
+                &InspectParams {
+                    target: "app.py".to_string(),
+                    targets: Vec::new(),
+                    operation: intel_proto::InspectOperation::Outline,
+                    names: None,
+                    include_slices: None,
+                    budget_tokens: None,
+                    scope_dir: None,
+                },
+                None,
+            )
+            .expect("inspect feat after main moved");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend
+            .auto_sync_controller()
+            .is_in_flight(&feat_scope.repo_common_dir)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Wait briefly for background thread completion if it just spawned.
+        let mut updated_base = backend.index_state(&main_scope).unwrap().base_sha;
+        while updated_base.as_deref() != Some(main_v2.as_str()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            updated_base = backend.index_state(&main_scope).unwrap().base_sha;
+        }
+        assert_eq!(
+            updated_base.as_deref(),
+            Some(main_v2.as_str()),
+            "shared base index must advance to refs/heads/main, never feature HEAD"
+        );
+    }
+
+    #[test]
+    fn single_flight_sync_and_embed_join_per_common_dir() {
+        let ctrl = AutoSyncController::new(Duration::from_secs(60));
+        let active_syncs = Arc::new(AtomicUsize::new(0));
+        let max_active_syncs = Arc::new(AtomicUsize::new(0));
+        let total_sync_runs = Arc::new(AtomicUsize::new(0));
+
+        let ctrl_arc = Arc::new(ctrl);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&ctrl_arc);
+            let act = Arc::clone(&active_syncs);
+            let max_act = Arc::clone(&max_active_syncs);
+            let runs = Arc::clone(&total_sync_runs);
+            handles.push(thread::spawn(move || {
+                c.run_or_join_sync("/same/.git", false, || {
+                    let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_act.fetch_max(cur, Ordering::SeqCst);
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(80));
+                    act.fetch_sub(1, Ordering::SeqCst);
+                    Ok((
+                        IndexState::ready("joined-sha", 0),
+                        SyncData {
+                            base_sha: Some("joined-sha".to_string()),
+                            files_indexed: 7,
+                            ..SyncData::default()
+                        },
+                    ))
+                })
+            }));
+        }
+        for h in handles {
+            let (st, data) = h.join().unwrap().expect("joined sync ok");
+            assert_eq!(st.base_sha.as_deref(), Some("joined-sha"));
+            assert_eq!(data.files_indexed, 7);
+        }
+        assert_eq!(max_active_syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            total_sync_runs.load(Ordering::SeqCst),
+            1,
+            "concurrent force=false syncs on same common_dir must coalesce into 1 run"
+        );
     }
 
     #[test]

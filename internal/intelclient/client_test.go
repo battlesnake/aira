@@ -372,3 +372,210 @@ func TestClientV2WireParamsAndTools(t *testing.T) {
 		t.Fatalf("doctor wire = %s %s", got[4].Tool, string(got[4].Params))
 	}
 }
+
+func TestCanonicalizePathTildeRelativeBaseDirSymlinksAndErrors(t *testing.T) {
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeHome := filepath.Join(tmpResolved, "home-user")
+	baseDir := filepath.Join(tmpResolved, "workspace", "sub")
+	if err := os.MkdirAll(filepath.Join(fakeHome, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	// 1. Empty / whitespace path fails closed with E_ARGUMENT_INVALID.
+	if _, err := CanonicalizePath("   ", baseDir); err == nil || !strings.Contains(err.Error(), CodeIntelArgumentInvalid) {
+		t.Fatalf("expected E_ARGUMENT_INVALID on blank path, got %v", err)
+	}
+
+	// 2. `~` and `~/...` expand against HOME regardless of baseDir.
+	gotHome, err := CanonicalizePath("~", baseDir)
+	if err != nil || gotHome != fakeHome {
+		t.Fatalf("CanonicalizePath(~) = %q, %v; want %q", gotHome, err, fakeHome)
+	}
+	gotTildeFile, err := CanonicalizePath("~/logs/../logs/run.log", baseDir)
+	if err != nil || gotTildeFile != filepath.Join(fakeHome, "logs", "run.log") {
+		t.Fatalf("CanonicalizePath(~/...) = %q, %v", gotTildeFile, err)
+	}
+
+	// 3. Relative path resolves against explicit baseDir (`scope_dir` / caller cwd) and cleans `..`.
+	gotRel, err := CanonicalizePath("../docs/GUIDE.md", baseDir)
+	wantRel := filepath.Join(tmpResolved, "workspace", "docs", "GUIDE.md")
+	if err != nil || gotRel != wantRel {
+		t.Fatalf("CanonicalizePath(relative, baseDir) = %q, %v; want %q", gotRel, err, wantRel)
+	}
+
+	// 4. Relative path with empty baseDir resolves against caller cwd.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwdResolved, _ := filepath.EvalSymlinks(cwd)
+	gotCwdRel, err := CanonicalizePath("client.go", "")
+	if err != nil || gotCwdRel != filepath.Join(cwdResolved, "client.go") {
+		t.Fatalf("CanonicalizePath(relative, empty) = %q, %v; want %q", gotCwdRel, err, filepath.Join(cwdResolved, "client.go"))
+	}
+
+	// 5. Symlinked ancestor directory resolves to physical path even when leaf file doesn't exist yet.
+	symLinkDir := filepath.Join(tmpResolved, "sym-workspace")
+	if err := os.Symlink(filepath.Join(tmpResolved, "workspace"), symLinkDir); err != nil {
+		t.Fatal(err)
+	}
+	gotSymLeaf, err := CanonicalizePath("nonexistent/future.go", filepath.Join(symLinkDir, "sub"))
+	wantSymLeaf := filepath.Join(baseDir, "nonexistent", "future.go")
+	if err != nil || gotSymLeaf != wantSymLeaf {
+		t.Fatalf("CanonicalizePath(symlinked base) = %q, %v; want %q", gotSymLeaf, err, wantSymLeaf)
+	}
+}
+
+func TestClientCanonicalizesWirePathsFromSubdirectoryAndTildeWithoutCorruptingSymbols(t *testing.T) {
+	tmp := t.TempDir()
+	tmpResolved, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeHome := filepath.Join(tmpResolved, "home")
+	repoRoot := filepath.Join(fakeHome, "repo")
+	subDir := filepath.Join(repoRoot, "cmd", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoRoot, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoRoot}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	localFile := filepath.Join(subDir, "handler.go")
+	if err := os.WriteFile(localFile, []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "init")
+
+	// ResolveRepoScope with `~/repo` expands tilde cleanly.
+	tildeScope, err := ResolveRepoScope(context.Background(), "~/repo", "")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope(~/repo): %v", err)
+	}
+	if tildeScope.WorktreeDir != repoRoot {
+		t.Fatalf("WorktreeDir = %q, want %q", tildeScope.WorktreeDir, repoRoot)
+	}
+
+	sock := shortSocketPath(t)
+	var mu sync.Mutex
+	var got []Request
+	startFakeIntelServer(t, sock, func(req Request) Response {
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		return Response{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, OK: true, Status: StatusOK}
+	})
+	client := &Client{SocketPath: sock, Timeout: DefaultTimeout}
+
+	// Simulate CLI caller standing inside subdirectory `repo/cmd/sub` (no explicit scopeDir).
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(subDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	subScope, err := ResolveRepoScope(context.Background(), "", "handler.go")
+	if err != nil {
+		t.Fatalf("ResolveRepoScope from subdir: %v", err)
+	}
+	if subScope.WorktreeDir != repoRoot {
+		t.Fatalf("subScope.WorktreeDir = %q, want %q", subScope.WorktreeDir, repoRoot)
+	}
+
+	// 1. Inspect local filename in subdir -> canonicalized to `/.../repo/cmd/sub/handler.go`!
+	_ = client.Inspect(context.Background(), subScope, InspectParams{Target: "handler.go", Operation: "outline"})
+	// 2. Inspect bare symbol name & natural-language query -> preserved verbatim (NOT turned into paths)!
+	_ = client.Inspect(context.Background(), subScope, InspectParams{
+		Target:    "webhook signature",
+		Targets:   []string{"compute_score", "intel_server::IntelServer", "./handler.go::Serve"},
+		Operation: "target",
+	})
+	// 3. Docs, Impact, Diagnose (`~/...`), and Sync (`--scip ./index.scip`) all send canonical absolute paths!
+	_ = client.Docs(context.Background(), subScope, DocsParams{Operation: "toc", Path: "../../docs/GUIDE.md"})
+	_ = client.Impact(context.Background(), subScope, ImpactParams{Operation: "query_structured", Path: "../affected.toml", Selector: "suites"})
+	_ = client.Diagnose(context.Background(), tildeScope, DiagnoseParams{LogPath: "~/tmp/pytest.log"})
+	_ = client.Sync(context.Background(), subScope, SyncParams{SCIPPath: "./index.scip"})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 6 {
+		t.Fatalf("got %d requests, want 6", len(got))
+	}
+
+	var p0, p1 InspectParams
+	_ = json.Unmarshal(got[0].Params, &p0)
+	if p0.Target != localFile {
+		t.Fatalf("subdir inspect target = %q, want %q", p0.Target, localFile)
+	}
+	_ = json.Unmarshal(got[1].Params, &p1)
+	if p1.Target != "webhook signature" ||
+		p1.Targets[0] != "compute_score" ||
+		p1.Targets[1] != "intel_server::IntelServer" ||
+		p1.Targets[2] != localFile+"::Serve" {
+		t.Fatalf("symbol preservation / file::sym mismatch: %+v", p1)
+	}
+
+	var dp DocsParams
+	_ = json.Unmarshal(got[2].Params, &dp)
+	if dp.Path != filepath.Join(repoRoot, "docs", "GUIDE.md") {
+		t.Fatalf("docs path = %q, want %q", dp.Path, filepath.Join(repoRoot, "docs", "GUIDE.md"))
+	}
+
+	var imp ImpactParams
+	_ = json.Unmarshal(got[3].Params, &imp)
+	if imp.Path != filepath.Join(repoRoot, "cmd", "affected.toml") {
+		t.Fatalf("impact path = %q, want %q", imp.Path, filepath.Join(repoRoot, "cmd", "affected.toml"))
+	}
+
+	var diag DiagnoseParams
+	_ = json.Unmarshal(got[4].Params, &diag)
+	if diag.LogPath != filepath.Join(fakeHome, "tmp", "pytest.log") {
+		t.Fatalf("diagnose log_path = %q, want %q", diag.LogPath, filepath.Join(fakeHome, "tmp", "pytest.log"))
+	}
+
+	var sp SyncParams
+	_ = json.Unmarshal(got[5].Params, &sp)
+	if got[5].Tool != ToolIndex || sp.SCIPPath != filepath.Join(subDir, "index.scip") {
+		t.Fatalf("sync scip_path = (%s, %q), want (%s, %q)", got[5].Tool, sp.SCIPPath, ToolIndex, filepath.Join(subDir, "index.scip"))
+	}
+
+	// Verify long-job timeout selection: 15s for fast reads, 5m for sync/index/embed, custom small timeout respected.
+	defaultClient := NewClient()
+	if got := defaultClient.timeoutForTool(ToolInspect); got != DefaultTimeout {
+		t.Fatalf("inspect timeout = %v, want %v", got, DefaultTimeout)
+	}
+	for _, longTool := range []string{ToolSync, ToolIndex, ToolEmbed} {
+		if got := defaultClient.timeoutForTool(longTool); got != DefaultLongJobTimeout {
+			t.Fatalf("%s timeout = %v, want %v", longTool, got, DefaultLongJobTimeout)
+		}
+		if got := client.timeoutForTool(longTool); got != DefaultLongJobTimeout {
+			t.Fatalf("15s-client %s timeout = %v, want %v", longTool, got, DefaultLongJobTimeout)
+		}
+	}
+	shortClient := &Client{Timeout: 80 * time.Millisecond}
+	if got := shortClient.timeoutForTool(ToolSync); got != 80*time.Millisecond {
+		t.Fatalf("short test client sync timeout = %v, want 80ms", got)
+	}
+}

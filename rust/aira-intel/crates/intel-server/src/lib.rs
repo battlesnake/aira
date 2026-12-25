@@ -23,9 +23,9 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub use backend::{
-    exit_code_for_response, AutoSyncController, AutoSyncState, BackendError, BackendOutput,
-    EvalParams, LiveBackend, ToolBackend, WarmCacheParams, WorkspaceBackend,
-    AUTO_SYNC_DEBOUNCE_SECS, AUTO_SYNC_OVERLAY_THRESHOLD, ENV_AIRA_INTEL_AUTO_SYNC,
+    exit_code_for_response, resolve_default_branch_sha, AutoSyncController, AutoSyncState,
+    BackendError, BackendOutput, EvalParams, LiveBackend, ToolBackend, WarmCacheParams,
+    WorkspaceBackend, AUTO_SYNC_DEBOUNCE_SECS, ENV_AIRA_INTEL_AUTO_SYNC,
 };
 pub use client::{ClientError, UnixRpcClient};
 pub use doctor::{
@@ -38,14 +38,17 @@ pub use embed::{
 };
 pub use intel_store::WorktreeScope;
 pub use metrics::{
-    append_metrics_record, build_metrics_record, resolve_metrics_path, summarize_metrics,
-    MetricsRecord, DEFAULT_METRICS_SINCE_HOURS, ENV_AIRA_INTEL_METRICS_PATH,
-    MAX_METRICS_FILE_BYTES,
+    append_metrics_record, build_metrics_record, is_metrics_disabled, is_metrics_disabled_for_env,
+    is_test_harness_binary, resolve_metrics_path, resolve_metrics_path_with_gate,
+    summarize_metrics, MetricsRecord, DEFAULT_METRICS_SINCE_HOURS, ENV_AIRA_INTEL_METRICS_DISABLE,
+    ENV_AIRA_INTEL_METRICS_PATH, MAX_METRICS_FILE_BYTES,
 };
 pub use pool::{default_fast_workers, default_fast_workers_for, PoolError, WorkerPool};
 pub use socket::{bind_unix_socket, install_signal_handlers, ServerHandle, SocketGuard};
 
 pub const DEFAULT_FAST_WORKERS: usize = 4;
+pub const DEFAULT_SYNC_WORKERS: usize = 4;
+pub const DEFAULT_EMBED_WORKERS: usize = 2;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Error)]
@@ -96,13 +99,16 @@ impl Default for ServerConfig {
     }
 }
 
-/// Concurrent NDJSON-RPC v1 server with isolated fast-path and GPU-scout pools.
+/// Concurrent NDJSON-RPC v1 server with isolated fast-path, GPU-scout, and
+/// background `sync` / `embed` worker pools.
 pub struct IntelServer {
     config: ServerConfig,
     started_at: Instant,
     backend: Arc<dyn ToolBackend>,
     fast_pool: WorkerPool,
     scout_pool: WorkerPool,
+    sync_pool: WorkerPool,
+    embed_pool: WorkerPool,
 }
 
 impl std::fmt::Debug for IntelServer {
@@ -111,6 +117,8 @@ impl std::fmt::Debug for IntelServer {
             .field("config", &self.config)
             .field("fast_pool", &self.fast_pool)
             .field("scout_pool", &self.scout_pool)
+            .field("sync_pool", &self.sync_pool)
+            .field("embed_pool", &self.embed_pool)
             .finish()
     }
 }
@@ -128,12 +136,16 @@ impl IntelServer {
     pub fn new(config: ServerConfig, backend: Arc<dyn ToolBackend>) -> Self {
         let fast_pool = WorkerPool::new("fast", config.fast_workers.max(2));
         let scout_pool = WorkerPool::new("scout", config.gpu_slots.max(1));
+        let sync_pool = WorkerPool::new("sync", DEFAULT_SYNC_WORKERS);
+        let embed_pool = WorkerPool::new("embed", DEFAULT_EMBED_WORKERS);
         Self {
             config,
             started_at: Instant::now(),
             backend,
             fast_pool,
             scout_pool,
+            sync_pool,
+            embed_pool,
         }
     }
 
@@ -152,6 +164,8 @@ impl IntelServer {
     pub fn shutdown_pools(&self) {
         self.fast_pool.shutdown();
         self.scout_pool.shutdown();
+        self.sync_pool.shutdown();
+        self.embed_pool.shutdown();
     }
 
     /// Runs the Unix socket daemon in the current thread until `SIGINT` or `SIGTERM`.
@@ -194,9 +208,13 @@ impl IntelServer {
 
     /// Pool-isolated dispatch used by the Unix socket daemon:
     /// - `Ping` / `Health`: immediate inline execution (never queued).
-    /// - Deterministic tools (`AiraInspect`, `AiraDocs`, `AiraImpact`, `AiraDiagnose`,
-    ///   `Sync`, `Index`, `Metrics`, `Doctor`): executed on `fast_pool`.
-    /// - GPU `AiraScout` / `Embed`: executed on `scout_pool` (`AiraScout` bounded by `scout_timeout_ms`).
+    /// - Fast deterministic read tools (`AiraInspect`, `AiraDocs`, `AiraImpact`,
+    ///   `AiraDiagnose`, `Metrics`, `Doctor`): executed on `fast_pool`.
+    /// - Long background index writes (`Sync`, `Index`): executed on `sync_pool`
+    ///   (never occupying `fast_pool`).
+    /// - Long embedding runs (`Embed`): executed on `embed_pool` (never occupying
+    ///   `fast_pool` or `scout_pool`).
+    /// - GPU `AiraScout`: executed on `scout_pool` bounded by `scout_timeout_ms`.
     pub fn dispatch_routed(&self, req: &RpcRequest) -> RpcResponse {
         let start = Instant::now();
         let resp = if let Some(err_resp) = self.validate_envelope(req, start) {
@@ -207,9 +225,15 @@ impl IntelServer {
                 ToolName::Health => self.handle_health(req, start),
                 ToolName::Metrics => {
                     let metrics_path = self.effective_metrics_path();
+                    let suppressed = self.is_metrics_suppressed();
                     let req_owned = req.clone();
                     match self.fast_pool.execute(None, move || {
-                        Self::execute_metrics(metrics_path.as_deref(), &req_owned, start)
+                        Self::execute_metrics(
+                            metrics_path.as_deref(),
+                            suppressed,
+                            &req_owned,
+                            start,
+                        )
                     }) {
                         Ok(r) => r,
                         Err(e) => pool_error_response(&req.request_id, "metrics", e, start),
@@ -224,6 +248,18 @@ impl IntelServer {
                     }) {
                         Ok(r) => r,
                         Err(e) => pool_error_response(&req.request_id, "doctor", e, start),
+                    }
+                }
+                ToolName::Sync | ToolName::Index => {
+                    let backend = Arc::clone(&self.backend);
+                    let req_owned = req.clone();
+                    let label = req.tool.as_str();
+                    match self
+                        .sync_pool
+                        .execute(None, move || Self::execute_tool(backend, &req_owned, start))
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => pool_error_response(&req.request_id, label, e, start),
                     }
                 }
                 ToolName::AiraScout => {
@@ -241,7 +277,7 @@ impl IntelServer {
                     let backend = Arc::clone(&self.backend);
                     let req_owned = req.clone();
                     match self
-                        .scout_pool
+                        .embed_pool
                         .execute(None, move || Self::execute_tool(backend, &req_owned, start))
                     {
                         Ok(resp) => resp,
@@ -266,10 +302,18 @@ impl IntelServer {
     }
 
     fn effective_metrics_path(&self) -> Option<PathBuf> {
+        if metrics::is_metrics_disabled() {
+            return None;
+        }
         self.config
             .metrics_path
             .clone()
             .or_else(metrics::resolve_metrics_path)
+    }
+
+    fn is_metrics_suppressed(&self) -> bool {
+        metrics::is_metrics_disabled()
+            || (self.config.metrics_path.is_none() && metrics::is_test_harness_binary())
     }
 
     fn record_metrics(&self, req: &RpcRequest, resp: &RpcResponse) {
@@ -294,7 +338,8 @@ impl IntelServer {
 
     fn handle_metrics(&self, req: &RpcRequest, start: Instant) -> RpcResponse {
         let path = self.effective_metrics_path();
-        Self::execute_metrics(path.as_deref(), req, start)
+        let suppressed = self.is_metrics_suppressed();
+        Self::execute_metrics(path.as_deref(), suppressed, req, start)
     }
 
     fn handle_doctor(&self, req: &RpcRequest, start: Instant) -> RpcResponse {
@@ -304,6 +349,7 @@ impl IntelServer {
 
     fn execute_metrics(
         metrics_path: Option<&std::path::Path>,
+        suppressed: bool,
         req: &RpcRequest,
         start: Instant,
     ) -> RpcResponse {
@@ -312,6 +358,24 @@ impl IntelServer {
             Err(e) => return bad_params_response(&req.request_id, "metrics", e, start),
         };
         let Some(path) = metrics_path else {
+            if suppressed {
+                let empty = intel_proto::MetricsResult {
+                    since_hours: params
+                        .since_hours
+                        .unwrap_or(metrics::DEFAULT_METRICS_SINCE_HOURS),
+                    total_calls: 0,
+                    by_tool: Vec::new(),
+                    log_path: String::new(),
+                };
+                let data = serde_json::to_value(empty).expect("serialize empty MetricsResult");
+                return RpcResponse::ok(
+                    &req.request_id,
+                    IndexState::missing(),
+                    data,
+                    false,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
             return RpcResponse::unevaluated(
                 &req.request_id,
                 codes::U_INTEL_UNAVAILABLE,
@@ -441,6 +505,16 @@ impl IntelServer {
     }
 
     fn handle_health(&self, req: &RpcRequest, start: Instant) -> RpcResponse {
+        let index_state = if !req.repo_common_dir.trim().is_empty()
+            && !req.worktree_dir.trim().is_empty()
+        {
+            let scope = WorktreeScope::new(req.repo_common_dir.clone(), req.worktree_dir.clone());
+            self.backend
+                .index_state(&scope)
+                .unwrap_or_else(|_| IndexState::missing())
+        } else {
+            IndexState::missing()
+        };
         let data = serde_json::to_value(HealthData {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
@@ -453,7 +527,7 @@ impl IntelServer {
         .expect("serialize HealthData");
         RpcResponse::ok(
             &req.request_id,
-            IndexState::missing(),
+            index_state,
             data,
             false,
             start.elapsed().as_millis() as u64,
