@@ -206,6 +206,65 @@ func TestReDeclareWorkerAfterRestart(t *testing.T) {
 	}
 }
 
+// A worker-shaped key means "the daemon minted this, or a process in the parent job
+// re-declared it", so a plain admit cannot create one. If it could, its sender would be
+// the recorded holder of another job's worker, and its disconnect would kill that worker.
+//
+// verifies: AIRA-417
+func TestPlainAdmitCannotClaimAWorkerScope(t *testing.T) {
+	server, _, rec := holderTestServer()
+	server.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 0, 64 * gib, 0, true, "" }
+	worker := runner.MintWorkerScopeID(5, 111111, "")
+	name, _, _, _, _ := runner.ParseConfineScopeID(worker)
+	args := validAdmitArgs(gib, 1000)
+	args["scope_id"], args["name"], args["owner"] = worker, name, "session-x"
+
+	admitServer, admitClient := net.Pipe()
+	admitDone := make(chan struct{})
+	go func() {
+		defer close(admitDone)
+		defer admitServer.Close()
+		server.admitConnection(admitServer, args)
+	}()
+	var frame ResponseFrame
+	if err := readFrame(admitClient, &frame); err != nil {
+		t.Fatal(err)
+	}
+	if frame.OK || frame.Code != CodeProtocol {
+		t.Errorf("plain admit of a worker scope: ok=%v code=%q, want refused with %s", frame.OK, frame.Code, CodeProtocol)
+	}
+
+	conn, done := driveReDeclare(t, server, mustReDeclareFrame(t, reDeclareRecord{ScopeID: worker, RAMBytes: 1 << 30, CPUCores: 1}))
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err == nil {
+		t.Error("the plain admit's sender re-declared the worker as its holder")
+	}
+	_ = conn.Close()
+	waitClosed(t, done, "re-declare handler")
+	_ = admitClient.Close()
+	waitClosed(t, admitDone, "admit handler")
+	if rec.count() != 0 {
+		t.Errorf("a process outside the parent job had the worker's scope killed: %+v", rec.last())
+	}
+}
+
+// The production cgroup reader, with no seam: this process is not in the scope the frame
+// names, so the kernel's answer refuses it.
+//
+// verifies: AIRA-417
+func TestReDeclareWorkerDefaultCgroupReaderRefusesAnOutsider(t *testing.T) {
+	const supervisor = 111111
+	server, _, rec := holderTestServer()
+	server.peerInScope = nil
+	conn, done := driveReDeclare(t, server, mustReDeclareFrame(t, reDeclareRecord{
+		ScopeID: runner.MintWorkerScopeID(6, supervisor, ""), RAMBytes: 1 << 30, CPUCores: 1, ParentScopeID: jobScopeOf("suite", supervisor),
+	}))
+	expectReDeclareRefused(t, conn, done)
+	if rec.count() != 0 {
+		t.Fatalf("a refused peer's EOF killed %+v", rec.last())
+	}
+}
+
 // The mirror of the lying job frame: a live worker lease re-anchored by its holder with
 // a frame that leaves the parent out is still a worker, so its EOF still kills.
 //

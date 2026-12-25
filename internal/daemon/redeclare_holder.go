@@ -21,8 +21,9 @@ const (
 
 // isWorkerScopeID reports the kind of the lease keyed on scopeID: an aitest worker's
 // (true) or a job's. The kind is a function of the key, so it is stored with the lease,
-// survives a daemon restart, and nothing else in a frame can change it. The daemon mints
-// every worker id, and the client refuses a job name of that shape.
+// survives a daemon restart, and nothing else in a frame can change it. A worker-shaped
+// key enters the ledger only from worker-admit, which mints the id, or from a re-declare
+// whose peer is inside the parent job: validateAdmitArgs refuses it from a plain admit.
 func isWorkerScopeID(scopeID string) bool {
 	name, _, _, _, ok := runner.ParseConfineScopeID(scopeID)
 	return ok && runner.IsAitestWorkerScopeName(name)

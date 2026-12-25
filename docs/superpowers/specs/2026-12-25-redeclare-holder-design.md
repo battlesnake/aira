@@ -30,9 +30,13 @@ the lease's holder; the frame's word is never taken for who that is.
   frame's parent field says only which scope to look in: it must be a job scope embedding
   the same supervisor pid, and `/proc/<peer>/cgroup` must pass through it. A worker's own
   scope embeds that pid too and is not accepted as the parent.
-- Lease kind is a function of the scope id the lease is stored under (`aitest-w<n>` is
-  minted by the daemon and reserved at the client). It decides the kill on disconnect and
-  whether a parent is stored. No kind field is added: a second copy could disagree.
+- Lease kind is a function of the scope id the lease is stored under: `aitest-w<n>` is a
+  worker. It decides the kill on disconnect and whether a parent is stored. No kind field
+  is added: a second copy could disagree.
+- A worker-shaped id therefore enters the ledger in two ways only: worker-admit, which mints
+  it, and an absent-lease re-declare that passed the cgroup check. The daemon refuses it in
+  a plain admit (`E_DAEMON_PROTOCOL`); the client's own reservation of the name does not
+  bind other senders, whose disconnect would then kill another job's worker.
 - A duplicate-scope plain admit re-anchors through the same code, so it takes the same gate.
 - Every decision writes one line, `re-declare: result=<established|re-anchored|refused>
   code=<OK|E_...>`, with the scope, kind, peer pid and start tick. The new code is
@@ -54,6 +58,10 @@ and the Go broker dials the daemon in its own process.
 - After a restart, a dead supervisor's pid reused by another process that re-declares
   exactly that scope is accepted. The scope id carries a wall-clock stamp, not a start
   tick. This needs a deliberate sender, which is out of scope (`docs/security-model.md`).
+- A plain admit of a job scope is not checked against the pid in its scope id. After a
+  restart, a process that plain-admits another job's scope id before that job's supervisor
+  re-declares becomes the recorded holder; the supervisor is refused and its job runs
+  unbooked. Nothing is killed. Closing it means changing fresh admission (outside WP-05).
 - A supervisor in a different pid namespace from the daemon embeds a pid the daemon does
   not see, so its re-declare is refused after a restart. The orphan reaper and kill by pid
   already need the shared namespace.
@@ -66,6 +74,7 @@ and the Go broker dials the daemon in its own process.
 
 `redeclare_holder_test.go`: takeover refused with lease and job untouched; reused pid
 refused; job and worker accepted after a restart, with the refusals beside each; the kill
-decision for each kind under a frame that lies; one log line per decision.
+decision for each kind under a frame that lies; a plain admit of a worker id refused; an
+outsider refused by the real cgroup reader; one log line per decision.
 The real-cgroup restart gates (`internal/daemon`, `internal/pylib`) cover both kinds end to
 end; the worker harness now places its relays in the parent scope, as production does.

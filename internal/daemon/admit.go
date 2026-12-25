@@ -4345,6 +4345,11 @@ func validateAdmitArgs(args map[string]any, waitCeilingMs int64) (admitRequest, 
 		if embeddedName != nameText {
 			return admitRequest{}, fmt.Errorf("%s: admit name does not match scope_id", CodeProtocol)
 		}
+		// The key is the lease's kind (isWorkerScopeID), and a worker lease's scope is
+		// killed when its holder disconnects. Only worker-admit mints such an id.
+		if runner.IsAitestWorkerScopeName(embeddedName) {
+			return admitRequest{}, fmt.Errorf("%s: admit scope_id %q is reserved for aitest workers", CodeProtocol, scopeText)
+		}
 		if !ownerOK || runner.ValidateConfineOwner(ownerText) != nil {
 			return admitRequest{}, fmt.Errorf("%s: admit owner is invalid", CodeProtocol)
 		}

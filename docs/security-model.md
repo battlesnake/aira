@@ -28,9 +28,13 @@ reconnects and re-declares the lease.
 | `--steal` | nothing: it is a statement of intent | acting on another session's job without noticing |
 | `aira confine-session-tier` | nothing: the setter's name is recorded as given | nothing; it is honour-system |
 
-The first two read the process from the kernel, so a wrong scope id is refused. One gap
-is left: after a restart, a supervisor that has died and whose pid was reused cannot be
-told from the new process with that pid. The owner name is a claim: a caller that passes the victim's owner name is believed, and
+The first two read the process from the kernel, so a wrong scope id is refused. Two gaps
+are left, both after a daemon restart. A supervisor that has died and whose pid was reused
+cannot be told from the new process with that pid. And a process that requests a new
+admission under another job's scope id, before that job's supervisor reconnects, is recorded
+as the holder; the job keeps running, but without its booking.
+
+The owner name is a claim: a caller that passes the victim's owner name is believed, and
 the daemon log records the name that was claimed.
 
 ## What to rely on
