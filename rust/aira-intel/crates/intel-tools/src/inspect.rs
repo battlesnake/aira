@@ -884,8 +884,10 @@ fn group_callers(
                     }
                 }
             }
-            if defs_for_name.len() > 1 {
-                homonym_defs_total += defs_for_name.len();
+            let store_count = store.count_same_name_definitions(scope, bare).unwrap_or(0);
+            let count_for_name = defs_for_name.len().max(store_count);
+            if count_for_name > 1 {
+                homonym_defs_total += count_for_name;
             }
         }
         groups.same_name_definitions = homonym_defs_total;

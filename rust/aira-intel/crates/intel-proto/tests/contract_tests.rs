@@ -66,6 +66,8 @@ fn intel_config_roundtrip_and_validation() {
             "gpu": {
                 "llm_url": "http://127.0.0.1:18421/v1",
                 "embed_url": "http://localhost:18422/v1",
+                "embed_model": "qwen3-embedding:0.6b",
+                "llm_model": "qwen2.5-coder:7b",
                 "vram_budget": "9G",
                 "max_slots": 3,
                 "scout_timeout_ms": 9000

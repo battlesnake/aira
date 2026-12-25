@@ -1181,6 +1181,7 @@ impl ToolBackend for WorkspaceBackend {
 struct SqliteVectorIndexAdapter {
     store: Arc<SqliteIndexStore>,
     scope: WorktreeScope,
+    embed_model: Option<String>,
 }
 
 impl VectorIndex for SqliteVectorIndexAdapter {
@@ -1223,10 +1224,11 @@ impl VectorIndex for SqliteVectorIndexAdapter {
     ) -> Vec<ScoredVectorHit> {
         let matches = self
             .store
-            .search_embeddings(
+            .search_embeddings_for_model(
                 &self.scope,
                 query_vec,
                 None,
+                self.embed_model.as_deref(),
                 top_k.saturating_mul(2).max(top_k),
             )
             .unwrap_or_default();
@@ -1253,16 +1255,23 @@ impl VectorIndex for SqliteVectorIndexAdapter {
                     return None;
                 }
 
-                // Resolve live overlay-aware line range, canonical RRF key, and snippet
-                // (note: if `EmbeddingMatch` gains `start_line`/`end_line`/`snippet` fields
-                // in `intel-store`, they can short-circuit here before consulting `IndexStore`).
-                let (id, start_line, end_line, preview) = self.enrich_vector_hit_metadata(
-                    &m.key,
-                    &m.kind,
-                    &path,
-                    &mut doc_cache,
-                    &mut sym_cache,
-                );
+                let (id, start_line, end_line, preview) =
+                    if !m.canonical_key.is_empty() && m.start_line > 0 {
+                        (
+                            m.canonical_key,
+                            m.start_line,
+                            m.end_line.max(m.start_line),
+                            m.snippet.or(m.title).unwrap_or_default(),
+                        )
+                    } else {
+                        self.enrich_vector_hit_metadata(
+                            &m.key,
+                            &m.kind,
+                            &path,
+                            &mut doc_cache,
+                            &mut sym_cache,
+                        )
+                    };
 
                 Some(ScoredVectorHit {
                     item: VectorItem {
@@ -1810,7 +1819,14 @@ impl ToolBackend for LiveBackend {
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         let state = self.stamp_index_state(scope, outcome.index_state);
-        Ok(BackendOutput::ok(outcome.data, state, outcome.truncated))
+        Ok(BackendOutput {
+            data: outcome.data,
+            index_state: state,
+            truncated: outcome.truncated,
+            status: outcome.status,
+            code: outcome.code.map(str::to_string),
+            message: outcome.message,
+        })
     }
 
     fn docs(
@@ -1830,7 +1846,14 @@ impl ToolBackend for LiveBackend {
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         let state = self.stamp_index_state(scope, outcome.index_state);
-        Ok(BackendOutput::ok(outcome.data, state, outcome.truncated))
+        Ok(BackendOutput {
+            data: outcome.data,
+            index_state: state,
+            truncated: outcome.truncated,
+            status: outcome.status,
+            code: outcome.code.map(str::to_string),
+            message: outcome.message,
+        })
     }
 
     fn impact(
@@ -1850,7 +1873,14 @@ impl ToolBackend for LiveBackend {
             .map_err(|e| map_tool_error(self.store.as_ref(), scope, e))?;
         self.maybe_trigger_auto_sync(scope, &outcome.index_state);
         let state = self.stamp_index_state(scope, outcome.index_state);
-        Ok(BackendOutput::ok(outcome.data, state, outcome.truncated))
+        Ok(BackendOutput {
+            data: outcome.data,
+            index_state: state,
+            truncated: outcome.truncated,
+            status: outcome.status,
+            code: outcome.code.map(str::to_string),
+            message: outcome.message,
+        })
     }
 
     fn diagnose(
@@ -1870,7 +1900,14 @@ impl ToolBackend for LiveBackend {
         let raw_state = self.current_index_state(scope);
         self.maybe_trigger_auto_sync(scope, &raw_state);
         let state = self.stamp_index_state(scope, raw_state);
-        Ok(BackendOutput::ok(resp.result, state, resp.truncated))
+        Ok(BackendOutput {
+            data: resp.result,
+            index_state: state,
+            truncated: resp.truncated,
+            status: resp.status,
+            code: resp.code,
+            message: resp.message,
+        })
     }
 
     fn scout(
@@ -1918,6 +1955,7 @@ impl ToolBackend for LiveBackend {
         let adapter: Arc<dyn VectorIndex> = Arc::new(SqliteVectorIndexAdapter {
             store: Arc::clone(&self.store),
             scope: scope.clone(),
+            embed_model: config.gpu.embed_model.clone(),
         });
         let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
         let engine = LocalScoutEngine::new(config)
@@ -1981,6 +2019,7 @@ impl ToolBackend for LiveBackend {
         let adapter: Arc<dyn VectorIndex> = Arc::new(SqliteVectorIndexAdapter {
             store: Arc::clone(&self.store),
             scope: scope.clone(),
+            embed_model: config.gpu.embed_model.clone(),
         });
         let slot_pool = self.shared_slot_pool(config.gpu.effective_max_slots());
         let engine = LocalScoutEngine::new(config)

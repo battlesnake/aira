@@ -294,11 +294,13 @@ pub struct GpuConfig {
     pub scout_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
-    /// Runtime-only override from `AIRA_INTEL_LLM_MODEL` (never persisted to `.aira/config`).
-    #[serde(skip)]
+    /// Optional model name sent to `/v1/chat/completions` (configurable in `.aira/config`
+    /// or overridden at runtime via `AIRA_INTEL_LLM_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_model: Option<String>,
-    /// Runtime-only override from `AIRA_INTEL_EMBED_MODEL` (never persisted to `.aira/config`).
-    #[serde(skip)]
+    /// Optional model name sent to `/v1/embeddings` (configurable in `.aira/config`
+    /// or overridden at runtime via `AIRA_INTEL_EMBED_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_model: Option<String>,
 }
 
@@ -310,6 +312,8 @@ impl GpuConfig {
             && self.max_slots.is_none()
             && self.scout_timeout_ms.is_none()
             && self.max_output_tokens.is_none()
+            && self.llm_model.is_none()
+            && self.embed_model.is_none()
     }
 
     /// Applies optional read-only `AIRA_INTEL_{EMBED,LLM}_{URL,MODEL}` environment
