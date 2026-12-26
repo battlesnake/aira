@@ -416,6 +416,10 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	if err != nil {
 		return err
 	}
+	cpuWeightMode, err := cpuWeightModeFromEnv()
+	if err != nil {
+		return err
+	}
 	// AIRA-121. THE mode decision for this daemon process, taken from the durable
 	// install-mode record (or the test/override environment) rather than inherited
 	// from whoever launched it -- see resolveDaemonConfineMode for why that
@@ -456,6 +460,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		sliceCeilingMode = sliceCeilingOff
 		steerMode = oomSteerOff
 		autoResizeMode = autoResizeOff
+		cpuWeightMode = cpuWeightOff
 		scopeReapInterval = 0
 		log.Printf("aira daemon: ci-shim mode: advisory RAM ledger only (budget %d bytes from %s); watchdog, slice ceiling, oom steering and the scope reaper are off -- there are no cgroup scopes to act on",
 			budget.Bytes, budget.Source)
@@ -698,16 +703,17 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		s.runOOMSteer(steerCtx, steerMode, steerInterval, steerRuntimeDeps)
 	}()
 	// AIRA-356. Conservative post-ramp RAM booking decay + idle-CPU slot release
-	// (30s tick, off-lock cgroup reads, ledger-only adjustments).
+	// (30s tick, off-lock cgroup reads, ledger-only adjustments). The AIRA-421
+	// CPU-weight observer shares the pass, so it runs when either mode is on.
 	autoResizeCtx, cancelAutoResize := context.WithCancel(ctx)
 	autoResizeDone := make(chan struct{})
 	autoResizeRuntimeDeps := autoResizeDeps{}
-	if autoResizeMode != autoResizeOff {
+	if autoResizeMode != autoResizeOff || cpuWeightMode != cpuWeightOff {
 		autoResizeRuntimeDeps = realAutoResizeDeps(s)
 	}
 	go func() {
 		defer close(autoResizeDone)
-		s.runAutoResize(autoResizeCtx, autoResizeMode, defaultAutoResizeInterval, autoResizeRuntimeDeps)
+		s.runAutoResize(autoResizeCtx, autoResizeMode, cpuWeightMode, defaultAutoResizeInterval, autoResizeRuntimeDeps)
 	}()
 	admitObserverCtx, cancelAdmitObserver := context.WithCancel(ctx)
 	admitObserverDone := make(chan struct{})

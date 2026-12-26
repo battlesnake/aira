@@ -53,6 +53,18 @@ func TestAutoResizeTwoPhaseLockDisciplineAndSignalOffLock(t *testing.T) {
 	registerAdmitQueue(server, queue)
 
 	state := newAutoResizeState()
+	// verifies: AIRA-421 test 13 — the observer's two reads are off-lock too.
+	state.cpuWeight = &cpuWeightObserver{}
+	observerReads := 0
+	observerRead := func(string) (int64, bool) {
+		observerReads++
+		if !queue.mu.TryLock() {
+			t.Error("queue.mu held during a cpu-weight observer read")
+		} else {
+			queue.mu.Unlock()
+		}
+		return 100, true
+	}
 	var logs []string
 	deps := autoResizeDeps{
 		resolveSlice:       func() (string, bool, string) { return "/slice", true, "" },
@@ -74,6 +86,8 @@ func TestAutoResizeTwoPhaseLockDisciplineAndSignalOffLock(t *testing.T) {
 			}
 			return 1000, true
 		},
+		readScopeCPUWaitUsec: observerRead,
+		readScopeCPUWeight:   observerRead,
 		applyUpdates: func(slicePath string, mode autoResizeMode, samples []autoResizeSample, st *autoResizeState, ts time.Time) {
 			server.applyAutoResizeUpdates(slicePath, mode, samples, st, ts, func(f string, args ...any) {
 				logs = append(logs, fmt.Sprintf(f, args...))
@@ -92,6 +106,9 @@ func TestAutoResizeTwoPhaseLockDisciplineAndSignalOffLock(t *testing.T) {
 
 	evaluateAutoResize(autoResizeEnforce, &state, deps)
 
+	if observerReads != 2 {
+		t.Fatalf("observer reads = %d, want 2 for the one granted scope", observerReads)
+	}
 	if running.ledgerCharge() != 320<<20 {
 		t.Fatalf("decayed charge = %d, want 320 MiB", running.ledgerCharge())
 	}
