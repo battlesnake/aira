@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/runner"
 	"aira/internal/testdeadline"
 )
 
@@ -229,22 +230,54 @@ func TestCPUWeightIgnoresAge(t *testing.T) {
 			t.Fatalf("idle change lines = %q, want none", changes)
 		}
 	}
+	// The youngest a scope can be when first judged: granted just before its first
+	// sight. Fails a grace that delays a new job's first judgement.
+	r := newCPUWeightRig(t)
+	r.add("new", func(c *autoResizeCandidate) { c.grantedAt = r.now.Add(29 * time.Second) })
+	r.pass()
+	lines := r.step("new", 0.7, 0)
+	if f := cpuWeightFields(lines[0]); f["age"] != "31s" {
+		t.Fatalf("age=%s at the first judged pass, want 31s", f["age"])
+	}
+	wantClasses(t, lines, "new", "heavy", "heavy")
 }
 
-// verifies: AIRA-421 test 5 — the bars are inclusive and the quiet line is not.
+// verifies: AIRA-421 test 17 — a rate divides by the time that passed, not by the
+// interval. Fails a fixed 30 s divisor, which doubles every rate of a late pass.
+func TestCPUWeightLatePassDividesByElapsedTime(t *testing.T) {
+	r := newCPUWeightRig(t)
+	r.add("job", nil)
+	r.pass()
+	r.load("job", 0.30, 0.20)
+	r.now = r.now.Add(cpuWeightTestInterval) // a pass was missed
+	lines := r.pass()
+	if f := cpuWeightFields(lines[0]); f["use"] != "0.15" || f["wait"] != "0.10" {
+		t.Fatalf("use=%s wait=%s 60 s after the last pass, want 0.15, 0.10", f["use"], f["wait"])
+	}
+	wantClasses(t, lines, "job", "light", "light")
+	wantNoChange(t, lines)
+}
+
+// verifies: AIRA-421 test 5 — the bars are inclusive and the quiet line is not;
+// --service doubles both bars exactly.
 func TestCPUWeightBoundaries(t *testing.T) {
 	for _, tc := range []struct {
+		service         bool
 		use, wait       float64
 		byUse, byDemand string
 	}{
-		{0.100, 0.299, "light", "light"},
-		{0.100, 0.300, "light", "heavy"},
-		{0.160, 0.240, "light", "heavy"},
-		{0.199, 0, "light", "light"},
-		{0.200, 0, "heavy", "light"},
+		{false, 0.100, 0.299, "light", "light"},
+		{false, 0.100, 0.300, "light", "heavy"},
+		{false, 0.160, 0.240, "light", "heavy"},
+		{false, 0.199, 0, "light", "light"},
+		{false, 0.200, 0, "heavy", "light"},
+		{true, 0.399, 0, "light", "light"},
+		{true, 0.400, 0, "heavy", "light"},
+		{true, 0.300, 0.499, "light", "light"},
+		{true, 0.300, 0.500, "light", "heavy"},
 	} {
 		r := newCPUWeightRig(t)
-		r.add("job", nil)
+		r.add("job", func(c *autoResizeCandidate) { c.service = tc.service })
 		r.pass()
 		wantClasses(t, r.step("job", tc.use, tc.wait), "job", tc.byUse, tc.byDemand)
 	}
@@ -351,6 +384,19 @@ func TestCPUWeightUnevaluated(t *testing.T) {
 		wantUnevaluated(t, r, 2)
 		wantClasses(t, r.step("job", 0.7, 0), "job", "heavy", "heavy")
 		wantUnevaluated(t, r, 2)
+	})
+	t.Run("no time passed", func(t *testing.T) {
+		r := newCPUWeightRig(t)
+		r.add("job", nil)
+		r.pass()
+		r.load("job", 0.7, 0)
+		r.now = r.now.Add(-cpuWeightTestInterval)
+		lines := r.pass()
+		wantClasses(t, lines, "job", "light", "light")
+		if f := cpuWeightFields(lines[0]); f["use"] != "unevaluated" || f["wait"] != "unevaluated" {
+			t.Fatalf("use=%s wait=%s, want unevaluated", f["use"], f["wait"])
+		}
+		wantUnevaluated(t, r, 1)
 	})
 	t.Run("weight unreadable", func(t *testing.T) {
 		r := newCPUWeightRig(t)
@@ -544,20 +590,12 @@ func TestCPUWeightOffReadsNothing(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-421 test 11 — Serve wires the observer up when auto-resize is
-// off, and refuses a mode it does not know. Fails dependencies built only for
-// auto-resize.
-func TestCPUWeightServeRunsObserverWithAutoResizeOff(t *testing.T) {
-	t.Setenv("AIRA_DAEMON_AUTO_RESIZE", "off")
-	t.Setenv("AIRA_DAEMON_CPU_WEIGHT", "enforce")
-	if err := NewServer(testPaths(t)).Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID: AIRA_DAEMON_CPU_WEIGHT") {
-		t.Fatalf("Serve with enforce = %v, want E_CONFIG_INVALID", err)
-	}
-
-	t.Setenv("AIRA_DAEMON_CPU_WEIGHT", "observe")
+// cpuWeightServer is a server with one granted job whose scope directory exists,
+// and the log it writes to.
+func cpuWeightServer(t *testing.T, id string) (*Server, *lockedBuffer) {
+	t.Helper()
 	logs := captureLog(t)
 	r := newCPUWeightRig(t)
-	const id = "CONFINE-job-1-a"
 	r.add(id, nil)
 	server := NewServer(testPaths(t))
 	server.admitManualEvaluation = true
@@ -571,7 +609,22 @@ func TestCPUWeightServeRunsObserverWithAutoResizeOff(t *testing.T) {
 	job := heldLease(1, 1<<30)
 	job.scopeID, job.grantedAt = id, time.Now()
 	queue.waiters = append(queue.waiters, job)
+	return server, logs
+}
 
+// verifies: AIRA-421 test 11 — Serve wires the observer up when auto-resize is
+// off, and refuses a mode it does not know. Fails dependencies built only for
+// auto-resize.
+func TestCPUWeightServeRunsObserverWithAutoResizeOff(t *testing.T) {
+	t.Setenv("AIRA_DAEMON_AUTO_RESIZE", "off")
+	t.Setenv("AIRA_DAEMON_CPU_WEIGHT", "enforce")
+	if err := NewServer(testPaths(t)).Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "E_CONFIG_INVALID: AIRA_DAEMON_CPU_WEIGHT") {
+		t.Fatalf("Serve with enforce = %v, want E_CONFIG_INVALID", err)
+	}
+
+	t.Setenv("AIRA_DAEMON_CPU_WEIGHT", "observe")
+	const id = "CONFINE-job-1-a"
+	server, logs := cpuWeightServer(t, id)
 	cancel, done, _ := serveForDiscoveryTest(t, server)
 	want := "cpu-weight (observe): sample scope=" + id + " worker=0 "
 	deadline := testdeadline.After(10 * time.Second)
@@ -589,6 +642,27 @@ func TestCPUWeightServeRunsObserverWithAutoResizeOff(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "auto-resize") {
 		t.Fatalf("auto-resize logged while off:\n%s", logs.String())
+	}
+}
+
+// verifies: AIRA-421 test 11 — a ci-shim daemon does not observe, even a job whose
+// scope directory exists. The test above shows the line this one must not see.
+func TestCPUWeightShimModeIsNotObserved(t *testing.T) {
+	t.Setenv("AIRA_DAEMON_CPU_WEIGHT", "observe")
+	t.Setenv("AIRA_DAEMON_CONFINE_MODE", runner.ConfineModeShim)
+	t.Setenv("AIRA_DAEMON_SHIM_BUDGET_BYTES", "8589934592")
+	t.Setenv("AIRA_DAEMON_SHIM_BUDGET_SOURCE", runner.ShimBudgetSourceDeclared)
+	server, logs := cpuWeightServer(t, "CONFINE-job-1-a")
+	startServer(t, server)
+	if !server.shimMode() {
+		t.Fatal("daemon is not in ci-shim mode; this test would prove nothing")
+	}
+	// The first pass runs at start-up, so an observer left on logs within moments.
+	for range 50 {
+		if text := logs.String(); strings.Contains(text, "cpu-weight") {
+			t.Fatalf("observer ran in ci-shim mode:\n%s", text)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

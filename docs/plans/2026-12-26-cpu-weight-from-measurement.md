@@ -171,7 +171,7 @@ changes in any mode, auto-resize included.
 
 | File | Change |
 |---|---|
-| `internal/daemon/cpu_weight.go` (new, about 200 lines) | Mode from `AIRA_DAEMON_CPU_WEIGHT`: `off` or `observe`; unset means `observe`; `enforce` and anything else is refused with `E_CONFIG_INVALID`. The constants of section 4. `readScopeCPUWaitUsec(dir)` (the `some` line's `total=` in `cpu.pressure`) and `readScopeCPUWeight(dir)`. The per-scope state map. One pure step function (class, quiet count, signal value, bar, `use`) to (class, quiet count, changed), called once per signal. The three log lines and the summary counters |
+| `internal/daemon/cpu_weight.go` (new, about 250 lines) | Mode from `AIRA_DAEMON_CPU_WEIGHT`: `off` or `observe`; unset means `observe`; `enforce` and anything else is refused with `E_CONFIG_INVALID`. The constants of section 4. `readScopeCPUWaitUsec(dir)` (the `some` line's `total=` in `cpu.pressure`) and `readScopeCPUWeight(dir)`. The per-scope state map. One pure step function (class, quiet count, signal value, bar, `use`) to (class, quiet count, changed), called once per signal. The three log lines and the summary counters |
 | `internal/daemon/auto_resize.go` | Add `service` to `autoResizeCandidate` (from `waiter.service`). In phase 2 (off `queue.mu`), hand each candidate and the `usage_usec` value already read to the new code. Add the two readers to `autoResizeDeps`. Nothing is added to `autoResizeCPUSample`, and the new code neither reads nor writes `cpuSamples` |
 | `internal/daemon/server.go` | Parse the mode beside `autoResizeModeFromEnv`; build the dependencies and run the pass when either mode is not `off` |
 | `internal/daemon/cpu_weight_test.go` (new), `internal/daemon/auto_resize_test.go` (helper update), `internal/daemon/testdata/cpu.pressure` (new) | Tests below |
@@ -198,7 +198,9 @@ For every candidate scope on every pass, workers included:
     aira daemon: cpu-weight (observe): sample scope=<id> worker=0 service=0 age=45s actual=70 use=0.52 wait=0.31 by_use=heavy by_demand=heavy
 
 `actual` is the weight read from the kernel. `use`, `wait` and `actual` print `unevaluated` when not established in
-this pass. `by_use` and `by_demand` are the class after this pass; a worker prints `-` for both.
+this pass. `by_use` and `by_demand` are the class after this pass; a worker prints `-` for both. A class is kept, not
+judged, on a pass that lacks a rate its signal needs, so `by_demand=light` beside `wait=unevaluated` is not a
+judgement; the replay script leaves such passes out of the demand figures.
 
 On each class change, one line per signal that changed:
 
@@ -212,8 +214,9 @@ Every 20 passes (10 minutes), the observer's own health, over non-worker scopes:
 read phase. Everything about classes is counted from the sample and change lines by the replay script, so no class
 counter lives in the daemon.
 
-Volume, estimated: about 170 bytes x 70 live scopes x 2880 passes is 34 MB a day in the user journal, against 2.8 MB a
-day from the daemon now. The sample line exists for the stage 2 decision only; it is removed, or the mode set to
+Volume, estimated: about 237 bytes x 68 live scopes x 2880 passes is 46 MB a day of text, before the journal's own
+overhead, against 2.8 MB a day from the daemon now. (Line length for scope ids averaging 82 characters, counted by the
+build review.) The sample line exists for the stage 2 decision only; it is removed, or the mode set to
 `off`, when that decision is written.
 
 ### Acceptance tests
@@ -228,17 +231,19 @@ Each names the wrong implementation it must fail against. Tests 2 to 4, 6 and 7 
    then demoted is still heavy 3 quiet passes later. Fails a count that does not restart, and a count kept while
    light.
 4. Granted 10 days ago, `use` 0.01: stays light, no change line. Granted 40 s ago, `use` 0.7: heavy. Swapping the two
-   ages changes nothing. Fails any age input.
+   ages changes nothing. Granted 1 s before its first sight, `use` 0.7: heavy at its first judged pass, at age 31 s.
+   Fails any age input, including a grace that delays only the first judgement.
 5. Boundaries: light at demand 0.399 stays, at 0.400 goes heavy; light at `use` 0.199 stays, at 0.200 goes heavy by
-   use; heavy at `use` 0.150 is not quiet, at 0.149 is.
+   use; heavy at `use` 0.150 is not quiet, at 0.149 is. With `--service` the same steps fall at demand 0.799 and 0.800
+   and at `use` 0.399 and 0.400.
 6. First sight: no judgement, no change line, class light whether the weight file reads 10, 70 or 100; the second pass
    is the first judged. Fails charging lifetime CPU as one interval, reading a missing rate as zero, and taking the
    class from a weight the age timer set.
 7. Unevaluated, per signal. `cpu.pressure` missing or unparsable while `cpu.stat` is fine: the demand signal keeps its
    class, zeroes its quiet count and is counted; the use signal is judged as normal. `usage_usec` lower than before:
    both unevaluated. Over the sequence good, unreadable, good, good, passes 2 and 3 are unevaluated and pass 4 is
-   judged. A scope whose directory is gone prints nothing and is not counted. Fails a missing counter read as zero,
-   and a dropped class.
+   judged. A pass at the same clock reading as the last one is unevaluated. A scope whose directory is gone prints
+   nothing and is not counted. Fails a missing counter read as zero, and a dropped class.
 8. An aitest worker scope over 10 passes: one sample line a pass with `worker=1` and `-` for both classes, no change
    line, in no summary counter.
 9. `--service`, light, `use` 0.30 and `wait` 0.40: stays light under both signals. The same input without the mark:
@@ -249,7 +254,8 @@ Each names the wrong implementation it must fail against. Tests 2 to 4, 6 and 7 
     `observe`.
 11. Modes are independent. Auto-resize `off` with the observer on: lines are logged, `applyUpdates` is not called, no
     "would ram-decay" or "would cpu-downgrade" line appears. Auto-resize `enforce` with the observer `off`: the two
-    new readers are never called and the existing auto-resize tests pass unchanged.
+    new readers are never called and the existing auto-resize tests pass unchanged. A daemon in CI shim mode logs no
+    cpu-weight line, even for a job whose scope directory exists.
 12. Auto-resize is undisturbed. Auto-resize `enforce`, observer on, no `cpu.pressure` file: the idle CPU-slot release
     (cpu-downgrade) fires on the same pass as with the observer `off`, and the auto-resize sample map is equal between
     the two runs after every pass. Fails rule state kept in `autoResizeCPUSample`, and a pressure failure that drops
@@ -263,12 +269,15 @@ Each names the wrong implementation it must fail against. Tests 2 to 4, 6 and 7 
     the map is empty.
 16. The parser reads `total=` from a `cpu.pressure` sample captured on this kernel (two lines, `some` and `full`), and
     refuses a file with no `some` line.
+17. A late pass. Counters that grew by 0.30 and 0.20 of 30 s, read 60 s after the last pass, log `use=0.15 wait=0.10`
+    and stay light. Fails a rate divided by the nominal interval.
 
-Gate: `aira confine --name <unique> --memory-reserve 2G -- make ci` exits 0, read from the full log. Before the
-install, confirm the user journal can hold 48 hours at the volume above (`journalctl --user --disk-usage` and its size
-limit). After the install and a daemon restart (check `aira confine --list` and warn other sessions first), the daemon
-log shows sample lines on the second pass and a summary line within 11 minutes, and the replay script run over the
-first hour prints its table for both signals. Stage 1 writes no kernel state and takes the standard build review.
+Gate: `aira confine --name <unique> --memory-reserve 2G -- make ci` exits 0, read from the full log. Before the install,
+confirm the user journal can hold 48 hours at the volume above (`journalctl --user --disk-usage` and its size limit).
+After the install and a daemon restart (check `aira confine --list` and warn other sessions first), the daemon log shows
+sample lines on the first pass (with `use=unevaluated`), rates on the second and a summary line within 11 minutes, and
+the replay script run over the first hour prints its table for both signals. Stage 1 writes no kernel state and takes
+the standard build review.
 
 ## 7. Override
 
@@ -381,7 +390,12 @@ Of stage 1:
 - Scopes with no ledger entry, other slices and CI shim mode are not observed. A box without `cpu.pressure` gets the
   use signal only; its demand signal is unevaluated.
 - Daemon down: nothing is logged. After a restart the first pass only takes a baseline, every job starts light again,
-  and the `--service` mark is forgotten. Of rule R2, if stage 2 chooses it:
+  and the `--service` mark is forgotten.
+- `age` is the time since the daemon's grant record, and the re-declare after a daemon restart starts that record
+  afresh. Every job that survives a restart therefore reads as young again. Nothing judges on `age`, but a count of
+  early demotions must leave out scopes first seen in the first pass after a restart (D3).
+
+Of rule R2, if stage 2 chooses it:
 
 - G2. **A demoted server with 0.15 core or more of its own load never gets back to 100.** One busy pass demotes it: a
   start-up or a rebuild whose CPU plus waiting comes to 12 s within the 30 s. At weight 10 its requests still arrive,
@@ -421,7 +435,7 @@ the owner's call. Recommendation: yes; it is undone by writing 10 back.
 R1 or R2 a busy one drops to 10 after 30-60 s. The boost for young jobs exists so that a fresh test run's start-up is
 not starved (ticket AIRA-14). Whether start-up suffers at weight 10 among other jobs at 10 is not established.
 Recommendation: no grace; it would bring age back as an input. The sample lines carry `age`, so the number of early
-demotions is known before the switch.
+demotions is known before the switch, once the jobs that lived through a daemon restart are left out (section 9).
 
 **D4. Delete ageing alone, first?** Measured handler p99: 44-84 ms at weight 10, which is where an aged server sits
 today; 16-21 ms at parity; 5-7 ms at ten to one. Deleting the age timer (about 220 lines out, the worker constant

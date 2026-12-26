@@ -15,6 +15,8 @@ Figures are printed beside their criterion; no verdict is drawn. Conventions:
     short job does not read as dozens per hour (its basis is counts per 10 minutes).
   - The log prints rates to 0.01, so sums over many idle jobs carry that rounding.
   - An interval without a CPU rate is left out of every sum and counted below the table.
+    One without a waiting rate is also left out of S2 and the 5-core window for "demand",
+    which did not judge it: the class it carries is an old one, or the "light" of first sight.
 """
 
 import argparse
@@ -131,7 +133,7 @@ def figures(data, signal, servers):
             if row.use is None:
                 continue
             used += row.use
-            if row.worker:
+            if row.worker or (signal == "demand" and row.wait is None):
                 continue
             all_cpu += row.use * row.seconds
             if row.cls[signal] == "heavy":
@@ -185,6 +187,8 @@ def main():
     for lines in zip(*(figures(data, signal, args.servers) for signal in SIGNALS)):
         print(f"{lines[0][0]:46} {lines[0][1]:>9} " + " ".join(f"{line[2]:>9}" for line in lines))
     print(f"scope-passes without a CPU rate (first sight or unevaluated): {sum(r.use is None for r in rows)} of {len(rows)}")
+    print(f"scope-passes with a CPU rate but no waiting rate, not judged by demand: "
+          f"{sum(r.use is not None and r.wait is None and not r.worker for r in rows)}")
     if data.summaries:
         total = {k: sum(s[k] for s in data.summaries) for k in ("scope_passes", "first_sight", "unevaluated")}
         judged = total["scope_passes"] - total["first_sight"]
