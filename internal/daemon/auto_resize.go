@@ -67,6 +67,7 @@ type autoResizeCandidate struct {
 	isSubReservation bool
 	isWorker         bool
 	autoResized      bool
+	service          bool
 }
 
 type autoResizeSample struct {
@@ -88,6 +89,9 @@ type autoResizeCPUSample struct {
 
 type autoResizeState struct {
 	cpuSamples map[string]autoResizeCPUSample
+	// cpuWeight is the AIRA-421 observer sharing this pass; nil when its mode is
+	// off. It keeps its own per-scope state and never touches cpuSamples.
+	cpuWeight *cpuWeightObserver
 }
 
 func newAutoResizeState() autoResizeState {
@@ -99,10 +103,13 @@ type autoResizeDeps struct {
 	snapshotCandidates func(slicePath string) []autoResizeCandidate
 	readScopeAnon      func(dir string) (int64, bool)
 	readScopeCPUUsec   func(dir string) (int64, bool)
-	applyUpdates       func(slicePath string, mode autoResizeMode, samples []autoResizeSample, state *autoResizeState, now time.Time)
-	now                func() time.Time
-	logf               func(string, ...any)
-	sleep              func(context.Context, time.Duration) bool
+	// The two AIRA-421 readers; called only when the observer is on.
+	readScopeCPUWaitUsec func(dir string) (int64, bool)
+	readScopeCPUWeight   func(dir string) (int64, bool)
+	applyUpdates         func(slicePath string, mode autoResizeMode, samples []autoResizeSample, state *autoResizeState, now time.Time)
+	now                  func() time.Time
+	logf                 func(string, ...any)
+	sleep                func(context.Context, time.Duration) bool
 }
 
 func readScopeCPUUsageUsec(dir string) (int64, bool) {
@@ -158,8 +165,14 @@ func scalePctFloor(v, pct int64) int64 {
 //   - Phase 2: read memory.stat and cpu.stat off-lock, compute CPU rate/idle.
 //   - Phase 3: reacquire queue.mu to apply RAM/CPU adjustments and rederive ledger;
 //     call queue.signal() only AFTER releasing queue.mu.
+//
+// The AIRA-421 CPU-weight observer rides on the pass: its reads belong to Phase 2,
+// and it judges and logs last, holding no lock. The two modes are independent, so
+// with auto-resize off the pass still runs for the observer but skips Phase 3.
 func evaluateAutoResize(mode autoResizeMode, state *autoResizeState, deps autoResizeDeps) {
-	if mode == autoResizeOff || mode == "" {
+	resizing := mode != autoResizeOff && mode != ""
+	observer := state.cpuWeight
+	if !resizing && observer == nil {
 		return
 	}
 	slicePath, ok, _ := deps.resolveSlice()
@@ -174,6 +187,9 @@ func evaluateAutoResize(mode autoResizeMode, state *autoResizeState, deps autoRe
 	candidates := deps.snapshotCandidates(slicePath)
 	if len(candidates) == 0 {
 		clear(state.cpuSamples)
+		if observer != nil {
+			observer.pass(nil, deps.now(), 0, deps.logf)
+		}
 		return
 	}
 
@@ -191,6 +207,7 @@ func evaluateAutoResize(mode autoResizeMode, state *autoResizeState, deps autoRe
 	// Phase 2: read cgroup stats off-lock.
 	now := deps.now()
 	samples := make([]autoResizeSample, 0, len(candidates))
+	var readings []cpuWeightReading
 	for _, c := range candidates {
 		liveAnon, anonOK := deps.readScopeAnon(c.dir)
 		usageUsec, cpuOK := deps.readScopeCPUUsec(c.dir)
@@ -226,10 +243,24 @@ func evaluateAutoResize(mode autoResizeMode, state *autoResizeState, deps autoRe
 			delete(state.cpuSamples, c.scopeID)
 		}
 		samples = append(samples, sample)
+		if observer != nil {
+			if reading, live := readCPUWeightScope(c, usageUsec, cpuOK, deps); live {
+				readings = append(readings, reading)
+			}
+		}
+	}
+	var readPhase time.Duration
+	if observer != nil {
+		readPhase = deps.now().Sub(now)
 	}
 
 	// Phase 3: apply updates under queue.mu, signal after unlock.
-	deps.applyUpdates(slicePath, mode, samples, state, now)
+	if resizing {
+		deps.applyUpdates(slicePath, mode, samples, state, now)
+	}
+	if observer != nil {
+		observer.pass(readings, now, readPhase, deps.logf)
+	}
 }
 
 func (s *Server) snapshotAutoResizeCandidates(slicePath string) []autoResizeCandidate {
@@ -267,6 +298,7 @@ func (s *Server) snapshotAutoResizeCandidates(slicePath string) []autoResizeCand
 			isSubReservation: waiter.isSubReservation(),
 			isWorker:         isWorker,
 			autoResized:      waiter.autoResized,
+			service:          waiter.service,
 		})
 	}
 	return candidates
@@ -417,11 +449,13 @@ func applyAutoResizeCPULocked(mode autoResizeMode, waiter *admitWaiter, cpuRate 
 func validAutoResizeDeps(deps autoResizeDeps) bool {
 	return deps.resolveSlice != nil && deps.snapshotCandidates != nil &&
 		deps.readScopeAnon != nil && deps.readScopeCPUUsec != nil &&
+		deps.readScopeCPUWaitUsec != nil && deps.readScopeCPUWeight != nil &&
 		deps.applyUpdates != nil && deps.now != nil && deps.logf != nil && deps.sleep != nil
 }
 
-func runAutoResize(ctx context.Context, mode autoResizeMode, interval time.Duration, deps autoResizeDeps) {
-	if mode == autoResizeOff || mode == "" {
+func runAutoResize(ctx context.Context, mode autoResizeMode, weightMode cpuWeightMode, interval time.Duration, deps autoResizeDeps) {
+	observing := weightMode == cpuWeightObserve
+	if (mode == autoResizeOff || mode == "") && !observing {
 		<-ctx.Done()
 		return
 	}
@@ -431,6 +465,9 @@ func runAutoResize(ctx context.Context, mode autoResizeMode, interval time.Durat
 		return
 	}
 	state := newAutoResizeState()
+	if observing {
+		state.cpuWeight = &cpuWeightObserver{}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -444,8 +481,8 @@ func runAutoResize(ctx context.Context, mode autoResizeMode, interval time.Durat
 	}
 }
 
-func (s *Server) runAutoResize(ctx context.Context, mode autoResizeMode, interval time.Duration, deps autoResizeDeps) {
-	runAutoResize(ctx, mode, interval, deps)
+func (s *Server) runAutoResize(ctx context.Context, mode autoResizeMode, weightMode cpuWeightMode, interval time.Duration, deps autoResizeDeps) {
+	runAutoResize(ctx, mode, weightMode, interval, deps)
 }
 
 func realAutoResizeDeps(s *Server) autoResizeDeps {
@@ -456,6 +493,10 @@ func realAutoResizeDeps(s *Server) autoResizeDeps {
 		snapshotCandidates: s.snapshotAutoResizeCandidates,
 		readScopeAnon:      readScopeMemoryAnon,
 		readScopeCPUUsec:   readScopeCPUUsageUsec,
+
+		readScopeCPUWaitUsec: readScopeCPUWaitUsec,
+		readScopeCPUWeight:   readScopeCPUWeight,
+
 		applyUpdates: func(slicePath string, mode autoResizeMode, samples []autoResizeSample, state *autoResizeState, now time.Time) {
 			s.applyAutoResizeUpdates(slicePath, mode, samples, state, now, log.Printf)
 		},
