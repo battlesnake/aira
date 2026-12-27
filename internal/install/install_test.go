@@ -355,7 +355,7 @@ type fakeInstallState struct {
 
 	// The live systemd-oomd policy the fake systemd reports (AIRA-414).
 	loadedOld     []string
-	distroKill    bool
+	userService   loadedUserService
 	livePolicyErr error
 }
 
@@ -515,7 +515,7 @@ func newFakeInstall(t *testing.T) (installDeps, *fakeInstallState) {
 			if state.livePolicyErr != nil {
 				return nil, state.livePolicyErr
 			}
-			return fakeLiveOomdPolicy(state.uid, state.loadedOld, state.distroKill), nil
+			return fakeLiveOomdPolicy(state.uid, state.loadedOld, state.userService), nil
 		case joined == "systemctl is-active systemd-oomd":
 			return []byte("active\n"), nil
 		case strings.HasPrefix(joined, "systemctl --user is-active "):

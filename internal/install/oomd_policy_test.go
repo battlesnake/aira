@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -78,21 +79,47 @@ func TestRootInstallRemovesTheOldOomdKillPolicy(t *testing.T) {
 	}
 }
 
+// loadedUserService is what the fake systemd holds for user@<uid>.service. The
+// zero value is a machine on which nothing sets a pressure policy.
+type loadedUserService struct {
+	mode    string
+	dropins []string
+}
+
+// loadUserService reads the unit as a daemon-reload does: the drop-ins of the
+// distribution and of /etc together, in order of file name, last setting wins.
+func loadUserService(etcRoot, vendorFile string) loadedUserService {
+	files, _ := filepath.Glob(filepath.Join(etcRoot, "systemd/system/user@.service.d/*.conf"))
+	if vendorFile != "" {
+		files = append(files, vendorFile)
+	}
+	sort.Slice(files, func(i, j int) bool { return filepath.Base(files[i]) < filepath.Base(files[j]) })
+	loaded := loadedUserService{dropins: files}
+	for _, file := range files {
+		content, _ := os.ReadFile(file)
+		for _, line := range strings.Split(string(content), "\n") {
+			if value, ok := strings.CutPrefix(line, "ManagedOOMMemoryPressure="); ok {
+				loaded.mode = value
+			}
+		}
+	}
+	return loaded
+}
+
 // fakeLiveOomdPolicy is `systemctl show` for the user slice and user manager:
-// kill on the slice while the old file is loaded, and on the manager when the
-// distribution sets it.
-func fakeLiveOomdPolicy(uid int, loadedOld []string, distroKill bool) []byte {
+// kill on the slice while the old file is loaded.
+func fakeLiveOomdPolicy(uid int, loadedOld []string, service loadedUserService) []byte {
 	slice, manager := "auto", "auto"
 	for _, path := range loadedOld {
 		if strings.Contains(path, ".slice.d/") {
 			slice = "kill"
 		}
 	}
-	if distroKill {
-		manager = "kill"
+	if service.mode != "" {
+		manager = service.mode
 	}
 	paths := strings.Join(loadedOld, " ")
-	return []byte(fmt.Sprintf("ManagedOOMMemoryPressure=%s\nId=user-%d.slice\nDropInPaths=/usr/lib/a.conf %s\n\nManagedOOMMemoryPressure=%s\nId=user@%d.service\nDropInPaths=/usr/lib/b.conf %s\n", slice, uid, paths, manager, uid, paths))
+	return []byte(fmt.Sprintf("ManagedOOMMemoryPressure=%s\nId=user-%d.slice\nDropInPaths=/usr/lib/a.conf %s\n\nManagedOOMMemoryPressure=%s\nId=user@%d.service\nDropInPaths=/usr/lib/b.conf %s %s\n", slice, uid, paths, manager, uid, paths, strings.Join(service.dropins, " ")))
 }
 
 func existingFiles(paths []string) []string {
@@ -275,7 +302,7 @@ func TestStatusReportsTheOomdKillPolicyTruthfully(t *testing.T) {
 			}
 		}},
 		{name: "removed, distribution still kills", want: oomdPolicyRemoved, note: true, setup: func(t *testing.T, d *installDeps, s *fakeInstallState) {
-			s.distroKill = true
+			s.userService.mode = "kill"
 			for _, path := range seedOldOomdPolicy(t, d.etcRoot, fmt.Sprint(s.uid)) {
 				retire(t, path)
 			}

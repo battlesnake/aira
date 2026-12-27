@@ -1893,24 +1893,36 @@ func renderSystemDropins(etcRoot string) ([]renderedSystemDropin, error) {
 	dropins := systemDropins(etcRoot)
 	rendered := make([]renderedSystemDropin, 0, len(dropins))
 	for _, dropin := range dropins {
-		content, err := assets.ReadFile(dropin.asset)
+		one, err := renderSystemDropin(dropin)
 		if err != nil {
-			return nil, fmt.Errorf("read embedded drop-in %s: %w", dropin.asset, err)
+			return nil, err
 		}
-		name := filepath.Base(dropin.dst)
-		if !hasMarker(content, name) {
-			return nil, fmt.Errorf("embedded drop-in %s lacks first-line marker %q", dropin.asset, marker(name))
-		}
-		if bytes.Contains(content, []byte{'\r'}) || bytes.Contains(content, []byte{'\x00'}) || bytes.Contains(content, []byte("@UID@")) {
-			return nil, fmt.Errorf("embedded drop-in %s contains invalid or unsubstituted content", dropin.asset)
-		}
-		rendered = append(rendered, renderedSystemDropin{systemDropin: dropin, content: content})
+		rendered = append(rendered, one)
 	}
 	return rendered, nil
 }
 
+func renderSystemDropin(dropin systemDropin) (renderedSystemDropin, error) {
+	content, err := assets.ReadFile(dropin.asset)
+	if err != nil {
+		return renderedSystemDropin{}, fmt.Errorf("read embedded drop-in %s: %w", dropin.asset, err)
+	}
+	name := filepath.Base(dropin.dst)
+	if !hasMarker(content, name) {
+		return renderedSystemDropin{}, fmt.Errorf("embedded drop-in %s lacks first-line marker %q", dropin.asset, marker(name))
+	}
+	if bytes.Contains(content, []byte{'\r'}) || bytes.Contains(content, []byte{'\x00'}) || bytes.Contains(content, []byte("@UID@")) {
+		return renderedSystemDropin{}, fmt.Errorf("embedded drop-in %s contains invalid or unsubstituted content", dropin.asset)
+	}
+	return renderedSystemDropin{systemDropin: dropin, content: content}, nil
+}
+
 func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 	rendered, err := renderSystemDropins(d.etcRoot)
+	if err != nil {
+		return err
+	}
+	override, err := renderSystemDropin(oomdOverrideDropin(d.etcRoot))
 	if err != nil {
 		return err
 	}
@@ -1919,6 +1931,7 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 			d.logf("planned: write %s", dropin.dst)
 		}
 		planObsoleteOomdRemoval(d, uid)
+		d.logf("planned: write %s only if systemd reports ManagedOOMMemoryPressure=kill for user@%d.service and aira did not set it (see 'aira install --status')", override.dst, uid)
 		d.logf("planned: systemctl daemon-reload for changed unit drop-ins")
 		d.logf("planned: systemctl restart systemd-oomd for changed oomd drop-ins, if it is running")
 		d.logf("planned: sysctl --system for changed sysctl drop-ins")
@@ -1947,6 +1960,11 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 	}
 	if err := d.flock(lockFD, unix.LOCK_EX); err != nil {
 		return fmt.Errorf("lock root install: %w", err)
+	}
+
+	overrideWanted, overridePending := oomdOverrideNeeded(d, uid)
+	if overrideWanted {
+		rendered = append(rendered, override)
 	}
 
 	type openedDropin struct {
@@ -2014,8 +2032,8 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 		}
 	}
 	policyChanged, policyFailures := retireObsoleteOomdPolicy(d, uid)
-	unitChanged = unitChanged || policyChanged
-	oomdChanged = oomdChanged || policyChanged
+	unitChanged = unitChanged || policyChanged || overridePending
+	oomdChanged = oomdChanged || policyChanged || overridePending
 	failures = append(failures, policyFailures...)
 	// The reload comes before the systemd-oomd restart below: oomd takes its
 	// per-unit policy from systemd when it starts.
@@ -2023,6 +2041,12 @@ func installSystemDropins(d installDeps, uid int, dryRun bool) error {
 		if _, reloadErr := d.run([]string{"systemctl", "daemon-reload"}, nil); reloadErr != nil {
 			d.logf("partial /etc install: systemctl daemon-reload failed: %v", reloadErr)
 			failures = append(failures, fmt.Errorf("systemctl daemon-reload: %w", reloadErr))
+		}
+	}
+	if overridePending {
+		if err := verifyOomdOverride(d, uid); err != nil {
+			d.logf("partial /etc install: %v", err)
+			failures = append(failures, err)
 		}
 	}
 	// A byte-identical file is not enough to skip activation: unlike

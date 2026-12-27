@@ -194,7 +194,7 @@ Three things, in this order. This is the one description of the kill model.
 
 **AIRA does not use systemd-oomd to kill.** Earlier versions installed a policy that killed on memory *pressure*. Pressure measures time spent stalled, which a job working at its own cap produces by design, so that policy killed whole agent sessions while tens of GiB were free. `sudo aira install` removes it, and `aira install --status` reports whether it is gone.
 
-**Your distribution may still have such a policy.** Ubuntu's `systemd-oomd` package sets one on `user@.service`, which contains every agent session. `--status` prints the live value for both units (`live oomd pressure policy: ...`); `kill` means systemd-oomd can still end a session. AIRA reports this and does not change it.
+**Your distribution may have such a policy; AIRA overrides it.** Ubuntu's `systemd-oomd` package sets one on `user@.service`, which contains every agent session. When systemd reports `kill` there and AIRA is not the reason, `sudo aira install` writes `/etc/systemd/system/user@.service.d/90-aira-no-oomd-kill.conf` with `ManagedOOMMemoryPressure=auto`, then runs `systemctl daemon-reload` and restarts `systemd-oomd`. It never restarts the user manager. The file applies to every user of the machine. `aira install --status` prints one line, `oomd kill override ...`, with what that file declares, the live value, and the file that sets it. AIRA has no uninstall command: to undo it, delete the file and run `sudo systemctl daemon-reload`; the next `sudo aira install` writes it again.
 
 ---
 
