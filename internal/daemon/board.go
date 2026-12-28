@@ -84,6 +84,8 @@ func (s *Server) handleBoardRequest(ctx context.Context, verb string, args map[s
 		return s.handleBoardSubscribe(ctx, bs, args)
 	case "msg-unsubscribe":
 		return s.handleBoardUnsubscribe(ctx, bs, args)
+	case "msg-agents":
+		return s.handleBoardAgents(ctx, bs, args)
 	case "msg-ls":
 		return s.handleBoardList(ctx, bs, args)
 	case "msg-show":
@@ -115,7 +117,11 @@ func (s *Server) handleBoardPost(ctx context.Context, bs domain.BoardStore, args
 	if !res.Idempotent {
 		s.boardNotifier.Notify()
 	}
-	return core.Response{OK: true, Code: "OK", Data: res}
+	resp := core.Response{OK: true, Code: "OK", Data: res}
+	if res.Warning != "" {
+		resp.Warnings = []string{res.Warning}
+	}
+	return resp
 }
 
 func (s *Server) handleBoardReceipt(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
@@ -308,6 +314,20 @@ func (s *Server) handleBoardUnsubscribe(ctx context.Context, bs domain.BoardStor
 		return boardStoreErrorResponse(err)
 	}
 	s.boardNotifier.Notify()
+	return core.Response{OK: true, Code: "OK", Data: res}
+}
+
+func (s *Server) handleBoardAgents(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
+	var req struct {
+		Project string `json:"project"`
+	}
+	if err := decodeBoardArgs(args, &req); err != nil {
+		return boardStoreErrorResponse(err)
+	}
+	res, err := bs.ListAgents(ctx, req.Project)
+	if err != nil {
+		return boardStoreErrorResponse(err)
+	}
 	return core.Response{OK: true, Code: "OK", Data: res}
 }
 

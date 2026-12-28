@@ -37,6 +37,8 @@ type hookCheckStdin struct {
 	ConversationID     string `json:"conversationId"`
 	OpenCodeSessionID  string `json:"sessionID"`
 	CWD                string `json:"cwd"`
+	// WorkspacePaths is every folder an Antigravity session has open.
+	WorkspacePaths []string `json:"workspacePaths"`
 }
 
 type hookWatermarkRecord struct {
@@ -213,14 +215,14 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		Harness:  opts.harness,
 		StdinID:  stdinSessionID,
 	})
+	cwdDir := strings.TrimSpace(payload.CWD)
+	if cwdDir == "" {
+		cwdDir = strings.TrimSpace(opts.cwd)
+	}
+	if cwdDir == "" {
+		cwdDir = "."
+	}
 	if err != nil && domain.BoardErrorCode(err) == domain.CodeMsgAgentRequired {
-		cwdDir := strings.TrimSpace(payload.CWD)
-		if cwdDir == "" {
-			cwdDir = strings.TrimSpace(opts.cwd)
-		}
-		if cwdDir == "" {
-			cwdDir = "."
-		}
 		wtID := deps.discoverWT(hookCtx, cwdDir)
 		agent, err = core.ResolveBoardIdentity(core.BoardIdentityInput{
 			Explicit:   opts.as,
@@ -252,12 +254,15 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 
 	wm, _ := readHookWatermark(wmPath)
 
+	workspaces := boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...)
 	pollOnce := func(since *int64, limit int) (domain.PollResult, string, error) {
 		req, reqErr := core.BuildMsgPollRequest(domain.PollInput{
 			Agent: agent,
 			Since: since,
 			Peek:  true,
 			Limit: limit,
+
+			Workspaces: workspaces,
 		})
 		if reqErr != nil {
 			return domain.PollResult{}, domain.BoardErrorCode(reqErr), reqErr

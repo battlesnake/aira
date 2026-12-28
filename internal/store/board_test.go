@@ -28,7 +28,7 @@ func openBoardTestDB(t *testing.T) *DB {
 
 func int64Ptr(v int64) *int64 { return &v }
 
-func TestBoardSchemaFreshV3(t *testing.T) {
+func TestBoardSchemaFresh(t *testing.T) {
 	base := t.TempDir()
 	dbPath := filepath.Join(base, "state.db")
 	regPath := filepath.Join(base, "registry.jsonl")
@@ -40,8 +40,8 @@ func TestBoardSchemaFreshV3(t *testing.T) {
 	defer db.Close()
 
 	var ver int
-	if err := db.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 3 {
-		t.Fatalf("user_version = %d (err=%v), want 3", ver, err)
+	if err := db.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != stateSchemaVersion {
+		t.Fatalf("user_version = %d (err=%v), want %d", ver, err, stateSchemaVersion)
 	}
 
 	wantTables := []string{
@@ -52,6 +52,7 @@ func TestBoardSchemaFreshV3(t *testing.T) {
 		"board_cursors",
 		"board_subscriptions",
 		"board_events",
+		"board_contacts",
 	}
 	for _, tbl := range wantTables {
 		var n int
@@ -138,8 +139,8 @@ func TestBoardSchemaUpgradeV2ToV3PreservesExistingData(t *testing.T) {
 	defer db.Close()
 
 	var ver int
-	if err := db.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 3 {
-		t.Fatalf("upgraded user_version = %d (err=%v), want 3", ver, err)
+	if err := db.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != stateSchemaVersion {
+		t.Fatalf("upgraded user_version = %d (err=%v), want %d", ver, err, stateSchemaVersion)
 	}
 
 	// Verify all existing v2 rows survived untouched.
@@ -606,7 +607,7 @@ func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
 		t.Fatalf("ReceiptsFor = %+v, want only receipt for %s and empty inbox", rf, mA2.Message.ID)
 	}
 
-	// Unsubscribe reverts to Absent (idempotent).
+	// Unsubscribe is idempotent.
 	unsub1, err := db.Unsubscribe(ctx, "agent-b")
 	if err != nil || unsub1.Active {
 		t.Fatalf("Unsubscribe 1 = %+v (err=%v)", unsub1, err)

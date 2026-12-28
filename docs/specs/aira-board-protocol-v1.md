@@ -2,7 +2,7 @@
 
 **Status:** Frozen (Wave 0 Contract)  
 **Protocol Version:** `1`  
-**Schema Version:** `stateSchemaVersion = 3` (strictly additive over v2 in machine-wide `store.DB`)  
+**Schema Version:** `stateSchemaVersion = 4` (v3 board tables, v4 `board_contacts`; both additive in machine-wide `store.DB`)  
 **Scope:** SQLite schema v3 DDL, wire JSON contracts, stable error codes, all 8 encapsulated state machines, caller identity resolution, and the `domain.BoardStore` interface for `aira msg`.
 
 ---
@@ -15,7 +15,7 @@
    - No conflated message/receipt status (`MessageSM` never transitions in response to child `ReceiptSM` events).
    - No cursor/receipt coupling (`CursorSM` never fabricates receipts; `ReceiptSM` never mutates cursors).
    - No dual truth for expiry (`MessageSM.Resolve(now)` is the sole state reader; write transactions materialize `Open -> Expired` before evaluating child guards).
-   - No presence / liveness registry (`SubscriptionSM` is a pure declarative filter predicate).
+   - No presence / liveness registry (`SubscriptionSM` is a pure declarative filter predicate; `board_contacts` records past polls and claims nothing about a session being alive).
    - No receipt loops (`ReceiptSM` is a strict leaf node: receipts never spawn messages and never accept child receipts).
 3. **Zero-token event-driven wakeup:** `aira msg wait` blocks inside the daemon and wakes on an in-process broadcast channel captured **before** scanning SQLite (preventing lost wakeups). Quiet timeouts return `U_MSG_WAIT_TIMEOUT` (exit `3`).
 4. **Honest retention gaps & fail-closed cursors:** `since > next_seq` fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). `since < floor_seq` reports `gap: true, floor_seq: <N>` honestly without fabricating continuity.
@@ -34,7 +34,7 @@
 
 ## 2. SQLite Schema v3 DDL (Additive Migration)
 
-`internal/store/store.go` bumps `stateSchemaVersion` from `2` to `3` and executes `migrateBoardV3` inside `initDB`'s `IMMEDIATE` transaction. All existing v2 tables remain untouched.
+`internal/store/store.go` bumped `stateSchemaVersion` from `2` to `3` and executes `migrateBoardV3` inside `initDB`'s `IMMEDIATE` transaction. All existing v2 tables remain untouched.
 
 ```sql
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -126,7 +126,21 @@ CREATE INDEX IF NOT EXISTS idx_board_events_msg_id
     ON board_events (msg_id);
 ```
 
+Schema v4 (AIRA-425) adds what the board observed about readers, apart from what they chose in `board_subscriptions`:
+
+```sql
+CREATE TABLE IF NOT EXISTS board_contacts (
+    agent      TEXT NOT NULL,
+    project    TEXT NOT NULL,          -- '' for a poll from outside any project
+    first_seen TEXT NOT NULL,
+    last_seen  TEXT NOT NULL,          -- rewritten at most every 10 minutes
+    PRIMARY KEY (agent, project)
+);
+```
+
 ### Column & Retention Notes
+
+- **`board_subscriptions.filters_json`:** the saved filters, or `null` after an explicit unsubscribe. No row means the agent never chose.
 
 - **Message ID format:** `MSG-<n>` (`^MSG-[1-9][0-9]*$`) allocated from `board_meta.next_msg_num` inside the posting transaction.
 - **Timestamps:** RFC 3339 UTC (`time.RFC3339Nano` or `time.RFC3339`). Empty string `''` represents absent `expires_at` / `closed_at`.
@@ -164,7 +178,7 @@ MCP servers share one working directory across sessions, so cwd/worktree inferen
 
 ### Project Auto-Inference
 
-When `--project` is omitted on `post`, CLI infers the current project slug from `.aira/config` if inside an AIRA worktree (explicit `--project` always overrides; outside any repo `project` stays `""`).
+`app.BoardProject(dir)` names a directory's project: the slug in `.aira/config`, else the directory name of the repository's main worktree, else `""`. It reads files only. When `--project` is omitted, CLI `post` uses it (explicit `--project` always overrides). CLI `poll` and `wait`, and `hook-check` (stdin `cwd` and `workspacePaths`), send it as `PollInput.workspaces`. MCP `poll` sends the server directory's project only when the server's own environment resolves to the calling agent.
 
 ---
 
@@ -250,13 +264,14 @@ Full fields when non-empty / gap / pending:
 ### 4.2 Daemon Projectless Verbs (`internal/daemon/board.go`)
 
 All `msg-*` verbs are routed projectlessly (valid outside any repo; empty project allowed):
-- `msg-post` -> `PostInput` -> `PostResult`
+- `msg-post` -> `PostInput` -> `PostResult`; `audience` counts the agents active in the last 24 hours that receive the message (absent when it could not be counted), and response `warnings` explains a 0
 - `msg-receipt` -> single `ReceiptInput` -> `ReceiptResult`, OR atomic batch `{"items": []ReceiptInput}` / `{"msg_ids": []string, "by": ..., "state": ..., "reason": ...}` -> `{"results": []ReceiptResult}` (all-or-nothing in a single SQLite `IMMEDIATE` transaction)
 - `msg-poll` -> `PollInput` -> `PollResult`
 - `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`) -> `PollResult` (`eof: true` on daemon shutdown drain; `U_MSG_WAIT_TIMEOUT` on timeout)
 - `msg-commit` -> `CommitCursorInput` -> `CommitCursorResult`
 - `msg-subscribe` -> `SubscribeInput` -> `SubscriptionRecord`
 - `msg-unsubscribe` -> `{agent}` -> `SubscriptionRecord`
+- `msg-agents` -> `{project}` -> `{agents: [{agent, projects, last_seen}], total}` (the 50 most recent)
 - `msg-ls` -> `ListMessagesInput` -> `{messages: []Message}`
 - `msg-show` -> `{msg_id, full}` -> `Message`
 - `msg-close` -> `CloseInput` -> `CloseResult`
@@ -265,7 +280,7 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 ### 4.3 MCP Folded Tool (`aira_msg`)
 
 Single projectless tool `aira_msg`:
-- `operation`: `"post" | "ack" | "nack" | "done" | "seen" | "poll" | "subscribe" | "unsubscribe" | "ls" | "show" | "close" | "redact" | "commit"`.
+- `operation`: `"post" | "ack" | "nack" | "done" | "seen" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact" | "commit"`.
 - `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait` as a background task.
 
 ---
@@ -287,6 +302,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_NOT_FOUND` | 2 | Bad request | Referenced `MSG-<n>` does not exist |
 | `E_MSG_TOO_LARGE` | 2 | Bad request | Body `> 8,192` B, reason `> 512` B, refs `> 16`, ref `> 256` B, idempotency key `> 256` B |
 | `E_MSG_AGENT_REQUIRED` | 2 | Bad request | Caller identity missing or unattested on MCP |
+| `E_MSG_AUDIENCE_REQUIRED` | 2 | Bad request | `post` names no recipient, project, channel or ticket |
 | `E_MSG_SELF_RECEIPT` | 2 | Bad request | Message sender attempted to receipt their own message |
 | `E_MSG_NOT_RECIPIENT` | 2 | Bad request | Non-target agent attempted to receipt a direct (`to != ""`) message |
 | `E_MSG_REASON_REQUIRED` | 2 | Bad request | `nack` submitted with empty/whitespace-only `reason` |
@@ -374,16 +390,17 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 
 ### SM-6: `SubscriptionSM` (`internal/domain/msg_subscription_sm.go`)
 
-- **States:** `absent` | `active(filters)`.
+- **States:** `absent` | `active(filters)` | `off`.
 - **Transitions:**
-  - `Subscribe(filters)`: `absent | active -> active(normalised)` (no-op if already `active` with identical normalized filters).
-  - `Unsubscribe()`: `active -> absent`; `absent -> absent` (idempotent no-op).
+  - `Subscribe(filters)`: `absent | active | off -> active(normalised)` (no-op if already `active` with identical normalized filters).
+  - `Unsubscribe()`: `absent | active -> off`; `off -> off` (idempotent no-op).
 - **Declarative Matching (`Matches(msg, agent)` / `MatchesReceipt(targetAgent, agent)`):**
   - Own posts (`msg.From == agent`) never match `agent`'s inbox.
   - Direct messages (`msg.To != ""`): match iff `msg.To == agent && effective.IncludeDirect`.
   - Broadcasts (`msg.To == ""`): match iff at least one scope slice (`Projects`, `Channels`, `Tickets`, `Kinds`) is non-empty AND every non-empty slice contains `msg`'s corresponding field.
   - Receipts: match iff `targetAgent == agent && effective.IncludeReceipts`.
-  - Default when `absent`: `{IncludeDirect: true, IncludeReceipts: true}` (receives direct messages and own receipts; zero unsolicited global broadcasts).
+  - Default when `absent`: `{IncludeDirect: true, IncludeReceipts: true}` (receives direct messages and own receipts).
+- **Project default (`domain.BoardReader`):** the only decision point for poll, wait, the hook nudge and the audience count. Unless the agent is `off` or the effective filters name a scope, it also receives broadcasts to each project in its `board_contacts`. A broadcast posted before `first_seen` is included only if it is at most 72 hours older and was still open and unexpired at `first_seen`.
 
 ### SM-7: `WaitExchangeSM` (`internal/daemon/msg_wait_sm.go`, Wave 1 `ws2`)
 
@@ -415,6 +432,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 - `CloseMessage(ctx, CloseInput) (CloseResult, error)`
 - `RedactMessage(ctx, RedactInput) (RedactResult, error)`
 - `TicketThreadSummary(ctx, ticketID) (TicketThreadSummary, error)`
+- `ListAgents(ctx, project) (ListAgentsResult, error)`
 
 Wave 1 disjoint ownership:
 - `ws1-sqlite-board-store`: `internal/store/board_schema.go`, `board.go`, `board_test.go`, `store.go` (v3 bump).

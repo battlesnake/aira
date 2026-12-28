@@ -502,7 +502,7 @@ func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(op)) {
-	case "ls", "show":
+	case "ls", "show", "agents":
 		return true
 	case "poll":
 		// Match internal/store/board.go's exact read-only predicate:

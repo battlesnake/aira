@@ -8,6 +8,9 @@ type SubscriptionState string
 const (
 	SubscriptionStateAbsent SubscriptionState = "absent"
 	SubscriptionStateActive SubscriptionState = "active"
+	// SubscriptionStateOff records an explicit unsubscribe. Absent means the
+	// agent never chose and gets the broadcasts of the projects it works in.
+	SubscriptionStateOff SubscriptionState = "off"
 )
 
 // SubscriptionSM owns one agent's optional declarative filter preset (1:1 under
@@ -54,7 +57,7 @@ func (sm *SubscriptionSM) State() SubscriptionState { return sm.state }
 func (sm *SubscriptionSM) Active() bool             { return sm != nil && sm.state == SubscriptionStateActive }
 
 // Filters returns a defensive copy of the saved filters (or default filters
-// when Absent).
+// when Absent or Off).
 func (sm *SubscriptionSM) Filters() SubscriptionFilters {
 	if sm == nil || sm.state != SubscriptionStateActive {
 		return DefaultSubscriptionFilters()
@@ -62,7 +65,7 @@ func (sm *SubscriptionSM) Filters() SubscriptionFilters {
 	return sm.filters.Clone()
 }
 
-// Subscribe transitions Absent | Active -> Active(normalised filters).
+// Subscribe transitions Absent | Active | Off -> Active(normalised filters).
 // Returns (false, nil) if already Active with identical normalized filters.
 func (sm *SubscriptionSM) Subscribe(filters SubscriptionFilters) (bool, error) {
 	if sm == nil {
@@ -80,13 +83,13 @@ func (sm *SubscriptionSM) Subscribe(filters SubscriptionFilters) (bool, error) {
 	return true, nil
 }
 
-// Unsubscribe transitions Active -> Absent. Unsubscribing when already Absent
-// is an idempotent no-op returning false.
+// Unsubscribe transitions Absent | Active -> Off. Unsubscribing when already
+// Off is an idempotent no-op returning false.
 func (sm *SubscriptionSM) Unsubscribe() bool {
-	if sm == nil || sm.state == SubscriptionStateAbsent {
+	if sm == nil || sm.state == SubscriptionStateOff {
 		return false
 	}
-	sm.state = SubscriptionStateAbsent
+	sm.state = SubscriptionStateOff
 	sm.filters = DefaultSubscriptionFilters()
 	return true
 }
@@ -119,8 +122,7 @@ func MatchMessageWithFilters(filters SubscriptionFilters, msg Message, agent str
 	if msg.To != "" {
 		return msg.To == agent && filters.IncludeDirect
 	}
-	hasScope := len(filters.Projects) > 0 || len(filters.Channels) > 0 || len(filters.Tickets) > 0 || len(filters.Kinds) > 0
-	if !hasScope {
+	if !filters.hasScope() {
 		return false
 	}
 	if len(filters.Projects) > 0 && !slices.Contains(filters.Projects, msg.Project) {

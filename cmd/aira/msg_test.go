@@ -363,9 +363,8 @@ func TestMsgCLISubverbs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmpRepo, ".aira", "config"), []byte(`{"schema":1,"project":{"slug":"inferred-proj","prefixes":["INF"]}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Create a non-repo temp dir to confirm outside-repo works with empty project.
-	outsideDir := t.TempDir()
-	code, _, errOut = run("--scope-dir", outsideDir, "msg", "post", "outside repo", "--as", "agent-a")
+	// Outside any repository the project stays empty.
+	code, _, errOut = run("--scope-dir", "/", "msg", "post", "outside repo", "--as", "agent-a", "--channel", "dev")
 	if code != 0 {
 		t.Fatalf("post outside repo: code=%d err=%q", code, errOut)
 	}
@@ -796,7 +795,7 @@ func TestMCPMsgToolOperationsAndIdentityEnforcement(t *testing.T) {
 
 	// 3. Attested ANTIGRAVITY_CONVERSATION_ID env resolves agy-<id> automatically.
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "71d781ac-ec12-4871-bfb4-cc9258f5e578")
-	isErr, coreResp = decodeToolCoreResp(callMCP(map[string]any{"operation": "post", "body": "from agy"}))
+	isErr, coreResp = decodeToolCoreResp(callMCP(map[string]any{"operation": "post", "body": "from agy", "channel": "dev"}))
 	if isErr || !coreResp.OK || lastReq.Args["from"] != "agy-71d781ac-ec12-4871-bfb4-cc9258f5e578" || lastScope.Root != "" {
 		t.Fatalf("attested agy post: isErr=%v resp=%+v req=%+v scope=%+v", isErr, coreResp, lastReq, lastScope)
 	}

@@ -52,6 +52,8 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 		return runMsgSubscribe(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "unsubscribe":
 		return runMsgUnsubscribe(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
+	case "agents":
+		return runMsgAgents(ctx, rest, renderJSON, stdin, stdout, stderr, injected)
 	case "ls", "list":
 		return runMsgLs(ctx, rest, renderJSON, stdin, stdout, stderr, injected)
 	case "show", "get":
@@ -74,15 +76,16 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 
 func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	usage := []map[string]string{
-		{"subverb": "post", "usage": "aira msg post <body> [--as A] [--to B] [--project P] [--channel C] [--ticket T] [--kind fyi|request|handoff|question|blocker] [--ref R]... [--ttl D] [--idempotency-key K]"},
+		{"subverb": "post", "usage": "aira msg post <body> [--as A] [--to B] [--project P] [--channel C] [--ticket T] [--kind fyi|request|handoff|question|blocker] [--ref R]... [--ttl D] [--idempotency-key K]; without --to it goes to every session working in project P (default: your own project)"},
 		{"subverb": "ack", "usage": "aira msg ack <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "nack", "usage": "aira msg nack <msg-id>... --reason R [--as A]"},
 		{"subverb": "done", "usage": "aira msg done <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "seen", "usage": "aira msg seen <msg-id>... [--as A]"},
 		{"subverb": "poll", "usage": "aira msg poll [--as A] [--since N|auto] [--commit N] [--auto-commit] [--peek] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]"},
 		{"subverb": "wait", "usage": "aira msg wait [--as A] [--since N|auto] [--commit N] [--auto-commit] [--peek] [--timeout D] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full]"},
-		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]"},
-		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]"},
+		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]; replaces the broadcasts of your own projects, which you get by default; without a scope it brings them back"},
+		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no broadcasts, only direct messages and receipts"},
+		{"subverb": "agents", "usage": "aira msg agents [--project P]; the names to use with --to"},
 		{"subverb": "ls", "usage": "aira msg ls [--project P] [--channel C] [--ticket T] [--from A] [--to B] [--state open|closed|expired|redacted|all] [--since N] [--limit N] [--full]"},
 		{"subverb": "show", "usage": "aira msg show <msg-id> [--full]"},
 		{"subverb": "close", "usage": "aira msg close <msg-id> [--as A] [--force]"},
@@ -165,18 +168,15 @@ func discoverBoardWorktreeID(ctx context.Context, dir string) string {
 	return ""
 }
 
-func inferBoardProjectSlug(ctx context.Context, dir string) string {
-	if strings.TrimSpace(dir) == "" {
-		dir = "."
+// boardWorkspaces names the projects that dirs belong to.
+func boardWorkspaces(dirs ...string) []string {
+	var projects []string
+	for _, dir := range dirs {
+		if project := app.BoardProject(dir); project != "" {
+			projects = append(projects, project)
+		}
 	}
-	if !hasAiraConfigInAncestors(dir) {
-		return ""
-	}
-	project, err := app.DiscoverConfig(ctx, dir)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(project.Config.Project.Slug)
+	return projects
 }
 
 func resolveCLIBoardAgent(ctx context.Context, explicit, scopeDir string) (string, error) {
@@ -303,7 +303,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	}
 	project := parsed.values["project"]
 	if !parsed.present["project"] {
-		project = inferBoardProjectSlug(ctx, scopeDir)
+		project = app.BoardProject(scopeDir)
 	}
 	var ttlSeconds int64
 	if rawTTL := strings.TrimSpace(parsed.values["ttl"]); rawTTL != "" {
@@ -352,8 +352,14 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if result.Idempotent {
 		suffix = " (idempotent)"
 	}
+	if result.Audience != nil {
+		suffix = fmt.Sprintf(" audience=%d", *result.Audience) + suffix
+	}
 	_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
 		result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)
+	for _, warning := range resp.Warnings {
+		_, _ = fmt.Fprintln(stderr, "warning: "+warning)
+	}
 	return 0
 }
 
@@ -439,6 +445,7 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 		Peek:        parsed.bools["peek"],
 		ReceiptsFor: parsed.values["receipts-for"],
 		Full:        parsed.bools["full"],
+		Workspaces:  boardWorkspaces(scopeDir),
 	}
 	if rawSince := strings.TrimSpace(parsed.values["since"]); rawSince != "" && !strings.EqualFold(rawSince, "auto") {
 		n, convErr := strconv.ParseInt(rawSince, 10, 64)
@@ -695,6 +702,34 @@ func runMsgUnsubscribe(ctx context.Context, argv []string, scopeDir string, rend
 		return render(resp, false, stdout, stderr)
 	}
 	_, _ = fmt.Fprintf(stdout, "unsubscribed agent=%s active=%v\n", rec.Agent, rec.Active)
+	return 0
+}
+
+func runMsgAgents(ctx context.Context, argv []string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
+	parsed, err := parseMsgFlags(argv, map[string]bool{"project": true}, nil, nil)
+	if err == nil && len(parsed.positional) != 0 {
+		err = &domain.BoardError{Code: domain.CodeMsgInvalid, Message: "msg agents accepts no positional arguments"}
+	}
+	if err != nil {
+		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
+	}
+	req, err := core.BuildMsgAgentsRequest(parsed.values["project"])
+	if err != nil {
+		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
+	}
+	dispatcher, err := resolveMsgDispatcher(stdin, stdout, stderr, renderJSON, injected)
+	if err != nil {
+		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
+	}
+	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
+	result, decErr := decodeResponseData[domain.ListAgentsResult](resp)
+	if renderJSON || !resp.OK || decErr != nil {
+		return render(resp, renderJSON, stdout, stderr)
+	}
+	_, _ = fmt.Fprintf(stdout, "agents=%d shown=%d\n", result.Total, len(result.Agents))
+	for _, a := range result.Agents {
+		_, _ = fmt.Fprintf(stdout, "  %s projects=%s last_seen=%s\n", a.Agent, strings.Join(a.Projects, ","), a.LastSeen)
+	}
 	return 0
 }
 

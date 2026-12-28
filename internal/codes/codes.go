@@ -431,6 +431,7 @@ var ExitCodes = map[string]int{
 	"E_MSG_NOT_FOUND":            2,
 	"E_MSG_TOO_LARGE":            2,
 	"E_MSG_AGENT_REQUIRED":       2,
+	"E_MSG_AUDIENCE_REQUIRED":    2,
 	"E_MSG_SELF_RECEIPT":         2,
 	"E_MSG_NOT_RECIPIENT":        2,
 	"E_MSG_REASON_REQUIRED":      2,

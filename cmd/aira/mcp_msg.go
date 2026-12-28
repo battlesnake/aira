@@ -28,7 +28,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			"operation": {
 				Type:        "string",
 				Enum:        ops,
-				Description: "Board operation: post, ack, nack, done, seen, poll, subscribe, unsubscribe, ls, show, close, redact, or commit",
+				Description: "Board operation: post, ack, nack, done, seen, poll, subscribe, unsubscribe, agents, ls, show, close, redact, or commit",
 			},
 			"agent": {
 				Type:        "string",
@@ -49,7 +49,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			},
 			"to": {
 				Type:        "string",
-				Description: "Recipient agent identity for post or ls filter",
+				Description: "Recipient agent for post (operation agents lists the names), or ls filter",
 			},
 			"from": {
 				Type:        "string",
@@ -57,7 +57,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			},
 			"project": {
 				Type:        "string",
-				Description: "Project label for post or ls",
+				Description: "Project label for post, ls or agents; a post with no to reaches the sessions working in this project",
 			},
 			"projects": {
 				Type:        "array",
@@ -177,7 +177,7 @@ func registerMsgMCPTool(server *mcpServer) {
 	binding := mcpToolBinding{
 		tool: mcpTool{
 			Name:        core.MsgMCPToolName,
-			Description: "Machine-wide, out-of-git agent messageboard (post, receipts ack/nack/done/seen, poll with optional bounded wait_ms 0..25000, subscribe/unsubscribe, ls, show, close, redact, commit). Projectless; requires explicit agent or attested session env.",
+			Description: "Machine-wide, out-of-git agent messageboard (post, receipts ack/nack/done/seen, poll with optional bounded wait_ms 0..25000, subscribe/unsubscribe, agents, ls, show, close, redact, commit). Projectless; requires explicit agent or attested session env.",
 			InputSchema: schema,
 			Annotations: mcpToolAnnotations{
 				ReadOnlyHint:    false,
@@ -233,6 +233,20 @@ func resolveMCPBoardAgent(values map[string]json.RawMessage) (string, error) {
 		Env:      os.Getenv,
 		MCP:      true,
 	})
+}
+
+// mcpBoardWorkspaces names the project of the server's directory, but only when
+// the server's own environment identifies the session: then the server belongs
+// to that session. With a caller-supplied agent it may be shared, and its
+// directory says nothing about the caller.
+//
+// covers: AIRA-425
+func mcpBoardWorkspaces(agent string) []string {
+	own, err := core.ResolveBoardIdentity(core.BoardIdentityInput{Env: os.Getenv, MCP: true})
+	if err != nil || own != agent {
+		return nil
+	}
+	return boardWorkspaces(".")
 }
 
 func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispatch func(context.Context, core.Request) core.Response) (core.Response, error) {
@@ -413,6 +427,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 			Peek:        peek != nil && *peek,
 			ReceiptsFor: receiptsFor,
 			Full:        full != nil && *full,
+			Workspaces:  mcpBoardWorkspaces(agent),
 		}
 		if limit != nil {
 			in.Limit = int(*limit)
@@ -457,6 +472,17 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 			return boardErrorResponse(idErr), nil
 		}
 		req, reqErr := core.BuildMsgUnsubscribeRequest(agent)
+		if reqErr != nil {
+			return boardErrorResponse(reqErr), nil
+		}
+		return dispatch(ctx, req), nil
+
+	case "agents":
+		project, err := decodeOptString(values, "project")
+		if err != nil {
+			return core.Response{}, err
+		}
+		req, reqErr := core.BuildMsgAgentsRequest(project)
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}

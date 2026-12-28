@@ -903,7 +903,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 }
 
 const (
-	stateSchemaVersion   = 3
+	stateSchemaVersion   = 4
 	confineSchemaVersion = 3
 )
 
@@ -943,6 +943,11 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 		}
 		if version < 3 {
 			if err := migrateBoardV3(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if version < 4 {
+			if _, err := conn.ExecContext(ctx, boardContactsDDL); err != nil {
 				return err
 			}
 		}
