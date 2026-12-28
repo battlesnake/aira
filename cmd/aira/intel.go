@@ -553,11 +553,11 @@ func normalizeIntelImpactResponse(resp intelclient.Response) intelclient.Respons
 			} else {
 				badDetails = append(badDetails, fmt.Sprintf("checker %q timed out", c.Name))
 			}
-		case "failed":
+		case "failed", "unevaluated":
 			if c.Detail != "" {
 				badDetails = append(badDetails, c.Detail)
 			} else {
-				badDetails = append(badDetails, fmt.Sprintf("checker %q failed", c.Name))
+				badDetails = append(badDetails, fmt.Sprintf("checker %q %s", c.Name, c.Outcome))
 			}
 		case "ran":
 			if strings.Contains(c.Detail, "base comparison warning") || strings.Contains(c.Detail, "failed to stage merge-base") {

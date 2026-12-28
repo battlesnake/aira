@@ -79,6 +79,8 @@ aira intel impact --op pr_snapshot --base origin/main
 aira intel impact --op query_structured --path Cargo.toml --selector dependencies
 ```
 
+`diff_diagnostics` runs each checker under `aira confine` with a 15 s limit on its run time; the wait for admission is not counted. One request is bounded at 4 minutes in total. A checker that was still queued then, or was refused, is reported as `unevaluated`: it never ran, so it neither passed nor failed.
+
 ### 4. `aira_diagnose` / `aira intel diagnose`
 Parses failure logs, gate output directories, or `aira confine` job handles into deduplicated failure clusters with dual worktree source slices (failing test + production callee), rule doc snippets, and minimal rerun commands.
 

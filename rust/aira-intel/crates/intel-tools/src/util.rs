@@ -827,18 +827,17 @@ pub fn should_confine_checker(
     true
 }
 
-/// Wraps `full_argv` in `aira confine --name intel-chk-<short> --memory-reserve 1024M -- <argv...>`
-/// when eligible, returning `(effective_argv, Option<(aira_bin, confine_job_name)>)`.
+/// Wraps `full_argv` in `aira confine --name intel-chk-<short> --memory-reserve 1024M
+/// --timeout <run_timeout_ms>ms -- <argv...>` when `aira_bin` is given, returning
+/// `(effective_argv, Option<(aira_bin, confine_job_name)>)`. Confine starts the
+/// `--timeout` clock when the job is released to run, so the wait for admission is not
+/// counted. covers: AIRA-423
 pub fn wrap_checker_argv_with_confine(
     checker_name: &str,
     full_argv: &[String],
     aira_bin: Option<&Path>,
-    no_confine_env: Option<&str>,
-    parent_scope_env: Option<&str>,
+    run_timeout_ms: u64,
 ) -> (Vec<String>, Option<(PathBuf, String)>) {
-    if !should_confine_checker(no_confine_env, parent_scope_env) {
-        return (full_argv.to_vec(), None);
-    }
     let Some(bin) = aira_bin else {
         return (full_argv.to_vec(), None);
     };
@@ -861,13 +860,15 @@ pub fn wrap_checker_argv_with_confine(
     let seq = CONFINE_CHK_SEQ.fetch_add(1, Ordering::Relaxed);
     let job_name = format!("intel-chk-{label}-{}-{seq}", std::process::id());
 
-    let mut wrapped = Vec::with_capacity(full_argv.len() + 7);
+    let mut wrapped = Vec::with_capacity(full_argv.len() + 9);
     wrapped.push(bin.to_string_lossy().into_owned());
     wrapped.push("confine".to_string());
     wrapped.push("--name".to_string());
     wrapped.push(job_name.clone());
     wrapped.push("--memory-reserve".to_string());
     wrapped.push("1024M".to_string());
+    wrapped.push("--timeout".to_string());
+    wrapped.push(format!("{run_timeout_ms}ms"));
     wrapped.push("--".to_string());
     wrapped.extend(full_argv.iter().cloned());
 
@@ -896,7 +897,8 @@ pub fn run_command_with_timeout(
 }
 
 /// Like [`run_command_with_timeout`], additionally invoking `<aira_bin> confine --kill <job_name>`
-/// on timeout when the command was wrapped in `aira confine`.
+/// on timeout when the command was wrapped in `aira confine`, and then letting the launcher
+/// exit by itself for a moment: its trailer on stderr is what says whether the job ever ran.
 pub fn run_command_with_timeout_and_confine(
     argv: &[String],
     cwd: &Path,
@@ -976,6 +978,10 @@ pub fn run_command_with_timeout_and_confine(
                     timed_out = true;
                     if let Some((aira_bin, job_name)) = confine_kill_target {
                         best_effort_confine_kill(aira_bin, job_name);
+                        let grace = Instant::now() + Duration::from_secs(1);
+                        while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
                     }
                     kill_process_group_and_child(&mut child, child_pid);
                     break None;

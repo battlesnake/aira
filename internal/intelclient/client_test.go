@@ -567,19 +567,26 @@ func TestClientCanonicalizesWirePathsFromSubdirectoryAndTildeWithoutCorruptingSy
 
 	// Verify long-job timeout selection: 15s for fast reads, 5m for sync/index/embed, custom small timeout respected.
 	defaultClient := NewClient()
-	if got := defaultClient.timeoutForTool(ToolInspect); got != DefaultTimeout {
+	if got := defaultClient.timeoutFor(Request{Tool: ToolInspect}); got != DefaultTimeout {
 		t.Fatalf("inspect timeout = %v, want %v", got, DefaultTimeout)
 	}
 	for _, longTool := range []string{ToolSync, ToolIndex, ToolEmbed} {
-		if got := defaultClient.timeoutForTool(longTool); got != DefaultLongJobTimeout {
+		if got := defaultClient.timeoutFor(Request{Tool: longTool}); got != DefaultLongJobTimeout {
 			t.Fatalf("%s timeout = %v, want %v", longTool, got, DefaultLongJobTimeout)
 		}
-		if got := client.timeoutForTool(longTool); got != DefaultLongJobTimeout {
+		if got := client.timeoutFor(Request{Tool: longTool}); got != DefaultLongJobTimeout {
 			t.Fatalf("15s-client %s timeout = %v, want %v", longTool, got, DefaultLongJobTimeout)
 		}
 	}
+	// verifies: AIRA-423. Checkers can wait minutes for `aira confine` admission.
+	for op, want := range map[string]time.Duration{"diff_diagnostics": DefaultLongJobTimeout, "preflight": DefaultTimeout} {
+		req := Request{Tool: ToolImpact, Params: json.RawMessage(`{"operation":"` + op + `"}`)}
+		if got := defaultClient.timeoutFor(req); got != want {
+			t.Fatalf("impact %s timeout = %v, want %v", op, got, want)
+		}
+	}
 	shortClient := &Client{Timeout: 80 * time.Millisecond}
-	if got := shortClient.timeoutForTool(ToolSync); got != 80*time.Millisecond {
+	if got := shortClient.timeoutFor(Request{Tool: ToolSync}); got != 80*time.Millisecond {
 		t.Fatalf("short test client sync timeout = %v, want 80ms", got)
 	}
 }

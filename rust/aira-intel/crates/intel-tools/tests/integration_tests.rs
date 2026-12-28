@@ -2828,7 +2828,7 @@ fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
         "src/a.py".to_string(),
     ];
     let (wrapped, meta) =
-        wrap_checker_argv_with_confine("pyright", &raw_argv, Some(&mock_aira), None, None);
+        wrap_checker_argv_with_confine("pyright", &raw_argv, Some(&mock_aira), 15_000);
     let (bin, job_name) = meta.expect("confine metadata");
     assert_eq!(bin, mock_aira);
     assert!(job_name.starts_with("intel-chk-pyright-"));
@@ -2838,8 +2838,10 @@ fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
     assert_eq!(wrapped[3], job_name);
     assert_eq!(wrapped[4], "--memory-reserve");
     assert_eq!(wrapped[5], "1024M");
-    assert_eq!(wrapped[6], "--");
-    assert_eq!(&wrapped[7..], &raw_argv[..]);
+    assert_eq!(wrapped[6], "--timeout");
+    assert_eq!(wrapped[7], "15000ms");
+    assert_eq!(wrapped[8], "--");
+    assert_eq!(&wrapped[9..], &raw_argv[..]);
 
     // 2. Fallback when `AIRA_INTEL_NO_CONFINE=1`, nested inside `AIRA_CONFINE_SCOPE_ID`, or `aira` absent
     assert!(!should_confine_checker(Some("1"), None));
@@ -2848,8 +2850,7 @@ fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
         Some("CONFINE-outer-1-abc@s1")
     ));
     assert!(should_confine_checker(Some("0"), None));
-    let (unwrapped, none_meta) =
-        wrap_checker_argv_with_confine("pyright", &raw_argv, None, None, None);
+    let (unwrapped, none_meta) = wrap_checker_argv_with_confine("pyright", &raw_argv, None, 15_000);
     assert_eq!(unwrapped, raw_argv);
     assert!(none_meta.is_none());
 

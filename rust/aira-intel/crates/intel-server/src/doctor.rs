@@ -15,7 +15,7 @@ use intel_scout::LoopbackEndpoint;
 use intel_store::WorktreeScope;
 use serde_json::Value;
 
-use crate::backend::ToolBackend;
+use crate::backend::{resolve_default_branch_sha, ToolBackend};
 
 /// Environment variable overriding `$XDG_CONFIG_HOME/aira/installs.json` (for tests).
 pub const ENV_AIRA_INSTALLS_PATH: &str = "AIRA_INSTALLS_PATH";
@@ -128,7 +128,12 @@ pub fn run_doctor(
         active_intel_cfg = parsed_cfg;
 
         let idx_check = match backend.index_state(sc) {
-            Ok(state) => index_state_check("scope.index", &sc.worktree_dir, &state),
+            Ok(state) => index_state_check(
+                "scope.index",
+                &sc.worktree_dir,
+                &state,
+                resolve_default_branch_sha(Path::new(&sc.repo_common_dir)).as_deref(),
+            ),
             Err(err) => DoctorCheck {
                 name: "scope.index".to_string(),
                 status: "error".to_string(),
@@ -344,7 +349,12 @@ fn check_registered_projects(installs_path: &Path, backend: &dyn ToolBackend) ->
         let check_name = format!("project:{label}");
         match resolve_git_scope_for_dir(root_path) {
             Some(proj_scope) => match backend.index_state(&proj_scope) {
-                Ok(state) => checks.push(index_state_check(&check_name, root, &state)),
+                Ok(state) => checks.push(index_state_check(
+                    &check_name,
+                    root,
+                    &state,
+                    resolve_default_branch_sha(Path::new(&proj_scope.repo_common_dir)).as_deref(),
+                )),
                 Err(err) => checks.push(DoctorCheck {
                     name: check_name,
                     status: "error".to_string(),
@@ -362,7 +372,14 @@ fn check_registered_projects(installs_path: &Path, backend: &dyn ToolBackend) ->
     checks
 }
 
-fn index_state_check(name: &str, root: &str, state: &IndexState) -> DoctorCheck {
+/// Doctor never starts a sync, so it says when the index is behind `default_sha`, the
+/// commit the next sync would use. covers: AIRA-423
+fn index_state_check(
+    name: &str,
+    root: &str,
+    state: &IndexState,
+    default_sha: Option<&str>,
+) -> DoctorCheck {
     let raw_status = match state.status {
         IndexStatus::Ready => "ready",
         IndexStatus::Building => "building",
@@ -384,6 +401,11 @@ fn index_state_check(name: &str, root: &str, state: &IndexState) -> DoctorCheck 
         "root={root}, status={raw_status}, overlay_files={}, base_sha={sha}",
         state.overlay_files
     );
+    if let Some(default) = default_sha.filter(|d| state.complete && *d != sha) {
+        detail.push_str(&format!(
+            " (base is stale: the default branch is at {default}; `aira intel sync` or the next index query updates it)"
+        ));
+    }
     if state.syncing {
         detail.push_str(", syncing=true");
     }
@@ -600,6 +622,7 @@ mod tests {
         assert_eq!(find("daemon").status, "ok");
         assert_eq!(find("scope.config").status, "ok");
         assert_eq!(find("scope.index").status, "ready");
+        assert!(!find("scope.index").detail.contains("base is stale"));
         assert_eq!(find("gpu.embed_url").status, "ok");
         assert!(find("gpu.embed_url").detail.contains("qwen3-embed"));
         assert_eq!(find("gpu.llm_url").status, "unreachable");
@@ -647,7 +670,7 @@ mod tests {
         let mut degraded = IndexState::ready("abc1234", 3);
         degraded.last_sync_error =
             Some("edges plugin failed (preserved prior plugin edges)".to_string());
-        let chk = index_state_check("scope.index", "/repo", &degraded);
+        let chk = index_state_check("scope.index", "/repo", &degraded, None);
         assert_eq!(chk.status, "warning");
         assert!(
             chk.detail
@@ -655,5 +678,67 @@ mod tests {
             "doctor must surface last_sync_error: {}",
             chk.detail
         );
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn doctor_names_the_default_branch_commit_when_the_base_is_behind_it() {
+        let tmp = make_tmp();
+        let repo = tmp.path().join("repo");
+        init_git_repo(&repo);
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let backend = LiveBackend::with_cache_dir(tmp.path().join("cache"));
+        let scope = resolve_git_scope_for_dir(&repo).expect("scope");
+        backend
+            .sync(&scope, &SyncParams { force: true })
+            .expect("sync");
+        let synced = git(&["rev-parse", "HEAD"]);
+
+        // origin/main moves ahead of local main, as after a `git fetch`.
+        let fetched = git(&["commit-tree", "-p", "HEAD", "-m", "newer", "HEAD^{tree}"]);
+        git(&["update-ref", "refs/remotes/origin/main", &fetched]);
+
+        let ctx = DoctorContext {
+            daemon_pid: 1,
+            version: "0.1.0".to_string(),
+            socket_path: tmp.path().join("intel.sock"),
+            fast_workers: 2,
+            gpu_slots_total: 2,
+            gpu_slots_in_use: 0,
+            installs_path: Some(tmp.path().join("no-installs.json")),
+            gpu_probe_timeout: Duration::from_millis(200),
+        };
+        let index_detail = || {
+            run_doctor(&ctx, &backend, Some(&scope))
+                .checks
+                .into_iter()
+                .find(|c| c.name == "scope.index")
+                .expect("scope.index")
+                .detail
+        };
+        let detail = index_detail();
+        assert!(detail.contains(&format!("base_sha={synced}")), "{detail}");
+        assert!(
+            detail.contains(&format!(
+                "base is stale: the default branch is at {fetched}"
+            )),
+            "{detail}"
+        );
+
+        backend
+            .sync(&scope, &SyncParams { force: false })
+            .expect("resync");
+        let detail = index_detail();
+        assert!(detail.contains(&format!("base_sha={fetched}")), "{detail}");
+        assert!(!detail.contains("base is stale"), "{detail}");
     }
 }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use intel_proto::{
     codes, edge_kind, estimate_tokens, CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk,
@@ -26,7 +27,7 @@ use crate::util::{
     is_doc_path, is_git_worktree, is_test_path, load_aira_config, normalize_rel_path,
     redact_json_value_with_key, redact_tool_secrets_str, require_complete_index,
     resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_confine,
-    strip_confine_stderr_lines, wrap_checker_argv_with_confine,
+    should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -35,7 +36,11 @@ const MAX_BLAST_HOPS: u8 = 3;
 const GO_TEST_PKG_COLLAPSE_THRESHOLD: usize = 10;
 const MAX_NAME_CALLERS_WITH_RESOLVED: usize = 5;
 const MAX_NAME_ONLY_TEST_PATHS: usize = 25;
+/// Run time allowed to one checker process, not counting any wait for admission.
 const DEFAULT_CHECKER_TIMEOUT_MS: u64 = 15_000;
+/// Bound on all checker runs of one request, admission waits included. Kept under the
+/// clients' 5-minute long-job timeout so they receive the per-checker outcomes.
+const CHECKER_REQUEST_BOUND: Duration = Duration::from_secs(240);
 const GH_TIMEOUT_MS: u64 = 2_000;
 const CONFLICT_CONTEXT_LINES: usize = 2;
 
@@ -989,6 +994,7 @@ fn handle_diff_diagnostics(
     let mut failure_details: Vec<String> = Vec::new();
     let mut any_timed_out = false;
     let mut any_base_degraded = false;
+    let deadline = Instant::now() + CHECKER_REQUEST_BOUND;
 
     for (checker_name, checker_argv) in selected_checkers {
         let checker_targets =
@@ -1012,6 +1018,7 @@ fn handle_diff_diagnostics(
             worktree_dir,
             worktree_dir,
             &checker_targets,
+            deadline,
         ) {
             Ok(f) => f,
             Err(CheckerRunError::TimedOut(detail)) => {
@@ -1021,6 +1028,16 @@ fn handle_diff_diagnostics(
                 report.checkers.push(CheckerOutcome {
                     name: checker_name,
                     outcome: CheckerStatus::TimedOut,
+                    detail: Some(detail),
+                });
+                continue;
+            }
+            Err(CheckerRunError::NeverRan(detail)) => {
+                failure_details.push(detail.clone());
+                report.warnings.push(detail.clone());
+                report.checkers.push(CheckerOutcome {
+                    name: checker_name,
+                    outcome: CheckerStatus::Unevaluated,
                     detail: Some(detail),
                 });
                 continue;
@@ -1076,6 +1093,7 @@ fn handle_diff_diagnostics(
                         &staging.path,
                         &staging.path,
                         &staged_rel_paths,
+                        deadline,
                     ) {
                         Ok(base_all) => {
                             let mut grouped: HashMap<String, Vec<DiagnosticFinding>> =
@@ -1359,13 +1377,15 @@ fn build_checker_argv(base_argv: &[String], target_files: &[String]) -> Vec<Stri
 #[derive(Debug, Clone)]
 enum CheckerRunError {
     TimedOut(String),
+    /// The checker's command was never executed, so there is no result to judge.
+    NeverRan(String),
     Failed(String),
 }
 
 impl CheckerRunError {
     fn detail(&self) -> &str {
         match self {
-            Self::TimedOut(msg) | Self::Failed(msg) => msg,
+            Self::TimedOut(msg) | Self::NeverRan(msg) | Self::Failed(msg) => msg,
         }
     }
 }
@@ -1376,34 +1396,67 @@ fn run_checker(
     cwd: &Path,
     rel_root: &Path,
     target_files: &[String],
+    deadline: Instant,
 ) -> Result<Vec<DiagnosticFinding>, CheckerRunError> {
-    let full_argv = build_checker_argv(base_argv, target_files);
     let no_confine = std::env::var("AIRA_INTEL_NO_CONFINE").ok();
     let parent_scope = std::env::var("AIRA_CONFINE_SCOPE_ID").ok();
-    let aira_bin = if CONFINE_RUNTIME_UNAVAILABLE.load(Ordering::Relaxed) {
+    let aira_bin = if CONFINE_RUNTIME_UNAVAILABLE.load(Ordering::Relaxed)
+        || !should_confine_checker(no_confine.as_deref(), parent_scope.as_deref())
+    {
         None
     } else {
         find_aira_on_path()
     };
-    let (effective_argv, mut confine_meta) = wrap_checker_argv_with_confine(
-        checker_name,
-        &full_argv,
+    run_checker_with(
         aira_bin.as_deref(),
-        no_confine.as_deref(),
-        parent_scope.as_deref(),
-    );
+        checker_name,
+        base_argv,
+        cwd,
+        rel_root,
+        target_files,
+        DEFAULT_CHECKER_TIMEOUT_MS,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_checker_with(
+    aira_bin: Option<&Path>,
+    checker_name: &str,
+    base_argv: &[String],
+    cwd: &Path,
+    rel_root: &Path,
+    target_files: &[String],
+    run_timeout_ms: u64,
+    deadline: Instant,
+) -> Result<Vec<DiagnosticFinding>, CheckerRunError> {
+    let full_argv = build_checker_argv(base_argv, target_files);
+    let (effective_argv, mut confine_meta) =
+        wrap_checker_argv_with_confine(checker_name, &full_argv, aira_bin, run_timeout_ms);
     let kill_ref = confine_meta
         .as_ref()
         .map(|(bin, job)| (bin.as_path(), job.as_str()));
 
-    let mut out = run_command_with_timeout_and_confine(
-        &effective_argv,
-        cwd,
-        None,
-        DEFAULT_CHECKER_TIMEOUT_MS,
-        kill_ref,
-    )
-    .map_err(|e| CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}")))?;
+    // A confined checker's run time is bounded by confine's own `--timeout`; here only the
+    // request bound applies, which includes the wait for admission.
+    let bound_ms = if confine_meta.is_some() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(CheckerRunError::NeverRan(format!(
+                "checker `{checker_name}` unevaluated: not started, the request's {} s bound was already used up",
+                CHECKER_REQUEST_BOUND.as_secs()
+            )));
+        }
+        left.as_millis() as u64
+    } else {
+        run_timeout_ms
+    };
+
+    let mut out =
+        run_command_with_timeout_and_confine(&effective_argv, cwd, None, bound_ms, kill_ref)
+            .map_err(|e| {
+                CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
+            })?;
 
     // If `aira` is on PATH in CI/container/sandbox where `aira.slice` is unavailable
     // (`confine: ran=no code=E_CONFINE_UNAVAILABLE`), remember that confinement is
@@ -1413,26 +1466,40 @@ fn run_checker(
         if probe_err.contains("ran=no") && probe_err.contains("E_CONFINE_UNAVAILABLE") {
             CONFINE_RUNTIME_UNAVAILABLE.store(true, Ordering::Relaxed);
             confine_meta = None;
-            out = run_command_with_timeout_and_confine(
-                &full_argv,
-                cwd,
-                None,
-                DEFAULT_CHECKER_TIMEOUT_MS,
-                None,
-            )
-            .map_err(|e| {
-                CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
-            })?;
+            out = run_command_with_timeout_and_confine(&full_argv, cwd, None, run_timeout_ms, None)
+                .map_err(|e| {
+                    CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
+                })?;
         }
     }
 
+    let raw_stderr = String::from_utf8_lossy(&out.stderr);
+    if confine_meta.is_some() {
+        let mut confine_lines = raw_stderr.lines().filter(|l| l.starts_with("confine: "));
+        // `ran=no` opens the trailer of a job whose command was never executed.
+        if let Some(line) = confine_lines.clone().find(|l| l.contains(": ran=no ")) {
+            return Err(CheckerRunError::NeverRan(if out.timed_out {
+                format!(
+                    "checker `{checker_name}` unevaluated: queued, not admitted by `aira confine` within {} ms",
+                    out.elapsed_ms
+                )
+            } else {
+                format!("checker `{checker_name}` unevaluated: never ran ({line})")
+            }));
+        }
+        if confine_lines.any(|l| l.contains(" terminated-by=deadline:wall")) {
+            return Err(CheckerRunError::TimedOut(format!(
+                "checker `{checker_name}` timed out after {run_timeout_ms} ms of run time"
+            )));
+        }
+    }
     if out.timed_out {
         return Err(CheckerRunError::TimedOut(format!(
-            "checker `{checker_name}` timed out after {DEFAULT_CHECKER_TIMEOUT_MS} ms"
+            "checker `{checker_name}` stopped after {} ms",
+            out.elapsed_ms
         )));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let raw_stderr = String::from_utf8_lossy(&out.stderr);
     let cleaned_stderr = if confine_meta.is_some() {
         strip_confine_stderr_lines(&raw_stderr)
     } else {
@@ -2478,6 +2545,102 @@ fn matches_filter(item: &Value, field_path: &str, op: &FilterOp, expected: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for `aira`: `body` runs for `confine --name N ... -- <cmd>`, and
+    /// `confine --kill N` touches `$0.killed`.
+    fn fake_aira(tag: &str, body: &str) -> (BaseStagingDir, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = BaseStagingDir::create().expect("temp dir");
+        let bin = dir.path.join(format!("aira-{tag}"));
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> \"$0.argv\"\nif [ \"$2\" = --kill ]; then touch \"$0.killed\"; exit 0; fi\n{body}\n"
+        );
+        std::fs::write(&bin, script).expect("write fake aira");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (dir, bin)
+    }
+
+    fn run_fake(bin: &Path, run_ms: u64, bound: Duration) -> Result<usize, CheckerRunError> {
+        let cwd = bin.parent().expect("fake aira dir");
+        run_checker_with(
+            Some(bin),
+            "chk",
+            &["true".to_string()],
+            cwd,
+            cwd,
+            &["a.py".to_string()],
+            run_ms,
+            Instant::now() + bound,
+        )
+        .map(|findings| findings.len())
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_admission_wait_does_not_count_as_run_time() {
+        let (_dir, bin) = fake_aira("waits", "sleep 0.6; echo '[]'");
+        let got = run_fake(&bin, 100, Duration::from_secs(20));
+        assert!(
+            matches!(got, Ok(0)),
+            "queued 600 ms, run bound 100 ms: {got:?}"
+        );
+        let argv =
+            std::fs::read_to_string(format!("{}.argv", bin.display())).expect("recorded argv");
+        assert!(
+            argv.contains(" --timeout 100ms "),
+            "confine itself must bound the run time: {argv}"
+        );
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_still_queued_at_the_request_bound_is_unevaluated() {
+        // Like the real launcher: cancelled in the queue, it prints the never-ran trailer.
+        let (_dir, bin) = fake_aira(
+            "queued",
+            "while [ ! -e \"$0.killed\" ]; do sleep 0.02; done\necho 'confine: ran=no code=U_ADMIT_CANCELLED slice=aira.slice name=x admission=cancelled' >&2; exit 3",
+        );
+        let got = run_fake(&bin, 100, Duration::from_millis(300));
+        let Err(CheckerRunError::NeverRan(detail)) = got else {
+            panic!("a checker that never ran must not be a failure or a timeout: {got:?}");
+        };
+        assert!(detail.contains("unevaluated: queued"), "{detail}");
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_refused_before_it_ran_is_unevaluated() {
+        let (_dir, bin) = fake_aira(
+            "refused",
+            "echo 'confine: ran=no code=E_ADMIT_SATURATED slice=aira.slice name=x admission=saturated' >&2; exit 4",
+        );
+        let got = run_fake(&bin, 100, Duration::from_secs(20));
+        let Err(CheckerRunError::NeverRan(detail)) = got else {
+            panic!("a refused checker must not be a failure: {got:?}");
+        };
+        assert!(detail.contains("E_ADMIT_SATURATED"), "{detail}");
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_past_the_request_bound_is_not_launched() {
+        let (_dir, bin) = fake_aira("late", "echo '[]'");
+        let got = run_fake(&bin, 100, Duration::ZERO);
+        assert!(matches!(got, Err(CheckerRunError::NeverRan(_))), "{got:?}");
+        assert!(!Path::new(&format!("{}.argv", bin.display())).exists());
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_killed_by_the_confine_run_bound_is_timed_out() {
+        // The partial output parses, so only the trailer says the run was cut short.
+        let (_dir, bin) = fake_aira(
+            "bound",
+            "echo '[]'; echo 'confine: slice=aira.slice name=x terminated-by=deadline:wall timeout=100ms:fired-kill-completed' >&2; exit 137",
+        );
+        let got = run_fake(&bin, 100, Duration::from_secs(20));
+        assert!(matches!(got, Err(CheckerRunError::TimedOut(_))), "{got:?}");
+    }
 
     #[test]
     fn filter_targets_for_known_language_checkers() {

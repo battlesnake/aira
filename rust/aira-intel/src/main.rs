@@ -808,7 +808,17 @@ fn cmd_impact(args: &[String]) -> i32 {
         serde_json::to_value(params).expect("serialize ImpactParams"),
     );
     req.budget_tokens = budget;
-    let resp = dispatch_cli_request(&req, parsed.get("socket"), parsed.has("direct"));
+    let timeout = if operation == ImpactOperation::DiffDiagnostics {
+        LONG_JOB_RPC_TIMEOUT
+    } else {
+        DEFAULT_RPC_TIMEOUT
+    };
+    let resp = dispatch_cli_request_with_timeout(
+        &req,
+        parsed.get("socket"),
+        parsed.has("direct"),
+        timeout,
+    );
     emit_response(&resp)
 }
 

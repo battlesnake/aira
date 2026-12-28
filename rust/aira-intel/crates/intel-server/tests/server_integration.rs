@@ -948,6 +948,10 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
             params: &ImpactParams,
             budget_tokens: Option<u32>,
         ) -> Result<BackendOutput<ImpactResult>, BackendError> {
+            if params.operation == ImpactOperation::DiffDiagnostics {
+                // Its checkers can wait minutes for `aira confine` admission.
+                self.sync(scope, &SyncParams::default())?;
+            }
             MockBackend::fast().impact(scope, params, budget_tokens)
         }
 
@@ -1015,8 +1019,17 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
     let handle = server.spawn().expect("spawn server");
 
     let mut slow_handles = Vec::new();
-    for idx in 0..3 {
+    // 2 syncs, and 2 diff_diagnostics (verifies: AIRA-423), which share sync_pool.
+    for idx in 0..4 {
         let s = sock.clone();
+        let (tool, params) = if idx < 2 {
+            (ToolName::Sync, serde_json::json!({"force": false}))
+        } else {
+            (
+                ToolName::AiraImpact,
+                serde_json::json!({"operation": "diff_diagnostics"}),
+            )
+        };
         slow_handles.push(thread::spawn(move || {
             UnixRpcClient::call(
                 &s,
@@ -1024,8 +1037,8 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
                     format!("slow-sync-{idx}"),
                     format!("/repo-{idx}/.git"),
                     format!("/repo-{idx}"),
-                    ToolName::Sync,
-                    serde_json::json!({"force": false}),
+                    tool,
+                    params,
                 ),
                 Duration::from_secs(3),
             )
@@ -1055,15 +1068,15 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
     }
 
     assert!(
-        SlowSyncEmbedBackend::wait_active(&backend.sync_active, 3, Duration::from_secs(2)),
-        "all 3 syncs should run on sync_pool concurrently"
+        SlowSyncEmbedBackend::wait_active(&backend.sync_active, 4, Duration::from_secs(2)),
+        "2 syncs and 2 diff_diagnostics should run on sync_pool concurrently"
     );
     assert!(
         SlowSyncEmbedBackend::wait_active(&backend.embed_active, 2, Duration::from_secs(2)),
         "both embeds should run on embed_pool concurrently"
     );
 
-    // Measure fast_pool RPCs + scoped health while 3 syncs + 2 embeds are actively blocked!
+    // Measure fast_pool RPCs + scoped health while 2 syncs, 2 diff_diagnostics and 2 embeds are actively blocked!
     let fast_start = Instant::now();
     let insp = UnixRpcClient::call(
         &sock,
@@ -1132,7 +1145,7 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
     );
     assert!(
         fast_elapsed < Duration::from_millis(250),
-        "fast_pool queries took {:?} while 3 syncs + 2 embeds stalled 500ms",
+        "fast_pool queries took {:?} while 2 syncs, 2 diff_diagnostics and 2 embeds stalled 500ms",
         fast_elapsed
     );
 

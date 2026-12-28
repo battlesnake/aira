@@ -661,3 +661,24 @@ func TestCLIIntelDoctorReturnsNonZeroOnErrorCheck(t *testing.T) {
 		t.Fatalf("doctor with only ok/ready/missing/not_configured checks exited %d; stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
 }
+
+// verifies: AIRA-423. A checker that never ran is neither a pass nor a failure.
+func TestNormalizeIntelImpactUnevaluatedChecker(t *testing.T) {
+	const queued = "checker `ruff` unevaluated: queued"
+	for _, tc := range []struct {
+		ran  string
+		want string
+	}{
+		{`[]`, intelclient.StatusUnevaluated},
+		{`["pyright"]`, intelclient.StatusPartialFactsOnly},
+	} {
+		got := normalizeIntelImpactResponse(intelclient.Response{
+			OK:     true,
+			Status: intelclient.StatusOK,
+			Data:   json.RawMessage(`{"diagnostics":{"checkers_run":` + tc.ran + `,"checkers":[{"name":"ruff","outcome":"unevaluated","detail":"` + queued + `"}]}}`),
+		})
+		if got.Status != tc.want || got.Message != queued {
+			t.Fatalf("checkers_run=%s: status=%q message=%q, want %q %q", tc.ran, got.Status, got.Message, tc.want, queued)
+		}
+	}
+}

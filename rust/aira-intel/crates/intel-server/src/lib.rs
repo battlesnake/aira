@@ -250,7 +250,7 @@ impl IntelServer {
                         Err(e) => pool_error_response(&req.request_id, "doctor", e, start),
                     }
                 }
-                ToolName::Sync | ToolName::Index => {
+                _ if runs_on_sync_pool(req) => {
                     let backend = Arc::clone(&self.backend);
                     let req_owned = req.clone();
                     let label = req.tool.as_str();
@@ -660,6 +660,18 @@ impl IntelServer {
                 )
             }
         }
+    }
+}
+
+/// `diff_diagnostics` can wait minutes for `aira confine` to admit its checkers, so it must
+/// not hold a fast-pool worker. covers: AIRA-423
+fn runs_on_sync_pool(req: &RpcRequest) -> bool {
+    match req.tool {
+        ToolName::Sync | ToolName::Index => true,
+        ToolName::AiraImpact => {
+            req.params.get("operation").and_then(Value::as_str) == Some("diff_diagnostics")
+        }
+        _ => false,
     }
 }
 
