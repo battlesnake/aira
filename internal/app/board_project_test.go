@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -37,11 +38,15 @@ func TestBoardProject(t *testing.T) {
 		}
 	}
 
+	const slugConfig = `{"schema":1,"project":{"slug":"the-slug","prefixes":["AB"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`
+	// A stray config above the repositories names none of them.
+	config(base, strings.Replace(slugConfig, "the-slug", "stray-parent", 1))
 	repo("clops")
 	mkdir(at("clops", "cmd", "deep"))
 	git("-C", at("clops"), "worktree", "add", "-q", at("wt", "clops-fix"))
 	repo("checkout")
-	config(at("checkout"), `{"schema":1,"project":{"slug":"the-slug","prefixes":["AB"]},"lease":{"ttl_seconds":900,"heartbeat_seconds":30}}`)
+	config(at("checkout"), slugConfig)
+	mkdir(at("checkout", "cmd"))
 	repo("broken")
 	config(at("broken"), `{`)
 	repo("two words")
@@ -60,6 +65,7 @@ func TestBoardProject(t *testing.T) {
 		at("link"):              "clops",
 		at("wt", "clops-fix"):   "clops",
 		at("checkout"):          "the-slug",
+		at("checkout", "cmd"):   "the-slug",
 		at("broken"):            "broken",
 		at("two words"):         "",
 		at("wt", "of-bare"):     "store",

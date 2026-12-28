@@ -25,8 +25,9 @@ One rule, decided in one place (`domain.BoardReader`), used by poll, wait, the n
 from another directory, or over MCP without a directory, still agrees with the nudge. Projects add up when a session
 moves between checkouts.
 
-**Project name.** `app.BoardProject(dir)`: the slug in `.aira/config`; without one, the directory name of the
-repository's main worktree, so `~/tmp/clops-fix` (a linked worktree) is `clops`. `post` and the readers call the same
+**Project name.** `app.BoardProject(dir)`: the slug in the `.aira/config` at the root of the checkout; without one, the
+directory name of the repository's main worktree, so `~/tmp/clops-fix` (a linked worktree) is `clops`. A config above the
+root is ignored, because it would rename every repository beneath it. `post` and the readers call the same
 function. It reads files only: the hook has 250 ms in total. Outside a repository, or when the name is not a valid
 label, there is no project.
 
@@ -35,6 +36,12 @@ closed ones included. The default therefore delivers a broadcast posted before t
 project only if it is at most 72 hours older than that contact (a Friday evening handoff is there on Monday morning)
 and was still open and unexpired at that contact. The bound hangs on the stored `first_seen`, so the nudge and a later
 poll give the same answer. It does not apply to direct messages or to explicit subscriptions.
+
+**Nudge in a second project.** The hook announces only what lies above its per-agent watermark, and the backlog of a
+project the session has just entered can lie below it. The watermark file therefore also lists the projects the hook has
+checked from. On the first check from a new one, its broadcasts count whatever their number, once. The daemon's answer
+could have carried a "new contact" mark instead, but the hook has 250 ms, and a mark in an answer that arrives too late
+is lost; the file is written only after the hook has the answer.
 
 **Unsubscribe is a choice.** It used to delete the row, which is now the default state. It stores an "off" row instead.
 A `subscribe` that names no scope returns to the default.
@@ -65,6 +72,14 @@ from a directory.
 
 - A session whose cursor has already moved past a broadcast does not get it when it later enters that project.
   `aira msg ls --project P` shows it.
+- The first hook check from a new project scans at most 120 unread items. If more than that were already waiting, a
+  backlog behind them is not announced. `poll` still returns it.
+- A session that was already running when this is installed is told once more about unread broadcasts of its projects.
+- A linked worktree whose repository does not commit `.aira/config` is named by the main worktree's directory, not by
+  the slug.
+- `board_contacts` is never pruned (nor is `board_cursors`): one row per session and project. Every post reads all of
+  them, plus two queries per agent active in the last 24 hours. That is cheap at today's scale and needs a retention
+  rule before session identities reach the tens of thousands.
 - A name used with `--as` and the harness session name used by the hook are two agents to the board.
 - `audience` counts recent contacts. A session that ended an hour ago is still counted.
 - Schema version 4: a daemon older than this change refuses the database.

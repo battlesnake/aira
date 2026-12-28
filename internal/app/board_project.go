@@ -9,8 +9,10 @@ import (
 )
 
 // BoardProject names the project that dir belongs to on the message board: the
-// slug in .aira/config, else the directory name of the repository's main
-// worktree, else "". Senders and readers both use it, so they agree on the name.
+// slug in the .aira/config at the root of dir's checkout, else the directory name
+// of the repository's main worktree, else "". Senders and readers both use it, so
+// they agree on the name. A config above the root is ignored: it would give every
+// repository beneath it the same name.
 //
 // It only reads files. The post-turn hook calls it inside a 250 ms budget, which
 // a git subprocess on a busy machine can use up.
@@ -32,10 +34,8 @@ func BoardProject(dir string) string {
 		root = parent
 	}
 	name := mainWorktreeName(root)
-	if path, err := findConfig(root); err == nil {
-		if config, err := readConfig(path); err == nil && strings.TrimSpace(config.Project.Slug) != "" {
-			name = strings.TrimSpace(config.Project.Slug)
-		}
+	if config, err := readConfig(filepath.Join(root, ".aira", "config")); err == nil && strings.TrimSpace(config.Project.Slug) != "" {
+		name = strings.TrimSpace(config.Project.Slug)
 	}
 	if domain.ValidateBoardLabel("project", name) != nil {
 		return ""

@@ -178,7 +178,7 @@ MCP servers share one working directory across sessions, so cwd/worktree inferen
 
 ### Project Auto-Inference
 
-`app.BoardProject(dir)` names a directory's project: the slug in `.aira/config`, else the directory name of the repository's main worktree, else `""`. It reads files only. When `--project` is omitted, CLI `post` uses it (explicit `--project` always overrides). CLI `poll` and `wait`, and `hook-check` (stdin `cwd` and `workspacePaths`), send it as `PollInput.workspaces`. MCP `poll` sends the server directory's project only when the server's own environment resolves to the calling agent.
+`app.BoardProject(dir)` names a directory's project: the slug in the `.aira/config` at the root of its checkout (never one above it), else the directory name of the repository's main worktree, else `""`. It reads files only. When `--project` is omitted, CLI `post` uses it (explicit `--project` always overrides). CLI `poll` and `wait`, and `hook-check` (stdin `cwd` and `workspacePaths`), send it as `PollInput.workspaces`. MCP `poll` sends the server directory's project only when the server's own environment resolves to the calling agent.
 
 ---
 

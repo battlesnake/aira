@@ -121,6 +121,79 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 }
 
 // verifies: AIRA-425
+//
+// A session that already has a watermark enters another project. Poll returns
+// that project's recent broadcasts, so the hook must announce them, once, and
+// without counting again what it announced before.
+func TestBoardE2E_NudgeCoversTheBacklogOfANewProject(t *testing.T) {
+	setupRealBoardDaemon(t)
+	first, second, quiet, early := audienceRepo(t, "first"), audienceRepo(t, "second"), audienceRepo(t, "quiet"), audienceRepo(t, "early")
+	post := func(project string) string {
+		return decodeRespData[domain.PostResult](t, mustMsgFrom(t, "/", "post", "hi", "--as", "sender", "--project", project)).Message.ID
+	}
+	post("early")
+	// More than one page of announced messages lies before the backlog.
+	for range hookCheckPollPageLimit + 5 {
+		post("first")
+	}
+	backlog := post("second")
+	post("first")
+
+	wm := t.TempDir()
+	stop := func(dir string) string { return agyStop(t, wm, "c", map[string]any{"cwd": dir}) }
+	for i := 0; stop(first) != "{}"; i++ {
+		if i == 5 {
+			t.Fatal("the hook keeps announcing the same messages")
+		}
+	}
+	if out := stop(second); !strings.Contains(out, "(direct 0, subscribed 1, receipts 0)") {
+		t.Errorf("first check in a new project: %q, want a nudge for its one broadcast", out)
+	}
+	if got := inboxIDs(t, mustMsgFrom(t, "/", "poll", "--as", "agy-c", "--peek", "--limit", "100")); !strings.Contains(got+" ", backlog+" ") {
+		t.Errorf("poll does not return the announced message %s: %q", backlog, got)
+	}
+	for _, dir := range []string{second, first, quiet, second} {
+		if out := stop(dir); out != "{}" {
+			t.Errorf("announced again from %s: %q", filepath.Base(dir), out)
+		}
+	}
+	post("quiet")
+	if out := stop(first); !strings.Contains(out, "session: 1 ") {
+		t.Errorf("broadcast to a checked project: %q, want a nudge for one", out)
+	}
+	if out := stop(quiet); out != "{}" {
+		t.Errorf("announced twice: %q", out)
+	}
+	// This backlog is on the first of several pages: the watermark must not go
+	// back to the end of that page.
+	if out := stop(early); !strings.Contains(out, "session: at least 1 ") {
+		t.Errorf("backlog before the announced messages: %q, want a nudge for one", out)
+	}
+	if out := stop(first); out != "{}" {
+		t.Errorf("announced twice after an early backlog: %q", out)
+	}
+	// The watermark still advances.
+	post("first")
+	if out := stop(second); !strings.Contains(out, "session: 1 (direct 0, subscribed 1, receipts 0)") {
+		t.Errorf("a later broadcast: %q, want a nudge for one", out)
+	}
+
+	// A first check that finds nothing counts as the first check too.
+	other := func(dir string) string { return agyStop(t, wm, "d", map[string]any{"cwd": dir}) }
+	empty := audienceRepo(t, "empty")
+	if out := other(empty); out != "{}" {
+		t.Errorf("empty project: %q", out)
+	}
+	post("empty")
+	if out := other("/"); !strings.Contains(out, "session: 1 ") {
+		t.Errorf("broadcast to a project left behind: %q, want a nudge for one", out)
+	}
+	if out := other(empty); out != "{}" {
+		t.Errorf("announced twice: %q", out)
+	}
+}
+
+// verifies: AIRA-425
 func TestBoardE2E_LinkedWorktreeUsesTheMainRepositoryName(t *testing.T) {
 	setupRealBoardDaemon(t)
 	clops := audienceRepo(t, "clops")
@@ -200,7 +273,7 @@ func TestBoardE2E_PostTellsTheSenderWhoIsReached(t *testing.T) {
 	if n, warning := post("--project", "clops", "--channel", "handoff"); n != 1 || warning != "" {
 		t.Errorf("one reader: n=%d warning=%q", n, warning)
 	}
-	if n, warning := post("--project", "clobs"); n != 0 || !strings.Contains(warning, "known projects: clops") {
+	if n, warning := post("--project", "clobs"); n != 0 || !strings.Contains(warning, `"clobs"`) || !strings.Contains(warning, "`aira msg agents`") || strings.Contains(warning, "clops") {
 		t.Errorf("misspelt project: n=%d warning=%q", n, warning)
 	}
 	if n, warning := post("--channel", "handoff"); n != 0 || !strings.Contains(warning, "--project") {
@@ -212,11 +285,23 @@ func TestBoardE2E_PostTellsTheSenderWhoIsReached(t *testing.T) {
 	if n, warning := post("--to", "raeder"); n != 0 || !strings.Contains(warning, `"raeder"`) || !strings.Contains(warning, "never") {
 		t.Errorf("unknown recipient: n=%d warning=%q", n, warning)
 	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{{nil, "clops"}, {[]string{"--project", ""}, ""}} {
+		argv := append([]string{"post", "hello", "--as", "other-sender", "--channel", "typed-in-a-repo"}, tc.args...)
+		if got := decodeRespData[domain.PostResult](t, mustMsgFrom(t, clops, argv...)).Message.Project; got != tc.want {
+			t.Errorf("channel post inside a repository, %q: project %q, want %q", tc.args, got, tc.want)
+		}
+	}
+	if n, warning := post("--to", "sender"); n != 0 || !strings.Contains(warning, "your own name") || strings.Contains(warning, "ended") {
+		t.Errorf("post to oneself: n=%d warning=%q", n, warning)
+	}
 
 	var out ttyBuffer
 	var errBuf bytes.Buffer
 	exit := runMsgCommand(context.Background(), []string{"post", "x", "--as", "sender", "--to", "raeder"}, outside, false, strings.NewReader(""), &out, &errBuf, nil)
-	if exit != 0 || !strings.Contains(errBuf.String(), "warning: ") || strings.Contains(out.String(), "warning") || !strings.Contains(out.String(), "audience=0") {
+	if exit != 0 || !strings.Contains(errBuf.String(), "warning: ") || strings.Contains(out.String(), "warning") || !strings.Contains(out.String(), "audience=0 (sessions seen in the last 24 h; some may have ended)") {
 		t.Errorf("text output: exit=%d stdout=%q stderr=%q", exit, out.String(), errBuf.String())
 	}
 
@@ -224,7 +309,7 @@ func TestBoardE2E_PostTellsTheSenderWhoIsReached(t *testing.T) {
 	if resp.OK || resp.Code != "E_MSG_AUDIENCE_REQUIRED" || resp.Exit != 2 || !strings.Contains(resp.Error, "--project") || !strings.Contains(resp.Error, "--to") {
 		t.Errorf("unaddressed post = %+v", resp)
 	}
-	if listed := mustMsgFrom(t, outside, "ls", "--state", "all"); strings.Count(fmt.Sprint(listed.Data), "MSG-") != 7 {
+	if listed := mustMsgFrom(t, outside, "ls", "--state", "all"); strings.Count(fmt.Sprint(listed.Data), "MSG-") != 10 {
 		t.Errorf("the refused post was stored: %v", listed.Data)
 	}
 }

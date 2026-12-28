@@ -353,7 +353,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		suffix = " (idempotent)"
 	}
 	if result.Audience != nil {
-		suffix = fmt.Sprintf(" audience=%d", *result.Audience) + suffix
+		suffix += fmt.Sprintf(" audience=%d (sessions seen in the last %d h; some may have ended)", *result.Audience, int(domain.BoardActiveWindow.Hours()))
 	}
 	_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
 		result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)

@@ -3,7 +3,6 @@ package domain
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -16,8 +15,6 @@ const (
 	BoardActiveWindow = 24 * time.Hour
 	// BoardContactRefresh limits how often a poll rewrites last_seen.
 	BoardContactRefresh = 10 * time.Minute
-
-	maxKnownProjectsNamed = 10
 )
 
 // BoardReader decides which messages one agent receives. Poll, wait, the hook
@@ -97,6 +94,9 @@ type ListAgentsResult struct {
 // what to do about it. known lists every agent the board has seen.
 func EmptyAudienceWarning(msg Message, known []BoardAgent) string {
 	const find = "`aira msg agents` lists the names"
+	if msg.To != "" && msg.To == msg.From {
+		return fmt.Sprintf("%q is your own name, and a session does not receive its own posts; %s of other sessions.", msg.To, find)
+	}
 	if msg.To != "" {
 		for _, a := range known {
 			if a.Agent == msg.To {
@@ -109,14 +109,8 @@ func EmptyAudienceWarning(msg Message, known []BoardAgent) string {
 	if msg.Project == "" {
 		return text + " Only sessions subscribed to its channel or ticket get it; add --project <P> to reach everyone working in a project, or --to <agent> to reach one (" + find + ")."
 	}
-	var projects []string
-	for _, a := range known {
-		projects = append(projects, a.Projects...)
-	}
-	slices.Sort(projects)
-	projects = slices.Compact(projects)
-	if len(projects) > 0 && !slices.Contains(projects, msg.Project) {
-		text += fmt.Sprintf(" No session has worked in project %q; known projects: %s.", msg.Project, strings.Join(projects[:min(len(projects), maxKnownProjectsNamed)], ", "))
+	if !slices.ContainsFunc(known, func(a BoardAgent) bool { return slices.Contains(a.Projects, msg.Project) }) {
+		text += fmt.Sprintf(" No session has worked in project %q yet; `aira msg agents` shows the project names in use.", msg.Project)
 	}
 	return text + fmt.Sprintf(" A session that starts in project %s within %d hours gets it while it is open. To reach one session now, use --to <agent> (%s).", msg.Project, int(BoardBacklogWindow.Hours()), find)
 }
