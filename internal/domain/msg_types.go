@@ -28,14 +28,15 @@ const (
 	CodeMsgCursorRegression    = "E_MSG_CURSOR_REGRESSION"
 
 	// Exit 2 — bad request / invalid target / malformed input.
-	CodeMsgInvalid        = "E_MSG_INVALID"
-	CodeMsgNotFound       = "E_MSG_NOT_FOUND"
-	CodeMsgTooLarge       = "E_MSG_TOO_LARGE"
-	CodeMsgAgentRequired  = "E_MSG_AGENT_REQUIRED"
-	CodeMsgSelfReceipt    = "E_MSG_SELF_RECEIPT"
-	CodeMsgNotRecipient   = "E_MSG_NOT_RECIPIENT"
-	CodeMsgReasonRequired = "E_MSG_REASON_REQUIRED"
-	CodeMsgCursorAhead    = "E_MSG_CURSOR_AHEAD"
+	CodeMsgInvalid          = "E_MSG_INVALID"
+	CodeMsgNotFound         = "E_MSG_NOT_FOUND"
+	CodeMsgTooLarge         = "E_MSG_TOO_LARGE"
+	CodeMsgAgentRequired    = "E_MSG_AGENT_REQUIRED"
+	CodeMsgAudienceRequired = "E_MSG_AUDIENCE_REQUIRED"
+	CodeMsgSelfReceipt      = "E_MSG_SELF_RECEIPT"
+	CodeMsgNotRecipient     = "E_MSG_NOT_RECIPIENT"
+	CodeMsgReasonRequired   = "E_MSG_REASON_REQUIRED"
+	CodeMsgCursorAhead      = "E_MSG_CURSOR_AHEAD"
 
 	// Exit 3 — unevaluated.
 	CodeMsgWaitTimeout = "U_MSG_WAIT_TIMEOUT"
@@ -494,6 +495,10 @@ func DefaultSubscriptionFilters() SubscriptionFilters {
 	}
 }
 
+func (f SubscriptionFilters) hasScope() bool {
+	return len(f.Projects) > 0 || len(f.Channels) > 0 || len(f.Tickets) > 0 || len(f.Kinds) > 0
+}
+
 // Clone returns a deep copy of f so callers cannot alias internal slices.
 func (f SubscriptionFilters) Clone() SubscriptionFilters {
 	out := SubscriptionFilters{
@@ -621,6 +626,9 @@ func (in PostInput) Normalised() (PostInput, error) {
 	if err := ValidateBoardLabel("ticket", in.Ticket); err != nil {
 		return PostInput{}, err
 	}
+	if in.To == "" && in.Project == "" && in.Channel == "" && in.Ticket == "" {
+		return PostInput{}, newBoardError(CodeMsgAudienceRequired, "the message has no audience; add --project <P> to reach the sessions working in a project, or --to <agent> to reach one (`aira msg agents` lists the names)")
+	}
 	in.Kind = MessageKind(strings.ToLower(strings.TrimSpace(string(in.Kind))))
 	if in.Kind == "" {
 		in.Kind = MessageKindFYI
@@ -718,6 +726,12 @@ func (in PostInput) CanonicalDigest() string {
 type PostResult struct {
 	Message    Message `json:"message"`
 	Idempotent bool    `json:"idempotent,omitempty"`
+	// Audience counts the agents active within BoardActiveWindow that receive
+	// the message. It is nil when the count could not be made.
+	Audience *int `json:"audience,omitempty"`
+	// Warning is set when nobody is known to receive the message. The daemon
+	// sends it in the response's warnings.
+	Warning string `json:"-"`
 }
 
 // ReceiptInput is the caller-supplied input to BoardStore.RecordReceipt.
@@ -757,6 +771,9 @@ type PollInput struct {
 	ReceiptsFor string               `json:"receipts_for,omitempty"`
 	Limit       int                  `json:"limit,omitempty"`
 	Full        bool                 `json:"full,omitempty"`
+	// Workspaces names the projects the caller is working in, derived from its
+	// directories by the client. The board remembers them per agent.
+	Workspaces []string `json:"workspaces,omitempty"`
 }
 
 // Validate checks PollInput bounds and mutually incompatible flags.
@@ -792,7 +809,8 @@ func (in PollInput) Validate() error {
 			return err
 		}
 	}
-	return nil
+	_, err := normaliseLabelSlice("workspace", in.Workspaces)
+	return err
 }
 
 // PollResult is the compact wire response for poll and wait.
@@ -971,4 +989,5 @@ type BoardStore interface {
 	CloseMessage(ctx context.Context, input CloseInput) (CloseResult, error)
 	RedactMessage(ctx context.Context, input RedactInput) (RedactResult, error)
 	TicketThreadSummary(ctx context.Context, ticketID string) (TicketThreadSummary, error)
+	ListAgents(ctx context.Context, project string) (ListAgentsResult, error)
 }

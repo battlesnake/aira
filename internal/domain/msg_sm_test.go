@@ -191,6 +191,7 @@ func TestBoardValidationHelpers(t *testing.T) {
 		// Both ttl_seconds and expires_at is refused.
 		_, err = (PostInput{
 			From:       "gemini.aira",
+			To:         "b",
 			Body:       "hi",
 			TTLSeconds: 60,
 			ExpiresAt:  now.Add(time.Minute).Format(time.RFC3339),
@@ -333,8 +334,8 @@ func TestIdempotencyGateSM(t *testing.T) {
 		t.Fatalf("initial state = %q, want absent", gate.State())
 	}
 
-	inA, _ := (PostInput{From: "agent-a", Body: "hello"}).Normalised()
-	inB, _ := (PostInput{From: "agent-a", Body: "different"}).Normalised()
+	inA, _ := (PostInput{From: "agent-a", To: "b", Body: "hello"}).Normalised()
+	inB, _ := (PostInput{From: "agent-a", To: "b", Body: "different"}).Normalised()
 	digestA := inA.CanonicalDigest()
 	digestB := inB.CanonicalDigest()
 
@@ -1019,9 +1020,10 @@ func TestSubscriptionSM(t *testing.T) {
 	if sm.State() != SubscriptionStateAbsent || sm.Active() {
 		t.Fatalf("initial state = %q, active=%v", sm.State(), sm.Active())
 	}
-	// Unsubscribe when Absent is an idempotent no-op.
-	if sm.Unsubscribe() {
-		t.Fatalf("Absent.Unsubscribe() returned true, want false")
+	// Unsubscribing without ever subscribing is a choice too, and is kept.
+	fresh := sm
+	if !fresh.Unsubscribe() || fresh.State() != SubscriptionStateOff || fresh.Unsubscribe() {
+		t.Fatalf("Absent.Unsubscribe() did not go to Off exactly once: %q", fresh.State())
 	}
 
 	directToB := Message{ID: "MSG-1", From: "agent-a", To: "agent-b", Project: "other", Channel: "misc", Kind: MessageKindRequest}
@@ -1131,8 +1133,8 @@ func TestSubscriptionSM(t *testing.T) {
 		t.Fatalf("failed Subscribe mutated SubscriptionSM")
 	}
 
-	// Unsubscribe -> Absent.
-	if !sm.Unsubscribe() || sm.Active() || sm.State() != SubscriptionStateAbsent {
+	// Unsubscribe -> Off.
+	if !sm.Unsubscribe() || sm.Active() || sm.State() != SubscriptionStateOff {
 		t.Fatalf("Unsubscribe failed: state=%q", sm.State())
 	}
 	if sm.Matches(bcastMatch, "agent-b") {
@@ -1150,7 +1152,7 @@ func TestBoardRound2Regressions(t *testing.T) {
 	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, Since: &seq}).Validate(), CodeMsgInvalid)
 
 	// P3: TTLSeconds duration overflow refused.
-	_, err := (PostInput{From: "a", Body: "hi", TTLSeconds: (1 << 62)}).Normalised()
+	_, err := (PostInput{From: "a", To: "b", Body: "hi", TTLSeconds: (1 << 62)}).Normalised()
 	assertBoardErrCode(t, err, CodeMsgInvalid)
 
 	// P3: MessageSM.Transition(Redact) requires non-zero Now when expires_at is set and clears closed metadata.

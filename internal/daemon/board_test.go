@@ -615,6 +615,10 @@ func (m *memBoardStore) GetSubscription(_ context.Context, agent string) (domain
 	}, nil
 }
 
+func (m *memBoardStore) ListAgents(context.Context, string) (domain.ListAgentsResult, error) {
+	return domain.ListAgentsResult{Agents: []domain.BoardAgent{}}, nil
+}
+
 func (m *memBoardStore) ListMessages(_ context.Context, input domain.ListMessagesInput) ([]domain.Message, error) {
 	if err := input.Validate(); err != nil {
 		return nil, err

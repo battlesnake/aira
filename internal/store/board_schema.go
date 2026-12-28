@@ -99,3 +99,16 @@ func migrateBoardV3(ctx context.Context, conn *sql.Conn) error {
 	}
 	return nil
 }
+
+// boardContactsDDL is schema v4: which agents polled the board, and from which
+// projects ("" outside any). It holds what the board observed; what an agent
+// chose is in board_subscriptions.
+//
+// covers: AIRA-425
+const boardContactsDDL = `CREATE TABLE IF NOT EXISTS board_contacts (
+            agent      TEXT NOT NULL,
+            project    TEXT NOT NULL,
+            first_seen TEXT NOT NULL,
+            last_seen  TEXT NOT NULL,
+            PRIMARY KEY (agent, project)
+        )`

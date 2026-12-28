@@ -25,6 +25,7 @@ const (
 	VerbMsgClose         = "msg-close"
 	VerbMsgRedact        = "msg-redact"
 	VerbMsgTicketSummary = "msg-ticket-summary"
+	VerbMsgAgents        = "msg-agents"
 )
 
 // MsgMCPToolName is the single folded projectless MCP tool name for the board.
@@ -43,6 +44,7 @@ var msgDaemonVerbs = map[string]bool{
 	VerbMsgClose:         true,
 	VerbMsgRedact:        true,
 	VerbMsgTicketSummary: true,
+	VerbMsgAgents:        true,
 }
 
 var msgSubverbs = []string{
@@ -55,6 +57,7 @@ var msgSubverbs = []string{
 	"wait",
 	"subscribe",
 	"unsubscribe",
+	"agents",
 	"ls",
 	"show",
 	"close",
@@ -72,6 +75,7 @@ var msgMCPOperations = []string{
 	"poll",
 	"subscribe",
 	"unsubscribe",
+	"agents",
 	"ls",
 	"show",
 	"close",
@@ -416,6 +420,15 @@ func BuildMsgUnsubscribeRequest(agent string) (Request, error) {
 		return Request{}, err
 	}
 	return Request{Verb: VerbMsgUnsubscribe, Args: map[string]any{"agent": agent}}, nil
+}
+
+// BuildMsgAgentsRequest validates and builds a `msg-agents` daemon request.
+func BuildMsgAgentsRequest(project string) (Request, error) {
+	project = strings.TrimSpace(project)
+	if err := domain.ValidateBoardLabel("project", project); err != nil {
+		return Request{}, err
+	}
+	return Request{Verb: VerbMsgAgents, Args: map[string]any{"project": project}}, nil
 }
 
 // BuildMsgLsRequest validates and builds a `msg-ls` daemon request.

@@ -470,6 +470,10 @@ func saveCursorSM(ctx context.Context, conn *sql.Conn, sm *domain.CursorSM, nowS
 	return err
 }
 
+// unsubscribedFiltersJSON marks the row of an agent that unsubscribed. The row
+// stays because its absence means the agent never chose.
+const unsubscribedFiltersJSON = "null"
+
 func loadSubscriptionSM(ctx context.Context, conn *sql.Conn, agent string) (domain.SubscriptionSM, string, error) {
 	var filtersJSON, updatedAt string
 	err := conn.QueryRowContext(ctx, `
@@ -484,6 +488,11 @@ func loadSubscriptionSM(ctx context.Context, conn *sql.Conn, agent string) (doma
 	if err != nil {
 		return domain.SubscriptionSM{}, "", err
 	}
+	if filtersJSON == unsubscribedFiltersJSON {
+		sm, err := domain.NewSubscriptionSM(agent)
+		sm.Unsubscribe()
+		return sm, updatedAt, err
+	}
 	var filters domain.SubscriptionFilters
 	if err := json.Unmarshal([]byte(filtersJSON), &filters); err != nil {
 		return domain.SubscriptionSM{}, "", err
@@ -496,21 +505,21 @@ func loadSubscriptionSM(ctx context.Context, conn *sql.Conn, agent string) (doma
 }
 
 func saveSubscriptionSM(ctx context.Context, conn *sql.Conn, sm *domain.SubscriptionSM, nowStr string) error {
-	if !sm.Active() {
-		_, err := conn.ExecContext(ctx, `DELETE FROM board_subscriptions WHERE agent = ?`, sm.Agent())
-		return err
+	filtersJSON := unsubscribedFiltersJSON
+	if sm.Active() {
+		raw, err := json.Marshal(sm.Filters())
+		if err != nil {
+			return err
+		}
+		filtersJSON = string(raw)
 	}
-	raw, err := json.Marshal(sm.Filters())
-	if err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(ctx, `
+	_, err := conn.ExecContext(ctx, `
 		INSERT INTO board_subscriptions(agent, filters_json, updated_at)
 		VALUES(?, ?, ?)
 		ON CONFLICT(agent) DO UPDATE SET
 			filters_json = excluded.filters_json,
 			updated_at   = excluded.updated_at`,
-		sm.Agent(), string(raw), nowStr,
+		sm.Agent(), filtersJSON, nowStr,
 	)
 	return err
 }
@@ -852,6 +861,12 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 	if err != nil {
 		return domain.PostResult{}, err
 	}
+	// The message is stored. A failed count must not turn that into an error.
+	if audience, warning, err := db.boardAudience(ctx, result.Message); err != nil {
+		result.Warning = fmt.Sprintf("audience not evaluated: %v", err)
+	} else {
+		result.Audience, result.Warning = &audience, warning
+	}
 	return result, nil
 }
 
@@ -1061,6 +1076,12 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 	}
 	scopedView := input.Filters != nil || receiptsFor != "" || input.Since != nil
 
+	// Every poll is a contact, a peek included: the row is what makes the nudge
+	// (a peek) and the poll it asks for agree.
+	if err := db.recordBoardContact(ctx, agent, input.Workspaces); err != nil {
+		return domain.PollResult{}, err
+	}
+
 	var result domain.PollResult
 	run := func(conn *sql.Conn) error {
 		now := db.boardNowUTC()
@@ -1095,22 +1116,29 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		}
 		gap := win.Status == domain.CursorWindowRetentionGap
 
+		subSM, _, err := loadSubscriptionSM(ctx, conn, agent)
+		if err != nil {
+			return err
+		}
 		var effFilters domain.SubscriptionFilters
+		var adhoc *domain.SubscriptionFilters
 		if input.Filters != nil {
 			effFilters, err = input.Filters.Normalised()
 			if err != nil {
 				return err
 			}
+			adhoc = &effFilters
 		} else {
-			subSM, _, subErr := loadSubscriptionSM(ctx, conn, agent)
-			if subErr != nil {
-				return subErr
-			}
 			effFilters = subSM.Filters()
 			if receiptsFor != "" {
 				effFilters.IncludeReceipts = true
 			}
 		}
+		projects, _, err := loadBoardContacts(ctx, conn, agent)
+		if err != nil {
+			return err
+		}
+		reader := domain.NewBoardReader(subSM, adhoc, projects)
 
 		// Unified single indexed range scan over board_events joining board_messages
 		// and current board_receipts (r.seq = e.seq filters out superseded receipt
@@ -1176,7 +1204,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 					return rErr
 				}
 				msg := row.toDomainMessage(&msgSM, now)
-				if !domain.MatchMessageWithFilters(effFilters, msg, agent) {
+				if !reader.Receives(msg) {
 					lastProcessedSeq = evSeq
 					continue
 				}
@@ -1440,7 +1468,7 @@ func (db *DB) Subscribe(ctx context.Context, input domain.SubscribeInput) (domai
 	return rec, nil
 }
 
-// Unsubscribe removes an agent's declarative SubscriptionSM preset (idempotent).
+// Unsubscribe stores the agent's choice to get no broadcasts (idempotent).
 func (db *DB) Unsubscribe(ctx context.Context, agent string) (domain.SubscriptionRecord, error) {
 	agent = strings.TrimSpace(agent)
 	if err := domain.RequireBoardAgent(agent); err != nil {
@@ -1453,7 +1481,7 @@ func (db *DB) Unsubscribe(ctx context.Context, agent string) (domain.Subscriptio
 			return err
 		}
 		if subSM.Unsubscribe() {
-			if saveErr := saveSubscriptionSM(ctx, conn, &subSM, ""); saveErr != nil {
+			if saveErr := saveSubscriptionSM(ctx, conn, &subSM, formatBoardTime(db.boardNowUTC())); saveErr != nil {
 				return saveErr
 			}
 		}

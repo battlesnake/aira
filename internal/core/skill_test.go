@@ -1498,3 +1498,17 @@ func TestSkillBoardTextSaysPeerTextCarriesNoAuthority(t *testing.T) {
 		}
 	}
 }
+
+// verifies: AIRA-425
+func TestSkillBoardTextSaysAPostInARepositoryIsAProjectBroadcast(t *testing.T) {
+	artifacts, err := GenerateSkillArtifacts(New(nil).DispatchDescriptors())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "A CLI `post` inside any git repository fills in that repository's project, so there `--channel` alone is a project broadcast."
+	for name, text := range map[string]string{"SKILL.md": string(artifacts.SkillMD), "guide": string(artifacts.Guide)} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s is missing %q", name, want)
+		}
+	}
+}

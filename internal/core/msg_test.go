@@ -23,6 +23,7 @@ func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
 		VerbMsgClose,
 		VerbMsgRedact,
 		VerbMsgTicketSummary,
+		VerbMsgAgents,
 	}
 	for _, verb := range verbs {
 		if !IsMsgDaemonVerb(verb) {
@@ -278,6 +279,7 @@ func TestMarkPeerText(t *testing.T) {
 		// The caller's own text and plain counts are not peer text.
 		{"post", VerbMsgPost, `{"message":` + message + `}`, false},
 		{"receipt", VerbMsgReceipt, `{"receipt":` + reason + `}`, false},
+		{"agents", VerbMsgAgents, `{"agents":[{"agent":"peer","projects":["p"],"last_seen":""}],"total":1}`, false},
 		{"ticket summary", VerbMsgTicketSummary, `{"open":1,"unacked":1,"total":1}`, false},
 		// The absence of peer text was not established, so the reader is told.
 		{"unreadable payload", VerbMsgPoll, `{"inbox":"text"}`, true},
