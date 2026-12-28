@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use intel_proto::{
-    contains_secret, estimate_tokens, redact_secrets_str, EdgeRecord, IntelConfig, LedgerRecord,
-    ResponseStatus, ScoutDraft, VerificationError, VerificationErrorKind, VerifiedBrief,
+    estimate_tokens, redact_as, redact_slice, EdgeRecord, IntelConfig, LedgerRecord,
+    ResponseStatus, ScoutDraft, TextKind, VerificationError, VerificationErrorKind, VerifiedBrief,
     VerifiedCitation, MAX_BUDGET_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
@@ -203,7 +203,9 @@ pub fn verify_draft_outcome(
             });
         }
 
-        if contains_secret(&citation.anchor) {
+        let norm_path = normalize_rel_path(&citation.path);
+        let kind = TextKind::from_path(&norm_path);
+        if redact_as(&citation.anchor, kind).redacted {
             errors.push(VerificationError {
                 kind: VerificationErrorKind::SecretDetected,
                 item_ref: item_ref.clone(),
@@ -214,7 +216,6 @@ pub fn verify_draft_outcome(
             });
         }
 
-        let norm_path = normalize_rel_path(&citation.path);
         let Some(lines) = load_worktree_lines(worktree_root, &citation.path, &mut file_cache)
         else {
             errors.push(VerificationError {
@@ -258,6 +259,13 @@ pub fn verify_draft_outcome(
 
         let slice_lines = &lines[(citation.start_line - 1) as usize..citation.end_line as usize];
         let slice_text = slice_lines.join("\n");
+        let masked = redact_slice(
+            &norm_path,
+            &lines.join("\n"),
+            citation.start_line,
+            citation.end_line,
+        )
+        .map(|(masked, _)| masked);
 
         if citation.anchor.trim().is_empty() || !slice_text.contains(&citation.anchor) {
             let hint = if citation.anchor.trim().is_empty() {
@@ -268,10 +276,11 @@ pub fn verify_draft_outcome(
                     citation.anchor, citation.start_line, citation.end_line, found_line, norm_path
                 )
             } else {
-                let preview = slice_lines
-                    .first()
-                    .map(|l| l.trim())
+                let preview = masked
+                    .as_ref()
+                    .and_then(|m| m.text.lines().next())
                     .unwrap_or("")
+                    .trim()
                     .chars()
                     .take(80)
                     .collect::<String>();
@@ -297,7 +306,8 @@ pub fn verify_draft_outcome(
             continue;
         }
 
-        if contains_secret(&slice_text) {
+        // Checked to be in range above, so a missing slice cannot be shown to be clean.
+        let Some(masked) = masked.filter(|m| !m.redacted) else {
             errors.push(VerificationError {
                 kind: VerificationErrorKind::SecretDetected,
                 item_ref: item_ref.clone(),
@@ -311,7 +321,7 @@ pub fn verify_draft_outcome(
                 ),
             });
             continue;
-        }
+        };
 
         let is_retired = is_retired_doc_path(store, scope, config, &norm_path, citation)?;
         if is_retired {
@@ -322,8 +332,7 @@ pub fn verify_draft_outcome(
             ));
         }
 
-        let redacted_snippet = redact_secrets_str(&slice_text);
-        let bounded_snippet = bound_snippet(&redacted_snippet, MAX_SNIPPET_CHARS);
+        let bounded_snippet = bound_snippet(&masked.text, MAX_SNIPPET_CHARS);
         verified_citations.push(VerifiedCitation {
             id: citation.id.clone(),
             path: norm_path,
@@ -356,7 +365,7 @@ pub fn verify_draft_outcome(
             });
         }
 
-        if contains_secret(&claim.text) {
+        if prose_holds_secret(&claim.text) {
             errors.push(VerificationError {
                 kind: VerificationErrorKind::SecretDetected,
                 item_ref: item_ref.clone(),
@@ -553,7 +562,7 @@ pub fn verify_draft_outcome(
     let mut verified_test_targets: Vec<String> = Vec::with_capacity(draft.test_targets.len());
     for (idx, target) in draft.test_targets.iter().enumerate() {
         let item_ref = format!("test_target:{idx}");
-        if contains_secret(target) {
+        if prose_holds_secret(target) {
             errors.push(VerificationError {
                 kind: VerificationErrorKind::SecretDetected,
                 item_ref: item_ref.clone(),
@@ -582,7 +591,7 @@ pub fn verify_draft_outcome(
 
     // 6. Secret check on gaps.
     for (idx, gap) in draft.gaps.iter().enumerate() {
-        if contains_secret(gap) {
+        if prose_holds_secret(gap) {
             errors.push(VerificationError {
                 kind: VerificationErrorKind::SecretDetected,
                 item_ref: format!("gap:{idx}"),
@@ -709,6 +718,12 @@ fn load_worktree_lines<'a>(
         cache.insert(key.clone(), loaded);
     }
     cache.get(&key).and_then(|opt| opt.as_deref())
+}
+
+/// Claims and gaps talk about code (`token = cancel_token`), so they are read as source: rejecting
+/// a brief over a variable name costs more than here is to gain. Its evidence is already masked.
+fn prose_holds_secret(text: &str) -> bool {
+    redact_as(text, TextKind::Source).redacted
 }
 
 fn find_anchor_line(lines: &[String], anchor: &str) -> Option<u32> {
@@ -1320,6 +1335,37 @@ mod tests {
         assert!(errs
             .iter()
             .any(|e| e.kind == VerificationErrorKind::SecretDetected));
+    }
+
+    #[test]
+    fn a_rejected_anchor_shows_no_secret_and_a_variable_name_is_no_secret() {
+        let (wt, store, config) = base_fixture("anchor-hint");
+        wt.write(
+            "conf/app.py",
+            "db_password = \"made-up-1\"\npassword = supplied\n",
+        );
+        let cite = |line: u32, anchor: &str| {
+            let mut draft = valid_draft();
+            draft.citations[0].path = "conf/app.py".to_string();
+            draft.citations[0].start_line = line;
+            draft.citations[0].end_line = line;
+            draft.citations[0].anchor = anchor.to_string();
+            draft
+        };
+        let errs = verify_draft(
+            &store,
+            &wt.scope(),
+            &config,
+            &cite(1, "not in the file"),
+            600,
+        )
+        .unwrap_err();
+        let shown = serde_json::to_string(&errs).unwrap();
+        assert!(shown.contains("AnchorMismatch") || shown.contains("anchor_mismatch"));
+        assert!(!shown.contains("made-up-1"), "hint leaked: {shown}");
+
+        let clean = cite(2, "password = supplied");
+        verify_draft(&store, &wt.scope(), &config, &clean, 600).expect("no secret is cited");
     }
 
     #[test]

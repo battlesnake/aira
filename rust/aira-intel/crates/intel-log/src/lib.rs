@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::diagnose::{
-    cluster_failures, diagnose_with_options, fetch_worktree_slice, redact_log_secrets,
-    redact_log_secrets_str, DiagnoseOptions,
+    cluster_failures, diagnose_with_options, fetch_worktree_slice, redact_log_secrets_str,
+    DiagnoseOptions,
 };
 pub use crate::parsers::{parse_log_content, ParsedLog, RawFailure};
 pub use crate::plugin::run_log_parser_plugin;

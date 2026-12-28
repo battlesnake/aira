@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 pub use intel_proto::is_denied_secret_path;
 use intel_proto::{
-    codes, glob_matches, AiraConfigSubset, CitationSite, CommitRecord, DocsConfig, IndexState,
-    IndexStatus, IntelConfig, RedactionResult, SourceSlice, TestCoverageKind, UnitGlob,
-    DEFAULT_DOC_WEIGHT,
+    codes, glob_matches, redact_as, redact_slice, AiraConfigSubset, CitationSite, CommitRecord,
+    DocsConfig, IndexState, IndexStatus, IntelConfig, RedactionResult, SourceSlice,
+    TestCoverageKind, TextKind, UnitGlob, DEFAULT_DOC_WEIGHT,
 };
 use intel_store::{git::resolve_default_branch, IndexStore, StoreError, WorktreeScope};
 use regex::Regex;
@@ -23,113 +23,9 @@ use crate::ToolError;
 
 static CONFINE_CHK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn is_non_secret_token_count_var(key: &str) -> bool {
-    let upper = key
-        .trim()
-        .trim_matches(['"', '\''])
-        .to_ascii_uppercase()
-        .replace('-', "_");
-    upper == "TOKENS"
-        || upper.ends_with("_TOKENS")
-        || upper.ends_with("_TOKEN_BUDGET")
-        || upper.ends_with("_TOKEN_LIMIT")
-        || upper.ends_with("_TOKEN_COUNT")
-        || upper.ends_with("_TOKEN_ESTIMATE")
-}
-
-/// Canonical secret redaction delegated directly to [`intel_proto::redact_secrets`].
-pub fn redact_tool_secrets(text: &str) -> RedactionResult {
-    intel_proto::redact_secrets(text)
-}
-
+/// Masks text that is not known to be source code; see [`intel_proto::redact_secrets`].
 pub fn redact_tool_secrets_str(text: &str) -> String {
     intel_proto::redact_secrets_str(text)
-}
-
-/// Returns `true` when a structured field name (JSON/TOML/YAML/frontmatter key)
-/// represents a credential or secret whose value must be masked (`SEC-3`).
-pub fn is_sensitive_field_key(raw_key: &str) -> bool {
-    let norm = raw_key
-        .trim()
-        .trim_matches(['"', '\''])
-        .to_ascii_lowercase()
-        .replace('-', "_");
-    if norm.is_empty() || is_non_secret_token_count_var(&norm) {
-        return false;
-    }
-    matches!(
-        norm.as_str(),
-        "password"
-            | "passwd"
-            | "pwd"
-            | "db_pass"
-            | "secret"
-            | "secret_key"
-            | "client_secret"
-            | "api_key"
-            | "apikey"
-            | "access_key"
-            | "aws_secret_access_key"
-            | "private_key"
-            | "token"
-            | "auth_token"
-            | "access_token"
-            | "refresh_token"
-            | "session_token"
-            | "bearer_token"
-            | "api_token"
-            | "bot_token"
-            | "github_token"
-            | "gitlab_token"
-            | "slack_token"
-            | "npm_token"
-            | "pypi_token"
-            | "credential"
-            | "credentials"
-    ) || norm.ends_with("_password")
-        || norm.ends_with("_passwd")
-        || norm.ends_with("_pass")
-        || norm.ends_with("_secret")
-        || norm.ends_with("_api_key")
-        || norm.ends_with("_private_key")
-        || norm.ends_with("_access_key")
-        || norm.ends_with("_token")
-}
-
-/// Key-aware recursive JSON value redactor for `query_structured` and ledger `fields` (`SEC-3`).
-pub fn redact_json_value_with_key(
-    key_hint: Option<&str>,
-    val: serde_json::Value,
-) -> serde_json::Value {
-    let force_mask = key_hint.is_some_and(is_sensitive_field_key);
-    match val {
-        serde_json::Value::String(s) => {
-            if force_mask && !s.trim().is_empty() {
-                serde_json::Value::String("[REDACTED]".to_string())
-            } else {
-                serde_json::Value::String(redact_tool_secrets_str(&s))
-            }
-        }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.into_iter()
-                .map(|item| redact_json_value_with_key(key_hint, item))
-                .collect(),
-        ),
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .map(|(k, v)| {
-                    let child_hint = if force_mask && !is_non_secret_token_count_var(&k) {
-                        key_hint
-                    } else {
-                        Some(k.as_str())
-                    };
-                    let redacted_v = redact_json_value_with_key(child_hint, v);
-                    (k, redacted_v)
-                })
-                .collect(),
-        ),
-        other => other,
-    }
 }
 
 /// Collapses newlines and runs of whitespace into a single crisp line bounded to
@@ -628,7 +524,7 @@ pub fn read_redacted_slice(
         Err(StoreError::NotFound(_)) => read_disk_lines(wt_dir, rel_path, start_line, end_line)?,
         Err(e) => return Err(ToolError::Store(e)),
     };
-    let red = redact_tool_secrets(&slice.content);
+    let red = redact_as(&slice.content, TextKind::from_path(rel_path));
     slice.content = red.text;
     slice.redacted = slice.redacted || red.redacted;
     if symbol.is_some() {
@@ -652,30 +548,20 @@ pub fn read_disk_lines(
             ToolError::Io(e)
         }
     })?;
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
-        return Ok(SourceSlice {
-            path: rel_path.to_string(),
-            start_line: 1,
-            end_line: 1,
-            content: String::new(),
-            symbol: None,
-            truncated: false,
+    let start = start_line.max(1);
+    // An empty file or a range past the end gives an empty slice.
+    let (red, end) = redact_slice(rel_path, &content, start, end_line.max(start)).unwrap_or((
+        RedactionResult {
+            text: String::new(),
             redacted: false,
-        });
-    }
-    let s = start_line.max(1) as usize;
-    let e = (end_line.max(start_line) as usize).min(lines.len());
-    let sliced = if s > lines.len() {
-        String::new()
-    } else {
-        lines[s - 1..e].join("\n")
-    };
-    let red = redact_tool_secrets(&sliced);
+            count: 0,
+        },
+        content.lines().count().max(1) as u32,
+    ));
     Ok(SourceSlice {
         path: rel_path.to_string(),
-        start_line: s as u32,
-        end_line: e as u32,
+        start_line: if content.is_empty() { 1 } else { start },
+        end_line: end,
         content: red.text,
         symbol: None,
         truncated: false,

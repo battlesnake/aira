@@ -11,10 +11,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk,
-    DiagnosticFinding, DiffDiagnosticsReport, EdgeConfidence, ImpactNode, ImpactOperation,
-    ImpactParams, ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport,
-    PreflightReport, StructuredQueryResult, SymbolKind, TokenBudget,
+    codes, edge_kind, estimate_tokens, is_credential_key, redact_json_value, redact_slice,
+    CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk, DiagnosticFinding,
+    DiffDiagnosticsReport, EdgeConfidence, ImpactNode, ImpactOperation, ImpactParams,
+    ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport, PreflightReport,
+    StructuredQueryResult, SymbolKind, TokenBudget,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use serde_json::Value;
@@ -25,10 +26,9 @@ use crate::util::{
     git_blob_sha, git_changed_files, git_current_branch, git_dirty_files, git_resolve_base,
     git_show_file, git_unmerged_files, is_denied_secret_path, is_denied_secret_path_in_worktree,
     is_doc_path, is_git_worktree, is_test_path, load_aira_config, normalize_rel_path,
-    redact_json_value_with_key, redact_tool_secrets_str, require_complete_index,
-    resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_term_grace,
-    should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
-    CommandOutput, ResolvedBase,
+    redact_tool_secrets_str, require_complete_index, resolve_worktree_path,
+    run_command_with_timeout, run_command_with_timeout_and_term_grace, should_confine_checker,
+    strip_confine_stderr_lines, wrap_checker_argv_with_confine, CommandOutput, ResolvedBase,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -2220,11 +2220,14 @@ fn extract_conflict_hunks(rel_path: &str, content: &str) -> Vec<ConflictHunk> {
             }
             let ctx_start = start_idx.saturating_sub(CONFLICT_CONTEXT_LINES);
             let ctx_end = (end_idx + CONFLICT_CONTEXT_LINES).min(lines.len().saturating_sub(1));
-            let excerpt = redact_tool_secrets_str(&lines[ctx_start..=ctx_end].join("\n"));
+            let (start_line, end_line) = ((ctx_start + 1) as u32, (ctx_end + 1) as u32);
+            let excerpt = redact_slice(rel_path, content, start_line, end_line)
+                .map(|(masked, _)| masked.text)
+                .unwrap_or_default();
             hunks.push(ConflictHunk {
                 file: rel_path.to_string(),
-                start_line: (ctx_start + 1) as u32,
-                end_line: (ctx_end + 1) as u32,
+                start_line,
+                end_line,
                 excerpt,
             });
             i = end_idx + 1;
@@ -2351,18 +2354,19 @@ fn handle_query_structured(
 
     let steps = parse_selector(&selector)?;
     let raw_matches = eval_selector(&root_val, &steps);
-    let top_key_hint = steps.iter().rev().find_map(|st| match st {
-        SelectorStep::Key(k) => Some(k.as_str()),
+    // The selector may step below a credential key (`$.credentials.user`), where the value alone does
+    // not show that it is secret.
+    let credential_key = steps.iter().find_map(|st| match st {
+        SelectorStep::Key(k) if is_credential_key(k) => Some(k.as_str()),
         _ => None,
     });
 
-    // Secret-redact string values (including credential keys like `password`, `api_key`, `client_secret`) and enforce token budget.
     let mut matches = Vec::new();
     let mut truncated = false;
     let _ = budget.try_consume(16);
 
     for m in raw_matches {
-        let redacted_val = redact_json_value_with_key(top_key_hint, m);
+        let redacted_val = redact_json_value(credential_key, m);
         let serialized = serde_json::to_string(&redacted_val).unwrap_or_default();
         let cost = estimate_tokens(&serialized);
         if budget.try_consume(cost) {

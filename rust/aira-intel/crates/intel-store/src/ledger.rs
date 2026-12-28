@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use intel_proto::{redact_secrets_str, AiraConfigSubset, LedgerRecord};
+use intel_proto::{redact_json_value, redact_secrets_str, AiraConfigSubset, LedgerRecord};
 use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -167,8 +167,7 @@ fn parse_entry_v1(
     let mut fields: BTreeMap<String, Value> = BTreeMap::new();
     let mut status = String::new();
 
-    let redacted_front = redact_secrets_str(front);
-    for line in redacted_front.lines() {
+    for line in front.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -177,11 +176,12 @@ fn parse_entry_v1(
             continue;
         };
         let key = k.trim().to_string();
-        let val = v.trim().to_string();
+        let val = v.trim();
         if key == "status" {
-            status = val;
+            status = redact_secrets_str(val);
         } else {
-            fields.insert(key, Value::String(val));
+            let masked = redact_json_value(Some(&key), Value::String(val.to_string()));
+            fields.insert(key, masked);
         }
     }
 
@@ -220,11 +220,8 @@ fn parse_schema1_ticket(
     json_front: &str,
     body: &str,
 ) -> Option<LedgerRecord> {
-    let redacted_json = redact_secrets_str(json_front);
-    let Value::Object(mut map) = serde_json::from_str::<Value>(&redacted_json)
-        .or_else(|_| serde_json::from_str::<Value>(json_front))
-        .ok()?
-    else {
+    // Parse first, then mask each value by its key: masking the raw text could break the JSON.
+    let Value::Object(mut map) = serde_json::from_str::<Value>(json_front).ok()? else {
         return None;
     };
     let id = map
@@ -237,17 +234,20 @@ fn parse_schema1_ticket(
         .unwrap_or_else(|| redact_secrets_str(&derive_entry_title(body)));
     let status = map
         .remove("status")
-        .and_then(|v| v.as_str().map(ToString::to_string))
+        .and_then(|v| v.as_str().map(redact_secrets_str))
         .unwrap_or_else(|| "open".to_string());
     let class = map
         .remove("kind")
-        .and_then(|v| v.as_str().map(ToString::to_string));
+        .and_then(|v| v.as_str().map(redact_secrets_str));
     let is_dead = is_default_dead_status(&status);
 
-    let mut fields = BTreeMap::new();
-    for (k, v) in map {
-        fields.insert(k, v);
-    }
+    let fields = map
+        .into_iter()
+        .map(|(k, v)| {
+            let masked = redact_json_value(Some(&k), v);
+            (k, masked)
+        })
+        .collect();
 
     Some(LedgerRecord {
         id,

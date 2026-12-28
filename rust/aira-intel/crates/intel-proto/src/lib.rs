@@ -37,7 +37,8 @@ pub use plugin::{
     LogParserPluginOutput, PluginLogFailure, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 pub use redact::{
-    contains_secret, is_denied_secret_path, redact_secrets, redact_secrets_str, RedactionResult,
+    contains_secret, is_credential_key, is_denied_secret_path, redact_as, redact_json_value,
+    redact_secrets, redact_secrets_str, redact_slice, RedactionResult, TextKind,
 };
 pub use rpc::{
     resolve_socket_path, resolve_socket_path_from, DoctorCheck, DoctorParams, DoctorResult,

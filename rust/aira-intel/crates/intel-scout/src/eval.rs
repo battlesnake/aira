@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use intel_proto::{
-    redact_secrets, CommitRecord, DocSection, EdgeRecord, IndexState, IntelConfig, LedgerRecord,
+    redact_slice, CommitRecord, DocSection, EdgeRecord, IndexState, IntelConfig, LedgerRecord,
     ResponseStatus, ScoutParams, SourceSlice, SymbolRecord,
 };
 use intel_store::{IndexStore, RepoMapStats, StoreError, WorktreeScope};
@@ -925,16 +925,12 @@ impl IndexStore for PreCommitEvalStore<'_> {
             let text = snap
                 .file_text_at_parent(&norm)
                 .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
-            let lines: Vec<&str> = text.lines().collect();
-            let total = lines.len() as u32;
-            if total == 0 || start_line > total {
+            let Some((res, clamped_end)) = redact_slice(&norm, &text, start_line, end_line) else {
                 return Err(StoreError::NotFound(format!(
-                    "line {start_line} out of range (1..={total}) for {norm}"
+                    "line {start_line} out of range (1..={}) for {norm}",
+                    text.lines().count()
                 )));
-            }
-            let clamped_end = end_line.min(total);
-            let slice_raw = lines[(start_line - 1) as usize..clamped_end as usize].join("\n");
-            let res = redact_secrets(&slice_raw);
+            };
             return Ok(SourceSlice {
                 path: norm,
                 start_line,

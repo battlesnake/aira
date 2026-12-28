@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    estimate_tokens, redact_secrets_str, IntelConfig, ResponseStatus, ScoutDraft, ScoutParams,
-    VerifiedBrief, VerifiedCitation, DEFAULT_MAX_INPUT_PROMPT_TOKENS, MAX_BUDGET_TOKENS,
-    MAX_SCOUT_RETRIES,
+    estimate_tokens, redact_as, redact_secrets_str, redact_slice, IntelConfig, ResponseStatus,
+    ScoutDraft, ScoutParams, TextKind, VerifiedBrief, VerifiedCitation,
+    DEFAULT_MAX_INPUT_PROMPT_TOKENS, MAX_BUDGET_TOKENS, MAX_SCOUT_RETRIES,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use intel_verify::{
@@ -313,10 +313,7 @@ impl LocalScoutEngine {
                 messages.push(resp.clone());
                 for tc in &resp.tool_calls {
                     let tool_out = execute_bounded_tool(store, scope, tc);
-                    messages.push(ChatMessage::tool_result(
-                        tc.id.clone(),
-                        redact_secrets_str(&tool_out),
-                    ));
+                    messages.push(ChatMessage::tool_result(tc.id.clone(), tool_out));
                 }
                 if iter + 1 == MAX_TOOL_ITERATIONS {
                     messages.push(ChatMessage::user(format!(
@@ -550,7 +547,8 @@ fn build_initial_user_prompt(
 
     for (idx, cand) in bundle.candidates.iter().take(12).enumerate() {
         let retired_tag = if cand.retired { " [RETIRED]" } else { "" };
-        let snippet_preview: String = redact_secrets_str(&cand.snippet)
+        let snippet_preview: String = redact_as(&cand.snippet, TextKind::from_path(&cand.path))
+            .text
             .chars()
             .take(260)
             .collect();
@@ -683,7 +681,11 @@ fn execute_bounded_tool(store: &dyn IndexStore, scope: &WorktreeScope, call: &To
         other => json!({"error": format!("unsupported read-only tool {other:?}")}),
     };
 
-    let text = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+    let mut text = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+    if call.function.name != "read_lines" {
+        // `read_lines` has masked its lines by file type.
+        text = redact_secrets_str(&text);
+    }
     // Hard cap single tool output to keep prompt compact.
     if text.chars().count() > 2400 {
         let truncated: String = text.chars().take(2400).collect();
@@ -806,21 +808,18 @@ fn verify_live_anchor(
 ) -> Option<(u32, u32, String, String)> {
     let resolved = resolve_worktree_path(worktree_root, norm_path)?;
     let content = fs::read_to_string(resolved).ok()?;
-    let lines: Vec<&str> = content.lines().map(|l| l.trim_end_matches('\r')).collect();
-    if lines.is_empty() {
+    let line_count = u32::try_from(content.lines().count()).unwrap_or(u32::MAX);
+    if line_count == 0 {
         return None;
     }
-    let line_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     let s = start_line.clamp(1, line_count);
     let e = end_line.clamp(s, line_count).min(s.saturating_add(12));
-    let slice = lines[(s - 1) as usize..e as usize].join("\n");
-    let redacted = redact_secrets_str(&slice);
-    let anchor = lines[(s - 1) as usize..e as usize]
-        .iter()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-        .map(redact_secrets_str)
-        .filter(|a| !a.is_empty())?;
+    let redacted = redact_slice(norm_path, &content, s, e)?.0.text;
+    let anchor = redacted
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .to_string();
     let snippet: String = redacted.chars().take(180).collect();
     Some((s, e, anchor, snippet))
 }

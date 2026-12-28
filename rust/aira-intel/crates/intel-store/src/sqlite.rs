@@ -15,9 +15,9 @@ use intel_parse::{
 };
 use intel_proto::{
     edge_kind, escape_fts5_term, expand_fts_or_query, is_denied_secret_path, normalize_rel_path,
-    redact_secrets, split_identifier_tokens, CommitRecord, DocSection, EdgeConfidence, EdgeRecord,
-    EmbedScope, IndexState, IndexStatus, LedgerRecord, PluginMode, SourceSlice, SymbolKind,
-    SymbolRecord, SyncData,
+    redact_as, redact_slice, split_identifier_tokens, CommitRecord, DocSection, EdgeConfidence,
+    EdgeRecord, EmbedScope, IndexState, IndexStatus, LedgerRecord, PluginMode, SourceSlice,
+    SymbolKind, SymbolRecord, SyncData, TextKind,
 };
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -1231,7 +1231,7 @@ impl SqliteIndexStore {
                 for row in rows {
                     let (path, slug, heading, blob_sha, body_text) = row.map_err(sql_err)?;
                     let raw = format!("{path} — {heading}\n{body_text}");
-                    let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                    let text = redact_and_clamp(&path, &raw, MAX_EMBED_CHUNK_BYTES);
                     if !text.is_empty() {
                         chunks.push(EmbedChunk {
                             item_id: format!("doc:{path}:{slug}"),
@@ -1272,7 +1272,7 @@ impl SqliteIndexStore {
                     } else {
                         format!("{id} [{status}] {title}\n{excerpt}")
                     };
-                    let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                    let text = redact_and_clamp(&file, &raw, MAX_EMBED_CHUNK_BYTES);
                     if !text.is_empty() {
                         chunks.push(EmbedChunk {
                             item_id: format!("ledger:{id}"),
@@ -1314,7 +1314,7 @@ impl SqliteIndexStore {
                 } else {
                     format!("{file} :: {qualified_name}\n{signature}")
                 };
-                let text = redact_and_clamp(&raw, MAX_EMBED_CHUNK_BYTES);
+                let text = redact_and_clamp(&file, &raw, MAX_EMBED_CHUNK_BYTES);
                 if !text.is_empty() {
                     chunks.push(EmbedChunk {
                         item_id: format!("sym:{id}"),
@@ -2184,18 +2184,13 @@ impl IndexStore for SqliteIndexStore {
         }
 
         let content = fs::read_to_string(&abs)?;
-        let lines: Vec<&str> = content.lines().collect();
-        let total_lines = lines.len() as u32;
-
-        if start_line == 0 || end_line < start_line || start_line > total_lines {
+        let Some((redacted, clamped_end)) = redact_slice(&norm, &content, start_line, end_line)
+        else {
             return Err(StoreError::Backend(format!(
-                "line range {start_line}..={end_line} out of bounds for {norm} ({total_lines} lines)"
+                "line range {start_line}..={end_line} out of bounds for {norm} ({} lines)",
+                content.lines().count()
             )));
-        }
-
-        let clamped_end = end_line.min(total_lines);
-        let slice_raw = lines[(start_line - 1) as usize..clamped_end as usize].join("\n");
-        let redacted = redact_secrets(&slice_raw);
+        };
 
         Ok(SourceSlice {
             path: norm,
@@ -3155,8 +3150,8 @@ fn insert_file_fts(tx: &Connection, path: &str, language: &str) -> Result<(), St
     Ok(())
 }
 
-fn redact_and_clamp(raw: &str, max_bytes: usize) -> String {
-    let redacted = redact_secrets(raw).text;
+fn redact_and_clamp(path: &str, raw: &str, max_bytes: usize) -> String {
+    let redacted = redact_as(raw, TextKind::from_path(path)).text;
     let trimmed = redacted.trim();
     if trimmed.len() <= max_bytes {
         trimmed.to_string()

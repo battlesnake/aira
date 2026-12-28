@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, redact_secrets, EmbedParams, EmbedResult, EmbedScope, IndexState, IntelConfig,
+    codes, redact_as, EmbedParams, EmbedResult, EmbedScope, IndexState, IntelConfig, TextKind,
 };
 use intel_scout::{HttpEmbeddingProvider, HttpError, LocalGpuClient, RetrievalError};
 use intel_store::{
@@ -333,8 +333,16 @@ pub fn run_embed(
     let total_batches = to_embed.len().div_ceil(batch_size);
 
     for (batch_idx, batch) in to_embed.chunks(batch_size).enumerate() {
-        let redacted_inputs: Vec<String> =
-            batch.iter().map(|c| redact_secrets(&c.text).text).collect();
+        let redacted_inputs: Vec<String> = batch
+            .iter()
+            .map(|c| {
+                redact_as(
+                    &c.text,
+                    TextKind::from_path(c.path.as_deref().unwrap_or("")),
+                )
+                .text
+            })
+            .collect();
 
         let (vectors, returned_model) = embed_batch_with_retry(
             &provider,
