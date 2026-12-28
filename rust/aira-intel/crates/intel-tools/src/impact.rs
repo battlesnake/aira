@@ -1473,8 +1473,8 @@ fn run_checker_with(
     }
 
     let raw_stderr = String::from_utf8_lossy(&out.stderr);
+    let confine_lines = raw_stderr.lines().filter(|l| l.starts_with("confine: "));
     if confined {
-        let mut confine_lines = raw_stderr.lines().filter(|l| l.starts_with("confine: "));
         // `ran=no` opens the trailer of a job whose command was never executed.
         if let Some(line) = confine_lines.clone().find(|l| l.contains(": ran=no ")) {
             return Err(CheckerRunError::NeverRan(if out.timed_out {
@@ -1486,7 +1486,11 @@ fn run_checker_with(
                 format!("checker `{checker_name}` unevaluated: never ran ({line})")
             }));
         }
-        if confine_lines.any(|l| l.contains(" terminated-by=deadline:wall")) {
+        // The bound's own state: `terminated-by=` can name another cause for the same run.
+        if confine_lines
+            .clone()
+            .any(|l| l.contains(" timeout=") && l.contains(":fired-"))
+        {
             return Err(CheckerRunError::TimedOut(format!(
                 "checker `{checker_name}` timed out after {run_timeout_ms} ms of run time"
             )));
@@ -1501,6 +1505,15 @@ fn run_checker_with(
         } else {
             format!("checker `{checker_name}` timed out after {run_timeout_ms} ms of run time")
         }));
+    }
+    // Killed some other way (`terminated-by=oom`): its output can be partial and still parse.
+    if let Some(line) = confine_lines
+        .filter(|_| confined)
+        .find(|l| l.contains(" terminated-by=") && !l.contains(" terminated-by=normal"))
+    {
+        return Err(CheckerRunError::Failed(format!(
+            "checker `{checker_name}` was killed before it finished ({line})"
+        )));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let cleaned_stderr = if confined {
@@ -2582,7 +2595,10 @@ mod tests {
     // verifies: AIRA-423
     #[test]
     fn checker_admission_wait_does_not_count_as_run_time() {
-        let (_dir, bin) = fake_aira("waits", "sleep 0.6; echo '[]'");
+        let (_dir, bin) = fake_aira(
+            "waits",
+            "sleep 0.6; echo '[]'; echo 'confine: slice=aira.slice name=x terminated-by=normal timeout=100ms:not-reached' >&2",
+        );
         let got = run_fake(&bin, 100, Duration::from_secs(20));
         assert!(
             matches!(got, Ok(0)),
@@ -2654,12 +2670,29 @@ mod tests {
     #[test]
     fn checker_killed_by_the_confine_run_bound_is_timed_out() {
         // The partial output parses, so only the trailer says the run was cut short.
+        // `terminated-by=` can name another cause for a run that the bound killed.
+        for cause in ["deadline:wall", "oom", "unevaluated"] {
+            let (_dir, bin) = fake_aira(
+                "bound",
+                &format!("echo '[]'; echo 'confine: slice=aira.slice name=x terminated-by={cause} timeout=100ms:fired-kill-completed' >&2; exit 137"),
+            );
+            let got = run_fake(&bin, 100, Duration::from_secs(20));
+            assert!(
+                matches!(got, Err(CheckerRunError::TimedOut(_))),
+                "{cause}: {got:?}"
+            );
+        }
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_killed_for_memory_is_failed_even_when_its_partial_output_parses() {
         let (_dir, bin) = fake_aira(
-            "bound",
-            "echo '[]'; echo 'confine: slice=aira.slice name=x terminated-by=deadline:wall timeout=100ms:fired-kill-completed' >&2; exit 137",
+            "oom",
+            "echo '[]'; echo 'confine: slice=aira.slice name=x terminated-by=oom timeout=15s:not-reached' >&2; exit 137",
         );
         let got = run_fake(&bin, 100, Duration::from_secs(20));
-        assert!(matches!(got, Err(CheckerRunError::TimedOut(_))), "{got:?}");
+        assert!(matches!(got, Err(CheckerRunError::Failed(_))), "{got:?}");
     }
 
     #[test]

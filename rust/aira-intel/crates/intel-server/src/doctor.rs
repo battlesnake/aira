@@ -403,7 +403,7 @@ fn index_state_check(
     );
     if let Some(default) = default_sha.filter(|d| state.complete && *d != sha) {
         detail.push_str(&format!(
-            " (base is stale: the default branch is at {default}; `aira intel sync` or the next index query updates it)"
+            " (base is stale: the default branch is at {default}; `aira intel sync` updates it)"
         ));
     }
     if state.syncing {
@@ -698,14 +698,6 @@ mod tests {
         };
         let backend = LiveBackend::with_cache_dir(tmp.path().join("cache"));
         let scope = resolve_git_scope_for_dir(&repo).expect("scope");
-        backend
-            .sync(&scope, &SyncParams { force: true })
-            .expect("sync");
-        let synced = git(&["rev-parse", "HEAD"]);
-
-        // origin/main moves ahead of local main, as after a `git fetch`.
-        let fetched = git(&["commit-tree", "-p", "HEAD", "-m", "newer", "HEAD^{tree}"]);
-        git(&["update-ref", "refs/remotes/origin/main", &fetched]);
 
         let ctx = DoctorContext {
             daemon_pid: 1,
@@ -725,6 +717,20 @@ mod tests {
                 .expect("scope.index")
                 .detail
         };
+
+        // Never synced: there is no base to call stale.
+        let detail = index_detail();
+        assert!(detail.contains("base_sha=none"), "{detail}");
+        assert!(!detail.contains("base is stale"), "{detail}");
+
+        backend
+            .sync(&scope, &SyncParams { force: true })
+            .expect("sync");
+        let synced = git(&["rev-parse", "HEAD"]);
+
+        // origin/main moves ahead of local main, as after a `git fetch`.
+        let fetched = git(&["commit-tree", "-p", "HEAD", "-m", "newer", "HEAD^{tree}"]);
+        git(&["update-ref", "refs/remotes/origin/main", &fetched]);
         let detail = index_detail();
         assert!(detail.contains(&format!("base_sha={synced}")), "{detail}");
         assert!(
