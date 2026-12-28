@@ -7,7 +7,7 @@ use intel_log::{
     diagnose_with_options, handle_diagnose, DiagnoseOptions, LogError, SystemJobLogResolver,
 };
 use intel_proto::{
-    codes, contains_secret, CommitRecord, DiagnoseParams, DocSection, EdgeRecord, IndexState,
+    codes, redact_secrets, CommitRecord, DiagnoseParams, DocSection, EdgeRecord, IndexState,
     IntelConfig, LedgerRecord, PluginsConfig, SourceSlice, SymbolKind, SymbolRecord,
 };
 use intel_store::{IndexStore, StoreError, StubStore, WorktreeScope};
@@ -967,10 +967,10 @@ fn plugin_handled_fallback_and_timeout() {
     assert_eq!(c.id, "ratchet-1");
     assert_eq!(c.rerun_cmd.as_deref(), Some("make check-ratchet"));
     assert!(c.summary.contains("[REDACTED]"));
-    assert!(!contains_secret(&c.summary));
+    assert!(!redact_secrets(&c.summary).redacted);
     let t_slice = c.test_slice.as_ref().expect("plugin test slice");
     assert!(t_slice.redacted);
-    assert!(!contains_secret(&t_slice.content));
+    assert!(!redact_secrets(&t_slice.content).redacted);
     assert!(c.callee_slice.is_some());
 
     // 2. Plugin returns handled: false -> clean fallback to built-in ruff parser
@@ -1061,7 +1061,7 @@ fn gate_directory_job_name_huge_log_redaction_and_budget_truncation() {
     assert!(!serialized.contains("ghp_1234567890"));
     assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE"));
     assert!(!serialized.contains("admin:supersecret"));
-    assert!(!contains_secret(&serialized));
+    assert!(!redact_secrets(&serialized).redacted);
     assert!(
         resp.result.clusters[0]
             .test_slice

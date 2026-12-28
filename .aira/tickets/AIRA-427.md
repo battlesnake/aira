@@ -13,6 +13,8 @@ down four times (three text patterns and the structured masker), and slices were
    value. Logs and messages count as text.
 3. `redact_slice` masks private keys in the whole file and then cuts the lines. Every slice reader uses it.
 4. Ledger front matter is parsed first and masked by key; the fallback to unmasked text is deleted.
-5. The deny list compares whole names, so `id_rsa_test.go` is indexed and `terraform.tfvars` is refused.
+5. `query_structured` masks the parsed document once, before the selector runs. A match has lost its key (`$.db.*`), so
+   masking matches one by one missed them; a filter now also compares with the masked value.
+6. The deny list compares whole names, so `id_rsa_test.go` is indexed and `terraform.tfvars` is refused.
 
 Masking stays best effort. The limits are in the comment at the top of `redact.rs` and in docs/guide/code-intel.md.

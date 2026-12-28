@@ -371,4 +371,4 @@ All Rust crates share exact serde structs from `intel-proto`:
 - `SourceSlice` (`path`, `start_line`, `end_line`, `content`, `symbol?`, `truncated`, `redacted`)
 - `TokenBudget` helper (`estimate_tokens`, `try_consume`, `try_consume_text`, `truncate_text`)
 - `redact_secrets(text: &str) -> RedactionResult` & `redact_secrets_str(text: &str) -> String`
-- `redact_as(text, TextKind)` (source code or other text), `redact_slice(path, content, start, end)` (masks keys in the whole file, then cuts), `redact_json_value(key, value)` & `is_credential_key(key)`
+- `redact_as(text, TextKind)` (source code or other text), `redact_slice(path, content, start, end)` (masks keys in the whole file, then cuts), `redact_json_value(key, value)`

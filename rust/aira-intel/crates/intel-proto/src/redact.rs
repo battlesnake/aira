@@ -6,16 +6,24 @@
 //! - private key blocks, including a slice cut out of the middle of one ([`redact_slice`]);
 //! - `key separator value` on one line, where [`is_credential_key`] says the key names a
 //!   credential and the separator is `=`, `:` or `:=`;
-//! - `scheme://user:password@host` URLs, tokens with a well-known prefix, and `Bearer` headers;
+//! - `scheme://user:password@host` URLs, tokens with a well-known prefix, `Bearer` tokens and
+//!   `Authorization: Basic` headers;
 //! - in parsed data ([`redact_json_value`]), every string and number below a credential key.
 //!
 //! It does **not** find a secret under a name that does not look like one, a literal passed to a
 //! function (`connect("...")`, `Secret::new("...")`), a list or a block after a credential key in
-//! plain text, a value that continues on another line, XML element text, or anything encoded. An
-//! unquoted value ends at the first white space, so the rest of an unquoted pass phrase that
-//! contains spaces stays visible. In source code an unquoted value without a digit is taken for a
-//! name in most positions and stays visible, also in a comment. `redacted: false` therefore means
-//! "none of the known shapes was found", never "this text holds no secret".
+//! plain text, a value that continues on another line, XML element text, or anything encoded. Other
+//! forms than `key separator value` are not read either: `key => value`, a comparison
+//! (`password == "..."`), `#define API_KEY "..."`, `char password[] = "..."`. The names `pass`,
+//! `auth`, `secret_id` and `session_key` do not count as credentials. Of a private key without an END
+//! line only plain lines of base64 below the BEGIN line are found, not quoted ones.
+//!
+//! An unquoted value ends at the first white space, so the rest of an unquoted pass phrase that
+//! contains spaces stays visible. After `:` a first word of fewer than 8 letters with more words
+//! behind it is taken for prose and stays visible too (`password: hunter two`). In source code an
+//! unquoted value without a digit is taken for a name in most positions and stays visible, also in a
+//! comment. `redacted: false` therefore means "none of the known shapes was found", never "this text
+//! holds no secret".
 
 use std::borrow::Cow;
 use std::path::{Component, Path};
@@ -118,7 +126,7 @@ fn key_words(key: &str) -> Vec<String> {
 /// in a word that describes the credential (`token_count`). Of a dotted name only the last part
 /// counts, so `spring.datasource.password` is a credential and `secret.go` is not. `tokens` alone
 /// is a quantity here, because this tool reports token budgets everywhere.
-pub fn is_credential_key(raw_key: &str) -> bool {
+fn is_credential_key(raw_key: &str) -> bool {
     let key = raw_key.trim().trim_matches(['"', '\'', '`']);
     let key = key.rsplit('.').next().unwrap_or(key);
     if matches!(key, "PWD" | "OLDPWD") {
@@ -213,7 +221,12 @@ pub fn is_denied_secret_path(path: &Path) -> bool {
     };
     anywhere
         || is_secret_file_name(name)
-        || (name == "credentials" && parents.last().is_some_and(|p| p == ".aws"))
+        || parents.last().is_some_and(|parent| {
+            matches!(
+                (parent.as_str(), name.as_str()),
+                (".aws", "credentials") | (".kube", "config") | (".docker", "config.json")
+            )
+        })
 }
 
 fn without_backup_suffix(name: &str) -> String {
@@ -236,12 +249,13 @@ fn is_secret_file_name(name: &str) -> bool {
         _ => {}
     }
     match ext.as_str() {
-        "tfvars" | "p12" | "pfx" | "jks" | "keystore" => return true,
+        "tfvars" | "tfstate" | "p12" | "pfx" | "ppk" | "jks" | "keystore" => return true,
         "json" => {
             let stem = name.trim_end_matches(".json").replace('_', "-");
             if name.ends_with(".tfvars.json")
                 || stem.ends_with("credentials")
                 || stem.starts_with("service-account")
+                || stem.starts_with("client-secret")
             {
                 return true;
             }
@@ -314,8 +328,8 @@ pub fn redact_secrets_str(text: &str) -> String {
     redact_secrets(text).text
 }
 
-/// Returns true if `text` contains anything that [`redact_secrets`] would mask.
-pub fn contains_secret(text: &str) -> bool {
+#[cfg(test)]
+fn contains_secret(text: &str) -> bool {
     redact_secrets(text).redacted
 }
 
@@ -389,22 +403,23 @@ fn is_key_material(between: &str) -> bool {
 // URLs, known tokens, bearer headers --------------------------------------------------------------
 
 /// `scheme://user:password@host`. The user may be empty (Redis). The password ends at the `@` that
-/// is followed by a whole host, so it may contain `@` and `/`.
+/// is followed by a whole host, so it may contain `@` and `/`. A user does not begin with `[`: that
+/// is an IPv6 host.
 static URL_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(\b[A-Za-z][A-Za-z0-9+.-]*://)([^:\s/@'"`]*:([^\s'"`]+?))(@[^\s'"`/@?#]*(?:[\s'"`/?#]|$))"#,
+        r#"(\b[A-Za-z][A-Za-z0-9+.-]*://)((?:[^:\s/@'"`\[][^:\s/@'"`]*)?:([^\s'"`]+?))(@[^\s'"`/@?#]*(?:[\s'"`/?#]|$))"#,
     )
     .expect("valid URL password regex")
 });
 
-/// `host:8080/...@...` is a port and a path, not a password.
+/// `host:8080/...@...` is a port and a path, not a password, and `file://C:/...` is a drive.
 static URL_PORT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{1,5}[/?#]").expect("valid URL port regex"));
 
 fn mask_url_passwords(text: &str) -> (String, usize) {
     let mut count = 0;
     let masked = URL_PASSWORD_RE.replace_all(text, |caps: &regex::Captures<'_>| {
-        if URL_PORT_RE.is_match(&caps[3]) {
+        if URL_PORT_RE.is_match(&caps[3]) || caps[1].eq_ignore_ascii_case("file://") {
             return caps[0].to_string();
         }
         count += 1;
@@ -430,7 +445,10 @@ fn mask_known_tokens(text: &str) -> (String, usize) {
 }
 
 static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer regex")
+    Regex::new(
+        r#"(?i)(\bBearer[ \t]+|\bAuthorization["'\\]*[ \t]*[:=][ \t]*["'\\]*Basic[ \t]+)([A-Za-z0-9._~+/=-]{8,})"#,
+    )
+    .expect("valid bearer regex")
 });
 
 fn mask_bearer_tokens(text: &str) -> (String, usize) {
@@ -633,6 +651,7 @@ fn secret_span(line: &str, place: &ValuePlace<'_>, kind: TextKind) -> Option<(us
         place.separator != ":"
             || ends_string
             || after.trim_start_matches(CLOSERS).is_empty()
+            || after.starts_with("# ")
             || value.chars().count() >= 8
             || value.contains(|c: char| !c.is_alphabetic())
     };
@@ -1121,6 +1140,15 @@ password: supersecretalpha
             ("password=abc'def,x&y=z", "password=[REDACTED]"),
             ("password=x9", "password=[REDACTED]"),
             ("password: hunter\nnext", "password: [REDACTED]\nnext"),
+            ("password: hunter # prod", "password: [REDACTED] # prod"),
+            (
+                "Authorization: Basic TUFERS1VUDpWQUxVRQ==",
+                "Authorization: Basic [REDACTED]",
+            ),
+            (
+                r#"{"Authorization": "Basic TUFERS1VUDpWQUxVRQ=="}"#,
+                r#"{"Authorization": "Basic [REDACTED]"}"#,
+            ),
             ("password=\"ab1\"", "password=\"[REDACTED]\""),
             ("password='it''s made-up'", "password='[REDACTED]'"),
             ("password=abcdefgh(1", "password=[REDACTED]"),
@@ -1169,6 +1197,7 @@ password: supersecretalpha
             "token=%s password=%(password)s",
             "token: %#v",
             "msg = \"unknown token: lane reason\"",
+            "unknown token: lane #3",
             "[`TokenStream`]: https://example.com/doc.html",
             "fn hash(password: &str, salt: &str)",
             "password=",
@@ -1184,6 +1213,9 @@ password: supersecretalpha
             "3 tokens: 1200, gate_pass: clean",
             "http://localhost:8080/path/@scope/pkg",
             "https://example.com/@user",
+            "http://[::1]:8080/a@b",
+            "file://C:/src/node_modules/@types/x",
+            "Authorization: Basic authentication is off",
         ] {
             assert_eq!(text(input), input);
         }
@@ -1299,6 +1331,12 @@ password: supersecretalpha
             "server.key.old",
             ".envrc",
             "home/.NETRC~",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "client_secret_123.json",
+            "putty.ppk",
+            "home/.kube/config",
+            "home/.docker/config.json",
         ] {
             assert!(
                 is_denied_secret_path(Path::new(denied)),
@@ -1316,6 +1354,8 @@ password: supersecretalpha
             "docs/credentials.md",
             "deploy/service-account.yaml",
             "src/npmrc.ts",
+            "deploy/config.json",
+            "src/tfstate.go",
         ] {
             assert!(
                 !is_denied_secret_path(Path::new(allowed)),

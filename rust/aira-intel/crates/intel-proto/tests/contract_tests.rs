@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use intel_proto::{
-    codes, contains_secret, cosine_similarity, decode_f16_le, edge_kind, encode_f16_le,
-    estimate_tokens, expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, redact_secrets,
+    codes, cosine_similarity, decode_f16_le, edge_kind, encode_f16_le, estimate_tokens,
+    expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, redact_secrets,
     split_identifier_tokens, AiraConfigSubset, CallerGroups, CheckerOutcome, CheckerStatus,
     CitationsConfig, CommitRecord, DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport,
     DocSection, DocWeightRule, DocsConfig, DocsOperation, DocsParams, DocsResult, DoctorCheck,
@@ -628,7 +628,7 @@ MIIEpAIBAAKCAQEAtest
 -----END RSA PRIVATE KEY-----
 safe_value = 42";
 
-    assert!(contains_secret(sample));
+    assert!(redact_secrets(sample).redacted);
     let res = redact_secrets(sample);
     assert!(res.redacted);
     assert!(res.count >= 7);
@@ -645,7 +645,7 @@ safe_value = 42";
         .contains("https://[REDACTED]@internal.example.local/api"));
     assert!(res.text.contains("api_key = \"[REDACTED]\""));
     assert!(res.text.contains("safe_value = 42"));
-    assert!(!contains_secret(&res.text));
+    assert!(!redact_secrets(&res.text).redacted);
 }
 
 #[test]

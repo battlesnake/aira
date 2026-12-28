@@ -8,17 +8,18 @@ use std::path::Path;
 
 use intel_parse::{github_slug, DefaultMarkdownExtractor, MarkdownExtractor};
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, glob_matches, redact_json_value, CitationSite, CommitRecord,
-    DocSection, DocsConfig, DocsOperation, DocsParams, DocsResult, ExclusionsSummary,
-    GpuMapSummary, IndexHint, IndexState, IntelConfig, LanguageCount, LedgerClassSchema,
-    LedgerDetail, LedgerRecord, RepoMapResult, TokenBudget, TopDocSummary, UnitCount,
+    codes, edge_kind, estimate_tokens, glob_matches, redact_json_value, redact_secrets_str,
+    CitationSite, CommitRecord, DocSection, DocsConfig, DocsOperation, DocsParams, DocsResult,
+    ExclusionsSummary, GpuMapSummary, IndexHint, IndexState, IntelConfig, LanguageCount,
+    LedgerClassSchema, LedgerDetail, LedgerRecord, RepoMapResult, TokenBudget, TopDocSummary,
+    UnitCount,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
     compact_one_line_preview, doc_weight_and_retired, git_recent_commits, load_aira_config,
-    normalize_rel_path, read_redacted_slice, redact_tool_secrets_str, require_complete_index,
-    resolve_worktree_path, unit_prefix_from_glob,
+    normalize_rel_path, read_redacted_slice, require_complete_index, resolve_worktree_path,
+    unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -650,13 +651,13 @@ fn load_ledger_entry_from_disk(
 }
 
 fn redact_ledger_record(record: &mut LedgerRecord) {
-    record.title = redact_tool_secrets_str(&record.title);
-    record.status = redact_tool_secrets_str(&record.status);
+    record.title = redact_secrets_str(&record.title);
+    record.status = redact_secrets_str(&record.status);
     if let Some(ref mut cls) = record.class {
-        *cls = redact_tool_secrets_str(cls);
+        *cls = redact_secrets_str(cls);
     }
     if let Some(ref mut excerpt) = record.body_excerpt {
-        *excerpt = redact_tool_secrets_str(excerpt);
+        *excerpt = redact_secrets_str(excerpt);
     }
     for (k, v) in &mut record.fields {
         let taken = std::mem::replace(v, serde_json::Value::Null);
@@ -735,10 +736,8 @@ fn handle_search(
 
     for (_, _, mut sec) in scored {
         sec.blob_sha = None;
-        sec.heading = compact_one_line_preview(
-            &redact_tool_secrets_str(&sec.heading),
-            MAX_SEARCH_PREVIEW_CHARS,
-        );
+        sec.heading =
+            compact_one_line_preview(&redact_secrets_str(&sec.heading), MAX_SEARCH_PREVIEW_CHARS);
         sec.slug = compact_one_line_preview(&sec.slug, MAX_SEARCH_PREVIEW_CHARS);
 
         let cost = estimate_tokens(&sec.path)

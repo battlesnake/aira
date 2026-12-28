@@ -23,11 +23,6 @@ use crate::ToolError;
 
 static CONFINE_CHK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Masks text that is not known to be source code; see [`intel_proto::redact_secrets`].
-pub fn redact_tool_secrets_str(text: &str) -> String {
-    intel_proto::redact_secrets_str(text)
-}
-
 /// Collapses newlines and runs of whitespace into a single crisp line bounded to
 /// `max_chars` Unicode scalar values (appending `"..."` when trimmed).
 pub fn compact_one_line_preview(text: &str, max_chars: usize) -> String {

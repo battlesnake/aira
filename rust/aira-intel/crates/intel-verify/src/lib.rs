@@ -170,7 +170,7 @@ pub fn verify_draft_outcome(
     max_tokens: u32,
 ) -> Result<VerificationOutcome, VerifyError> {
     let mut errors: Vec<VerificationError> = Vec::new();
-    let mut file_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
     let worktree_root = Path::new(&scope.worktree_dir);
 
     // Track declared vs valid citations and retired citation IDs.
@@ -216,7 +216,7 @@ pub fn verify_draft_outcome(
             });
         }
 
-        let Some(lines) = load_worktree_lines(worktree_root, &citation.path, &mut file_cache)
+        let Some(content) = load_worktree_file(worktree_root, &citation.path, &mut file_cache)
         else {
             errors.push(VerificationError {
                 kind: VerificationErrorKind::MissingPath,
@@ -233,6 +233,7 @@ pub fn verify_draft_outcome(
             continue;
         };
 
+        let lines: Vec<&str> = content.lines().collect();
         let line_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
         if citation.start_line == 0
             || citation.end_line == 0
@@ -259,18 +260,13 @@ pub fn verify_draft_outcome(
 
         let slice_lines = &lines[(citation.start_line - 1) as usize..citation.end_line as usize];
         let slice_text = slice_lines.join("\n");
-        let masked = redact_slice(
-            &norm_path,
-            &lines.join("\n"),
-            citation.start_line,
-            citation.end_line,
-        )
-        .map(|(masked, _)| masked);
+        let masked = redact_slice(&norm_path, content, citation.start_line, citation.end_line)
+            .map(|(masked, _)| masked);
 
         if citation.anchor.trim().is_empty() || !slice_text.contains(&citation.anchor) {
             let hint = if citation.anchor.trim().is_empty() {
                 "provide a non-empty verbatim substring from the cited lines as anchor".to_string()
-            } else if let Some(found_line) = find_anchor_line(lines, &citation.anchor) {
+            } else if let Some(found_line) = find_anchor_line(&lines, &citation.anchor) {
                 format!(
                     "anchor {:?} was not in lines {}..={}, but appears at line {} of {:?}; update start_line/end_line",
                     citation.anchor, citation.start_line, citation.end_line, found_line, norm_path
@@ -696,11 +692,11 @@ pub fn resolve_worktree_path(worktree_root: &Path, raw_path: &str) -> Option<Pat
     Some(joined)
 }
 
-fn load_worktree_lines<'a>(
+fn load_worktree_file<'a>(
     worktree_root: &Path,
     raw_path: &str,
-    cache: &'a mut HashMap<String, Option<Vec<String>>>,
-) -> Option<&'a [String]> {
+    cache: &'a mut HashMap<String, Option<String>>,
+) -> Option<&'a str> {
     let key = normalize_rel_path(raw_path);
     if !cache.contains_key(&key) {
         let loaded = resolve_worktree_path(worktree_root, raw_path).and_then(|resolved| {
@@ -708,12 +704,7 @@ fn load_worktree_lines<'a>(
             if !meta.is_file() {
                 return None;
             }
-            let content = fs::read_to_string(&resolved).ok()?;
-            let lines: Vec<String> = content
-                .lines()
-                .map(|l| l.trim_end_matches('\r').to_string())
-                .collect();
-            Some(lines)
+            fs::read_to_string(&resolved).ok()
         });
         cache.insert(key.clone(), loaded);
     }
@@ -726,7 +717,7 @@ fn prose_holds_secret(text: &str) -> bool {
     redact_as(text, TextKind::Source).redacted
 }
 
-fn find_anchor_line(lines: &[String], anchor: &str) -> Option<u32> {
+fn find_anchor_line(lines: &[&str], anchor: &str) -> Option<u32> {
     // Handle single-line anchors directly; for multi-line anchors search full text.
     if !anchor.contains('\n') {
         for (idx, line) in lines.iter().enumerate() {

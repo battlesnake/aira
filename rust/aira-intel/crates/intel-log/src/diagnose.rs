@@ -6,9 +6,9 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use intel_proto::{
-    codes, estimate_tokens, is_denied_secret_path, redact_as, redact_slice, DiagnoseParams,
-    DiagnoseResult, FailureCluster, IntelConfig, LogParserPluginInput, PluginLogFailure,
-    ResponseStatus, SourceSlice, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS,
+    codes, estimate_tokens, is_denied_secret_path, redact_as, redact_secrets_str, redact_slice,
+    DiagnoseParams, DiagnoseResult, FailureCluster, IntelConfig, LogParserPluginInput,
+    PluginLogFailure, ResponseStatus, SourceSlice, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS,
     DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use intel_store::{IndexStore, WorktreeScope};
@@ -40,11 +40,6 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static WS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
-
-/// Masks log text; see [`intel_proto::redact_secrets`].
-pub fn redact_log_secrets_str(text: &str) -> String {
-    intel_proto::redact_secrets_str(text)
-}
 
 /// Runtime options for [`diagnose_with_options`], making limits and resolvers injectable in tests.
 #[derive(Debug, Clone, Copy)]
@@ -262,12 +257,12 @@ pub fn diagnose_with_options(
     }
 
     // Mandatory secret redaction across ALL returned fields before budget/serialization.
-    let redacted_source = redact_log_secrets_str(&resolved.source_label);
+    let redacted_source = redact_secrets_str(&resolved.source_label);
     for w in &mut warnings {
-        *w = redact_log_secrets_str(w);
+        *w = redact_secrets_str(w);
     }
     if let Some(ref mut m) = resp_message {
-        *m = redact_log_secrets_str(m);
+        *m = redact_secrets_str(m);
     }
     for cluster in &mut clusters {
         redact_cluster(cluster);
@@ -776,15 +771,15 @@ fn read_worktree_file_lines(
 }
 
 fn redact_cluster(cluster: &mut FailureCluster) {
-    cluster.summary = redact_log_secrets_str(&cluster.summary);
+    cluster.summary = redact_secrets_str(&cluster.summary);
     if let Some(ref mut doc) = cluster.rule_doc {
-        *doc = redact_log_secrets_str(doc);
+        *doc = redact_secrets_str(doc);
     }
     if let Some(ref mut cmd) = cluster.rerun_cmd {
-        *cmd = redact_log_secrets_str(cmd);
+        *cmd = redact_secrets_str(cmd);
     }
     if let Some(ref mut excerpt) = cluster.raw_excerpt {
-        *excerpt = redact_log_secrets_str(excerpt);
+        *excerpt = redact_secrets_str(excerpt);
     }
     for slice in [&mut cluster.test_slice, &mut cluster.callee_slice]
         .into_iter()

@@ -19,8 +19,8 @@ pub use impact::{handle_impact, handle_impact_with_state, parse_checker_json, Ch
 pub use inspect::{handle_inspect, handle_inspect_with_runner};
 pub use plugin_runner::{PluginError, PluginKind, PluginRunResult, PluginRunner};
 pub use util::{
-    find_executable_in_path, is_denied_secret_path, redact_tool_secrets_str, resolve_worktree_path,
-    should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
+    find_executable_in_path, is_denied_secret_path, resolve_worktree_path, should_confine_checker,
+    strip_confine_stderr_lines, wrap_checker_argv_with_confine,
 };
 
 /// Structured output returned by deterministic tool handlers, carrying the

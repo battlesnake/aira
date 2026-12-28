@@ -4392,6 +4392,37 @@ fn structured_and_ledger_output_mask_every_scalar_under_a_credential_key_in_any_
             "{path} {selector} leaked: {raw}"
         );
     }
+    // A wildcard drops the key, so nothing in the match itself says that it is secret.
+    wt.write_file(
+        "conf/nested.json",
+        r#"{"clientSecret":"made-up-1","password":66612345,"db":{"dbPassword":"made-up-2","api_key":"made-up-3","port":5432},
+"users":[{"name":"a","password":"made-up-4"}]}"#,
+    );
+    for (selector, kept) in [
+        ("$.*", "5432"),
+        ("$[*]", "5432"),
+        ("$.db.*", "5432"),
+        ("$.db[*]", "5432"),
+        ("$.users[0].*", "\"a\""),
+        ("$.users.*.*", "\"a\""),
+        ("$.users[*].password", "[REDACTED]"),
+        ("$.users[name=a].*", "\"a\""),
+    ] {
+        let raw = query("conf/nested.json", selector);
+        assert!(
+            !raw.contains("made-up-") && !raw.contains("12345") && raw.contains("[REDACTED]"),
+            "{selector} leaked: {raw}"
+        );
+        assert!(raw.contains(kept), "{selector} must keep {kept}: {raw}");
+    }
+    // A filter sees the masked value too, so it does not confirm a guess.
+    for guess in ["password=made-up-4", "password~=made-up"] {
+        assert_eq!(
+            query("conf/nested.json", &format!("$.users[{guess}].name")),
+            "[]"
+        );
+    }
+
     let whole = query("conf/creds.json", "$");
     for kept in ["777", "888", "opaque-kind"] {
         assert!(whole.contains(kept), "{kept} must stay readable: {whole}");
@@ -4431,4 +4462,31 @@ fn structured_and_ledger_output_mask_every_scalar_under_a_credential_key_in_any_
     let record = &led.data.ledger_entries[0].record;
     assert_eq!(record.fields["clientSecret"], "[REDACTED]");
     assert_eq!(record.fields["tokenCount"], 777);
+}
+
+#[test]
+fn a_toml_parse_error_names_the_line_and_does_not_quote_the_file() {
+    let wt = TempGitWorktree::new("redact-toml-error");
+    wt.write_file(
+        "conf/broken.toml",
+        "a = 1\nnotes = [\n  \"x\", made-up-pass-phrase\n]\n",
+    );
+    let err = handle_impact(
+        &MockIndexStore::ready(),
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("conf/broken.toml".into()),
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect_err("broken TOML")
+    .to_string();
+    assert!(err.contains("line 3"), "{err}");
+    assert!(!err.contains("made-up"), "{err}");
 }
