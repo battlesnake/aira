@@ -47,14 +47,35 @@ The resulting kill model is stated once, in
 
 ## Not solved here
 
-**Ubuntu's own policy remains.** The Ubuntu `systemd-oomd` package sets
-`ManagedOOMMemoryPressure=kill` at 50% (20 s) on `user@.service`, which is where agent sessions live.
-Removing AIRA's file uncovers that value; it does not remove it. Of the 15 recorded kills, two were
-above 50%. Status names it. Overriding a distribution's policy is an owner decision and is not in
-this package; the one-file override is in the pull request.
+**Ubuntu's own policy remained**, reported but not changed. The owner approved overriding it on
+2026-12-27; see the next section.
 
 **Interim risk.** Until WP-09 the daemon watchdog considers only processes descended from one named
 `claude`. An uncapped runaway started from any other harness is left to the kernel.
+
+## The distribution's policy (AIRA-424)
+
+Ubuntu's `systemd-oomd` package sets `ManagedOOMMemoryPressure=kill` at 50% (20 s) on
+`user@.service`, where agent sessions live. The root install overrides it with one more drop-in,
+`user@.service.d/90-aira-no-oomd-kill.conf`, containing `ManagedOOMMemoryPressure=auto` only. It goes
+through the same validate, publish, reload and oomd-restart path as the other drop-ins.
+
+- **When.** systemd reports `kill` for the invoking user's `user@<uid>.service` and the last loaded
+  file that sets it is not one an earlier AIRA wrote. Once present, the file is kept current. If
+  systemd does not answer, nothing is written and the install says `need unevaluated`; that is not a
+  failure, because a systemd older than 247 has no such property.
+- **The name.** systemd applies drop-ins in order of file name across `/etc`, `/run` and `/usr/lib`,
+  so the name must sort after `10-oomd-user-service-defaults.conf`. It must not be the retired name.
+- **No restart of the user manager.** Measured on systemd 255 in a container with a running
+  `user@1000.service`: `systemctl daemon-reload` alone changes the live value from `kill` to `auto`
+  and makes systemd-oomd drop the cgroup from its monitored list; the user manager keeps its PID and
+  start time. Writing the file without a reload changes nothing. The systemd-oomd restart that
+  follows was not needed there; it stays because every oomd drop-in shares that path. A test holds
+  the root leg to a fixed list of commands.
+- **Read back.** After the reload the policy is read again. If another file still wins, the install
+  exits non-zero and names it.
+- **Dry run** asks systemd nothing, as before, so it prints the condition, not a verdict.
+- **Undo.** There is no uninstall path. Delete the file and run `systemctl daemon-reload`.
 
 ## Left alone, and why
 

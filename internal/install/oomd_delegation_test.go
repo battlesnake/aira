@@ -627,7 +627,8 @@ type fakeRootInstallState struct {
 	reexec      *reexecRequest
 	oomdState   string   // what `systemctl is-active systemd-oomd` prints
 	loadedOld   []string // old kill-policy drop-ins systemd has loaded
-	distroKill  bool     // the distribution sets kill on user@.service
+	vendorFile  string   // the distribution's drop-in for user@.service
+	userService loadedUserService
 	// sysctlLive models the kernel's live fs.inotify.max_user_instances:
 	// false ("128", the kernel default) until a successful `sysctl --system`
 	// sets it true ("4096"). Modeled explicitly (rather than falling through
@@ -734,10 +735,11 @@ func newFakeRootInstall(t *testing.T) (installDeps, *fakeRootInstallState) {
 		}
 		if joined == "systemctl daemon-reload" {
 			state.loadedOld = existingFiles(obsoleteOomdDropins(d.etcRoot, 1234))
+			state.userService = loadUserService(d.etcRoot, state.vendorFile)
 			return nil, nil
 		}
 		if strings.HasPrefix(joined, "timeout 10s systemctl show -p Id ") {
-			return fakeLiveOomdPolicy(1234, state.loadedOld, state.distroKill), nil
+			return fakeLiveOomdPolicy(1234, state.loadedOld, state.userService), nil
 		}
 		if joined == "timeout 10s loginctl enable-linger 1234" {
 			return nil, nil
