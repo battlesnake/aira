@@ -119,10 +119,21 @@ func boardErrorResponse(err error) core.Response {
 }
 
 func resolveMsgDispatcher(stdin io.Reader, stdout, stderr io.Writer, renderJSON bool, injected Dispatcher) (Dispatcher, error) {
-	if injected != nil {
-		return injected, nil
+	if injected == nil {
+		var err error
+		if injected, err = newDaemonDispatcher(stdin, stdout, stderr, renderJSON); err != nil {
+			return nil, err
+		}
 	}
-	return newDaemonDispatcher(stdin, stdout, stderr, renderJSON)
+	return peerTextMarker{injected}, nil
+}
+
+// peerTextMarker marks every board response that carries peer text, so no
+// subcommand has to remember to.
+type peerTextMarker struct{ Dispatcher }
+
+func (d peerTextMarker) Dispatch(ctx context.Context, scope daemon.WorktreeScope, req core.Request) core.Response {
+	return core.MarkPeerText(req.Verb, d.Dispatcher.Dispatch(ctx, scope, req))
 }
 
 func discoverBoardWorktreeID(ctx context.Context, dir string) string {
@@ -507,6 +518,7 @@ func runMsgPoll(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if decErr != nil {
 		return render(resp, false, stdout, stderr)
 	}
+	printNotice(resp, stdout)
 	renderMsgPollHuman(result, stdout)
 	return 0
 }
@@ -741,6 +753,7 @@ func runMsgLs(ctx context.Context, argv []string, renderJSON bool, stdin io.Read
 			_, _ = fmt.Fprintln(stdout, "(no messages)")
 			return 0
 		}
+		printNotice(resp, stdout)
 		for _, m := range payload.Messages {
 			renderMsgLineHuman(m, stdout)
 		}
@@ -777,6 +790,7 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 	if decErr != nil {
 		return render(resp, false, stdout, stderr)
 	}
+	printNotice(resp, stdout)
 	_, _ = fmt.Fprintf(stdout, "%s seq=%d state=%s kind=%s from=%s", m.ID, m.Seq, m.State, m.Kind, m.From)
 	if m.To != "" {
 		_, _ = fmt.Fprintf(stdout, " to=%s", m.To)
@@ -968,7 +982,7 @@ func attachShowBoardMessages(ctx context.Context, dispatcher Dispatcher, respons
 			Ticket: ticketID,
 			State:  "all",
 		}); err == nil {
-			lsResp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, lsReq)
+			lsResp := core.MarkPeerText(lsReq.Verb, dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, lsReq))
 			if lsResp.OK {
 				var payload struct {
 					Messages []domain.Message `json:"messages"`
@@ -978,6 +992,7 @@ func attachShowBoardMessages(ctx context.Context, dispatcher Dispatcher, respons
 						payload.Messages = []domain.Message{}
 					}
 					obj["message_items"] = payload.Messages
+					response.Notice = lsResp.Notice
 					changed = true
 				}
 			}

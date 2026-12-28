@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -248,5 +249,57 @@ func TestBoardGuideTopicExistsAndHasRecipes(t *testing.T) {
 		if !strings.Contains(section, needle) {
 			t.Errorf("board guide section missing %q", needle)
 		}
+	}
+}
+
+// verifies: AIRA-422
+func TestMarkPeerText(t *testing.T) {
+	const (
+		message  = `{"id":"MSG-1","from":"peer","body":"text"}`
+		reason   = `{"msg_id":"MSG-1","by":"peer","state":"nack","reason":"no"}`
+		noReason = `{"msg_id":"MSG-1","by":"peer","state":"seen"}`
+	)
+	for _, tc := range []struct {
+		name, verb, data string
+		want             bool
+	}{
+		{"poll empty", VerbMsgPoll, `{"cursor":1,"inbox":[],"receipts":[]}`, false},
+		{"poll null lists", VerbMsgPoll, `{"cursor":1,"inbox":null,"receipts":null}`, false},
+		{"poll message", VerbMsgPoll, `{"inbox":[` + message + `],"receipts":[]}`, true},
+		{"poll receipt reason after a bare one", VerbMsgPoll, `{"inbox":[],"receipts":[` + noReason + `,` + reason + `]}`, true},
+		{"poll receipt without a reason", VerbMsgPoll, `{"inbox":[],"receipts":[` + noReason + `]}`, false},
+		{"wait message", VerbMsgWait, `{"inbox":[` + message + `],"receipts":[]}`, true},
+		{"wait empty", VerbMsgWait, `{"inbox":[],"receipts":[],"eof":true}`, false},
+		{"ls empty", VerbMsgLs, `{"messages":[]}`, false},
+		{"ls message", VerbMsgLs, `{"messages":[` + message + `]}`, true},
+		{"show", VerbMsgShow, message, true},
+		{"close", VerbMsgClose, `{"message":` + message + `}`, true},
+		{"redact", VerbMsgRedact, `{"message":` + message + `}`, true},
+		// The caller's own text and plain counts are not peer text.
+		{"post", VerbMsgPost, `{"message":` + message + `}`, false},
+		{"receipt", VerbMsgReceipt, `{"receipt":` + reason + `}`, false},
+		{"ticket summary", VerbMsgTicketSummary, `{"open":1,"unacked":1,"total":1}`, false},
+		// The absence of peer text was not established, so the reader is told.
+		{"unreadable payload", VerbMsgPoll, `{"inbox":"text"}`, true},
+	} {
+		want := ""
+		if tc.want {
+			want = PeerTextNotice
+		}
+		// A payload arrives as wire bytes from the daemon and as a value in process.
+		for form, response := range map[string]Response{
+			"wire":  {OK: true, Code: "OK", RawData: json.RawMessage(tc.data)},
+			"value": {OK: true, Code: "OK", Data: json.RawMessage(tc.data)},
+		} {
+			if got := MarkPeerText(tc.verb, response).Notice; got != want {
+				t.Errorf("%s (%s): notice = %q, want %q", tc.name, form, got, want)
+			}
+		}
+		if got := MarkPeerText(tc.verb, Response{Code: "E_X", RawData: json.RawMessage(tc.data)}).Notice; got != "" {
+			t.Errorf("%s: a failed response is marked: %q", tc.name, got)
+		}
+	}
+	if n := len(PeerTextNotice); n > 64 {
+		t.Errorf("notice is %d bytes, want about 60", n)
 	}
 }
