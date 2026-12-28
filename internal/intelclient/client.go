@@ -26,8 +26,9 @@ const (
 	DefaultTimeout = 15 * time.Second
 
 	// DefaultLongJobTimeout bounds explicit long-running background RPCs
-	// (`sync`, `index`, `embed`) executed on the daemon's dedicated background
-	// job pools when the caller's context has no tighter deadline.
+	// (`sync`, `index`, `embed`, impact `diff_diagnostics`) executed on the
+	// daemon's dedicated background job pools when the caller's context has no
+	// tighter deadline.
 	DefaultLongJobTimeout = 5 * time.Minute
 
 	autoStartWaitBudget = 2 * time.Second
@@ -371,9 +372,9 @@ func (c *Client) timeout() time.Duration {
 	return DefaultTimeout
 }
 
-func (c *Client) timeoutForTool(tool string) time.Duration {
-	switch tool {
-	case ToolSync, ToolIndex, ToolEmbed:
+func (c *Client) timeoutFor(req Request) time.Duration {
+	switch {
+	case req.Tool == ToolSync, req.Tool == ToolIndex, req.Tool == ToolEmbed, isDiffDiagnostics(req):
 		if c != nil && c.LongJobTimeout > 0 {
 			return c.LongJobTimeout
 		}
@@ -384,6 +385,13 @@ func (c *Client) timeoutForTool(tool string) time.Duration {
 	default:
 		return c.timeout()
 	}
+}
+
+// isDiffDiagnostics reports an impact call that runs the repository's checkers under
+// `aira confine`, where the wait for admission can take minutes. covers: AIRA-423
+func isDiffDiagnostics(req Request) bool {
+	var params ImpactParams
+	return req.Tool == ToolImpact && json.Unmarshal(req.Params, &params) == nil && params.Operation == "diff_diagnostics"
 }
 
 func (c *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
@@ -427,7 +435,7 @@ func (c *Client) Call(ctx context.Context, req Request) Response {
 	callCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		callCtx, cancel = context.WithTimeout(ctx, c.timeoutForTool(req.Tool))
+		callCtx, cancel = context.WithTimeout(ctx, c.timeoutFor(req))
 		defer cancel()
 	}
 

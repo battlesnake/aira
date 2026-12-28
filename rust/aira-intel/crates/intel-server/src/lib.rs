@@ -49,6 +49,8 @@ pub use socket::{bind_unix_socket, install_signal_handlers, ServerHandle, Socket
 pub const DEFAULT_FAST_WORKERS: usize = 4;
 pub const DEFAULT_SYNC_WORKERS: usize = 4;
 pub const DEFAULT_EMBED_WORKERS: usize = 2;
+/// The clients' 300 s timeout less the 240 s bound on one request's checkers and a margin.
+const DIFF_DIAGNOSTICS_MAX_QUEUE: Duration = Duration::from_secs(45);
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Error)]
@@ -208,10 +210,10 @@ impl IntelServer {
 
     /// Pool-isolated dispatch used by the Unix socket daemon:
     /// - `Ping` / `Health`: immediate inline execution (never queued).
-    /// - Fast deterministic read tools (`AiraInspect`, `AiraDocs`, `AiraImpact`,
-    ///   `AiraDiagnose`, `Metrics`, `Doctor`): executed on `fast_pool`.
-    /// - Long background index writes (`Sync`, `Index`): executed on `sync_pool`
-    ///   (never occupying `fast_pool`).
+    /// - Fast deterministic read tools (`AiraInspect`, `AiraDocs`, `AiraImpact` except
+    ///   `diff_diagnostics`, `AiraDiagnose`, `Metrics`, `Doctor`): executed on `fast_pool`.
+    /// - Long background index writes (`Sync`, `Index`) and `AiraImpact`
+    ///   `diff_diagnostics`: executed on `sync_pool` (never occupying `fast_pool`).
     /// - Long embedding runs (`Embed`): executed on `embed_pool` (never occupying
     ///   `fast_pool` or `scout_pool`).
     /// - GPU `AiraScout`: executed on `scout_pool` bounded by `scout_timeout_ms`.
@@ -250,14 +252,13 @@ impl IntelServer {
                         Err(e) => pool_error_response(&req.request_id, "doctor", e, start),
                     }
                 }
-                ToolName::Sync | ToolName::Index => {
+                _ if runs_on_sync_pool(req) => {
                     let backend = Arc::clone(&self.backend);
                     let req_owned = req.clone();
                     let label = req.tool.as_str();
-                    match self
-                        .sync_pool
-                        .execute(None, move || Self::execute_tool(backend, &req_owned, start))
-                    {
+                    match self.sync_pool.execute(None, move || {
+                        Self::execute_on_sync_pool(backend, &req_owned, start)
+                    }) {
                         Ok(resp) => resp,
                         Err(e) => pool_error_response(&req.request_id, label, e, start),
                     }
@@ -534,6 +535,25 @@ impl IntelServer {
         )
     }
 
+    /// A `diff_diagnostics` request that waited too long for a worker would outlive its
+    /// client, so it launches no checkers. `start` is its arrival. covers: AIRA-423
+    fn execute_on_sync_pool(
+        backend: Arc<dyn ToolBackend>,
+        req: &RpcRequest,
+        start: Instant,
+    ) -> RpcResponse {
+        if req.tool == ToolName::AiraImpact && start.elapsed() > DIFF_DIAGNOSTICS_MAX_QUEUE {
+            return RpcResponse::unevaluated(
+                &req.request_id,
+                codes::U_INTEL_TIMEOUT,
+                "diff_diagnostics waited too long for a free worker; no checker was started",
+                IndexState::missing(),
+                start.elapsed().as_millis() as u64,
+            );
+        }
+        Self::execute_tool(backend, req, start)
+    }
+
     fn execute_tool(
         backend: Arc<dyn ToolBackend>,
         req: &RpcRequest,
@@ -663,6 +683,18 @@ impl IntelServer {
     }
 }
 
+/// `diff_diagnostics` can wait minutes for `aira confine` to admit its checkers, so it must
+/// not hold a fast-pool worker. covers: AIRA-423
+fn runs_on_sync_pool(req: &RpcRequest) -> bool {
+    match req.tool {
+        ToolName::Sync | ToolName::Index => true,
+        ToolName::AiraImpact => {
+            req.params.get("operation").and_then(Value::as_str) == Some("diff_diagnostics")
+        }
+        _ => false,
+    }
+}
+
 fn pool_error_response(
     request_id: &str,
     label: &str,
@@ -780,5 +812,39 @@ fn value_output_to_response(
             ),
         },
         Err(err) => err.into_response(request_id, elapsed_ms),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // verifies: AIRA-423
+    #[test]
+    fn diff_diagnostics_that_waited_too_long_for_a_worker_starts_no_checkers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let backend = LiveBackend::with_cache_dir(tmp.path().join("cache"));
+        let backend: Arc<dyn ToolBackend> = Arc::new(backend);
+        let run = |operation: &str, waited: Duration| {
+            let dir = tmp.path().to_string_lossy();
+            let req = RpcRequest::new(
+                "r1",
+                format!("{dir}/.git"),
+                dir,
+                ToolName::AiraImpact,
+                serde_json::json!({ "operation": operation }),
+            );
+            let start = Instant::now().checked_sub(waited).expect("uptime");
+            let resp = IntelServer::execute_on_sync_pool(Arc::clone(&backend), &req, start);
+            serde_json::to_string(&resp).expect("json")
+        };
+        let late = run(
+            "diff_diagnostics",
+            DIFF_DIAGNOSTICS_MAX_QUEUE + Duration::from_secs(1),
+        );
+        assert!(late.contains("no checker was started"), "{late}");
+        assert!(late.contains(codes::U_INTEL_TIMEOUT), "{late}");
+        let prompt = run("diff_diagnostics", Duration::ZERO);
+        assert!(!prompt.contains("no checker was started"), "{prompt}");
     }
 }

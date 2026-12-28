@@ -258,7 +258,7 @@ Blast-radius preflight, merge-base differential checker findings, worktree/PR sn
 - **Result (`ImpactResult`):**
   - `operation`
   - `preflight?: PreflightReport` (`changed_paths`, `unresolved_targets?`, `blast_radius`, `suites`, `test_paths`, `review_tier?`, `docs_only`, `boundaries`, `ratchets`, `citation_diff`, `warnings`)
-  - `diagnostics?: DiffDiagnosticsReport` (`base_sha?`, `checkers_run`, `checkers?: {name, outcome: "ran"|"failed"|"timed_out"|"skipped", detail?}[]`, `new_findings`, `fixed_count`, `unchanged_count`, `warnings`)
+  - `diagnostics?: DiffDiagnosticsReport` (`base_sha?`, `checkers_run`, `checkers?: {name, outcome: "ran"|"failed"|"timed_out"|"skipped"|"unevaluated", detail?}[]`, `new_findings`, `fixed_count`, `unchanged_count`, `warnings`)
   - `pr_snapshot?: PrSnapshotReport` (`worktree`, `branch?`, `base_ref?`, `merge_base_sha?`, `ahead`, `behind`, `dirty_files`, `conflict_hunks`, `pr_meta?`)
   - `structured?: StructuredQueryResult` (`path`, `format`, `selector`, `matches`)
 

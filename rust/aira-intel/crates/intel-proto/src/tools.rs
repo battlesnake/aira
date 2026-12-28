@@ -351,6 +351,8 @@ pub enum CheckerStatus {
     Failed,
     TimedOut,
     Skipped,
+    /// Never executed (still queued for admission, or refused): neither a pass nor a failure.
+    Unevaluated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
