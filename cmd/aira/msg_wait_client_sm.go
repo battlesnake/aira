@@ -446,10 +446,11 @@ func runMsgWaitLoop(
 				return 130
 			}
 			if action.result != nil {
-				resp := core.Response{OK: true, Code: "OK", Data: action.result.PollResult}
+				resp := core.MarkPeerText(core.VerbMsgWait, core.Response{OK: true, Code: "OK", Data: action.result.PollResult})
 				if renderJSON {
 					return render(resp, true, stdout, stderr)
 				}
+				printNotice(resp, stdout)
 				renderMsgPollHuman(action.result.PollResult, stdout)
 				return 0
 			}

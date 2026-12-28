@@ -3603,15 +3603,19 @@ func decodeResponseData[T any](response core.Response) (T, error) {
 	return value, err
 }
 
+func printNotice(response core.Response, stdout io.Writer) {
+	if response.Notice != "" {
+		_, _ = fmt.Fprintln(stdout, response.Notice)
+	}
+}
+
 func render(response core.Response, jsonOutput bool, stdout, stderr io.Writer) int {
 	var writeErr error
 	if jsonOutput {
 		data, _ := core.MarshalNoEscape(response)
 		_, writeErr = fmt.Fprintln(stdout, string(data))
 	} else if response.OK {
-		if response.Notice != "" {
-			_, _ = fmt.Fprintln(stdout, response.Notice)
-		}
+		printNotice(response, stdout)
 		writeErr = renderHuman(response, stdout)
 	} else if response.Error != "" {
 		_, _ = fmt.Fprintln(stderr, response.Error)

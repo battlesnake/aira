@@ -245,6 +245,11 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		return core.Response{}, err
 	}
 
+	send := dispatch
+	dispatch = func(ctx context.Context, req core.Request) core.Response {
+		return core.MarkPeerText(req.Verb, send(ctx, req))
+	}
+
 	switch op {
 	case "post":
 		agent, idErr := resolveMCPBoardAgent(values)
