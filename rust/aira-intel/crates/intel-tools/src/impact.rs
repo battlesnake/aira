@@ -1180,10 +1180,13 @@ fn handle_diff_diagnostics(
         let (head_findings, elsewhere): (Vec<_>, Vec<_>) = head_findings
             .into_iter()
             .partition(|f| target_set.contains(f.file.as_str()));
-        let mut errors_elsewhere = elsewhere.iter().filter(|f| f.severity == "error");
+        // Go prints a compile error as text without a rule or a severity.
+        let mut errors_elsewhere = elsewhere
+            .iter()
+            .filter(|f| f.severity == "error" || f.rule.is_none());
         if let Some(first) = errors_elsewhere.next() {
             report.warnings.push(format!(
-                "checker `{checker_name}` also reported {} error(s) in files that are not targets, first {}:{}: {}",
+                "checker `{checker_name}` also reported {} error(s) or finding(s) without a rule in files that are not targets, first {}:{}: {}",
                 1 + errors_elsewhere.count(),
                 first.file,
                 first.line,
@@ -1578,8 +1581,9 @@ fn run_checker_with(
 }
 
 /// The one place that decides whether a checker process that ended has a result. It has one if
-/// it exited 0, or if the findings it reported explain the exit code: linters exit non-zero
-/// because they found something. Everything else is a failure, never "no findings".
+/// it exited 0, or if it reported at least one finding: linters exit non-zero because they
+/// found something. A crash after the first finding is not told apart from that. Everything
+/// else is a failure, never "no findings".
 /// covers: AIRA-426
 fn judge_checker_exit(
     checker_name: &str,
@@ -1786,7 +1790,7 @@ fn try_parse_cargo_clippy_ndjson(
 ) -> Option<Result<Vec<DiagnosticFinding>, String>> {
     let mut objects = Vec::new();
     let mut saw_reason = false;
-    let mut build_succeeded = false;
+    let mut build_succeeded = None;
 
     for line in raw.lines() {
         let l = line.trim();
@@ -1798,7 +1802,7 @@ fn try_parse_cargo_clippy_ndjson(
         if let Some(reason) = obj.get("reason").and_then(Value::as_str) {
             saw_reason = true;
             if reason == "build-finished" {
-                build_succeeded = obj.get("success").and_then(Value::as_bool) == Some(true);
+                build_succeeded = obj.get("success").and_then(Value::as_bool);
             }
         }
         objects.push(val);
@@ -1872,10 +1876,14 @@ fn try_parse_cargo_clippy_ndjson(
         });
     }
 
-    if !build_succeeded && !findings.iter().any(|f| f.severity == "error") {
-        return Some(Err(
-            "the build did not succeed, and no error with a source position says why".to_string(),
-        ));
+    if build_succeeded != Some(true) && !findings.iter().any(|f| f.severity == "error") {
+        let what = match build_succeeded {
+            Some(_) => "the build did not succeed",
+            None => "the output does not say if the build succeeded",
+        };
+        return Some(Err(format!(
+            "{what}, and it has no error with a source position"
+        )));
     }
     Some(Ok(findings))
 }
@@ -1944,7 +1952,7 @@ fn try_parse_go_vet_object(
 /// Parses what `go vet` prints for several packages: `# <pkg>` headers, then for each package
 /// JSON objects (`-json`) or `file.go:line:col: message` lines. Either form can also hold a
 /// `vet: file.go:line:col: message` line for a package that did not type-check, which was
-/// therefore not analysed, and `warning: ` lines of the go command itself.
+/// therefore not analysed, and `warning: ` and `go: downloading ` lines of the go command.
 fn try_parse_go_vet_output(
     checker_name: &str,
     raw: &str,
@@ -1961,7 +1969,10 @@ fn try_parse_go_vet_output(
             let mut finding = parse_go_vet_text_line(checker_name, type_error, rel_root)?;
             finding.severity = "error".to_string();
             findings.push(finding);
-        } else if !trimmed.is_empty() && !line.starts_with("warning: ") {
+        } else if !trimmed.is_empty()
+            && !line.starts_with("warning: ")
+            && !line.starts_with("go: downloading ")
+        {
             rest.push_str(line);
             rest.push('\n');
         }
@@ -2902,7 +2913,9 @@ mod tests {
                 "go vet json",
                 "govet",
                 String::new(),
-                &format!("warning: GOPATH set\n# p\n{GO_FINDING}"),
+                &format!(
+                    "warning: GOPATH set\ngo: downloading example.com/m v1.0.0\n# p\n{GO_FINDING}"
+                ),
                 "exit 0",
                 1,
             ),

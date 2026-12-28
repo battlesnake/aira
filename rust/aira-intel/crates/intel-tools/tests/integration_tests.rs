@@ -4287,7 +4287,12 @@ fn diff_diagnostics_reports_a_failed_build_and_a_crashed_linter() {
     wt.write_file(
         ".aira/config",
         r#"{"schema": 1, "intel": {"checkers": {
-            "clippy": ["sh", "clippy.sh"], "ruff": ["sh", "ruff.sh"]}}}"#,
+            "clippy": ["sh", "clippy.sh"], "ruff": ["sh", "ruff.sh"],
+            "govet": ["sh", "govet.sh"]}}}"#,
+    );
+    wt.write_file(
+        "govet.sh",
+        "echo '# p' >&2; echo './b.go:9:12: undefined: x' >&2; exit 1\n",
     );
     wt.write_file(
         "clippy.sh",
@@ -4319,13 +4324,22 @@ echo '{"reason":"build-finished","success":false}'; exit 101
 "#,
     );
     wt.write_file("ruff.sh", "echo '[]'\n");
-    let out = handle_impact(&store, &wt.scope(), &params).expect("both ran");
+    // Go prints a compile error as text, without a severity.
+    wt.write_file("a.go", "package p\n");
+    let out = handle_impact(&store, &wt.scope(), &params).expect("all ran");
     let diag = out.data.diagnostics.unwrap();
     assert!(diag.new_findings.is_empty());
     assert!(
         diag.warnings
             .iter()
             .any(|w| w.contains("clippy") && w.contains("b.rs:7")),
+        "{:?}",
+        diag.warnings
+    );
+    assert!(
+        diag.warnings
+            .iter()
+            .any(|w| w.contains("govet") && w.contains("b.go:9")),
         "{:?}",
         diag.warnings
     );

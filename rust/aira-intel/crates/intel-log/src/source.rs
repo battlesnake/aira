@@ -814,7 +814,7 @@ fn load_gate_directory(
     }
 
     // One exit code per stage, keyed by its exit file without the extension
-    // (`run/pytest.exit` -> `run/pytest`).
+    // (`run/pytest.exit` -> `run/pytest`). If a stage has two that disagree, the failure counts.
     let mut stage_exits: BTreeMap<PathBuf, i32> = BTreeMap::new();
     // Files of a stage whose exit code is not there (yet).
     let mut without_exit: Vec<String> = Vec::new();
@@ -840,7 +840,10 @@ fn load_gate_directory(
             let text = fs::read_to_string(path).unwrap_or_default();
             match text.trim().parse() {
                 Ok(code) => {
-                    stage_exits.insert(path.with_extension(""), code);
+                    let known = stage_exits.entry(path.with_extension("")).or_insert(code);
+                    if *known == 0 {
+                        *known = code;
+                    }
                 }
                 Err(_) => without_exit.push(show(path)),
             }
@@ -923,7 +926,7 @@ fn load_gate_directory(
                 without_exit.join(", ")
             )
         } else if !saw_all_files {
-            "the gate directory was not read to the end".to_string()
+            "not every file of the gate directory was read".to_string()
         } else {
             "the summary file names a failed stage".to_string()
         }
@@ -940,20 +943,21 @@ fn load_gate_directory(
     })
 }
 
-/// The exit code of the stage that wrote `log`: `lint.exit` is for `lint.log` and for
+/// The exit code of the stage that wrote `log`: `lint.exit` is for `lint`, `lint.log` and
 /// `lint.stdout.log` beside it.
 fn stage_exit(log: &Path, stage_exits: &BTreeMap<PathBuf, i32>) -> Option<i32> {
     let mut stage = log.to_path_buf();
-    while stage.extension().is_some() {
-        stage.set_extension("");
+    loop {
         if let Some(code) = stage_exits.get(&stage) {
             return Some(*code);
         }
+        stage.extension()?;
+        stage.set_extension("");
     }
-    None
 }
 
-/// Returns `false` if a limit or an unreadable directory left files out.
+/// Returns `false` if anything but a hidden file was left out: past a limit, unreadable,
+/// denied, or a link that leaves the directory.
 fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
     if depth > MAX_DIR_DEPTH {
         return false;
@@ -982,9 +986,11 @@ fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<
             },
             is_denied_secret_path,
         ) {
+            saw_all = false;
             continue;
         }
         let Ok(canon_child) = fs::canonicalize(&child) else {
+            saw_all = false;
             continue;
         };
         if !canon_child.starts_with(root_canon)
@@ -992,6 +998,7 @@ fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<
                 .strip_prefix(root_canon)
                 .map_or(true, is_denied_secret_path)
         {
+            saw_all = false;
             continue;
         }
         if canon_child.is_dir() {
