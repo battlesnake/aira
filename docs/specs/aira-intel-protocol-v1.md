@@ -191,7 +191,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 - **`index`**: `params: {"force": false, "scip_path": "<optional path>"}` -> full rebuild or SCIP ingestion; returns same `IndexData` shape as `sync` plus `scip_edges_ingested: usize`.
 - **`embed`** *(v1.1/v1.2, repo-scoped)*: `params: {"scope": "docs"|"code"|"all", "force": false, "batch_size": <usize?>, "max_chunks": <usize?>}` (`scope` defaults to `"docs"`) -> incrementally embeds chunks into SQLite and returns `EmbedResult`: `{"scope": "docs", "model": "<name>", "chunks_embedded": <usize>, "chunks_skipped": <usize>, "chunks_deleted": <usize>, "total_embeddings": <usize>, "elapsed_ms": <u64>}`.
 - **`metrics`** *(v1.1, repo scope optional)*: `params: {"since_hours": <u64?>}` -> aggregates local RPC telemetry and returns `MetricsResult`: `{"since_hours": <u64>, "total_calls": <u64>, "by_tool": [{"tool", "calls", "ok", "partial", "unevaluated", "error", "p50_ms", "p95_ms", "mean_tokens"}], "log_path": "<path>"}`.
-- **`doctor`** *(v1.1, repo scope optional)*: `params: {}` -> inspects daemon, registered repos, indexes, and optional GPU sidecars, returning `DoctorResult`: `{"daemon_pid": <u32>, "version": "<semver>", "socket_path": "<path>", "checks": [{"name", "status", "detail"}]}`.
+- **`doctor`** *(v1.1, repo scope optional)*: `params: {}` -> inspects daemon, registered repos, indexes, and optional GPU sidecars, returning `DoctorResult`: `{"daemon_pid": <u32>, "version": "<semver>", "socket_path": "<path>", "checks": [{"name", "status", "detail"}]}`. `status` is one of `ok`, `ready`, `missing`, `not_configured`, `building`, `warning`, `error`, `unreachable`. The CLI derives the verdict: `error` and `unreachable` give `E_INTEL_DOCTOR_FAILED` (exit 1), a status it does not know gives `U_INTEL_UNEVALUATED` (exit 3), and `project:` checks (other registered projects) are shown but decide nothing.
 
 ---
 
@@ -249,7 +249,7 @@ Blast-radius preflight, merge-base differential checker findings, worktree/PR sn
 - **Params (`ImpactParams`):**
   - `operation: "preflight" | "diff_diagnostics" | "pr_snapshot" | "query_structured"` (required)
   - `targets?: string[]` (paths or symbols; defaults to dirty/changed files in `worktree_dir`)
-  - `base?: string` (git base ref; defaults to merge-base with integration/default branch)
+  - `base?: string` (git base ref; defaults to the default branch: the one `origin/HEAD` names, or `main` or `master`. Never guessed: without one, `diff_diagnostics` and `preflight` without `targets` are `unevaluated`)
   - `checkers?: string[]` (subset of keys from `intel.checkers`; defaults to all configured)
   - `path?: string` (target config/data file for `query_structured`)
   - `selector?: string` (dotted/bracket path or filter for `query_structured`)
@@ -257,9 +257,9 @@ Blast-radius preflight, merge-base differential checker findings, worktree/PR sn
   - `scope_dir?: string` (MCP face-only)
 - **Result (`ImpactResult`):**
   - `operation`
-  - `preflight?: PreflightReport` (`changed_paths`, `unresolved_targets?`, `blast_radius`, `suites`, `test_paths`, `review_tier?`, `docs_only`, `boundaries`, `ratchets`, `citation_diff`, `warnings`)
-  - `diagnostics?: DiffDiagnosticsReport` (`base_sha?`, `checkers_run`, `checkers?: {name, outcome: "ran"|"failed"|"timed_out"|"skipped"|"unevaluated", detail?}[]`, `new_findings`, `fixed_count`, `unchanged_count`, `warnings`)
-  - `pr_snapshot?: PrSnapshotReport` (`worktree`, `branch?`, `base_ref?`, `merge_base_sha?`, `ahead`, `behind`, `dirty_files`, `conflict_hunks`, `pr_meta?`)
+  - `preflight?: PreflightReport` (`base_ref?`, `changed_paths`, `unresolved_targets?`, `blast_radius`, `suites`, `test_paths`, `name_matched_test_paths?` (test files matched by name only), `review_tier?`, `docs_only`, `boundaries`, `ratchets`, `citation_diff`, `warnings`)
+  - `diagnostics?: DiffDiagnosticsReport` (`base_ref?`, `base_sha?`, `checkers_run`, `checkers?: {name, outcome: "ran"|"failed"|"timed_out"|"skipped"|"unevaluated", detail?}[]`, `new_findings`, `fixed_count`, `unchanged_count`, `warnings`)
+  - `pr_snapshot?: PrSnapshotReport` (`worktree`, `branch?`, `base_ref?`, `merge_base_sha?`, `ahead?`, `behind?` (absent when not known), `dirty_files`, `conflict_hunks`, `pr_meta?`)
   - `structured?: StructuredQueryResult` (`path`, `format`, `selector`, `matches`)
 
 ### 4.4 `aira_diagnose`

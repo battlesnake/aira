@@ -1594,8 +1594,7 @@ line5 = 5
     assert_eq!(snap.branch.as_deref(), Some("feat/branch"));
     assert_eq!(snap.base_ref.as_deref(), Some("main"));
     assert!(snap.merge_base_sha.is_some());
-    assert_eq!(snap.ahead, 2);
-    assert_eq!(snap.behind, 1);
+    assert_eq!((snap.ahead, snap.behind), (Some(2), Some(1)));
     assert!(snap.dirty_files.contains(&"src/config.py".to_string()));
     assert_eq!(snap.conflict_hunks.len(), 1);
     let hunk = &snap.conflict_hunks[0];
@@ -2420,7 +2419,7 @@ print(json.dumps({
         "spans": [{"file_name": "crates/app/src/untouched.rs", "line_start": 1, "column_start": 1, "is_primary": True}]
     }
 }))
-print(json.dumps({"reason": "build-finished", "success": not found}))
+print(json.dumps({"reason": "build-finished", "success": True}))
 sys.exit(0)
 "#,
     );
@@ -4076,5 +4075,272 @@ fn v31_review_worktree_under_secret_named_ancestor_dir_allows_safe_files() {
             .unwrap_err()
             .aira_code(),
         codes::E_ARGUMENT_INVALID
+    );
+}
+
+// ===========================================================================
+// AIRA-426: a result that was not established is not reported as one
+// ===========================================================================
+
+use intel_proto::ResponseStatus;
+
+fn impact_params(operation: ImpactOperation) -> ImpactParams {
+    ImpactParams {
+        operation,
+        targets: None,
+        base: None,
+        checkers: None,
+        path: None,
+        selector: None,
+        budget_tokens: None,
+        scope_dir: None,
+    }
+}
+
+/// Default branch `develop`; `feat` is two commits ahead of it, one file changed in each.
+fn develop_repo(tag: &str) -> TempGitWorktree {
+    let wt = TempGitWorktree::new(tag);
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema": 1, "intel": {"checkers": {"none": ["sh", "-c", "echo '[]'"]}}}"#,
+    );
+    wt.write_file("one.py", "x = 1\n");
+    wt.write_file("two.py", "x = 1\n");
+    wt.commit_all("base");
+    wt.git(&["branch", "-m", "develop"]);
+    wt.git(&["checkout", "-q", "-b", "feat"]);
+    wt.write_file("one.py", "x = 2\n");
+    wt.commit_all("first");
+    wt.write_file("two.py", "x = 2\n");
+    wt.commit_all("second");
+    wt
+}
+
+// verifies: AIRA-426
+#[test]
+fn the_default_base_is_the_branch_origin_head_names_and_the_answer_says_so() {
+    let wt = develop_repo("base-develop");
+    let base = wt.git(&["rev-parse", "develop"]);
+    wt.git(&["update-ref", "refs/remotes/origin/develop", &base]);
+    wt.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/develop",
+    ]);
+    let store = MockIndexStore::ready();
+    let run = |op| {
+        let out = handle_impact(&store, &wt.scope(), &impact_params(op)).expect("impact");
+        assert_eq!(out.status, ResponseStatus::Ok);
+        out.data
+    };
+
+    let pf = run(ImpactOperation::Preflight).preflight.unwrap();
+    assert_eq!(pf.changed_paths, ["one.py", "two.py"]);
+    assert_eq!(pf.base_ref.as_deref(), Some("origin/develop"));
+
+    let diag = run(ImpactOperation::DiffDiagnostics).diagnostics.unwrap();
+    assert_eq!(diag.base_sha.as_deref(), Some(base.as_str()));
+    assert_eq!(diag.base_ref.as_deref(), Some("origin/develop"));
+
+    let snap = run(ImpactOperation::PrSnapshot).pr_snapshot.unwrap();
+    assert_eq!(snap.base_ref.as_deref(), Some("origin/develop"));
+    assert_eq!((snap.ahead, snap.behind), (Some(2), Some(0)));
+}
+
+// verifies: AIRA-426
+#[test]
+fn a_base_that_cannot_be_found_is_not_guessed() {
+    // No remote, and no branch called `main` or `master`.
+    let wt = develop_repo("base-unknown");
+    let store = MockIndexStore::ready();
+    let run = |params: &ImpactParams| handle_impact(&store, &wt.scope(), params);
+
+    for op in [ImpactOperation::Preflight, ImpactOperation::DiffDiagnostics] {
+        let err = run(&impact_params(op)).expect_err("the changed files are not known");
+        assert!(err.is_unevaluated(), "{op:?}: {err:?}");
+        assert!(err.to_string().contains("--base"), "{op:?}: {err}");
+    }
+
+    // The parts of a snapshot that need no base are still facts; the counts are left out.
+    let out = run(&impact_params(ImpactOperation::PrSnapshot)).expect("snapshot");
+    assert_eq!(out.status, ResponseStatus::PartialFactsOnly);
+    assert!(out.message.as_deref().is_some_and(|m| m.contains("--base")));
+    let snap = out.data.pr_snapshot.unwrap();
+    assert_eq!(snap.branch.as_deref(), Some("feat"));
+    assert_eq!((snap.ahead, snap.behind), (None, None));
+    let wire = serde_json::to_string(&snap).unwrap();
+    assert!(
+        !wire.contains("ahead") && !wire.contains("behind"),
+        "{wire}"
+    );
+
+    // Named targets need no base for their callers, only for the citation comparison.
+    wt.write_file("one.py", "x = 3  # covers: VR-1\n");
+    let mut targeted = impact_params(ImpactOperation::Preflight);
+    targeted.targets = Some(vec!["one.py".into()]);
+    let out = run(&targeted).expect("preflight of a named file");
+    assert_eq!(out.status, ResponseStatus::PartialFactsOnly);
+    let pf = out.data.preflight.unwrap();
+    assert_eq!(pf.changed_paths, ["one.py"]);
+    assert!(
+        pf.citation_diff.added_covers.is_empty(),
+        "without a base no citation is known to be new: {:?}",
+        pf.citation_diff
+    );
+
+    // With the base named, all of it is established.
+    let mut named = impact_params(ImpactOperation::Preflight);
+    named.base = Some("develop".into());
+    let pf = run(&named).expect("explicit base").data.preflight.unwrap();
+    assert_eq!(pf.changed_paths, ["one.py", "two.py"]);
+}
+
+// verifies: AIRA-426
+#[test]
+fn preflight_lists_name_matched_test_files_next_to_resolved_ones() {
+    let wt = TempGitWorktree::new("name-tests");
+    wt.write_file("internal/svc/svc.go", "package svc\n");
+    wt.commit_all("base");
+    let edge = |src: String, dst: &str, confidence| EdgeRecord {
+        file: src.split("::").next().unwrap().to_string(),
+        src,
+        dst: dst.into(),
+        kind: edge_kind::CALLS.into(),
+        line: 3,
+        confidence,
+        meta: None,
+    };
+    let mut store = MockIndexStore::ready();
+    for name in ["Helper", "Charge"] {
+        store.add_symbol(make_sym(
+            "internal/svc/svc.go",
+            name,
+            SymbolKind::Function,
+            "go",
+            2,
+            2,
+            false,
+        ));
+    }
+    let (helper, charge) = ("internal/svc/svc.go::Helper", "internal/svc/svc.go::Charge");
+    store.add_edge(edge(
+        "internal/web/web.go::Serve".into(),
+        helper,
+        EdgeConfidence::Ast,
+    ));
+    store.add_edge(edge(
+        "internal/svc/svc_test.go::TestCharge".into(),
+        charge,
+        EdgeConfidence::Name,
+    ));
+    store.add_edge(edge(
+        "internal/web/web_test.go::TestWeb".into(),
+        charge,
+        EdgeConfidence::Name,
+    ));
+
+    let mut params = impact_params(ImpactOperation::Preflight);
+    let mut run = |store: &MockIndexStore, target: &str| {
+        params.targets = Some(vec![target.into()]);
+        let out = handle_impact(store, &wt.scope(), &params).expect("preflight");
+        out.data.preflight.expect("report")
+    };
+    let want = ["internal/svc/svc_test.go", "internal/web/web_test.go"];
+    // The file has a resolved caller, the method alone has none: the same tests either way.
+    for target in ["internal/svc/svc.go", charge] {
+        let pf = run(&store, target);
+        assert_eq!(pf.name_matched_test_paths, want, "{target}");
+        assert!(pf.test_paths.is_empty(), "{target}: {:?}", pf.test_paths);
+    }
+
+    // A file that is also established by a resolved call is listed once, as established.
+    store.add_edge(edge(
+        "internal/svc/svc_test.go::TestHelper".into(),
+        helper,
+        EdgeConfidence::Ast,
+    ));
+    let pf = run(&store, "internal/svc/svc.go");
+    assert_eq!(pf.test_paths, ["internal/svc/svc_test.go"]);
+    assert_eq!(pf.name_matched_test_paths, ["internal/web/web_test.go"]);
+
+    // A list that is cut says how many files it left out.
+    for i in 0..30 {
+        store.add_edge(edge(
+            format!("pkg{i:02}/a_test.go::TestA"),
+            charge,
+            EdgeConfidence::Name,
+        ));
+    }
+    let pf = run(&store, "internal/svc/svc.go");
+    assert_eq!(pf.name_matched_test_paths.len(), 25);
+    assert!(
+        pf.warnings.iter().any(|w| w.contains("6 more test file")),
+        "{:?}",
+        pf.warnings
+    );
+}
+
+// verifies: AIRA-426
+#[test]
+fn diff_diagnostics_reports_a_failed_build_and_a_crashed_linter() {
+    let wt = TempGitWorktree::new("checker-exit");
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema": 1, "intel": {"checkers": {
+            "clippy": ["sh", "clippy.sh"], "ruff": ["sh", "ruff.sh"],
+            "govet": ["sh", "govet.sh"]}}}"#,
+    );
+    wt.write_file(
+        "govet.sh",
+        "echo '# p' >&2; echo './b.go:9:12: undefined: x' >&2; exit 1\n",
+    );
+    wt.write_file(
+        "clippy.sh",
+        "echo '{\"reason\":\"build-finished\",\"success\":false}'; echo 'build script failed' >&2; exit 101\n",
+    );
+    wt.write_file("ruff.sh", "echo '[]'; echo 'internal error' >&2; exit 2\n");
+    wt.write_file("a.rs", "// 1\n");
+    wt.write_file("a.py", "x = 1\n");
+    wt.commit_all("base");
+    wt.write_file("a.rs", "// 2\n");
+    wt.write_file("a.py", "x = 2\n");
+    let store = MockIndexStore::ready();
+    let params = impact_params(ImpactOperation::DiffDiagnostics);
+
+    let err =
+        handle_impact(&store, &wt.scope(), &params).expect_err("neither checker has a result");
+    assert!(err.is_unevaluated(), "{err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("build script failed") && msg.contains("internal error"),
+        "{msg}"
+    );
+
+    // An error in a file that is not a target is not listed, but it is not silent either.
+    wt.write_file(
+        "clippy.sh",
+        r#"echo '{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0061"},"message":"wrong arguments","spans":[{"file_name":"b.rs","line_start":7,"column_start":1,"is_primary":true}]}}'
+echo '{"reason":"build-finished","success":false}'; exit 101
+"#,
+    );
+    wt.write_file("ruff.sh", "echo '[]'\n");
+    // Go prints a compile error as text, without a severity.
+    wt.write_file("a.go", "package p\n");
+    let out = handle_impact(&store, &wt.scope(), &params).expect("all ran");
+    let diag = out.data.diagnostics.unwrap();
+    assert!(diag.new_findings.is_empty());
+    assert!(
+        diag.warnings
+            .iter()
+            .any(|w| w.contains("clippy") && w.contains("b.rs:7")),
+        "{:?}",
+        diag.warnings
+    );
+    assert!(
+        diag.warnings
+            .iter()
+            .any(|w| w.contains("govet") && w.contains("b.go:9")),
+        "{:?}",
+        diag.warnings
     );
 }

@@ -2272,9 +2272,9 @@ fn v3_nonblocking_wal_sync_failed_sync_preserves_ready_pins_default_branch_and_p
     assert_eq!(st1.last_sync_error, None);
 
     // Verify plugin edge was persisted.
-    let plugin_edges_before = store.edges_to(&main_scope, "svc/b.py::handle").unwrap();
-    assert_eq!(plugin_edges_before.len(), 1);
-    assert_eq!(plugin_edges_before[0].confidence, EdgeConfidence::Plugin);
+    let plugin_files_before = store.edges_to(&main_scope, "svc/b.py::handle").unwrap();
+    assert_eq!(plugin_files_before.len(), 1);
+    assert_eq!(plugin_files_before[0].confidence, EdgeConfidence::Plugin);
 
     // 1. Failing edges plugin during forced sync MUST preserve existing `confidence='plugin'` edges!
     fs::write(&plugin_flag, "1").unwrap();
@@ -3440,4 +3440,129 @@ fn v31_concurrent_v2_migration_waits_cleanly_and_stale_building_status_reports_s
         !stale_state.syncing,
         "stale persisted status='building' with no active sync must report syncing=false"
     );
+}
+
+// verifies: AIRA-426
+#[test]
+fn a_changed_path_the_overlay_does_not_index_hides_its_base_rows() {
+    let tmp = test_temp_dir();
+    let (repo, cache) = (tmp.path().join("repo"), tmp.path().join("cache"));
+    init_git_repo(&repo);
+    write_rel(&repo, "src/a.py", "def link_fn():\n    return 1\n");
+    write_rel(&repo, "lib/core.py", "def lib_fn():\n    return 1\n");
+    write_rel(&repo, "lib/gone.py", "def gone_fn():\n    return 1\n");
+    write_rel(&repo, "lib/same.py", "def same_fn():\n    return 1\n");
+    write_rel(&repo, "nested/x.py", "def nested_fn():\n    return 1\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let scope = WorktreeScope::new(repo.join(".git").to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    store.sync(&scope, false).unwrap();
+    let files_before = store.repo_map_stats(&scope).unwrap().files_total;
+
+    // A symlink that leaves the worktree, a file and a deletion under a new exclude, and a
+    // file replaced by a nested repository.
+    write_rel(
+        tmp.path(),
+        "outside.py",
+        "def outside_fn():\n    return 2\n",
+    );
+    fs::remove_file(repo.join("src/a.py")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside.py"), repo.join("src/a.py")).unwrap();
+    write_rel(
+        &repo,
+        ".aira/config",
+        r#"{"schema": 1, "intel": {"exclude_globs": ["lib/**"]}}"#,
+    );
+    write_rel(
+        &repo,
+        "lib/core.py",
+        "def lib_fn_renamed():\n    return 2\n",
+    );
+    fs::remove_file(repo.join("lib/gone.py")).unwrap();
+    fs::remove_file(repo.join("nested/x.py")).unwrap();
+    init_git_repo(&repo.join("nested/x.py"));
+
+    for (file, name) in [
+        ("src/a.py", "link_fn"),
+        ("lib/core.py", "lib_fn"),
+        ("lib/gone.py", "gone_fn"),
+        ("nested/x.py", "nested_fn"),
+    ] {
+        assert!(
+            store.find_symbols(&scope, name, 10).unwrap().is_empty(),
+            "{name} no longer exists in {file}"
+        );
+        assert!(store.symbols_in_file(&scope, file).unwrap().is_empty());
+    }
+    // Neither the outside file nor the excluded one is indexed.
+    for name in ["outside_fn", "lib_fn_renamed"] {
+        assert!(store.find_symbols(&scope, name, 10).unwrap().is_empty());
+    }
+    // An unchanged file under the new exclude still shows its base rows: they are current.
+    assert_eq!(store.find_symbols(&scope, "same_fn", 10).unwrap().len(), 1);
+
+    let stats = store.repo_map_stats(&scope).unwrap();
+    assert_eq!(stats.files_total, files_before - 4 + 1, "the config is new");
+    // The count and the snapshot agree.
+    let counted = store.index_state(&scope).unwrap().overlay_files;
+    let _rpc = store.begin_rpc_overlay_scope();
+    assert_eq!(counted, 5);
+    assert_eq!(store.index_state(&scope).unwrap().overlay_files, counted);
+}
+
+// verifies: AIRA-426
+#[test]
+fn a_failed_second_build_does_not_mark_the_finished_index_as_error() {
+    use std::time::{Duration, Instant};
+    let tmp = test_temp_dir();
+    let (repo, cache) = (tmp.path().join("repo"), tmp.path().join("cache"));
+    init_git_repo(&repo);
+    write_rel(&repo, "a.py", "def alpha():\n    return 1\n");
+    // The first build to run the plugin waits in it until `go` exists; later ones do not.
+    let (started, go) = (tmp.path().join("started"), tmp.path().join("go"));
+    let script = format!(
+        "cat >/dev/null; if mkdir '{}' 2>/dev/null; then while [ ! -e '{}' ]; do sleep 0.02; done; fi",
+        started.display(),
+        go.display()
+    );
+    let config = serde_json::json!({
+        "schema": 1, "intel": {"plugins": {"edges": ["sh", "-c", script]}}
+    });
+    write_rel(&repo, ".aira/config", &config.to_string());
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let scope = WorktreeScope::new(repo.join(".git").to_string_lossy(), repo.to_string_lossy());
+
+    let slow = {
+        let (cache, scope) = (cache.clone(), scope.clone());
+        std::thread::spawn(move || {
+            SqliteIndexStore::with_cache_dir(&cache).sync_with_report_shared(&scope, false)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the first build never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A second store is a second process: they share no in-process lock.
+    let mut store = SqliteIndexStore::with_cache_dir(&cache);
+    assert_eq!(
+        store.sync(&scope, false).unwrap().status,
+        IndexStatus::Ready
+    );
+    // Now let the first build go on and fail, as it does with "database is locked".
+    rusqlite::Connection::open(store.db_path_for_scope(&scope))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    fs::write(&go, "").unwrap();
+    slow.join().unwrap().expect_err("the first build fails");
+
+    let state = store.index_state(&scope).unwrap();
+    assert_eq!(state.status, IndexStatus::Ready);
+    assert!(state.complete);
+    assert_eq!(store.find_symbols(&scope, "alpha", 5).unwrap().len(), 1);
 }

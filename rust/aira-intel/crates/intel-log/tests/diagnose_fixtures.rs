@@ -2389,3 +2389,115 @@ fn v31_review_redaction_never_ran_and_ancestor_secret_dir_regressions() {
         );
     }
 }
+
+// verifies: AIRA-426
+#[test]
+fn a_gate_directory_passes_only_when_every_stage_has_its_own_zero_exit() {
+    use intel_proto::ResponseStatus;
+    let wt = TempWorktree::new("gate-stages");
+    let diagnose_dir = |dir: &Path| {
+        handle_diagnose(
+            &StubStore,
+            &wt.scope(),
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("gate directory")
+    };
+    let diagnose = |files: &[(&str, &str)]| {
+        let dir = wt.path().join("run");
+        let _ = fs::remove_dir_all(&dir);
+        for (name, text) in files {
+            wt.write(&format!("run/{name}"), text);
+        }
+        diagnose_dir(&dir)
+    };
+    let lint = [("lint.log", "All checks passed!\n"), ("lint.exit", "0\n")];
+
+    let passed: &[&[(&str, &str)]] = &[
+        &[("pytest.log", "3 passed\n"), ("pytest.exit", "0\n")],
+        // One exit file for both streams of a stage, and a stage in a subdirectory.
+        &[
+            ("unit.stdout.log", "3 passed\n"),
+            ("unit.stderr.log", "note\n"),
+            ("unit.rc", "0\n"),
+            ("sub/build.log", "done\n"),
+            ("sub/build.exit", "0\n"),
+        ],
+        // A log without an extension, and two exit files that agree.
+        &[("pytest", "3 passed\n"), ("pytest.exit", "0\n")],
+        &[
+            ("pytest.log", "3 passed\n"),
+            ("pytest.exit", "0\n"),
+            ("pytest.rc", "0\n"),
+        ],
+    ];
+    for extra in passed {
+        let resp = diagnose(&[&lint[..], extra].concat());
+        assert_eq!(resp.status, ResponseStatus::Ok, "{extra:?}: {resp:?}");
+    }
+
+    let not_established: &[(&str, &[(&str, &str)])] = &[
+        ("pytest.log", &[("pytest.log", "collecting\nKilled\n")]),
+        (
+            "pytest.log",
+            &[("pytest.log", "collecting\n"), ("pytest.exit", "\n")],
+        ),
+        // The exit file of another directory's stage of the same name.
+        ("b/lint.log", &[("b/lint.log", "collecting\n")]),
+        // A stage that wrote no log, and whose exit file is empty.
+        ("deploy.exit", &[("deploy.exit", "")]),
+        // Logs that the scan does not reach (too deep) or does not read (a denied name).
+        (
+            "not every file",
+            &[("a/b/c/d/e/f/deep.log", "collecting\n")],
+        ),
+        ("not every file", &[("id_rsa", "not a key\n")]),
+        // Two exit files of one stage that disagree, in both orders of reading.
+        (
+            "exited with code 1",
+            &[
+                ("pytest.log", "boom\n"),
+                ("pytest.exit", "1\n"),
+                ("pytest.rc", "0\n"),
+            ],
+        ),
+        (
+            "exited with code 1",
+            &[
+                ("pytest.log", "boom\n"),
+                ("pytest.exit", "0\n"),
+                ("pytest.rc", "1\n"),
+            ],
+        ),
+    ];
+    for (why, extra) in not_established {
+        let resp = diagnose(&[&lint[..], extra].concat());
+        assert_eq!(
+            resp.status,
+            ResponseStatus::Unevaluated,
+            "{extra:?}: {resp:?}"
+        );
+        let msg = resp.message.unwrap_or_default();
+        assert!(msg.contains(why), "{extra:?}: {msg}");
+    }
+
+    // A log reached only by a link that leaves the directory.
+    #[cfg(unix)]
+    {
+        wt.write("outside.log", "collecting\n");
+        let dir = wt.path().join("run");
+        let _ = fs::remove_dir_all(&dir);
+        for (name, text) in lint {
+            wt.write(&format!("run/{name}"), text);
+        }
+        std::os::unix::fs::symlink(wt.path().join("outside.log"), dir.join("stage.log")).unwrap();
+        let resp = diagnose_dir(&dir);
+        assert_eq!(resp.status, ResponseStatus::Unevaluated, "{resp:?}");
+        let msg = resp.message.unwrap_or_default();
+        assert!(msg.contains("not every file"), "{msg}");
+    }
+}

@@ -416,6 +416,8 @@ var ExitCodes = map[string]int{
 	"U_INTEL_UNEVALUATED":   3,
 	"W_INTEL_PARTIAL_FACTS": 0,
 	"E_INTEL_PROTOCOL":      2,
+	// A doctor check failed: fix what it names and the same command succeeds.
+	"E_INTEL_DOCTOR_FAILED": 1,
 	// AIRA Global Agent Messageboard (`aira msg` / `aira_msg`, protocol v1).
 	// State conflicts exit 1 (change durable state and the same well-formed request
 	// succeeds); bad requests, malformed inputs, and invalid targets exit 2; quiet

@@ -20,7 +20,7 @@ use intel_proto::{
     SymbolRecord, SyncData,
 };
 use rayon::prelude::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::git;
 use crate::ledger::{
@@ -488,25 +488,11 @@ impl SqliteIndexStore {
         let _active_guard = self.enter_active_sync(&db_path);
 
         let conn_arc = self.writer_connection_for_scope(scope)?;
-        let (prev_base_sha, has_ready_base) = {
-            let conn = lock_conn(&conn_arc)?;
-            let prev_state = read_base_index_state(&conn)?;
-            let ready = prev_state.status == IndexStatus::Ready
-                && prev_state.complete
-                && prev_state.base_sha.is_some();
-            // NEVER overwrite an existing ready index with `status='building'`!
-            // Only mark `building` when no prior complete base snapshot exists.
-            if !ready {
-                write_meta_status(
-                    &conn,
-                    prev_state.base_sha.as_deref(),
-                    IndexStatus::Building,
-                    false,
-                    &scope.repo_common_dir,
-                )?;
-            }
-            (prev_state.base_sha, ready)
-        };
+        mark_index_unless_ready(
+            &*lock_conn(&conn_arc)?,
+            IndexStatus::Building,
+            &scope.repo_common_dir,
+        )?;
 
         let wt = Path::new(&scope.worktree_dir);
         let build_result = if !wt.exists() {
@@ -537,17 +523,8 @@ impl SqliteIndexStore {
             Err(err) => {
                 let err_msg = err.to_string();
                 if let Ok(conn) = lock_conn(&conn_arc) {
-                    // Preserve any existing ready index intact; only set status='error'
-                    // if no prior complete base snapshot existed.
-                    if !has_ready_base {
-                        let _ = write_meta_status(
-                            &conn,
-                            prev_base_sha.as_deref(),
-                            IndexStatus::Error,
-                            false,
-                            &scope.repo_common_dir,
-                        );
-                    }
+                    let _ =
+                        mark_index_unless_ready(&conn, IndexStatus::Error, &scope.repo_common_dir);
                     let _ = write_meta_last_sync_error(&conn, Some(&err_msg));
                 }
                 Err(err)
@@ -1519,7 +1496,7 @@ impl IndexStore for SqliteIndexStore {
         let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
 
-        if overlay.deleted_paths.contains(&norm) {
+        if overlay.hidden_paths.contains(&norm) {
             return Ok(Vec::new());
         }
         if overlay.modified_paths.contains(&norm) {
@@ -1799,7 +1776,7 @@ impl IndexStore for SqliteIndexStore {
                 }
             }
             for (path, pf) in &overlay.code_files {
-                if overlay.deleted_paths.contains(path) {
+                if overlay.hidden_paths.contains(path) {
                     continue;
                 }
                 for sym in &pf.symbols {
@@ -1956,7 +1933,7 @@ impl IndexStore for SqliteIndexStore {
         let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
 
-        if overlay.deleted_paths.contains(&norm) {
+        if overlay.hidden_paths.contains(&norm) {
             return Ok(Vec::new());
         }
         if overlay.modified_paths.contains(&norm) {
@@ -2296,7 +2273,7 @@ impl IndexStore for SqliteIndexStore {
 
         // 3. Live worktree overlay files (added/modified files shadow base; deleted suppressed).
         for path in &overlay.modified_paths {
-            if overlay.deleted_paths.contains(path) {
+            if overlay.hidden_paths.contains(path) {
                 continue;
             }
             let lang = overlay
@@ -2347,7 +2324,7 @@ impl IndexStore for SqliteIndexStore {
             .map(|l| l.file.as_str())
             .collect();
         for path in &overlay.modified_paths {
-            if overlay.deleted_paths.contains(path) {
+            if overlay.hidden_paths.contains(path) {
                 continue;
             }
             if let Some(pf) = overlay.code_files.get(path) {
@@ -2389,7 +2366,7 @@ impl IndexStore for SqliteIndexStore {
             }
         }
         for (path, pf) in &overlay.code_files {
-            if !overlay.deleted_paths.contains(path) {
+            if !overlay.hidden_paths.contains(path) {
                 file_sym_map.insert(path.clone(), pf.symbols.len());
             }
         }
@@ -2420,7 +2397,7 @@ impl IndexStore for SqliteIndexStore {
             let overlay_code_edges: usize = overlay
                 .code_files
                 .iter()
-                .filter(|(p, _)| !overlay.deleted_paths.contains(*p))
+                .filter(|(p, _)| !overlay.hidden_paths.contains(*p))
                 .map(|(_, pf)| pf.edges.len())
                 .sum();
             base_edges + overlay_code_edges + overlay.plugin_edges.len()
@@ -2443,7 +2420,7 @@ impl IndexStore for SqliteIndexStore {
             }
         }
         for (path, sections) in &overlay.doc_files {
-            if !overlay.deleted_paths.contains(path) && !sections.is_empty() {
+            if !overlay.hidden_paths.contains(path) && !sections.is_empty() {
                 doc_map.insert(path.clone(), sections.len());
             }
         }
@@ -2501,7 +2478,7 @@ impl IndexStore for SqliteIndexStore {
         drop(conn);
 
         for (path, pf) in &overlay.code_files {
-            if overlay.deleted_paths.contains(path) {
+            if overlay.hidden_paths.contains(path) {
                 continue;
             }
             for sym in &pf.symbols {
@@ -2922,6 +2899,25 @@ fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>, StoreError>
     })
     .optional()
     .map_err(sql_err)
+}
+
+/// Writes `status` unless the database holds a complete index. The check and the write share a
+/// transaction: another process may have finished a build since this one last looked.
+fn mark_index_unless_ready(
+    conn: &Connection,
+    status: IndexStatus,
+    repo_common_dir: &str,
+) -> Result<(), StoreError> {
+    let is_ready = |state: &IndexState| state.complete && state.base_sha.is_some();
+    if is_ready(&read_base_index_state(conn)?) {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql_err)?;
+    let now = read_base_index_state(&tx)?;
+    if !is_ready(&now) {
+        write_meta_status(&tx, now.base_sha.as_deref(), status, false, repo_common_dir)?;
+    }
+    tx.commit().map_err(sql_err)
 }
 
 fn write_meta_status(
@@ -3614,7 +3610,7 @@ fn resolve_base_checkout_dir<'a>(
 }
 
 fn keep_base_edge_with_overlay(e: &EdgeRecord, overlay: &OverlaySnapshot) -> bool {
-    if overlay.deleted_paths.contains(&e.file) {
+    if overlay.hidden_paths.contains(&e.file) {
         return false;
     }
     if e.confidence == EdgeConfidence::Plugin && overlay.plugin_error.is_some() {
@@ -4382,7 +4378,7 @@ fn enrich_embedding_hit(
 ) -> Result<Option<EmbeddingMatch>, StoreError> {
     if let Some(ov) = overlay {
         if let Some(ref p) = row.path {
-            if ov.deleted_paths.contains(p) {
+            if ov.hidden_paths.contains(p) {
                 return Ok(None);
             }
         }
@@ -4392,7 +4388,7 @@ fn enrich_embedding_hit(
     if let Some(rest) = row.key.strip_prefix("doc:") {
         if let Some((doc_path, slug)) = rest.rsplit_once(':') {
             if let Some(ov) = overlay {
-                if ov.deleted_paths.contains(doc_path) {
+                if ov.hidden_paths.contains(doc_path) {
                     return Ok(None);
                 }
                 if ov.modified_paths.contains(doc_path) {
@@ -4527,7 +4523,7 @@ fn enrich_embedding_hit(
     if let Some(ledger_id) = row.key.strip_prefix("ledger:") {
         if let Some(ov) = overlay {
             if let Some(rec) = ov.ledger_entries.get(ledger_id) {
-                if ov.deleted_paths.contains(&rec.file) {
+                if ov.hidden_paths.contains(&rec.file) {
                     return Ok(None);
                 }
                 let title = format!("{} [{}] {}", rec.id, rec.status, rec.title);
@@ -4612,7 +4608,7 @@ fn enrich_embedding_hit(
     if let Some(sym_id) = row.key.strip_prefix("sym:") {
         if let Some(ov) = overlay {
             if let Some(ref p) = row.path {
-                if ov.deleted_paths.contains(p) {
+                if ov.hidden_paths.contains(p) {
                     return Ok(None);
                 }
                 if ov.modified_paths.contains(p) {

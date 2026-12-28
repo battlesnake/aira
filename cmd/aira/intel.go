@@ -925,33 +925,47 @@ func runIntelDoctor(ctx context.Context, argv []string, scopeDirOption string, r
 	return renderIntelDoctorResponse(resp, renderJSON, stdout, stderr)
 }
 
+// normalizeIntelDoctorResponse derives the verdict from the checks. A check passes only with a
+// status that is listed as passing here, so a status added later is not a pass by default. The
+// `project:` checks report the other registered projects and decide nothing. covers: AIRA-426
 func normalizeIntelDoctorResponse(resp intelclient.Response) intelclient.Response {
-	if !resp.OK || len(resp.Data) == 0 || string(resp.Data) == "null" {
+	if !resp.OK {
 		return resp
 	}
 	var doc intelclient.DoctorResult
-	if err := json.Unmarshal(resp.Data, &doc); err != nil {
-		return resp
+	if err := json.Unmarshal(resp.Data, &doc); err != nil || len(doc.Checks) == 0 {
+		return failIntelDoctor(resp, intelclient.StatusUnevaluated, intelclient.CodeIntelUnevaluated, "doctor returned no readable checks")
 	}
-	var failed []string
+	var failed, unknown []string
 	for _, chk := range doc.Checks {
-		switch strings.ToLower(strings.TrimSpace(chk.Status)) {
-		case "error", "unreachable", "failed", "unhealthy":
-			if detail := strings.TrimSpace(chk.Detail); detail != "" {
-				failed = append(failed, fmt.Sprintf("%s: %s", chk.Name, detail))
-			} else {
-				failed = append(failed, chk.Name)
-			}
+		if strings.HasPrefix(chk.Name, "project:") {
+			continue
+		}
+		label := strings.TrimSuffix(chk.Name+": "+strings.TrimSpace(chk.Detail), ": ")
+		switch chk.Status {
+		case "ok", "ready":
+		case "missing", "not_configured": // nothing there to check
+		case "building": // the first build is running
+		case "warning": // the index is usable, its last sync failed
+		case "error", "unreachable":
+			failed = append(failed, label)
+		default:
+			unknown = append(unknown, fmt.Sprintf("%s (status %q)", label, chk.Status))
 		}
 	}
-	if len(failed) == 0 {
-		return resp
+	switch {
+	case len(failed) > 0:
+		return failIntelDoctor(resp, intelclient.StatusError, intelclient.CodeIntelDoctorFailed,
+			fmt.Sprintf("%d doctor check(s) failed: %s", len(failed), strings.Join(failed, "; ")))
+	case len(unknown) > 0:
+		return failIntelDoctor(resp, intelclient.StatusUnevaluated, intelclient.CodeIntelUnevaluated,
+			fmt.Sprintf("%d doctor check(s) have a status this aira does not know: %s", len(unknown), strings.Join(unknown, "; ")))
 	}
-	resp.OK = false
-	resp.Status = intelclient.StatusError
-	if strings.TrimSpace(resp.Message) == "" {
-		resp.Message = fmt.Sprintf("%d doctor check(s) failed: %s", len(failed), strings.Join(failed, "; "))
-	}
+	return resp
+}
+
+func failIntelDoctor(resp intelclient.Response, status, code, message string) intelclient.Response {
+	resp.OK, resp.Status, resp.Code, resp.Message = false, status, code, message
 	return resp
 }
 
