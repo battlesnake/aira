@@ -2827,15 +2827,11 @@ fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
         "--outputjson".to_string(),
         "src/a.py".to_string(),
     ];
-    let (wrapped, meta) =
-        wrap_checker_argv_with_confine("pyright", &raw_argv, Some(&mock_aira), 15_000);
-    let (bin, job_name) = meta.expect("confine metadata");
-    assert_eq!(bin, mock_aira);
-    assert!(job_name.starts_with("intel-chk-pyright-"));
+    let wrapped = wrap_checker_argv_with_confine("pyright", &raw_argv, Some(&mock_aira), 15_000);
     assert_eq!(wrapped[0], mock_aira.to_string_lossy());
     assert_eq!(wrapped[1], "confine");
     assert_eq!(wrapped[2], "--name");
-    assert_eq!(wrapped[3], job_name);
+    assert!(wrapped[3].starts_with("intel-chk-pyright-"));
     assert_eq!(wrapped[4], "--memory-reserve");
     assert_eq!(wrapped[5], "1024M");
     assert_eq!(wrapped[6], "--timeout");
@@ -2850,9 +2846,8 @@ fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
         Some("CONFINE-outer-1-abc@s1")
     ));
     assert!(should_confine_checker(Some("0"), None));
-    let (unwrapped, none_meta) = wrap_checker_argv_with_confine("pyright", &raw_argv, None, 15_000);
+    let unwrapped = wrap_checker_argv_with_confine("pyright", &raw_argv, None, 15_000);
     assert_eq!(unwrapped, raw_argv);
-    assert!(none_meta.is_none());
 
     // 3. `confine:` trailer lines stripped cleanly before parsing `go vet` stderr
     let govet_stderr = "# aira/internal/app\n./internal/app/a.go:12:4: unreachable code\nconfine: mode=real slice=aira.slice peak-rss=48M cpu=0.1s+0.02s\n";

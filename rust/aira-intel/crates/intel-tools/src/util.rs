@@ -828,8 +828,7 @@ pub fn should_confine_checker(
 }
 
 /// Wraps `full_argv` in `aira confine --name intel-chk-<short> --memory-reserve 1024M
-/// --timeout <run_timeout_ms>ms -- <argv...>` when `aira_bin` is given, returning
-/// `(effective_argv, Option<(aira_bin, confine_job_name)>)`. Confine starts the
+/// --timeout <run_timeout_ms>ms -- <argv...>` when `aira_bin` is given. Confine starts the
 /// `--timeout` clock when the job is released to run, so the wait for admission is not
 /// counted. covers: AIRA-423
 pub fn wrap_checker_argv_with_confine(
@@ -837,9 +836,9 @@ pub fn wrap_checker_argv_with_confine(
     full_argv: &[String],
     aira_bin: Option<&Path>,
     run_timeout_ms: u64,
-) -> (Vec<String>, Option<(PathBuf, String)>) {
+) -> Vec<String> {
     let Some(bin) = aira_bin else {
-        return (full_argv.to_vec(), None);
+        return full_argv.to_vec();
     };
 
     let short: String = checker_name
@@ -864,7 +863,7 @@ pub fn wrap_checker_argv_with_confine(
     wrapped.push(bin.to_string_lossy().into_owned());
     wrapped.push("confine".to_string());
     wrapped.push("--name".to_string());
-    wrapped.push(job_name.clone());
+    wrapped.push(job_name);
     wrapped.push("--memory-reserve".to_string());
     wrapped.push("1024M".to_string());
     wrapped.push("--timeout".to_string());
@@ -872,7 +871,7 @@ pub fn wrap_checker_argv_with_confine(
     wrapped.push("--".to_string());
     wrapped.extend(full_argv.iter().cloned());
 
-    (wrapped, Some((bin.to_path_buf(), job_name)))
+    wrapped
 }
 
 /// Strips column-0 `confine: ` status/trailer lines emitted by `aira confine` on `stderr`
@@ -893,18 +892,20 @@ pub fn run_command_with_timeout(
     stdin_bytes: Option<&[u8]>,
     timeout_ms: u64,
 ) -> Result<CommandOutput, std::io::Error> {
-    run_command_with_timeout_and_confine(argv, cwd, stdin_bytes, timeout_ms, None)
+    run_command_with_timeout_and_term_grace(argv, cwd, stdin_bytes, timeout_ms, Duration::ZERO)
 }
 
-/// Like [`run_command_with_timeout`], additionally invoking `<aira_bin> confine --kill <job_name>`
-/// on timeout when the command was wrapped in `aira confine`, and then letting the launcher
-/// exit by itself for a moment: its trailer on stderr is what says whether the job ever ran.
-pub fn run_command_with_timeout_and_confine(
+/// Like [`run_command_with_timeout`], but on timeout the child itself (not its group) first
+/// gets SIGTERM and up to `term_grace` to exit. An `aira confine` launcher needs that: on
+/// SIGTERM it leaves the queue or kills its job, then prints the trailer that says whether
+/// the job ever ran. Unlike `aira confine --kill`, a signal needs no owner to match, and the
+/// daemon has none. covers: AIRA-423
+pub fn run_command_with_timeout_and_term_grace(
     argv: &[String],
     cwd: &Path,
     stdin_bytes: Option<&[u8]>,
     timeout_ms: u64,
-    confine_kill_target: Option<(&Path, &str)>,
+    term_grace: Duration,
 ) -> Result<CommandOutput, std::io::Error> {
     if argv.is_empty() {
         return Err(std::io::Error::new(
@@ -976,9 +977,12 @@ pub fn run_command_with_timeout_and_confine(
             None => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    if let Some((aira_bin, job_name)) = confine_kill_target {
-                        best_effort_confine_kill(aira_bin, job_name);
-                        let grace = Instant::now() + Duration::from_secs(1);
+                    if !term_grace.is_zero() {
+                        #[cfg(unix)]
+                        if let Ok(pid) = std::ffi::c_int::try_from(child_pid) {
+                            send_signal(pid, 15);
+                        }
+                        let grace = Instant::now() + term_grace;
                         while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
                             thread::sleep(Duration::from_millis(5));
                         }
@@ -1007,49 +1011,28 @@ pub fn run_command_with_timeout_and_confine(
     })
 }
 
-fn best_effort_confine_kill(aira_bin: &Path, job_name: &str) {
-    let Ok(mut killer) = Command::new(aira_bin)
-        .args(["confine", "--kill", job_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let kill_deadline = Instant::now() + Duration::from_millis(1_500);
-    loop {
-        match killer.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < kill_deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = killer.kill();
-                let _ = killer.wait();
-                break;
-            }
-        }
-    }
-}
-
 fn kill_process_group_and_child(child: &mut std::process::Child, child_pid: u32) {
+    // Child was spawned with `process_group(0)`, so its PGID equals its PID.
     #[cfg(unix)]
-    {
-        extern "C" {
-            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
-        }
-        if let Ok(pgid) = std::ffi::c_int::try_from(child_pid) {
-            if pgid > 0 {
-                // Child was spawned with `process_group(0)`, so its PGID equals its PID.
-                unsafe {
-                    let _ = kill(-pgid, 9);
-                }
-            }
-        }
+    if let Ok(pgid) = std::ffi::c_int::try_from(child_pid) {
+        send_signal(-pgid, 9);
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// `kill(2)` on a child of ours, or on its process group when `pid` is negative.
+#[cfg(unix)]
+fn send_signal(pid: std::ffi::c_int, sig: std::ffi::c_int) {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // 0 and -1 would reach our own group or every process.
+    if pid != 0 && pid != -1 {
+        unsafe {
+            let _ = kill(pid, sig);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,6 +1347,27 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "process group kill must not wait for background grandchild: {:?}",
+            start.elapsed()
+        );
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "trap '' TERM; sleep 30".to_string(),
+        ];
+        let start = Instant::now();
+        let grace = Duration::from_millis(200);
+        let out = run_command_with_timeout_and_term_grace(&argv, Path::new("."), None, 120, grace)
+            .expect("timeout run");
+        assert!(out.timed_out);
+        assert!(start.elapsed() >= grace, "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
             start.elapsed()
         );
     }

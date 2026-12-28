@@ -26,7 +26,7 @@ use crate::util::{
     git_show_file, git_unmerged_files, is_denied_secret_path, is_denied_secret_path_in_worktree,
     is_doc_path, is_git_worktree, is_test_path, load_aira_config, normalize_rel_path,
     redact_json_value_with_key, redact_tool_secrets_str, require_complete_index,
-    resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_confine,
+    resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_term_grace,
     should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
 };
 use crate::{ToolError, ToolOutcome};
@@ -41,6 +41,8 @@ const DEFAULT_CHECKER_TIMEOUT_MS: u64 = 15_000;
 /// Bound on all checker runs of one request, admission waits included. Kept under the
 /// clients' 5-minute long-job timeout so they receive the per-checker outcomes.
 const CHECKER_REQUEST_BOUND: Duration = Duration::from_secs(240);
+/// Time a signalled `aira confine` launcher gets to end its job and print its trailer.
+const CONFINE_TERM_GRACE: Duration = Duration::from_secs(5);
 const GH_TIMEOUT_MS: u64 = 2_000;
 const CONFLICT_CONTEXT_LINES: usize = 2;
 
@@ -1431,15 +1433,13 @@ fn run_checker_with(
     deadline: Instant,
 ) -> Result<Vec<DiagnosticFinding>, CheckerRunError> {
     let full_argv = build_checker_argv(base_argv, target_files);
-    let (effective_argv, mut confine_meta) =
+    let effective_argv =
         wrap_checker_argv_with_confine(checker_name, &full_argv, aira_bin, run_timeout_ms);
-    let kill_ref = confine_meta
-        .as_ref()
-        .map(|(bin, job)| (bin.as_path(), job.as_str()));
+    let mut confined = aira_bin.is_some();
 
     // A confined checker's run time is bounded by confine's own `--timeout`; here only the
     // request bound applies, which includes the wait for admission.
-    let bound_ms = if confine_meta.is_some() {
+    let (bound_ms, term_grace) = if confined {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(CheckerRunError::NeverRan(format!(
@@ -1447,34 +1447,33 @@ fn run_checker_with(
                 CHECKER_REQUEST_BOUND.as_secs()
             )));
         }
-        left.as_millis() as u64
+        (left.as_millis() as u64, CONFINE_TERM_GRACE)
     } else {
-        run_timeout_ms
+        (run_timeout_ms, Duration::ZERO)
     };
 
     let mut out =
-        run_command_with_timeout_and_confine(&effective_argv, cwd, None, bound_ms, kill_ref)
+        run_command_with_timeout_and_term_grace(&effective_argv, cwd, None, bound_ms, term_grace)
             .map_err(|e| {
-                CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
-            })?;
+            CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
+        })?;
 
     // If `aira` is on PATH in CI/container/sandbox where `aira.slice` is unavailable
     // (`confine: ran=no code=E_CONFINE_UNAVAILABLE`), remember that confinement is
     // unavailable in this runtime and fall back cleanly to direct execution.
-    if confine_meta.is_some() && !out.timed_out {
+    if confined && !out.timed_out {
         let probe_err = String::from_utf8_lossy(&out.stderr);
         if probe_err.contains("ran=no") && probe_err.contains("E_CONFINE_UNAVAILABLE") {
             CONFINE_RUNTIME_UNAVAILABLE.store(true, Ordering::Relaxed);
-            confine_meta = None;
-            out = run_command_with_timeout_and_confine(&full_argv, cwd, None, run_timeout_ms, None)
-                .map_err(|e| {
-                    CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
-                })?;
+            confined = false;
+            out = run_command_with_timeout(&full_argv, cwd, None, run_timeout_ms).map_err(|e| {
+                CheckerRunError::Failed(format!("checker `{checker_name}` spawn failed: {e}"))
+            })?;
         }
     }
 
     let raw_stderr = String::from_utf8_lossy(&out.stderr);
-    if confine_meta.is_some() {
+    if confined {
         let mut confine_lines = raw_stderr.lines().filter(|l| l.starts_with("confine: "));
         // `ran=no` opens the trailer of a job whose command was never executed.
         if let Some(line) = confine_lines.clone().find(|l| l.contains(": ran=no ")) {
@@ -1494,13 +1493,17 @@ fn run_checker_with(
         }
     }
     if out.timed_out {
-        return Err(CheckerRunError::TimedOut(format!(
-            "checker `{checker_name}` stopped after {} ms",
-            out.elapsed_ms
-        )));
+        return Err(CheckerRunError::TimedOut(if confined {
+            format!(
+                "checker `{checker_name}` stopped before it finished: the request's bound of {} s on all its checkers was reached",
+                CHECKER_REQUEST_BOUND.as_secs()
+            )
+        } else {
+            format!("checker `{checker_name}` timed out after {run_timeout_ms} ms of run time")
+        }));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let cleaned_stderr = if confine_meta.is_some() {
+    let cleaned_stderr = if confined {
         strip_confine_stderr_lines(&raw_stderr)
     } else {
         raw_stderr.to_string()
@@ -2546,14 +2549,15 @@ fn matches_filter(item: &Value, field_path: &str, op: &FilterOp, expected: &str)
 mod tests {
     use super::*;
 
-    /// A stand-in for `aira`: `body` runs for `confine --name N ... -- <cmd>`, and
-    /// `confine --kill N` touches `$0.killed`.
+    /// A stand-in for `aira`: `body` runs for `confine --name N ... -- <cmd>`. Any
+    /// `confine --kill` is refused, as the real one is when the caller's inferred owner is
+    /// not the job's, which is the case in the deployed service.
     fn fake_aira(tag: &str, body: &str) -> (BaseStagingDir, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let dir = BaseStagingDir::create().expect("temp dir");
         let bin = dir.path.join(format!("aira-{tag}"));
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> \"$0.argv\"\nif [ \"$2\" = --kill ]; then touch \"$0.killed\"; exit 0; fi\n{body}\n"
+            "#!/bin/sh\necho \"$@\" >> \"$0.argv\"\nif [ \"$2\" = --kill ]; then exit 4; fi\n{body}\n"
         );
         std::fs::write(&bin, script).expect("write fake aira");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -2595,16 +2599,32 @@ mod tests {
     // verifies: AIRA-423
     #[test]
     fn checker_still_queued_at_the_request_bound_is_unevaluated() {
-        // Like the real launcher: cancelled in the queue, it prints the never-ran trailer.
+        // Like the real launcher: signalled in the queue, it takes a moment and then prints
+        // the never-ran trailer.
         let (_dir, bin) = fake_aira(
             "queued",
-            "while [ ! -e \"$0.killed\" ]; do sleep 0.02; done\necho 'confine: ran=no code=U_ADMIT_CANCELLED slice=aira.slice name=x admission=cancelled' >&2; exit 3",
+            "trap 'sleep 0.3; echo \"confine: ran=no code=U_ADMIT_CANCELLED slice=aira.slice name=x admission=cancelled\" >&2; exit 3' TERM\nwhile :; do sleep 0.02; done",
         );
         let got = run_fake(&bin, 100, Duration::from_millis(300));
         let Err(CheckerRunError::NeverRan(detail)) = got else {
             panic!("a checker that never ran must not be a failure or a timeout: {got:?}");
         };
         assert!(detail.contains("unevaluated: queued"), "{detail}");
+    }
+
+    // verifies: AIRA-423
+    #[test]
+    fn checker_running_at_the_request_bound_is_timed_out() {
+        // The partial output parses, and the launcher's trailer has no `ran=no`.
+        let (_dir, bin) = fake_aira(
+            "running",
+            "echo '[]'\ntrap 'echo \"confine: slice=aira.slice name=x terminated-by=supervisor-signal:SIGTERM\" >&2; exit 143' TERM\nwhile :; do sleep 0.02; done",
+        );
+        let got = run_fake(&bin, 100, Duration::from_millis(300));
+        let Err(CheckerRunError::TimedOut(detail)) = got else {
+            panic!("a checker cut short has no result: {got:?}");
+        };
+        assert!(detail.contains("request's bound"), "{detail}");
     }
 
     // verifies: AIRA-423

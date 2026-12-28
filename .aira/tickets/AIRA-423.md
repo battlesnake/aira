@@ -19,6 +19,9 @@ Two follow-ups to v0.59 (docs/plans/2026-12-25-intel-v3-review-notes.md, OPS-4).
    a 240 s bound on all its checker runs, admission waits included. A checker still queued then, or refused, has the
    outcome `unevaluated`. The clients wait up to 5 minutes for `diff_diagnostics`, and it runs on the sync pool so that
    queued checkers cannot block the fast queries.
+3. At the 240 s bound the service sends SIGTERM to the `aira confine` launcher it started and reads the trailer. It
+   does not use `aira confine --kill`: that is refused from the service, whose inferred owner differs from the job's.
+4. A `diff_diagnostics` request that waited over 45 s for a worker starts no checkers, as its client would be gone.
 
 Accepted: a wait longer than 240 s still gives no diagnostics (about one in five small jobs waited over 120 s in the
 last 3 days). Up to four queued `diff_diagnostics` requests can hold up an explicit `aira intel sync`.
