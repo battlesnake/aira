@@ -320,6 +320,9 @@ pub struct CitationDiff {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
+    /// The ref the change was compared with; absent when none was given or found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -330,6 +333,10 @@ pub struct PreflightReport {
     pub suites: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_paths: Vec<String>,
+    /// Test files that reach the change only by a name match (`confidence: "name"`), so they
+    /// may be about another symbol of that name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_matched_test_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_tier: Option<String>,
     #[serde(default)]
@@ -379,6 +386,8 @@ pub struct DiagnosticFinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffDiagnosticsReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkers_run: Vec<String>,
@@ -411,10 +420,11 @@ pub struct PrSnapshotReport {
     pub base_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_base_sha: Option<String>,
-    #[serde(default)]
-    pub ahead: usize,
-    #[serde(default)]
-    pub behind: usize,
+    /// Commit counts against `base_ref`; absent when they could not be counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -18,6 +18,8 @@ static LEDGER_ID_RE: LazyLock<Regex> =
 #[derive(Debug, Clone, Default)]
 pub struct WorktreeDiff {
     pub modified: Vec<String>,
+    /// Those of `modified` that the base commit does not have.
+    pub added: BTreeSet<String>,
     pub deleted: Vec<String>,
 }
 
@@ -33,61 +35,91 @@ pub fn head_sha(worktree_dir: &Path) -> Result<String, StoreError> {
     Ok(sha)
 }
 
-/// Resolves the shared base SHA for a repository by checking its default branch ref
-/// (`refs/heads/main` or `refs/heads/master`, honoring `refs/remotes/origin/HEAD` when
-/// present), preferring `refs/remotes/origin/<default>` whenever local `<default>` is
-/// strictly behind `origin/<default>` (`git merge-base --is-ancestor <local> <origin>`),
-/// and falling back to `worktree_dir`'s `HEAD` only when neither `main` nor `master` exists.
-pub fn resolve_default_base_sha(
+/// The repository's default branch and the commits of its local and `origin` refs.
+/// At least one of the two is present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultBranch {
+    pub name: String,
+    pub local: Option<String>,
+    pub origin: Option<String>,
+}
+
+/// Finds the default branch: the one `refs/remotes/origin/HEAD` names, else `main` or `master`
+/// (a local branch before a remote-only one). `None` means that it is not known.
+pub fn resolve_default_branch(
     repo_common_dir: &Path,
     worktree_dir: &Path,
-) -> Result<String, StoreError> {
+) -> Option<DefaultBranch> {
     let probe_dir = if repo_common_dir.exists() {
         repo_common_dir
     } else {
         worktree_dir
     };
+    let branch = |name: &str| {
+        let sha = |prefix: &str| {
+            let rev = format!("{prefix}/{name}^{{commit}}");
+            rev_parse_quiet(probe_dir, worktree_dir, &rev)
+        };
+        let (local, origin) = (sha("refs/heads"), sha("refs/remotes/origin"));
+        (local.is_some() || origin.is_some()).then(|| DefaultBranch {
+            name: name.to_string(),
+            local,
+            origin,
+        })
+    };
 
-    if let Ok(sym_out) = run_git_dir(
+    let origin_head = run_git_dir(
         probe_dir,
         worktree_dir,
         &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-    ) {
-        let sym = String::from_utf8_lossy(&sym_out).trim().to_string();
-        if let Some(branch) = sym.strip_prefix("refs/remotes/origin/") {
-            if let Some(sha) =
-                resolve_default_branch_fresher_sha(probe_dir, worktree_dir, branch, true)
-            {
-                return Ok(sha);
-            }
-        }
+    );
+    if let Some(found) = origin_head.ok().and_then(|out| {
+        let sym = String::from_utf8_lossy(&out);
+        branch(sym.trim().strip_prefix("refs/remotes/origin/")?)
+    }) {
+        return Some(found);
     }
 
     let head_is_master = std::fs::read_to_string(probe_dir.join("HEAD"))
         .ok()
         .is_some_and(|s| s.trim() == "ref: refs/heads/master");
-    let default_branches = if head_is_master {
+    let names = if head_is_master {
         ["master", "main"]
     } else {
         ["main", "master"]
     };
+    let mut found: Vec<DefaultBranch> = names.into_iter().filter_map(branch).collect();
+    // Stable sort: a branch with a local ref goes before a remote-only one.
+    found.sort_by_key(|b| b.local.is_none());
+    found.into_iter().next()
+}
 
-    for branch in default_branches {
-        if let Some(sha) =
-            resolve_default_branch_fresher_sha(probe_dir, worktree_dir, branch, false)
-        {
-            return Ok(sha);
+/// The commit the shared base index is built from: the default branch's local ref, or its
+/// `origin` ref when the local one is strictly behind it or absent, or `worktree_dir`'s `HEAD`
+/// when the default branch is not known.
+pub fn resolve_default_base_sha(
+    repo_common_dir: &Path,
+    worktree_dir: &Path,
+) -> Result<String, StoreError> {
+    match resolve_default_branch(repo_common_dir, worktree_dir) {
+        Some(DefaultBranch {
+            local: Some(local),
+            origin: Some(origin),
+            ..
+        }) => {
+            let is_behind = run_git(
+                worktree_dir,
+                &["merge-base", "--is-ancestor", &local, &origin],
+            )
+            .is_ok();
+            Ok(if is_behind { origin } else { local })
         }
+        Some(DefaultBranch { local, origin, .. }) => match local.or(origin) {
+            Some(sha) => Ok(sha),
+            None => head_sha(worktree_dir),
+        },
+        None => head_sha(worktree_dir),
     }
-
-    for branch in default_branches {
-        let remote_ref = format!("refs/remotes/origin/{branch}^{{commit}}");
-        if let Some(sha) = rev_parse_quiet(probe_dir, worktree_dir, &remote_ref) {
-            return Ok(sha);
-        }
-    }
-
-    head_sha(worktree_dir)
 }
 
 fn rev_parse_quiet(probe_dir: &Path, worktree_dir: &Path, rev: &str) -> Option<String> {
@@ -99,38 +131,6 @@ fn rev_parse_quiet(probe_dir: &Path, worktree_dir: &Path, rev: &str) -> Option<S
     .ok()?;
     let sha = String::from_utf8_lossy(&out).trim().to_string();
     (!sha.is_empty()).then_some(sha)
-}
-
-fn resolve_default_branch_fresher_sha(
-    probe_dir: &Path,
-    worktree_dir: &Path,
-    branch: &str,
-    allow_remote_only: bool,
-) -> Option<String> {
-    let local_ref = format!("refs/heads/{branch}^{{commit}}");
-    let remote_ref = format!("refs/remotes/origin/{branch}^{{commit}}");
-    let local_sha = rev_parse_quiet(probe_dir, worktree_dir, &local_ref);
-    let remote_sha = rev_parse_quiet(probe_dir, worktree_dir, &remote_ref);
-
-    match (local_sha, remote_sha) {
-        (Some(local), Some(origin)) => {
-            if local != origin
-                && run_git_dir(
-                    probe_dir,
-                    worktree_dir,
-                    &["merge-base", "--is-ancestor", &local, &origin],
-                )
-                .is_ok()
-            {
-                Some(origin)
-            } else {
-                Some(local)
-            }
-        }
-        (Some(local), None) => Some(local),
-        (None, Some(origin)) if allow_remote_only => Some(origin),
-        _ => None,
-    }
 }
 
 /// Reads a single regular blob at `<rev>:<rel_path>` via `git show <rev>:<rel_path>`,
@@ -269,6 +269,7 @@ pub fn worktree_changes_against_base(
     base_sha: &str,
 ) -> Result<WorktreeDiff, StoreError> {
     let mut modified = BTreeSet::new();
+    let mut added = BTreeSet::new();
     let mut deleted = BTreeSet::new();
 
     // 1. Compare base_sha directly to live working tree (catches branch commits + dirty edits + deletes).
@@ -300,6 +301,7 @@ pub fn worktree_changes_against_base(
                     if code == 'R' {
                         deleted.insert(old_path);
                     }
+                    added.insert(new_path.clone());
                     modified.insert(new_path);
                     i += 3;
                 } else {
@@ -318,6 +320,9 @@ pub fn worktree_changes_against_base(
             _ => {
                 if i + 1 < tokens.len() {
                     let path = String::from_utf8_lossy(tokens[i + 1]).to_string();
+                    if code == 'A' {
+                        added.insert(path.clone());
+                    }
                     modified.insert(path);
                     i += 2;
                 } else {
@@ -350,8 +355,12 @@ pub fn worktree_changes_against_base(
             let x = raw[0];
             let y = raw[1];
             let path = String::from_utf8_lossy(&raw[3..]).to_string();
-            if x == b'?' && y == b'?' {
-                deleted.remove(&path);
+            if x == b'?' && y == b'?' && path.ends_with('/') {
+                // A nested repository: a directory, never a file of this one.
+            } else if x == b'?' && y == b'?' {
+                if !deleted.remove(&path) {
+                    added.insert(path.clone());
+                }
                 modified.insert(path);
             } else if x == b'R' || x == b'C' {
                 // Next NUL token is the original path in porcelain -z.
@@ -368,6 +377,7 @@ pub fn worktree_changes_against_base(
 
     Ok(WorktreeDiff {
         modified: modified.into_iter().collect(),
+        added,
         deleted: deleted.into_iter().collect(),
     })
 }

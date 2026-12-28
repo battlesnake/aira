@@ -86,7 +86,9 @@ impl OverlayCache {
 /// Materialized synchronous overlay snapshot for one RPC/query on `scope.worktree_dir`.
 #[derive(Debug, Default)]
 pub struct OverlaySnapshot {
-    pub deleted_paths: HashSet<String>,
+    /// Changed paths with nothing to show in place of their base rows: deleted, or present but
+    /// not indexed (excluded, denied, not a file, or a symlink out of the worktree).
+    pub hidden_paths: HashSet<String>,
     pub modified_paths: HashSet<String>,
     pub code_files: HashMap<String, ParsedFile>,
     pub doc_files: HashMap<String, Vec<DocSection>>,
@@ -99,12 +101,12 @@ pub struct OverlaySnapshot {
 impl OverlaySnapshot {
     /// Total distinct paths in the worktree that differ from `base_sha`.
     pub fn overlay_files(&self) -> usize {
-        self.deleted_paths.len() + self.modified_paths.len()
+        self.hidden_paths.len() + self.modified_paths.len()
     }
 
-    /// Returns true if `path`'s base SQLite rows must be shadowed (deleted or modified).
+    /// Returns true if `path`'s base SQLite rows must be shadowed (hidden or modified).
     pub fn shadows_path(&self, path: &str) -> bool {
-        self.deleted_paths.contains(path) || self.modified_paths.contains(path)
+        self.hidden_paths.contains(path) || self.modified_paths.contains(path)
     }
 }
 
@@ -126,14 +128,18 @@ pub fn build_exclude_globset(exclude_globs: &[String]) -> GlobSet {
     builder.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
-/// Resolves `<wt>/<rel_path>` only when it is neither a denied secret file nor a symlink
-/// escaping `wt_canon` (nor a symlink resolving to a denied secret file inside `wt_canon`).
-fn resolve_canonical_overlay_file(
+/// Resolves `<wt>/<rel_path>` only when it is a file that is not excluded, not a denied secret
+/// file, and not a symlink escaping `wt_canon` or resolving to a denied secret file inside it.
+fn resolve_overlay_file(
     wt: &Path,
     wt_canon: &Path,
+    excludes: &GlobSet,
     rel_path: &str,
 ) -> Option<(std::path::PathBuf, fs::Metadata)> {
-    if rel_path.is_empty() || rel_path.contains('\0') || is_denied_secret_path(Path::new(rel_path))
+    if excludes.is_match(rel_path)
+        || rel_path.is_empty()
+        || rel_path.contains('\0')
+        || is_denied_secret_path(Path::new(rel_path))
     {
         return None;
     }
@@ -150,7 +156,7 @@ fn resolve_canonical_overlay_file(
     Some((canon, meta))
 }
 
-/// Computes only the overlay file count (without parsing file contents), used by `index_state`.
+/// Counts the paths of [`compute_overlay`] without reading any file, used by `index_state`.
 pub fn count_overlay_files(
     scope: &WorktreeScope,
     base_sha: &str,
@@ -164,20 +170,10 @@ pub fn count_overlay_files(
         return Ok(0);
     };
     let diff = git::worktree_changes_against_base(wt, base_sha)?;
-    let mod_count = diff
-        .modified
-        .iter()
-        .filter(|p| {
-            !excludes.is_match(p.as_str())
-                && resolve_canonical_overlay_file(wt, &wt_canon, p.as_str()).is_some()
-        })
-        .count();
-    let del_count = diff
-        .deleted
-        .iter()
-        .filter(|p| !excludes.is_match(p.as_str()) && !is_denied_secret_path(Path::new(p.as_str())))
-        .count();
-    Ok(mod_count + del_count)
+    let modified = diff.modified.iter().filter(|p| {
+        !diff.added.contains(*p) || resolve_overlay_file(wt, &wt_canon, excludes, p).is_some()
+    });
+    Ok(modified.count() + diff.deleted.len())
 }
 
 /// Invokes a configured `intel.plugins.edges` JSON-stdio plugin in `Full` or `Delta` mode
@@ -337,11 +333,8 @@ pub fn compute_overlay(
     let diff = git::worktree_changes_against_base(wt, base_sha)?;
     let mut snap = OverlaySnapshot::default();
 
-    for path in diff.deleted {
-        if !excludes.is_match(&path) && !is_denied_secret_path(Path::new(&path)) {
-            snap.deleted_paths.insert(path);
-        }
-    }
+    // Every path of the base that changed hides its base rows, also when it is not indexed.
+    snap.hidden_paths.extend(diff.deleted);
 
     let intel_cfg = cfg.intel.clone().unwrap_or_default();
     let md_extractor = DefaultMarkdownExtractor;
@@ -349,17 +342,11 @@ pub fn compute_overlay(
     let mut modified_list: Vec<String> = Vec::new();
 
     for path in diff.modified {
-        if excludes.is_match(&path) || is_denied_secret_path(Path::new(&path)) {
-            continue;
-        }
-        let abs = wt.join(&path);
-        if fs::symlink_metadata(&abs).is_err() {
-            snap.deleted_paths.insert(path);
-            continue;
-        }
-        let Some((canon_abs, meta)) = resolve_canonical_overlay_file(wt, &wt_canon, &path) else {
-            // Escapes canonical worktree boundary via symlink, resolves to a denied secret file,
-            // or is a directory/non-file: never read, parse, or hand to plugins.
+        let Some((canon_abs, meta)) = resolve_overlay_file(wt, &wt_canon, excludes, &path) else {
+            // Never read, parsed, or handed to plugins.
+            if !diff.added.contains(&path) {
+                snap.hidden_paths.insert(path);
+            }
             continue;
         };
 

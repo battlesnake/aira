@@ -16,7 +16,7 @@ use intel_proto::{
     IndexStatus, IntelConfig, RedactionResult, SourceSlice, TestCoverageKind, UnitGlob,
     DEFAULT_DOC_WEIGHT,
 };
-use intel_store::{IndexStore, StoreError, WorktreeScope};
+use intel_store::{git::resolve_default_branch, IndexStore, StoreError, WorktreeScope};
 use regex::Regex;
 
 use crate::ToolError;
@@ -1121,15 +1121,28 @@ pub fn git_show_file(worktree_dir: &Path, git_ref: &str, rel_path: &str) -> Opti
     run_git(worktree_dir, &["show", &spec])
 }
 
-/// Resolve base ref (`explicit` or auto-detected default branch) and merge-base SHA.
+/// What a change is compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBase {
+    pub ref_name: String,
+    pub merge_base_sha: String,
+}
+
+/// Resolves the base: `explicit_base`, or the default branch as `origin` has it, or as it is
+/// locally. `None` when there is no such branch, or it has no history in common with `HEAD`.
+/// Nothing stands in for a base that is not known. covers: AIRA-426
 ///
-/// Fails closed with `ToolError::InvalidArgument` (`E_ARGUMENT_INVALID`) when an
-/// explicit `base` ref is provided and cannot be verified as a commit — NEVER
-/// silently falling back to `HEAD`.
+/// An explicit base that is not a commit is an `E_ARGUMENT_INVALID`.
 pub fn git_resolve_base(
-    worktree_dir: &Path,
+    scope: &WorktreeScope,
     explicit_base: Option<&str>,
-) -> Result<(Option<String>, Option<String>), ToolError> {
+) -> Result<Option<ResolvedBase>, ToolError> {
+    let worktree_dir = Path::new(&scope.worktree_dir);
+    let merge_base = |sha: &str| {
+        run_git(worktree_dir, &["merge-base", "HEAD", sha])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
     if let Some(raw_base) = explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
         if raw_base.starts_with('-') || raw_base.contains('\0') {
             return Err(ToolError::InvalidArgument(format!(
@@ -1155,51 +1168,40 @@ pub fn git_resolve_base(
                 worktree_dir.display()
             ))
         })?;
-
-        if let Some(mb) = run_git(worktree_dir, &["merge-base", "HEAD", &verified_sha]) {
-            let sha = mb.trim();
-            if !sha.is_empty() {
-                return Ok((Some(raw_base.to_string()), Some(sha.to_string())));
-            }
-        }
-        return Ok((Some(raw_base.to_string()), Some(verified_sha)));
+        return Ok(Some(ResolvedBase {
+            ref_name: raw_base.to_string(),
+            merge_base_sha: merge_base(&verified_sha).unwrap_or(verified_sha),
+        }));
     }
 
-    let candidates = ["origin/main", "main", "origin/master", "master", "HEAD~1"];
-    for cand in candidates {
-        if let Some(mb) = run_git(worktree_dir, &["merge-base", "HEAD", cand]) {
-            let sha = mb.trim();
-            if !sha.is_empty() {
-                return Ok((Some(cand.to_string()), Some(sha.to_string())));
-            }
-        }
-    }
-    let head = run_git(worktree_dir, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string());
-    Ok((None, head))
+    let default = resolve_default_branch(Path::new(&scope.repo_common_dir), worktree_dir);
+    Ok(default.and_then(|branch| {
+        let (ref_name, sha) = match branch.origin {
+            Some(sha) => (format!("origin/{}", branch.name), sha),
+            None => (branch.name, branch.local?),
+        };
+        Some(ResolvedBase {
+            ref_name,
+            merge_base_sha: merge_base(&sha)?,
+        })
+    }))
 }
 
-/// Return changed files relative to `base_sha` plus any staged/unstaged/untracked files.
-pub fn git_changed_files(worktree_dir: &Path, base_sha: Option<&str>) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    if let Some(base) = base_sha {
-        if let Some(diff_out) = run_git(
-            worktree_dir,
-            &["diff", "--name-only", "--ignore-submodules=all", base],
-        ) {
-            for line in diff_out.lines() {
-                let p = line.trim();
-                if !p.is_empty() {
-                    set.insert(p.to_string());
-                }
-            }
-        }
-    }
-    if let Some(dirty) = git_dirty_files(worktree_dir, &[]) {
-        for p in dirty {
-            set.insert(p);
-        }
-    }
-    set.into_iter().collect()
+/// Returns the files changed since `base_sha`, plus any staged, unstaged or untracked files.
+/// `None` when git could not list them.
+pub fn git_changed_files(worktree_dir: &Path, base_sha: &str) -> Option<Vec<String>> {
+    let diff = run_git(
+        worktree_dir,
+        &["diff", "--name-only", "--ignore-submodules=all", base_sha],
+    )?;
+    let mut set: BTreeSet<String> = git_dirty_files(worktree_dir, &[])?.into_iter().collect();
+    set.extend(
+        diff.lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+    );
+    Some(set.into_iter().collect())
 }
 
 /// Return current branch name, or `None` if detached HEAD.
@@ -1213,25 +1215,16 @@ pub fn git_current_branch(worktree_dir: &Path) -> Option<String> {
     }
 }
 
-/// Return `(ahead, behind)` commit counts comparing `HEAD` against `base_ref`.
-pub fn git_ahead_behind(worktree_dir: &Path, base_ref: &str) -> (usize, usize) {
+/// Return `(ahead, behind)` commit counts comparing `HEAD` against `base_ref`, or `None` when
+/// git could not count them.
+pub fn git_ahead_behind(worktree_dir: &Path, base_ref: &str) -> Option<(usize, usize)> {
     let spec = format!("{base_ref}...HEAD");
-    if let Some(out) = run_git(
+    let out = run_git(
         worktree_dir,
         &["rev-list", "--left-right", "--count", &spec],
-    ) {
-        let mut parts = out.split_whitespace();
-        let behind = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let ahead = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        return (ahead, behind);
-    }
-    (0, 0)
+    )?;
+    let (behind, ahead) = out.trim().split_once(char::is_whitespace)?;
+    Some((ahead.trim().parse().ok()?, behind.parse().ok()?))
 }
 
 /// Return unmerged files from `git diff --name-only --diff-filter=U`.

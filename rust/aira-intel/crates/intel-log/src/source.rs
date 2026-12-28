@@ -1,7 +1,7 @@
 //! Input resolution for `aira_diagnose`: single log file, gate run directory,
 //! or `aira confine-log` job name, with bounded head+tail reading.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -59,6 +59,8 @@ pub struct ResolvedSource {
     pub files: Vec<LoadedLogFile>,
     pub warnings: Vec<String>,
     pub observed_exit_code: Option<i32>,
+    /// Why `observed_exit_code` is absent, when that is known.
+    pub unestablished: Option<String>,
     pub observed_terminated_by: Option<String>,
 }
 
@@ -454,6 +456,7 @@ pub fn resolve_source(
                 warnings,
                 observed_exit_code: None,
                 observed_terminated_by: None,
+                unestablished: None,
             });
         }
 
@@ -517,6 +520,7 @@ pub fn resolve_source(
         warnings,
         observed_exit_code,
         observed_terminated_by,
+        unestablished: None,
     })
 }
 
@@ -800,7 +804,7 @@ fn load_gate_directory(
 ) -> Result<ResolvedSource, LogError> {
     let mut all_files = Vec::new();
     let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    collect_dir_files(&canon_dir, &canon_dir, 0, &mut all_files);
+    let saw_all_files = collect_dir_files(&canon_dir, &canon_dir, 0, &mut all_files);
 
     if all_files.is_empty() {
         return Err(LogError::NotFound(format!(
@@ -809,9 +813,15 @@ fn load_gate_directory(
         )));
     }
 
-    // Collect companion exit code files (e.g. `pytest.exit` -> stem `pytest`).
-    let mut nonzero_stems: HashMap<String, i32> = HashMap::new();
-    let mut saw_zero_exit_companion = false;
+    // One exit code per stage, keyed by its exit file without the extension
+    // (`run/pytest.exit` -> `run/pytest`).
+    let mut stage_exits: BTreeMap<PathBuf, i32> = BTreeMap::new();
+    // Files of a stage whose exit code is not there (yet).
+    let mut without_exit: Vec<String> = Vec::new();
+    let show = |p: &Path| {
+        let rel = p.strip_prefix(&canon_dir).unwrap_or(p);
+        rel.display().to_string()
+    };
     let mut summary_failed_hints: HashSet<String> = HashSet::new();
 
     for path in &all_files {
@@ -827,16 +837,12 @@ fn load_gate_directory(
             .to_ascii_lowercase();
 
         if matches!(ext.as_str(), "exit" | "rc" | "status") {
-            if let Ok(txt) = fs::read_to_string(path) {
-                if let Ok(code) = txt.trim().parse::<i32>() {
-                    if code != 0 {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            nonzero_stems.insert(stem.to_ascii_lowercase(), code);
-                        }
-                    } else {
-                        saw_zero_exit_companion = true;
-                    }
+            let text = fs::read_to_string(path).unwrap_or_default();
+            match text.trim().parse() {
+                Ok(code) => {
+                    stage_exits.insert(path.with_extension(""), code);
                 }
+                Err(_) => without_exit.push(show(path)),
             }
         } else if matches!(
             file_name.as_str(),
@@ -851,7 +857,12 @@ fn load_gate_directory(
         if !is_candidate_log_file(&path) {
             continue;
         }
-        let score = score_candidate_file(&path, &nonzero_stems, &summary_failed_hints);
+        let exit = stage_exit(&path, &stage_exits);
+        if exit.is_none() {
+            without_exit.push(show(&path));
+        }
+        let failed = exit.is_some_and(|code| code != 0);
+        let score = score_candidate_file(&path, failed, &summary_failed_hints);
         scored.push((score, path));
     }
 
@@ -892,14 +903,31 @@ fn load_gate_directory(
         files.push(loaded);
     }
 
-    let observed_exit_code = selected
+    // A failed stage decides for the directory. It passed only if every stage did.
+    let is_failure = |code: &i32| *code != 0;
+    let failed_stage = selected
         .iter()
-        .find_map(|p| {
-            let stem = p.file_stem()?.to_str()?.to_ascii_lowercase();
-            nonzero_stems.get(&stem).copied()
-        })
-        .or_else(|| nonzero_stems.values().next().copied())
-        .or((saw_zero_exit_companion && summary_failed_hints.is_empty()).then_some(0));
+        .find_map(|p| stage_exit(p, &stage_exits).filter(is_failure))
+        .or_else(|| stage_exits.values().copied().find(is_failure));
+    let all_passed = without_exit.is_empty() && saw_all_files && summary_failed_hints.is_empty();
+    let observed_exit_code = failed_stage.or(all_passed.then_some(0));
+    let unestablished = (!all_passed && failed_stage.is_none()).then(|| {
+        if !without_exit.is_empty() {
+            let more = match without_exit.len().saturating_sub(5) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            without_exit.truncate(5);
+            format!(
+                "no exit code of its own for {}{more}",
+                without_exit.join(", ")
+            )
+        } else if !saw_all_files {
+            "the gate directory was not read to the end".to_string()
+        } else {
+            "the summary file names a failed stage".to_string()
+        }
+    });
 
     Ok(ResolvedSource {
         source_label: dir.to_string_lossy().into_owned(),
@@ -908,21 +936,37 @@ fn load_gate_directory(
         warnings,
         observed_exit_code,
         observed_terminated_by: None,
+        unestablished,
     })
 }
 
-fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > MAX_DIR_DEPTH || out.len() >= MAX_DIR_SCAN_FILES {
-        return;
+/// The exit code of the stage that wrote `log`: `lint.exit` is for `lint.log` and for
+/// `lint.stdout.log` beside it.
+fn stage_exit(log: &Path, stage_exits: &BTreeMap<PathBuf, i32>) -> Option<i32> {
+    let mut stage = log.to_path_buf();
+    while stage.extension().is_some() {
+        stage.set_extension("");
+        if let Some(code) = stage_exits.get(&stage) {
+            return Some(*code);
+        }
+    }
+    None
+}
+
+/// Returns `false` if a limit or an unreadable directory left files out.
+fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
+    if depth > MAX_DIR_DEPTH {
+        return false;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return false;
     };
+    let mut saw_all = true;
     let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     children.sort();
     for child in children {
         if out.len() >= MAX_DIR_SCAN_FILES {
-            break;
+            return false;
         }
         if let Some(name) = child.file_name().and_then(|n| n.to_str()) {
             if name.starts_with('.') {
@@ -951,11 +995,12 @@ fn collect_dir_files(root_canon: &Path, dir: &Path, depth: usize, out: &mut Vec<
             continue;
         }
         if canon_child.is_dir() {
-            collect_dir_files(root_canon, &canon_child, depth + 1, out);
+            saw_all &= collect_dir_files(root_canon, &canon_child, depth + 1, out);
         } else if canon_child.is_file() {
             out.push(canon_child);
         }
     }
+    saw_all
 }
 
 fn is_candidate_log_file(path: &Path) -> bool {
@@ -1052,11 +1097,7 @@ fn collect_failed_names(val: &serde_json::Value, hints: &mut HashSet<String>) {
     }
 }
 
-fn score_candidate_file(
-    path: &Path,
-    nonzero_stems: &HashMap<String, i32>,
-    summary_hints: &HashSet<String>,
-) -> i32 {
+fn score_candidate_file(path: &Path, stage_failed: bool, summary_hints: &HashSet<String>) -> i32 {
     let mut score = 0i32;
     let file_name = path
         .file_name()
@@ -1069,7 +1110,7 @@ fn score_candidate_file(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if nonzero_stems.contains_key(&stem) {
+    if stage_failed {
         score += 100;
     }
     if summary_hints.contains(&file_name) || summary_hints.contains(&stem) {
@@ -1116,13 +1157,12 @@ fn score_candidate_file(
 }
 
 fn prioritize_log_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let empty_stems = HashMap::new();
     let empty_hints = HashSet::new();
     let mut scored: Vec<(i32, usize, PathBuf)> = paths
         .into_iter()
         .enumerate()
         .map(|(idx, p)| {
-            let s = score_candidate_file(&p, &empty_stems, &empty_hints);
+            let s = score_candidate_file(&p, false, &empty_hints);
             (s, idx, p)
         })
         .collect();

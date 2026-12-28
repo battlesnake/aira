@@ -2389,3 +2389,66 @@ fn v31_review_redaction_never_ran_and_ancestor_secret_dir_regressions() {
         );
     }
 }
+
+// verifies: AIRA-426
+#[test]
+fn a_gate_directory_passes_only_when_every_stage_has_its_own_zero_exit() {
+    use intel_proto::ResponseStatus;
+    let wt = TempWorktree::new("gate-stages");
+    let diagnose = |files: &[(&str, &str)]| {
+        let dir = wt.path().join("run");
+        let _ = fs::remove_dir_all(&dir);
+        for (name, text) in files {
+            wt.write(&format!("run/{name}"), text);
+        }
+        handle_diagnose(
+            &StubStore,
+            &wt.scope(),
+            &IntelConfig::default(),
+            DiagnoseParams {
+                log_path: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("gate directory")
+    };
+    let lint = [("lint.log", "All checks passed!\n"), ("lint.exit", "0\n")];
+
+    let passed: &[&[(&str, &str)]] = &[
+        &[("pytest.log", "3 passed\n"), ("pytest.exit", "0\n")],
+        // One exit file for both streams of a stage, and a stage in a subdirectory.
+        &[
+            ("unit.stdout.log", "3 passed\n"),
+            ("unit.stderr.log", "note\n"),
+            ("unit.rc", "0\n"),
+            ("sub/build.log", "done\n"),
+            ("sub/build.exit", "0\n"),
+        ],
+    ];
+    for extra in passed {
+        let resp = diagnose(&[&lint[..], extra].concat());
+        assert_eq!(resp.status, ResponseStatus::Ok, "{extra:?}: {resp:?}");
+    }
+
+    let not_established: &[(&str, &[(&str, &str)])] = &[
+        ("pytest.log", &[("pytest.log", "collecting\nKilled\n")]),
+        (
+            "pytest.log",
+            &[("pytest.log", "collecting\n"), ("pytest.exit", "\n")],
+        ),
+        // The exit file of another directory's stage of the same name.
+        ("b/lint.log", &[("b/lint.log", "collecting\n")]),
+        // A stage that wrote no log, and whose exit file is empty.
+        ("deploy.exit", &[("deploy.exit", "")]),
+    ];
+    for (missing, extra) in not_established {
+        let resp = diagnose(&[&lint[..], extra].concat());
+        assert_eq!(
+            resp.status,
+            ResponseStatus::Unevaluated,
+            "{extra:?}: {resp:?}"
+        );
+        let msg = resp.message.unwrap_or_default();
+        assert!(msg.contains(missing), "{extra:?}: {msg}");
+    }
+}

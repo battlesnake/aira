@@ -56,6 +56,8 @@ const (
 const (
 	CodeIntelUnavailable     = "U_INTEL_UNAVAILABLE"
 	CodeIntelTimeout         = "U_INTEL_TIMEOUT"
+	CodeIntelUnevaluated     = "U_INTEL_UNEVALUATED"
+	CodeIntelDoctorFailed    = "E_INTEL_DOCTOR_FAILED"
 	CodeIntelProtocol        = "E_INTEL_PROTOCOL"
 	CodeIntelArgumentInvalid = "E_ARGUMENT_INVALID"
 )

@@ -28,6 +28,7 @@ use crate::util::{
     redact_json_value_with_key, redact_tool_secrets_str, require_complete_index,
     resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_term_grace,
     should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
+    CommandOutput, ResolvedBase,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -43,8 +44,10 @@ const DEFAULT_CHECKER_TIMEOUT_MS: u64 = 15_000;
 const CHECKER_REQUEST_BOUND: Duration = Duration::from_secs(240);
 /// Time a signalled `aira confine` launcher gets to end its job and print its trailer.
 const CONFINE_TERM_GRACE: Duration = Duration::from_secs(5);
+const MAX_CHECKER_STDERR_CHARS: usize = 1_000;
 const GH_TIMEOUT_MS: u64 = 2_000;
 const CONFLICT_CONTEXT_LINES: usize = 2;
+const NO_BASE: &str = "no base to compare with: found no `origin/HEAD`, `main` or `master` that shares history with HEAD; name one with `--base <ref>`";
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 static CONFINE_RUNTIME_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -142,7 +145,7 @@ pub fn handle_impact_with_state(
         ImpactOperation::DiffDiagnostics => {
             let index_state = store.index_state(scope)?;
             handle_diff_diagnostics(
-                worktree_dir,
+                scope,
                 params,
                 &intel_cfg,
                 checker_cache,
@@ -152,13 +155,37 @@ pub fn handle_impact_with_state(
         }
         ImpactOperation::PrSnapshot => {
             let index_state = store.index_state(scope)?;
-            handle_pr_snapshot(worktree_dir, params, &mut budget, index_state)
+            handle_pr_snapshot(scope, params, &mut budget, index_state)
         }
         ImpactOperation::QueryStructured => {
             let index_state = store.index_state(scope)?;
             handle_query_structured(worktree_dir, params, &mut budget, index_state)
         }
     }
+}
+
+fn unevaluated(message: impl Into<String>, index_state: IndexState) -> ToolError {
+    ToolError::Unevaluated {
+        code: codes::U_INTEL_UNEVALUATED,
+        message: message.into(),
+        index_state,
+    }
+}
+
+/// The files changed since `base`; without a base or an answer from git they are not known.
+fn changed_files_since(
+    worktree_dir: &Path,
+    base: Option<&ResolvedBase>,
+    index_state: &IndexState,
+) -> Result<Vec<String>, ToolError> {
+    let base = base.ok_or_else(|| unevaluated(NO_BASE, index_state.clone()))?;
+    git_changed_files(worktree_dir, &base.merge_base_sha).ok_or_else(|| {
+        let msg = format!(
+            "git could not list the files changed since `{}`",
+            base.ref_name
+        );
+        unevaluated(msg, index_state.clone())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +203,8 @@ fn handle_preflight(
 ) -> Result<ToolOutcome<ImpactResult>, ToolError> {
     let index_state = require_complete_index(store, scope)?;
 
-    let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref())?;
+    let base = git_resolve_base(scope, params.base.as_deref())?;
+    let base_sha = base.as_ref().map(|b| b.merge_base_sha.clone());
 
     let mut seeds: VecDeque<(String, u8)> = VecDeque::new();
     let mut visited_keys: HashSet<String> = HashSet::new();
@@ -242,7 +270,7 @@ fn handle_preflight(
             }
         }
         _ => {
-            changed_paths = git_changed_files(worktree_dir, base_sha.as_deref())
+            changed_paths = changed_files_since(worktree_dir, base.as_ref(), &index_state)?
                 .into_iter()
                 .filter(|p| !is_denied_secret_path(Path::new(p)))
                 .collect();
@@ -264,6 +292,7 @@ fn handle_preflight(
     }
 
     let mut report = PreflightReport {
+        base_ref: base.as_ref().map(|b| b.ref_name.clone()),
         changed_paths: changed_paths.clone(),
         unresolved_targets: unresolved_targets.clone(),
         docs_only: !changed_paths.is_empty() && changed_paths.iter().all(|p| is_doc_path(p)),
@@ -287,7 +316,7 @@ fn handle_preflight(
     }
 
     let mut best_nodes: BTreeMap<(String, String), CandidateBlastNode> = BTreeMap::new();
-    let mut resolved_test_paths: BTreeSet<String> = BTreeSet::new();
+    let mut test_paths_set: BTreeSet<String> = BTreeSet::new();
     let mut name_only_test_paths: BTreeSet<String> = BTreeSet::new();
 
     while let Some((node_key, hop)) = seeds.pop_front() {
@@ -305,7 +334,7 @@ fn handle_preflight(
                 if is_name_only {
                     name_only_test_paths.insert(edge.file.clone());
                 } else {
-                    resolved_test_paths.insert(edge.file.clone());
+                    test_paths_set.insert(edge.file.clone());
                 }
             }
             let relation = format_impact_relation(base_rel, edge.confidence);
@@ -382,16 +411,6 @@ fn handle_preflight(
         .iter()
         .filter(|n| n.confidence == EdgeConfidence::Name)
         .count();
-
-    let mut test_paths_set: BTreeSet<String> = resolved_test_paths;
-    if resolved_caller_count == 0 && test_paths_set.is_empty() {
-        for p in name_only_test_paths
-            .into_iter()
-            .take(MAX_NAME_ONLY_TEST_PATHS)
-        {
-            test_paths_set.insert(p);
-        }
-    }
 
     // Also include changed test files directly in `test_paths`.
     for p in &changed_paths {
@@ -499,6 +518,18 @@ fn handle_preflight(
     )?;
 
     report.suites = suites_set.into_iter().collect();
+    let mut name_matched: Vec<String> = name_only_test_paths
+        .difference(&test_paths_set)
+        .cloned()
+        .collect();
+    if name_matched.len() > MAX_NAME_ONLY_TEST_PATHS {
+        report.warnings.push(format!(
+            "name_matched_test_paths leaves out {} more test file(s) matched by name only",
+            name_matched.len() - MAX_NAME_ONLY_TEST_PATHS
+        ));
+        name_matched.truncate(MAX_NAME_ONLY_TEST_PATHS);
+    }
+    report.name_matched_test_paths = name_matched;
     report.test_paths = collapse_go_package_test_paths(test_paths_set);
     report.boundaries = boundaries_set.into_iter().collect();
     report.ratchets = ratchets_set.into_iter().collect();
@@ -525,17 +556,22 @@ fn handle_preflight(
         ));
     }
 
-    Ok(ToolOutcome::ok(
-        ImpactResult {
-            operation: ImpactOperation::Preflight,
-            preflight: Some(report),
-            diagnostics: None,
-            pr_snapshot: None,
-            structured: None,
-        },
-        truncated,
-        index_state,
-    ))
+    let result = ImpactResult {
+        operation: ImpactOperation::Preflight,
+        preflight: Some(report),
+        diagnostics: None,
+        pr_snapshot: None,
+        structured: None,
+    };
+    Ok(match base {
+        Some(_) => ToolOutcome::ok(result, truncated, index_state),
+        None => ToolOutcome::partial_facts(
+            result,
+            truncated,
+            index_state,
+            format!("citation changes were not compared: {NO_BASE}"),
+        ),
+    })
 }
 
 fn preflight_looks_like_file_path(raw: &str) -> bool {
@@ -791,12 +827,15 @@ fn compute_citation_diff(
             .ok()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
-        let base_text = base_sha
-            .and_then(|sha| git_show_file(worktree_dir, sha, rel))
-            .unwrap_or_default();
-
         let (head_c, head_v) = extract_citation_id_sets(&head_text, intel_cfg);
-        let (base_c, base_v) = extract_citation_id_sets(&base_text, intel_cfg);
+        // Without a base no citation is known to be added or removed.
+        let (base_c, base_v) = match base_sha {
+            Some(sha) => {
+                let base_text = git_show_file(worktree_dir, sha, rel).unwrap_or_default();
+                extract_citation_id_sets(&base_text, intel_cfg)
+            }
+            None => (head_c.clone(), head_v.clone()),
+        };
 
         for id in head_c.difference(&base_c) {
             added_covers.insert(id.clone());
@@ -891,14 +930,17 @@ impl Drop for BaseStagingDir {
 }
 
 fn handle_diff_diagnostics(
-    worktree_dir: &Path,
+    scope: &WorktreeScope,
     params: &ImpactParams,
     intel_cfg: &IntelConfig,
     checker_cache: &CheckerBlobCache,
     budget: &mut TokenBudget,
     index_state: IndexState,
 ) -> Result<ToolOutcome<ImpactResult>, ToolError> {
-    let (_base_ref, base_sha) = git_resolve_base(worktree_dir, params.base.as_deref())?;
+    let worktree_dir = Path::new(&scope.worktree_dir);
+    let Some(base) = git_resolve_base(scope, params.base.as_deref())? else {
+        return Err(unevaluated(NO_BASE, index_state));
+    };
     let target_files: Vec<String> = match params.targets {
         Some(ref t) if !t.is_empty() => {
             let mut validated = Vec::with_capacity(t.len());
@@ -915,7 +957,7 @@ fn handle_diff_diagnostics(
             }
             validated
         }
-        _ => git_changed_files(worktree_dir, base_sha.as_deref()),
+        _ => changed_files_since(worktree_dir, Some(&base), &index_state)?,
     };
 
     // Only keep safe files inside the current worktree for head checking.
@@ -932,7 +974,8 @@ fn handle_diff_diagnostics(
     }
 
     let mut report = DiffDiagnosticsReport {
-        base_sha: base_sha.clone(),
+        base_ref: Some(base.ref_name),
+        base_sha: Some(base.merge_base_sha.clone()),
         ..DiffDiagnosticsReport::default()
     };
 
@@ -964,11 +1007,10 @@ fn handle_diff_diagnostics(
 
     // Honest unevaluated when 0 checkers are configured in `.aira/config`.
     if selected_checkers.is_empty() {
-        return Err(ToolError::Unevaluated {
-            code: codes::U_INTEL_UNEVALUATED,
-            message: "no checkers configured in `.aira/config` `intel.checkers`".to_string(),
+        return Err(unevaluated(
+            "no checkers configured in `.aira/config` `intel.checkers`",
             index_state,
-        });
+        ));
     }
 
     if existing_targets.is_empty() {
@@ -1062,14 +1104,13 @@ fn handle_diff_diagnostics(
         let mut base_findings_by_file: HashMap<String, Vec<DiagnosticFinding>> = HashMap::new();
         let mut uncached_base_files: Vec<(String, String, String)> = Vec::new();
 
-        if let Some(ref bsha) = base_sha {
-            for rel in &checker_targets {
-                if let Some(blob_sha) = git_blob_sha(worktree_dir, bsha, rel) {
-                    if let Some(cached) = checker_cache.get(&checker_name, &argv_hash, &blob_sha) {
-                        base_findings_by_file.insert(rel.clone(), cached);
-                    } else if let Some(content) = git_show_file(worktree_dir, bsha, rel) {
-                        uncached_base_files.push((rel.clone(), blob_sha, content));
-                    }
+        let bsha = &base.merge_base_sha;
+        for rel in &checker_targets {
+            if let Some(blob_sha) = git_blob_sha(worktree_dir, bsha, rel) {
+                if let Some(cached) = checker_cache.get(&checker_name, &argv_hash, &blob_sha) {
+                    base_findings_by_file.insert(rel.clone(), cached);
+                } else if let Some(content) = git_show_file(worktree_dir, bsha, rel) {
+                    uncached_base_files.push((rel.clone(), blob_sha, content));
                 }
             }
         }
@@ -1134,6 +1175,22 @@ fn handle_diff_diagnostics(
             }
         }
 
+        // The rest compares the target files only. A build that broke elsewhere is not in it.
+        let target_set: HashSet<&str> = checker_targets.iter().map(String::as_str).collect();
+        let (head_findings, elsewhere): (Vec<_>, Vec<_>) = head_findings
+            .into_iter()
+            .partition(|f| target_set.contains(f.file.as_str()));
+        let mut errors_elsewhere = elsewhere.iter().filter(|f| f.severity == "error");
+        if let Some(first) = errors_elsewhere.next() {
+            report.warnings.push(format!(
+                "checker `{checker_name}` also reported {} error(s) in files that are not targets, first {}:{}: {}",
+                1 + errors_elsewhere.count(),
+                first.file,
+                first.line,
+                first.message
+            ));
+        }
+
         // Only record in `checkers_run` after the checker actually ran cleanly on HEAD!
         report.checkers_run.push(checker_name.clone());
         report.checkers.push(CheckerOutcome {
@@ -1143,12 +1200,9 @@ fn handle_diff_diagnostics(
         });
 
         // 3. Diff head findings against base findings per file (multiset comparison by (rule, message)).
-        let target_set: HashSet<&str> = checker_targets.iter().map(String::as_str).collect();
         let mut head_by_file: HashMap<String, Vec<DiagnosticFinding>> = HashMap::new();
         for f in head_findings {
-            if target_set.contains(f.file.as_str()) {
-                head_by_file.entry(f.file.clone()).or_default().push(f);
-            }
+            head_by_file.entry(f.file.clone()).or_default().push(f);
         }
 
         let mut all_files: BTreeSet<String> = BTreeSet::new();
@@ -1515,39 +1569,50 @@ fn run_checker_with(
             "checker `{checker_name}` was killed before it finished ({line})"
         )));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let cleaned_stderr = if confined {
+    let stderr = if confined {
         strip_confine_stderr_lines(&raw_stderr)
     } else {
         raw_stderr.to_string()
     };
-    let trimmed_out = stdout.trim();
-    let trimmed_err = cleaned_stderr.trim();
+    judge_checker_exit(checker_name, &out, stderr.trim(), rel_root)
+}
 
-    if !trimmed_out.is_empty() {
-        return parse_checker_json(checker_name, trimmed_out, rel_root)
-            .map_err(CheckerRunError::Failed);
-    }
+/// The one place that decides whether a checker process that ended has a result. It has one if
+/// it exited 0, or if the findings it reported explain the exit code: linters exit non-zero
+/// because they found something. Everything else is a failure, never "no findings".
+/// covers: AIRA-426
+fn judge_checker_exit(
+    checker_name: &str,
+    out: &CommandOutput,
+    stderr: &str,
+    rel_root: &Path,
+) -> Result<Vec<DiagnosticFinding>, CheckerRunError> {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // `go vet` reports on stderr.
+    let on_stderr = stdout.trim().is_empty();
+    let report = if on_stderr { stderr } else { stdout.trim() };
+    let parsed = parse_checker_json(checker_name, report, rel_root);
 
-    // Tools like `go vet -json` and plain `go vet` emit their diagnostics on stderr.
-    if !trimmed_err.is_empty() {
-        if let Ok(findings) = parse_checker_json(checker_name, trimmed_err, rel_root) {
-            return Ok(findings);
+    let why = match (out.status_code, parsed) {
+        (Some(0), Ok(findings)) => return Ok(findings),
+        // Remarks on stderr are no report, unless they look like one that was not understood.
+        (Some(0), Err(_)) if on_stderr && !stderr.lines().any(|l| l.starts_with('{')) => {
+            return Ok(Vec::new())
         }
-    }
-
-    if out.status_code == Some(0) {
-        return Ok(Vec::new());
-    }
-    let detail_stderr = if trimmed_err.is_empty() {
-        raw_stderr.trim()
-    } else {
-        trimmed_err
+        (Some(_), Ok(findings)) if !findings.is_empty() => return Ok(findings),
+        (Some(code), Ok(_)) => format!("exited with {code} but reported no finding"),
+        (Some(code), Err(why)) => format!("exited with {code}: {why}"),
+        (None, _) => "was ended by a signal".to_string(),
     };
+    // The end of stderr names the cause; a build prints its progress before it.
+    let stderr = redact_tool_secrets_str(stderr);
+    let skip = stderr
+        .chars()
+        .count()
+        .saturating_sub(MAX_CHECKER_STDERR_CHARS);
+    let tail: String = stderr.chars().skip(skip).collect();
     Err(CheckerRunError::Failed(format!(
-        "checker `{checker_name}` exited with {:?} and empty stdout: {}",
-        out.status_code,
-        redact_tool_secrets_str(detail_stderr)
+        "checker `{checker_name}` {why}; stderr: {tail}"
     )))
 }
 
@@ -1568,8 +1633,8 @@ pub fn parse_checker_json(
     }
 
     // Case 0: `cargo clippy --message-format=json` NDJSON stream.
-    if let Some(findings) = try_parse_cargo_clippy_ndjson(checker_name, trimmed, rel_root) {
-        return Ok(findings);
+    if let Some(result) = try_parse_cargo_clippy_ndjson(checker_name, trimmed, rel_root) {
+        return result;
     }
 
     // Try single JSON document first (Pyright, Ruff, generic arrays, single-package `go vet -json`).
@@ -1599,26 +1664,17 @@ pub fn parse_checker_json(
                 return Ok(findings);
             }
 
-            return Err(format!(
-                "checker `{checker_name}` JSON format unrecognized (expected array, generalDiagnostics, findings, cargo clippy NDJSON, or go vet JSON)"
-            ));
+            return Err("JSON format unrecognized (expected array, generalDiagnostics, findings, cargo clippy NDJSON, or go vet JSON)".to_string());
         }
         Err(e) => e,
     };
 
-    // Case 4: Multi-package `go vet -json` output (optionally prefixed with `# pkg` header lines).
-    if let Some(findings) = try_parse_go_vet_stream(checker_name, trimmed, rel_root) {
+    // Case 4: `go vet`, with `-json` or as text.
+    if let Some(findings) = try_parse_go_vet_output(checker_name, trimmed, rel_root) {
         return Ok(findings);
     }
 
-    // Case 5: Plain `go vet` text fallback (`file.go:line:col: message` or `file.go:line: message`).
-    if let Some(findings) = try_parse_go_vet_text(checker_name, trimmed, rel_root) {
-        return Ok(findings);
-    }
-
-    Err(format!(
-        "checker `{checker_name}` emitted invalid JSON: {single_err}"
-    ))
+    Err(format!("output is not valid JSON: {single_err}"))
 }
 
 fn parse_pyright_diagnostics(
@@ -1720,15 +1776,17 @@ fn parse_generic_diagnostics(
 }
 
 /// Parses `cargo clippy --message-format=json` NDJSON output.
-/// Returns `Some(findings)` when every non-empty line is a JSON object and at least
-/// one object carries Cargo's `"reason"` discriminator.
+/// Returns `Some` when every non-empty line is a JSON object and at least one object carries
+/// Cargo's `"reason"` discriminator. A build that did not succeed is an error unless a finding
+/// says why: a failed build script or linker has no source position to report.
 fn try_parse_cargo_clippy_ndjson(
     checker_name: &str,
     raw: &str,
     rel_root: &Path,
-) -> Option<Vec<DiagnosticFinding>> {
+) -> Option<Result<Vec<DiagnosticFinding>, String>> {
     let mut objects = Vec::new();
     let mut saw_reason = false;
+    let mut build_succeeded = false;
 
     for line in raw.lines() {
         let l = line.trim();
@@ -1737,8 +1795,11 @@ fn try_parse_cargo_clippy_ndjson(
         }
         let val: Value = serde_json::from_str(l).ok()?;
         let obj = val.as_object()?;
-        if obj.get("reason").and_then(Value::as_str).is_some() {
+        if let Some(reason) = obj.get("reason").and_then(Value::as_str) {
             saw_reason = true;
+            if reason == "build-finished" {
+                build_succeeded = obj.get("success").and_then(Value::as_bool) == Some(true);
+            }
         }
         objects.push(val);
     }
@@ -1811,7 +1872,12 @@ fn try_parse_cargo_clippy_ndjson(
         });
     }
 
-    Some(findings)
+    if !build_succeeded && !findings.iter().any(|f| f.severity == "error") {
+        return Some(Err(
+            "the build did not succeed, and no error with a source position says why".to_string(),
+        ));
+    }
+    Some(Ok(findings))
 }
 
 fn resolve_cargo_span_file(rel_root: &Path, file_raw: &str, manifest_path: Option<&str>) -> String {
@@ -1875,77 +1941,51 @@ fn try_parse_go_vet_object(
     Some(findings)
 }
 
-/// Parses multi-object `go vet -json` streams (with optional `# <pkg>` comment headers).
-fn try_parse_go_vet_stream(
-    checker_name: &str,
-    raw: &str,
-    rel_root: &Path,
-) -> Option<Vec<DiagnosticFinding>> {
-    let mut saw_hash_header = false;
-    let mut cleaned = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with('#') {
-            saw_hash_header = true;
-            continue;
-        }
-        cleaned.push_str(line);
-        cleaned.push('\n');
-    }
-    let cleaned_trimmed = cleaned.trim();
-    if cleaned_trimmed.is_empty() {
-        return None;
-    }
-
-    let allow_empty = saw_hash_header || is_go_checker_name(checker_name);
-    let mut findings = Vec::new();
-    let mut parsed_any = false;
-
-    for item in serde_json::Deserializer::from_str(cleaned_trimmed).into_iter::<Value>() {
-        let val = item.ok()?;
-        let chunk = try_parse_go_vet_object(checker_name, &val, rel_root, allow_empty)?;
-        findings.extend(chunk);
-        parsed_any = true;
-    }
-
-    parsed_any.then_some(findings)
-}
-
-/// Plain-text fallback parser for `go vet` lines (`file.go:line:col: message` or `file.go:line: message`).
-fn try_parse_go_vet_text(
+/// Parses what `go vet` prints for several packages: `# <pkg>` headers, then for each package
+/// JSON objects (`-json`) or `file.go:line:col: message` lines. Either form can also hold a
+/// `vet: file.go:line:col: message` line for a package that did not type-check, which was
+/// therefore not analysed, and `warning: ` lines of the go command itself.
+fn try_parse_go_vet_output(
     checker_name: &str,
     raw: &str,
     rel_root: &Path,
 ) -> Option<Vec<DiagnosticFinding>> {
     let mut findings = Vec::new();
     let mut saw_hash_header = false;
-    let mut non_header_lines = 0usize;
-
+    let mut rest = String::with_capacity(raw.len());
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('#') {
+        if line.starts_with('#') {
             saw_hash_header = true;
-            continue;
-        }
-        non_header_lines += 1;
-        if let Some(finding) = parse_go_vet_text_line(checker_name, trimmed, rel_root) {
+        } else if let Some(type_error) = line.strip_prefix("vet: ") {
+            let mut finding = parse_go_vet_text_line(checker_name, type_error, rel_root)?;
+            finding.severity = "error".to_string();
             findings.push(finding);
-        } else if trimmed.starts_with("vet:") {
-            // Summary line occasionally emitted by go vet; ignore if other lines matched.
-            continue;
-        } else {
-            return None;
+        } else if !trimmed.is_empty() && !line.starts_with("warning: ") {
+            rest.push_str(line);
+            rest.push('\n');
         }
     }
 
-    if !findings.is_empty() || (non_header_lines == 0 && saw_hash_header) {
-        Some(findings)
-    } else {
-        None
+    if rest.is_empty() {
+        return (saw_hash_header || !findings.is_empty()).then_some(findings);
     }
+    if rest.starts_with('{') {
+        let allow_empty = saw_hash_header || is_go_checker_name(checker_name);
+        for object in serde_json::Deserializer::from_str(&rest).into_iter::<Value>() {
+            findings.extend(try_parse_go_vet_object(
+                checker_name,
+                &object.ok()?,
+                rel_root,
+                allow_empty,
+            )?);
+        }
+    } else {
+        for line in rest.lines() {
+            findings.push(parse_go_vet_text_line(checker_name, line.trim(), rel_root)?);
+        }
+    }
+    Some(findings)
 }
 
 fn parse_go_vet_text_line(
@@ -2040,11 +2080,12 @@ fn diff_file_findings(
 // ---------------------------------------------------------------------------
 
 fn handle_pr_snapshot(
-    worktree_dir: &Path,
+    scope: &WorktreeScope,
     params: &ImpactParams,
     budget: &mut TokenBudget,
     index_state: IndexState,
 ) -> Result<ToolOutcome<ImpactResult>, ToolError> {
+    let worktree_dir = Path::new(&scope.worktree_dir);
     if !is_git_worktree(worktree_dir) {
         return Err(ToolError::NotProject(format!(
             "{} is not a git worktree",
@@ -2053,12 +2094,21 @@ fn handle_pr_snapshot(
     }
 
     let branch = git_current_branch(worktree_dir);
-    let (base_ref, merge_base_sha) = git_resolve_base(worktree_dir, params.base.as_deref())?;
-    let (ahead, behind) = base_ref
-        .as_deref()
-        .map(|b| git_ahead_behind(worktree_dir, b))
-        .unwrap_or((0, 0));
-    let dirty_files = git_dirty_files(worktree_dir, &[]).unwrap_or_default();
+    let base = git_resolve_base(scope, params.base.as_deref())?;
+    let counts = base
+        .as_ref()
+        .and_then(|b| git_ahead_behind(worktree_dir, &b.ref_name));
+    let missing = match (&base, counts) {
+        (None, _) => Some(format!("`ahead` and `behind` are not known: {NO_BASE}")),
+        (Some(b), None) => Some(format!(
+            "`ahead` and `behind` are not known: git could not count the commits against `{}`",
+            b.ref_name
+        )),
+        (Some(_), Some(_)) => None,
+    };
+    let Some(dirty_files) = git_dirty_files(worktree_dir, &[]) else {
+        return Err(unevaluated("`git status` failed", index_state));
+    };
 
     // Scan unmerged files + dirty files for git conflict hunks with surrounding context.
     let mut conflict_candidates: BTreeSet<String> = BTreeSet::new();
@@ -2119,26 +2169,26 @@ fn handle_pr_snapshot(
     let report = PrSnapshotReport {
         worktree: worktree_dir.to_string_lossy().into_owned(),
         branch,
-        base_ref,
-        merge_base_sha,
-        ahead,
-        behind,
+        base_ref: base.as_ref().map(|b| b.ref_name.clone()),
+        merge_base_sha: base.map(|b| b.merge_base_sha),
+        ahead: counts.map(|(ahead, _)| ahead),
+        behind: counts.map(|(_, behind)| behind),
         dirty_files: kept_dirty,
         conflict_hunks: kept_hunks,
         pr_meta,
     };
 
-    Ok(ToolOutcome::ok(
-        ImpactResult {
-            operation: ImpactOperation::PrSnapshot,
-            preflight: None,
-            diagnostics: None,
-            pr_snapshot: Some(report),
-            structured: None,
-        },
-        truncated,
-        index_state,
-    ))
+    let result = ImpactResult {
+        operation: ImpactOperation::PrSnapshot,
+        preflight: None,
+        diagnostics: None,
+        pr_snapshot: Some(report),
+        structured: None,
+    };
+    Ok(match missing {
+        None => ToolOutcome::ok(result, truncated, index_state),
+        Some(why) => ToolOutcome::partial_facts(result, truncated, index_state, why),
+    })
 }
 
 fn extract_conflict_hunks(rel_path: &str, content: &str) -> Vec<ConflictHunk> {
@@ -2693,6 +2743,177 @@ mod tests {
         );
         let got = run_fake(&bin, 100, Duration::from_secs(20));
         assert!(matches!(got, Err(CheckerRunError::Failed(_))), "{got:?}");
+    }
+
+    /// Runs an unconfined stand-in checker that prints `stdout` and `stderr`, then `exit`.
+    fn run_stand_in(
+        name: &str,
+        stdout: &str,
+        stderr: &str,
+        exit: &str,
+    ) -> Result<Vec<DiagnosticFinding>, CheckerRunError> {
+        let dir = BaseStagingDir::create().expect("temp dir");
+        std::fs::write(dir.path.join("out"), stdout).expect("write out");
+        std::fs::write(dir.path.join("err"), stderr).expect("write err");
+        run_checker_with(
+            None,
+            name,
+            &["sh", "-c", &format!("cat out; cat err >&2; {exit}")].map(String::from),
+            &dir.path,
+            &dir.path,
+            &["a.py".to_string()],
+            10_000,
+            Instant::now() + Duration::from_secs(20),
+        )
+    }
+
+    const CARGO_WARNING: &str = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"dead_code"},"message":"unused","spans":[{"file_name":"a.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#;
+    const CARGO_ERROR: &str = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"a.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#;
+    const CARGO_LINK_ERROR: &str = r#"{"reason":"compiler-message","message":{"level":"error","code":null,"message":"linking with `cc` failed","spans":[]}}"#;
+    const CARGO_FAILED: &str = r#"{"reason":"build-finished","success":false}"#;
+    const GO_FINDING: &str =
+        r#"{"p":{"printf":[{"posn":"p/a.go:3:12","message":"wrong type string"}]}}"#;
+
+    // verifies: AIRA-426
+    #[test]
+    fn a_checker_exit_that_no_finding_explains_is_failed() {
+        let go_json_cut_short = format!("note\n{}", GO_FINDING.replace("}]}}", ""));
+        let cases: &[(&str, &str, String, &str, &str)] = &[
+            // name, checker, stdout, stderr, exit
+            (
+                "build script failed",
+                "clippy",
+                CARGO_FAILED.to_string(),
+                "error: build script failed",
+                "exit 101",
+            ),
+            (
+                "warnings, then a failed build",
+                "clippy",
+                format!("{CARGO_WARNING}\n{CARGO_FAILED}"),
+                "",
+                "exit 101",
+            ),
+            (
+                "linker error without a source position",
+                "clippy",
+                format!("{CARGO_LINK_ERROR}\n{CARGO_FAILED}"),
+                "",
+                "exit 101",
+            ),
+            (
+                "warnings, and the stream stops before `build-finished`",
+                "clippy",
+                CARGO_WARNING.to_string(),
+                "thread 'main' panicked",
+                "exit 101",
+            ),
+            (
+                "internal error",
+                "ruff",
+                "[]".to_string(),
+                "internal error",
+                "exit 2",
+            ),
+            (
+                "fatal pyright error",
+                "pyright",
+                r#"{"generalDiagnostics":[]}"#.to_string(),
+                "",
+                "exit 2",
+            ),
+            ("go header only", "govet", String::new(), "# p\n", "exit 1"),
+            ("go empty object", "govet", String::new(), "{}", "exit 1"),
+            (
+                "killed after its first finding",
+                "ruff",
+                r#"[{"filename":"a.py","code":"F401","message":"unused"}]"#.to_string(),
+                "",
+                "kill -9 $$",
+            ),
+            // Real `go vet -json` exits 0 with its findings on stderr.
+            (
+                "findings that do not parse",
+                "govet",
+                String::new(),
+                &go_json_cut_short,
+                "exit 0",
+            ),
+        ];
+        for (case, checker, stdout, stderr, exit) in cases {
+            let got = run_stand_in(checker, stdout, stderr, exit);
+            let Err(CheckerRunError::Failed(detail)) = got else {
+                panic!("{case}: a run without a result must be failed: {got:?}");
+            };
+            assert!(
+                detail.contains(stderr.lines().next().unwrap_or("")),
+                "{case}: the detail must carry the reason: {detail}"
+            );
+        }
+    }
+
+    // verifies: AIRA-426
+    #[test]
+    fn a_checker_exit_that_its_findings_explain_is_a_result() {
+        let ruff = r#"[{"filename":"a.py","code":"F401","message":"unused"}]"#;
+        let cases: &[(&str, &str, String, &str, &str, usize)] = &[
+            ("clean", "ruff", "[]".into(), "", "exit 0", 0),
+            ("silent", "custom", String::new(), "", "exit 0", 0),
+            ("chatty", "custom", String::new(), "all good", "exit 0", 0),
+            ("lint findings", "ruff", ruff.into(), "", "exit 1", 1),
+            (
+                "clean build",
+                "clippy",
+                format!(
+                    "{CARGO_WARNING}\n{}",
+                    CARGO_FAILED.replace("false", "true")
+                ),
+                "",
+                "exit 0",
+                1,
+            ),
+            (
+                "compile error",
+                "clippy",
+                format!("{CARGO_ERROR}\n{CARGO_FAILED}"),
+                "",
+                "exit 101",
+                1,
+            ),
+            (
+                "go vet text",
+                "govet",
+                String::new(),
+                "# p\np/a.go:3:12: wrong type string",
+                "exit 1",
+                1,
+            ),
+            // Real `go vet` names a package that does not type-check on a `vet: ` line, and the
+            // go command puts its own warnings in front.
+            (
+                "go vet type error",
+                "govet",
+                String::new(),
+                "warning: GOPATH set\n# p\np/a.go:3:12: wrong type string\n# q\nvet: q/a.go:2:12: undefined: x",
+                "exit 1",
+                2,
+            ),
+            (
+                "go vet json",
+                "govet",
+                String::new(),
+                &format!("warning: GOPATH set\n# p\n{GO_FINDING}"),
+                "exit 0",
+                1,
+            ),
+        ];
+        for (case, checker, stdout, stderr, exit, want) in cases {
+            let got = run_stand_in(checker, stdout, stderr, exit);
+            assert!(
+                matches!(&got, Ok(f) if f.len() == *want),
+                "{case}: want {want} finding(s): {got:?}"
+            );
+        }
     }
 
     #[test]

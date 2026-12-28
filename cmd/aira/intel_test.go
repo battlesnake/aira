@@ -91,7 +91,10 @@ func TestCLIIntelSubcommandsRoundTrip(t *testing.T) {
 		mu.Lock()
 		gotReqs = append(gotReqs, req)
 		mu.Unlock()
-		data, _ := json.Marshal(map[string]any{"tool": req.Tool, "worktree": req.WorktreeDir})
+		data, _ := json.Marshal(map[string]any{
+			"tool": req.Tool, "worktree": req.WorktreeDir,
+			"checks": []intelclient.DoctorCheck{{Name: "daemon", Status: "ok"}},
+		})
 		return intelclient.Response{
 			ProtocolVersion: intelclient.ProtocolVersion,
 			RequestID:       req.RequestID,
@@ -260,7 +263,7 @@ func TestCLIIntelV2WireParamsAndDoctorFormatting(t *testing.T) {
 				Checks: []intelclient.DoctorCheck{
 					{Name: "daemon", Status: "ok", Detail: "active pid=4242"},
 					{Name: "registered_repos", Status: "ok", Detail: "4 repos healthy"},
-					{Name: "gpu_embed", Status: "unevaluated", Detail: "embed_url unset"},
+					{Name: "gpu_embed", Status: "not_configured", Detail: "embed_url unset"},
 				},
 			})
 		}
@@ -335,7 +338,7 @@ func TestCLIIntelV2WireParamsAndDoctorFormatting(t *testing.T) {
 	if exit != 0 {
 		t.Fatalf("doctor human exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
-	for _, want := range []string{"intel doctor: status=ok", "daemon: pid=4242 version=0.2.0", "[ok] daemon:", "[ok] registered_repos:", "[unevaluated] gpu_embed:"} {
+	for _, want := range []string{"intel doctor: status=ok", "daemon: pid=4242 version=0.2.0", "[ok] daemon:", "[ok] registered_repos:", "[not_configured] gpu_embed:"} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("doctor human output missing %q:\n%s", want, stdout.String())
 		}
@@ -636,6 +639,9 @@ func TestCLIIntelDoctorReturnsNonZeroOnErrorCheck(t *testing.T) {
 	if gotResp.OK || gotResp.Status != intelclient.StatusError {
 		t.Fatalf("expected ok=false status=error in doctor JSON, got %+v", gotResp)
 	}
+	if gotResp.Code != "E_INTEL_DOCTOR_FAILED" {
+		t.Fatalf("a failed doctor must carry its stable code, got %+v", gotResp)
+	}
 
 	// 2. Configured GPU endpoint that is unreachable -> non-zero exit.
 	checks = []intelclient.DoctorCheck{
@@ -648,7 +654,7 @@ func TestCLIIntelDoctorReturnsNonZeroOnErrorCheck(t *testing.T) {
 		t.Fatalf("doctor with [unreachable] configured GPU check exited 0; stdout=%q", stdout.String())
 	}
 
-	// 3. Informational statuses (missing, not_configured, unevaluated, ready) -> exit 0.
+	// 3. Informational statuses (missing, not_configured, ready) -> exit 0.
 	checks = []intelclient.DoctorCheck{
 		{Name: "daemon", Status: "ok", Detail: "active pid=4242"},
 		{Name: "registry", Status: "missing", Detail: "installs.json not found"},
@@ -659,6 +665,49 @@ func TestCLIIntelDoctorReturnsNonZeroOnErrorCheck(t *testing.T) {
 	stderr.Reset()
 	if exit := runIntelDoctor(t.Context(), nil, repo, false, &stdout, &stderr); exit != 0 {
 		t.Fatalf("doctor with only ok/ready/missing/not_configured checks exited %d; stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
+	}
+}
+
+// verifies: AIRA-426. Every status the daemon sends has a decided verdict; one that has none is
+// not a pass, and another project's index does not decide this one's exit code.
+func TestIntelDoctorVerdictPerCheckStatus(t *testing.T) {
+	check := func(name, status string) intelclient.DoctorCheck {
+		return intelclient.DoctorCheck{Name: name, Status: status, Detail: "detail of " + status}
+	}
+	const failed, unevaluated = "E_INTEL_DOCTOR_FAILED", "U_INTEL_UNEVALUATED"
+	for _, tc := range []struct {
+		name   string
+		checks []intelclient.DoctorCheck
+		code   string
+		exit   int
+	}{
+		{"ok", []intelclient.DoctorCheck{check("daemon", "ok")}, "", 0},
+		{"ready", []intelclient.DoctorCheck{check("scope.index", "ready")}, "", 0},
+		{"first build runs", []intelclient.DoctorCheck{check("scope.index", "building")}, "", 0},
+		{"usable, last sync failed", []intelclient.DoctorCheck{check("scope.index", "warning")}, "", 0},
+		{"index in error", []intelclient.DoctorCheck{check("scope.index", "error")}, failed, 1},
+		{"unknown status", []intelclient.DoctorCheck{check("daemon", "ok"), check("gpu", "degraded")}, unevaluated, 3},
+		{"empty status", []intelclient.DoctorCheck{check("gpu", "")}, unevaluated, 3},
+		{"failure before unknown", []intelclient.DoctorCheck{check("gpu", "degraded"), check("scope.config", "error")}, failed, 1},
+		{"no checks", nil, unevaluated, 3},
+		{"another project in error", []intelclient.DoctorCheck{check("daemon", "ok"), check("project:other", "error")}, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(intelclient.DoctorResult{DaemonPID: 1, Checks: tc.checks})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			in := intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: data}
+			exit := renderIntelDoctorResponse(in, true, &stdout, &stderr)
+			var got intelclient.Response
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("decode %q: %v", stdout.String(), err)
+			}
+			if exit != tc.exit || got.Code != tc.code || got.OK != (tc.exit == 0) {
+				t.Fatalf("exit=%d code=%q ok=%v, want exit=%d code=%q", exit, got.Code, got.OK, tc.exit, tc.code)
+			}
+		})
 	}
 }
 

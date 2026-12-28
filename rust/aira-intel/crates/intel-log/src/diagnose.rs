@@ -237,9 +237,11 @@ pub fn diagnose_with_options(
         } else if effective_exit_code.is_none() {
             status = ResponseStatus::Unevaluated;
             resp_code = Some(codes::U_INTEL_UNEVALUATED.to_string());
+            let why = resolved.unestablished.as_deref();
             let msg = format!(
-                "{}: job outcome unknown or still in progress (no exit code observed)",
-                codes::U_INTEL_UNEVALUATED
+                "{}: job outcome unknown or still in progress ({})",
+                codes::U_INTEL_UNEVALUATED,
+                why.unwrap_or("no exit code observed")
             );
             resp_message = Some(msg.clone());
             warnings.insert(0, msg);
