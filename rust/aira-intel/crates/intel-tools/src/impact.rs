@@ -11,11 +11,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, redact_json_value, redact_secrets_str, redact_slice,
+    codes, edge_kind, json_tokens, redact_json_value, redact_secrets_str, redact_slice,
     CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk, DiagnosticFinding,
     DiffDiagnosticsReport, EdgeConfidence, ImpactNode, ImpactOperation, ImpactParams,
     ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport, PreflightReport,
-    StructuredQueryResult, SymbolKind, TokenBudget,
+    StructuredQueryResult, SymbolKind, TokenBudget, DEFAULT_BUDGET_TOKENS, REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use serde_json::Value;
@@ -32,7 +32,6 @@ use crate::util::{
 };
 use crate::{ToolError, ToolOutcome};
 
-const DEFAULT_IMPACT_BUDGET_TOKENS: u32 = 600;
 const MAX_BLAST_HOPS: u8 = 3;
 const GO_TEST_PKG_COLLAPSE_THRESHOLD: usize = 10;
 const MAX_NAME_CALLERS_WITH_RESOLVED: usize = 5;
@@ -130,7 +129,8 @@ pub fn handle_impact_with_state(
     let worktree_dir = Path::new(&scope.worktree_dir);
     let aira_cfg = load_aira_config(worktree_dir)?;
     let intel_cfg = aira_cfg.intel.unwrap_or_default();
-    let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT_IMPACT_BUDGET_TOKENS);
+    let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT_BUDGET_TOKENS);
+    budget.charge(REPLY_OVERHEAD_TOKENS);
 
     match params.operation {
         ImpactOperation::Preflight => handle_preflight(
@@ -534,24 +534,36 @@ fn handle_preflight(
     report.boundaries = boundaries_set.into_iter().collect();
     report.ratchets = ratchets_set.into_iter().collect();
 
-    // Enforce token budget across blast_radius nodes.
-    let mut truncated = false;
-    let _ = budget.try_consume(32);
-    for node in blast_nodes {
-        let cost = estimate_tokens(&node.target)
-            + estimate_tokens(&node.file)
-            + estimate_tokens(&node.relation)
-            + 4;
-        if budget.try_consume(cost) {
-            report.blast_radius.push(node);
-        } else {
-            truncated = true;
-            break;
+    // Every list is charged. The tests to run come before the nodes that lead to them.
+    let mut lists = [
+        ("changed_paths", std::mem::take(&mut report.changed_paths)),
+        ("test_paths", std::mem::take(&mut report.test_paths)),
+        (
+            "name_matched_test_paths",
+            std::mem::take(&mut report.name_matched_test_paths),
+        ),
+    ];
+    budget.charge(json_tokens(&report));
+    let mut cut: Vec<&str> = Vec::new();
+    for (name, list) in &mut lists {
+        if budget.fit(list) {
+            cut.push(name);
         }
     }
+    [
+        report.changed_paths,
+        report.test_paths,
+        report.name_matched_test_paths,
+    ] = lists.map(|(_, list)| list);
+    report.blast_radius = blast_nodes;
+    if budget.fit(&mut report.blast_radius) {
+        cut.push("blast_radius");
+    }
+    let truncated = !cut.is_empty();
     if truncated {
         report.warnings.push(format!(
-            "blast_radius truncated to fit budget_tokens={}; narrow `targets` or increase budget_tokens",
+            "{} truncated to fit budget_tokens={}; narrow `targets` or increase budget_tokens",
+            cut.join(", "),
             budget.limit()
         ));
     }
@@ -1244,21 +1256,9 @@ fn handle_diff_diagnostics(
             .then_with(|| a.rule.cmp(&b.rule))
     });
 
-    // Enforce token budget.
-    let mut truncated = false;
-    let _ = budget.try_consume(24);
-    for finding in all_new_findings {
-        let cost = estimate_tokens(&finding.file)
-            + estimate_tokens(&finding.message)
-            + finding.rule.as_deref().map(estimate_tokens).unwrap_or(0)
-            + 6;
-        if budget.try_consume(cost) {
-            report.new_findings.push(finding);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
+    budget.charge(json_tokens(&report));
+    report.new_findings = all_new_findings;
+    let truncated = budget.fit(&mut report.new_findings);
     if truncated {
         report.warnings.push(format!(
             "new_findings truncated to fit budget_tokens={}",
@@ -2149,32 +2149,19 @@ fn handle_pr_snapshot(
         None
     };
 
-    let mut truncated = false;
-    let _ = budget.try_consume(32);
-
-    let mut kept_dirty = Vec::new();
-    for f in dirty_files {
-        if budget.try_consume(estimate_tokens(&f) + 2) {
-            kept_dirty.push(f);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
+    let mut dirty_files = dirty_files;
+    let mut truncated = budget.fit(&mut dirty_files);
     let mut kept_hunks = Vec::new();
     for mut h in all_hunks {
-        let (cut, was_cut) = budget.truncate_text(&h.excerpt);
-        if was_cut {
-            truncated = true;
-        }
-        if !cut.is_empty() {
-            h.excerpt = cut;
-            kept_hunks.push(h);
-        } else {
-            truncated = true;
+        let excerpt = std::mem::take(&mut h.excerpt);
+        budget.charge(json_tokens(&h));
+        let (cut, was_cut) = budget.truncate_text(&excerpt);
+        truncated |= was_cut;
+        if cut.is_empty() {
             break;
         }
+        h.excerpt = cut;
+        kept_hunks.push(h);
     }
 
     let report = PrSnapshotReport {
@@ -2184,7 +2171,7 @@ fn handle_pr_snapshot(
         merge_base_sha: base.map(|b| b.merge_base_sha),
         ahead: counts.map(|(ahead, _)| ahead),
         behind: counts.map(|(_, behind)| behind),
-        dirty_files: kept_dirty,
+        dirty_files,
         conflict_hunks: kept_hunks,
         pr_meta,
     };
@@ -2361,22 +2348,9 @@ fn handle_query_structured(
     let steps = parse_selector(&selector)?;
     // Masked before the selector runs: a match has lost its key (`$.db.*`), and a filter must not
     // confirm a guess of a hidden value.
-    let selected = eval_selector(&redact_json_value(None, root_val), &steps);
+    let mut matches = eval_selector(&redact_json_value(None, root_val), &steps);
 
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    let _ = budget.try_consume(16);
-
-    for value in selected {
-        let serialized = serde_json::to_string(&value).unwrap_or_default();
-        let cost = estimate_tokens(&serialized);
-        if budget.try_consume(cost) {
-            matches.push(value);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
+    let truncated = budget.fit(&mut matches);
 
     Ok(ToolOutcome::ok(
         ImpactResult {

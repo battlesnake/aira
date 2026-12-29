@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use intel_parse::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role};
 use intel_proto::{
     edge_kind, split_identifier_tokens, EdgeConfidence, EmbedScope, IndexStatus, SymbolKind,
 };
 use intel_store::{
-    EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
-    VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
+    DeadlineScope, EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore,
+    StoreError, VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
 };
 use tempfile::TempDir;
 
@@ -3709,4 +3710,163 @@ fn ledger_fields_are_masked_by_key_even_when_front_matter_defeats_text_masking()
     assert_eq!(rec.fields["clientSecret"], "[REDACTED]");
     assert_eq!(rec.fields["api_key"], "[REDACTED]");
     assert_eq!(rec.fields["schema"], 1);
+}
+
+/// The lookup that `is_test_symbol` replaced: the 4 best hits of a ranked search. `None` if the
+/// caller itself was not among them, which the old code took for "not a test".
+fn is_test_by_ranked_search(
+    store: &SqliteIndexStore,
+    scope: &WorktreeScope,
+    key: &str,
+) -> Option<bool> {
+    let mut hits = store.find_symbols(scope, key, 4).unwrap();
+    hits.retain(|s| s.id == key || s.qualified_name == key || s.name == key);
+    (!hits.is_empty()).then(|| hits.iter().any(|s| s.is_test))
+}
+
+// verifies: AIRA-429
+#[test]
+fn is_test_symbol_answers_as_the_ranked_search_did_for_every_caller() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(
+        &repo,
+        "src/core.py",
+        "def charge(x):\n    return x\n\n\ndef pay(x):\n    return charge(x)\n",
+    );
+    write_rel(
+        &repo,
+        "src/checks.py",
+        "from src.core import charge\n\n\ndef test_inline():\n    charge(1)\n\n\ndef plain():\n    charge(2)\n",
+    );
+    write_rel(
+        &repo,
+        "src/lib.rs",
+        "pub fn run() {}\n\npub fn go() {\n    run();\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::run();\n    }\n}\n",
+    );
+    write_rel(
+        &repo,
+        "pkg/a_test.go",
+        "package pkg\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {\n\tHelp()\n}\n\nfunc Help() {}\n",
+    );
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+
+    let files = [
+        "src/core.py",
+        "src/checks.py",
+        "src/lib.rs",
+        "pkg/a_test.go",
+    ];
+    let compare = |store: &SqliteIndexStore, phase: &str| {
+        let (mut tests, mut others) = (0, 0);
+        for file in files {
+            for sym in store.symbols_in_file(&scope, file).unwrap() {
+                let callers = store.edges_to(&scope, &sym.id).unwrap();
+                let keys = callers.into_iter().map(|e| e.src).chain([
+                    sym.id,
+                    sym.qualified_name,
+                    sym.name,
+                ]);
+                for key in keys {
+                    let new = store.is_test_symbol(&scope, &key).unwrap();
+                    let old = is_test_by_ranked_search(store, &scope, &key);
+                    // Where the search did not list the caller, its own record decides.
+                    let known = old.unwrap_or_else(|| {
+                        let mut all = files
+                            .iter()
+                            .flat_map(|f| store.symbols_in_file(&scope, f).unwrap());
+                        all.any(|s| s.id == key && s.is_test)
+                    });
+                    assert_eq!(new, known, "{phase}: {key}, ranked search: {old:?}");
+                    *(if new { &mut tests } else { &mut others }) += 1;
+                }
+            }
+        }
+        assert!(
+            tests > 0 && others > 0,
+            "{phase}: {tests} tests, {others} others"
+        );
+    };
+    compare(&store, "base");
+    assert!(store.is_test_symbol(&scope, "test_inline").unwrap());
+
+    // An overlay that turns the test into a plain function, and a plain function into a test.
+    write_rel(
+        &repo,
+        "src/checks.py",
+        "from src.core import charge\n\n\ndef inline():\n    charge(1)\n\n\ndef test_plain():\n    charge(2)\n",
+    );
+    compare(&store, "overlay");
+    assert!(
+        !store.is_test_symbol(&scope, "test_inline").unwrap(),
+        "base row is shadowed"
+    );
+    assert!(store.is_test_symbol(&scope, "test_plain").unwrap());
+    assert!(!store.is_test_symbol(&scope, "").unwrap());
+}
+
+// verifies: AIRA-429
+#[test]
+fn is_indexed_file_follows_the_overlay_and_rejects_expression_text() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(&repo, "tests/conftest.py", "X = 1\n");
+    write_rel(&repo, "tests/gone.py", "Y = 1\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+    fs::remove_file(repo.join("tests/gone.py")).unwrap();
+    write_rel(&repo, "tests/new.py", "Z = 1\n");
+
+    let known = |p: &str| store.is_indexed_file(&scope, p).unwrap();
+    assert!(known("tests/conftest.py"));
+    assert!(known("tests/new.py"), "overlay file");
+    assert!(!known("tests/gone.py"), "deleted in the worktree");
+    assert!(!known(
+        "serde_json::from_str(include_str!(\"../tests/fixtures/x.json\")).unwrap"
+    ));
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_passed_deadline_refuses_lookups_and_is_remembered_until_the_scope_ends() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(&repo, "a.py", "def a():\n    pass\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+
+    let ample = DeadlineScope::enter(Instant::now() + Duration::from_secs(60));
+    assert_eq!(store.symbols_in_file(&scope, "a.py").unwrap().len(), 1);
+    assert!(!ample.missed());
+    drop(ample);
+
+    let past = DeadlineScope::enter(Instant::now());
+    assert!(!past.missed(), "nothing was refused yet");
+    assert!(matches!(
+        store.edges_to(&scope, "a"),
+        Err(StoreError::DeadlineExceeded)
+    ));
+    assert!(past.missed());
+    assert!(
+        store.index_state(&scope).unwrap().complete,
+        "the state stays readable"
+    );
+    drop(past);
+    assert_eq!(store.symbols_in_file(&scope, "a.py").unwrap().len(), 1);
 }

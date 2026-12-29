@@ -1,6 +1,8 @@
 //! Deterministic token estimation and output budget tracking.
 
-pub const DEFAULT_BUDGET_TOKENS: u32 = 500;
+/// Fits one function with its callers and tests. `aira` prints both limits
+/// (`internal/intelclient/protocol.go`), and a Go test compares them.
+pub const DEFAULT_BUDGET_TOKENS: u32 = 2_000;
 pub const MAX_BUDGET_TOKENS: u32 = 8_192;
 
 /// Fast, deterministic, conservative token estimate for code & prose.
@@ -15,6 +17,17 @@ pub fn estimate_tokens(text: &str) -> u32 {
     let by_words = text.split_whitespace().count();
     let est = by_chars.max(by_words).max(1);
     u32::try_from(est).unwrap_or(u32::MAX)
+}
+
+/// The part of a reply that no list item accounts for: about 300 bytes of response envelope and
+/// 180 bytes for a truncation warning.
+pub const REPLY_OVERHEAD_TOKENS: u32 = 120;
+
+/// What `value` costs as one list item of a reply: 4 bytes of compact JSON per token, with the
+/// comma.
+pub fn json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u32 {
+    let bytes = serde_json::to_vec(value).map_or(usize::MAX, |json| json.len());
+    u32::try_from(bytes.saturating_add(1).div_ceil(4)).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +71,24 @@ impl TokenBudget {
         }
         self.used = self.used.saturating_add(tokens);
         true
+    }
+
+    /// Consumes `tokens` whether they fit or not: a part of the reply that cannot be left out.
+    pub fn charge(&mut self, tokens: u32) {
+        self.used = self.used.saturating_add(tokens);
+    }
+
+    /// How many of `items` fit, from the first on. They are consumed.
+    pub fn fit_count<T: serde::Serialize>(&mut self, items: &[T]) -> usize {
+        let fits = |item: &T| self.try_consume(json_tokens(item));
+        items.iter().map(fits).take_while(|fit| *fit).count()
+    }
+
+    /// Cuts `items` to those that fit. Returns whether one was dropped.
+    pub fn fit<T: serde::Serialize>(&mut self, items: &mut Vec<T>) -> bool {
+        let all = items.len();
+        items.truncate(self.fit_count(items));
+        items.len() < all
     }
 
     /// Estimates and consumes tokens for `text` if it fits.

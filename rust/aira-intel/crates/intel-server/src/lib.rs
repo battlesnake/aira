@@ -10,14 +10,14 @@ pub mod socket;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use intel_proto::{
     codes, resolve_socket_path, DiagnoseParams, DocsParams, DoctorParams, EmbedParams, HealthData,
-    ImpactParams, IndexParams, IndexState, InspectParams, MetricsParams, PingData, ResponseStatus,
-    RpcRequest, RpcResponse, ScoutParams, SyncParams, ToolName, DEFAULT_MAX_SLOTS,
-    DEFAULT_SCOUT_TIMEOUT_MS, MAX_BUDGET_TOKENS, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    ImpactParams, IndexParams, InspectParams, MetricsParams, PingData, ResponseStatus, RpcRequest,
+    RpcResponse, ScoutParams, SyncParams, ToolName, DEFAULT_MAX_SLOTS, DEFAULT_SCOUT_TIMEOUT_MS,
+    MAX_BUDGET_TOKENS, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -36,6 +36,7 @@ pub use embed::{
     l2_normalize, run_embed, EmbedChunk, EmbedChunkSource, SqliteEmbedSource,
     DEFAULT_EMBED_BATCH_SIZE, INTER_BATCH_SLEEP_MS, MAX_EMBED_BATCH_SIZE, MIN_EMBED_BATCH_SIZE,
 };
+use intel_store::DeadlineScope;
 pub use intel_store::WorktreeScope;
 pub use metrics::{
     append_metrics_record, build_metrics_record, is_metrics_disabled, is_metrics_disabled_for_env,
@@ -51,6 +52,10 @@ pub const DEFAULT_SYNC_WORKERS: usize = 4;
 pub const DEFAULT_EMBED_WORKERS: usize = 2;
 /// The clients' 300 s timeout less the 240 s bound on one request's checkers and a margin.
 const DIFF_DIAGNOSTICS_MAX_QUEUE: Duration = Duration::from_secs(45);
+/// The time limit of a read whose client did not send one.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// No read holds a worker for longer, whatever its client asks for.
+const MAX_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Error)]
@@ -229,28 +234,22 @@ impl IntelServer {
                     let metrics_path = self.effective_metrics_path();
                     let suppressed = self.is_metrics_suppressed();
                     let req_owned = req.clone();
-                    match self.fast_pool.execute(None, move || {
+                    self.run_read(req, start, move || {
                         Self::execute_metrics(
                             metrics_path.as_deref(),
                             suppressed,
                             &req_owned,
                             start,
                         )
-                    }) {
-                        Ok(r) => r,
-                        Err(e) => pool_error_response(&req.request_id, "metrics", e, start),
-                    }
+                    })
                 }
                 ToolName::Doctor => {
                     let ctx = self.doctor_context();
                     let backend = Arc::clone(&self.backend);
                     let req_owned = req.clone();
-                    match self.fast_pool.execute(None, move || {
+                    self.run_read(req, start, move || {
                         Self::execute_doctor(&ctx, backend.as_ref(), &req_owned, start)
-                    }) {
-                        Ok(r) => r,
-                        Err(e) => pool_error_response(&req.request_id, "doctor", e, start),
-                    }
+                    })
                 }
                 _ if runs_on_sync_pool(req) => {
                     let backend = Arc::clone(&self.backend);
@@ -288,17 +287,53 @@ impl IntelServer {
                 _ => {
                     let backend = Arc::clone(&self.backend);
                     let req_owned = req.clone();
-                    match self
-                        .fast_pool
-                        .execute(None, move || Self::execute_tool(backend, &req_owned, start))
-                    {
-                        Ok(resp) => resp,
-                        Err(e) => pool_error_response(&req.request_id, "worker", e, start),
-                    }
+                    self.run_read(req, start, move || {
+                        Self::execute_tool(backend, &req_owned, start)
+                    })
                 }
             }
         };
         self.record_metrics(req, &resp);
+        resp
+    }
+
+    /// Runs one read on `fast_pool` within the time its client waits. A read that got no worker
+    /// in that time is dropped, one that is running stops at its next index lookup, and the
+    /// client gets an answer before it gives up. covers: AIRA-429
+    fn run_read(
+        &self,
+        req: &RpcRequest,
+        start: Instant,
+        read: impl FnOnce() -> RpcResponse + Send + 'static,
+    ) -> RpcResponse {
+        let limits = ReadLimits::of(req.timeout_ms);
+        let label = req.tool.as_str();
+        let work_by = start + limits.work;
+        let started = Arc::new(OnceLock::new());
+        let started_in_worker = Arc::clone(&started);
+        let request_id = req.request_id.clone();
+        let wait = limits.reply.saturating_sub(start.elapsed());
+        let ran = self.fast_pool.execute(Some(wait), move || {
+            if Instant::now() >= work_by {
+                return read_not_started(&request_id, label, start);
+            }
+            let _ = started_in_worker.set(elapsed_ms(start));
+            let deadline = DeadlineScope::enter(work_by);
+            let mut resp = read();
+            if deadline.missed() {
+                mark_deadline_passed(&mut resp, limits.work);
+            }
+            resp
+        });
+        let queue_ms = started.get().copied();
+        let mut resp = match ran {
+            Ok(resp) => resp,
+            Err(PoolError::Timeout(_)) if queue_ms.is_none() => {
+                read_not_started(&req.request_id, label, start)
+            }
+            Err(e) => pool_error_response(&req.request_id, label, e, start),
+        };
+        resp.queue_ms = Some(queue_ms.unwrap_or(resp.elapsed_ms));
         resp
     }
 
@@ -371,7 +406,7 @@ impl IntelServer {
                 let data = serde_json::to_value(empty).expect("serialize empty MetricsResult");
                 return RpcResponse::ok(
                     &req.request_id,
-                    IndexState::missing(),
+                    None,
                     data,
                     false,
                     start.elapsed().as_millis() as u64,
@@ -381,7 +416,7 @@ impl IntelServer {
                 &req.request_id,
                 codes::U_INTEL_UNAVAILABLE,
                 "could not resolve intel-metrics.jsonl path (XDG_STATE_HOME/HOME unset)",
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             );
         };
@@ -389,7 +424,7 @@ impl IntelServer {
         let data = serde_json::to_value(summary).expect("serialize MetricsResult");
         RpcResponse::ok(
             &req.request_id,
-            IndexState::missing(),
+            None,
             data,
             false,
             start.elapsed().as_millis() as u64,
@@ -414,10 +449,7 @@ impl IntelServer {
         } else {
             None
         };
-        let index_state = scope
-            .as_ref()
-            .and_then(|s| backend.index_state(s).ok())
-            .unwrap_or_else(IndexState::missing);
+        let index_state = scope.as_ref().and_then(|s| backend.index_state(s).ok());
         let result = doctor::run_doctor(ctx, backend, scope.as_ref());
         let data = serde_json::to_value(result).expect("serialize DoctorResult");
         RpcResponse::ok(
@@ -452,7 +484,7 @@ impl IntelServer {
                     "unsupported protocol_version {} (expected {})",
                     req.protocol_version, PROTOCOL_VERSION
                 ),
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             ));
         }
@@ -465,7 +497,7 @@ impl IntelServer {
                     format!(
                         "budget_tokens must be between 1 and {MAX_BUDGET_TOKENS} (got {budget})"
                     ),
-                    IndexState::missing(),
+                    None,
                     start.elapsed().as_millis() as u64,
                 ));
             }
@@ -481,7 +513,7 @@ impl IntelServer {
                     "tool {} requires non-empty repo_common_dir and worktree_dir",
                     req.tool.as_str()
                 ),
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             ));
         }
@@ -498,7 +530,7 @@ impl IntelServer {
         .expect("serialize PingData");
         RpcResponse::ok(
             &req.request_id,
-            IndexState::missing(),
+            None,
             data,
             false,
             start.elapsed().as_millis() as u64,
@@ -510,11 +542,9 @@ impl IntelServer {
             && !req.worktree_dir.trim().is_empty()
         {
             let scope = WorktreeScope::new(req.repo_common_dir.clone(), req.worktree_dir.clone());
-            self.backend
-                .index_state(&scope)
-                .unwrap_or_else(|_| IndexState::missing())
+            self.backend.index_state(&scope).ok()
         } else {
-            IndexState::missing()
+            None
         };
         let data = serde_json::to_value(HealthData {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -524,6 +554,9 @@ impl IntelServer {
             gpu_configured: self.backend.gpu_configured(),
             gpu_slots_total: self.scout_pool.size(),
             gpu_slots_in_use: self.scout_pool.in_use(),
+            read_workers: self.fast_pool.size(),
+            read_workers_busy: self.fast_pool.in_use(),
+            read_queue: self.fast_pool.queued(),
         })
         .expect("serialize HealthData");
         RpcResponse::ok(
@@ -547,7 +580,7 @@ impl IntelServer {
                 &req.request_id,
                 codes::U_INTEL_TIMEOUT,
                 "diff_diagnostics waited too long for a free worker; no checker was started",
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             );
         }
@@ -622,7 +655,7 @@ impl IntelServer {
                                 &req.request_id,
                                 codes::E_ARGUMENT_INVALID,
                                 "aira_diagnose requires at least one of log_path or job_name",
-                                IndexState::missing(),
+                                None,
                                 start.elapsed().as_millis() as u64,
                             );
                         }
@@ -646,7 +679,7 @@ impl IntelServer {
                                 &req.request_id,
                                 codes::E_ARGUMENT_INVALID,
                                 "aira_scout requires a non-empty question",
-                                IndexState::missing(),
+                                None,
                                 start.elapsed().as_millis() as u64,
                             );
                         }
@@ -675,11 +708,76 @@ impl IntelServer {
                     &req.request_id,
                     codes::E_INTEL_INTERNAL,
                     "unreachable server-handled tool in execute_tool",
-                    IndexState::error(),
+                    None,
                     start.elapsed().as_millis() as u64,
                 )
             }
         }
+    }
+}
+
+/// How long a read may take, counted from its arrival.
+#[derive(Clone, Copy)]
+struct ReadLimits {
+    /// Lookups end here; what is left of the time builds the reply.
+    work: Duration,
+    /// The client has some answer by now.
+    reply: Duration,
+}
+
+impl ReadLimits {
+    fn of(client_timeout_ms: Option<u64>) -> Self {
+        let client = client_timeout_ms
+            .map_or(DEFAULT_READ_TIMEOUT, Duration::from_millis)
+            .min(MAX_READ_TIMEOUT);
+        let margin = (client / 5).min(Duration::from_secs(3));
+        Self {
+            work: client - margin,
+            reply: client - margin / 3,
+        }
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+fn read_not_started(request_id: &str, label: &str, start: Instant) -> RpcResponse {
+    let waited = elapsed_ms(start);
+    RpcResponse::unevaluated(
+        request_id,
+        codes::U_INTEL_TIMEOUT,
+        format!("{label} waited {waited} ms for a free read worker and was not started"),
+        None,
+        waited,
+    )
+}
+
+/// `resp` was built after index lookups were refused, so it can lack results, and a "not found"
+/// in it is not established.
+fn mark_deadline_passed(resp: &mut RpcResponse, limit: Duration) {
+    let limit = limit.as_millis();
+    match resp.status {
+        ResponseStatus::Ok | ResponseStatus::PartialFactsOnly => {
+            let note = format!(
+                "the read stopped at its deadline of {limit} ms, so results can be missing"
+            );
+            resp.status = ResponseStatus::PartialFactsOnly;
+            resp.code = Some(codes::W_INTEL_PARTIAL_FACTS.to_string());
+            resp.message = Some(match resp.message.take() {
+                Some(message) => format!("{note}; {message}"),
+                None => note,
+            });
+            resp.truncated = true;
+        }
+        ResponseStatus::Error => {
+            resp.status = ResponseStatus::Unevaluated;
+            resp.code = Some(codes::U_INTEL_TIMEOUT.to_string());
+            resp.message = Some(format!(
+                "the read stopped at its deadline of {limit} ms before it established an answer"
+            ));
+        }
+        ResponseStatus::Unevaluated => {}
     }
 }
 
@@ -707,21 +805,21 @@ fn pool_error_response(
             request_id,
             codes::U_INTEL_TIMEOUT,
             format!("{label} exceeded timeout of {ms} ms"),
-            IndexState::missing(),
+            None,
             elapsed_ms,
         ),
         PoolError::Closed => RpcResponse::unevaluated(
             request_id,
             codes::U_INTEL_UNAVAILABLE,
             "server is shutting down",
-            IndexState::missing(),
+            None,
             elapsed_ms,
         ),
         PoolError::Panicked(msg) => RpcResponse::error(
             request_id,
             codes::E_INTEL_INTERNAL,
             format!("{label} worker panicked: {msg}"),
-            IndexState::error(),
+            None,
             elapsed_ms,
         ),
     }
@@ -737,7 +835,7 @@ fn bad_params_response(
         request_id,
         codes::E_ARGUMENT_INVALID,
         format!("invalid params for {tool}: {err}"),
-        IndexState::missing(),
+        None,
         start.elapsed().as_millis() as u64,
     )
 }
@@ -772,7 +870,7 @@ fn value_output_to_response(
         Ok(out) => match out.status {
             ResponseStatus::Ok => RpcResponse::ok(
                 request_id,
-                out.index_state,
+                Some(out.index_state),
                 out.data,
                 out.truncated,
                 elapsed_ms,
@@ -781,7 +879,7 @@ fn value_output_to_response(
                 request_id,
                 out.message
                     .unwrap_or_else(|| "returned verified deterministic facts only".to_string()),
-                out.index_state,
+                Some(out.index_state),
                 out.data,
                 out.truncated,
                 elapsed_ms,
@@ -793,7 +891,7 @@ fn value_output_to_response(
                         .unwrap_or_else(|| codes::U_INTEL_UNEVALUATED.to_string()),
                     out.message
                         .unwrap_or_else(|| "result could not be established".to_string()),
-                    out.index_state,
+                    Some(out.index_state),
                     elapsed_ms,
                 );
                 if !out.data.is_null() {
@@ -807,7 +905,7 @@ fn value_output_to_response(
                 out.code
                     .unwrap_or_else(|| codes::E_INTEL_INTERNAL.to_string()),
                 out.message.unwrap_or_else(|| "backend error".to_string()),
-                out.index_state,
+                Some(out.index_state),
                 elapsed_ms,
             ),
         },
@@ -818,6 +916,37 @@ fn value_output_to_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // verifies: AIRA-429
+    #[test]
+    fn a_reply_built_past_the_deadline_is_partial_and_its_refusals_are_not_established() {
+        let limit = Duration::from_secs(12);
+        let data = serde_json::json!({});
+        let mut full = RpcResponse::ok("r", None, data, false, 1);
+        mark_deadline_passed(&mut full, limit);
+        assert_eq!(full.status, ResponseStatus::PartialFactsOnly);
+        assert!(full.ok && full.truncated);
+        assert!(full.message.unwrap().contains("12000 ms"));
+
+        let mut absent = RpcResponse::error("r", codes::E_NOT_FOUND, "no such symbol", None, 1);
+        mark_deadline_passed(&mut absent, limit);
+        assert_eq!(absent.status, ResponseStatus::Unevaluated);
+        assert_eq!(absent.code.as_deref(), Some(codes::U_INTEL_TIMEOUT));
+        assert!(!absent.message.unwrap().contains("no such symbol"));
+    }
+
+    // verifies: AIRA-429
+    #[test]
+    fn read_limits_leave_time_to_answer_and_are_bounded() {
+        let ms = |t| {
+            let limits = ReadLimits::of(t);
+            (limits.work.as_millis(), limits.reply.as_millis())
+        };
+        assert_eq!(ms(None), (12_000, 14_000));
+        assert_eq!(ms(Some(1_500)), (1_200, 1_400));
+        assert_eq!(ms(Some(3_600_000)), (57_000, 59_000));
+        assert_eq!(ms(Some(0)), (0, 0));
+    }
 
     // verifies: AIRA-423
     #[test]

@@ -1,5 +1,6 @@
 //! Shared SQLite index + synchronous live worktree overlay.
 
+mod deadline;
 pub mod git;
 pub mod ledger;
 pub mod overlay;
@@ -14,6 +15,7 @@ use intel_proto::{
 };
 use thiserror::Error;
 
+pub use deadline::DeadlineScope;
 pub use intel_parse::trailing_ident_segment;
 pub use schema::{
     cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,
@@ -36,6 +38,8 @@ pub enum StoreError {
     Backend(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("the request deadline passed")]
+    DeadlineExceeded,
 }
 
 /// Identifies the shared base index (`repo_common_dir`) and the caller's live
@@ -147,6 +151,19 @@ pub trait IndexStore: Send + Sync {
         _short_name: &str,
     ) -> Result<usize, StoreError> {
         Ok(0)
+    }
+
+    /// Whether a symbol with this id, qualified name or name is a test.
+    fn is_test_symbol(&self, scope: &WorktreeScope, key: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .find_symbols(scope, key, 4)?
+            .iter()
+            .any(|s| s.is_test && (s.id == key || s.qualified_name == key || s.name == key)))
+    }
+
+    /// Whether `path` is a file of the index, seen through the worktree overlay.
+    fn is_indexed_file(&self, scope: &WorktreeScope, path: &str) -> Result<bool, StoreError> {
+        Ok(!self.symbols_in_file(scope, path)?.is_empty())
     }
 }
 

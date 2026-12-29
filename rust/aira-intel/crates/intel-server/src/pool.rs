@@ -60,6 +60,7 @@ pub struct WorkerPool {
     name: &'static str,
     size: usize,
     in_use: Arc<AtomicUsize>,
+    queued: Arc<AtomicUsize>,
     sender: Mutex<Option<Sender<BoxedJob>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -80,11 +81,13 @@ impl WorkerPool {
         let (tx, rx) = mpsc::channel::<BoxedJob>();
         let rx = Arc::new(Mutex::new(rx));
         let in_use = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(AtomicUsize::new(0));
 
         let mut workers = Vec::with_capacity(size);
         for idx in 0..size {
             let rx_clone = Arc::clone(&rx);
             let in_use_clone = Arc::clone(&in_use);
+            let queued_clone = Arc::clone(&queued);
             let thread_name = format!("intel-{name}-{idx}");
             let handle = thread::Builder::new()
                 .name(thread_name)
@@ -99,6 +102,7 @@ impl WorkerPool {
                         }
                     };
                     let _guard = ActiveGuard::acquire(Arc::clone(&in_use_clone));
+                    queued_clone.fetch_sub(1, Ordering::SeqCst);
                     let _ = catch_unwind(AssertUnwindSafe(job));
                 })
                 .expect("spawn worker pool thread");
@@ -109,6 +113,7 @@ impl WorkerPool {
             name,
             size,
             in_use,
+            queued,
             sender: Mutex::new(Some(tx)),
             workers: Mutex::new(workers),
         }
@@ -120,6 +125,11 @@ impl WorkerPool {
 
     pub fn in_use(&self) -> usize {
         self.in_use.load(Ordering::SeqCst)
+    }
+
+    /// Jobs that wait for a worker.
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Submits a closure to the pool and waits for its result (optionally bounded by `timeout`).
@@ -147,7 +157,11 @@ impl WorkerPool {
             let Some(tx) = guard.as_ref() else {
                 return Err(PoolError::Closed);
             };
-            tx.send(job).map_err(|_| PoolError::Closed)?;
+            self.queued.fetch_add(1, Ordering::SeqCst);
+            if tx.send(job).is_err() {
+                self.queued.fetch_sub(1, Ordering::SeqCst);
+                return Err(PoolError::Closed);
+            }
         }
 
         let received = match timeout {

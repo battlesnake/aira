@@ -113,6 +113,9 @@ pub struct RpcRequest {
     pub params: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u32>,
+    /// How long the client waits for the reply, from when it sent the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 impl RpcRequest {
@@ -131,6 +134,7 @@ impl RpcRequest {
             tool,
             params,
             budget_tokens: None,
+            timeout_ms: None,
         }
     }
 }
@@ -238,19 +242,24 @@ pub struct RpcResponse {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    pub index_state: IndexState,
+    /// Absent when this reply did not look at the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_state: Option<IndexState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
     pub elapsed_ms: u64,
+    /// The part of `elapsed_ms` that a read waited for a free worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
 }
 
 impl RpcResponse {
     pub fn ok(
         request_id: impl Into<String>,
-        index_state: IndexState,
+        index_state: Option<IndexState>,
         data: Value,
         truncated: bool,
         elapsed_ms: u64,
@@ -266,13 +275,14 @@ impl RpcResponse {
             data: Some(data),
             truncated,
             elapsed_ms,
+            queue_ms: None,
         }
     }
 
     pub fn partial_facts(
         request_id: impl Into<String>,
         message: impl Into<String>,
-        index_state: IndexState,
+        index_state: Option<IndexState>,
         data: Value,
         truncated: bool,
         elapsed_ms: u64,
@@ -288,6 +298,7 @@ impl RpcResponse {
             data: Some(data),
             truncated,
             elapsed_ms,
+            queue_ms: None,
         }
     }
 
@@ -295,7 +306,7 @@ impl RpcResponse {
         request_id: impl Into<String>,
         code: impl Into<String>,
         message: impl Into<String>,
-        index_state: IndexState,
+        index_state: Option<IndexState>,
         elapsed_ms: u64,
     ) -> Self {
         Self {
@@ -309,6 +320,7 @@ impl RpcResponse {
             data: None,
             truncated: false,
             elapsed_ms,
+            queue_ms: None,
         }
     }
 
@@ -316,7 +328,7 @@ impl RpcResponse {
         request_id: impl Into<String>,
         code: impl Into<String>,
         message: impl Into<String>,
-        index_state: IndexState,
+        index_state: Option<IndexState>,
         elapsed_ms: u64,
     ) -> Self {
         Self {
@@ -330,6 +342,7 @@ impl RpcResponse {
             data: None,
             truncated: false,
             elapsed_ms,
+            queue_ms: None,
         }
     }
 }
@@ -350,6 +363,13 @@ pub struct HealthData {
     pub gpu_configured: bool,
     pub gpu_slots_total: usize,
     pub gpu_slots_in_use: usize,
+    /// Workers that serve reads, how many are busy, and how many reads wait for one.
+    #[serde(default)]
+    pub read_workers: usize,
+    #[serde(default)]
+    pub read_workers_busy: usize,
+    #[serde(default)]
+    pub read_queue: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

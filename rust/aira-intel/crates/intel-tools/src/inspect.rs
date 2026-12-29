@@ -6,25 +6,30 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use intel_proto::{
-    edge_kind, estimate_tokens, redact_as, CallerGroups, CommitRecord, EdgeConfidence, EdgeRecord,
-    EdgesPluginInput, InspectBatchItem, InspectOperation, InspectParams, InspectResult,
-    IntelConfig, PluginMode, SourceSlice, SymbolKind, SymbolRecord, TestCoverageItem,
-    TestCoverageKind, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS,
-    MAX_INSPECT_BATCH,
+    edge_kind, json_tokens, redact_as, CallerGroups, EdgeConfidence, EdgeRecord, EdgesPluginInput,
+    InspectBatchItem, InspectOperation, InspectParams, InspectResult, IntelConfig, PluginMode,
+    SymbolKind, SymbolRecord, TestCoverageItem, TestCoverageKind, TextKind, TokenBudget,
+    DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::plugin_runner::PluginRunner;
 use crate::util::{
-    classify_test_kind, compact_one_line_preview, extract_citation_id_sets, git_recent_commits,
-    is_denied_secret_path_in_worktree, is_test_path, load_aira_config, normalize_rel_path,
-    package_group_key, read_redacted_slice, require_complete_index, resolve_worktree_path,
+    classify_test_kind, compact_one_line_preview, extract_citation_id_sets, fit_slice,
+    git_recent_commits, is_denied_secret_path_in_worktree, is_test_path, load_aira_config,
+    normalize_rel_path, package_group_key, read_redacted_slice, require_complete_index,
+    resolve_worktree_path,
 };
 use crate::{ToolError, ToolOutcome};
 
 const MAX_TEST_CLOSURE_HOPS: u8 = 3;
+/// Bounds the closure of a helper that a whole test suite uses.
+const MAX_TEST_CLOSURE_ITEMS: usize = 500;
 const MAX_RECENT_COMMITS: usize = 3;
-const DEFAULT_BATCH_BUDGET_TOKENS: u32 = 900;
+/// The overhead of one item of a batch, whose envelope is charged once.
+const BATCH_ITEM_OVERHEAD_TOKENS: u32 = 25;
+/// The field names of the lists in an [`InspectResult`].
+const RESULT_FIELDS_TOKENS: u32 = 50;
 const MAX_OUTLINE_SIGNATURE_CHARS: usize = 160;
 const MAX_GO_TEST_PACKAGES: usize = 6;
 
@@ -87,9 +92,9 @@ pub fn handle_inspect_with_runner(
 
         let total_budget = params
             .budget_tokens
-            .unwrap_or(DEFAULT_BATCH_BUDGET_TOKENS)
+            .unwrap_or(DEFAULT_BUDGET_TOKENS)
             .min(MAX_BUDGET_TOKENS);
-        let mut remaining_budget = total_budget;
+        let mut remaining_budget = total_budget.saturating_sub(REPLY_OVERHEAD_TOKENS);
         let mut batch = Vec::with_capacity(combined.len());
         let mut any_truncated = false;
 
@@ -121,15 +126,18 @@ pub fn handle_inspect_with_runner(
                 Err(
                     e @ (ToolError::NotFound(_)
                     | ToolError::InvalidArgument(_)
-                    | ToolError::Store(StoreError::NotFound(_))),
+                    | ToolError::Store(StoreError::NotFound(_) | StoreError::DeadlineExceeded)),
                 ) => {
-                    batch.push(InspectBatchItem {
+                    any_truncated |= matches!(e, ToolError::Store(StoreError::DeadlineExceeded));
+                    let item = InspectBatchItem {
                         target: raw_target.clone(),
                         ok: false,
                         code: Some(e.aira_code().to_string()),
                         message: Some(e.to_string()),
                         result: None,
-                    });
+                    };
+                    remaining_budget = remaining_budget.saturating_sub(json_tokens(&item));
+                    batch.push(item);
                 }
                 Err(e) => return Err(e),
             }
@@ -200,11 +208,7 @@ fn inspect_single_target(
     } = resolve_target(store, scope, worktree_dir, raw_target)?;
 
     let mut warnings: Vec<String> = Vec::new();
-    let mut budget = TokenBudget::new(budget_limit);
-    let mut truncated = false;
-
-    // Reserve minimal overhead for envelope metadata.
-    let _ = budget.try_consume(16);
+    let mut gaps = Gaps::default();
 
     // 3. Determine selected symbols based on operation.
     let selected_symbols: Vec<SymbolRecord> = match params.operation {
@@ -267,116 +271,80 @@ fn inspect_single_target(
         .include_slices
         .unwrap_or(matches!(params.operation, InspectOperation::Symbol));
 
-    // 4. For Outline operation, return compact symbol outline (+ optional slices) immediately.
-    if matches!(params.operation, InspectOperation::Outline) {
-        if is_batch {
-            let _ = budget.try_consume(24);
-        }
-        let mut out_symbols = Vec::new();
-        let mut slice_symbols = Vec::new();
+    let mut result = InspectResult {
+        target: if is_batch && matches!(params.operation, InspectOperation::Outline) {
+            String::new()
+        } else {
+            raw_target.to_string()
+        },
+        operation: params.operation,
+        resolved_path: resolved_path.clone(),
+        warnings: Vec::new(),
+        slices: Vec::new(),
+        symbols: Vec::new(),
+        callers: CallerGroups::default(),
+        callees: Vec::new(),
+        tests: Vec::new(),
+        covers_ids: Vec::new(),
+        verifies_ids: Vec::new(),
+        test_command: None,
+        recent_commits: Vec::new(),
+        batch: Vec::new(),
+    };
+
+    // The source is what most readers came for, so it is read before the deadline can pass.
+    if include_slices {
+        let mut reading = TokenBudget::new(budget_limit);
         for sym in &selected_symbols {
-            let compacted = compact_outline_symbol(sym, resolved_path.as_deref(), is_batch);
-            let cost = estimate_outline_symbol_tokens(&compacted);
-            if budget.try_consume(cost) {
-                if include_slices {
-                    slice_symbols.push(redact_symbol_record(sym));
+            match read_redacted_slice(
+                store,
+                scope,
+                &sym.file,
+                sym.start_line,
+                sym.end_line,
+                Some(sym.qualified_name.clone()),
+            ) {
+                Ok(slice) => {
+                    reading.charge(json_tokens(&slice));
+                    result.slices.push(slice);
                 }
-                out_symbols.push(compacted);
-            } else {
-                truncated = true;
+                Err(e) => warnings.push(format!(
+                    "failed to read slice for `{}` ({}:{}-{}): {e}",
+                    sym.qualified_name, sym.file, sym.start_line, sym.end_line
+                )),
+            }
+            if reading.is_exhausted() {
                 break;
             }
         }
+    }
 
-        let mut slices = Vec::new();
-        if include_slices {
-            collect_symbol_slices(
-                store,
-                scope,
-                &slice_symbols,
-                &mut budget,
-                &mut slices,
-                &mut truncated,
-                &mut warnings,
-            );
-        }
-
-        let (covers_ids, verifies_ids) = collect_target_citations(
+    // 4. An outline is the compact symbols, their citations and optional slices.
+    if matches!(params.operation, InspectOperation::Outline) {
+        (result.covers_ids, result.verifies_ids) = collect_target_citations(
             store,
             scope,
             worktree_dir,
             resolved_path.as_deref(),
             &selected_symbols,
             intel_cfg,
-        );
-
-        if truncated {
-            warnings.push(format!(
-                "output truncated to fit budget_tokens={}; drill down with operation='symbol' + names=[...] or raise budget_tokens",
-                budget.limit()
-            ));
-        }
-
-        let out_target = if is_batch {
-            String::new()
-        } else {
-            raw_target.to_string()
-        };
-
-        return Ok((
-            InspectResult {
-                target: out_target,
-                operation: params.operation,
-                resolved_path,
-                symbols: out_symbols,
-                slices,
-                callers: CallerGroups::default(),
-                callees: Vec::new(),
-                tests: Vec::new(),
-                covers_ids,
-                verifies_ids,
-                test_command: None,
-                recent_commits: Vec::new(),
-                warnings,
-                batch: Vec::new(),
-            },
-            truncated,
-            budget.used(),
-        ));
+            &mut gaps,
+        )?;
+        result.symbols = selected_symbols
+            .iter()
+            .map(|sym| compact_outline_symbol(sym, resolved_path.as_deref(), is_batch))
+            .collect();
+        return Ok(fit_reply(result, warnings, &gaps, budget_limit, is_batch));
     }
 
-    // 5. Reserve symbol metadata first so requested symbols are never dropped when
-    //    their source body exceeds `budget_tokens`, then slice bodies for `operation: "symbol"`.
-    let mut out_symbols = Vec::new();
-    for sym in &selected_symbols {
-        let mut clean_sym = redact_symbol_record(sym);
-        clean_sym.blob_sha = None;
-        let cost = estimate_symbol_tokens(&clean_sym);
-        if budget.try_consume(cost) {
-            out_symbols.push(clean_sym);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut slices = Vec::new();
-    if include_slices && matches!(params.operation, InspectOperation::Symbol) {
-        collect_symbol_slices(
-            store,
-            scope,
-            &out_symbols,
-            &mut budget,
-            &mut slices,
-            &mut truncated,
-            &mut warnings,
-        );
-    }
-
-    // 6. Collect callers, callees, and optional `edges` plugin edges.
+    // 5. Collect callers, callees, and optional `edges` plugin edges.
     let target_keys = collect_lookup_keys(resolved_path.as_deref(), &selected_symbols);
-    let mut raw_callers = collect_edges_to(store, scope, &target_keys)?;
-    let mut raw_callees = collect_edges_from(store, scope, &target_keys)?;
+    let mut raw_callers = Vec::new();
+    let mut raw_callees = Vec::new();
+    for key in &target_keys {
+        raw_callers.extend(gaps.or_gap("callers", store.edges_to(scope, key))?);
+        raw_callees.extend(gaps.or_gap("callees", store.edges_from(scope, key))?);
+    }
 
     if let Some(ref edges_argv) = intel_cfg.plugins.edges {
         let changed = resolved_path
@@ -418,15 +386,20 @@ fn inspect_single_target(
     let (out_citation_edges, dep_callees): (Vec<_>, Vec<_>) = raw_callees
         .into_iter()
         .partition(|e| e.kind == edge_kind::COVERS || e.kind == edge_kind::VERIFIES);
+    // An import statement calls nothing.
+    result.callees = dep_callees
+        .into_iter()
+        .filter(|e| e.kind != edge_kind::IMPORTS)
+        .collect();
 
-    // 7. Split callers into `same_pkg`, `cross_tree`, `mesh_or_contract`, and `test`,
+    // 6. Split callers into `same_pkg`, `cross_tree`, `mesh_or_contract`, and `test`,
     //    populating `unresolved_name_matches`, `same_name_definitions`, and `caller_note`.
     let target_pkg_key = resolved_path
         .as_deref()
         .map(|p| package_group_key(p, &intel_cfg.unit_globs))
         .unwrap_or_default();
     let mut sym_test_cache: HashMap<String, bool> = HashMap::new();
-    let full_callers = group_callers(
+    result.callers = group_callers(
         store,
         scope,
         &dep_callers,
@@ -434,32 +407,37 @@ fn inspect_single_target(
         &target_pkg_key,
         intel_cfg,
         &mut sym_test_cache,
-    );
+        &mut gaps,
+    )?;
 
-    // 8. Transitive test + test-helper/fixture closure.
-    let full_tests = build_test_closure(
+    // 7. Transitive test + test-helper/fixture closure.
+    let (tests, closure_capped) = build_test_closure(
         store,
         scope,
-        &full_callers.test,
+        &result.callers.test,
         resolved_path.as_deref(),
         &mut sym_test_cache,
-    );
+        &mut gaps,
+    )?;
+    result.tests = tests;
+    if closure_capped {
+        warnings.push(format!(
+            "`tests` stopped at {MAX_TEST_CLOSURE_ITEMS} entries, nearest first; more exist"
+        ));
+    }
 
-    // 9. `covers:` / `verifies:` IDs from edges + live worktree content.
-    let (mut covers_set, mut verifies_set) = {
-        let (c, v) = collect_target_citations(
-            store,
-            scope,
-            worktree_dir,
-            resolved_path.as_deref(),
-            &selected_symbols,
-            intel_cfg,
-        );
-        (
-            c.into_iter().collect::<BTreeSet<_>>(),
-            v.into_iter().collect::<BTreeSet<_>>(),
-        )
-    };
+    // 8. `covers:` / `verifies:` IDs from edges + live worktree content.
+    let (covers, verifies) = collect_target_citations(
+        store,
+        scope,
+        worktree_dir,
+        resolved_path.as_deref(),
+        &selected_symbols,
+        intel_cfg,
+        &mut gaps,
+    )?;
+    let mut covers_set: BTreeSet<String> = covers.into_iter().collect();
+    let mut verifies_set: BTreeSet<String> = verifies.into_iter().collect();
     for e in citation_edges.iter().chain(out_citation_edges.iter()) {
         if e.kind == edge_kind::COVERS {
             covers_set.insert(e.dst.clone());
@@ -467,77 +445,159 @@ fn inspect_single_target(
             verifies_set.insert(e.dst.clone());
         }
     }
-    let covers_ids: Vec<String> = covers_set.into_iter().collect();
-    let verifies_ids: Vec<String> = verifies_set.into_iter().collect();
+    result.covers_ids = covers_set.into_iter().collect();
+    result.verifies_ids = verifies_set.into_iter().collect();
 
-    // 10. Suggested minimal local test command.
-    let test_command = suggest_test_command(
+    // 9. Suggested minimal local test command.
+    result.test_command = suggest_test_command(
         resolved_path.as_deref(),
         &selected_symbols,
-        &full_tests,
-        &full_callers.test,
-        full_callers.same_name_definitions,
+        &result.tests,
+        &result.callers.test,
+        result.callers.same_name_definitions,
         &mut warnings,
     );
 
-    // 11. Last 3 commits touching target.
-    let mut recent_commits =
-        store.recent_commits(scope, resolved_path.as_deref(), MAX_RECENT_COMMITS)?;
-    if recent_commits.is_empty() {
-        recent_commits = git_recent_commits(
-            worktree_dir,
-            resolved_path.as_deref(),
-            None,
-            MAX_RECENT_COMMITS,
+    // 10. The last commits that touch the target, only when asked for.
+    if params.include_commits.unwrap_or(false) {
+        result.recent_commits = gaps.or_gap(
+            "recent commits",
+            store.recent_commits(scope, resolved_path.as_deref(), MAX_RECENT_COMMITS),
+        )?;
+        if result.recent_commits.is_empty() {
+            result.recent_commits = git_recent_commits(
+                worktree_dir,
+                resolved_path.as_deref(),
+                None,
+                MAX_RECENT_COMMITS,
+            );
+        }
+        result.recent_commits.truncate(MAX_RECENT_COMMITS);
+    }
+
+    result.symbols = selected_symbols
+        .iter()
+        .map(|sym| {
+            let mut clean = redact_symbol_record(sym);
+            clean.blob_sha = None;
+            clean
+        })
+        .collect();
+    let (data, truncated, used) = fit_reply(result, warnings, &gaps, budget_limit, is_batch);
+    Ok((data, truncated || closure_capped, used))
+}
+
+/// The parts of an answer that the request deadline cut short.
+#[derive(Default)]
+struct Gaps(BTreeSet<&'static str>);
+
+impl Gaps {
+    /// Turns a passed deadline into a gap in `part`; every other error stays an error.
+    fn or_gap<T: Default>(
+        &mut self,
+        part: &'static str,
+        found: Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if matches!(found, Err(StoreError::DeadlineExceeded)) {
+            self.0.insert(part);
+            return Ok(T::default());
+        }
+        found
+    }
+}
+
+/// Fits `out` into the budget. Every part is charged what it costs on the wire, in this order:
+/// source, resolved edges, tests, citations, name-only edges, commits. covers: AIRA-429
+fn fit_reply(
+    mut out: InspectResult,
+    mut warnings: Vec<String>,
+    gaps: &Gaps,
+    budget_limit: u32,
+    is_batch: bool,
+) -> (InspectResult, bool, u32) {
+    let mut budget = TokenBudget::new(budget_limit);
+    budget.charge(if is_batch {
+        BATCH_ITEM_OVERHEAD_TOKENS
+    } else {
+        REPLY_OVERHEAD_TOKENS
+    });
+    budget.charge(RESULT_FIELDS_TOKENS);
+    for part in [
+        json_tokens(&out.target),
+        json_tokens(&out.resolved_path),
+        json_tokens(&out.test_command),
+        json_tokens(&out.callers.caller_note),
+    ] {
+        budget.charge(part);
+    }
+
+    if !gaps.0.is_empty() {
+        let parts: Vec<&str> = gaps.0.iter().copied().collect();
+        warnings.insert(
+            0,
+            format!(
+                "the request deadline passed; missing or incomplete: {}",
+                parts.join(", ")
+            ),
         );
     }
-    recent_commits.truncate(MAX_RECENT_COMMITS);
+    let mut cut = budget.fit(&mut warnings);
+    out.warnings = warnings;
 
-    // 12. Apply remaining `budget_tokens` cleanly across slices (target op), callers, callees, tests, commits.
-    if include_slices && matches!(params.operation, InspectOperation::Target) {
-        collect_symbol_slices(
-            store,
-            scope,
-            &out_symbols,
-            &mut budget,
-            &mut slices,
-            &mut truncated,
-            &mut warnings,
-        );
+    // The symbol records of a large file must leave room for what was asked about them.
+    let symbols_only = matches!(out.operation, InspectOperation::Outline) && out.slices.is_empty();
+    let share = if symbols_only { 1 } else { 2 };
+    let mut head = TokenBudget::new(budget.remaining() / share);
+    let mut later_symbols = out.symbols.split_off(head.fit_count(&out.symbols));
+    budget.charge(head.used());
+
+    for slice in std::mem::take(&mut out.slices) {
+        let (fitted, was_cut) = fit_slice(slice, &mut budget);
+        out.slices.extend(fitted);
+        if was_cut {
+            cut = true;
+            break;
+        }
     }
 
-    let callers = trim_caller_groups(full_callers, &mut budget, &mut truncated);
-    let callees = trim_edges(dep_callees, &mut budget, &mut truncated);
-    let tests = trim_tests(full_tests, &mut budget, &mut truncated);
-    let recent_commits = trim_commits(recent_commits, &mut budget, &mut truncated);
-
-    if truncated {
-        warnings.push(format!(
-            "output truncated to fit budget_tokens={}; drill down with operation='symbol' + names=[...] or increase budget_tokens",
-            budget.limit()
-        ));
+    // `Vec::partition` keeps the order, so the edges that only share a name come last.
+    let mut by_name = Vec::new();
+    for group in [
+        &mut out.callers.same_pkg,
+        &mut out.callers.cross_tree,
+        &mut out.callers.mesh_or_contract,
+        &mut out.callees,
+        &mut out.callers.test,
+    ] {
+        let (mut resolved, guessed): (Vec<_>, Vec<_>) = std::mem::take(group)
+            .into_iter()
+            .partition(|e| e.confidence != EdgeConfidence::Name);
+        cut |= budget.fit(&mut resolved);
+        *group = resolved;
+        by_name.push((group, guessed));
     }
+    cut |= budget.fit(&mut out.tests);
+    cut |= budget.fit(&mut out.covers_ids);
+    cut |= budget.fit(&mut out.verifies_ids);
+    for (group, mut guessed) in by_name {
+        cut |= budget.fit(&mut guessed);
+        group.append(&mut guessed);
+    }
+    cut |= budget.fit(&mut later_symbols);
+    out.symbols.append(&mut later_symbols);
+    cut |= budget.fit(&mut out.recent_commits);
 
-    Ok((
-        InspectResult {
-            target: raw_target.to_string(),
-            operation: params.operation,
-            resolved_path,
-            symbols: out_symbols,
-            slices,
-            callers,
-            callees,
-            tests,
-            covers_ids,
-            verifies_ids,
-            test_command,
-            recent_commits,
-            warnings,
-            batch: Vec::new(),
-        },
-        truncated,
-        budget.used(),
-    ))
+    if cut {
+        out.warnings.push(if is_batch {
+            "truncated to fit budget_tokens".to_string()
+        } else {
+            format!(
+                "output truncated to fit budget_tokens={}; ask for fewer names or raise it (maximum {MAX_BUDGET_TOKENS})",
+                budget.limit()
+            )
+        });
+    }
+    (out, cut || !gaps.0.is_empty(), budget.used())
 }
 
 struct ResolvedTarget {
@@ -745,30 +805,6 @@ fn collect_lookup_keys(resolved_path: Option<&str>, symbols: &[SymbolRecord]) ->
     keys
 }
 
-fn collect_edges_to(
-    store: &dyn IndexStore,
-    scope: &WorktreeScope,
-    keys: &BTreeSet<String>,
-) -> Result<Vec<EdgeRecord>, ToolError> {
-    let mut edges = Vec::new();
-    for k in keys {
-        edges.extend(store.edges_to(scope, k)?);
-    }
-    Ok(edges)
-}
-
-fn collect_edges_from(
-    store: &dyn IndexStore,
-    scope: &WorktreeScope,
-    keys: &BTreeSet<String>,
-) -> Result<Vec<EdgeRecord>, ToolError> {
-    let mut edges = Vec::new();
-    for k in keys {
-        edges.extend(store.edges_from(scope, k)?);
-    }
-    Ok(edges)
-}
-
 fn edge_confidence_rank(c: EdgeConfidence) -> u8 {
     match c {
         EdgeConfidence::Scip => 3,
@@ -838,27 +874,19 @@ fn is_test_caller(
     scope: &WorktreeScope,
     edge: &EdgeRecord,
     sym_test_cache: &mut HashMap<String, bool>,
-) -> bool {
+) -> Result<bool, StoreError> {
     if edge.kind == edge_kind::TESTS || is_test_path(&edge.file) {
-        return true;
+        return Ok(true);
     }
     if let Some(&cached) = sym_test_cache.get(&edge.src) {
-        return cached;
+        return Ok(cached);
     }
-    let is_test = store
-        .find_symbols(scope, &edge.src, 4)
-        .ok()
-        .map(|syms| {
-            syms.iter().any(|s| {
-                (s.id == edge.src || s.qualified_name == edge.src || s.name == edge.src)
-                    && s.is_test
-            })
-        })
-        .unwrap_or(false);
+    let is_test = store.is_test_symbol(scope, &edge.src)?;
     sym_test_cache.insert(edge.src.clone(), is_test);
-    is_test
+    Ok(is_test)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn group_callers(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
@@ -867,7 +895,8 @@ fn group_callers(
     target_pkg_key: &str,
     cfg: &IntelConfig,
     sym_test_cache: &mut HashMap<String, bool>,
-) -> CallerGroups {
+    gaps: &mut Gaps,
+) -> Result<CallerGroups, StoreError> {
     let mut groups = CallerGroups::default();
     let mut name_only_count = 0usize;
 
@@ -877,7 +906,13 @@ fn group_callers(
         }
         if is_mesh_or_contract_edge(edge) {
             groups.mesh_or_contract.push(edge.clone());
-        } else if is_test_caller(store, scope, edge, sym_test_cache) {
+            continue;
+        }
+        let is_test = is_test_caller(store, scope, edge, sym_test_cache).map(Some);
+        let Some(is_test) = gaps.or_gap("callers", is_test)? else {
+            continue;
+        };
+        if is_test {
             groups.test.push(edge.clone());
         } else {
             let caller_pkg = package_group_key(&edge.file, &cfg.unit_globs);
@@ -910,21 +945,10 @@ fn group_callers(
 
         let mut homonym_defs_total = 0usize;
         for bare in &bare_names {
-            let mut defs_for_name: HashSet<(String, u32)> = HashSet::new();
-            for sym in selected_symbols {
-                if sym.name == *bare {
-                    defs_for_name.insert((sym.file.clone(), sym.start_line));
-                }
-            }
-            if let Ok(found) = store.find_symbols(scope, bare, 64) {
-                for s in found {
-                    if s.name == *bare {
-                        defs_for_name.insert((s.file, s.start_line));
-                    }
-                }
-            }
-            let store_count = store.count_same_name_definitions(scope, bare).unwrap_or(0);
-            let count_for_name = defs_for_name.len().max(store_count);
+            let count_for_name = gaps.or_gap(
+                "same-name definitions",
+                store.count_same_name_definitions(scope, bare),
+            )?;
             if count_for_name > 1 {
                 homonym_defs_total += count_for_name;
             }
@@ -973,17 +997,19 @@ fn group_callers(
         }
     }
 
-    groups
+    Ok(groups)
 }
 
-/// Build transitive test + test-helper/fixture closure up to `MAX_TEST_CLOSURE_HOPS`.
+/// Build transitive test + test-helper/fixture closure up to `MAX_TEST_CLOSURE_HOPS`. The flag
+/// says that it stopped at `MAX_TEST_CLOSURE_ITEMS`.
 fn build_test_closure(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
     direct_test_edges: &[EdgeRecord],
     resolved_path: Option<&str>,
     sym_test_cache: &mut HashMap<String, bool>,
-) -> Vec<TestCoverageItem> {
+    gaps: &mut Gaps,
+) -> Result<(Vec<TestCoverageItem>, bool), StoreError> {
     // Map (path, symbol) -> (kind, min_distance)
     let mut discovered: BTreeMap<(String, Option<String>), (TestCoverageKind, u8)> =
         BTreeMap::new();
@@ -1017,7 +1043,7 @@ fn build_test_closure(
         }
     }
 
-    while let Some((path, sym, kind, dist)) = queue.pop_front() {
+    'walk: while let Some((path, sym, kind, dist)) = queue.pop_front() {
         if dist >= MAX_TEST_CLOSURE_HOPS {
             continue;
         }
@@ -1034,25 +1060,28 @@ fn build_test_closure(
                 if !visited_nodes.insert((format!("in:{key}"), next_dist)) {
                     continue;
                 }
-                if let Ok(incoming) = store.edges_to(scope, &key) {
-                    for e in incoming {
-                        if is_test_caller(store, scope, &e, sym_test_cache) {
-                            let caller_sym = if e.src.is_empty() || e.src == e.file {
-                                None
-                            } else {
-                                Some(e.src.clone())
-                            };
-                            let caller_kind = classify_test_kind(&e.file, caller_sym.as_deref());
-                            record_test_item(
-                                &mut discovered,
-                                &mut queue,
-                                e.file,
-                                caller_sym,
-                                caller_kind,
-                                next_dist,
-                            );
-                        }
+                for e in gaps.or_gap("tests", store.edges_to(scope, &key))? {
+                    if discovered.len() > MAX_TEST_CLOSURE_ITEMS {
+                        break 'walk;
                     }
+                    let is_test = is_test_caller(store, scope, &e, sym_test_cache);
+                    if !gaps.or_gap("tests", is_test)? {
+                        continue;
+                    }
+                    let caller_sym = if e.src.is_empty() || e.src == e.file {
+                        None
+                    } else {
+                        Some(e.src.clone())
+                    };
+                    let caller_kind = classify_test_kind(&e.file, caller_sym.as_deref());
+                    record_test_item(
+                        &mut discovered,
+                        &mut queue,
+                        e.file,
+                        caller_sym,
+                        caller_kind,
+                        next_dist,
+                    );
                 }
             }
         }
@@ -1068,32 +1097,25 @@ fn build_test_closure(
                 if !visited_nodes.insert((format!("out:{key}"), next_dist)) {
                     continue;
                 }
-                if let Ok(outgoing) = store.edges_from(scope, &key) {
-                    for e in outgoing {
-                        let dst_path = extract_file_from_symbol_or_edge(&e.dst);
-                        if let Some(dp) = dst_path {
-                            if dp != path && is_test_path(&dp) {
-                                let dst_sym = if e.dst == dp {
-                                    None
-                                } else {
-                                    Some(e.dst.clone())
-                                };
-                                let dst_kind = classify_test_kind(&dp, dst_sym.as_deref());
-                                if matches!(
-                                    dst_kind,
-                                    TestCoverageKind::Helper | TestCoverageKind::Fixture
-                                ) {
-                                    record_test_item(
-                                        &mut discovered,
-                                        &mut queue,
-                                        dp,
-                                        dst_sym,
-                                        dst_kind,
-                                        next_dist,
-                                    );
-                                }
-                            }
-                        }
+                for e in gaps.or_gap("tests", store.edges_from(scope, &key))? {
+                    if discovered.len() > MAX_TEST_CLOSURE_ITEMS {
+                        break 'walk;
+                    }
+                    let named = test_file_named_by(store, scope, &e.dst);
+                    let Some(dp) = gaps.or_gap("tests", named)?.filter(|dp| *dp != path) else {
+                        continue;
+                    };
+                    let dst_sym = (e.dst != dp).then(|| e.dst.clone());
+                    let dst_kind = classify_test_kind(&dp, dst_sym.as_deref());
+                    if dst_kind != TestCoverageKind::Test {
+                        record_test_item(
+                            &mut discovered,
+                            &mut queue,
+                            dp,
+                            dst_sym,
+                            dst_kind,
+                            next_dist,
+                        );
                     }
                 }
             }
@@ -1116,7 +1138,9 @@ fn build_test_closure(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
-    items
+    let capped = items.len() > MAX_TEST_CLOSURE_ITEMS;
+    items.truncate(MAX_TEST_CLOSURE_ITEMS);
+    Ok((items, capped))
 }
 
 fn record_test_item(
@@ -1150,62 +1174,16 @@ fn test_kind_rank(kind: TestCoverageKind) -> u8 {
     }
 }
 
-fn extract_file_from_symbol_or_edge(sym_or_path: &str) -> Option<String> {
-    if let Some((file_part, _)) = sym_or_path.split_once("::") {
-        if file_part.contains('.') || file_part.contains('/') {
-            return Some(file_part.to_string());
-        }
-    }
-    if sym_or_path.contains('.') && sym_or_path.contains('/') {
-        return Some(sym_or_path.to_string());
-    }
-    None
-}
-
-fn collect_symbol_slices(
+/// The test file in `dst`, if `dst` is `<file>` or `<file>::<symbol>` for a file of the index.
+/// The destination of an unresolved call is its expression text, which can look like a path.
+fn test_file_named_by(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
-    symbols: &[SymbolRecord],
-    budget: &mut TokenBudget,
-    slices: &mut Vec<SourceSlice>,
-    truncated: &mut bool,
-    warnings: &mut Vec<String>,
-) {
-    for sym in symbols {
-        if budget.is_exhausted() {
-            *truncated = true;
-            break;
-        }
-        match read_redacted_slice(
-            store,
-            scope,
-            &sym.file,
-            sym.start_line,
-            sym.end_line,
-            Some(sym.qualified_name.clone()),
-        ) {
-            Ok(mut slice) => {
-                let (fitted, was_cut) = budget.truncate_text(&slice.content);
-                if was_cut {
-                    *truncated = true;
-                    slice.truncated = true;
-                }
-                if !fitted.is_empty() {
-                    slice.content = fitted;
-                    slices.push(slice);
-                } else {
-                    *truncated = true;
-                    break;
-                }
-            }
-            Err(e) => {
-                warnings.push(format!(
-                    "failed to read slice for `{}` ({}:{}-{}): {e}",
-                    sym.qualified_name, sym.file, sym.start_line, sym.end_line
-                ));
-            }
-        }
-    }
+    dst: &str,
+) -> Result<Option<String>, StoreError> {
+    let file = dst.split_once("::").map_or(dst, |(file, _)| file);
+    let known = is_test_path(file) && store.is_indexed_file(scope, file)?;
+    Ok(known.then(|| file.to_string()))
 }
 
 fn collect_target_citations(
@@ -1215,7 +1193,8 @@ fn collect_target_citations(
     resolved_path: Option<&str>,
     symbols: &[SymbolRecord],
     cfg: &IntelConfig,
-) -> (Vec<String>, Vec<String>) {
+    gaps: &mut Gaps,
+) -> Result<(Vec<String>, Vec<String>), StoreError> {
     let mut covers = BTreeSet::new();
     let mut verifies = BTreeSet::new();
 
@@ -1227,31 +1206,23 @@ fn collect_target_citations(
                 verifies.extend(v);
             }
         }
-        if let Ok(edges) = store.edges_from(scope, rp) {
-            for e in edges {
-                if e.kind == edge_kind::COVERS {
-                    covers.insert(e.dst);
-                } else if e.kind == edge_kind::VERIFIES {
-                    verifies.insert(e.dst);
-                }
-            }
-        }
     }
-    for sym in symbols {
-        for key in [&sym.id, &sym.qualified_name] {
-            if let Ok(edges) = store.edges_from(scope, key) {
-                for e in edges {
-                    if e.kind == edge_kind::COVERS {
-                        covers.insert(e.dst);
-                    } else if e.kind == edge_kind::VERIFIES {
-                        verifies.insert(e.dst);
-                    }
-                }
+    let keys = resolved_path.into_iter().chain(
+        symbols
+            .iter()
+            .flat_map(|sym| [sym.id.as_str(), sym.qualified_name.as_str()]),
+    );
+    for key in keys {
+        for e in gaps.or_gap("citations", store.edges_from(scope, key))? {
+            if e.kind == edge_kind::COVERS {
+                covers.insert(e.dst);
+            } else if e.kind == edge_kind::VERIFIES {
+                verifies.insert(e.dst);
             }
         }
     }
 
-    (covers.into_iter().collect(), verifies.into_iter().collect())
+    Ok((covers.into_iter().collect(), verifies.into_iter().collect()))
 }
 
 fn format_go_pkg_spec(path: &str) -> Option<String> {
@@ -1468,106 +1439,6 @@ fn compact_outline_symbol(
         }
         if is_batch {
             out.file.clear();
-        }
-    }
-    out
-}
-
-fn estimate_outline_symbol_tokens(sym: &SymbolRecord) -> u32 {
-    // Includes serialized JSON field keys (`id`, `name`, `qualified_name`, `kind`, `language`,
-    // `file`, `start_line`, `end_line`, `is_test`) so batch `outline` honors `budget_tokens`.
-    let mut est = estimate_tokens(&sym.id)
-        + estimate_tokens(&sym.name)
-        + estimate_tokens(&sym.qualified_name)
-        + estimate_tokens(&sym.file)
-        + 28;
-    if let Some(ref sig) = sym.signature {
-        est += estimate_tokens(sig) + 4;
-    }
-    if let Some(ref parent) = sym.parent_symbol {
-        est += estimate_tokens(parent) + 4;
-    }
-    est
-}
-
-fn estimate_symbol_tokens(sym: &SymbolRecord) -> u32 {
-    let mut est = estimate_tokens(&sym.qualified_name) + 6;
-    if let Some(ref sig) = sym.signature {
-        est += estimate_tokens(sig);
-    }
-    est
-}
-
-fn estimate_edge_tokens(e: &EdgeRecord) -> u32 {
-    estimate_tokens(&e.src) + estimate_tokens(&e.dst) + estimate_tokens(&e.file) + 4
-}
-
-fn trim_edges(
-    edges: Vec<EdgeRecord>,
-    budget: &mut TokenBudget,
-    truncated: &mut bool,
-) -> Vec<EdgeRecord> {
-    let mut out = Vec::new();
-    for e in edges {
-        if budget.try_consume(estimate_edge_tokens(&e)) {
-            out.push(e);
-        } else {
-            *truncated = true;
-            break;
-        }
-    }
-    out
-}
-
-fn trim_caller_groups(
-    groups: CallerGroups,
-    budget: &mut TokenBudget,
-    truncated: &mut bool,
-) -> CallerGroups {
-    CallerGroups {
-        same_pkg: trim_edges(groups.same_pkg, budget, truncated),
-        cross_tree: trim_edges(groups.cross_tree, budget, truncated),
-        mesh_or_contract: trim_edges(groups.mesh_or_contract, budget, truncated),
-        test: trim_edges(groups.test, budget, truncated),
-        unresolved_name_matches: groups.unresolved_name_matches,
-        same_name_definitions: groups.same_name_definitions,
-        caller_note: groups.caller_note,
-    }
-}
-
-fn trim_tests(
-    items: Vec<TestCoverageItem>,
-    budget: &mut TokenBudget,
-    truncated: &mut bool,
-) -> Vec<TestCoverageItem> {
-    let mut out = Vec::new();
-    for item in items {
-        let cost = estimate_tokens(&item.path)
-            + item.symbol.as_deref().map(estimate_tokens).unwrap_or(0)
-            + 3;
-        if budget.try_consume(cost) {
-            out.push(item);
-        } else {
-            *truncated = true;
-            break;
-        }
-    }
-    out
-}
-
-fn trim_commits(
-    commits: Vec<CommitRecord>,
-    budget: &mut TokenBudget,
-    truncated: &mut bool,
-) -> Vec<CommitRecord> {
-    let mut out = Vec::new();
-    for c in commits {
-        let cost = estimate_tokens(&c.subject) + estimate_tokens(&c.author) + 6;
-        if budget.try_consume(cost) {
-            out.push(c);
-        } else {
-            *truncated = true;
-            break;
         }
     }
     out

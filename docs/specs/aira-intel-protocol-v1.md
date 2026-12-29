@@ -120,7 +120,8 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
   "worktree_dir": "/home/user/repo-wt",
   "tool": "aira_inspect",
   "params": {"target": "src/app.py", "operation": "target"},
-  "budget_tokens": 500
+  "budget_tokens": 2000,
+  "timeout_ms": 15000
 }
 ```
 
@@ -132,7 +133,8 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 | `worktree_dir` | `string` | repo tools | Canonical path of the caller's git worktree (`--show-toplevel`). May be empty for `health`/`ping`/`metrics`/`doctor`. |
 | `tool` | `string` | yes | One of: `"aira_inspect"`, `"aira_docs"`, `"aira_impact"`, `"aira_diagnose"`, `"aira_scout"`, `"health"`, `"ping"`, `"sync"`, `"index"`, `"embed"`, `"metrics"`, `"doctor"`. |
 | `params` | `object` | yes | Tool-specific payload (`{}` if no parameters). |
-| `budget_tokens` | `uint32?` | no | Optional token cap override (defaults per tool, typically `500`, max `8192`). |
+| `budget_tokens` | `uint32?` | no | Size limit of the whole reply line, counted as 4 bytes per token. Default `2000` (`aira_scout`: `600`), max `8192`. |
+| `timeout_ms` | `uint64?` | no | How long the client waits, from when it sent the request (default `15000`, at most `60000` for a read). See 3.6. |
 
 ### 3.3 Response Envelope (`RpcResponse`)
 ```json
@@ -149,7 +151,8 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
   },
   "data": {},
   "truncated": false,
-  "elapsed_ms": 14
+  "elapsed_ms": 14,
+  "queue_ms": 0
 }
 ```
 
@@ -161,16 +164,17 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 | `status` | `string` | `"ok"` \| `"partial_facts_only"` \| `"unevaluated"` \| `"error"`. |
 | `code` | `string?` | Stable AIRA code (omitted when `null`). |
 | `message` | `string?` | Human-readable explanation when degraded/unevaluated/error. |
-| `index_state` | `object` | `{base_sha: string?, overlay_files: usize, complete: bool, status: "ready"\|"building"\|"missing"\|"error", syncing?: bool, last_sync_error?: string}`. |
+| `index_state` | `object?` | Omitted when the reply did not look at the index (`ping`, `metrics`, a bad argument, a name that was not found, a timeout); `missing` means only that there is no index. `{base_sha: string?, overlay_files: usize, complete: bool, status: "ready"\|"building"\|"missing"\|"error", syncing?: bool, last_sync_error?: string}`. |
 | `data` | `any?` | Typed tool result object (omitted when `null`). |
-| `truncated` | `bool` | `true` if output was trimmed to fit `budget_tokens`. |
+| `truncated` | `bool` | `true` if anything was left out, to fit `budget_tokens`, at an internal cap, or at the deadline. |
 | `elapsed_ms` | `uint64` | Server-side wall-clock latency in milliseconds. |
+| `queue_ms` | `uint64?` | The part of `elapsed_ms` that a read waited for a free worker. |
 
 ### 3.4 Stable Error & Warning Codes (Aligned with `internal/codes/codes.go`)
 
 | Code | `status` | `ok` | Exit Bucket | Meaning |
 |---|---|---|---|---|
-| `W_INTEL_PARTIAL_FACTS` | `partial_facts_only` | `true` | `0` | GPU unavailable/saturated or verifier retries exhausted; verified deterministic facts + `gaps[]` returned. |
+| `W_INTEL_PARTIAL_FACTS` | `partial_facts_only` | `true` | `0` | GPU unavailable/saturated or verifier retries exhausted; verified deterministic facts + `gaps[]` returned. Also a read that reached its deadline. |
 | `U_INTEL_UNAVAILABLE` | `unevaluated` | `false` | `3` | `aira-intel` socket absent or connection refused. |
 | `U_INTEL_TIMEOUT` | `unevaluated` | `false` | `3` | RPC or index operation timed out before establishing an answer. |
 | `U_INTEL_INDEX_BUILDING` | `unevaluated` | `false` | `3` | Base index build in progress (`index_state.status == "building"`). |
@@ -186,12 +190,18 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 
 ### 3.5 Daemon Lifecycle & Ops Tools (`health`, `ping`, `sync`, `index`, `embed`, `metrics`, `doctor`)
 - **`ping`**: `params: {}` -> `data: {"pong": true, "protocol_version": 1, "version": "<semver>"}`.
-- **`health`**: `params: {}` -> `data: {"version": "<semver>", "pid": <u32>, "uptime_ms": <u64>, "socket_path": "<path>", "gpu_configured": <bool>, "gpu_slots_total": <usize>, "gpu_slots_in_use": <usize>}`.
+- **`health`**: `params: {}` -> `data: {"version": "<semver>", "pid": <u32>, "uptime_ms": <u64>, "socket_path": "<path>", "gpu_configured": <bool>, "gpu_slots_total": <usize>, "gpu_slots_in_use": <usize>, "read_workers": <usize>, "read_workers_busy": <usize>, "read_queue": <usize>}`. `read_queue` counts the reads that wait for a worker.
 - **`sync`**: `params: {"force": false}` -> updates base index to current HEAD (incremental by blob SHA) and returns `data: {"base_sha": "<sha>", "files_indexed": <usize>, "files_skipped": <usize>, "symbols_indexed": <usize>, "edges_indexed": <usize>}` plus updated `index_state`.
 - **`index`**: `params: {"force": false, "scip_path": "<optional path>"}` -> full rebuild or SCIP ingestion; returns same `IndexData` shape as `sync` plus `scip_edges_ingested: usize`.
 - **`embed`** *(v1.1/v1.2, repo-scoped)*: `params: {"scope": "docs"|"code"|"all", "force": false, "batch_size": <usize?>, "max_chunks": <usize?>}` (`scope` defaults to `"docs"`) -> incrementally embeds chunks into SQLite and returns `EmbedResult`: `{"scope": "docs", "model": "<name>", "chunks_embedded": <usize>, "chunks_skipped": <usize>, "chunks_deleted": <usize>, "total_embeddings": <usize>, "elapsed_ms": <u64>}`.
 - **`metrics`** *(v1.1, repo scope optional)*: `params: {"since_hours": <u64?>}` -> aggregates local RPC telemetry and returns `MetricsResult`: `{"since_hours": <u64>, "total_calls": <u64>, "by_tool": [{"tool", "calls", "ok", "partial", "unevaluated", "error", "p50_ms", "p95_ms", "mean_tokens"}], "log_path": "<path>"}`.
 - **`doctor`** *(v1.1, repo scope optional)*: `params: {}` -> inspects daemon, registered repos, indexes, and optional GPU sidecars, returning `DoctorResult`: `{"daemon_pid": <u32>, "version": "<semver>", "socket_path": "<path>", "checks": [{"name", "status", "detail"}]}`. `status` is one of `ok`, `ready`, `missing`, `not_configured`, `building`, `warning`, `error`, `unreachable`. The CLI derives the verdict: `error` and `unreachable` give `E_INTEL_DOCTOR_FAILED` (exit 1), a status it does not know gives `U_INTEL_UNEVALUATED` (exit 3), and `project:` checks (other registered projects) are shown but decide nothing.
+
+### 3.6 Deadline of a Read
+`aira_inspect`, `aira_docs`, `aira_impact` (except `diff_diagnostics`), `aira_diagnose`, `metrics` and `doctor` share a small pool of read workers. The service stops a read before the client gives up: index lookups end at `timeout_ms` minus a margin (a fifth of it, at most 3 s).
+- A read that is still queued then never starts: `unevaluated`, `U_INTEL_TIMEOUT`.
+- A read that is running stops at its next index lookup and returns what it has: `partial_facts_only`, `W_INTEL_PARTIAL_FACTS`, `truncated: true`. `message` gives the deadline, and `aira_inspect` names the incomplete parts in `warnings`.
+- A "not found" after that point is not established: `unevaluated`, `U_INTEL_TIMEOUT`.
 
 ---
 
@@ -200,7 +210,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 All five tools are exposed via `aira mcp` with `readOnlyHint: true`, `destructiveHint: false`, and accept face-level `scope_dir` (absolute path, AIRA-82).
 
 ### 4.1 `aira_inspect`
-Inspects a file or symbol: outline, exact AST symbol body slices, grouped callers/callees, covering tests/helpers, traceability IDs, local test command, and recent commits.
+Inspects a file or symbol: outline, exact AST symbol body slices, grouped callers/callees, covering tests/helpers, traceability IDs, local test command, and (on request) recent commits.
 
 - **Params (`InspectParams`):**
   - `target?: string` (relative/absolute file path or symbol name; required unless `targets` is non-empty)
@@ -208,19 +218,20 @@ Inspects a file or symbol: outline, exact AST symbol body slices, grouped caller
   - `operation: "target" | "symbol" | "outline"` (required on MCP; defaults to `"target"` on CLI/RPC if omitted)
   - `names?: string[]` (symbol names to fetch for `operation: "symbol"`)
   - `include_slices?: bool` (include source slices; default `false` for `target`/`outline`, `true` for `symbol`)
-  - `budget_tokens?: uint32` (default `500`)
+  - `include_commits?: bool` (add `recent_commits`; default `false`)
+  - `budget_tokens?: uint32` (default `2000`)
   - `scope_dir?: string` (MCP face-only)
-- **Result (`InspectResult`):**
+- **Result (`InspectResult`):** fields come in this order. The budget is spent on source, resolved calls, tests and citations, then on edges with `confidence: "name"`.
   - `target`, `operation`, `resolved_path?`
-  - `symbols: SymbolRecord[]`
-  - `slices: SourceSlice[]`
-  - `callers: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[], unresolved_name_matches?: usize, same_name_definitions?: usize, caller_note?: string}`
-  - `callees: EdgeRecord[]`
-  - `tests: {path: string, symbol?: string, kind: "test"|"fixture"|"helper", distance: u8}[]`
-  - `covers_ids: string[]`, `verifies_ids: string[]`
-  - `test_command?: string`
-  - `recent_commits: CommitRecord[]` (up to 3)
   - `warnings: string[]`
+  - `slices: SourceSlice[]` (a cut slice has `truncated: true` and the `end_line` it reaches)
+  - `symbols: SymbolRecord[]`
+  - `callers: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[], unresolved_name_matches?: usize, same_name_definitions?: usize, caller_note?: string}`
+  - `callees: EdgeRecord[]` (no import statements)
+  - `tests: {path: string, symbol?: string, kind: "test"|"fixture"|"helper", distance: u8}[]` (at most 500, nearest first)
+  - `test_command?: string`
+  - `covers_ids: string[]`, `verifies_ids: string[]`
+  - `recent_commits: CommitRecord[]` (up to 3, only with `include_commits`)
   - `batch?: InspectBatchItem[]` *(v1.1, omitted when empty)* (`{target, ok, code?, message?, result?}`)
 
 ### 4.2 `aira_docs`
@@ -232,7 +243,7 @@ Deterministic Markdown section/ToC reader, `entry-v1` ledger lookup, weighted do
   - `section?: string` (`§N.M`, `#slug`, or heading substring; used by `section`)
   - `ids?: string[]` (entry IDs, e.g. `["VR-207"]`; used by `ledger`)
   - `query?: string` (search text; used by `search`)
-  - `budget_tokens?: uint32` (default `600`)
+  - `budget_tokens?: uint32` (default `2000`)
   - `scope_dir?: string` (MCP face-only)
 - **Result (`DocsResult`):**
   - `operation`
@@ -253,7 +264,7 @@ Blast-radius preflight, merge-base differential checker findings, worktree/PR sn
   - `checkers?: string[]` (subset of keys from `intel.checkers`; defaults to all configured)
   - `path?: string` (target config/data file for `query_structured`)
   - `selector?: string` (dotted/bracket path or filter for `query_structured`)
-  - `budget_tokens?: uint32` (default `600`)
+  - `budget_tokens?: uint32` (default `2000`)
   - `scope_dir?: string` (MCP face-only)
 - **Result (`ImpactResult`):**
   - `operation`
@@ -271,7 +282,7 @@ Deterministic failure-log parser with deduplicated clusters, dual source slices 
   - `include_slices?: bool` (default `true`)
   - `exit_code?: int32` *(v1.2)* (optional observed subprocess exit code so failed jobs with unparsed logs report `unevaluated` rather than fake `ok`)
   - `terminated_by?: string` *(v1.2)* (optional confine termination reason, e.g. `"oom"` or signal name)
-  - `budget_tokens?: uint32` (default `600`)
+  - `budget_tokens?: uint32` (default `2000`)
   - `scope_dir?: string` (MCP face-only)
   - *(At least one of `log_path` or `job_name` is required.)*
 - **Result (`DiagnoseResult`):**

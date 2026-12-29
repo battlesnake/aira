@@ -432,6 +432,19 @@ func (c *Client) Call(ctx context.Context, req Request) Response {
 		req.Params = json.RawMessage(`{}`)
 	}
 
+	// fail builds a reply that the service did not send. It has no index_state: nothing looked
+	// at the index.
+	fail := func(status, code, message string) Response {
+		return Response{
+			ProtocolVersion: ProtocolVersion,
+			RequestID:       req.RequestID,
+			Status:          status,
+			Code:            code,
+			Message:         message,
+			ElapsedMS:       elapsedMS(),
+		}
+	}
+
 	callCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -449,46 +462,20 @@ func (c *Client) Call(ctx context.Context, req Request) Response {
 		if startErr := starter(callCtx, sock); startErr == nil {
 			conn, err = c.dial(callCtx, sock)
 		} else {
-			return Response{
-				ProtocolVersion: ProtocolVersion,
-				RequestID:       req.RequestID,
-				OK:              false,
-				Status:          StatusUnevaluated,
-				Code:            CodeIntelUnavailable,
-				Message:         fmt.Sprintf("aira-intel unavailable at %s (auto-start failed: %v); start it with `aira-intel serve --socket %s`", sock, startErr, sock),
-				IndexState:      &IndexState{Status: IndexStatusMissing},
-				ElapsedMS:       elapsedMS(),
-			}
+			return fail(StatusUnevaluated, CodeIntelUnavailable, fmt.Sprintf("aira-intel unavailable at %s (auto-start failed: %v); start it with `aira-intel serve --socket %s`", sock, startErr, sock))
 		}
 	}
 	if err != nil {
 		if isTimeoutErr(callCtx, err) {
-			return Response{
-				ProtocolVersion: ProtocolVersion,
-				RequestID:       req.RequestID,
-				OK:              false,
-				Status:          StatusUnevaluated,
-				Code:            CodeIntelTimeout,
-				Message:         fmt.Sprintf("aira-intel timed out connecting to %s: %v", sock, err),
-				IndexState:      &IndexState{Status: IndexStatusMissing},
-				ElapsedMS:       elapsedMS(),
-			}
+			return fail(StatusUnevaluated, CodeIntelTimeout, fmt.Sprintf("aira-intel timed out after %d ms connecting to %s: %v", elapsedMS(), sock, err))
 		}
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusUnevaluated,
-			Code:            CodeIntelUnavailable,
-			Message:         unavailableHint(sock, err),
-			IndexState:      &IndexState{Status: IndexStatusMissing},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusUnevaluated, CodeIntelUnavailable, unavailableHint(sock, err))
 	}
 	defer conn.Close()
 
 	if deadline, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
+		req.TimeoutMS = uint64(max(time.Until(deadline)/time.Millisecond, 1))
 	}
 	// Close conn early if context cancels while blocked in Read/Write.
 	done := make(chan struct{})
@@ -503,41 +490,14 @@ func (c *Client) Call(ctx context.Context, req Request) Response {
 
 	encoded, err := json.Marshal(req)
 	if err != nil {
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusError,
-			Code:            CodeIntelProtocol,
-			Message:         fmt.Sprintf("marshal intel request: %v", err),
-			IndexState:      &IndexState{Status: IndexStatusError},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusError, CodeIntelProtocol, fmt.Sprintf("marshal intel request: %v", err))
 	}
 	encoded = append(encoded, '\n')
 	if _, err := conn.Write(encoded); err != nil {
 		if isTimeoutErr(callCtx, err) {
-			return Response{
-				ProtocolVersion: ProtocolVersion,
-				RequestID:       req.RequestID,
-				OK:              false,
-				Status:          StatusUnevaluated,
-				Code:            CodeIntelTimeout,
-				Message:         fmt.Sprintf("aira-intel write timed out: %v", err),
-				IndexState:      &IndexState{Status: IndexStatusMissing},
-				ElapsedMS:       elapsedMS(),
-			}
+			return fail(StatusUnevaluated, CodeIntelTimeout, fmt.Sprintf("aira-intel write timed out after %d ms: %v", elapsedMS(), err))
 		}
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusUnevaluated,
-			Code:            CodeIntelUnavailable,
-			Message:         fmt.Sprintf("aira-intel write failed at %s: %v", sock, err),
-			IndexState:      &IndexState{Status: IndexStatusMissing},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusUnevaluated, CodeIntelUnavailable, fmt.Sprintf("aira-intel write failed at %s: %v", sock, err))
 	}
 
 	limited := io.LimitReader(conn, MaxResponseBytes+1)
@@ -545,77 +505,23 @@ func (c *Client) Call(ctx context.Context, req Request) Response {
 	line, readErr := reader.ReadBytes('\n')
 	if readErr != nil && !(errors.Is(readErr, io.EOF) && len(bytes.TrimSpace(line)) > 0) {
 		if isTimeoutErr(callCtx, readErr) {
-			return Response{
-				ProtocolVersion: ProtocolVersion,
-				RequestID:       req.RequestID,
-				OK:              false,
-				Status:          StatusUnevaluated,
-				Code:            CodeIntelTimeout,
-				Message:         fmt.Sprintf("aira-intel read timed out: %v", readErr),
-				IndexState:      &IndexState{Status: IndexStatusMissing},
-				ElapsedMS:       elapsedMS(),
-			}
+			return fail(StatusUnevaluated, CodeIntelTimeout, fmt.Sprintf("aira-intel gave no answer in %d ms: %v", elapsedMS(), readErr))
 		}
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusUnevaluated,
-			Code:            CodeIntelUnavailable,
-			Message:         fmt.Sprintf("aira-intel closed connection without a response: %v", readErr),
-			IndexState:      &IndexState{Status: IndexStatusMissing},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusUnevaluated, CodeIntelUnavailable, fmt.Sprintf("aira-intel closed connection without a response: %v", readErr))
 	}
 	if len(line) > MaxResponseBytes {
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusError,
-			Code:            CodeIntelProtocol,
-			Message:         fmt.Sprintf("aira-intel response exceeded %d-byte limit", MaxResponseBytes),
-			IndexState:      &IndexState{Status: IndexStatusError},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusError, CodeIntelProtocol, fmt.Sprintf("aira-intel response exceeded %d-byte limit", MaxResponseBytes))
 	}
 
 	var resp Response
 	if err := json.Unmarshal(bytes.TrimSpace(line), &resp); err != nil {
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusError,
-			Code:            CodeIntelProtocol,
-			Message:         fmt.Sprintf("aira-intel returned invalid JSON: %v", err),
-			IndexState:      &IndexState{Status: IndexStatusError},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusError, CodeIntelProtocol, fmt.Sprintf("aira-intel returned invalid JSON: %v", err))
 	}
 	if resp.ProtocolVersion != ProtocolVersion {
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusError,
-			Code:            CodeIntelProtocol,
-			Message:         fmt.Sprintf("aira-intel protocol version mismatch: got %d, want %d", resp.ProtocolVersion, ProtocolVersion),
-			IndexState:      &IndexState{Status: IndexStatusError},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusError, CodeIntelProtocol, fmt.Sprintf("aira-intel protocol version mismatch: got %d, want %d", resp.ProtocolVersion, ProtocolVersion))
 	}
 	if resp.RequestID != "" && resp.RequestID != req.RequestID {
-		return Response{
-			ProtocolVersion: ProtocolVersion,
-			RequestID:       req.RequestID,
-			OK:              false,
-			Status:          StatusError,
-			Code:            CodeIntelProtocol,
-			Message:         fmt.Sprintf("aira-intel request_id mismatch: got %q, want %q", resp.RequestID, req.RequestID),
-			IndexState:      &IndexState{Status: IndexStatusError},
-			ElapsedMS:       elapsedMS(),
-		}
+		return fail(StatusError, CodeIntelProtocol, fmt.Sprintf("aira-intel request_id mismatch: got %q, want %q", resp.RequestID, req.RequestID))
 	}
 	if resp.Status == "" {
 		if resp.OK {

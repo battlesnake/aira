@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use intel_proto::{
-    estimate_tokens, AiraConfigSubset, MetricsResult, MetricsToolSummary, ResponseStatus,
-    RpcRequest, RpcResponse, ToolName,
+    estimate_tokens, redact_secrets, AiraConfigSubset, MetricsResult, MetricsToolSummary,
+    ResponseStatus, RpcRequest, RpcResponse, ToolName,
 };
 use serde_json::{json, Value};
 
@@ -23,6 +23,9 @@ pub const ENV_AIRA_INTEL_METRICS_DISABLE: &str = "AIRA_INTEL_METRICS_DISABLE";
 
 /// Maximum file size (10 MiB) before `intel-metrics.jsonl` auto-rotates to `.1`.
 pub const MAX_METRICS_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Longest `target` in a metrics line.
+const MAX_LOGGED_TARGET_CHARS: usize = 200;
 
 /// Default lookback window for `ToolName::Metrics` (7 days).
 pub const DEFAULT_METRICS_SINCE_HOURS: u64 = 168;
@@ -39,6 +42,10 @@ pub struct MetricsRecord {
     pub op: Option<String>,
     pub status: String,
     pub elapsed_ms: u64,
+    /// What the call asked about: a path, a symbol or an entry ID.
+    pub target: Option<String>,
+    /// The part of `elapsed_ms` before a worker started on the call.
+    pub queue_ms: Option<u64>,
     pub overlay_files: usize,
     pub budget_tokens_used: u32,
     pub truncated: bool,
@@ -56,6 +63,14 @@ impl MetricsRecord {
         }
         obj.insert("status".to_string(), json!(self.status));
         obj.insert("elapsed_ms".to_string(), json!(self.elapsed_ms));
+        if let Some(ref target) = self.target {
+            obj.insert("target".to_string(), json!(target));
+        }
+        if let Some(queue_ms) = self.queue_ms {
+            let service_ms = self.elapsed_ms.saturating_sub(queue_ms);
+            obj.insert("queue_ms".to_string(), json!(queue_ms));
+            obj.insert("service_ms".to_string(), json!(service_ms));
+        }
         obj.insert("overlay_files".to_string(), json!(self.overlay_files));
         obj.insert(
             "budget_tokens_used".to_string(),
@@ -80,6 +95,11 @@ impl MetricsRecord {
             op: obj.get("op").and_then(Value::as_str).map(ToOwned::to_owned),
             status: obj.get("status")?.as_str()?.to_string(),
             elapsed_ms: obj.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+            target: obj
+                .get("target")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            queue_ms: obj.get("queue_ms").and_then(Value::as_u64),
             overlay_files: obj
                 .get("overlay_files")
                 .and_then(Value::as_u64)
@@ -213,7 +233,9 @@ pub fn build_metrics_record(req: &RpcRequest, resp: &RpcResponse) -> MetricsReco
         op,
         status,
         elapsed_ms: resp.elapsed_ms,
-        overlay_files: resp.index_state.overlay_files,
+        target: extract_target(req),
+        queue_ms: resp.queue_ms,
+        overlay_files: resp.index_state.as_ref().map_or(0, |s| s.overlay_files),
         budget_tokens_used,
         truncated: resp.truncated,
         gpu_used,
@@ -388,6 +410,24 @@ fn extract_op(req: &RpcRequest) -> Option<String> {
     None
 }
 
+/// The paths, symbols and IDs a call names. Questions and search text are not logged.
+fn extract_target(req: &RpcRequest) -> Option<String> {
+    const FIELDS: &[&str] = &[
+        "target", "targets", "names", "path", "section", "ids", "log_path", "job_name",
+    ];
+    let mut named = Vec::new();
+    for value in FIELDS.iter().filter_map(|f| req.params.get(*f)) {
+        match value {
+            Value::String(one) => named.push(one.as_str()),
+            Value::Array(many) => named.extend(many.iter().filter_map(Value::as_str)),
+            _ => {}
+        }
+    }
+    named.retain(|n| !n.is_empty());
+    let joined = redact_secrets(&named.join(" ")).text;
+    (!joined.is_empty()).then(|| joined.chars().take(MAX_LOGGED_TARGET_CHARS).collect())
+}
+
 fn extract_tokens_used(resp: &RpcResponse) -> u32 {
     let Some(data) = resp.data.as_ref() else {
         return 0;
@@ -516,6 +556,8 @@ mod tests {
                 op: Some("target".to_string()),
                 status: "ok".to_string(),
                 elapsed_ms: 999,
+                target: None,
+                queue_ms: None,
                 overlay_files: 0,
                 budget_tokens_used: 500,
                 truncated: false,
@@ -528,6 +570,8 @@ mod tests {
                 op: Some("target".to_string()),
                 status: "ok".to_string(),
                 elapsed_ms: 10,
+                target: None,
+                queue_ms: None,
                 overlay_files: 1,
                 budget_tokens_used: 100,
                 truncated: false,
@@ -540,6 +584,8 @@ mod tests {
                 op: Some("outline".to_string()),
                 status: "error".to_string(),
                 elapsed_ms: 40,
+                target: None,
+                queue_ms: None,
                 overlay_files: 0,
                 budget_tokens_used: 0,
                 truncated: false,
@@ -552,6 +598,8 @@ mod tests {
                 op: Some("target".to_string()),
                 status: "ok".to_string(),
                 elapsed_ms: 20,
+                target: None,
+                queue_ms: None,
                 overlay_files: 2,
                 budget_tokens_used: 200,
                 truncated: true,
@@ -564,6 +612,8 @@ mod tests {
                 op: None,
                 status: "partial_facts_only".to_string(),
                 elapsed_ms: 15,
+                target: None,
+                queue_ms: None,
                 overlay_files: 0,
                 budget_tokens_used: 300,
                 truncated: false,
@@ -576,6 +626,8 @@ mod tests {
                 op: None,
                 status: "unevaluated".to_string(),
                 elapsed_ms: 5,
+                target: None,
+                queue_ms: None,
                 overlay_files: 0,
                 budget_tokens_used: 0,
                 truncated: false,
@@ -625,6 +677,8 @@ mod tests {
             op: Some("map".to_string()),
             status: "ok".to_string(),
             elapsed_ms: 7,
+            target: None,
+            queue_ms: None,
             overlay_files: 0,
             budget_tokens_used: 120,
             truncated: false,
@@ -658,6 +712,8 @@ mod tests {
             op: None,
             status: "ok".to_string(),
             elapsed_ms: 1,
+            target: None,
+            queue_ms: None,
             overlay_files: 0,
             budget_tokens_used: 0,
             truncated: false,

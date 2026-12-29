@@ -13,10 +13,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use intel_proto::{
-    codes, edge_kind, CommitRecord, DocSection, DocsOperation, DocsParams, EdgeConfidence,
-    EdgeRecord, EdgesPluginInput, ImpactOperation, ImpactParams, ImpactPluginInput, IndexState,
-    InspectOperation, InspectParams, LedgerRecord, LogParserPluginInput, PluginMode, SourceSlice,
-    SymbolKind, SymbolRecord, TestCoverageKind, MAX_INSPECT_BATCH,
+    codes, edge_kind, json_tokens, CommitRecord, DocSection, DocsOperation, DocsParams,
+    EdgeConfidence, EdgeRecord, EdgesPluginInput, ImpactOperation, ImpactParams, ImpactPluginInput,
+    IndexState, InspectOperation, InspectParams, LedgerRecord, LogParserPluginInput, PluginMode,
+    SourceSlice, SymbolKind, SymbolRecord, TestCoverageKind, MAX_INSPECT_BATCH,
 };
 use intel_store::{IndexStore, RepoMapStats, StoreError, WorktreeScope};
 use intel_tools::{
@@ -133,9 +133,20 @@ struct MockIndexStore {
     ledger: HashMap<String, LedgerRecord>,
     commits_by_path: HashMap<String, Vec<CommitRecord>>,
     map_stats: RepoMapStats,
+    /// Lookups of edges that succeed before the request deadline passes.
+    lookups_left: Option<AtomicU64>,
 }
 
 impl MockIndexStore {
+    fn check_deadline(&self) -> Result<(), StoreError> {
+        let Some(left) = &self.lookups_left else {
+            return Ok(());
+        };
+        left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .map(|_| ())
+            .map_err(|_| StoreError::DeadlineExceeded)
+    }
+
     fn ready() -> Self {
         Self {
             state: IndexState::ready("deadbeef00000000000000000000000000000000", 0),
@@ -196,10 +207,12 @@ impl IndexStore for MockIndexStore {
     }
 
     fn edges_from(&self, _scope: &WorktreeScope, src: &str) -> Result<Vec<EdgeRecord>, StoreError> {
+        self.check_deadline()?;
         Ok(self.edges_from.get(src).cloned().unwrap_or_default())
     }
 
     fn edges_to(&self, _scope: &WorktreeScope, dst: &str) -> Result<Vec<EdgeRecord>, StoreError> {
+        self.check_deadline()?;
         Ok(self.edges_to.get(dst).cloned().unwrap_or_default())
     }
 
@@ -276,6 +289,15 @@ impl IndexStore for MockIndexStore {
 
     fn repo_map_stats(&self, _scope: &WorktreeScope) -> Result<RepoMapStats, StoreError> {
         Ok(self.map_stats.clone())
+    }
+
+    fn count_same_name_definitions(
+        &self,
+        _scope: &WorktreeScope,
+        short_name: &str,
+    ) -> Result<usize, StoreError> {
+        let all = self.symbols_by_file.values().flatten();
+        Ok(all.filter(|s| s.name == short_name).count())
     }
 }
 
@@ -521,6 +543,7 @@ fn inspect_honest_unevaluated_when_index_incomplete() {
         operation: InspectOperation::Target,
         names: None,
         include_slices: None,
+        include_commits: None,
         budget_tokens: None,
         scope_dir: None,
     };
@@ -665,6 +688,15 @@ print(json.dumps({
         meta: None,
     });
     // Test uses conftest fixture (distance 3)
+    store.add_symbol(make_sym(
+        "tests/conftest.py",
+        "auth_fixture",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
     store.add_edge(EdgeRecord {
         src: "tests/test_login.py::test_valid_login".into(),
         dst: "tests/conftest.py::auth_fixture".into(),
@@ -687,6 +719,7 @@ print(json.dumps({
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: Some(true),
             budget_tokens: Some(1500),
             scope_dir: None,
         },
@@ -741,6 +774,7 @@ print(json.dumps({
             operation: InspectOperation::Symbol,
             names: Some(vec!["verify_token".into()]),
             include_slices: None, // defaults to true for Symbol
+            include_commits: None,
             budget_tokens: Some(1000),
             scope_dir: None,
         },
@@ -764,6 +798,7 @@ print(json.dumps({
             operation: InspectOperation::Outline,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: Some(500),
             scope_dir: None,
         },
@@ -783,6 +818,7 @@ print(json.dumps({
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(true),
+            include_commits: None,
             budget_tokens: Some(35),
             scope_dir: None,
         },
@@ -1821,6 +1857,7 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(600),
             scope_dir: None,
         },
@@ -1850,6 +1887,7 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(600),
             scope_dir: None,
         },
@@ -1870,6 +1908,7 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: None,
             scope_dir: None,
         },
@@ -1910,13 +1949,15 @@ fn docs_retired_section_utf8_truncation_and_incomplete_search_unevaluated() {
             section: Some("§1.0".into()),
             ids: None,
             query: None,
-            budget_tokens: Some(12),
+            budget_tokens: Some(300),
             scope_dir: None,
         },
     )
     .expect("retired section");
     assert!(sec.truncated);
     assert!(sec.data.slices[0].truncated);
+    let content = &sec.data.slices[0].content;
+    assert!(content.starts_with("# §1.0") && json_tokens(content) <= 300);
     assert!(sec.data.sections[0].retired);
     assert!(!sec.data.retired_warnings.is_empty());
 
@@ -2101,6 +2142,7 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(900),
             scope_dir: None,
         },
@@ -2141,6 +2183,7 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: None,
             scope_dir: None,
         },
@@ -2158,6 +2201,7 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: None,
             scope_dir: None,
         },
@@ -2179,6 +2223,7 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: None,
             scope_dir: None,
         },
@@ -2197,6 +2242,7 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(true),
+            include_commits: None,
             budget_tokens: Some(40),
             scope_dir: None,
         },
@@ -2779,6 +2825,7 @@ fn v3_inspect_caller_groups_populates_unresolved_name_matches_and_note() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(1000),
             scope_dir: None,
         },
@@ -2925,6 +2972,7 @@ fn v3_security_worktree_path_guard_env_deny_and_expanded_redaction() {
                 operation: InspectOperation::Outline,
                 names: None,
                 include_slices: Some(true),
+                include_commits: None,
                 budget_tokens: None,
                 scope_dir: None,
             },
@@ -3196,6 +3244,7 @@ fn v3_review_regressions_ledger_escape_norm_path_homonyms_and_dir_targets() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(1000),
             scope_dir: None,
         },
@@ -3535,6 +3584,7 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
             operation: InspectOperation::Symbol,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(800),
             scope_dir: None,
         },
@@ -3599,6 +3649,7 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
             operation: InspectOperation::Target,
             names: None,
             include_slices: Some(false),
+            include_commits: None,
             budget_tokens: Some(1000),
             scope_dir: None,
         },
@@ -3628,6 +3679,7 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
             operation: InspectOperation::Outline,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: Some(600),
             scope_dir: None,
         },
@@ -3813,6 +3865,7 @@ fn v31_security_prod_env_denylist_and_json_signature_indexed_ledger_redaction() 
                 operation: op,
                 names: None,
                 include_slices: Some(false),
+                include_commits: None,
                 budget_tokens: Some(800),
                 scope_dir: None,
             },
@@ -3938,6 +3991,7 @@ fn v31_review_redaction_preserves_code_identifiers_signatures_and_bearer_prose()
                 operation: op,
                 names: None,
                 include_slices: Some(true),
+                include_commits: None,
                 budget_tokens: Some(800),
                 scope_dir: None,
             },
@@ -4011,6 +4065,7 @@ fn v31_review_worktree_under_secret_named_ancestor_dir_allows_safe_files() {
                 operation: InspectOperation::Target,
                 names: None,
                 include_slices: Some(true),
+                include_commits: None,
                 budget_tokens: Some(800),
                 scope_dir: None,
             },
@@ -4489,4 +4544,387 @@ fn a_toml_parse_error_names_the_line_and_does_not_quote_the_file() {
     .to_string();
     assert!(err.contains("line 3"), "{err}");
     assert!(!err.contains("made-up"), "{err}");
+}
+
+// ===========================================================================
+// AIRA-429: reads end in time, and a reply stays within its budget
+// ===========================================================================
+
+fn edge(src: &str, dst: &str, kind: &str, confidence: EdgeConfidence) -> EdgeRecord {
+    EdgeRecord {
+        src: src.into(),
+        dst: dst.into(),
+        kind: kind.into(),
+        file: src.split("::").next().unwrap().into(),
+        line: 1,
+        confidence,
+        meta: None,
+    }
+}
+
+fn inspect_symbol(target: &str, budget: u32) -> InspectParams {
+    let mut params = InspectParams {
+        target: target.into(),
+        operation: InspectOperation::Symbol,
+        ..InspectParams::default()
+    };
+    params.budget_tokens = Some(budget);
+    params
+}
+
+/// The bytes of the whole reply of the service, which is what a reader pays for.
+fn reply_bytes<T: serde::Serialize>(out: &intel_tools::ToolOutcome<T>) -> usize {
+    let mut state = out.index_state.clone();
+    state.base_sha = Some("a".repeat(40));
+    let data = serde_json::to_value(&out.data).unwrap();
+    let mut reply =
+        intel_proto::RpcResponse::ok("req-1234567-1", Some(state), data, out.truncated, 12_345);
+    reply.queue_ms = Some(12_345);
+    serde_json::to_string(&reply).unwrap().len()
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_call_expression_that_mentions_a_fixture_path_is_not_a_test_file() {
+    let wt = TempGitWorktree::new("closure-text");
+    wt.write_file("src/lib.rs", "pub fn map_it() {\n}\n");
+    wt.commit_all("base");
+    let mut store = MockIndexStore::ready();
+    let function = SymbolKind::Function;
+    store.add_symbol(make_sym(
+        "src/lib.rs",
+        "map_it",
+        function,
+        "rust",
+        1,
+        2,
+        false,
+    ));
+    store.add_symbol(make_sym(
+        "tests/map.rs",
+        "maps",
+        function,
+        "rust",
+        1,
+        9,
+        true,
+    ));
+    store.add_symbol(make_sym(
+        "tests/fixtures/make.rs",
+        "board",
+        function,
+        "rust",
+        1,
+        9,
+        false,
+    ));
+    let calls = edge_kind::CALLS;
+    let ast = EdgeConfidence::Ast;
+    store.add_edge(edge("tests/map.rs::maps", "src/lib.rs::map_it", calls, ast));
+    store.add_edge(edge(
+        "tests/map.rs::maps",
+        "tests/fixtures/make.rs::board",
+        calls,
+        ast,
+    ));
+    for text in [
+        "serde_json::from_str(include_str!(\"../tests/fixtures/x.json\")).unwrap",
+        "include_str!(\"../tests/fixtures/x.json\").parse",
+    ] {
+        store.add_edge(edge("tests/map.rs::maps", text, calls, ast));
+        // What a lookup by the trailing name `unwrap` or `parse` finds.
+        let unrelated = (0..400).map(|i| edge(&format!("tests/t{i}.rs::t"), "unwrap", calls, ast));
+        store
+            .edges_to
+            .entry(text.into())
+            .or_default()
+            .extend(unrelated);
+    }
+
+    let out = handle_inspect(
+        &store,
+        &wt.scope(),
+        &inspect_symbol("src/lib.rs::map_it", 8_000),
+    );
+    let found: Vec<String> = out
+        .unwrap()
+        .data
+        .tests
+        .into_iter()
+        .map(|t| t.path)
+        .collect();
+    assert_eq!(found, ["tests/map.rs", "tests/fixtures/make.rs"]);
+}
+
+// verifies: AIRA-429
+#[test]
+fn the_test_closure_stops_at_its_cap_and_says_so() {
+    let wt = TempGitWorktree::new("closure-cap");
+    wt.write_file("src/a.py", "def f():\n    pass\n");
+    wt.commit_all("base");
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "src/a.py",
+        "f",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+    let ast = EdgeConfidence::Ast;
+    let helper = "tests/helpers/h.py::make";
+    store.add_edge(edge(helper, "src/a.py::f", edge_kind::CALLS, ast));
+    for i in 0..2_000 {
+        store.add_edge(edge(
+            &format!("tests/test_{i}.py::t"),
+            helper,
+            edge_kind::CALLS,
+            ast,
+        ));
+    }
+    let out = handle_inspect(&store, &wt.scope(), &inspect_symbol("src/a.py::f", 8_192)).unwrap();
+    assert!(out.truncated);
+    assert_eq!(
+        out.data.tests[0].path, "tests/helpers/h.py",
+        "nearest first"
+    );
+    assert!(out.data.tests.len() <= 500);
+    let warned = |w: &String| w.contains("`tests` stopped at 500");
+    assert!(
+        out.data.warnings.iter().any(warned),
+        "{:?}",
+        out.data.warnings
+    );
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_passed_deadline_gives_the_source_and_names_what_is_missing() {
+    let wt = TempGitWorktree::new("inspect-deadline");
+    wt.write_file("src/a.py", "def f():\n    return 41\n");
+    wt.commit_all("base");
+    let mut store = MockIndexStore::ready();
+    store.add_symbol(make_sym(
+        "src/a.py",
+        "f",
+        SymbolKind::Function,
+        "python",
+        1,
+        2,
+        false,
+    ));
+    let ast = EdgeConfidence::Ast;
+    store.add_edge(edge(
+        "tests/test_a.py::t",
+        "src/a.py::f",
+        edge_kind::CALLS,
+        ast,
+    ));
+    let ask = |lookups: Option<u64>, store: &mut MockIndexStore| {
+        store.lookups_left = lookups.map(AtomicU64::new);
+        handle_inspect(store, &wt.scope(), &inspect_symbol("src/a.py::f", 2_000)).unwrap()
+    };
+    let full = ask(None, &mut store);
+    assert!(!full.truncated && full.data.warnings.is_empty());
+
+    for lookups in 0..6 {
+        let out = ask(Some(lookups), &mut store);
+        assert!(out.data.slices[0].content.contains("return 41"));
+        assert!(out.truncated, "{lookups} lookups");
+        let warning = &out.data.warnings[0];
+        assert!(warning.contains("deadline passed; missing or incomplete:"));
+        if out.data.callers.test.is_empty() {
+            assert!(warning.contains("callers"), "{lookups} lookups: {warning}");
+        }
+        assert!(
+            warning.contains("citations"),
+            "{lookups} lookups: {warning}"
+        );
+    }
+
+    // In a batch, a target that was not reached is listed as such.
+    store.lookups_left = Some(AtomicU64::new(0));
+    let mut batch = inspect_symbol("", 2_000);
+    batch.targets = vec!["src/a.py::f".into()];
+    let out = handle_inspect(&store, &wt.scope(), &batch).unwrap();
+    assert!(out.truncated && out.data.batch[0].ok);
+}
+
+/// A function of 38 lines with callers, tests, imports and commits that touch many files.
+fn busy_function(wt: &TempGitWorktree) -> MockIndexStore {
+    let body: String = (0..36)
+        .map(|i| format!("    total += weights[{i}] * \"k{i}\"\n"))
+        .collect();
+    let source = format!("def busy(weights):\n{body}    return total\n");
+    wt.write_file("src/busy.py", &source);
+    wt.commit_all("base");
+    let mut store = MockIndexStore::ready();
+    let function = SymbolKind::Function;
+    store.add_symbol(make_sym(
+        "src/busy.py",
+        "busy",
+        function,
+        "python",
+        1,
+        38,
+        false,
+    ));
+    let target = "src/busy.py::busy";
+    let calls = edge_kind::CALLS;
+    for i in 0..60 {
+        let src = format!("src/caller_{i}.py::use_{i}");
+        store.add_edge(edge(&src, target, calls, EdgeConfidence::Name));
+        let src = format!("tests/test_{i}.py::test_{i}");
+        store.add_edge(edge(&src, target, calls, EdgeConfidence::Ast));
+        let dst = format!("src/dep_{i}.py");
+        store.add_edge(edge(target, &dst, edge_kind::IMPORTS, EdgeConfidence::Ast));
+    }
+    store.add_edge(edge(target, "src/dep.py::help", calls, EdgeConfidence::Ast));
+    let commit = |i: usize| CommitRecord {
+        sha: format!("{i:040}"),
+        short_sha: format!("{i:07}"),
+        author: "A".into(),
+        timestamp: 1,
+        subject: "wide".into(),
+        files: (0..2_000)
+            .map(|f| format!("src/generated/file_{f}.py"))
+            .collect(),
+        ledger_ids: Vec::new(),
+    };
+    let commits = (0..3).map(commit).collect();
+    store.commits_by_path.insert("src/busy.py".into(), commits);
+    store
+}
+
+// verifies: AIRA-429
+#[test]
+fn the_budget_bounds_the_whole_reply_and_every_cut_is_reported() {
+    let wt = TempGitWorktree::new("inspect-budget");
+    let store = busy_function(&wt);
+    for budget in [500, 1_000, 2_000, 8_192] {
+        for operation in [
+            InspectOperation::Symbol,
+            InspectOperation::Target,
+            InspectOperation::Outline,
+        ] {
+            for commits in [None, Some(true)] {
+                let mut params = inspect_symbol("src/busy.py::busy", budget);
+                params.operation = operation;
+                params.include_slices = Some(true);
+                params.include_commits = commits;
+                let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
+                let bytes = reply_bytes(&out);
+                let case = format!("{operation:?} at {budget}, commits {commits:?}");
+                assert!(bytes <= 4 * budget as usize, "{case}: {bytes} bytes");
+                let data = &out.data;
+                let whole = operation == InspectOperation::Outline
+                    || (data.callers.cross_tree.len() + data.callers.same_pkg.len() == 60
+                        && data.callers.test.len() == 60
+                        && data.tests.len() == 60
+                        && commits.is_none());
+                let whole = whole && data.slices.len() == 1 && !data.slices[0].truncated;
+                assert_eq!(out.truncated, !whole, "{case}");
+
+                let mut batch = params.clone();
+                batch.targets = vec!["src/busy.py".into(), "src/none.py".into()];
+                let out = handle_inspect(&store, &wt.scope(), &batch).unwrap();
+                let bytes = reply_bytes(&out);
+                assert!(bytes <= 4 * budget as usize, "batch {case}: {bytes} bytes");
+            }
+        }
+    }
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_reply_is_ordered_source_then_calls_then_tests_and_imports_are_not_callees() {
+    let wt = TempGitWorktree::new("inspect-order");
+    let store = busy_function(&wt);
+    let params = inspect_symbol("src/busy.py::busy", 1_000);
+    let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
+    let slice = &out.data.slices[0];
+    assert!(!slice.truncated && slice.content.contains("weights[35]"));
+    assert_eq!(out.data.callees.len(), 1, "{:?}", out.data.callees);
+    assert!(out.data.recent_commits.is_empty(), "nobody asked for them");
+    assert!(
+        out.data.callers.same_pkg.is_empty() && out.data.callers.cross_tree.is_empty(),
+        "resolved edges come before edges that only share a name"
+    );
+    let wire = serde_json::to_value(&out.data).unwrap().to_string();
+    let at = |field: &str| wire.find(&format!("\"{field}\":")).expect(field);
+    assert!(at("slices") < at("callers"));
+    assert!(at("callers") < at("callees"));
+    assert!(at("callees") < at("test_command"));
+
+    // The default budget is enough for the function, and a cut slice says where it ends.
+    let mut params = inspect_symbol("src/busy.py::busy", 500);
+    let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
+    let slice = &out.data.slices[0];
+    assert!(slice.truncated && slice.end_line < 38);
+    assert_eq!(slice.content.lines().count() as u32, slice.end_line);
+    params.budget_tokens = None;
+    let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
+    assert!(!out.data.slices[0].truncated);
+}
+
+// verifies: AIRA-429
+#[test]
+fn docs_and_impact_replies_stay_within_the_budget_too() {
+    let wt = TempGitWorktree::new("other-budgets");
+    let long_doc: String = (0..300)
+        .map(|i| format!("## Part {i}\nSome \"quoted\" text about part {i}.\n"))
+        .collect();
+    wt.write_file("docs/long.md", &format!("# Long\n{long_doc}"));
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema":2,"store":{"format":"entry-v1","dir":".aira/entries","classes":[]}}"#,
+    );
+    let entry = "title: Wide\nstatus: open\n\nBody text.\n";
+    wt.write_file(".aira/entries/VR-1.md", entry);
+    let mut store = busy_function(&wt);
+    let wide = store.commits_by_path["src/busy.py"].clone();
+    store
+        .commits_by_path
+        .insert(".aira/entries/VR-1.md".into(), wide);
+    for i in 0..400 {
+        let src = format!("tests/test_more_{i}.py::test_{i}");
+        let ast = EdgeConfidence::Ast;
+        store.add_edge(edge(&src, "src/busy.py::busy", edge_kind::CALLS, ast));
+        store.add_edge(edge(&src, "VR-1", edge_kind::VERIFIES, ast));
+    }
+
+    for budget in [500, 2_000] {
+        for params in [
+            serde_json::json!({"operation": "ledger", "ids": ["VR-1"]}),
+            serde_json::json!({"operation": "toc", "path": "docs/long.md"}),
+            serde_json::json!({"operation": "section", "path": "docs/long.md", "section": "Long"}),
+        ] {
+            let mut params: DocsParams = serde_json::from_value(params).unwrap();
+            params.budget_tokens = Some(budget);
+            let out = handle_docs(&store, &wt.scope(), &params).unwrap();
+            let bytes = reply_bytes(&out);
+            assert!(out.truncated, "{:?} at {budget}", params.operation);
+            assert!(
+                bytes <= 4 * budget as usize,
+                "{:?} at {budget}: {bytes} bytes",
+                params.operation
+            );
+        }
+        let params = serde_json::json!({
+            "operation": "preflight", "targets": ["src/busy.py"], "base": "HEAD",
+            "budget_tokens": budget,
+        });
+        let params: ImpactParams = serde_json::from_value(params).unwrap();
+        let out = handle_impact(&store, &wt.scope(), &params).unwrap();
+        let bytes = reply_bytes(&out);
+        assert!(
+            bytes <= 4 * budget as usize,
+            "preflight at {budget}: {bytes}"
+        );
+        let report = out.data.preflight.unwrap();
+        assert!(out.truncated && !report.test_paths.is_empty());
+        let warned = |w: &String| w.contains("test_paths, ") && w.contains("truncated");
+        assert!(report.warnings.iter().any(warned), "{:?}", report.warnings);
+    }
 }

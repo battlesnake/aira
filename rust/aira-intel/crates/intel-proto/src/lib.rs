@@ -13,7 +13,10 @@ pub mod tools;
 pub mod vector;
 pub mod verify;
 
-pub use budget::{estimate_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS};
+pub use budget::{
+    estimate_tokens, json_tokens, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS,
+    REPLY_OVERHEAD_TOKENS,
+};
 pub use config::{
     is_loopback_http_url, AiraConfigSubset, CitationsConfig, DocWeightRule, DocsConfig,
     EntryClassConfig, EntryKeyConfig, EntryStoreConfig, GpuConfig, IntelConfig, PluginsConfig,

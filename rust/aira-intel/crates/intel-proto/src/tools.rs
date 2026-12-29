@@ -34,6 +34,9 @@ pub struct InspectParams {
     pub operation: InspectOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<Vec<String>>,
+    /// Adds the last commits that touch the target. Off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_commits: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_slices: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +100,7 @@ pub struct InspectBatchItem {
     pub result: Option<Box<InspectResult>>,
 }
 
+/// The fields are in the order in which a reader needs them, which is the order on the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectResult {
     pub target: String,
@@ -104,25 +108,25 @@ pub struct InspectResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub symbols: Vec<SymbolRecord>,
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<SourceSlice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<SymbolRecord>,
     #[serde(default)]
     pub callers: CallerGroups,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callees: Vec<EdgeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestCoverageItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verifies_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_commits: Vec<CommitRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<InspectBatchItem>,
 }

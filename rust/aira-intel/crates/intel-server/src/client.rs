@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use intel_proto::{codes, IndexState, RpcRequest, RpcResponse, MAX_FRAME_BYTES};
+use intel_proto::{codes, RpcRequest, RpcResponse, MAX_FRAME_BYTES};
 use thiserror::Error;
 
 use crate::socket::{read_ndjson_frame, FrameError};
@@ -30,13 +30,15 @@ pub enum ClientError {
 pub struct UnixRpcClient;
 
 impl UnixRpcClient {
-    /// Sends a single [`RpcRequest`] and reads one [`RpcResponse`].
+    /// Sends a single [`RpcRequest`], with `timeout` as its limit, and reads one [`RpcResponse`].
     pub fn call(
         socket_path: &Path,
         req: &RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, ClientError> {
-        let mut line = serde_json::to_string(req)?;
+        let mut req = req.clone();
+        req.timeout_ms.get_or_insert(timeout.as_millis() as u64);
+        let mut line = serde_json::to_string(&req)?;
         line.push('\n');
         let raw = Self::send_raw_line(socket_path, line.as_bytes(), timeout)?;
         let resp: RpcResponse = serde_json::from_slice(&raw)?;
@@ -60,21 +62,24 @@ impl UnixRpcClient {
                     "aira-intel daemon unreachable at {}: {e}",
                     socket_path.display()
                 ),
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             ),
             Err(ClientError::Timeout(e)) => RpcResponse::unevaluated(
                 &req.request_id,
                 codes::U_INTEL_TIMEOUT,
-                format!("aira-intel RPC timed out: {e}"),
-                IndexState::missing(),
+                format!(
+                    "aira-intel RPC timed out after {} ms: {e}",
+                    start.elapsed().as_millis()
+                ),
+                None,
                 start.elapsed().as_millis() as u64,
             ),
             Err(other) => RpcResponse::error(
                 &req.request_id,
                 codes::E_INTEL_INTERNAL,
                 other.to_string(),
-                IndexState::error(),
+                None,
                 start.elapsed().as_millis() as u64,
             ),
         }

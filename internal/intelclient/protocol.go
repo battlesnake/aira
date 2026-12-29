@@ -18,6 +18,11 @@ const (
 	// MaxInspectBatch bounds the number of targets accepted in a single
 	// batched `aira_inspect` request.
 	MaxInspectBatch = 16
+
+	// DefaultBudgetTokens and MaxBudgetTokens are the service's limits of
+	// `budget_tokens` (rust/aira-intel/crates/intel-proto/src/budget.rs).
+	DefaultBudgetTokens = 2000
+	MaxBudgetTokens     = 8192
 )
 
 // Tool names on the NDJSON-RPC v1 wire.
@@ -71,6 +76,8 @@ type Request struct {
 	Tool            string          `json:"tool"`
 	Params          json.RawMessage `json:"params"`
 	BudgetTokens    *uint32         `json:"budget_tokens,omitempty"`
+	// TimeoutMS is how long the client still waits. The service stops then.
+	TimeoutMS uint64 `json:"timeout_ms,omitempty"`
 }
 
 // IndexState reports the honesty state of the shared base index and caller
@@ -87,16 +94,19 @@ type IndexState struct {
 // Response is one NDJSON response line returned by `aira-intel` (or synthesized
 // locally with StatusUnevaluated when the daemon is unreachable).
 type Response struct {
-	ProtocolVersion int             `json:"protocol_version"`
-	RequestID       string          `json:"request_id"`
-	OK              bool            `json:"ok"`
-	Status          string          `json:"status"`
-	Code            string          `json:"code,omitempty"`
-	Message         string          `json:"message,omitempty"`
-	IndexState      *IndexState     `json:"index_state,omitempty"`
-	Data            json.RawMessage `json:"data,omitempty"`
-	Truncated       bool            `json:"truncated"`
-	ElapsedMS       uint64          `json:"elapsed_ms"`
+	ProtocolVersion int    `json:"protocol_version"`
+	RequestID       string `json:"request_id"`
+	OK              bool   `json:"ok"`
+	Status          string `json:"status"`
+	Code            string `json:"code,omitempty"`
+	Message         string `json:"message,omitempty"`
+	// IndexState is nil when the reply did not look at the index.
+	IndexState *IndexState     `json:"index_state,omitempty"`
+	Data       json.RawMessage `json:"data,omitempty"`
+	Truncated  bool            `json:"truncated"`
+	ElapsedMS  uint64          `json:"elapsed_ms"`
+	// QueueMS is the part of ElapsedMS that a read waited for a free worker.
+	QueueMS *uint64 `json:"queue_ms,omitempty"`
 }
 
 // InspectParams are the typed parameters for `aira_inspect`.
@@ -106,7 +116,9 @@ type InspectParams struct {
 	Operation     string   `json:"operation"`
 	Names         []string `json:"names,omitempty"`
 	IncludeSlices *bool    `json:"include_slices,omitempty"`
-	BudgetTokens  *uint32  `json:"budget_tokens,omitempty"`
+	// IncludeCommits adds the last commits that touch the target.
+	IncludeCommits *bool   `json:"include_commits,omitempty"`
+	BudgetTokens   *uint32 `json:"budget_tokens,omitempty"`
 }
 
 // DocsParams are the typed parameters for `aira_docs`.

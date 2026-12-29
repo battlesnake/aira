@@ -108,6 +108,7 @@ impl ToolError {
             Self::Unevaluated { code, .. } => code,
             Self::Store(StoreError::IndexNotReady(_)) => codes::U_INTEL_UNEVALUATED,
             Self::Store(StoreError::NotFound(_)) => codes::E_NOT_FOUND,
+            Self::Store(StoreError::DeadlineExceeded) => codes::U_INTEL_TIMEOUT,
             Self::Store(_) | Self::Io(_) | Self::Unimplemented(_) => codes::E_INTEL_INTERNAL,
             Self::Plugin(_) => codes::E_INTEL_PLUGIN_FAILED,
         }
@@ -118,7 +119,8 @@ impl ToolError {
     pub fn is_unevaluated(&self) -> bool {
         matches!(
             self,
-            Self::Unevaluated { .. } | Self::Store(StoreError::IndexNotReady(_))
+            Self::Unevaluated { .. }
+                | Self::Store(StoreError::IndexNotReady(_) | StoreError::DeadlineExceeded)
         )
     }
 

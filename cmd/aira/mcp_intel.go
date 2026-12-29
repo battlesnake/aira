@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,9 @@ import (
 	"aira/internal/intelclient"
 )
 
+var intelBudgetDescription = fmt.Sprintf("Size limit of the reply in tokens of 4 bytes (default %d, maximum %d); a cut reply has truncated: true",
+	intelclient.DefaultBudgetTokens, intelclient.MaxBudgetTokens)
+
 // registerIntelMCPTools adds the 5 read-only anticipatory code/repo
 // intelligence MCP tools to server. Every tool carries ReadOnlyHint: true and
 // declares the optional per-call `scope_dir` override (AIRA-82).
@@ -18,17 +22,18 @@ func registerIntelMCPTools(server *mcpServer) {
 	bindings := []mcpToolBinding{
 		makeIntelToolBinding(
 			intelclient.ToolInspect,
-			"Inspect one or up to 16 files/symbols in the caller's worktree: outline, AST symbol bodies, callers/callees split, covering tests, citations, and recent commits.",
+			"Inspect one or up to 16 files/symbols in the caller's worktree: outline, AST symbol bodies, callers/callees split, covering tests and citations.",
 			mcpInputSchema{
 				Type: "object",
 				Properties: map[string]mcpProperty{
-					"target":         {Type: "string", Description: "Relative or absolute file path, or symbol name to inspect"},
-					"targets":        {Type: "array", Items: map[string]string{"type": "string"}, Description: "Batch of up to 16 relative or absolute file paths, or symbol names to inspect in one call"},
-					"operation":      {Type: "string", Enum: []string{"target", "symbol", "outline"}, Description: "Operation: target (full anticipatory bundle), symbol (AST bodies for names), or outline (symbol/line index)"},
-					"names":          {Type: "array", Items: map[string]string{"type": "string"}, Description: "Symbol names to fetch when operation is symbol"},
-					"include_slices": {Type: "boolean", Description: "Include bounded source slices in output"},
-					"budget_tokens":  {Type: "integer", Description: "Hard output token budget cap"},
-					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
+					"target":          {Type: "string", Description: "Relative or absolute file path, or symbol name to inspect"},
+					"targets":         {Type: "array", Items: map[string]string{"type": "string"}, Description: "Batch of up to 16 relative or absolute file paths, or symbol names to inspect in one call"},
+					"operation":       {Type: "string", Enum: []string{"target", "symbol", "outline"}, Description: "Operation: target (full anticipatory bundle), symbol (AST bodies for names), or outline (symbol/line index)"},
+					"names":           {Type: "array", Items: map[string]string{"type": "string"}, Description: "Symbol names to fetch when operation is symbol"},
+					"include_slices":  {Type: "boolean", Description: "Include bounded source slices in output"},
+					"include_commits": {Type: "boolean", Description: "Add the last 3 commits that touch the target (default false)"},
+					"budget_tokens":   {Type: "integer", Description: intelBudgetDescription},
+					scopeDirArgument:  {Type: "string", Description: scopeDirDescription},
 				},
 				Required: []string{"operation"},
 			},
@@ -45,7 +50,7 @@ func registerIntelMCPTools(server *mcpServer) {
 					"section":        {Type: "string", Description: "Section selector (§N.M, #anchor, or heading match)"},
 					"ids":            {Type: "array", Items: map[string]string{"type": "string"}, Description: "Ledger entry IDs (e.g. VR-207)"},
 					"query":          {Type: "string", Description: "Search query string"},
-					"budget_tokens":  {Type: "integer", Description: "Hard output token budget cap"},
+					"budget_tokens":  {Type: "integer", Description: intelBudgetDescription},
 					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
 				},
 				Required: []string{"operation"},
@@ -64,7 +69,7 @@ func registerIntelMCPTools(server *mcpServer) {
 					"checkers":       {Type: "array", Items: map[string]string{"type": "string"}, Description: "Configured checker names for diff_diagnostics (e.g. ruff, pyright)"},
 					"path":           {Type: "string", Description: "Structured file path (TOML/JSON/JSONL) for query_structured"},
 					"selector":       {Type: "string", Description: "Key/table/filter selector for query_structured"},
-					"budget_tokens":  {Type: "integer", Description: "Hard output token budget cap"},
+					"budget_tokens":  {Type: "integer", Description: intelBudgetDescription},
 					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
 				},
 				Required: []string{"operation"},
@@ -82,7 +87,7 @@ func registerIntelMCPTools(server *mcpServer) {
 					"include_slices": {Type: "boolean", Description: "Include source slices around failing test and production callee"},
 					"exit_code":      {Type: "integer", Description: "Optional observed subprocess exit code so failed jobs with 0 matched failures report unevaluated"},
 					"terminated_by":  {Type: "string", Description: "Optional confine termination reason (e.g. oom, sigkill, timeout)"},
-					"budget_tokens":  {Type: "integer", Description: "Hard output token budget cap"},
+					"budget_tokens":  {Type: "integer", Description: intelBudgetDescription},
 					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
 				},
 			},
@@ -96,7 +101,7 @@ func registerIntelMCPTools(server *mcpServer) {
 				Properties: map[string]mcpProperty{
 					"question":       {Type: "string", Description: "Natural-language question about the codebase or architecture"},
 					"scope":          {Type: "string", Description: "Optional subtree or unit scope filter"},
-					"max_tokens":     {Type: "integer", Description: "Hard output token budget cap"},
+					"max_tokens":     {Type: "integer", Description: "Size limit of the brief in tokens (default 600)"},
 					scopeDirArgument: {Type: "string", Description: scopeDirDescription},
 				},
 				Required: []string{"question"},
@@ -243,11 +248,13 @@ func checkEnumValue(name, val string, allowed []string) error {
 }
 
 func intelMCPResponse(id any, resp intelclient.Response) mcpResponse {
-	encoded, _ := json.Marshal(resp)
+	var encoded bytes.Buffer
+	_ = writeIntelJSON(&encoded, resp, "")
+	text := bytes.TrimSpace(encoded.Bytes())
 	result := map[string]any{
 		"isError":           !resp.OK,
-		"structuredContent": json.RawMessage(encoded),
-		"content":           []map[string]string{{"type": "text", "text": string(encoded)}},
+		"structuredContent": json.RawMessage(text),
+		"content":           []map[string]string{{"type": "text", "text": string(text)}},
 	}
 	return resultResponse(id, result)
 }
@@ -312,6 +319,10 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 	if err != nil {
 		return intelclient.Response{}, err
 	}
+	includeCommits, err := decodeOptBool(values, "include_commits")
+	if err != nil {
+		return intelclient.Response{}, err
+	}
 	budget, err := decodeOptUint32(values, "budget_tokens")
 	if err != nil {
 		return intelclient.Response{}, err
@@ -325,12 +336,13 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 		return *errResp, nil
 	}
 	return newIntelClient().Inspect(ctx, scope, intelclient.InspectParams{
-		Target:        target,
-		Targets:       targets,
-		Operation:     op,
-		Names:         names,
-		IncludeSlices: includeSlices,
-		BudgetTokens:  budget,
+		Target:         target,
+		Targets:        targets,
+		Operation:      op,
+		Names:          names,
+		IncludeSlices:  includeSlices,
+		IncludeCommits: includeCommits,
+		BudgetTokens:   budget,
 	}), nil
 }
 

@@ -70,6 +70,7 @@ struct MockBackend {
     scout_delay: Duration,
     scout_degraded: bool,
     scout_active: Arc<(Mutex<usize>, Condvar)>,
+    inspects_started: Arc<AtomicUsize>,
 }
 
 impl MockBackend {
@@ -78,6 +79,7 @@ impl MockBackend {
             scout_delay: Duration::from_millis(0),
             scout_degraded: false,
             scout_active: Arc::new((Mutex::new(0), Condvar::new())),
+            inspects_started: Arc::default(),
         }
     }
 
@@ -86,6 +88,7 @@ impl MockBackend {
             scout_delay: delay,
             scout_degraded: false,
             scout_active: Arc::new((Mutex::new(0), Condvar::new())),
+            inspects_started: Arc::default(),
         }
     }
 
@@ -160,6 +163,10 @@ impl ToolBackend for MockBackend {
         params: &InspectParams,
         _budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<InspectResult>, BackendError> {
+        self.inspects_started.fetch_add(1, Ordering::SeqCst);
+        if let Some(ms) = params.target.strip_prefix("slow-") {
+            thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+        }
         if params.target == "missing.py" {
             return Err(BackendError::NotFound("missing.py".to_string()));
         }
@@ -480,6 +487,7 @@ fn tri_state_envelopes_and_exit_codes() {
             operation: InspectOperation::Target,
             names: None,
             include_slices: None,
+            include_commits: None,
             budget_tokens: None,
             scope_dir: None,
         })
@@ -1130,12 +1138,13 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
 
     assert!(insp.ok && docs.ok && impact.ok && scoped_health.ok);
     assert!(
-        insp.index_state.syncing,
+        insp.index_state.is_some_and(|s| s.syncing),
         "inspect must observe syncing=true while sync is running"
     );
-    assert_eq!(scoped_health.index_state.status, IndexStatus::Ready);
+    let health_index = scoped_health.index_state.expect("index state");
+    assert_eq!(health_index.status, IndexStatus::Ready);
     assert!(
-        scoped_health.index_state.syncing,
+        health_index.syncing,
         "scoped health (`aira intel status`) must report real index_state + syncing=true"
     );
     let health_data: HealthData = serde_json::from_value(scoped_health.data.unwrap()).unwrap();
@@ -1152,5 +1161,137 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
     for h in slow_handles {
         assert!(h.join().unwrap().ok);
     }
+    handle.shutdown().unwrap();
+}
+
+fn inspect_request(id: &str, target: &str) -> RpcRequest {
+    RpcRequest::new(
+        id,
+        "/repo/.git",
+        "/repo",
+        ToolName::AiraInspect,
+        serde_json::json!({"target": target, "operation": "target"}),
+    )
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_read_whose_client_stopped_waiting_never_starts() {
+    let dir = TestSocketDir::new("read-deadline");
+    let sock = dir.socket_path();
+    let backend = MockBackend::fast();
+    let started = Arc::clone(&backend.inspects_started);
+    let mut cfg = ServerConfig::new(&sock);
+    cfg.fast_workers = 2;
+    cfg.metrics_path = Some(dir.root().join("metrics.jsonl"));
+    let server = Arc::new(IntelServer::new(cfg, Arc::new(backend)));
+    let handle = server.spawn().unwrap();
+
+    let busy: Vec<_> = (0..2)
+        .map(|i| {
+            let sock = sock.clone();
+            thread::spawn(move || {
+                let req = inspect_request(&format!("busy-{i}"), "slow-1500");
+                UnixRpcClient::call(&sock, &req, Duration::from_secs(10)).unwrap()
+            })
+        })
+        .collect();
+    while started.load(Ordering::SeqCst) < 2 {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let waiting = {
+        let sock = sock.clone();
+        thread::spawn(move || {
+            let begun = Instant::now();
+            let req = inspect_request("late", "src/late.py");
+            let resp = UnixRpcClient::call(&sock, &req, Duration::from_millis(600)).unwrap();
+            (resp, begun.elapsed())
+        })
+    };
+    thread::sleep(Duration::from_millis(200));
+    let health = RpcRequest::new("h", "", "", ToolName::Health, serde_json::json!({}));
+    let health = UnixRpcClient::call(&sock, &health, Duration::from_secs(2)).unwrap();
+    assert!(health.index_state.is_none(), "no repository was named");
+    let health: HealthData = serde_json::from_value(health.data.unwrap()).unwrap();
+    assert_eq!(
+        (
+            health.read_workers,
+            health.read_workers_busy,
+            health.read_queue
+        ),
+        (2, 2, 1)
+    );
+
+    let (late, took) = waiting.join().unwrap();
+    assert!(took < Duration::from_millis(600), "answered in {took:?}");
+    assert_eq!(late.status, ResponseStatus::Unevaluated);
+    assert_eq!(late.code.as_deref(), Some(codes::U_INTEL_TIMEOUT));
+    assert!(late.message.unwrap().contains("was not started"));
+    assert!(late.index_state.is_none());
+
+    for reply in busy {
+        assert!(reply.join().unwrap().ok);
+    }
+    // The workers are free again, and the late read was dropped from the queue.
+    let next = inspect_request("next", "src/next.py");
+    assert!(
+        UnixRpcClient::call(&sock, &next, Duration::from_secs(5))
+            .unwrap()
+            .ok
+    );
+    assert_eq!(started.load(Ordering::SeqCst), 3);
+
+    let log = fs::read_to_string(dir.root().join("metrics.jsonl")).unwrap();
+    let line = |target: &str| -> serde_json::Value {
+        let quoted = format!("\"{target}\"");
+        let found = log.lines().find(|l| l.contains(&quoted));
+        serde_json::from_str(found.expect(target)).unwrap()
+    };
+    let late = line("src/late.py");
+    assert_eq!(late["queue_ms"], late["elapsed_ms"]);
+    assert_eq!(late["service_ms"], 0);
+    let ran = line("slow-1500");
+    assert!(ran["service_ms"].as_u64().unwrap() >= 1500, "{ran}");
+    handle.shutdown().unwrap();
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_reply_that_did_not_look_at_the_index_reports_no_index_state() {
+    let dir = TestSocketDir::new("index-state");
+    let sock = dir.socket_path();
+    let server = Arc::new(IntelServer::new(
+        ServerConfig::new(&sock),
+        Arc::new(MockBackend::fast()),
+    ));
+    let handle = server.spawn().unwrap();
+    let mut over_budget = inspect_request("budget", "src/app.py");
+    over_budget.budget_tokens = Some(12_000);
+    let bad_params = RpcRequest::new(
+        "params",
+        "/repo/.git",
+        "/repo",
+        ToolName::AiraDocs,
+        serde_json::json!({"operation": "nonsense"}),
+    );
+    let bare = |tool| RpcRequest::new("bare", "", "", tool, serde_json::json!({}));
+    for req in [
+        inspect_request("missing", "missing.py"),
+        over_budget,
+        bad_params,
+        bare(ToolName::Ping),
+        bare(ToolName::Metrics),
+        bare(ToolName::Health),
+        bare(ToolName::AiraDocs),
+    ] {
+        let raw = serde_json::to_string(&req).unwrap() + "\n";
+        let raw = UnixRpcClient::send_raw_line(&sock, raw.as_bytes(), Duration::from_secs(5));
+        let raw = String::from_utf8(raw.unwrap()).unwrap();
+        assert!(!raw.contains("index_state"), "{raw}");
+    }
+    let found = inspect_request("found", "src/app.py");
+    let found = UnixRpcClient::call(&sock, &found, Duration::from_secs(5)).unwrap();
+    assert!(found.index_state.unwrap().complete);
     handle.shutdown().unwrap();
 }

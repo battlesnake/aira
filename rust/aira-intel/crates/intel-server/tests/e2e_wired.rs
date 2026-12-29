@@ -278,8 +278,9 @@ timeout_s = 60
     .expect("rpc sync");
     assert!(sync_resp.ok, "sync failed: {sync_resp:?}");
     assert_eq!(sync_resp.status, ResponseStatus::Ok);
-    assert_eq!(sync_resp.index_state.status, IndexStatus::Ready);
-    assert!(sync_resp.index_state.complete);
+    let synced = sync_resp.index_state.expect("index state");
+    assert_eq!(synced.status, IndexStatus::Ready);
+    assert!(synced.complete);
     let sync_data: SyncData =
         serde_json::from_value(sync_resp.data.clone().unwrap()).expect("parse SyncData");
     assert!(sync_data.files_indexed >= 4, "sync_data={sync_data:?}");
@@ -384,7 +385,10 @@ timeout_s = 60
     .expect("rpc inspect wt");
     assert!(wt_inspect.ok, "wt inspect failed: {wt_inspect:?}");
     assert!(
-        wt_inspect.index_state.overlay_files >= 1,
+        wt_inspect
+            .index_state
+            .as_ref()
+            .is_some_and(|s| s.overlay_files >= 1),
         "linked worktree must show live overlay_files >= 1: {:?}",
         wt_inspect.index_state
     );

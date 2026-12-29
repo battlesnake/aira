@@ -214,20 +214,23 @@ fn rpc_envelopes_and_tristate_honesty() {
 
     let ok_resp = RpcResponse::ok(
         "req-1",
-        IndexState::ready("1dfd9df0", 3),
+        Some(IndexState::ready("1dfd9df0", 3)),
         json!({"target": "src/app.py"}),
         false,
         7,
     );
     assert!(ok_resp.ok);
     assert_eq!(ok_resp.status, ResponseStatus::Ok);
-    assert_eq!(ok_resp.index_state.status, IndexStatus::Ready);
-    assert!(ok_resp.index_state.complete);
+    assert_eq!(
+        ok_resp.index_state.as_ref().unwrap().status,
+        IndexStatus::Ready
+    );
+    assert!(ok_resp.index_state.as_ref().unwrap().complete);
 
     let partial = RpcResponse::partial_facts(
         "req-2",
         "GPU sidecar unavailable",
-        IndexState::ready("1dfd9df0", 0),
+        Some(IndexState::ready("1dfd9df0", 0)),
         json!({"gaps": ["gpu offline"]}),
         false,
         12,
@@ -240,18 +243,18 @@ fn rpc_envelopes_and_tristate_honesty() {
         "req-3",
         codes::U_INTEL_INDEX_BUILDING,
         "base index still building",
-        IndexState::building(Some("1dfd9df0".into())),
+        Some(IndexState::building(Some("1dfd9df0".into()))),
         2,
     );
     assert!(!uneval.ok);
     assert_eq!(uneval.status, ResponseStatus::Unevaluated);
-    assert!(!uneval.index_state.complete);
+    assert!(!uneval.index_state.as_ref().unwrap().complete);
 
     let err_resp = RpcResponse::error(
         "req-4",
         codes::E_INTEL_PROTOCOL,
         "unsupported protocol_version",
-        IndexState::missing(),
+        None,
         1,
     );
     assert!(!err_resp.ok);
@@ -275,6 +278,9 @@ fn rpc_envelopes_and_tristate_honesty() {
         gpu_configured: false,
         gpu_slots_total: 0,
         gpu_slots_in_use: 0,
+        read_workers: 4,
+        read_workers_busy: 4,
+        read_queue: 7,
     };
     assert_eq!(
         serde_json::from_str::<PingData>(&serde_json::to_string(&ping).unwrap()).unwrap(),
@@ -600,7 +606,7 @@ fn token_budget_tracks_and_truncates_utf8_safely() {
     assert_eq!(budget.limit(), DEFAULT_BUDGET_TOKENS);
     assert!(budget.try_consume(100));
     assert_eq!(budget.used(), 100);
-    assert_eq!(budget.remaining(), 400);
+    assert_eq!(budget.remaining(), DEFAULT_BUDGET_TOKENS - 100);
 
     // Clamps to MAX_BUDGET_TOKENS
     let huge = TokenBudget::new(999_999);
