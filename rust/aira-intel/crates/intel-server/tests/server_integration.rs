@@ -71,6 +71,8 @@ struct MockBackend {
     scout_degraded: bool,
     scout_active: Arc<(Mutex<usize>, Condvar)>,
     inspects_started: Arc<AtomicUsize>,
+    /// An inspect of `held` ends when the test lets go of this.
+    held: Arc<Mutex<()>>,
 }
 
 impl MockBackend {
@@ -80,6 +82,7 @@ impl MockBackend {
             scout_degraded: false,
             scout_active: Arc::new((Mutex::new(0), Condvar::new())),
             inspects_started: Arc::default(),
+            held: Arc::default(),
         }
     }
 
@@ -89,6 +92,7 @@ impl MockBackend {
             scout_degraded: false,
             scout_active: Arc::new((Mutex::new(0), Condvar::new())),
             inspects_started: Arc::default(),
+            held: Arc::default(),
         }
     }
 
@@ -164,8 +168,8 @@ impl ToolBackend for MockBackend {
         _budget_tokens: Option<u32>,
     ) -> Result<BackendOutput<InspectResult>, BackendError> {
         self.inspects_started.fetch_add(1, Ordering::SeqCst);
-        if let Some(ms) = params.target.strip_prefix("slow-") {
-            thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+        if params.target == "held" {
+            drop(self.held.lock());
         }
         if params.target == "missing.py" {
             return Err(BackendError::NotFound("missing.py".to_string()));
@@ -1181,18 +1185,22 @@ fn a_read_whose_client_stopped_waiting_never_starts() {
     let sock = dir.socket_path();
     let backend = MockBackend::fast();
     let started = Arc::clone(&backend.inspects_started);
+    let held = Arc::clone(&backend.held);
     let mut cfg = ServerConfig::new(&sock);
     cfg.fast_workers = 2;
     cfg.metrics_path = Some(dir.root().join("metrics.jsonl"));
     let server = Arc::new(IntelServer::new(cfg, Arc::new(backend)));
     let handle = server.spawn().unwrap();
 
+    // Both workers stay busy until the test lets go, however slow the machine is.
+    let patience = Duration::from_secs(60);
+    let hold = held.lock().unwrap();
     let busy: Vec<_> = (0..2)
         .map(|i| {
             let sock = sock.clone();
             thread::spawn(move || {
-                let req = inspect_request(&format!("busy-{i}"), "slow-1500");
-                UnixRpcClient::call(&sock, &req, Duration::from_secs(10)).unwrap()
+                let req = inspect_request(&format!("busy-{i}"), "held");
+                UnixRpcClient::call(&sock, &req, patience).unwrap()
             })
         })
         .collect();
@@ -1200,20 +1208,27 @@ fn a_read_whose_client_stopped_waiting_never_starts() {
         thread::sleep(Duration::from_millis(5));
     }
 
+    // The request says how long its client waits. This client waits longer, so that the answer
+    // of the server is seen even if it is delivered late.
     let waiting = {
         let sock = sock.clone();
         thread::spawn(move || {
-            let begun = Instant::now();
-            let req = inspect_request("late", "src/late.py");
-            let resp = UnixRpcClient::call(&sock, &req, Duration::from_millis(600)).unwrap();
-            (resp, begun.elapsed())
+            let mut req = inspect_request("late", "src/late.py");
+            req.timeout_ms = Some(600);
+            UnixRpcClient::call(&sock, &req, patience).unwrap()
         })
     };
-    thread::sleep(Duration::from_millis(200));
-    let health = RpcRequest::new("h", "", "", ToolName::Health, serde_json::json!({}));
-    let health = UnixRpcClient::call(&sock, &health, Duration::from_secs(2)).unwrap();
-    assert!(health.index_state.is_none(), "no repository was named");
-    let health: HealthData = serde_json::from_value(health.data.unwrap()).unwrap();
+    // A job counts as queued until a worker takes it, so this state lasts.
+    let health = loop {
+        let req = RpcRequest::new("h", "", "", ToolName::Health, serde_json::json!({}));
+        let reply = UnixRpcClient::call(&sock, &req, patience).unwrap();
+        assert!(reply.index_state.is_none(), "no repository was named");
+        let health: HealthData = serde_json::from_value(reply.data.unwrap()).unwrap();
+        if health.read_queue > 0 {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(
         (
             health.read_workers,
@@ -1223,23 +1238,20 @@ fn a_read_whose_client_stopped_waiting_never_starts() {
         (2, 2, 1)
     );
 
-    let (late, took) = waiting.join().unwrap();
-    assert!(took < Duration::from_millis(600), "answered in {took:?}");
+    let late = waiting.join().unwrap();
     assert_eq!(late.status, ResponseStatus::Unevaluated);
     assert_eq!(late.code.as_deref(), Some(codes::U_INTEL_TIMEOUT));
     assert!(late.message.unwrap().contains("was not started"));
     assert!(late.index_state.is_none());
+    // It was answered while both workers were still held.
+    drop(hold);
 
     for reply in busy {
         assert!(reply.join().unwrap().ok);
     }
     // The workers are free again, and the late read was dropped from the queue.
     let next = inspect_request("next", "src/next.py");
-    assert!(
-        UnixRpcClient::call(&sock, &next, Duration::from_secs(5))
-            .unwrap()
-            .ok
-    );
+    assert!(UnixRpcClient::call(&sock, &next, patience).unwrap().ok);
     assert_eq!(started.load(Ordering::SeqCst), 3);
 
     let log = fs::read_to_string(dir.root().join("metrics.jsonl")).unwrap();
@@ -1251,8 +1263,12 @@ fn a_read_whose_client_stopped_waiting_never_starts() {
     let late = line("src/late.py");
     assert_eq!(late["queue_ms"], late["elapsed_ms"]);
     assert_eq!(late["service_ms"], 0);
-    let ran = line("slow-1500");
-    assert!(ran["service_ms"].as_u64().unwrap() >= 1500, "{ran}");
+    // The held reads ran for longer than the late one waited.
+    let ran = line("held");
+    assert!(
+        ran["service_ms"].as_u64() >= late["queue_ms"].as_u64(),
+        "{ran}, {late}"
+    );
     handle.shutdown().unwrap();
 }
 

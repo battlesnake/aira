@@ -210,6 +210,7 @@ fn inspect_single_target(
 
     let mut warnings: Vec<String> = Vec::new();
     let mut gaps = Gaps::default();
+    let mut capped = false;
 
     // 3. Determine selected symbols based on operation.
     let selected_symbols: Vec<SymbolRecord> = match params.operation {
@@ -237,10 +238,17 @@ fn inspect_single_target(
                         if !found_any {
                             // The name can belong to a symbol of another file.
                             let elsewhere = store.symbols_named(scope, w)?;
+                            found_any = !elsewhere.is_empty();
+                            if elsewhere.len() > MAX_SAME_NAME_SYMBOLS {
+                                capped = true;
+                                warnings.push(format!(
+                                    "`{w}` has {} definitions in other files; the first {MAX_SAME_NAME_SYMBOLS} are listed",
+                                    elsewhere.len()
+                                ));
+                            }
                             for sym in elsewhere.into_iter().take(MAX_SAME_NAME_SYMBOLS) {
                                 if seen_ids.insert(sym.id.clone()) {
                                     matched.push(sym);
-                                    found_any = true;
                                 }
                             }
                         }
@@ -420,6 +428,7 @@ fn inspect_single_target(
     )?;
     result.tests = tests;
     if closure_capped {
+        capped = true;
         warnings.push(format!(
             "`tests` stopped at {MAX_TEST_CLOSURE_ITEMS} entries, nearest first; more exist"
         ));
@@ -483,7 +492,7 @@ fn inspect_single_target(
         })
         .collect();
     let (data, truncated, used) = fit_reply(result, warnings, &gaps, budget_limit, is_batch);
-    Ok((data, truncated || closure_capped, used))
+    Ok((data, truncated || capped, used))
 }
 
 /// The parts of an answer that the request deadline cut short.
@@ -530,18 +539,18 @@ fn fit_reply(
         budget.charge(part);
     }
 
+    // What is missing is always said, whatever the budget.
     if !gaps.0.is_empty() {
         let parts: Vec<&str> = gaps.0.iter().copied().collect();
-        warnings.insert(
-            0,
-            format!(
-                "the request deadline passed; missing or incomplete: {}",
-                parts.join(", ")
-            ),
+        let missing = format!(
+            "the request deadline passed; missing or incomplete: {}",
+            parts.join(", ")
         );
+        budget.charge(json_tokens(&missing));
+        out.warnings.push(missing);
     }
     let mut cut = budget.fit(&mut warnings);
-    out.warnings = warnings;
+    out.warnings.append(&mut warnings);
 
     // The symbol records of a large file must leave room for what was asked about them.
     let symbols_only = matches!(out.operation, InspectOperation::Outline) && out.slices.is_empty();
@@ -1043,7 +1052,11 @@ fn build_test_closure(
         }
     }
 
-    'walk: while let Some((path, sym, kind, dist)) = queue.pop_front() {
+    // The walk goes outwards, so what it does not reach is farther than what it found.
+    while let Some((path, sym, kind, dist)) = queue.pop_front() {
+        if discovered.len() > MAX_TEST_CLOSURE_ITEMS {
+            break;
+        }
         if dist >= MAX_TEST_CLOSURE_HOPS {
             continue;
         }
@@ -1061,9 +1074,6 @@ fn build_test_closure(
                     continue;
                 }
                 for e in gaps.or_gap("tests", store.edges_to(scope, &key))? {
-                    if discovered.len() > MAX_TEST_CLOSURE_ITEMS {
-                        break 'walk;
-                    }
                     let is_test = is_test_caller(store, scope, &e, sym_test_cache);
                     if !gaps.or_gap("tests", is_test)? {
                         continue;
@@ -1098,9 +1108,6 @@ fn build_test_closure(
                     continue;
                 }
                 for e in gaps.or_gap("tests", store.edges_from(scope, &key))? {
-                    if discovered.len() > MAX_TEST_CLOSURE_ITEMS {
-                        break 'walk;
-                    }
                     let named = test_file_named_by(store, scope, &e.dst);
                     let Some(dp) = gaps.or_gap("tests", named)?.filter(|dp| *dp != path) else {
                         continue;

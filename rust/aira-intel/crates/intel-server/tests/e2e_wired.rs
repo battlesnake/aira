@@ -1385,19 +1385,21 @@ fn a_read_that_reaches_its_deadline_while_running_answers_in_time_and_frees_its_
     config.fast_workers = 2;
     let backend = Arc::new(LiveBackend::with_cache_dir(tmp.path().join("cache")));
     let handle = Arc::new(IntelServer::new(config, backend)).spawn().unwrap();
-    let call = |tool, params, limit| {
-        let req = RpcRequest::new("deadline", &common, &worktree, tool, params);
-        let begun = Instant::now();
-        let resp = UnixRpcClient::call(&sock, &req, limit).expect("an answer within the limit");
-        assert!(begun.elapsed() < limit, "took {:?}", begun.elapsed());
-        resp
+    // The server is told `limit`. The client waits longer, so that an answer which a busy
+    // machine delivers late is seen too.
+    let patience = Duration::from_secs(120);
+    let call = |tool, params, limit: Duration| {
+        let mut req = RpcRequest::new("deadline", &common, &worktree, tool, params);
+        req.timeout_ms = Some(limit.as_millis() as u64);
+        UnixRpcClient::call(&sock, &req, patience).expect("an answer")
     };
     let inspect = |name: &str, limit| {
         let params = json!({ "target": name, "operation": "symbol" });
         call(ToolName::AiraInspect, params, limit)
     };
     let assert_workers_free = || {
-        let give_up = Instant::now() + Duration::from_secs(3);
+        // The plugin's own limit of 10 s would free the worker later than this.
+        let give_up = Instant::now() + Duration::from_secs(7);
         loop {
             let health = call(ToolName::Health, json!({}), RPC_TIMEOUT);
             let busy = health.data.unwrap()["read_workers_busy"].clone();

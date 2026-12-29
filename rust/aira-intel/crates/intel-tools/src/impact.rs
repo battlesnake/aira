@@ -2606,14 +2606,19 @@ mod tests {
     /// `confine --kill` is refused, as the real one is when the caller's inferred owner is
     /// not the job's, which is the case in the deployed service.
     fn fake_aira(tag: &str, body: &str) -> (BaseStagingDir, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = BaseStagingDir::create().expect("temp dir");
         let bin = dir.path.join(format!("aira-{tag}"));
         let script = format!(
             "#!/bin/sh\necho \"$@\" >> \"$0.argv\"\nif [ \"$2\" = --kill ]; then exit 4; fi\n{body}\n"
         );
-        std::fs::write(&bin, script).expect("write fake aira");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // A child writes it. A write handle in this process is inherited by whatever another
+        // test forks at that moment, and the script cannot run while one is open (ETXTBSY).
+        let wrote = std::process::Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""])
+            .arg(&bin)
+            .arg(script)
+            .status();
+        assert!(wrote.expect("spawn sh").success(), "write fake aira");
         (dir, bin)
     }
 
@@ -2652,6 +2657,9 @@ mod tests {
         );
     }
 
+    /// The request bound of a stand-in that must have set its trap before the signal comes.
+    const SIGNALLED_AFTER: Duration = Duration::from_secs(3);
+
     // verifies: AIRA-423
     #[test]
     fn checker_still_queued_at_the_request_bound_is_unevaluated() {
@@ -2661,7 +2669,7 @@ mod tests {
             "queued",
             "trap 'sleep 0.3; echo \"confine: ran=no code=U_ADMIT_CANCELLED slice=aira.slice name=x admission=cancelled\" >&2; exit 3' TERM\nwhile :; do sleep 0.02; done",
         );
-        let got = run_fake(&bin, 100, Duration::from_millis(300));
+        let got = run_fake(&bin, 100, SIGNALLED_AFTER);
         let Err(CheckerRunError::NeverRan(detail)) = got else {
             panic!("a checker that never ran must not be a failure or a timeout: {got:?}");
         };
@@ -2676,7 +2684,7 @@ mod tests {
             "running",
             "echo '[]'\ntrap 'echo \"confine: slice=aira.slice name=x terminated-by=supervisor-signal:SIGTERM\" >&2; exit 143' TERM\nwhile :; do sleep 0.02; done",
         );
-        let got = run_fake(&bin, 100, Duration::from_millis(300));
+        let got = run_fake(&bin, 100, SIGNALLED_AFTER);
         let Err(CheckerRunError::TimedOut(detail)) = got else {
             panic!("a checker cut short has no result: {got:?}");
         };

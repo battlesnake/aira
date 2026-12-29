@@ -9,8 +9,8 @@ use intel_proto::{
     codes, resolve_socket_path, DiagnoseParams, DocsOperation, DocsParams, DoctorParams,
     EmbedParams, EmbedScope, ImpactOperation, ImpactParams, IndexParams, InspectOperation,
     InspectParams, MetricsParams, RpcRequest, RpcResponse, ScoutParams, SyncParams, ToolName,
-    DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET, ENV_AIRA_INTEL_SOCKET, MAX_BUDGET_TOKENS,
-    MAX_INSPECT_BATCH,
+    DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET, ENV_AIRA_INTEL_SOCKET,
+    MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
 };
 use intel_server::{
     default_fast_workers, exit_code_for_response, EvalParams, IntelServer, LiveBackend,
@@ -95,7 +95,8 @@ SUBCOMMANDS:\n\
   eval        [--repo PATH] [--limit N] [--base REF]\n\
   warm-cache  [--repo PATH] [--scope GLOB] [--force] [--socket PATH]\n\
   gpu-cmd     [--model PATH] [--port PORT] [--vram BUDGET] [--slots N]\n\
-              [--ctx-size N] [--threads N]\n",
+              [--ctx-size N] [--threads N]\n\n\
+--budget bounds the whole reply in tokens (default {DEFAULT_BUDGET_TOKENS}, maximum {MAX_BUDGET_TOKENS}).\n",
         env!("CARGO_PKG_VERSION")
     );
 }

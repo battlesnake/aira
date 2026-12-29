@@ -7,7 +7,7 @@
 //! - `handle_impact` (preflight + plugin merge + citation diff, diff_diagnostics + merge-base
 //!   blob cache, pr_snapshot + conflict hunks, query_structured TOML/JSON/JSONL)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +18,9 @@ use intel_proto::{
     IndexState, InspectOperation, InspectParams, LedgerRecord, LogParserPluginInput, PluginMode,
     SourceSlice, SymbolKind, SymbolRecord, TestCoverageKind, MAX_INSPECT_BATCH,
 };
-use intel_store::{IndexStore, RepoMapStats, StoreError, WorktreeScope};
+use intel_store::{
+    IndexStore, IndexWriter, RepoMapStats, SqliteIndexStore, StoreError, WorktreeScope,
+};
 use intel_tools::{
     handle_docs, handle_impact, handle_inspect, DeterministicTools, PluginError, PluginRunner,
     ToolError, ToolsEngine,
@@ -133,7 +135,7 @@ struct MockIndexStore {
     ledger: HashMap<String, LedgerRecord>,
     commits_by_path: HashMap<String, Vec<CommitRecord>>,
     map_stats: RepoMapStats,
-    /// Lookups of edges that succeed before the request deadline passes.
+    /// Lookups of edges and searches that succeed before the request deadline passes.
     lookups_left: Option<AtomicU64>,
 }
 
@@ -192,6 +194,7 @@ impl IndexStore for MockIndexStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SymbolRecord>, StoreError> {
+        self.check_deadline()?;
         let mut out = Vec::new();
         for syms in self.symbols_by_file.values() {
             for s in syms {
@@ -4683,8 +4686,12 @@ fn the_test_closure_stops_at_its_cap_and_says_so() {
             ast,
         ));
     }
+    // A walk that went on from the 2000 callers would run out of lookups.
+    store.lookups_left = Some(AtomicU64::new(50));
     let out = handle_inspect(&store, &wt.scope(), &inspect_symbol("src/a.py::f", 8_192)).unwrap();
     assert!(out.truncated);
+    let late = |w: &String| w.contains("deadline");
+    assert!(!out.data.warnings.iter().any(late), "too many lookups");
     assert_eq!(
         out.data.tests[0].path, "tests/helpers/h.py",
         "nearest first"
@@ -4751,6 +4758,17 @@ fn a_passed_deadline_gives_the_source_and_names_what_is_missing() {
     batch.targets = vec!["src/a.py::f".into()];
     let out = handle_inspect(&store, &wt.scope(), &batch).unwrap();
     assert!(out.truncated && out.data.batch[0].ok);
+    // A bare name needs a search, which is refused, so not even the target is known.
+    batch.targets = vec!["f".into()];
+    let out = handle_inspect(&store, &wt.scope(), &batch).unwrap();
+    let item = &out.data.batch[0];
+    assert!(out.truncated && !item.ok);
+    assert_eq!(item.code.as_deref(), Some(codes::U_INTEL_TIMEOUT));
+
+    // A budget that is too small for anything still leaves the names of the missing parts.
+    let tiny = handle_inspect(&store, &wt.scope(), &inspect_symbol("src/a.py::f", 20)).unwrap();
+    let warning = &tiny.data.warnings[0];
+    assert!(warning.contains("missing or incomplete: callees, callers"));
 }
 
 /// A function of 38 lines with callers, tests, imports and commits that touch many files.
@@ -4957,4 +4975,107 @@ fn names_of_symbols_in_other_files_are_found_too() {
     assert_eq!(out.data.symbols.len(), 1);
     assert_eq!(out.data.symbols[0].file, "src/b.py");
     assert!(out.data.warnings[0].contains("`none` not found"));
+    assert!(!out.truncated);
+
+    for i in 0..9 {
+        let file = format!("src/many_{i}.py");
+        store.add_symbol(make_sym(&file, "many", function, "python", 1, 2, false));
+    }
+    params.names = Some(vec!["many".into()]);
+    let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
+    assert_eq!(out.data.symbols.len(), 8);
+    let warned = |w: &String| w.contains("`many` has 9 definitions");
+    assert!(out.truncated && out.data.warnings.iter().any(warned));
+}
+
+/// How `inspect` told a test caller before it used an index: the 4 best hits of a ranked search.
+/// `None` if the caller itself was not among them, which the old code took for "not a test".
+fn is_test_by_ranked_search(
+    store: &SqliteIndexStore,
+    scope: &WorktreeScope,
+    caller: &str,
+) -> Option<bool> {
+    let mut hits = store.find_symbols(scope, caller, 4).unwrap();
+    hits.retain(|s| s.id == caller || s.qualified_name == caller || s.name == caller);
+    (!hits.is_empty()).then(|| hits.iter().any(|s| s.is_test))
+}
+
+// verifies: AIRA-429
+#[test]
+fn inline_tests_are_told_from_other_callers_as_the_ranked_search_did() {
+    let wt = TempGitWorktree::new("inline-tests");
+    let lib = "pub fn run() {}\n\npub fn go() {\n    run();\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::run();\n    }\n}\n";
+    let core = "def charge(x):\n    return x\n\n\ndef pay(x):\n    return charge(x)\n";
+    let checks = "from src.core import charge\n\n\ndef test_inline():\n    charge(1)\n\n\ndef plain():\n    charge(2)\n";
+    // Two callers that keep their ids when the attribute moves from one to the other.
+    let first =
+        "#[test]\nfn first() {\n    crate::run();\n}\n\nfn second() {\n    crate::run();\n}\n";
+    let second =
+        "fn first() {\n    crate::run();\n}\n\n#[test]\nfn second() {\n    crate::run();\n}\n";
+    wt.write_file("src/lib.rs", lib);
+    wt.write_file("src/core.py", core);
+    wt.write_file("src/checks.py", checks);
+    wt.write_file("src/swap.rs", first);
+    wt.commit_all("base");
+    let common = std::fs::canonicalize(wt.path().join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), wt.path().to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(common.join("intel-cache"));
+    store.sync(&scope, false).unwrap();
+
+    // The callers of `target` in the test group and in the others, compared with the old rule.
+    let callers_of = |target: &str| {
+        let out = handle_inspect(&store, &scope, &inspect_symbol(target, 8_192)).unwrap();
+        assert!(!out.truncated);
+        let callers = out.data.callers;
+        let names = |edges: &[EdgeRecord]| -> BTreeSet<String> {
+            edges.iter().map(|e| e.src.clone()).collect()
+        };
+        let tests = names(&callers.test);
+        let mut others = names(&callers.same_pkg);
+        others.extend(names(&callers.cross_tree));
+        for caller in tests.union(&others) {
+            let file = caller.split("::").next().unwrap();
+            let symbols = store.symbols_in_file(&scope, file).unwrap();
+            // Where the search did not list the caller, its own record decides.
+            let old = is_test_by_ranked_search(&store, &scope, caller)
+                .unwrap_or_else(|| symbols.iter().any(|s| s.id == *caller && s.is_test));
+            assert_eq!(tests.contains(caller), old, "{caller}");
+        }
+        let covering: BTreeSet<String> = out
+            .data
+            .tests
+            .into_iter()
+            .filter_map(|t| t.symbol)
+            .collect();
+        assert_eq!(covering, tests, "`tests` of {target}");
+        (tests, others)
+    };
+    let set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| (*n).to_string()).collect() };
+
+    assert_eq!(
+        callers_of("src/lib.rs::run"),
+        (
+            set(&["src/lib.rs::runs", "src/swap.rs::first"]),
+            set(&["src/lib.rs::go", "src/swap.rs::second"])
+        )
+    );
+    assert_eq!(
+        callers_of("src/core.py::charge"),
+        (
+            set(&["src/checks.py::test_inline"]),
+            // The import statement of `src/checks.py` is an edge of the file.
+            set(&["src/checks.py", "src/checks.py::plain", "src/core.py::pay"])
+        )
+    );
+
+    // An uncommitted edit counts, and the indexed rows of the edited file do not.
+    wt.write_file("src/swap.rs", second);
+    assert_eq!(
+        callers_of("src/lib.rs::run"),
+        (
+            set(&["src/lib.rs::runs", "src/swap.rs::second"]),
+            set(&["src/lib.rs::go", "src/swap.rs::first"])
+        )
+    );
 }
