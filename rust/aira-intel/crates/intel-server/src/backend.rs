@@ -898,7 +898,8 @@ fn map_store_error(store: &dyn IndexStore, scope: &WorktreeScope, err: StoreErro
         StoreError::DeadlineExceeded => BackendError::Unevaluated {
             code: codes::U_INTEL_TIMEOUT.to_string(),
             message: "the request deadline passed before anything was established".to_string(),
-            index_state: store.index_state(scope).ok(),
+            // Reading the state can load the overlay, which there is no time for.
+            index_state: None,
         },
     }
 }

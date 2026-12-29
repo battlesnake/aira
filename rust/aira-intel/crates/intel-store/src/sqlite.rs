@@ -993,7 +993,7 @@ impl SqliteIndexStore {
         &self,
         scope: &WorktreeScope,
     ) -> Result<(PooledReaderConn, String), StoreError> {
-        crate::deadline::check()?;
+        crate::check_deadline()?;
         let path = self.db_path_for_scope(scope);
         if !path.exists() {
             return Err(StoreError::IndexNotReady(
@@ -2488,25 +2488,33 @@ impl IndexStore for SqliteIndexStore {
     }
 
     /// One indexed lookup. A ranked search per caller was most of the cost of `inspect`.
-    fn is_test_symbol(&self, scope: &WorktreeScope, key: &str) -> Result<bool, StoreError> {
+    fn symbols_named(
+        &self,
+        scope: &WorktreeScope,
+        key: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
         let (conn, base_sha) = self.require_ready_base(scope)?;
         let overlay = self.load_overlay_for_query(scope, &base_sha)?;
         let mut stmt = conn
             .prepare_cached(
-                "SELECT file FROM symbols
-                 WHERE (id = ?1 OR qualified_name = ?1 OR name = ?1) AND is_test != 0",
+                "SELECT id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha
+                 FROM symbols
+                 WHERE id = ?1 OR qualified_name = ?1 OR name = ?1",
             )
             .map_err(sql_err)?;
-        let files = stmt
-            .query_map(params![key], |r| r.get::<_, String>(0))
+        let mut found = stmt
+            .query_map(params![key], row_to_symbol)
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(sql_err)?;
-        for file in files {
-            if !overlay.shadows_path(&file.map_err(sql_err)?) {
-                return Ok(true);
-            }
-        }
-        let mut live = overlay.code_files.values().flat_map(|pf| &pf.symbols);
-        Ok(live.any(|s| s.is_test && (s.id == key || s.qualified_name == key || s.name == key)))
+        found.retain(|sym| !overlay.shadows_path(&sym.file));
+        let live = overlay.code_files.values().flat_map(|pf| &pf.symbols);
+        found.extend(
+            live.filter(|s| s.id == key || s.qualified_name == key || s.name == key)
+                .cloned(),
+        );
+        found.sort_by(|a, b| (&a.file, a.start_line, &a.id).cmp(&(&b.file, b.start_line, &b.id)));
+        Ok(found)
     }
 
     fn is_indexed_file(&self, scope: &WorktreeScope, path: &str) -> Result<bool, StoreError> {

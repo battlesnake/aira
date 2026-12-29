@@ -3712,7 +3712,7 @@ fn ledger_fields_are_masked_by_key_even_when_front_matter_defeats_text_masking()
     assert_eq!(rec.fields["schema"], 1);
 }
 
-/// The lookup that `is_test_symbol` replaced: the 4 best hits of a ranked search. `None` if the
+/// The lookup that `symbols_named` replaced: the 4 best hits of a ranked search. `None` if the
 /// caller itself was not among them, which the old code took for "not a test".
 fn is_test_by_ranked_search(
     store: &SqliteIndexStore,
@@ -3724,9 +3724,14 @@ fn is_test_by_ranked_search(
     (!hits.is_empty()).then(|| hits.iter().any(|s| s.is_test))
 }
 
+fn is_test_symbol(store: &SqliteIndexStore, scope: &WorktreeScope, key: &str) -> bool {
+    let named = store.symbols_named(scope, key).unwrap();
+    named.iter().any(|s| s.is_test)
+}
+
 // verifies: AIRA-429
 #[test]
-fn is_test_symbol_answers_as_the_ranked_search_did_for_every_caller() {
+fn symbols_named_tells_tests_as_the_ranked_search_did_for_every_caller() {
     let tmp = test_temp_dir();
     let repo = tmp.path().join("repo");
     init_git_repo(&repo);
@@ -3774,7 +3779,7 @@ fn is_test_symbol_answers_as_the_ranked_search_did_for_every_caller() {
                     sym.name,
                 ]);
                 for key in keys {
-                    let new = store.is_test_symbol(&scope, &key).unwrap();
+                    let new = is_test_symbol(store, &scope, &key);
                     let old = is_test_by_ranked_search(store, &scope, &key);
                     // Where the search did not list the caller, its own record decides.
                     let known = old.unwrap_or_else(|| {
@@ -3794,7 +3799,7 @@ fn is_test_symbol_answers_as_the_ranked_search_did_for_every_caller() {
         );
     };
     compare(&store, "base");
-    assert!(store.is_test_symbol(&scope, "test_inline").unwrap());
+    assert!(is_test_symbol(&store, &scope, "test_inline"));
 
     // An overlay that turns the test into a plain function, and a plain function into a test.
     write_rel(
@@ -3804,11 +3809,11 @@ fn is_test_symbol_answers_as_the_ranked_search_did_for_every_caller() {
     );
     compare(&store, "overlay");
     assert!(
-        !store.is_test_symbol(&scope, "test_inline").unwrap(),
+        !is_test_symbol(&store, &scope, "test_inline"),
         "base row is shadowed"
     );
-    assert!(store.is_test_symbol(&scope, "test_plain").unwrap());
-    assert!(!store.is_test_symbol(&scope, "").unwrap());
+    assert!(is_test_symbol(&store, &scope, "test_plain"));
+    assert!(!is_test_symbol(&store, &scope, ""));
 }
 
 // verifies: AIRA-429

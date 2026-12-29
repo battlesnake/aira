@@ -9,6 +9,8 @@ use intel_proto::{
     redact_secrets_str, LogParserPluginInput, LogParserPluginOutput, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 
+use intel_store::{check_deadline, within_deadline_ms};
+
 use crate::LogError;
 
 const MAX_PLUGIN_STDOUT_BYTES: usize = 4 * 1024 * 1024;
@@ -89,11 +91,11 @@ pub fn run_log_parser_plugin(
         buf
     });
 
-    let effective_timeout = if timeout_ms == 0 {
+    let effective_timeout = within_deadline_ms(if timeout_ms == 0 {
         DEFAULT_PLUGIN_TIMEOUT_MS
     } else {
         timeout_ms
-    };
+    });
     let deadline = Instant::now() + Duration::from_millis(effective_timeout);
 
     let status = loop {
@@ -107,6 +109,7 @@ pub fn run_log_parser_plugin(
                     // that may still hold pipe descriptors open.
                     drop(stdout_handle);
                     drop(stderr_handle);
+                    let _ = check_deadline();
                     return Err(LogError::Plugin(format!(
                         "log_parsers plugin {program:?} timed out after {effective_timeout}ms"
                     )));

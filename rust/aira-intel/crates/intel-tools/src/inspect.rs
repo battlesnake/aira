@@ -15,10 +15,9 @@ use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::plugin_runner::PluginRunner;
 use crate::util::{
-    classify_test_kind, compact_one_line_preview, extract_citation_id_sets, fit_slice,
-    git_recent_commits, is_denied_secret_path_in_worktree, is_test_path, load_aira_config,
-    normalize_rel_path, package_group_key, read_redacted_slice, require_complete_index,
-    resolve_worktree_path,
+    classify_test_kind, compact_one_line_preview, extract_citation_id_sets, git_recent_commits,
+    is_denied_secret_path_in_worktree, is_test_path, load_aira_config, normalize_rel_path,
+    package_group_key, read_redacted_slice, require_complete_index, resolve_worktree_path,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -26,6 +25,8 @@ const MAX_TEST_CLOSURE_HOPS: u8 = 3;
 /// Bounds the closure of a helper that a whole test suite uses.
 const MAX_TEST_CLOSURE_ITEMS: usize = 500;
 const MAX_RECENT_COMMITS: usize = 3;
+/// The definitions of one requested name that is not in the target file.
+const MAX_SAME_NAME_SYMBOLS: usize = 8;
 /// The overhead of one item of a batch, whose envelope is charged once.
 const BATCH_ITEM_OVERHEAD_TOKENS: u32 = 25;
 /// The field names of the lists in an [`InspectResult`].
@@ -234,12 +235,10 @@ fn inspect_single_target(
                             }
                         }
                         if !found_any {
-                            // Also try global symbol search as fallback when names aren't in file_symbols.
-                            let global = store.find_symbols(scope, w, 8)?;
-                            for sym in global {
-                                if (sym.name == w || sym.qualified_name == w || sym.id == w)
-                                    && seen_ids.insert(sym.id.clone())
-                                {
+                            // The name can belong to a symbol of another file.
+                            let elsewhere = store.symbols_named(scope, w)?;
+                            for sym in elsewhere.into_iter().take(MAX_SAME_NAME_SYMBOLS) {
+                                if seen_ids.insert(sym.id.clone()) {
                                     matched.push(sym);
                                     found_any = true;
                                 }
@@ -552,7 +551,7 @@ fn fit_reply(
     budget.charge(head.used());
 
     for slice in std::mem::take(&mut out.slices) {
-        let (fitted, was_cut) = fit_slice(slice, &mut budget);
+        let (fitted, was_cut) = budget.fit_slice(slice);
         out.slices.extend(fitted);
         if was_cut {
             cut = true;
@@ -881,7 +880,8 @@ fn is_test_caller(
     if let Some(&cached) = sym_test_cache.get(&edge.src) {
         return Ok(cached);
     }
-    let is_test = store.is_test_symbol(scope, &edge.src)?;
+    let named = store.symbols_named(scope, &edge.src)?;
+    let is_test = named.iter().any(|s| s.is_test);
     sym_test_cache.insert(edge.src.clone(), is_test);
     Ok(is_test)
 }
@@ -983,7 +983,7 @@ fn group_callers(
             )
         });
     const NON_CALL_CAVEAT: &str = "call-graph edges index function/method call sites and imports only (constants, types, and function-value references require `git grep`)";
-    if edges.is_empty() {
+    if edges.is_empty() && !gaps.0.contains("callers") {
         groups.caller_note = Some(format!("0 call-graph edges found; {NON_CALL_CAVEAT}"));
     } else if is_non_callable_symbol {
         match groups.caller_note {

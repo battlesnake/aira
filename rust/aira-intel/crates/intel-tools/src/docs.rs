@@ -17,9 +17,9 @@ use intel_proto::{
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
-    compact_one_line_preview, doc_weight_and_retired, fit_slice, git_recent_commits,
-    load_aira_config, normalize_rel_path, read_redacted_slice, require_complete_index,
-    resolve_worktree_path, unit_prefix_from_glob,
+    compact_one_line_preview, doc_weight_and_retired, git_recent_commits, load_aira_config,
+    normalize_rel_path, read_redacted_slice, require_complete_index, resolve_worktree_path,
+    unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -169,7 +169,7 @@ fn handle_section(
         Some(matched.heading.clone()),
     )?;
 
-    let (slice, truncated) = fit_slice(slice, budget);
+    let (slice, truncated) = budget.fit_slice(slice);
 
     let mut retired_warnings = Vec::new();
     if matched.retired {
@@ -421,10 +421,12 @@ fn handle_ledger(
             record.is_dead = true;
         }
         if record.is_dead {
-            retired_warnings.push(format!(
+            let warning = format!(
                 "dead/retired ledger entry `{}` has status `{}` — do not treat as active",
                 record.id, record.status
-            ));
+            );
+            budget.charge(json_tokens(&warning));
+            retired_warnings.push(warning);
         }
 
         // Last 5 commits touching this ledger entry's file or mentioning its ID.
@@ -479,30 +481,34 @@ fn handle_ledger(
 
         let mut detail = LedgerDetail {
             record,
-            recent_commits: commits,
-            covers_sites,
-            verifies_sites,
+            recent_commits: Vec::new(),
+            covers_sites: Vec::new(),
+            verifies_sites: Vec::new(),
             class_schema,
         };
 
-        // The entry itself comes first; a long body gives way before the first entry does.
-        if !budget.try_consume(json_tokens(&detail.record)) {
+        // The entry itself comes first. The first entry gives up its schema and the end of a
+        // long body before it is left out.
+        if !budget.try_consume(json_tokens(&detail)) {
             truncated = true;
             if !entries.is_empty() {
                 break;
             }
+            detail.class_schema = None;
             let body = detail.record.body_excerpt.take().unwrap_or_default();
-            budget.charge(json_tokens(&detail.record));
+            budget.charge(json_tokens(&detail));
             let (body, _) = budget.truncate_text(&body);
             detail.record.body_excerpt = (!body.is_empty()).then_some(body);
         }
-        if let Some(schema) = &detail.class_schema {
-            budget.charge(json_tokens(schema));
-        }
-        truncated |= budget.fit(&mut detail.covers_sites);
-        truncated |= budget.fit(&mut detail.verifies_sites);
-        truncated |= budget.fit(&mut detail.recent_commits);
-        entries.push(detail);
+        truncated |= budget.fit(&mut covers_sites);
+        truncated |= budget.fit(&mut verifies_sites);
+        truncated |= budget.fit(&mut commits);
+        entries.push(LedgerDetail {
+            recent_commits: commits,
+            covers_sites,
+            verifies_sites,
+            ..detail
+        });
     }
 
     Ok(ToolOutcome::ok(

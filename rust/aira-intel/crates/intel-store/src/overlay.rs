@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::git;
 use crate::ledger::{is_ledger_path, parse_ledger_file};
-use crate::{StoreError, WorktreeScope};
+use crate::{check_deadline, within_deadline_ms, StoreError, WorktreeScope};
 
 const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MTIME_FAST_PATH_AGE: Duration = Duration::from_secs(2);
@@ -236,10 +236,10 @@ pub fn run_edges_plugin(
         })
     });
 
-    let deadline = Instant::now() + Duration::from_millis(DEFAULT_PLUGIN_TIMEOUT_MS);
+    let timeout_ms = within_deadline_ms(DEFAULT_PLUGIN_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     enum WaitOutcome {
         Exited(std::process::ExitStatus),
-        TimedOut,
         WaitErr(String),
     }
     let wait_outcome = loop {
@@ -249,7 +249,12 @@ pub fn run_edges_plugin(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break WaitOutcome::TimedOut;
+                    let _ = check_deadline();
+                    // The reader threads are left alone: a grandchild can still hold the pipes.
+                    return Err(format!(
+                        "edges plugin {:?} timed out after {timeout_ms}ms",
+                        argv[0]
+                    ));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -268,12 +273,6 @@ pub fn run_edges_plugin(
         .unwrap_or_default();
 
     match wait_outcome {
-        WaitOutcome::TimedOut => {
-            return Err(format!(
-                "edges plugin {:?} timed out after {}ms",
-                argv[0], DEFAULT_PLUGIN_TIMEOUT_MS
-            ));
-        }
         WaitOutcome::WaitErr(e) => {
             return Err(format!("edges plugin {:?} wait failed: {e}", argv[0]));
         }

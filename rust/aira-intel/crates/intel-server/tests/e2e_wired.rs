@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use intel_parse::{encode_scip_index, scip_proto};
 use intel_proto::{
@@ -1355,4 +1355,96 @@ fn e2e_embed_metrics_and_doctor_over_unix_socket() {
     handle
         .shutdown()
         .expect("shutdown e2e embed/metrics/doctor server");
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_read_that_reaches_its_deadline_while_running_answers_in_time_and_frees_its_worker() {
+    let tmp = make_temp_base();
+    let repo = tmp.path().join("repo");
+    let sock = tmp.path().join("intel.sock");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    // The `edges` plugin runs in the middle of a read, and hangs once the marker file exists.
+    let hang = "if [ -e .git/hang ]; then exec sleep 60; fi";
+    let config = json!({
+        "schema": 2,
+        "project": { "slug": "hang" },
+        "intel": { "plugins": { "edges": ["sh", "-c", hang] } }
+    });
+    write_file(&repo, ".aira/config", &config.to_string());
+    write_file(&repo, "src/a.py", "def slow():\n    return 41\n");
+    write_file(&repo, "src/b.py", "def quick():\n    return 42\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let common = common.display().to_string();
+    let worktree = fs::canonicalize(&repo).unwrap().display().to_string();
+    let mut config = ServerConfig::new(&sock);
+    config.fast_workers = 2;
+    let backend = Arc::new(LiveBackend::with_cache_dir(tmp.path().join("cache")));
+    let handle = Arc::new(IntelServer::new(config, backend)).spawn().unwrap();
+    let call = |tool, params, limit| {
+        let req = RpcRequest::new("deadline", &common, &worktree, tool, params);
+        let begun = Instant::now();
+        let resp = UnixRpcClient::call(&sock, &req, limit).expect("an answer within the limit");
+        assert!(begun.elapsed() < limit, "took {:?}", begun.elapsed());
+        resp
+    };
+    let inspect = |name: &str, limit| {
+        let params = json!({ "target": name, "operation": "symbol" });
+        call(ToolName::AiraInspect, params, limit)
+    };
+    let assert_workers_free = || {
+        let give_up = Instant::now() + Duration::from_secs(3);
+        loop {
+            let health = call(ToolName::Health, json!({}), RPC_TIMEOUT);
+            let busy = health.data.unwrap()["read_workers_busy"].clone();
+            if busy == 0 {
+                return;
+            }
+            assert!(Instant::now() < give_up, "{busy} workers are still busy");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert!(call(ToolName::Sync, json!({}), RPC_TIMEOUT).ok);
+    let whole = inspect("quick", RPC_TIMEOUT);
+    assert_eq!(whole.status, ResponseStatus::Ok, "{whole:?}");
+
+    // The source was read before the hang, and the lookups after it are refused.
+    fs::write(repo.join(".git/hang"), "").unwrap();
+    let cut = inspect("slow", Duration::from_secs(5));
+    assert_eq!(cut.status, ResponseStatus::PartialFactsOnly, "{cut:?}");
+    assert_eq!(cut.code.as_deref(), Some(codes::W_INTEL_PARTIAL_FACTS));
+    assert!(cut.ok && cut.truncated);
+    assert!(cut.message.unwrap().contains("deadline of 4000 ms"));
+    let found: InspectResult = serde_json::from_value(cut.data.unwrap()).unwrap();
+    assert!(found.slices[0].content.contains("return 41"));
+    let warnings = found.warnings.join("\n");
+    assert!(warnings.contains("missing or incomplete:"), "{warnings}");
+    assert!(warnings.contains("citations"), "{warnings}");
+    assert!(warnings.contains("timed out"), "{warnings}");
+    assert_workers_free();
+
+    // With a changed file the overlay runs the plugin, before the first lookup.
+    write_file(&repo, "src/b.py", "def quick():\n    return 43\n");
+    for tool in [ToolName::AiraInspect, ToolName::AiraDocs] {
+        let params = match tool {
+            ToolName::AiraDocs => json!({ "operation": "search", "query": "quick" }),
+            _ => json!({ "target": "quick", "operation": "symbol" }),
+        };
+        let nothing = call(tool, params, Duration::from_secs(2));
+        assert_eq!(nothing.status, ResponseStatus::Unevaluated, "{nothing:?}");
+        assert_eq!(nothing.code.as_deref(), Some(codes::U_INTEL_TIMEOUT));
+        assert!(nothing.index_state.is_none() && nothing.data.is_none());
+        assert_workers_free();
+    }
+
+    // Nothing of the cut reads was kept.
+    fs::remove_file(repo.join(".git/hang")).unwrap();
+    let whole = inspect("slow", RPC_TIMEOUT);
+    assert_eq!(whole.status, ResponseStatus::Ok, "{whole:?}");
+    assert!(!whole.truncated);
+    handle.shutdown().unwrap();
 }

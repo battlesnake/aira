@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use intel_proto::{
     codes, cosine_similarity, decode_f16_le, edge_kind, encode_f16_le, estimate_tokens,
-    expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, redact_secrets,
+    expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, json_tokens, redact_secrets,
     split_identifier_tokens, AiraConfigSubset, CallerGroups, CheckerOutcome, CheckerStatus,
     CitationsConfig, CommitRecord, DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport,
     DocSection, DocWeightRule, DocsConfig, DocsOperation, DocsParams, DocsResult, DoctorCheck,
@@ -618,6 +618,15 @@ fn token_budget_tracks_and_truncates_utf8_safely() {
     assert!(truncated);
     assert!(out.ends_with('…'));
     assert!(tiny.is_exhausted());
+
+    // Characters that JSON escapes are charged what they cost on the wire.
+    let escaped = "\"\\\n\u{1}".repeat(100);
+    for limit in 0..60 {
+        let mut budget = TokenBudget::new(limit);
+        let (out, truncated) = budget.truncate_text(&escaped);
+        assert!(truncated && budget.used() <= limit);
+        assert!(out.is_empty() || json_tokens(&out) <= limit, "{limit}");
+    }
 }
 
 #[test]

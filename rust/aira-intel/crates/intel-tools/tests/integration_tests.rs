@@ -4742,6 +4742,8 @@ fn a_passed_deadline_gives_the_source_and_names_what_is_missing() {
             "{lookups} lookups: {warning}"
         );
     }
+    let none = ask(Some(0), &mut store).data.callers;
+    assert!(none.caller_note.is_none(), "nobody counted 0 callers");
 
     // In a batch, a target that was not reached is listed as such.
     store.lookups_left = Some(AtomicU64::new(0));
@@ -4878,10 +4880,17 @@ fn docs_and_impact_replies_stay_within_the_budget_too() {
     wt.write_file("docs/long.md", &format!("# Long\n{long_doc}"));
     wt.write_file(
         ".aira/config",
-        r#"{"schema":2,"store":{"format":"entry-v1","dir":".aira/entries","classes":[]}}"#,
+        r#"{"schema":2,"store":{"format":"entry-v1","dir":".aira/entries","classes":[
+            {"name":"tickets","prefixes":["VR"],"statuses":["open","done","superseded"],
+             "dead":["superseded"],"default_status":"open"}]}}"#,
     );
     let entry = "title: Wide\nstatus: open\n\nBody text.\n";
     wt.write_file(".aira/entries/VR-1.md", entry);
+    let quoted = "A \"quoted\" line\\n\n".repeat(20);
+    for id in 2..=6 {
+        let entry = format!("title: Dead {id}\nstatus: superseded\n\n{quoted}");
+        wt.write_file(&format!(".aira/entries/VR-{id}.md"), &entry);
+    }
     let mut store = busy_function(&wt);
     let wide = store.commits_by_path["src/busy.py"].clone();
     store
@@ -4897,6 +4906,7 @@ fn docs_and_impact_replies_stay_within_the_budget_too() {
     for budget in [500, 2_000] {
         for params in [
             serde_json::json!({"operation": "ledger", "ids": ["VR-1"]}),
+            serde_json::json!({"operation": "ledger", "ids": ["VR-2", "VR-3", "VR-4", "VR-5", "VR-6", "VR-1"]}),
             serde_json::json!({"operation": "toc", "path": "docs/long.md"}),
             serde_json::json!({"operation": "section", "path": "docs/long.md", "section": "Long"}),
         ] {
@@ -4927,4 +4937,24 @@ fn docs_and_impact_replies_stay_within_the_budget_too() {
         let warned = |w: &String| w.contains("test_paths, ") && w.contains("truncated");
         assert!(report.warnings.iter().any(warned), "{:?}", report.warnings);
     }
+}
+
+// verifies: AIRA-429
+#[test]
+fn names_of_symbols_in_other_files_are_found_too() {
+    let wt = TempGitWorktree::new("names-elsewhere");
+    wt.write_file("src/a.py", "def f():\n    return 41\n");
+    wt.write_file("src/b.py", "def g():\n    return 42\n");
+    wt.commit_all("base");
+    let mut store = MockIndexStore::ready();
+    let function = SymbolKind::Function;
+    for (file, name) in [("src/a.py", "f"), ("src/b.py", "g")] {
+        store.add_symbol(make_sym(file, name, function, "python", 1, 2, false));
+    }
+    let mut params = inspect_symbol("src/a.py", 2_000);
+    params.names = Some(vec!["g".into(), "none".into()]);
+    let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
+    assert_eq!(out.data.symbols.len(), 1);
+    assert_eq!(out.data.symbols[0].file, "src/b.py");
+    assert!(out.data.warnings[0].contains("`none` not found"));
 }

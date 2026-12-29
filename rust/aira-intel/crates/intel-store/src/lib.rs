@@ -15,7 +15,7 @@ use intel_proto::{
 };
 use thiserror::Error;
 
-pub use deadline::DeadlineScope;
+pub use deadline::{check_deadline, within_deadline_ms, DeadlineScope};
 pub use intel_parse::trailing_ident_segment;
 pub use schema::{
     cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,
@@ -153,12 +153,15 @@ pub trait IndexStore: Send + Sync {
         Ok(0)
     }
 
-    /// Whether a symbol with this id, qualified name or name is a test.
-    fn is_test_symbol(&self, scope: &WorktreeScope, key: &str) -> Result<bool, StoreError> {
-        Ok(self
-            .find_symbols(scope, key, 4)?
-            .iter()
-            .any(|s| s.is_test && (s.id == key || s.qualified_name == key || s.name == key)))
+    /// The symbols with this id, qualified name or name, in the order of the files.
+    fn symbols_named(
+        &self,
+        scope: &WorktreeScope,
+        key: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        let mut found = self.find_symbols(scope, key, 32)?;
+        found.retain(|s| s.id == key || s.qualified_name == key || s.name == key);
+        Ok(found)
     }
 
     /// Whether `path` is a file of the index, seen through the worktree overlay.

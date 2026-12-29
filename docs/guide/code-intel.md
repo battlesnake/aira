@@ -49,9 +49,9 @@ aira intel sync --scip index.scip          # ingest SCIP symbol/edge graph
 
 Every tool is available both on the CLI (`aira [--scope-dir DIR] intel <subcmd>`) and via `aira mcp`.
 
-**Size.** `--budget N` (`budget_tokens`) limits the whole reply, counted as 4 bytes per token: default 2000, maximum 8192 (`scout --max-tokens`: default 600). `inspect` spends it on source first, then on resolved calls, tests, and matches by name only. `truncated: true` means that something was left out.
+**Size.** `--budget N` (`budget_tokens`) limits the whole reply, counted as 4 bytes per token: default 2000, maximum 8192 (`scout --max-tokens`: default 600). Below about 500 the reply can be larger than that. `inspect` spends it on source first, then on resolved calls, tests, and matches by name only. `truncated: true` means that something was left out.
 
-**Time.** The client sends its time limit (15 s) with each request. A read that reaches it returns what it has as `partial_facts_only` with `truncated: true`, and says so in `message`. A read that found no free worker in that time is `unevaluated` (`U_INTEL_TIMEOUT`). `queue_ms` is the time spent waiting for a worker.
+**Time.** The client sends its time limit (15 s) with each request. An `inspect` or `diagnose` that reaches it returns what it has as `partial_facts_only` with `truncated: true`, and `inspect` names what is missing. `docs`, `impact`, and a read that found no free worker in that time are `unevaluated` (`U_INTEL_TIMEOUT`). `queue_ms` is the time spent waiting for a worker.
 
 **Index state.** `index_state` is there only if the reply looked at the index. `missing` means that there is no index yet: run `aira intel sync`.
 

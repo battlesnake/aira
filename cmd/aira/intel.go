@@ -289,7 +289,7 @@ func parseUint64Flag(vals []string, flagName string) (*uint64, error) {
 
 func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
 	flags, err := parseIntelFlags(argv,
-		map[string]bool{"slices": true, "include-slices": true, "commits": true, "include-commits": true},
+		map[string]bool{"slices": true, "include-slices": true, "commits": true},
 		map[string]bool{"target": true, "targets": true, "op": true, "operation": true, "names": true, "name": true, "budget": true, "budget-tokens": true},
 	)
 	if err != nil {
@@ -341,8 +341,6 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 	}
 	var includeCommits *bool
 	if v, ok := flags.bools["commits"]; ok {
-		includeCommits = &v
-	} else if v, ok := flags.bools["include-commits"]; ok {
 		includeCommits = &v
 	}
 	targetHint := target

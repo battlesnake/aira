@@ -1,5 +1,7 @@
 //! Deterministic token estimation and output budget tracking.
 
+use crate::SourceSlice;
+
 /// Fits one function with its callers and tests. `aira` prints both limits
 /// (`internal/intelclient/protocol.go`), and a Go test compares them.
 pub const DEFAULT_BUDGET_TOKENS: u32 = 2_000;
@@ -91,33 +93,70 @@ impl TokenBudget {
         items.len() < all
     }
 
-    /// Estimates and consumes tokens for `text` if it fits.
-    pub fn try_consume_text(&mut self, text: &str) -> bool {
-        self.try_consume(estimate_tokens(text))
-    }
-
-    /// Consumes as much of `text` as fits in the remaining budget, returning
-    /// `(output, truncated)`. Truncation is always UTF-8 char-boundary safe.
+    /// Cuts `text` to the characters that fit as a JSON string, with an ellipsis. Returns
+    /// whether it was cut.
     pub fn truncate_text(&mut self, text: &str) -> (String, bool) {
-        let est = estimate_tokens(text);
-        if est <= self.remaining() {
-            self.used = self.used.saturating_add(est);
+        if self.try_consume(json_tokens(text)) {
             return (text.to_string(), false);
         }
-        let rem = self.remaining();
-        if rem == 0 {
-            return (String::new(), true);
+        // The quotes, the comma and the ellipsis cost 6 bytes.
+        let mut left = (self.remaining() as usize * 4).saturating_sub(6);
+        let end = text.char_indices().find(|(_, ch)| {
+            let cost = json_char_bytes(*ch);
+            let full = cost > left;
+            left = left.saturating_sub(cost);
+            full
+        });
+        let end = end.map_or(text.len(), |(at, _)| at);
+        self.used = self.used.max(self.limit);
+        let cut = &text[..end];
+        let shown = if cut.is_empty() {
+            String::new()
+        } else {
+            format!("{cut}…")
+        };
+        (shown, true)
+    }
+
+    /// Cuts `slice` to the lines that fit, or to the start of the first line if that is too
+    /// long. `None` if nothing fits. Returns whether it was cut.
+    pub fn fit_slice(&mut self, mut slice: SourceSlice) -> (Option<SourceSlice>, bool) {
+        if self.try_consume(json_tokens(&slice)) {
+            return (Some(slice), false);
         }
-        // Reserve ~1 token for the ellipsis suffix when truncating.
-        let max_chars = (rem.saturating_sub(1) as usize).saturating_mul(4);
-        let mut cut = String::new();
-        for ch in text.chars().take(max_chars) {
-            cut.push(ch);
-        }
-        if !cut.is_empty() {
-            cut.push('…');
-        }
-        self.used = self.limit;
-        (cut, true)
+        let content = std::mem::take(&mut slice.content);
+        slice.truncated = true;
+        let mut longest_fitting = |ends: Vec<usize>| {
+            let count = ends.partition_point(|end| {
+                slice.content = content[..*end].to_string();
+                json_tokens(&slice) <= self.remaining()
+            });
+            count.checked_sub(1).map(|last| ends[last])
+        };
+        let line_ends = content.match_indices('\n').map(|(at, _)| at).collect();
+        let first_line = content.lines().next().unwrap_or_default();
+        let char_ends = || {
+            first_line
+                .char_indices()
+                .skip(1)
+                .map(|(at, _)| at)
+                .collect()
+        };
+        let Some(end) = longest_fitting(line_ends).or_else(|| longest_fitting(char_ends())) else {
+            return (None, true);
+        };
+        slice.content = content[..end].to_string();
+        slice.end_line = slice.start_line + slice.content.matches('\n').count() as u32;
+        self.charge(json_tokens(&slice));
+        (Some(slice), true)
+    }
+}
+
+/// What `ch` costs inside a JSON string.
+fn json_char_bytes(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        ch if ch < ' ' => 6,
+        ch => ch.len_utf8(),
     }
 }

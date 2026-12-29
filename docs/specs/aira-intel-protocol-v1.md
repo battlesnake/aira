@@ -133,7 +133,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 | `worktree_dir` | `string` | repo tools | Canonical path of the caller's git worktree (`--show-toplevel`). May be empty for `health`/`ping`/`metrics`/`doctor`. |
 | `tool` | `string` | yes | One of: `"aira_inspect"`, `"aira_docs"`, `"aira_impact"`, `"aira_diagnose"`, `"aira_scout"`, `"health"`, `"ping"`, `"sync"`, `"index"`, `"embed"`, `"metrics"`, `"doctor"`. |
 | `params` | `object` | yes | Tool-specific payload (`{}` if no parameters). |
-| `budget_tokens` | `uint32?` | no | Size limit of the whole reply line, counted as 4 bytes per token. Default `2000` (`aira_scout`: `600`), max `8192`. |
+| `budget_tokens` | `uint32?` | no | Size limit of the whole reply line, counted as 4 bytes per token. Default `2000` (`aira_scout`: `600`), max `8192`. Below about `500` the reply can be larger: the envelope, the warnings and the first result are always sent. |
 | `timeout_ms` | `uint64?` | no | How long the client waits, from when it sent the request (default `15000`, at most `60000` for a read). See 3.6. |
 
 ### 3.3 Response Envelope (`RpcResponse`)
@@ -200,8 +200,9 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 ### 3.6 Deadline of a Read
 `aira_inspect`, `aira_docs`, `aira_impact` (except `diff_diagnostics`), `aira_diagnose`, `metrics` and `doctor` share a small pool of read workers. The service stops a read before the client gives up: index lookups end at `timeout_ms` minus a margin (a fifth of it, at most 3 s).
 - A read that is still queued then never starts: `unevaluated`, `U_INTEL_TIMEOUT`.
-- A read that is running stops at its next index lookup and returns what it has: `partial_facts_only`, `W_INTEL_PARTIAL_FACTS`, `truncated: true`. `message` gives the deadline, and `aira_inspect` names the incomplete parts in `warnings`.
-- A "not found" after that point is not established: `unevaluated`, `U_INTEL_TIMEOUT`.
+- A read that is running stops at its next index lookup. A repo plugin that it runs gets no more than the time that is left.
+- `aira_inspect` and `aira_diagnose` then return what they have: `partial_facts_only`, `W_INTEL_PARTIAL_FACTS`, `truncated: true`. `message` gives the deadline, and `aira_inspect` names the incomplete parts in `warnings`.
+- `aira_docs` and `aira_impact` do not collect partial results: a refused lookup makes the reply `unevaluated`, `U_INTEL_TIMEOUT`, without `data`. The same holds for an `aira_inspect` that had not found its target, and for a "not found" after the deadline.
 
 ---
 

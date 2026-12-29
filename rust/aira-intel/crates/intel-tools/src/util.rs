@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 pub use intel_proto::is_denied_secret_path;
 use intel_proto::{
-    codes, glob_matches, json_tokens, redact_as, redact_slice, AiraConfigSubset, CitationSite,
-    CommitRecord, DocsConfig, IndexState, IndexStatus, IntelConfig, RedactionResult, SourceSlice,
-    TestCoverageKind, TextKind, TokenBudget, UnitGlob, DEFAULT_DOC_WEIGHT,
+    codes, glob_matches, redact_as, redact_slice, AiraConfigSubset, CitationSite, CommitRecord,
+    DocsConfig, IndexState, IndexStatus, IntelConfig, RedactionResult, SourceSlice,
+    TestCoverageKind, TextKind, UnitGlob, DEFAULT_DOC_WEIGHT,
 };
 use intel_store::{git::resolve_default_branch, IndexStore, StoreError, WorktreeScope};
 use regex::Regex;
@@ -500,42 +500,6 @@ pub fn is_doc_path(path: &str) -> bool {
         || norm.ends_with(".rst")
         || norm.ends_with(".txt")
         || norm.ends_with(".adoc")
-}
-
-/// Cuts `slice` to the lines that fit in the budget, or to the start of the first line if that
-/// is too long. `None` if nothing fits.
-pub(crate) fn fit_slice(
-    mut slice: SourceSlice,
-    budget: &mut TokenBudget,
-) -> (Option<SourceSlice>, bool) {
-    if budget.try_consume(json_tokens(&slice)) {
-        return (Some(slice), false);
-    }
-    let content = std::mem::take(&mut slice.content);
-    slice.truncated = true;
-    let mut longest_fitting = |ends: Vec<usize>| {
-        let count = ends.partition_point(|end| {
-            slice.content = content[..*end].to_string();
-            json_tokens(&slice) <= budget.remaining()
-        });
-        count.checked_sub(1).map(|last| ends[last])
-    };
-    let line_ends = content.match_indices('\n').map(|(at, _)| at).collect();
-    let first_line = content.lines().next().unwrap_or_default();
-    let char_ends = || {
-        first_line
-            .char_indices()
-            .skip(1)
-            .map(|(at, _)| at)
-            .collect()
-    };
-    let Some(end) = longest_fitting(line_ends).or_else(|| longest_fitting(char_ends())) else {
-        return (None, true);
-    };
-    slice.content = content[..end].to_string();
-    slice.end_line = slice.start_line + slice.content.matches('\n').count() as u32;
-    budget.charge(json_tokens(&slice));
-    (Some(slice), true)
 }
 
 /// Read lines `start_line..=end_line` (1-based inclusive) from store or worktree disk,
