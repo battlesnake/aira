@@ -27,7 +27,18 @@ const (
 	hookCheckPollPageLimit    = 20
 	hookCheckMaxFollowUpPages = 5
 	hookCheckDefaultTimeout   = 250 * time.Millisecond
-	hookCheckMaxStdinBytes    = 64 * 1024
+	// An Antigravity payload carries the user's whole last prompt.
+	hookCheckMaxStdinBytes = 1024 * 1024
+)
+
+// What one hook check came to. The daemon counts each per harness, so a hook that
+// always gives up is visible (`aira install --status`, `aira daemon verb-use`).
+const (
+	hookOutcomeNudged     = "nudged"
+	hookOutcomeNothingNew = "nothing-new"
+	hookOutcomeSkipped    = "skipped"  // a turn end that a notice must not continue
+	hookOutcomeSubagent   = "subagent" // the board speaks to top-level sessions
+	hookOutcomeFailed     = "failed"
 )
 
 type hookCheckStdin struct {
@@ -36,8 +47,14 @@ type hookCheckStdin struct {
 	TerminationReason  string `json:"terminationReason"`
 	SessionID          string `json:"session_id"`
 	ConversationID     string `json:"conversationId"`
-	OpenCodeSessionID  string `json:"sessionID"`
-	CWD                string `json:"cwd"`
+	// RootConversationID is the top-level Antigravity conversation: another one
+	// than ConversationID in a subagent.
+	RootConversationID string `json:"rootConversationId"`
+	HookEventName      string `json:"hookEventName"`
+	// InvocationNum counts the model calls of an Antigravity turn from 0.
+	InvocationNum     int    `json:"invocationNum"`
+	OpenCodeSessionID string `json:"sessionID"`
+	CWD               string `json:"cwd"`
 	// WorkspacePaths is every folder an Antigravity session has open.
 	WorkspacePaths []string `json:"workspacePaths"`
 }
@@ -58,6 +75,7 @@ type hookCheckDeps struct {
 	discoverWT func(ctx context.Context, dir string) string
 	now        func() time.Time
 	stdinIsTTY func(io.Reader) bool
+	count      func(harness, outcome string)
 }
 
 type hookCheckCounts struct {
@@ -86,6 +104,7 @@ func defaultHookCheckDeps() hookCheckDeps {
 		discoverWT: discoverBoardWorktreeID,
 		now:        time.Now,
 		stdinIsTTY: readerIsTerminal,
+		count:      countHookCheck,
 	}
 }
 
@@ -117,6 +136,9 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	if deps.stdinIsTTY == nil {
 		deps.stdinIsTTY = readerIsTerminal
 	}
+	if deps.count == nil {
+		deps.count = func(string, string) {}
+	}
 	if deps.statSocket == nil {
 		deps.statSocket = func(path string) error { _, err := os.Stat(path); return err }
 	}
@@ -142,12 +164,18 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 			_, _ = fmt.Fprintf(stderr, "aira msg hook-check: "+format+"\n", args...)
 		}
 	}
-	failOpen := func(format string, args ...any) int {
+	silent := func(outcome, format string, args ...any) int {
 		if format != "" {
 			debugLog(format, args...)
 		}
 		writeHookCheckEmpty(opts.harness, stdout)
+		if outcome != "" {
+			deps.count(opts.harness, outcome)
+		}
 		return 0
+	}
+	failOpen := func(format string, args ...any) int {
+		return silent(hookOutcomeFailed, format, args...)
 	}
 	if err != nil {
 		// Fail-open exit 0 on any hook invocation error; print stderr only when --debug-stderr.
@@ -159,7 +187,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	hookCtx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 
-	// Read optional stdin JSON (bounded <= 64 KiB and bounded by hookCtx when not a tty).
+	// Read optional stdin JSON (bounded in size, and by hookCtx when not a tty).
 	var payload hookCheckStdin
 	var hasStdinPayload bool
 	if stdin != nil && !deps.stdinIsTTY(stdin) {
@@ -183,12 +211,15 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	switch opts.harness {
 	case "claude", "codex":
 		if payload.StopHookActive {
-			return failOpen("skip: stop_hook_active=true")
+			return silent(hookOutcomeSkipped, "skip: stop_hook_active=true")
 		}
 	case "agy":
-		if !hasStdinPayload || payload.ContinuationActive || payload.TerminationReason != "NO_TOOL_CALL" {
-			return failOpen("skip: agy guard (hasPayload=%v continuationActive=%v terminationReason=%q)",
-				hasStdinPayload, payload.ContinuationActive, payload.TerminationReason)
+		if !hasStdinPayload {
+			return failOpen("agy hook without a payload")
+		}
+		if due, outcome := agyCheckDue(payload); !due {
+			return silent(outcome, "skip: agy guard (event=%q invocationNum=%d continuationActive=%v terminationReason=%q rootConversationId=%q)",
+				payload.HookEventName, payload.InvocationNum, payload.ContinuationActive, payload.TerminationReason, payload.RootConversationID)
 		}
 	}
 
@@ -332,7 +363,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		if len(newProjects) > 0 {
 			_ = saveWatermark(wm.LastNudgedSeq)
 		}
-		return failOpen("")
+		return silent(hookOutcomeNothingNew, "")
 	}
 
 	counts := countHookItemsAbove(res, wm.LastNudgedSeq, newProjects)
@@ -377,7 +408,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		if advanceCursor > wm.LastNudgedSeq || len(newProjects) > 0 {
 			_ = saveWatermark(max(advanceCursor, wm.LastNudgedSeq))
 		}
-		return failOpen("")
+		return silent(hookOutcomeNothingNew, "")
 	}
 
 	// Atomically write last_nudged_seq BEFORE printing nudge!
@@ -385,8 +416,70 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("write watermark: %v", err)
 	}
 
-	writeHookCheckNudge(opts.harness, formatHookCheckNotice(agent, counts), stdout)
+	notice := formatHookCheckNotice(agent, counts)
+	if opts.harness == "agy" {
+		notice += agySandboxHint
+	}
+	if opts.harness == "agy" && payload.HookEventName == agyTurnStart {
+		writeAgyTurnStartNotice(notice, stdout)
+	} else {
+		writeHookCheckNudge(opts.harness, notice, stdout)
+	}
+	deps.count(opts.harness, hookOutcomeNudged)
 	return 0
+}
+
+const (
+	// agyTurnStart is the Antigravity hook event before each model call.
+	agyTurnStart = "PreInvocation"
+	// Antigravity runs shell commands in a sandbox where ~/.local/state is
+	// read-only, so the aira client cannot use its state directory there.
+	agySandboxHint = " (run_command needs BypassSandbox: true)"
+)
+
+// agyCheckDue decides whether one Antigravity hook event is a board check, and
+// what to count when it is not ("" for nothing: a model call in the middle of a
+// turn is not a check). Turn ends are skipped by name, not accepted by name: a
+// session parked in a tool such as swarm_wait ends with TERMINAL_CUSTOM_HOOK, and
+// an end nobody foresaw must not silence the board.
+//
+// covers: AIRA-428
+func agyCheckDue(p hookCheckStdin) (bool, string) {
+	if p.HookEventName == agyTurnStart && p.InvocationNum != 0 {
+		return false, ""
+	}
+	if p.RootConversationID != "" && p.RootConversationID != p.ConversationID {
+		return false, hookOutcomeSubagent
+	}
+	if p.HookEventName == agyTurnStart {
+		return true, ""
+	}
+	if p.ContinuationActive {
+		return false, hookOutcomeSkipped
+	}
+	switch p.TerminationReason {
+	case "", "ERROR", "USER_CANCELED", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED":
+		return false, hookOutcomeSkipped
+	}
+	return true, ""
+}
+
+// writeAgyTurnStartNotice adds the notice to the turn that is starting. Unlike a
+// continued Stop it causes no extra model call, so it cannot loop.
+func writeAgyTurnStartNotice(notice string, stdout io.Writer) {
+	if stdout == nil {
+		return
+	}
+	type message struct {
+		SystemMessage string `json:"systemMessage"`
+	}
+	type step struct {
+		SystemMessage message `json:"systemMessage"`
+	}
+	raw, _ := core.MarshalNoEscape(struct {
+		InjectSteps []step `json:"injectSteps"`
+	}{[]step{{message{notice}}}})
+	_, _ = stdout.Write(append(raw, '\n'))
 }
 
 func readBoundedWithContext(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
@@ -611,7 +704,8 @@ func countHookItemsAbove(res domain.PollResult, watermark int64, newProjects []s
 	return counts
 }
 
-// formatHookCheckNotice builds the one notice every harness gets. A harness
+// formatHookCheckNotice builds the one notice every harness gets (Antigravity's
+// is followed by the fixed agySandboxHint). A harness
 // delivers it with its own authority, so it holds counts and the reader's own
 // identity only, never a byte that another session chose.
 //

@@ -621,8 +621,8 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 
 	t.Run("agy", func(t *testing.T) {
 		wm := t.TempDir()
-		// Layer-1 skip on non-NO_TOOL_CALL or continuationActive=true -> empty protojson `{}`.
-		out, exit := runHook("agy", wm, `{"terminationReason":"TOOL_CALL","continuationActive":false}`)
+		// Layer-1 skip on a cancelled turn or continuationActive=true -> empty protojson `{}`.
+		out, exit := runHook("agy", wm, `{"terminationReason":"USER_CANCELED","continuationActive":false}`)
 		if exit != 0 || strings.TrimSpace(out) != "{}" {
 			t.Fatalf("agy Layer-1 skip: exit=%d out=%q", exit, out)
 		}

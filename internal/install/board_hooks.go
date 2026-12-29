@@ -13,6 +13,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"aira/internal/daemon"
+	"aira/internal/store"
 )
 
 const (
@@ -381,6 +384,8 @@ func reportBoardHooksStatus(d installDeps) {
 		statuses[HarnessOpenCode].state,
 	)
 
+	reportBoardHookChecks(d, statuses)
+
 	seenBinaries := map[string]bool{}
 	var binaries []string
 	anyActive := false
@@ -407,6 +412,62 @@ func reportBoardHooksStatus(d installDeps) {
 		} else {
 			d.logf("board hooks binary: absent (%s); re-run `aira install --board-hooks` from the aira you want hooks to call", bin)
 		}
+	}
+}
+
+const boardHookChecksDays = 14
+
+// reportBoardHookChecks says how often each harness ran its hook and what came of
+// it. A state of "ok" is only about the installed file: a harness can refuse to
+// load it, and a hook can give up every time.
+//
+// covers: AIRA-428
+func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
+	paths, err := d.daemonPaths()
+	var report store.VerbUseReport
+	if err == nil {
+		report, err = d.verbUse(paths, boardHookChecksDays)
+	}
+	if err != nil {
+		d.logf("board hook checks: unevaluated (%v)", err)
+		return
+	}
+	if report.CountingSince == "" {
+		d.logf("board hook checks: none counted yet for any harness")
+		return
+	}
+	totals, outcomes := map[string]int64{}, map[string]map[string]int64{}
+	for _, row := range report.Rows {
+		suffix, isCheck := strings.CutPrefix(row.Verb, daemon.VerbUseHookCheck)
+		if !isCheck {
+			continue
+		}
+		totals[row.Harness] += row.Count
+		if outcome := strings.TrimPrefix(suffix, "-"); outcome != "" {
+			if outcomes[row.Harness] == nil {
+				outcomes[row.Harness] = map[string]int64{}
+			}
+			outcomes[row.Harness][outcome] += row.Count
+		}
+	}
+	var line, unseen []string
+	for _, h := range allBoardHookHarnesses {
+		text := fmt.Sprintf("%s=%d", h, totals[h])
+		if len(outcomes[h]) > 0 {
+			var parts []string
+			for _, outcome := range sortedKeys(outcomes[h]) {
+				parts = append(parts, fmt.Sprintf("%s %d", outcome, outcomes[h][outcome]))
+			}
+			text += " (" + strings.Join(parts, ", ") + ")"
+		}
+		line = append(line, text)
+		if totals[h] == 0 && statuses[h].state != "absent" {
+			unseen = append(unseen, h)
+		}
+	}
+	d.logf("board hook checks, last %d days (counting since %s): %s", boardHookChecksDays, report.CountingSince, strings.Join(line, ", "))
+	for _, h := range unseen {
+		d.logf("board hooks detail: %s: installed, but no check was counted: either %s has not finished a turn since, or it does not load or run the hook", h, h)
 	}
 }
 

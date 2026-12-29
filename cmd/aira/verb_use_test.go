@@ -63,7 +63,7 @@ func TestCLIVerbUseNamesTheInvokedVerb(t *testing.T) {
 		{"msg tok-3f9a1c77", ""},
 		{"worktree tok-3f9a1c77", ""},
 	} {
-		if got, _ := cliVerb(strings.Fields(tc.line)); got != tc.want {
+		if got := cliVerb(strings.Fields(tc.line)); got != tc.want {
 			t.Errorf("aira %s counts as %q, want %q", tc.line, got, tc.want)
 		}
 	}
@@ -81,7 +81,7 @@ func TestEveryCLIVerbIsCounted(t *testing.T) {
 		verbs[verb] = true
 	}
 	for verb := range verbs {
-		if got, _ := cliVerb([]string{verb}); got == "" {
+		if got := cliVerb([]string{verb}); got == "" {
 			t.Errorf("aira %s would not be counted", verb)
 		}
 	}
@@ -92,13 +92,14 @@ func TestEveryCLIVerbIsCounted(t *testing.T) {
 func TestVerbUseFaceAndHarness(t *testing.T) {
 	got := captureVerbUse(t)
 	countCLIVerbUse([]string{"ready"})
-	countCLIVerbUse([]string{"msg", "hook-check", "--harness", "opencode"})
+	countCLIVerbUse([]string{"msg", "hook-check", "--harness", "opencode"}) // counted when the check ends
+	countHookCheck("opencode", hookOutcomeFailed)
 	t.Setenv("CODEX_THREAD_ID", "0199c5a0-7f5e-7d10-8e53-0242ac120002")
 	countCLIVerbUse([]string{"ready"})
-	countCLIVerbUse([]string{"msg", "hook-check", "--harness=plain"})
-	countCLIVerbUse([]string{"msg", "hook-check", "--harness", "agy"})
+	countHookCheck("plain", hookOutcomeNudged)
+	countHookCheck("agy", hookOutcomeNothingNew)
 	countCLIVerbUse([]string{"no-such-verb"})
-	want := []string{"ready/cli/unknown", "msg-hook-check/hook/opencode", "ready/cli/codex", "msg-hook-check/hook/codex", "msg-hook-check/hook/agy"}
+	want := []string{"ready/cli/unknown", "msg-hook-check-failed/hook/opencode", "ready/cli/codex", "msg-hook-check-nudged/hook/codex", "msg-hook-check-nothing-new/hook/agy"}
 	if !reflect.DeepEqual(*got, want) {
 		t.Fatalf("counted %q, want %q", *got, want)
 	}

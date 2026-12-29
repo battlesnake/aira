@@ -79,6 +79,9 @@ func TestMsgHookCheckNoticeCarriesNoPeerText(t *testing.T) {
 				text = fields["nudge"]
 			}
 		}
+		if harness == "agy" {
+			text = strings.TrimSuffix(text, agySandboxHint)
+		}
 		if text != want {
 			t.Errorf("%s notice = %q, want %q", harness, text, want)
 		}

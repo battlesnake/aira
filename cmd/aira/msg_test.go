@@ -499,7 +499,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 		}{
 			{"claude", `{"stop_hook_active":true,"session_id":"01957d4a-0000-7000-8000-000000000001"}`, ""},
 			{"codex", `{"stop_hook_active":true,"session_id":"thr-1"}`, ""},
-			{"agy", `{"terminationReason":"TOOL_CALL","continuationActive":false,"conversationId":"c1"}`, "{}"},
+			{"agy", `{"terminationReason":"USER_CANCELED","continuationActive":false,"conversationId":"c1"}`, "{}"},
 			{"agy", `{"terminationReason":"NO_TOOL_CALL","continuationActive":true,"conversationId":"c1"}`, "{}"},
 			{"agy", ``, "{}"},
 		}

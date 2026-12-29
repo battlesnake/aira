@@ -1,4 +1,13 @@
 {
+  "aira-board-turn-start": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "@@AIRA_COMMAND@@",
+        "timeout": 5
+      }
+    ]
+  },
   "aira-board-stop": {
     "Stop": [
       {

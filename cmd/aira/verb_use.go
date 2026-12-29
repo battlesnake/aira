@@ -20,7 +20,8 @@ import (
 // The per-verb use counter (AIRA-418). Every face counts at its own entry, once
 // per invocation, rather than at the daemon's request switch or in core.Do: many
 // verbs reach neither, one invocation can send several requests, and a TUI
-// refresh or a hook's own board query is a request nobody invoked.
+// refresh or a hook's own board query is a request nobody invoked. A hook check is
+// the one exception: it counts when it finishes, under its outcome.
 
 // countVerbUse sends one count. It does nothing until main sets it to
 // sendVerbUse, so tests never count themselves in a live daemon.
@@ -33,18 +34,21 @@ func sendVerbUse(verb, face, harness string) {
 }
 
 func countCLIVerbUse(argv []string) {
-	verb, args := cliVerb(argv)
-	if verb == "" {
+	verb := cliVerb(argv)
+	if verb == "" || verb == daemon.VerbUseHookCheck {
 		return
 	}
-	face, harness := daemon.VerbUseFaceCLI, runner.SessionHarnessKindFromEnv()
-	if verb == "msg-hook-check" {
-		face = daemon.VerbUseFaceHook
-		if named := optionValue(args, "--harness"); runner.IsSessionHarness(named) {
-			harness = named
-		}
+	countVerbUse(verb, daemon.VerbUseFaceCLI, runner.SessionHarnessKindFromEnv())
+}
+
+// countHookCheck counts one finished `aira msg hook-check` under its outcome.
+//
+// covers: AIRA-428
+func countHookCheck(harness, outcome string) {
+	if !runner.IsSessionHarness(harness) {
+		harness = runner.SessionHarnessKindFromEnv()
 	}
-	countVerbUse(verb, face, harness)
+	countVerbUse(daemon.VerbUseHookCheck+"-"+outcome, daemon.VerbUseFaceHook, harness)
 }
 
 func countMCPVerbUse(call preparedMCPCall) {
@@ -67,38 +71,38 @@ func countTUIVerbUse(verb string) {
 }
 
 // cliVerb names the verb argv invokes, in the spelling the MCP face uses for the
-// same operation (`confine --list` is confine-list, `msg post` is msg-post), and
-// returns the arguments after it. It returns "" for anything that is not a known
-// verb, so no text a user typed can reach the counter, and for the processes aira
-// starts itself (`__...`, `aira daemon`).
-func cliVerb(argv []string) (string, []string) {
+// same operation (`confine --list` is confine-list, `msg post` is msg-post). It
+// returns "" for anything that is not a known verb, so no text a user typed can
+// reach the counter, and for the processes aira starts itself (`__...`, `aira
+// daemon`).
+func cliVerb(argv []string) string {
 	if helpVerb, _, ok := preParseHelpVerb(argv); ok && knownVerb(helpVerb) {
-		return "help", nil
+		return "help"
 	}
 	args, _, _ := removeScopeDir(argv)
 	args, _ = removeJSON(args)
 	if len(args) == 0 {
-		return "help", nil
+		return "help"
 	}
 	if isVersionSpelling(args[0]) {
-		return "version", nil
+		return "version"
 	}
 	verb, rest := strings.ToLower(args[0]), args[1:]
 	switch verb {
 	case "help", "--help", "-h":
-		return "help", nil
+		return "help"
 	case "daemon":
 		if len(rest) == 0 || rest[0] == "serve" {
-			return "", nil
+			return ""
 		}
 	case "msg":
 		if len(rest) == 0 {
-			return "help", nil
+			return "help"
 		}
-		return msgVerb(rest[0]), rest[1:]
+		return msgVerb(rest[0])
 	case "worktree":
 		if len(rest) == 0 {
-			return "", nil
+			return ""
 		}
 		verb = "worktree-" + strings.ToLower(rest[0])
 	case "confine":
@@ -107,15 +111,15 @@ func cliVerb(argv []string) (string, []string) {
 				break
 			}
 			if name, _, _ := strings.Cut(arg, "="); confineManagementFlags[name] {
-				return "confine-" + strings.TrimPrefix(name, "--"), nil
+				return "confine-" + strings.TrimPrefix(name, "--")
 			}
 		}
 	}
 	verb = core.CanonicalVerb(verb)
 	if !knownVerb(verb) {
-		return "", nil
+		return ""
 	}
-	return verb, rest
+	return verb
 }
 
 // msgVerb names one board operation, or "" when there is no such operation.
@@ -141,19 +145,6 @@ func knownVerb(verb string) bool {
 	}
 	_, found := verbHelpResponse(verb)
 	return found
-}
-
-// optionValue returns the value of a `--name value` or `--name=value` option.
-func optionValue(args []string, name string) string {
-	for index, arg := range args {
-		if value, ok := strings.CutPrefix(arg, name+"="); ok {
-			return value
-		}
-		if arg == name && index+1 < len(args) {
-			return args[index+1]
-		}
-	}
-	return ""
 }
 
 const defaultVerbUseDays = 14
