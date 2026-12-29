@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use intel_proto::{codes, IndexState, RpcRequest, RpcResponse, MAX_FRAME_BYTES};
+use intel_proto::{codes, RpcRequest, RpcResponse, MAX_FRAME_BYTES};
 use thiserror::Error;
 
 use crate::{IntelServer, ServerError};
@@ -315,7 +315,7 @@ pub(crate) fn run_accept_loop(
                             "",
                             codes::U_INTEL_UNEVALUATED,
                             format!("server connection limit ({max_connections}) reached"),
-                            IndexState::missing(),
+                            None,
                             0,
                         );
                         let mut writer = stream;
@@ -387,7 +387,7 @@ fn handle_connection(server: Arc<IntelServer>, stream: UnixStream) {
                     "",
                     codes::E_INTEL_PROTOCOL,
                     format!("request frame exceeds maximum size of {max_bytes} bytes"),
-                    IndexState::missing(),
+                    None,
                     start.elapsed().as_millis() as u64,
                 );
                 if write_ndjson_response(&mut writer, &resp).is_err() {
@@ -399,7 +399,7 @@ fn handle_connection(server: Arc<IntelServer>, stream: UnixStream) {
                     "",
                     codes::E_INTEL_PROTOCOL,
                     format!("request frame exceeds maximum size of {max_bytes} bytes"),
-                    IndexState::missing(),
+                    None,
                     start.elapsed().as_millis() as u64,
                 );
                 let _ = write_ndjson_response(&mut writer, &resp);
@@ -416,7 +416,7 @@ fn process_raw_frame(server: &IntelServer, bytes: &[u8], start: Instant) -> RpcR
             "",
             codes::E_INTEL_PROTOCOL,
             "empty JSON frame",
-            IndexState::missing(),
+            None,
             start.elapsed().as_millis() as u64,
         );
     }
@@ -428,7 +428,7 @@ fn process_raw_frame(server: &IntelServer, bytes: &[u8], start: Instant) -> RpcR
                 "",
                 codes::E_INTEL_PROTOCOL,
                 format!("invalid UTF-8 frame: {e}"),
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             );
         }
@@ -442,7 +442,7 @@ fn process_raw_frame(server: &IntelServer, bytes: &[u8], start: Instant) -> RpcR
                 req_id,
                 codes::E_INTEL_PROTOCOL,
                 format!("malformed RPC request: {err}"),
-                IndexState::missing(),
+                None,
                 start.elapsed().as_millis() as u64,
             )
         }

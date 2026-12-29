@@ -1235,12 +1235,15 @@ mod tests {
         ];
         let start = Instant::now();
         let grace = Duration::from_millis(200);
-        let out = run_command_with_timeout_and_term_grace(&argv, Path::new("."), None, 120, grace)
+        // The shell must have set its trap before the signal comes.
+        let limit = Duration::from_secs(2);
+        let ms = limit.as_millis() as u64;
+        let out = run_command_with_timeout_and_term_grace(&argv, Path::new("."), None, ms, grace)
             .expect("timeout run");
         assert!(out.timed_out);
-        assert!(start.elapsed() >= grace, "{:?}", start.elapsed());
+        assert!(start.elapsed() >= limit + grace, "{:?}", start.elapsed());
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(20),
             "{:?}",
             start.elapsed()
         );

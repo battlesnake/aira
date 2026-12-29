@@ -8,11 +8,11 @@ use std::path::Path;
 
 use intel_parse::{github_slug, DefaultMarkdownExtractor, MarkdownExtractor};
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, glob_matches, redact_json_value, redact_secrets_str,
+    codes, edge_kind, glob_matches, json_tokens, redact_json_value, redact_secrets_str,
     CitationSite, CommitRecord, DocSection, DocsConfig, DocsOperation, DocsParams, DocsResult,
     ExclusionsSummary, GpuMapSummary, IndexHint, IndexState, IntelConfig, LanguageCount,
     LedgerClassSchema, LedgerDetail, LedgerRecord, RepoMapResult, TokenBudget, TopDocSummary,
-    UnitCount,
+    UnitCount, DEFAULT_BUDGET_TOKENS, REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
@@ -23,8 +23,6 @@ use crate::util::{
 };
 use crate::{ToolError, ToolOutcome};
 
-const DEFAULT_DOCS_BUDGET_TOKENS: u32 = 600;
-const DEFAULT_MAP_BUDGET_TOKENS: u32 = 350;
 const MAX_SEARCH_PREVIEW_CHARS: usize = 140;
 const MAX_LEDGER_COMMITS: usize = 5;
 const MAX_MAP_UNITS: usize = 24;
@@ -42,6 +40,9 @@ const BUILTIN_DEAD_STATUSES: &[&str] = &[
     "rejected",
 ];
 
+/// The totals, field names and GPU summary of a repository map.
+const MAP_TOTALS_TOKENS: u32 = 90;
+
 /// Execute `aira_docs`.
 pub fn handle_docs(
     store: &dyn IndexStore,
@@ -52,7 +53,8 @@ pub fn handle_docs(
     let aira_cfg = load_aira_config(worktree_dir)?;
     let intel_cfg = aira_cfg.intel.clone().unwrap_or_default();
     let index_state = store.index_state(scope)?;
-    let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT_DOCS_BUDGET_TOKENS);
+    let mut budget = TokenBudget::from_optional(params.budget_tokens, DEFAULT_BUDGET_TOKENS);
+    budget.charge(REPLY_OVERHEAD_TOKENS);
 
     match params.operation {
         DocsOperation::Section => handle_section(
@@ -90,11 +92,7 @@ pub fn handle_docs(
             &mut budget,
             index_state,
         ),
-        DocsOperation::Map => {
-            let mut map_budget =
-                TokenBudget::from_optional(params.budget_tokens, DEFAULT_MAP_BUDGET_TOKENS);
-            handle_map(store, scope, worktree_dir, &intel_cfg, &mut map_budget)
-        }
+        DocsOperation::Map => handle_map(store, scope, worktree_dir, &intel_cfg, &mut budget),
     }
 }
 
@@ -161,7 +159,8 @@ fn handle_section(
         ToolError::NotFound(format!("section `{query}` not found in `{rel_path}`"))
     })?;
 
-    let mut slice = read_redacted_slice(
+    budget.charge(json_tokens(&matched));
+    let slice = read_redacted_slice(
         store,
         scope,
         &rel_path,
@@ -170,9 +169,7 @@ fn handle_section(
         Some(matched.heading.clone()),
     )?;
 
-    let (fitted, truncated) = budget.truncate_text(&slice.content);
-    slice.content = fitted;
-    slice.truncated = truncated;
+    let (slice, truncated) = budget.fit_slice(slice);
 
     let mut retired_warnings = Vec::new();
     if matched.retired {
@@ -186,7 +183,7 @@ fn handle_section(
         DocsResult {
             operation: DocsOperation::Section,
             sections: vec![matched],
-            slices: vec![slice],
+            slices: slice.into_iter().collect(),
             ledger_entries: Vec::new(),
             index_hints: Vec::new(),
             retired_warnings,
@@ -316,19 +313,9 @@ fn handle_toc(
         })?;
     let _ = resolve_worktree_path(worktree_dir, raw_path)?;
     let rel_path = normalize_rel_path(worktree_dir, raw_path);
-    let all_sections = load_doc_sections(store, scope, worktree_dir, &rel_path, docs_cfg)?;
+    let mut out = load_doc_sections(store, scope, worktree_dir, &rel_path, docs_cfg)?;
 
-    let mut out = Vec::new();
-    let mut truncated = false;
-    for sec in all_sections {
-        let cost = estimate_tokens(&sec.heading) + estimate_tokens(&sec.slug) + 8;
-        if budget.try_consume(cost) {
-            out.push(sec);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
+    let truncated = budget.fit(&mut out);
 
     let mut retired_warnings = Vec::new();
     if out.first().is_some_and(|s| s.retired) || doc_weight_and_retired(&rel_path, docs_cfg).1 {
@@ -434,10 +421,12 @@ fn handle_ledger(
             record.is_dead = true;
         }
         if record.is_dead {
-            retired_warnings.push(format!(
+            let warning = format!(
                 "dead/retired ledger entry `{}` has status `{}` — do not treat as active",
                 record.id, record.status
-            ));
+            );
+            budget.charge(json_tokens(&warning));
+            retired_warnings.push(warning);
         }
 
         // Last 5 commits touching this ledger entry's file or mentioning its ID.
@@ -492,73 +481,34 @@ fn handle_ledger(
 
         let mut detail = LedgerDetail {
             record,
-            recent_commits: commits,
-            covers_sites,
-            verifies_sites,
+            recent_commits: Vec::new(),
+            covers_sites: Vec::new(),
+            verifies_sites: Vec::new(),
             class_schema,
         };
 
-        // Enforce token budget cleanly.
-        let base_cost = estimate_tokens(&detail.record.title)
-            + estimate_tokens(&detail.record.status)
-            + detail
-                .record
-                .body_excerpt
-                .as_deref()
-                .map(estimate_tokens)
-                .unwrap_or(0)
-            + 20;
-        if !budget.try_consume(base_cost) {
-            if entries.is_empty() {
-                if let Some(ref body) = detail.record.body_excerpt {
-                    let (cut, was_cut) = budget.truncate_text(body);
-                    detail.record.body_excerpt = if cut.is_empty() { None } else { Some(cut) };
-                    truncated |= was_cut;
-                } else {
-                    truncated = true;
-                }
-                entries.push(detail);
-            } else {
-                truncated = true;
+        // The entry itself comes first. The first entry gives up its schema and the end of a
+        // long body before it is left out.
+        if !budget.try_consume(json_tokens(&detail)) {
+            truncated = true;
+            if !entries.is_empty() {
                 break;
             }
-        } else {
-            // Trim commits/sites if remaining budget is tight.
-            let mut kept_commits = Vec::new();
-            for c in detail.recent_commits {
-                if budget.try_consume(estimate_tokens(&c.subject) + 6) {
-                    kept_commits.push(c);
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
-            detail.recent_commits = kept_commits;
-
-            let mut kept_covers = Vec::new();
-            for s in detail.covers_sites {
-                if budget.try_consume(estimate_tokens(&s.file) + 4) {
-                    kept_covers.push(s);
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
-            detail.covers_sites = kept_covers;
-
-            let mut kept_verifies = Vec::new();
-            for s in detail.verifies_sites {
-                if budget.try_consume(estimate_tokens(&s.file) + 4) {
-                    kept_verifies.push(s);
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
-            detail.verifies_sites = kept_verifies;
-
-            entries.push(detail);
+            detail.class_schema = None;
+            let body = detail.record.body_excerpt.take().unwrap_or_default();
+            budget.charge(json_tokens(&detail));
+            let (body, _) = budget.truncate_text(&body);
+            detail.record.body_excerpt = (!body.is_empty()).then_some(body);
         }
+        truncated |= budget.fit(&mut covers_sites);
+        truncated |= budget.fit(&mut verifies_sites);
+        truncated |= budget.fit(&mut commits);
+        entries.push(LedgerDetail {
+            recent_commits: commits,
+            covers_sites,
+            verifies_sites,
+            ..detail
+        });
     }
 
     Ok(ToolOutcome::ok(
@@ -731,25 +681,13 @@ fn handle_search(
     let mut retired_matched: Vec<(String, String)> = Vec::new();
     let mut truncated = false;
 
-    // Reserve envelope overhead so `docs --op search` stays crisp inside `budget_tokens`.
-    let _ = budget.try_consume(24);
-
     for (_, _, mut sec) in scored {
         sec.blob_sha = None;
         sec.heading =
             compact_one_line_preview(&redact_secrets_str(&sec.heading), MAX_SEARCH_PREVIEW_CHARS);
         sec.slug = compact_one_line_preview(&sec.slug, MAX_SEARCH_PREVIEW_CHARS);
 
-        let cost = estimate_tokens(&sec.path)
-            + estimate_tokens(&sec.heading)
-            + estimate_tokens(&sec.slug)
-            + sec
-                .section_num
-                .as_deref()
-                .map(|n| estimate_tokens(n) + 4)
-                .unwrap_or(0)
-            + 30;
-        if budget.try_consume(cost) {
+        if budget.try_consume(json_tokens(&sec)) {
             if sec.retired {
                 retired_matched.push((sec.path.clone(), sec.heading.clone()));
             }
@@ -840,23 +778,14 @@ fn handle_index_hint(
     }
 
     let mut hints = Vec::new();
-    let mut truncated = false;
 
     for idx_file in candidates {
         let full = resolve_worktree_path(worktree_dir, &idx_file)?;
         let content = std::fs::read_to_string(&full)?;
         let hint = analyze_index_file(&idx_file, &content, target_doc.as_deref());
-        let cost = estimate_tokens(&hint.index_file)
-            + estimate_tokens(&hint.suggested_section)
-            + estimate_tokens(&hint.suggested_line)
-            + 6;
-        if budget.try_consume(cost) {
-            hints.push(hint);
-        } else {
-            truncated = true;
-            break;
-        }
+        hints.push(hint);
     }
+    let truncated = budget.fit(&mut hints);
 
     if hints.is_empty() {
         return Err(ToolError::NotFound(
@@ -1080,7 +1009,7 @@ fn handle_map(
         }
     }
 
-    let mut all_units: Vec<UnitCount> = unit_buckets
+    let mut units: Vec<UnitCount> = unit_buckets
         .into_iter()
         .map(|((kind, prefix), (files, symbols))| UnitCount {
             kind,
@@ -1089,7 +1018,7 @@ fn handle_map(
             symbols,
         })
         .collect();
-    all_units.sort_by(|a, b| {
+    units.sort_by(|a, b| {
         b.symbols
             .cmp(&a.symbols)
             .then_with(|| b.files.cmp(&a.files))
@@ -1098,13 +1027,13 @@ fn handle_map(
     });
 
     let mut truncated = false;
-    if all_units.len() > MAX_MAP_UNITS {
-        all_units.truncate(MAX_MAP_UNITS);
+    if units.len() > MAX_MAP_UNITS {
+        units.truncate(MAX_MAP_UNITS);
         truncated = true;
     }
 
     // 2. Languages sorted by file count descending.
-    let mut all_languages: Vec<LanguageCount> = stats
+    let mut languages: Vec<LanguageCount> = stats
         .languages
         .iter()
         .map(|(language, files)| LanguageCount {
@@ -1112,7 +1041,7 @@ fn handle_map(
             files: *files,
         })
         .collect();
-    all_languages.sort_by(|a, b| {
+    languages.sort_by(|a, b| {
         b.files
             .cmp(&a.files)
             .then_with(|| a.language.cmp(&b.language))
@@ -1147,7 +1076,7 @@ fn handle_map(
         .take(MAX_MAP_TOP_DOCS)
         .cloned()
         .collect();
-    let all_top_docs = if !high_weight_docs.is_empty() {
+    let mut top_docs = if !high_weight_docs.is_empty() {
         high_weight_docs
     } else {
         non_retired_docs
@@ -1157,7 +1086,7 @@ fn handle_map(
     };
 
     // 4. Configured index files, plugins, checkers.
-    let mut all_index_files: Vec<String> = if !intel_cfg.docs.index_files.is_empty() {
+    let mut index_files: Vec<String> = if !intel_cfg.docs.index_files.is_empty() {
         intel_cfg.docs.index_files.clone()
     } else {
         DEFAULT_INDEX_FILES
@@ -1167,21 +1096,21 @@ fn handle_map(
             .collect()
     };
     let mut seen_idx = HashSet::new();
-    all_index_files.retain(|f| seen_idx.insert(f.clone()));
+    index_files.retain(|f| seen_idx.insert(f.clone()));
 
-    let mut all_plugins = Vec::new();
+    let mut plugins = Vec::new();
     if intel_cfg.plugins.edges.is_some() {
-        all_plugins.push("edges".to_string());
+        plugins.push("edges".to_string());
     }
     if intel_cfg.plugins.impact.is_some() {
-        all_plugins.push("impact".to_string());
+        plugins.push("impact".to_string());
     }
     if intel_cfg.plugins.log_parsers.is_some() {
-        all_plugins.push("log_parsers".to_string());
+        plugins.push("log_parsers".to_string());
     }
 
-    let mut all_checkers: Vec<String> = intel_cfg.checkers.keys().cloned().collect();
-    all_checkers.sort();
+    let mut checkers: Vec<String> = intel_cfg.checkers.keys().cloned().collect();
+    checkers.sort();
 
     // 5. Exclusions summary (exclude_globs + retired doc globs).
     let mut seen_excl = HashSet::new();
@@ -1201,14 +1130,14 @@ fn handle_map(
         }
     }
     let total_globs = all_exclusions.len();
-    let mut notable_exclusions: Vec<String> = all_exclusions
+    let mut notable: Vec<String> = all_exclusions
         .iter()
         .filter(|g| is_notable_exclusion_glob(g))
         .take(MAX_MAP_NOTABLE_EXCLUSIONS)
         .cloned()
         .collect();
-    if notable_exclusions.is_empty() {
-        notable_exclusions = all_exclusions
+    if notable.is_empty() {
+        notable = all_exclusions
             .into_iter()
             .take(MAX_MAP_NOTABLE_EXCLUSIONS)
             .collect();
@@ -1229,85 +1158,15 @@ fn handle_map(
         embeddings_count: stats.embeddings_total,
     };
 
-    // 7. Apply token budget across variable-length lists.
-    let _ = budget.try_consume(20); // scalar totals + gpu + exclusions count
-
-    let mut languages = Vec::new();
-    for lang in all_languages {
-        let cost = estimate_tokens(&lang.language) + 3;
-        if budget.try_consume(cost) {
-            languages.push(lang);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut units = Vec::new();
-    for unit in all_units {
-        let cost = estimate_tokens(&unit.kind) + estimate_tokens(&unit.prefix) + 5;
-        if budget.try_consume(cost) {
-            units.push(unit);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut top_docs = Vec::new();
-    for doc in all_top_docs {
-        let cost = estimate_tokens(&doc.path) + 4;
-        if budget.try_consume(cost) {
-            top_docs.push(doc);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut index_files = Vec::new();
-    for f in all_index_files {
-        let cost = estimate_tokens(&f) + 2;
-        if budget.try_consume(cost) {
-            index_files.push(f);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut plugins = Vec::new();
-    for p in all_plugins {
-        let cost = estimate_tokens(&p) + 2;
-        if budget.try_consume(cost) {
-            plugins.push(p);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut checkers = Vec::new();
-    for c in all_checkers {
-        let cost = estimate_tokens(&c) + 2;
-        if budget.try_consume(cost) {
-            checkers.push(c);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
-
-    let mut notable = Vec::new();
-    for g in notable_exclusions {
-        let cost = estimate_tokens(&g) + 2;
-        if budget.try_consume(cost) {
-            notable.push(g);
-        } else {
-            truncated = true;
-            break;
-        }
-    }
+    // 7. Apply the token budget to the lists.
+    budget.charge(MAP_TOTALS_TOKENS);
+    truncated |= budget.fit(&mut languages);
+    truncated |= budget.fit(&mut units);
+    truncated |= budget.fit(&mut top_docs);
+    truncated |= budget.fit(&mut index_files);
+    truncated |= budget.fit(&mut plugins);
+    truncated |= budget.fit(&mut checkers);
+    truncated |= budget.fit(&mut notable);
 
     let repo_map = RepoMapResult {
         files_total: stats.files_total,

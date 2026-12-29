@@ -6,10 +6,10 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use intel_proto::{
-    codes, estimate_tokens, is_denied_secret_path, redact_as, redact_secrets_str, redact_slice,
+    codes, is_denied_secret_path, json_tokens, redact_as, redact_secrets_str, redact_slice,
     DiagnoseParams, DiagnoseResult, FailureCluster, IntelConfig, LogParserPluginInput,
     PluginLogFailure, ResponseStatus, SourceSlice, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS,
-    DEFAULT_PLUGIN_TIMEOUT_MS,
+    DEFAULT_PLUGIN_TIMEOUT_MS, REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use regex::Regex;
@@ -21,8 +21,9 @@ use crate::{DiagnoseResponse, LogError};
 
 const SLICE_CONTEXT_BEFORE: u32 = 4;
 const SLICE_CONTEXT_AFTER: u32 = 5;
-const MIN_PARTIAL_SLICE_TOKENS: u32 = 25;
 const MIN_PARTIAL_EXCERPT_TOKENS: u32 = 15;
+/// The name of a field that is left out when it is empty, such as `"callee_slice":`.
+const FIELD_NAME_TOKENS: u32 = 4;
 const UNPARSED_TAIL_LINES: usize = 30;
 
 static HEX_ADDR_RE: LazyLock<Regex> =
@@ -453,17 +454,20 @@ fn truncate_warning_preserving_tail(warning: &str, budget: &mut TokenBudget) -> 
     if avail_tokens == 0 {
         return (String::new(), true);
     }
-    let max_chars = (avail_tokens as usize).saturating_mul(4);
+    let mut room = (avail_tokens as usize).saturating_mul(4);
     if let Some((hdr, body)) = warning.split_once(":\n") {
         if warning.starts_with("tail excerpt") {
             let prefix = format!("{hdr}:\n");
             let prefix_chars = prefix.chars().count();
-            if max_chars > prefix_chars + 8 {
-                let (tail_cut, was_cut) = truncate_from_front_chars(body, max_chars - prefix_chars);
+            while room > prefix_chars + 8 {
+                let (tail_cut, was_cut) = truncate_from_front_chars(body, room - prefix_chars);
                 let combined = format!("{prefix}{tail_cut}");
-                let consumed = estimate_tokens(&combined).min(avail_tokens);
-                let _ = budget.try_consume(consumed);
-                return (combined, was_cut);
+                let cost = json_tokens(&combined);
+                if budget.try_consume(cost) {
+                    return (combined, was_cut);
+                }
+                // Escaped characters cost more than one byte.
+                room = room.saturating_sub((cost - avail_tokens) as usize * 2);
             }
         }
     }
@@ -800,10 +804,10 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
     let mut budget = TokenBudget::new(budget_limit);
     let mut truncated = false;
 
-    // Reserve minimal envelope cost (source + tool + warnings).
-    let env_tokens = estimate_tokens(&result.source)
-        + result.tool.as_deref().map(estimate_tokens).unwrap_or(0)
-        + 6;
+    let warnings = std::mem::take(&mut result.warnings);
+    let original_clusters = std::mem::take(&mut result.clusters);
+    // What the reply costs without the items of its lists.
+    let env_tokens = REPLY_OVERHEAD_TOKENS + json_tokens(&*result) + 2 * FIELD_NAME_TOKENS;
     if !budget.try_consume(env_tokens) {
         // Tiny budget: consume all remaining if envelope exceeds it? Leave room for at least 1 cluster core.
         let half = budget.limit() / 4;
@@ -812,10 +816,10 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
 
     // Keep warnings bounded inside envelope budget (when clusters are empty, e.g.
     // unevaluated tail excerpt, allow warnings to use full remaining budget cleanly).
-    let no_clusters = result.clusters.is_empty();
+    let no_clusters = original_clusters.is_empty();
     let mut kept_warnings = Vec::new();
-    for w in std::mem::take(&mut result.warnings) {
-        let cost = estimate_tokens(&w);
+    for w in warnings {
+        let cost = json_tokens(&w);
         let max_share = if no_clusters {
             budget.remaining()
         } else {
@@ -835,7 +839,6 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
     }
     result.warnings = kept_warnings;
 
-    let original_clusters = std::mem::take(&mut result.clusters);
     if original_clusters.is_empty() {
         return truncated;
     }
@@ -857,15 +860,14 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
             raw_excerpt: cluster.raw_excerpt.take(),
         };
 
-        let core_cost = estimate_cluster_core_tokens(&cluster);
-        if budget.try_consume(core_cost) {
+        if budget.try_consume(json_tokens(&cluster)) {
             kept_clusters.push(cluster);
             pending_rich.push(rich);
         } else if kept_clusters.is_empty() {
             // Always surface at least the top failure cluster + rerun_cmd even under tiny budgets.
             truncated = true;
             if let Some(ref cmd) = cluster.rerun_cmd {
-                let cmd_cost = estimate_tokens(cmd);
+                let cmd_cost = json_tokens(cmd);
                 if !budget.try_consume(cmd_cost) {
                     let (cut_cmd, _) = budget.truncate_text(cmd);
                     cluster.rerun_cmd = (!cut_cmd.is_empty()).then_some(cut_cmd);
@@ -891,27 +893,20 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
     // Pass 2: attach slices (callee + test) and excerpts with remaining budget.
     for (cluster, rich) in kept_clusters.iter_mut().zip(pending_rich) {
         if let Some(slice) = rich.callee_slice {
-            if let Some((fitted, was_cut)) = fit_slice(slice, &mut budget) {
-                cluster.callee_slice = Some(fitted);
-                if was_cut {
-                    truncated = true;
-                }
-            } else {
-                truncated = true;
-            }
+            budget.charge(FIELD_NAME_TOKENS);
+            let (fitted, was_cut) = budget.fit_slice(slice);
+            cluster.callee_slice = fitted;
+            truncated |= was_cut;
         }
         if let Some(slice) = rich.test_slice {
-            if let Some((fitted, was_cut)) = fit_slice(slice, &mut budget) {
-                cluster.test_slice = Some(fitted);
-                if was_cut {
-                    truncated = true;
-                }
-            } else {
-                truncated = true;
-            }
+            budget.charge(FIELD_NAME_TOKENS);
+            let (fitted, was_cut) = budget.fit_slice(slice);
+            cluster.test_slice = fitted;
+            truncated |= was_cut;
         }
         if let Some(excerpt) = rich.raw_excerpt {
-            let cost = estimate_tokens(&excerpt);
+            budget.charge(FIELD_NAME_TOKENS);
+            let cost = json_tokens(&excerpt);
             if budget.try_consume(cost) {
                 cluster.raw_excerpt = Some(excerpt);
             } else if budget.remaining() >= MIN_PARTIAL_EXCERPT_TOKENS {
@@ -930,45 +925,4 @@ fn enforce_budget(result: &mut DiagnoseResult, budget_limit: u32) -> bool {
 
     result.clusters = kept_clusters;
     truncated
-}
-
-fn estimate_cluster_core_tokens(cluster: &FailureCluster) -> u32 {
-    let mut total = 6u32; // structural keys (id, fingerprint, count)
-    total = total.saturating_add(estimate_tokens(&cluster.summary));
-    if let Some(ref f) = cluster.file {
-        total = total.saturating_add(estimate_tokens(f) + 1);
-    }
-    if let Some(ref cf) = cluster.callee_file {
-        total = total.saturating_add(estimate_tokens(cf) + 1);
-    }
-    if let Some(ref rd) = cluster.rule_doc {
-        total = total.saturating_add(estimate_tokens(rd));
-    }
-    if let Some(ref rc) = cluster.rerun_cmd {
-        total = total.saturating_add(estimate_tokens(rc));
-    }
-    total
-}
-
-fn fit_slice(mut slice: SourceSlice, budget: &mut TokenBudget) -> Option<(SourceSlice, bool)> {
-    let header_cost = estimate_tokens(&slice.path) + 4;
-    let content_cost = estimate_tokens(&slice.content);
-    let total_cost = header_cost.saturating_add(content_cost);
-
-    if budget.try_consume(total_cost) {
-        return Some((slice, false));
-    }
-
-    if budget.remaining() < header_cost.saturating_add(MIN_PARTIAL_SLICE_TOKENS) {
-        return None;
-    }
-
-    let _ = budget.try_consume(header_cost);
-    let (cut, was_cut) = budget.truncate_text(&slice.content);
-    if cut.is_empty() {
-        return None;
-    }
-    slice.content = cut;
-    slice.truncated = slice.truncated || was_cut;
-    Some((slice, was_cut))
 }

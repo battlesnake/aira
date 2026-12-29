@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use intel_proto::{
     codes, resolve_socket_path, DiagnoseParams, DocsOperation, DocsParams, DoctorParams,
-    EmbedParams, EmbedScope, ImpactOperation, ImpactParams, IndexParams, IndexState,
-    InspectOperation, InspectParams, MetricsParams, RpcRequest, RpcResponse, ScoutParams,
-    SyncParams, ToolName, DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET, ENV_AIRA_INTEL_SOCKET,
+    EmbedParams, EmbedScope, ImpactOperation, ImpactParams, IndexParams, InspectOperation,
+    InspectParams, MetricsParams, RpcRequest, RpcResponse, ScoutParams, SyncParams, ToolName,
+    DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_SLOTS, DEFAULT_VRAM_BUDGET, ENV_AIRA_INTEL_SOCKET,
     MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
 };
 use intel_server::{
@@ -79,7 +79,7 @@ SUBCOMMANDS:\n\
   ping        [--socket PATH] [--direct]\n\
   index       [--repo PATH] [--scip PATH] [--force] [--socket PATH] [--direct]\n\
   sync        [--repo PATH] [--force] [--socket PATH] [--direct]\n\
-  inspect     <TARGET> [--targets A,B,C] [--op target|symbol|outline] [--names A,B] [--include-slices]\n\
+  inspect     <TARGET> [--targets A,B,C] [--op target|symbol|outline] [--names A,B] [--include-slices] [--include-commits]\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   docs        --op section|toc|ledger|search|index_hint|map [--path PATH] [--section SEC]\n\
               [--ids ID1,ID2] [--query Q] [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
@@ -95,7 +95,8 @@ SUBCOMMANDS:\n\
   eval        [--repo PATH] [--limit N] [--base REF]\n\
   warm-cache  [--repo PATH] [--scope GLOB] [--force] [--socket PATH]\n\
   gpu-cmd     [--model PATH] [--port PORT] [--vram BUDGET] [--slots N]\n\
-              [--ctx-size N] [--threads N]\n",
+              [--ctx-size N] [--threads N]\n\n\
+--budget bounds the whole reply in tokens (default {DEFAULT_BUDGET_TOKENS}, maximum {MAX_BUDGET_TOKENS}).\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -327,7 +328,7 @@ fn emit_response(resp: &RpcResponse) -> i32 {
 }
 
 fn emit_error(request_id: &str, code: &str, message: impl Into<String>) -> i32 {
-    let resp = RpcResponse::error(request_id, code, message, IndexState::missing(), 0);
+    let resp = RpcResponse::error(request_id, code, message, None, 0);
     emit_response(&resp)
 }
 
@@ -507,7 +508,7 @@ fn cmd_sync(args: &[String]) -> i32 {
 }
 
 fn cmd_inspect(args: &[String]) -> i32 {
-    let parsed = match parse_args(args, &["include-slices", "direct"]) {
+    let parsed = match parse_args(args, &["include-slices", "include-commits", "direct"]) {
         Ok(p) => p,
         Err(e) => return emit_error("cli-inspect", codes::E_ARGUMENT_INVALID, e),
     };
@@ -518,6 +519,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
         "operation",
         "names",
         "include-slices",
+        "include-commits",
         "budget",
         "repo",
         "socket",
@@ -588,6 +590,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
         } else {
             None
         },
+        include_commits: parsed.has("include-commits").then_some(true),
         budget_tokens: budget,
         scope_dir: None,
     };

@@ -9,6 +9,7 @@ use intel_proto::{
     EdgeRecord, EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput,
     LogParserPluginInput, LogParserPluginOutput, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
+use intel_store::{check_deadline, within_deadline_ms};
 use thiserror::Error;
 
 use crate::util::{
@@ -299,17 +300,18 @@ impl PluginRunner {
                 plugin: kind.as_str(),
             });
         }
-        let out =
-            run_command_with_timeout(argv, worktree_dir, Some(stdin_payload), self.timeout_ms)
-                .map_err(|e| PluginError::Spawn {
-                    plugin: kind.as_str(),
-                    detail: e.to_string(),
-                })?;
+        let timeout_ms = within_deadline_ms(self.timeout_ms);
+        let out = run_command_with_timeout(argv, worktree_dir, Some(stdin_payload), timeout_ms)
+            .map_err(|e| PluginError::Spawn {
+                plugin: kind.as_str(),
+                detail: e.to_string(),
+            })?;
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if out.timed_out {
+            let _ = check_deadline();
             return Err(PluginError::Timeout {
                 plugin: kind.as_str(),
-                timeout_ms: self.timeout_ms,
+                timeout_ms,
             });
         }
         if out.status_code != Some(0) {

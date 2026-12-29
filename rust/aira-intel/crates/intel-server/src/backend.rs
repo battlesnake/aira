@@ -731,7 +731,8 @@ pub enum BackendError {
     Unevaluated {
         code: String,
         message: String,
-        index_state: IndexState,
+        /// `None` when the index was not looked at.
+        index_state: Option<IndexState>,
     },
     #[error("repo plugin failed: {0}")]
     PluginFailed(String),
@@ -742,46 +743,30 @@ pub enum BackendError {
 impl BackendError {
     pub fn into_response(self, request_id: &str, elapsed_ms: u64) -> RpcResponse {
         match self {
-            Self::InvalidArgument(msg) => RpcResponse::error(
-                request_id,
-                codes::E_ARGUMENT_INVALID,
-                msg,
-                IndexState::missing(),
-                elapsed_ms,
-            ),
-            Self::NotProject(msg) => RpcResponse::error(
-                request_id,
-                codes::E_NOT_PROJECT,
-                msg,
-                IndexState::missing(),
-                elapsed_ms,
-            ),
-            Self::NotFound(msg) => RpcResponse::error(
-                request_id,
-                codes::E_NOT_FOUND,
-                msg,
-                IndexState::missing(),
-                elapsed_ms,
-            ),
-            Self::ConfigInvalid(msg) => RpcResponse::error(
-                request_id,
-                codes::E_CONFIG_INVALID,
-                msg,
-                IndexState::missing(),
-                elapsed_ms,
-            ),
+            Self::InvalidArgument(msg) => {
+                RpcResponse::error(request_id, codes::E_ARGUMENT_INVALID, msg, None, elapsed_ms)
+            }
+            Self::NotProject(msg) => {
+                RpcResponse::error(request_id, codes::E_NOT_PROJECT, msg, None, elapsed_ms)
+            }
+            Self::NotFound(msg) => {
+                RpcResponse::error(request_id, codes::E_NOT_FOUND, msg, None, elapsed_ms)
+            }
+            Self::ConfigInvalid(msg) => {
+                RpcResponse::error(request_id, codes::E_CONFIG_INVALID, msg, None, elapsed_ms)
+            }
             Self::IndexBuilding(msg) => RpcResponse::unevaluated(
                 request_id,
                 codes::U_INTEL_INDEX_BUILDING,
                 msg,
-                IndexState::building(None),
+                Some(IndexState::building(None)),
                 elapsed_ms,
             ),
             Self::IndexMissing(msg) => RpcResponse::unevaluated(
                 request_id,
                 codes::U_INTEL_INDEX_MISSING,
                 msg,
-                IndexState::missing(),
+                Some(IndexState::missing()),
                 elapsed_ms,
             ),
             Self::Unevaluated {
@@ -793,16 +778,12 @@ impl BackendError {
                 request_id,
                 codes::E_INTEL_PLUGIN_FAILED,
                 msg,
-                IndexState::missing(),
+                None,
                 elapsed_ms,
             ),
-            Self::Internal(msg) => RpcResponse::error(
-                request_id,
-                codes::E_INTEL_INTERNAL,
-                msg,
-                IndexState::error(),
-                elapsed_ms,
-            ),
+            Self::Internal(msg) => {
+                RpcResponse::error(request_id, codes::E_INTEL_INTERNAL, msg, None, elapsed_ms)
+            }
         }
     }
 }
@@ -871,7 +852,7 @@ pub trait ToolBackend: Send + Sync {
         Err(BackendError::Unevaluated {
             code: codes::U_INTEL_UNAVAILABLE.to_string(),
             message: "embedding pipeline is not available in this backend".to_string(),
-            index_state: IndexState::missing(),
+            index_state: None,
         })
     }
 
@@ -883,7 +864,7 @@ pub trait ToolBackend: Send + Sync {
         Err(BackendError::Unevaluated {
             code: codes::U_INTEL_UNEVALUATED.to_string(),
             message: "eval runner not yet wired in this backend".to_string(),
-            index_state: IndexState::missing(),
+            index_state: None,
         })
     }
 
@@ -895,7 +876,7 @@ pub trait ToolBackend: Send + Sync {
         Err(BackendError::Unevaluated {
             code: codes::U_INTEL_UNEVALUATED.to_string(),
             message: "verified cache warmer not yet wired in this backend".to_string(),
-            index_state: IndexState::missing(),
+            index_state: None,
         })
     }
 }
@@ -914,6 +895,12 @@ fn map_store_error(store: &dyn IndexStore, scope: &WorktreeScope, err: StoreErro
         StoreError::Parse(e) => BackendError::Internal(format!("parse error: {e}")),
         StoreError::Backend(msg) => BackendError::Internal(msg),
         StoreError::Io(e) => BackendError::Internal(format!("I/O error: {e}")),
+        StoreError::DeadlineExceeded => BackendError::Unevaluated {
+            code: codes::U_INTEL_TIMEOUT.to_string(),
+            message: "the request deadline passed before anything was established".to_string(),
+            // Reading the state can load the overlay, which there is no time for.
+            index_state: None,
+        },
     }
 }
 
@@ -930,7 +917,7 @@ fn map_tool_error(store: &dyn IndexStore, scope: &WorktreeScope, err: ToolError)
         } => BackendError::Unevaluated {
             code: code.to_string(),
             message,
-            index_state,
+            index_state: Some(index_state),
         },
         ToolError::Store(e) => map_store_error(store, scope, e),
         ToolError::Plugin(msg) => BackendError::PluginFailed(msg),
@@ -938,9 +925,7 @@ fn map_tool_error(store: &dyn IndexStore, scope: &WorktreeScope, err: ToolError)
         ToolError::Unimplemented(name) => BackendError::Unevaluated {
             code: codes::U_INTEL_UNEVALUATED.to_string(),
             message: format!("tool {name} not yet wired"),
-            index_state: store
-                .index_state(scope)
-                .unwrap_or_else(|_| IndexState::missing()),
+            index_state: store.index_state(scope).ok(),
         },
     }
 }
@@ -955,9 +940,7 @@ fn map_log_error(store: &dyn IndexStore, scope: &WorktreeScope, err: LogError) -
         LogError::Unimplemented(name) => BackendError::Unevaluated {
             code: codes::U_INTEL_UNEVALUATED.to_string(),
             message: format!("tool {name} not yet wired"),
-            index_state: store
-                .index_state(scope)
-                .unwrap_or_else(|_| IndexState::missing()),
+            index_state: store.index_state(scope).ok(),
         },
     }
 }
@@ -971,9 +954,7 @@ fn map_scout_error(store: &dyn IndexStore, scope: &WorktreeScope, err: ScoutErro
         ScoutError::Unimplemented(name) => BackendError::Unevaluated {
             code: codes::U_INTEL_UNEVALUATED.to_string(),
             message: format!("tool {name} not yet wired"),
-            index_state: store
-                .index_state(scope)
-                .unwrap_or_else(|_| IndexState::missing()),
+            index_state: store.index_state(scope).ok(),
         },
     }
 }
@@ -993,7 +974,7 @@ fn map_scout_brief(
         ResponseStatus::Unevaluated => Err(BackendError::Unevaluated {
             code: codes::U_INTEL_UNEVALUATED.to_string(),
             message: "scout returned unevaluated status".to_string(),
-            index_state: state,
+            index_state: Some(state),
         }),
         ResponseStatus::Error => Err(BackendError::Internal(
             "scout returned error status".to_string(),
@@ -1061,7 +1042,7 @@ impl WorkspaceBackend {
     fn current_index_state(&self, scope: &WorktreeScope) -> IndexState {
         self.store
             .index_state(scope)
-            .unwrap_or_else(|_| IndexState::missing())
+            .unwrap_or_else(|_| IndexState::error())
     }
 }
 
@@ -1095,7 +1076,7 @@ impl ToolBackend for WorkspaceBackend {
             return Err(BackendError::Unevaluated {
                 code: codes::U_INTEL_UNEVALUATED.to_string(),
                 message: "index writer not yet wired".to_string(),
-                index_state: self.current_index_state(scope),
+                index_state: Some(self.current_index_state(scope)),
             });
         };
         let state = writer
@@ -1121,7 +1102,7 @@ impl ToolBackend for WorkspaceBackend {
             return Err(BackendError::Unevaluated {
                 code: codes::U_INTEL_UNEVALUATED.to_string(),
                 message: "index writer not yet wired".to_string(),
-                index_state: self.current_index_state(scope),
+                index_state: Some(self.current_index_state(scope)),
             });
         };
         let state = writer
@@ -1631,7 +1612,7 @@ impl LiveBackend {
         let mut mapped = map_tool_error(self.store.as_ref(), scope, err);
         if let BackendError::Unevaluated {
             ref mut message,
-            ref mut index_state,
+            index_state: Some(ref mut index_state),
             ..
         } = mapped
         {
@@ -1799,7 +1780,7 @@ impl LiveBackend {
                 Err(BackendError::Unevaluated {
                     code: codes::U_INTEL_INDEX_BUILDING.to_string(),
                     message: msg,
-                    index_state: state,
+                    index_state: Some(state),
                 })
             }
             IndexStatus::Missing => Err(BackendError::IndexMissing(
@@ -1809,7 +1790,7 @@ impl LiveBackend {
             _ => Err(BackendError::Unevaluated {
                 code: codes::U_INTEL_UNEVALUATED.to_string(),
                 message: format!("index is not complete (status={:?})", state.status),
-                index_state: state,
+                index_state: Some(state),
             }),
         }
     }
@@ -1818,7 +1799,7 @@ impl LiveBackend {
         let state = self
             .store
             .index_state(scope)
-            .unwrap_or_else(|_| IndexState::missing());
+            .unwrap_or_else(|_| IndexState::error());
         self.stamp_index_state(scope, state)
     }
 }
@@ -2636,6 +2617,7 @@ mod tests {
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
                     include_slices: None,
+                    include_commits: None,
                     budget_tokens: None,
                     scope_dir: None,
                 },
@@ -2681,6 +2663,7 @@ mod tests {
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
                     include_slices: None,
+                    include_commits: None,
                     budget_tokens: None,
                     scope_dir: None,
                 },
@@ -3285,6 +3268,7 @@ mod tests {
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
                     include_slices: None,
+                    include_commits: None,
                     budget_tokens: None,
                     scope_dir: None,
                 },
@@ -3312,6 +3296,7 @@ mod tests {
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
                     include_slices: None,
+                    include_commits: None,
                     budget_tokens: None,
                     scope_dir: None,
                 },

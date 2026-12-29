@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use intel_parse::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role};
 use intel_proto::{
     edge_kind, split_identifier_tokens, EdgeConfidence, EmbedScope, IndexStatus, SymbolKind,
 };
 use intel_store::{
-    EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore, StoreError,
-    VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
+    DeadlineScope, EmbeddingRecord, EmbeddingStore, IndexStore, IndexWriter, SqliteIndexStore,
+    StoreError, VectorEncoding, VerifiedCacheEntry, VerifiedCacheStore, WorktreeScope,
 };
 use tempfile::TempDir;
 
@@ -3709,4 +3710,64 @@ fn ledger_fields_are_masked_by_key_even_when_front_matter_defeats_text_masking()
     assert_eq!(rec.fields["clientSecret"], "[REDACTED]");
     assert_eq!(rec.fields["api_key"], "[REDACTED]");
     assert_eq!(rec.fields["schema"], 1);
+}
+
+// verifies: AIRA-429
+#[test]
+fn is_indexed_file_follows_the_overlay_and_rejects_expression_text() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(&repo, "tests/conftest.py", "X = 1\n");
+    write_rel(&repo, "tests/gone.py", "Y = 1\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+    fs::remove_file(repo.join("tests/gone.py")).unwrap();
+    write_rel(&repo, "tests/new.py", "Z = 1\n");
+
+    let known = |p: &str| store.is_indexed_file(&scope, p).unwrap();
+    assert!(known("tests/conftest.py"));
+    assert!(known("tests/new.py"), "overlay file");
+    assert!(!known("tests/gone.py"), "deleted in the worktree");
+    assert!(!known(
+        "serde_json::from_str(include_str!(\"../tests/fixtures/x.json\")).unwrap"
+    ));
+}
+
+// verifies: AIRA-429
+#[test]
+fn a_passed_deadline_refuses_lookups_and_is_remembered_until_the_scope_ends() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(&repo, "a.py", "def a():\n    pass\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+
+    let ample = DeadlineScope::enter(Instant::now() + Duration::from_secs(60));
+    assert_eq!(store.symbols_in_file(&scope, "a.py").unwrap().len(), 1);
+    assert!(!ample.missed());
+    drop(ample);
+
+    let past = DeadlineScope::enter(Instant::now());
+    assert!(!past.missed(), "nothing was refused yet");
+    assert!(matches!(
+        store.edges_to(&scope, "a"),
+        Err(StoreError::DeadlineExceeded)
+    ));
+    assert!(past.missed());
+    assert!(
+        store.index_state(&scope).unwrap().complete,
+        "the state stays readable"
+    );
+    drop(past);
+    assert_eq!(store.symbols_in_file(&scope, "a.py").unwrap().len(), 1);
 }

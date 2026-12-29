@@ -9,6 +9,7 @@ use intel_log::{
 use intel_proto::{
     codes, redact_secrets, CommitRecord, DiagnoseParams, DocSection, EdgeRecord, IndexState,
     IntelConfig, LedgerRecord, PluginsConfig, SourceSlice, SymbolKind, SymbolRecord,
+    REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, StubStore, WorktreeScope};
 
@@ -1170,6 +1171,33 @@ fn gate_directory_job_name_huge_log_redaction_and_budget_truncation() {
         resp.result.clusters[0].rerun_cmd.is_some(),
         "rerun_cmd is preserved for top cluster"
     );
+
+    // The budget is counted in bytes of JSON, so quotes and field names are charged too.
+    let quoted: String = (1..=60)
+        .map(|n| {
+            format!("src/secret.py:{n}:1: E501 \"a\" \\ \"b\" \"c\" \\ \"d\" \"e\" {n} \"f\"\n")
+        })
+        .collect();
+    for text in [many_ruff, quoted] {
+        let log = wt.write("bytes.log", &text);
+        for budget in [500, 1_000, 2_000, 8_192] {
+            let params = DiagnoseParams {
+                log_path: Some(log.to_string_lossy().into_owned()),
+                budget_tokens: Some(budget),
+                include_slices: Some(true),
+                ..Default::default()
+            };
+            let config = IntelConfig::default();
+            let resp = handle_diagnose(&StubStore, &wt.scope(), &config, params).unwrap();
+            let bytes = serde_json::to_string(&resp.result).unwrap().len();
+            let envelope = 4 * REPLY_OVERHEAD_TOKENS as usize;
+            assert!(
+                bytes + envelope <= 4 * budget as usize,
+                "{bytes} bytes at {budget}"
+            );
+            assert!(resp.truncated || budget > 500);
+        }
+    }
 
     // 5. include_slices: Some(false) suppresses slices
     let resp_no_slices = handle_diagnose(

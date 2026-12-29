@@ -993,6 +993,7 @@ impl SqliteIndexStore {
         &self,
         scope: &WorktreeScope,
     ) -> Result<(PooledReaderConn, String), StoreError> {
+        crate::check_deadline()?;
         let path = self.db_path_for_scope(scope);
         if !path.exists() {
             return Err(StoreError::IndexNotReady(
@@ -2484,6 +2485,47 @@ impl IndexStore for SqliteIndexStore {
         }
 
         Ok(seen_ids.len())
+    }
+
+    /// One indexed lookup. A ranked search per caller was most of the cost of `inspect`.
+    fn symbols_named(
+        &self,
+        scope: &WorktreeScope,
+        key: &str,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        let (conn, base_sha) = self.require_ready_base(scope)?;
+        let overlay = self.load_overlay_for_query(scope, &base_sha)?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha
+                 FROM symbols
+                 WHERE id = ?1 OR qualified_name = ?1 OR name = ?1",
+            )
+            .map_err(sql_err)?;
+        let mut found = stmt
+            .query_map(params![key], row_to_symbol)
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_err)?;
+        found.retain(|sym| !overlay.shadows_path(&sym.file));
+        let live = overlay.code_files.values().flat_map(|pf| &pf.symbols);
+        found.extend(
+            live.filter(|s| s.id == key || s.qualified_name == key || s.name == key)
+                .cloned(),
+        );
+        found.sort_by(|a, b| (&a.file, a.start_line, &a.id).cmp(&(&b.file, b.start_line, &b.id)));
+        Ok(found)
+    }
+
+    fn is_indexed_file(&self, scope: &WorktreeScope, path: &str) -> Result<bool, StoreError> {
+        let (conn, base_sha) = self.require_ready_base(scope)?;
+        let overlay = self.load_overlay_for_query(scope, &base_sha)?;
+        if overlay.shadows_path(path) {
+            return Ok(!overlay.hidden_paths.contains(path));
+        }
+        conn.prepare_cached("SELECT 1 FROM files WHERE path = ?1")
+            .and_then(|mut stmt| stmt.exists(params![path]))
+            .map_err(sql_err)
     }
 }
 

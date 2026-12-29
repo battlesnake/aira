@@ -277,7 +277,7 @@ pub fn run_embed(
         return Err(BackendError::Unevaluated {
             code: codes::U_INTEL_UNAVAILABLE.to_string(),
             message: "intel.gpu.embed_url is not configured in .aira/config".to_string(),
-            index_state,
+            index_state: Some(index_state),
         });
     };
 
@@ -296,7 +296,7 @@ pub fn run_embed(
         .map_err(|err| BackendError::Unevaluated {
             code: codes::U_INTEL_UNAVAILABLE.to_string(),
             message: format!("embedding server at {embed_url} is unreachable: {err}"),
-            index_state: index_state.clone(),
+            index_state: Some(index_state.clone()),
         })?;
 
     let chunks = source.list_chunks(scope, params.scope)?;
@@ -422,7 +422,7 @@ fn embed_batch_with_retry(
                         "embedding request to {embed_url} failed after {} attempt(s): {err}",
                         attempt + 1
                     ),
-                    index_state: index_state.clone(),
+                    index_state: Some(index_state.clone()),
                 });
             }
         }

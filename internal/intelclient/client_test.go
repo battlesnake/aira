@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -757,5 +759,113 @@ func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTa
 	_ = json.Unmarshal(got[6].Params, &diag6)
 	if diag6.ExitCode == nil || *diag6.ExitCode != 137 || diag6.TerminatedBy != "oom" {
 		t.Fatalf("DiagnoseParams v1.2 wire mismatch: %+v", diag6)
+	}
+}
+
+// verifies: AIRA-429
+func TestClientReportsNoIndexStateItDidNotReceive(t *testing.T) {
+	garbage := func(line string) func(t *testing.T) *Client {
+		return func(t *testing.T) *Client {
+			sock := shortSocketPath(t)
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					buf := make([]byte, 64<<10)
+					_, _ = conn.Read(buf)
+					if line == "" { // never answer
+						t.Cleanup(func() { _ = conn.Close() })
+						continue
+					}
+					_, _ = conn.Write([]byte(line))
+					_ = conn.Close()
+				}
+			}()
+			return &Client{SocketPath: sock, Timeout: 150 * time.Millisecond}
+		}
+	}
+	for _, tc := range []struct {
+		name, code string
+		client     func(t *testing.T) *Client
+	}{
+		{"no socket", CodeIntelUnavailable, func(t *testing.T) *Client {
+			return &Client{SocketPath: filepath.Join(t.TempDir(), "absent.sock"), Timeout: time.Second}
+		}},
+		{"start fails", CodeIntelUnavailable, func(t *testing.T) *Client {
+			return &Client{
+				SocketPath: filepath.Join(t.TempDir(), "absent.sock"), Timeout: time.Second, AutoStart: true,
+				StartServer: func(context.Context, string) error { return errors.New("no binary") },
+			}
+		}},
+		{"connect times out", CodeIntelTimeout, func(t *testing.T) *Client {
+			return &Client{SocketPath: "unused", Timeout: 20 * time.Millisecond,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}}
+		}},
+		{"no answer", CodeIntelTimeout, garbage("")},
+		{"not JSON", CodeIntelProtocol, garbage("nonsense\n")},
+		{"other version", CodeIntelProtocol, garbage(`{"protocol_version":99}` + "\n")},
+		{"other request", CodeIntelProtocol, garbage(`{"protocol_version":1,"request_id":"x"}` + "\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := tc.client(t).Ping(context.Background(), RepoScope{})
+			if resp.OK || resp.IndexState != nil {
+				t.Fatalf("index_state must be left out: %+v %+v", resp, resp.IndexState)
+			}
+			if resp.Code != tc.code {
+				t.Fatalf("code = %q (%s), want %q", resp.Code, resp.Message, tc.code)
+			}
+			if tc.code == CodeIntelTimeout && !strings.Contains(resp.Message, " ms") {
+				t.Fatalf("message must say how long the call took: %q", resp.Message)
+			}
+		})
+	}
+}
+
+// verifies: AIRA-429
+func TestClientSendsTheTimeItWaits(t *testing.T) {
+	sock := shortSocketPath(t)
+	got := make(chan uint64, 2)
+	startFakeIntelServer(t, sock, func(req Request) Response {
+		got <- req.TimeoutMS
+		return Response{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, OK: true, Status: StatusOK}
+	})
+	client := &Client{SocketPath: sock, Timeout: 9 * time.Second}
+	client.Ping(context.Background(), RepoScope{})
+	if ms := <-got; ms < 5_000 || ms > 9_000 {
+		t.Fatalf("timeout_ms = %d, want at most the client timeout", ms)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client.Ping(ctx, RepoScope{})
+	if ms := <-got; ms < 1_000 || ms > 3_000 {
+		t.Fatalf("timeout_ms = %d, want at most the deadline of the caller", ms)
+	}
+}
+
+// The usage texts print these limits, and the service applies its own copy.
+// verifies: AIRA-429
+func TestBudgetLimitsMatchTheService(t *testing.T) {
+	src, err := os.ReadFile("../../rust/aira-intel/crates/intel-proto/src/budget.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"DEFAULT_BUDGET_TOKENS": DefaultBudgetTokens, "MAX_BUDGET_TOKENS": MaxBudgetTokens} {
+		m := regexp.MustCompile(`pub const ` + name + `: u32 = ([0-9_]+);`).FindSubmatch(src)
+		if m == nil {
+			t.Fatalf("%s not found", name)
+		}
+		if got := strings.ReplaceAll(string(m[1]), "_", ""); got != strconv.Itoa(want) {
+			t.Errorf("%s = %s in the service, %d here", name, got, want)
+		}
 	}
 }

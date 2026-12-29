@@ -62,11 +62,13 @@ func runIntelCommand(ctx context.Context, argv []string, scopeDirOption string, 
 }
 
 func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
+	// The size limit of the whole reply, in tokens of 4 bytes.
+	budget := fmt.Sprintf("[--budget N (default %d, maximum %d)]", intelclient.DefaultBudgetTokens, intelclient.MaxBudgetTokens)
 	usage := []map[string]string{
-		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline] [--names a,b] [--slices] [--budget N]"},
-		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint|map] [--path P] [--section S] [--ids a,b] [--query Q] [--budget N]"},
-		{"subcommand": "impact", "usage": "aira intel impact [--op preflight|diff_diagnostics|pr_snapshot|query_structured] [--targets a,b] [--base REF] [--checkers a,b] [--path P] [--selector S] [--budget N]"},
-		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--exit-code CODE] [--terminated-by REASON] [--slices] [--budget N]"},
+		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline] [--names a,b] [--slices] [--commits] " + budget},
+		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint|map] [--path P] [--section S] [--ids a,b] [--query Q] " + budget},
+		{"subcommand": "impact", "usage": "aira intel impact [--op preflight|diff_diagnostics|pr_snapshot|query_structured] [--targets a,b] [--base REF] [--checkers a,b] [--path P] [--selector S] " + budget},
+		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--exit-code CODE] [--terminated-by REASON] [--slices] " + budget},
 		{"subcommand": "scout", "usage": "aira intel scout <question> [--scope S] [--max-tokens N]"},
 		{"subcommand": "status", "usage": "aira intel status"},
 		{"subcommand": "sync", "usage": "aira intel sync [--force] [--scip PATH]"},
@@ -94,14 +96,23 @@ func renderIntelArgError(err error, renderJSON bool, stdout, stderr io.Writer) i
 }
 
 func renderIntelResponse(resp intelclient.Response, renderJSON bool, stdout, stderr io.Writer) int {
+	return renderIntel(resp, "  ", renderJSON, stdout, stderr)
+}
+
+// renderIntelRead prints a reply that has a token budget as the service sent it: indentation,
+// `<` as `\u003c` and sorted keys would add bytes the budget did not count and hide its order.
+// covers: AIRA-429
+func renderIntelRead(resp intelclient.Response, renderJSON bool, stdout, stderr io.Writer) int {
+	return renderIntel(resp, "", renderJSON, stdout, stderr)
+}
+
+func renderIntel(resp intelclient.Response, indent string, renderJSON bool, stdout, stderr io.Writer) int {
 	exit := intelResponseExit(resp)
 	if renderJSON {
-		encoded, err := json.MarshalIndent(resp, "", "  ")
-		if err != nil {
+		if err := writeIntelJSON(stdout, resp, indent); err != nil {
 			_, _ = fmt.Fprintf(stderr, "E_INTERNAL: %v\n", err)
 			return 4
 		}
-		_, _ = stdout.Write(append(encoded, '\n'))
 		if !resp.OK && resp.Message != "" {
 			if resp.Code != "" {
 				_, _ = fmt.Fprintf(stderr, "%s: %s\n", resp.Code, resp.Message)
@@ -142,14 +153,16 @@ func renderIntelResponse(resp intelclient.Response, renderJSON bool, stdout, std
 		}
 	}
 	if len(resp.Data) > 0 && string(resp.Data) != "null" {
-		var pretty any
-		if json.Unmarshal(resp.Data, &pretty) == nil {
-			if encoded, err := json.MarshalIndent(pretty, "", "  "); err == nil {
-				_, _ = stdout.Write(append(encoded, '\n'))
-			}
-		}
+		_ = writeIntelJSON(stdout, resp.Data, indent)
 	}
 	return exit
+}
+
+func writeIntelJSON(w io.Writer, value any, indent string) error {
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", indent)
+	return encoder.Encode(value)
 }
 
 func intelResponseExit(resp intelclient.Response) int {
@@ -276,7 +289,7 @@ func parseUint64Flag(vals []string, flagName string) (*uint64, error) {
 
 func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
 	flags, err := parseIntelFlags(argv,
-		map[string]bool{"slices": true, "include-slices": true},
+		map[string]bool{"slices": true, "include-slices": true, "commits": true},
 		map[string]bool{"target": true, "targets": true, "op": true, "operation": true, "names": true, "name": true, "budget": true, "budget-tokens": true},
 	)
 	if err != nil {
@@ -326,6 +339,10 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 	} else if v, ok := flags.bools["include-slices"]; ok {
 		includeSlices = &v
 	}
+	var includeCommits *bool
+	if v, ok := flags.bools["commits"]; ok {
+		includeCommits = &v
+	}
 	targetHint := target
 	if targetHint == "" && len(targets) > 0 {
 		targetHint = targets[0]
@@ -335,14 +352,15 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
 	}
 	resp := newIntelClient().Inspect(ctx, scope, intelclient.InspectParams{
-		Target:        target,
-		Targets:       targets,
-		Operation:     op,
-		Names:         names,
-		IncludeSlices: includeSlices,
-		BudgetTokens:  budget,
+		Target:         target,
+		Targets:        targets,
+		Operation:      op,
+		Names:          names,
+		IncludeSlices:  includeSlices,
+		IncludeCommits: includeCommits,
+		BudgetTokens:   budget,
 	})
-	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+	return renderIntelRead(resp, renderJSON, stdout, stderr)
 }
 
 func runIntelDocs(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
@@ -414,7 +432,7 @@ func runIntelDocs(ctx context.Context, argv []string, scopeDirOption string, ren
 		Query:        query,
 		BudgetTokens: budget,
 	})
-	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+	return renderIntelRead(resp, renderJSON, stdout, stderr)
 }
 
 func runIntelImpact(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
@@ -481,7 +499,7 @@ func runIntelImpact(ctx context.Context, argv []string, scopeDirOption string, r
 		Selector:     selector,
 		BudgetTokens: budget,
 	}))
-	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+	return renderIntelRead(resp, renderJSON, stdout, stderr)
 }
 
 func callIntelDiagnose(ctx context.Context, scope intelclient.RepoScope, params intelclient.DiagnoseParams) intelclient.Response {
@@ -490,7 +508,7 @@ func callIntelDiagnose(ctx context.Context, scope intelclient.RepoScope, params 
 }
 
 func normalizeIntelDiagnoseResponse(resp intelclient.Response, params intelclient.DiagnoseParams) intelclient.Response {
-	if !resp.OK || resp.Status != intelclient.StatusOK || len(resp.Data) == 0 {
+	if !resp.OK || len(resp.Data) == 0 {
 		return resp
 	}
 	var view struct {
@@ -682,7 +700,7 @@ func runIntelDiagnose(ctx context.Context, argv []string, scopeDirOption string,
 		TerminatedBy:  terminatedBy,
 		BudgetTokens:  budget,
 	})
-	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+	return renderIntelRead(resp, renderJSON, stdout, stderr)
 }
 
 func resolveExistingDiagnosePath(candidate, scopeDirOption string) (string, bool) {
@@ -809,7 +827,7 @@ func runIntelScout(ctx context.Context, argv []string, scopeDirOption string, re
 		Scope:     lastFlagValue(flags.values["scope"]),
 		MaxTokens: maxTokens,
 	})
-	return renderIntelResponse(resp, renderJSON, stdout, stderr)
+	return renderIntelRead(resp, renderJSON, stdout, stderr)
 }
 
 func runIntelStatus(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {

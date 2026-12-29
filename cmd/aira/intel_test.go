@@ -55,8 +55,9 @@ func startTestIntelServer(t *testing.T, handler func(intelclient.Request) intelc
 					return
 				}
 				resp := handler(req)
-				encoded, _ := json.Marshal(resp)
-				_, _ = c.Write(append(encoded, '\n'))
+				encoder := json.NewEncoder(c)
+				encoder.SetEscapeHTML(false) // as the service writes it
+				_ = encoder.Encode(resp)
 			}(conn)
 		}
 	}()
@@ -729,5 +730,60 @@ func TestNormalizeIntelImpactUnevaluatedChecker(t *testing.T) {
 		if got.Status != tc.want || got.Message != queued {
 			t.Fatalf("checkers_run=%s: status=%q message=%q, want %q %q", tc.ran, got.Status, got.Message, tc.want, queued)
 		}
+	}
+}
+
+// verifies: AIRA-429
+func TestIntelReadPrintsTheReplyAsTheServiceSentIt(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	var got intelclient.Request
+	data := `{"slices":[{"content":"if a < b && c > d {"}],"callers":{"same_pkg":[]},"batch":1}`
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		got = req
+		return intelclient.Response{
+			ProtocolVersion: intelclient.ProtocolVersion, RequestID: req.RequestID, OK: true,
+			Status: intelclient.StatusOK, Data: json.RawMessage(data), ElapsedMS: 2,
+		}
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	for _, extra := range [][]string{nil, {"--json"}} {
+		argv := append([]string{"--scope-dir", repo, "intel", "inspect", "a.go", "--commits"}, extra...)
+		var stdout, stderr bytes.Buffer
+		if exit := Run(argv, &stdout, &stderr); exit != 0 {
+			t.Fatalf("%v: exit=%d stderr=%q", argv, exit, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), data) {
+			t.Errorf("%v: want the data unchanged\n%s", argv, stdout.String())
+		}
+	}
+	var params intelclient.InspectParams
+	if err := json.Unmarshal(got.Params, &params); err != nil || params.IncludeCommits == nil || !*params.IncludeCommits {
+		t.Fatalf("--commits did not reach the service: %s", got.Params)
+	}
+	resp := intelMCPResponse(1, intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: json.RawMessage(data)})
+	var result struct {
+		Content []struct{ Text string }
+	}
+	if err := json.Unmarshal(resp.Result, &result); err != nil || len(result.Content) != 1 {
+		t.Fatalf("MCP result: %s", resp.Result)
+	}
+	if !strings.Contains(result.Content[0].Text, data) {
+		t.Errorf("MCP text: %s", result.Content[0].Text)
+	}
+}
+
+// verifies: AIRA-429
+func TestIntelHelpStatesTheBudgetLimits(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if exit := Run([]string{"intel", "--help"}, &stdout, &stderr); exit != 0 {
+		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "(default 2000, maximum 8192)") {
+		t.Errorf("help: %s", stdout.String())
 	}
 }

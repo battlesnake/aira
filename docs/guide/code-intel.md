@@ -37,7 +37,7 @@ make install-intel-service  # install and start systemd user unit aira-intel.ser
 Check health and manage the index from any repository:
 
 ```sh
-aira intel status                          # daemon health, uptime, socket, GPU slot state
+aira intel status                          # daemon health, uptime, socket, read queue, GPU slot state
 aira intel sync                            # incremental base index sync to HEAD
 aira intel sync --force                    # full base rebuild
 aira intel sync --scip index.scip          # ingest SCIP symbol/edge graph
@@ -49,8 +49,14 @@ aira intel sync --scip index.scip          # ingest SCIP symbol/edge graph
 
 Every tool is available both on the CLI (`aira [--scope-dir DIR] intel <subcmd>`) and via `aira mcp`.
 
+**Size.** `--budget N` (`budget_tokens`) limits the whole reply, counted as 4 bytes per token: default 2000, maximum 8192 (`scout --max-tokens`: default 600). Below about 500 the reply can be larger than that. `inspect` spends it on source first, then on resolved calls, tests, and matches by name only. `truncated: true` means that something was left out.
+
+**Time.** The client sends its time limit (15 s) with each request. An `inspect` or `diagnose` that reaches it returns what it has as `partial_facts_only` with `truncated: true`, and `inspect` names what is missing. `docs`, `impact`, and a read that found no free worker in that time are `unevaluated` (`U_INTEL_TIMEOUT`). `queue_ms` is the time spent waiting for a worker.
+
+**Index state.** `index_state` is there only if the reply looked at the index. `missing` means that there is no index yet: run `aira intel sync`.
+
 ### 1. `aira_inspect` / `aira intel inspect`
-Inspect a file or symbol: AST outline, exact symbol bodies, callers/callees split (`same_pkg`, `cross_tree`, `mesh_or_contract`, `test`), covering tests/fixtures, traceability citations (`covers:`/`verifies:`), local test command, and recent commits.
+Inspect a file or symbol: AST outline, exact symbol bodies, callers/callees split (`same_pkg`, `cross_tree`, `mesh_or_contract`, `test`), covering tests/fixtures, traceability citations (`covers:`/`verifies:`), local test command, and (with `--commits`) the last 3 commits.
 
 ```sh
 aira intel inspect internal/daemon/board.go --op target
