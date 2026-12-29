@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,12 +16,13 @@ use intel_parse::{
 };
 use intel_proto::{
     is_denied_secret_path, AiraConfigSubset, DocSection, EdgeRecord, EdgesPluginInput,
-    EdgesPluginLine, LedgerRecord, PluginMode, DEFAULT_PLUGIN_TIMEOUT_MS,
+    EdgesPluginLine, LedgerRecord, PluginMode, SymbolRecord, DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use sha2::{Digest, Sha256};
 
 use crate::git;
 use crate::ledger::{is_ledger_path, parse_ledger_file};
+use crate::sqlite::edge_record_dst_name;
 use crate::{check_deadline, within_deadline_ms, StoreError, WorktreeScope};
 
 const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -96,9 +97,79 @@ pub struct OverlaySnapshot {
     pub ledger_entries: HashMap<String, LedgerRecord>,
     pub plugin_edges: Vec<EdgeRecord>,
     pub plugin_error: Option<String>,
+    /// Built at the first lookup. A reply makes hundreds of lookups, and a scan of every live
+    /// symbol and edge for each of them was most of the time of a checkout with many changes.
+    lookup: OnceLock<LiveLookup>,
+}
+
+/// Where the live symbols and edges are: the file and the position in its list.
+#[derive(Debug, Default)]
+struct LiveLookup {
+    /// By id, qualified name and name.
+    symbols: HashMap<String, Vec<(Arc<str>, usize)>>,
+    edges_from: HashMap<String, Vec<(Arc<str>, usize)>>,
+    /// By destination and by the last name in it.
+    edges_to: HashMap<String, Vec<(Arc<str>, usize)>>,
 }
 
 impl OverlaySnapshot {
+    fn lookup(&self) -> &LiveLookup {
+        fn add(
+            map: &mut HashMap<String, Vec<(Arc<str>, usize)>>,
+            keys: &[&str],
+            at: (&Arc<str>, usize),
+        ) {
+            for (i, key) in keys.iter().enumerate() {
+                if !keys[..i].contains(key) {
+                    let places = map.entry((*key).to_string()).or_default();
+                    places.push((Arc::clone(at.0), at.1));
+                }
+            }
+        }
+        self.lookup.get_or_init(|| {
+            let mut found = LiveLookup::default();
+            for (path, file) in &self.code_files {
+                let path: Arc<str> = Arc::from(path.as_str());
+                for (i, sym) in file.symbols.iter().enumerate() {
+                    let keys = [&*sym.id, &*sym.qualified_name, &*sym.name];
+                    add(&mut found.symbols, &keys, (&path, i));
+                }
+                for (i, edge) in file.edges.iter().enumerate() {
+                    add(&mut found.edges_from, &[&*edge.src], (&path, i));
+                    let name = edge_record_dst_name(edge);
+                    add(&mut found.edges_to, &[&*edge.dst, &*name], (&path, i));
+                }
+            }
+            found
+        })
+    }
+
+    /// The live symbols with this id, qualified name or name.
+    pub fn symbols_named(&self, key: &str) -> impl Iterator<Item = &SymbolRecord> {
+        let places = self.lookup().symbols.get(key).into_iter().flatten();
+        places.map(|(path, i)| &self.code_files[&**path].symbols[*i])
+    }
+
+    pub fn edges_from(&self, src: &str) -> impl Iterator<Item = &EdgeRecord> {
+        let places = self.lookup().edges_from.get(src).into_iter().flatten();
+        places.map(|(path, i)| &self.code_files[&**path].edges[*i])
+    }
+
+    /// The live edges whose destination, or the last name in it, is one of `keys`.
+    pub fn edges_to(&self, keys: &[&str]) -> Vec<&EdgeRecord> {
+        let mut places: Vec<_> = keys
+            .iter()
+            .filter_map(|key| self.lookup().edges_to.get(*key))
+            .flatten()
+            .collect();
+        places.sort();
+        places.dedup();
+        let edges = places.into_iter();
+        edges
+            .map(|(path, i)| &self.code_files[&**path].edges[*i])
+            .collect()
+    }
+
     /// Total distinct paths in the worktree that differ from `base_sha`.
     pub fn overlay_files(&self) -> usize {
         self.hidden_paths.len() + self.modified_paths.len()

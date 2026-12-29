@@ -56,13 +56,28 @@ Every tool is available both on the CLI (`aira [--scope-dir DIR] intel <subcmd>`
 **Index state.** `index_state` is there only if the reply looked at the index. `missing` means that there is no index yet: run `aira intel sync`.
 
 ### 1. `aira_inspect` / `aira intel inspect`
-Inspect a file or symbol: AST outline, exact symbol bodies, callers/callees split (`same_pkg`, `cross_tree`, `mesh_or_contract`, `test`), covering tests/fixtures, traceability citations (`covers:`/`verifies:`), local test command, and (with `--commits`) the last 3 commits.
+Find names and strings, outline a file or directory, and inspect a file or symbol: exact symbol bodies, callers/callees split (`same_pkg`, `cross_tree`, `mesh_or_contract`, `test`), covering tests/fixtures, traceability citations (`covers:`/`verifies:`), local test command, and (with `--commits`) the last 3 commits.
 
 ```sh
-aira intel inspect internal/daemon/board.go --op target
-aira intel inspect internal/daemon/board.go --op outline
-aira intel inspect internal/daemon/board.go --op symbol --names handleBoardPost,handleBoardPoll --slices
+aira intel inspect --op find hook                             # symbols with "hook" in their name
+aira intel inspect --op find '^Poll' --kind method --path internal/store
+aira intel inspect --op find '"aira_scout"'                   # the string, in every language
+aira intel inspect --op outline internal/core                 # the files of a directory
+aira intel inspect --op outline internal/daemon/board.go      # the symbols of a file
+aira intel inspect --op symbol DB.PollBoard                   # the source of one symbol
+aira intel inspect --op target internal/daemon/board.go
+aira intel inspect internal/daemon/board.go --op symbol --names handleBoardPost,handleBoardPoll
 ```
+
+**What a target names.** `inspect` and `impact --op preflight` accept a file, `path:line`, `path:start-end`, an id that an outline printed (`path::Type.name`), a name, or the end of a qualified name (`DB.PollBoard`; `.` and `::` are the same). A name must mean one symbol. Tests count only if nothing else has the name. If several symbols have it, the answer is `E_SELECTOR_AMBIGUOUS` with the candidates as `path:line kind name`. If none has it, it is `E_NOT_FOUND` with up to 5 of the nearest names. A path that `intel.exclude_globs` excludes is reported as excluded. In `--names` and in preflight targets, a name that fails is a warning as long as another one is found.
+
+**`find`** lists `path:line kind name | source line`, production before tests.
+
+- A plain pattern is a regular expression, in any letter case, over the names and qualified names of symbols; a part of a name is enough. `--kind` takes `function`, `method`, `struct`, `class`, `enum`, `trait`, `interface`, `const`, `var`, `type_alias`, `macro`, `module` or `other`.
+- A pattern in quotes is a whole string literal in any text file that is not ignored or excluded, which is also how the keys of JSON and dictionaries look, or the name in a Go struct tag. Keys without quotes (YAML, TOML, JavaScript) are not found. The hit names the symbol around it.
+- `--path` is a file, a directory or a glob.
+
+**`outline <file>`** gives the doc of the file, and for each symbol its id, lines, signature and the first paragraph of its doc comment (Go, Rust, Python, JavaScript, TypeScript and C). **`outline <directory>`** gives each indexed file with one line of its doc and its main symbols, source before documents and tests. It goes as deep as the budget allows; a directory it does not enter is one entry with its number of files. Both give up docs before they leave out symbols or files, and say so.
 
 ### 2. `aira_docs` / `aira intel docs`
 Deterministic Markdown ToC/section reader, `entry-v1` ledger lookup (with commits and `covers:`/`verifies:` sites), weighted doc search, and index insertion hints — with explicit warnings when hitting `retired` docs or dead ledger entries.

@@ -688,6 +688,7 @@ func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTa
 	}
 	_ = client.Inspect(context.Background(), rootScope, InspectParams{
 		Target:    "cmd/aira/../aira/intel.go",
+		Targets:   []string{"cmd/aira/../aira/intel.go:12-40"},
 		Operation: "outline",
 	})
 
@@ -741,6 +742,9 @@ func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTa
 	_ = json.Unmarshal(got[3].Params, &insp3)
 	if insp3.Target != intelGo {
 		t.Fatalf("mid-path .. Target = %q, want %q", insp3.Target, intelGo)
+	}
+	if len(insp3.Targets) != 1 || insp3.Targets[0] != intelGo+":12-40" {
+		t.Fatalf("lines of a file = %v, want %s:12-40", insp3.Targets, intelGo)
 	}
 
 	var dp4 DocsParams

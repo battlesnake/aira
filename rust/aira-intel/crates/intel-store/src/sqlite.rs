@@ -2,7 +2,7 @@
 //! `IndexWriter`, `EmbeddingStore`, and `VerifiedCacheStore`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
@@ -1110,7 +1110,7 @@ impl SqliteIndexStore {
                         sym.id,
                         sym.name,
                         sym.qualified_name,
-                        symbol_kind_to_str(sym.kind),
+                        sym.kind.as_str(),
                         sym.language,
                         sym.file,
                         sym.start_line,
@@ -1665,12 +1665,8 @@ impl IndexStore for SqliteIndexStore {
         };
         drop(conn);
 
-        for pf in overlay.code_files.values() {
-            for e in &pf.edges {
-                if e.src == src {
-                    out.push(strip_internal_parser_edge_meta(e.clone()));
-                }
-            }
+        for e in overlay.edges_from(src) {
+            out.push(strip_internal_parser_edge_meta(e.clone()));
         }
         for e in &overlay.plugin_edges {
             if e.src == src {
@@ -1716,11 +1712,9 @@ impl IndexStore for SqliteIndexStore {
                 }
             }
             drop(conn);
-            for pf in overlay.code_files.values() {
-                for e in &pf.edges {
-                    if e.dst == trimmed || e.dst == norm_file {
-                        out.push(strip_internal_parser_edge_meta(e.clone()));
-                    }
+            for e in overlay.edges_to(&[trimmed, norm_file.as_str()]) {
+                if e.dst == trimmed || e.dst == norm_file {
+                    out.push(strip_internal_parser_edge_meta(e.clone()));
                 }
             }
             for e in &overlay.plugin_edges {
@@ -1776,19 +1770,13 @@ impl IndexStore for SqliteIndexStore {
                     all_same_name_defs.push(def);
                 }
             }
-            for (path, pf) in &overlay.code_files {
-                if overlay.hidden_paths.contains(path) {
-                    continue;
-                }
-                for sym in &pf.symbols {
-                    if sym.name == short_name {
-                        all_same_name_defs.push(TargetSymDef {
-                            file: sym.file.clone(),
-                            qualified_name: sym.qualified_name.clone(),
-                            parent_symbol: sym.parent_symbol.clone(),
-                        });
-                    }
-                }
+            let live = overlay.symbols_named(short_name);
+            for sym in live.filter(|sym| sym.name == short_name) {
+                all_same_name_defs.push(TargetSymDef {
+                    file: sym.file.clone(),
+                    qualified_name: sym.qualified_name.clone(),
+                    parent_symbol: sym.parent_symbol.clone(),
+                });
             }
         }
 
@@ -1890,20 +1878,20 @@ impl IndexStore for SqliteIndexStore {
         drop(conn);
 
         // 3. Live worktree overlay code edges (exact `dst` + `dst_name` matching).
-        for pf in overlay.code_files.values() {
-            for raw_e in &pf.edges {
-                if exact_targets.contains(&raw_e.dst) {
-                    let mut e = raw_e.clone();
-                    if let Some(conf) = classify_exact_edge_match(&e, &match_ctx) {
-                        e.confidence = conf;
-                        out.push(strip_internal_parser_edge_meta(e));
-                    }
-                } else if !short_name.is_empty() && edge_record_dst_name(raw_e) == short_name {
-                    let mut e = raw_e.clone();
-                    if let Some(conf) = classify_dst_name_edge_match(&e, &match_ctx) {
-                        e.confidence = conf;
-                        out.push(strip_internal_parser_edge_meta(e));
-                    }
+        let mut live_keys: Vec<&str> = exact_targets.iter().map(String::as_str).collect();
+        live_keys.push(short_name);
+        for raw_e in overlay.edges_to(&live_keys) {
+            if exact_targets.contains(&raw_e.dst) {
+                let mut e = raw_e.clone();
+                if let Some(conf) = classify_exact_edge_match(&e, &match_ctx) {
+                    e.confidence = conf;
+                    out.push(strip_internal_parser_edge_meta(e));
+                }
+            } else if !short_name.is_empty() && edge_record_dst_name(raw_e) == short_name {
+                let mut e = raw_e.clone();
+                if let Some(conf) = classify_dst_name_edge_match(&e, &match_ctx) {
+                    e.confidence = conf;
+                    out.push(strip_internal_parser_edge_meta(e));
                 }
             }
         }
@@ -2473,16 +2461,8 @@ impl IndexStore for SqliteIndexStore {
         }
         drop(conn);
 
-        for (path, pf) in &overlay.code_files {
-            if overlay.hidden_paths.contains(path) {
-                continue;
-            }
-            for sym in &pf.symbols {
-                if sym.name == name {
-                    seen_ids.insert(sym.id.clone());
-                }
-            }
-        }
+        let live = overlay.symbols_named(name).filter(|sym| sym.name == name);
+        seen_ids.extend(live.map(|sym| sym.id.clone()));
 
         Ok(seen_ids.len())
     }
@@ -2508,13 +2488,105 @@ impl IndexStore for SqliteIndexStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_err)?;
         found.retain(|sym| !overlay.shadows_path(&sym.file));
-        let live = overlay.code_files.values().flat_map(|pf| &pf.symbols);
-        found.extend(
-            live.filter(|s| s.id == key || s.qualified_name == key || s.name == key)
-                .cloned(),
-        );
+        found.extend(overlay.symbols_named(key).cloned());
         found.sort_by(|a, b| (&a.file, a.start_line, &a.id).cmp(&(&b.file, b.start_line, &b.id)));
         Ok(found)
+    }
+
+    fn symbols_matching(
+        &self,
+        scope: &WorktreeScope,
+        dir: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        let (conn, base_sha) = self.require_ready_base(scope)?;
+        let overlay = self.load_overlay_for_query(scope, &base_sha)?;
+        let (from, to) = paths_below(dir);
+        // The names of a whole repository are read from their indexes: the table is 100 times as
+        // big, and only the rows that match are needed.
+        let bounds = [from.as_str(), to.as_str()];
+        let scans: &[(&str, &[&str])] = if dir.is_empty() {
+            &[
+                (
+                    "SELECT rowid, name FROM symbols INDEXED BY idx_symbols_name",
+                    &[],
+                ),
+                (
+                    "SELECT rowid, qualified_name FROM symbols INDEXED BY idx_symbols_qname",
+                    &[],
+                ),
+            ]
+        } else {
+            &[(
+                "SELECT rowid, name, qualified_name FROM symbols WHERE file >= ?1 AND file < ?2",
+                &bounds,
+            )]
+        };
+        let mut matching: BTreeSet<i64> = BTreeSet::new();
+        let mut seen = 0usize;
+        for (scan, bounds) in scans {
+            let mut stmt = conn.prepare_cached(scan).map_err(sql_err)?;
+            let columns = stmt.column_count();
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(*bounds))
+                .map_err(sql_err)?;
+            while let Some(row) = rows.next().map_err(sql_err)? {
+                seen += 1;
+                if seen.is_multiple_of(4096) {
+                    crate::check_deadline()?;
+                }
+                let is_match = |i| row.get_ref(i).is_ok_and(|v| v.as_str().is_ok_and(keep));
+                if (1..columns).any(is_match) {
+                    matching.insert(row.get(0).map_err(sql_err)?);
+                }
+            }
+        }
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name, qualified_name, kind, language, file, start_line, end_line, signature, parent_symbol, is_test, blob_sha
+                 FROM symbols WHERE rowid = ?1",
+            )
+            .map_err(sql_err)?;
+        let mut found = Vec::with_capacity(matching.len());
+        for (i, rowid) in matching.into_iter().enumerate() {
+            if i.is_multiple_of(256) {
+                crate::check_deadline()?;
+            }
+            found.push(stmt.query_row([rowid], row_to_symbol).map_err(sql_err)?);
+        }
+        found.retain(|sym| !overlay.shadows_path(&sym.file));
+        let live = overlay
+            .code_files
+            .iter()
+            .filter(|(path, _)| (from.as_str()..to.as_str()).contains(&path.as_str()));
+        found.extend(
+            live.flat_map(|(_, pf)| &pf.symbols)
+                .filter(|sym| keep(&sym.name) || keep(&sym.qualified_name))
+                .cloned(),
+        );
+        Ok(found)
+    }
+
+    fn files_under(&self, scope: &WorktreeScope, dir: &str) -> Result<Vec<String>, StoreError> {
+        let (conn, base_sha) = self.require_ready_base(scope)?;
+        let overlay = self.load_overlay_for_query(scope, &base_sha)?;
+        let (from, to) = paths_below(dir);
+        let mut stmt = conn
+            .prepare_cached("SELECT path FROM files WHERE path >= ?1 AND path < ?2")
+            .map_err(sql_err)?;
+        let mut paths = stmt
+            .query_map(params![from, to], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_err)?;
+        paths.retain(|path| !overlay.shadows_path(path));
+        let live = overlay.modified_paths.iter();
+        paths.extend(
+            live.filter(|path| (from.as_str()..to.as_str()).contains(&path.as_str()))
+                .cloned(),
+        );
+        paths.sort();
+        Ok(paths)
     }
 
     fn is_indexed_file(&self, scope: &WorktreeScope, path: &str) -> Result<bool, StoreError> {
@@ -3114,7 +3186,7 @@ fn insert_symbol_row(
             sym.id,
             sym.name,
             sym.qualified_name,
-            symbol_kind_to_str(sym.kind),
+            sym.kind.as_str(),
             sym.language,
             sym.file,
             sym.start_line,
@@ -3285,6 +3357,7 @@ fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRecord> {
         start_line: row.get(6)?,
         end_line: row.get(7)?,
         signature: row.get(8)?,
+        doc: None,
         parent_symbol: row.get(9)?,
         is_test: is_test != 0,
         blob_sha: row.get(11)?,
@@ -3351,24 +3424,6 @@ fn row_to_commit(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommitRecord> {
         files: serde_json::from_str(&files_json).unwrap_or_default(),
         ledger_ids: serde_json::from_str(&ledger_json).unwrap_or_default(),
     })
-}
-
-fn symbol_kind_to_str(k: SymbolKind) -> &'static str {
-    match k {
-        SymbolKind::Module => "module",
-        SymbolKind::Class => "class",
-        SymbolKind::Struct => "struct",
-        SymbolKind::Enum => "enum",
-        SymbolKind::Trait => "trait",
-        SymbolKind::Interface => "interface",
-        SymbolKind::Function => "function",
-        SymbolKind::Method => "method",
-        SymbolKind::Const => "const",
-        SymbolKind::Var => "var",
-        SymbolKind::TypeAlias => "type_alias",
-        SymbolKind::Macro => "macro",
-        SymbolKind::Other => "other",
-    }
 }
 
 fn str_to_symbol_kind(s: &str) -> SymbolKind {
@@ -3646,6 +3701,16 @@ fn resolve_base_checkout_dir<'a>(
     fallback_wt
 }
 
+/// The bounds of the paths below the directory `dir`; of all paths if it is empty.
+fn paths_below(dir: &str) -> (String, String) {
+    let dir = dir.trim_matches('/');
+    if dir.is_empty() {
+        return (String::new(), char::MAX.to_string());
+    }
+    // `0` is the character after `/`.
+    (format!("{dir}/"), format!("{dir}0"))
+}
+
 fn keep_base_edge_with_overlay(e: &EdgeRecord, overlay: &OverlaySnapshot) -> bool {
     if overlay.hidden_paths.contains(&e.file) {
         return false;
@@ -3718,7 +3783,7 @@ fn is_file_path_only_target(raw: &str) -> bool {
     KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
-fn edge_record_dst_name(e: &EdgeRecord) -> String {
+pub(crate) fn edge_record_dst_name(e: &EdgeRecord) -> String {
     if let Some(ref meta) = e.meta {
         if meta.get("imported_symbol").and_then(|v| v.as_bool()) == Some(true) {
             if let Some(imp) = meta.get("import_target").and_then(|v| v.as_str()) {

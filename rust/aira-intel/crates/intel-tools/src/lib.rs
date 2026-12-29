@@ -1,10 +1,14 @@
 //! Deterministic intelligence tools (`aira_inspect`, `aira_docs`, `aira_impact`)
 //! and generic JSON-stdio repo plugin runner (`PluginRunner`).
 
+mod doc_comments;
 pub mod docs;
+mod find;
 pub mod impact;
 pub mod inspect;
+mod outline;
 pub mod plugin_runner;
+mod resolve;
 mod util;
 
 use intel_proto::{
@@ -71,6 +75,8 @@ pub enum ToolError {
     InvalidArgument(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("ambiguous: {0}")]
+    Ambiguous(String),
     #[error("not a git project: {0}")]
     NotProject(String),
     #[error("invalid config: {0}")]
@@ -103,6 +109,7 @@ impl ToolError {
         match self {
             Self::InvalidArgument(_) => codes::E_ARGUMENT_INVALID,
             Self::NotFound(_) => codes::E_NOT_FOUND,
+            Self::Ambiguous(_) => codes::E_SELECTOR_AMBIGUOUS,
             Self::NotProject(_) => codes::E_NOT_PROJECT,
             Self::ConfigInvalid(_) => codes::E_CONFIG_INVALID,
             Self::Unevaluated { code, .. } => code,

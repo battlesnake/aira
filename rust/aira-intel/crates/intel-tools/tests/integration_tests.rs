@@ -324,6 +324,7 @@ fn make_sym(
         start_line: start,
         end_line: end,
         signature: Some(format!("def {name}()")),
+        doc: None,
         parent_symbol: None,
         is_test,
         blob_sha: None,
@@ -545,6 +546,8 @@ fn inspect_honest_unevaluated_when_index_incomplete() {
         targets: Vec::new(),
         operation: InspectOperation::Target,
         names: None,
+        kinds: None,
+        path: None,
         include_slices: None,
         include_commits: None,
         budget_tokens: None,
@@ -721,6 +724,8 @@ print(json.dumps({
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: Some(true),
             budget_tokens: Some(1500),
@@ -776,6 +781,8 @@ print(json.dumps({
             targets: Vec::new(),
             operation: InspectOperation::Symbol,
             names: Some(vec!["verify_token".into()]),
+            kinds: None,
+            path: None,
             include_slices: None, // defaults to true for Symbol
             include_commits: None,
             budget_tokens: Some(1000),
@@ -800,6 +807,8 @@ print(json.dumps({
             targets: Vec::new(),
             operation: InspectOperation::Outline,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: None,
             include_commits: None,
             budget_tokens: Some(500),
@@ -820,6 +829,8 @@ print(json.dumps({
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(true),
             include_commits: None,
             budget_tokens: Some(35),
@@ -1859,6 +1870,8 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(600),
@@ -1889,6 +1902,8 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(600),
@@ -1910,6 +1925,8 @@ fn inspect_rust_go_test_commands_symbol_lookup_and_plugin_failure_degradation() 
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: None,
             include_commits: None,
             budget_tokens: None,
@@ -2144,6 +2161,8 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             ],
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(900),
@@ -2185,6 +2204,8 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             targets: too_many,
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: None,
             include_commits: None,
             budget_tokens: None,
@@ -2203,6 +2224,8 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: None,
             include_commits: None,
             budget_tokens: None,
@@ -2225,6 +2248,8 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             targets: vec!["src/a.py".into(), "src/b.py".into()],
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: None,
             include_commits: None,
             budget_tokens: None,
@@ -2244,6 +2269,8 @@ fn inspect_batch_multi_target_partial_missing_dedup_validation_and_budget() {
             targets: vec!["src/a.py".into(), "src/b.py".into()],
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(true),
             include_commits: None,
             budget_tokens: Some(40),
@@ -2827,6 +2854,8 @@ fn v3_inspect_caller_groups_populates_unresolved_name_matches_and_note() {
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(1000),
@@ -2974,6 +3003,8 @@ fn v3_security_worktree_path_guard_env_deny_and_expanded_redaction() {
                 targets: Vec::new(),
                 operation: InspectOperation::Outline,
                 names: None,
+                kinds: None,
+                path: None,
                 include_slices: Some(true),
                 include_commits: None,
                 budget_tokens: None,
@@ -3246,6 +3277,8 @@ fn v3_review_regressions_ledger_escape_norm_path_homonyms_and_dir_targets() {
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(1000),
@@ -3275,10 +3308,10 @@ fn v3_review_regressions_ledger_escape_norm_path_homonyms_and_dir_targets() {
     );
 
     // 4. P2-5: Directory target `configs` (a real git tree object `HEAD:configs` with 0 symbols)
-    //    must NOT falsely resolve as a file via `git_blob_sha`, `internal` falls through to
-    //    symbol search (`internal/a/svc.go`, never `"internal"`), and `src/parse.rs::parse`
+    //    must NOT falsely resolve as a file via `git_blob_sha`, nor `internal` as the files
+    //    whose path has that word, and `src/parse.rs::parse`
     //    must not suffix-match `unparse`!
-    for non_matching in ["configs", "src/parse.rs::parse"] {
+    for non_matching in ["configs", "internal", "src/parse.rs::parse"] {
         let err = handle_impact(
             &store,
             &wt.scope(),
@@ -3300,26 +3333,6 @@ fn v3_review_regressions_ledger_escape_norm_path_homonyms_and_dir_targets() {
             "preflight must not falsely resolve {non_matching:?}, got {err:?}"
         );
     }
-    let dir_fallthrough = handle_impact(
-        &store,
-        &wt.scope(),
-        &ImpactParams {
-            operation: ImpactOperation::Preflight,
-            targets: Some(vec!["internal".into()]),
-            base: Some("HEAD".into()),
-            checkers: None,
-            path: None,
-            selector: None,
-            budget_tokens: None,
-            scope_dir: None,
-        },
-    )
-    .expect("directory target falls through to symbol search");
-    assert_eq!(
-        dir_fallthrough.data.preflight.unwrap().changed_paths,
-        vec!["internal/a/svc.go".to_string()]
-    );
-
     // 5. P2-6: Indented `  confine:` snippet preserved while column-0 `confine: ` trailer stripped!
     let mixed_stderr =
         "  confine: helper label in compiler snippet\nconfine: slice=aira.slice peak-rss=10M\n";
@@ -3586,6 +3599,8 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
             targets: Vec::new(),
             operation: InspectOperation::Symbol,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(800),
@@ -3651,6 +3666,8 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
             targets: Vec::new(),
             operation: InspectOperation::Target,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: Some(false),
             include_commits: None,
             budget_tokens: Some(1000),
@@ -3671,8 +3688,8 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
         Some("go test ./internal/codes ./cmd/aira ./internal/app")
     );
 
-    // 3. Batch `inspect --op outline` (`T03`) omits `blob_sha`, strips `file::` prefix & per-symbol `file`,
-    //    and collapses multi-line signatures to 1 line!
+    // 3. `inspect --op outline` (`T03`) keeps the id that later calls take, omits what it says
+    //    already, and collapses multi-line signatures to 1 line!
     let batch_out = handle_inspect(
         &store,
         &wt.scope(),
@@ -3681,6 +3698,8 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
             targets: vec!["crates/board/src/state.rs".into()],
             operation: InspectOperation::Outline,
             names: None,
+            kinds: None,
+            path: None,
             include_slices: None,
             include_commits: None,
             budget_tokens: Some(600),
@@ -3699,8 +3718,8 @@ fn v31_inspect_non_call_caveat_confidence_sort_multi_pkg_go_test_and_compact_bat
     let sym0 = &item_res.symbols[0];
     assert!(sym0.blob_sha.is_none());
     assert!(sym0.file.is_empty());
-    assert_eq!(sym0.id, "validate_net");
-    assert_eq!(sym0.parent_symbol.as_deref(), Some("BoardState"));
+    assert_eq!(sym0.id, "crates/board/src/state.rs::validate_net");
+    assert!(sym0.parent_symbol.is_none());
     assert_eq!(
         sym0.signature.as_deref(),
         Some("pub fn validate_net( a: usize, b: usize, ) -> bool")
@@ -3867,6 +3886,8 @@ fn v31_security_prod_env_denylist_and_json_signature_indexed_ledger_redaction() 
                 targets: Vec::new(),
                 operation: op,
                 names: None,
+                kinds: None,
+                path: None,
                 include_slices: Some(false),
                 include_commits: None,
                 budget_tokens: Some(800),
@@ -3993,6 +4014,8 @@ fn v31_review_redaction_preserves_code_identifiers_signatures_and_bearer_prose()
                 targets: Vec::new(),
                 operation: op,
                 names: None,
+                kinds: None,
+                path: None,
                 include_slices: Some(true),
                 include_commits: None,
                 budget_tokens: Some(800),
@@ -4067,6 +4090,8 @@ fn v31_review_worktree_under_secret_named_ancestor_dir_allows_safe_files() {
                 targets: Vec::new(),
                 operation: InspectOperation::Target,
                 names: None,
+                kinds: None,
+                path: None,
                 include_slices: Some(true),
                 include_commits: None,
                 budget_tokens: Some(800),
@@ -4974,7 +4999,7 @@ fn names_of_symbols_in_other_files_are_found_too() {
     let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
     assert_eq!(out.data.symbols.len(), 1);
     assert_eq!(out.data.symbols[0].file, "src/b.py");
-    assert!(out.data.warnings[0].contains("`none` not found"));
+    assert!(out.data.warnings[0].contains("no file or symbol `none`"));
     assert!(!out.truncated);
 
     for i in 0..9 {
@@ -4982,10 +5007,9 @@ fn names_of_symbols_in_other_files_are_found_too() {
         store.add_symbol(make_sym(&file, "many", function, "python", 1, 2, false));
     }
     params.names = Some(vec!["many".into()]);
-    let out = handle_inspect(&store, &wt.scope(), &params).unwrap();
-    assert_eq!(out.data.symbols.len(), 8);
-    let warned = |w: &String| w.contains("`many` has 9 definitions");
-    assert!(out.truncated && out.data.warnings.iter().any(warned));
+    let out = handle_inspect(&store, &wt.scope(), &params).unwrap_err();
+    assert_eq!(out.aira_code(), codes::E_SELECTOR_AMBIGUOUS);
+    assert!(out.to_string().contains("`many` names 9 symbols"));
 }
 
 /// How `inspect` told a test caller before it used an index: the 4 best hits of a ranked search.
@@ -5077,5 +5101,531 @@ fn inline_tests_are_told_from_other_callers_as_the_ranked_search_did() {
             set(&["src/lib.rs::runs", "src/swap.rs::second"]),
             set(&["src/lib.rs::go", "src/swap.rs::first"])
         )
+    );
+}
+
+// ===========================================================================
+// 10. Names, outlines and find
+// ===========================================================================
+
+/// The files committed in a worktree and indexed.
+fn indexed(
+    tag: &str,
+    files: &[(&str, &str)],
+) -> (TempGitWorktree, WorktreeScope, SqliteIndexStore) {
+    let wt = TempGitWorktree::new(tag);
+    for (path, content) in files {
+        wt.write_file(path, content);
+    }
+    wt.commit_all("base");
+    let common = std::fs::canonicalize(wt.path().join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), wt.path().to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(common.join("intel-cache"));
+    store.sync(&scope, false).unwrap();
+    (wt, scope, store)
+}
+
+fn inspect_op(operation: InspectOperation, target: &str) -> InspectParams {
+    InspectParams {
+        target: target.into(),
+        operation,
+        budget_tokens: Some(8_192),
+        ..InspectParams::default()
+    }
+}
+
+const BOARD_GO: &str = "// Package store keeps the board.\n//\n// It is durable.\npackage store\n\n// DB is the store.\ntype DB struct{}\n\n// PollBoard reads the board once.\n//\n// Details follow.\nfunc (d *DB) PollBoard() {}\n\nfunc (d *DB) Close() {}\n\ntype File struct{}\n\nfunc (f *File) Close() {}\n\nfunc init() {}\n\nfunc init() {}\n";
+const BOARD_TEST_GO: &str = "package store\n\ntype memDB struct{}\n\nfunc (m *memDB) PollBoard() {}\n\nfunc (m *memDB) Close() {}\n\nfunc helper() {}\n";
+const SERVER_RS: &str = "//! Serves tools.\n\n/// A server.\npub struct Server;\n\nimpl Server {\n    /// Runs one tool.\n    #[inline]\n    pub fn execute_tool(&self) {}\n}\n\npub trait Run {\n    fn run(&self);\n}\n\nimpl Run for Server {\n    fn run(&self) {}\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {}\n}\n";
+const JSON_PY: &str = "\"\"\"Canonical JSON.\n\nOne rule per line.\n\"\"\"\n\n\nclass Writer:\n    \"\"\"Writes it.\"\"\"\n\n    def dump(self, value):\n        \"\"\"Dump the value.\n\n        Sorted.\n        \"\"\"\n        return {\"tool_name\": value}\n";
+
+// verifies: AIRA-430
+#[test]
+fn every_id_that_an_outline_prints_names_that_symbol() {
+    let files = [
+        ("internal/store/board.go", BOARD_GO),
+        ("internal/store/board_test.go", BOARD_TEST_GO),
+        ("crates/server/src/lib.rs", SERVER_RS),
+        ("lib/json.py", JSON_PY),
+    ];
+    let (_wt, scope, store) = indexed("outline-ids", &files);
+    let mut seen = 0;
+    for (path, _) in files {
+        let single = handle_inspect(&store, &scope, &inspect_op(InspectOperation::Outline, path));
+        let mut params = inspect_op(InspectOperation::Outline, "");
+        params.targets = vec![path.into()];
+        let batch = handle_inspect(&store, &scope, &params).unwrap().data.batch;
+        let single = single.unwrap().data.symbols;
+        assert_eq!(batch[0].result.as_ref().unwrap().symbols, single);
+        for printed in single {
+            for target in [
+                printed.id.clone(),
+                format!("{path}:{}-{}", printed.start_line, printed.end_line),
+            ] {
+                let named = inspect_op(InspectOperation::Symbol, &target);
+                let named = handle_inspect(&store, &scope, &named).unwrap().data;
+                let found: Vec<_> = named
+                    .symbols
+                    .iter()
+                    .map(|s| (&s.id, s.start_line))
+                    .collect();
+                assert_eq!(found, [(&printed.id, printed.start_line)], "{target}");
+                assert_eq!(named.slices[0].start_line, printed.start_line);
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 40, "{seen}");
+}
+
+// verifies: AIRA-430
+#[test]
+fn a_name_is_one_symbol_or_a_refusal_with_the_candidates() {
+    let files = [
+        ("internal/store/board.go", BOARD_GO),
+        ("internal/a_test.go", BOARD_TEST_GO),
+        ("crates/server/src/lib.rs", SERVER_RS),
+    ];
+    let (_wt, scope, store) = indexed("names", &files);
+    let symbol = |target: &str| {
+        let params = inspect_op(InspectOperation::Symbol, target);
+        handle_inspect(&store, &scope, &params).map(|out| {
+            let ids = out.data.symbols.iter().map(|s| s.id.clone());
+            ids.collect::<Vec<_>>().join(" ")
+        })
+    };
+    // The method of the test double sorts first, and does not count.
+    for name in [
+        "PollBoard",
+        "DB.PollBoard",
+        "DB::PollBoard",
+        "internal/store/board.go:12",
+    ] {
+        let found = symbol(name).unwrap();
+        assert_eq!(found, "internal/store/board.go::DB.PollBoard", "{name}");
+    }
+    assert_eq!(
+        symbol("memDB.PollBoard").unwrap(),
+        "internal/a_test.go::memDB.PollBoard"
+    );
+    assert_eq!(symbol("helper").unwrap(), "internal/a_test.go::helper");
+    let tool = "crates/server/src/lib.rs::Server::execute_tool";
+    for name in [
+        "Server.execute_tool",
+        "crates/server/src/lib.rs::Server.execute_tool",
+    ] {
+        assert_eq!(symbol(name).unwrap(), tool, "{name}");
+    }
+
+    let refused = symbol("Close").unwrap_err();
+    assert_eq!(refused.aira_code(), codes::E_SELECTOR_AMBIGUOUS);
+    let refused = refused.to_string();
+    let lines: Vec<&str> = refused.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "internal/store/board.go:14 method DB.Close",
+            "internal/store/board.go:18 method File.Close",
+            "internal/a_test.go:7 method memDB.Close",
+        ]
+    );
+
+    // Similar names are offered, never taken.
+    let missing = symbol("PollBoards").unwrap_err();
+    assert_eq!(missing.aira_code(), codes::E_NOT_FOUND);
+    let missing = missing.to_string();
+    assert!(
+        missing.contains("internal/store/board.go:12 method DB.PollBoard"),
+        "{missing}"
+    );
+    assert!(missing.lines().count() <= 6, "{missing}");
+    let missing = symbol("internal/store/bord.go").unwrap_err();
+    assert_eq!(missing.aira_code(), codes::E_NOT_FOUND);
+    assert!(
+        missing.to_string().contains("internal/store/board.go"),
+        "{missing}"
+    );
+
+    // Lines in a function name it only as what is around them; the lines are what is read.
+    let params = inspect_op(InspectOperation::Symbol, "internal/store/board.go:1-3");
+    let out = handle_inspect(&store, &scope, &params).unwrap().data;
+    assert_eq!((out.slices[0].start_line, out.slices[0].end_line), (1, 3));
+    assert!(out.symbols.is_empty());
+
+    // The other operation that takes names has the same rule.
+    let preflight = |target: &str| {
+        let params = ImpactParams {
+            operation: ImpactOperation::Preflight,
+            targets: Some(vec!["DB.PollBoard".into(), target.into()]),
+            base: Some("HEAD".into()),
+            checkers: None,
+            path: None,
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        };
+        handle_impact(&store, &scope, &params)
+            .unwrap()
+            .data
+            .preflight
+            .unwrap()
+    };
+    let report = preflight("Close");
+    assert_eq!(report.unresolved_targets, ["Close"]);
+    assert_eq!(report.changed_paths, ["internal/store/board.go"]);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.contains("board.go:18 method File.Close")));
+    assert_eq!(preflight("PollBoards").unresolved_targets, ["PollBoards"]);
+}
+
+// verifies: AIRA-430
+#[test]
+fn an_excluded_path_is_reported_and_never_returned() {
+    let files = [
+        (
+            "src/a.go",
+            "package a\n\nfunc Shared() {}\n\nvar k = \"the_key\"\n",
+        ),
+        (
+            "gen/b.go",
+            "package b\n\nfunc Shared() {}\n\nfunc OnlyThere() {}\n\nvar k = \"the_key\"\n",
+        ),
+    ];
+    // The files are indexed first, and excluded later.
+    let (wt, scope, store) = indexed("excluded", &files);
+    let config = r#"{"schema": 2, "intel": {"exclude_globs": ["gen/**"]}}"#;
+    wt.write_file(".aira/config", config);
+    let run =
+        |operation, target: &str| handle_inspect(&store, &scope, &inspect_op(operation, target));
+    for operation in [
+        InspectOperation::Outline,
+        InspectOperation::Symbol,
+        InspectOperation::Target,
+    ] {
+        for target in ["gen/b.go", "gen", "gen/b.go::Shared", "gen/b.go:3"] {
+            let refused = run(operation, target).unwrap_err();
+            assert_eq!(refused.aira_code(), codes::E_NOT_FOUND, "{target}");
+            assert!(
+                refused.to_string().contains("is excluded"),
+                "{target}: {refused}"
+            );
+        }
+    }
+    let shared = run(InspectOperation::Symbol, "Shared").unwrap().data;
+    assert_eq!(shared.symbols[0].file, "src/a.go");
+    let missing = run(InspectOperation::Symbol, "OnlyThere").unwrap_err();
+    assert!(!missing.to_string().contains("gen/b.go"), "{missing}");
+    for pattern in ["shared", "\"the_key\""] {
+        let hits = run(InspectOperation::Find, pattern).unwrap().data.matches;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].starts_with("src/a.go:"), "{hits:?}");
+    }
+    let mut inside = inspect_op(InspectOperation::Find, "shared");
+    inside.path = Some("gen".into());
+    let refused = handle_inspect(&store, &scope, &inside).unwrap_err();
+    assert!(refused.to_string().contains("is excluded"), "{refused}");
+    let root = run(InspectOperation::Outline, ".").unwrap().data;
+    assert!(root.entries.iter().all(|e| !e.path.starts_with("gen")));
+    assert!(root.entries.iter().any(|e| e.path == "src/a.go"));
+}
+
+// verifies: AIRA-430
+#[test]
+fn an_outline_shows_the_docs_and_gives_them_up_before_symbols() {
+    let files = [
+        ("internal/store/board.go", BOARD_GO),
+        ("crates/server/src/lib.rs", SERVER_RS),
+        ("lib/json.py", JSON_PY),
+    ];
+    let (wt, scope, store) = indexed("outline-docs", &files);
+    let outline = |target: &str, budget: u32| {
+        let mut params = inspect_op(InspectOperation::Outline, target);
+        params.budget_tokens = Some(budget);
+        handle_inspect(&store, &scope, &params).unwrap()
+    };
+    let doc_of = |out: &intel_proto::InspectResult, name: &str| {
+        let sym = out.symbols.iter().find(|s| s.name == name).unwrap();
+        sym.doc.clone().unwrap_or_default()
+    };
+    let go = outline(files[0].0, 8_192);
+    assert!(!go.truncated, "{:?}", go.data.warnings);
+    let own = go.data.doc.as_deref();
+    assert_eq!(
+        own,
+        Some("Package store keeps the board.\n\nIt is durable.")
+    );
+    assert_eq!(
+        doc_of(&go.data, "PollBoard"),
+        "PollBoard reads the board once."
+    );
+    assert_eq!(doc_of(&go.data, "init"), "");
+    let rust = outline(files[1].0, 8_192).data;
+    assert_eq!(rust.doc.as_deref(), Some("Serves tools."));
+    assert_eq!(doc_of(&rust, "execute_tool"), "Runs one tool.");
+    let python = outline(files[2].0, 8_192).data;
+    assert_eq!(
+        python.doc.as_deref(),
+        Some("Canonical JSON.\n\nOne rule per line.")
+    );
+    assert_eq!(doc_of(&python, "Writer"), "Writes it.");
+    assert_eq!(doc_of(&python, "dump"), "Dump the value.");
+
+    // An uncommitted edit counts, also for the lines the docs are read from.
+    wt.write_file(files[2].0, &format!("\"\"\"Edited.\"\"\"\n\n\n{JSON_PY}"));
+    let python = outline(files[2].0, 8_192).data;
+    assert_eq!(python.doc.as_deref(), Some("Edited."));
+    assert_eq!(doc_of(&python, "dump"), "Dump the value.");
+
+    let mut long = String::from("package long\n");
+    for i in 0..12 {
+        long += &format!("\n// F{i} {}\nfunc F{i}() {{}}\n", "says much ".repeat(20));
+    }
+    wt.write_file("long.go", &long);
+    for (budget, doc_len, count) in [(8_192, 200, 12), (1_200, 80, 12), (700, 0, 12), (420, 0, 4)] {
+        let out = outline("long.go", budget);
+        assert!(reply_bytes(&out) <= budget as usize * 4, "{budget}");
+        assert!(
+            out.data.symbols.len() >= count,
+            "{budget}: {}",
+            out.data.symbols.len()
+        );
+        let longest = doc_of(&out.data, "F1").len();
+        assert!(
+            (doc_len / 2..=doc_len + 10).contains(&longest),
+            "{budget}: {longest}"
+        );
+        assert_eq!(out.truncated, budget < 8_192);
+        assert_eq!(out.data.warnings.is_empty(), !out.truncated);
+    }
+}
+
+// verifies: AIRA-430
+#[test]
+fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
+    let mut files = vec![
+        (
+            "pkg/doc.go".to_string(),
+            "// Package pkg is the top.\npackage pkg\n".to_string(),
+        ),
+        (
+            "pkg/a.go".into(),
+            "package pkg\n\ntype T struct{}\n\nfunc Run() {}\n\nfunc quiet() {}\n".into(),
+        ),
+        (
+            "pkg/a_test.go".into(),
+            "package pkg\n\nfunc TestRun() {}\n".into(),
+        ),
+        ("pkg/README.md".into(), "# How it works\n".into()),
+        (
+            "pkg/sub/doc.go".into(),
+            "// Package sub is below.\npackage sub\n".into(),
+        ),
+        ("pkgother/x.go".into(), "package pkgother\n".into()),
+    ];
+    for i in 0..60 {
+        files.push((
+            format!("pkg/sub/deep/file_{i:02}.go"),
+            format!("package deep\n\nfunc F{i}() {{}}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
+    let (wt, scope, store) = indexed("outline-dir", &files);
+    wt.write_file("pkg/new.go", "package pkg\n\nfunc New() {}\n");
+    let outline = |target: &str, budget: u32| {
+        let mut params = inspect_op(InspectOperation::Outline, target);
+        params.budget_tokens = Some(budget);
+        let out = handle_inspect(&store, &scope, &params).unwrap();
+        assert!(
+            reply_bytes(&out) <= budget as usize * 4,
+            "{budget}: {:?}",
+            out.data.warnings
+        );
+        out
+    };
+    let all = outline("pkg/", 8_192);
+    assert!(!all.truncated, "{:?}", all.data.warnings);
+    let paths: Vec<&str> = all.data.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths.len(), 66);
+    assert_eq!(&paths[..3], ["pkg/a.go", "pkg/doc.go", "pkg/new.go"]);
+    assert_eq!(&paths[64..], ["pkg/README.md", "pkg/a_test.go"]);
+    let entry = |out: &intel_proto::InspectResult, path: &str| {
+        out.entries.iter().find(|e| e.path == path).unwrap().clone()
+    };
+    assert_eq!(
+        entry(&all.data, "pkg/a.go").symbols.as_deref(),
+        Some("T, Run, quiet")
+    );
+    assert_eq!(
+        entry(&all.data, "pkg/doc.go").doc.as_deref(),
+        Some("Package pkg is the top.")
+    );
+    assert_eq!(
+        entry(&all.data, "pkg/README.md").doc.as_deref(),
+        Some("How it works")
+    );
+
+    let some = outline("pkg", 900);
+    assert!(some.truncated);
+    let deep = entry(&some.data, "pkg/sub/deep/");
+    assert_eq!(deep.files, Some(60));
+    assert!(some
+        .data
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("60 files in 1 sub")));
+    let top = outline("pkg", 430);
+    let sub = entry(&top.data, "pkg/sub/");
+    assert_eq!(
+        (sub.files, sub.doc.as_deref()),
+        (Some(61), Some("Package sub is below."))
+    );
+
+    // Not even the names of the files fit.
+    let few = outline("pkg/sub/deep", 500);
+    assert!(few.truncated);
+    let left = 60 - few.data.entries.len();
+    assert!((1..60).contains(&left));
+    let said = format!("{left} more files are left out");
+    assert!(few.data.warnings.contains(&said), "{:?}", few.data.warnings);
+
+    let refused = handle_inspect(&store, &scope, &inspect_op(InspectOperation::Target, "pkg"));
+    assert_eq!(refused.unwrap_err().aira_code(), codes::E_ARGUMENT_INVALID);
+}
+
+// verifies: AIRA-430
+#[test]
+fn find_lists_symbols_and_strings() {
+    let files = [
+        ("cmd/hook.go", "package main\n\nfunc runMsgHookCheck() {}\n\ntype Hook struct {\n\tName string `json:\"tool_name,omitempty\"`\n}\n\nfunc (h *Hook) Fire() {}\n"),
+        ("cmd/hook_test.go", "package main\n\nfunc TestHook() { use(\"tool_name\") }\n"),
+        ("lib/json.py", JSON_PY),
+        ("docs/hooks.md", "# Hooks\n\nSet \"tool_name\", not `tool_name`.\n"),
+        ("web/hook.json", "{\"tool_name\": 1, \"other_tool_name\": 2}\n"),
+    ];
+    let (wt, scope, store) = indexed("find", &files);
+    let find = |pattern: &str, kinds: Option<Vec<SymbolKind>>, path: Option<&str>| {
+        let mut params = inspect_op(InspectOperation::Find, pattern);
+        params.kinds = kinds;
+        params.path = path.map(String::from);
+        handle_inspect(&store, &scope, &params)
+    };
+    let hits = |pattern: &str| find(pattern, None, None).unwrap().data.matches;
+    assert_eq!(
+        hits("hook"),
+        [
+            "cmd/hook.go:5 struct Hook | type Hook struct",
+            "cmd/hook.go:3 function runMsgHookCheck | func runMsgHookCheck() {}",
+            "cmd/hook.go:9 method Hook.Fire | func (h *Hook) Fire() {}",
+            "cmd/hook_test.go:3 function TestHook | func TestHook() { use(\"tool_name\") }",
+        ]
+    );
+    assert_eq!(hits("^run.*check$").len(), 1);
+    let methods = find("hook", Some(vec![SymbolKind::Method]), None).unwrap();
+    assert_eq!(methods.data.matches.len(), 1);
+    assert!(!methods.truncated);
+
+    let place = |hit: &String| hit.split(" | ").next().unwrap().to_string();
+    let strings = hits("\"tool_name\"");
+    assert_eq!(
+        strings.iter().map(place).collect::<Vec<_>>(),
+        [
+            "cmd/hook.go:6 string in Hook",
+            "lib/json.py:15 string in Writer.dump",
+            "web/hook.json:1 string",
+            "docs/hooks.md:3 string",
+            "cmd/hook_test.go:3 string in TestHook",
+        ]
+    );
+    assert!(strings[1].ends_with("| return {\"tool_name\": value}"));
+    for (path, count) in [
+        ("cmd", 2),
+        ("lib/json.py", 1),
+        ("**/*.json", 1),
+        ("cmd/*.go", 2),
+    ] {
+        let found = find("\"tool_name\"", None, Some(path))
+            .unwrap()
+            .data
+            .matches;
+        assert_eq!(found.len(), count, "{path}: {found:?}");
+    }
+    assert_eq!(
+        find("hook", None, Some("cmd/hook.go"))
+            .unwrap()
+            .data
+            .matches
+            .len(),
+        3
+    );
+
+    // Edits and new files count; a secret file and a secret value do not come out.
+    let secret = format!("sk-{}", "a1B2".repeat(10));
+    wt.write_file(
+        "new.py",
+        &format!("def hooked():\n    return (\"tool_name\", \"{secret}\")\n"),
+    );
+    wt.write_file(".env", "X=\"tool_name\"\n");
+    assert!(hits("hooked")[0].starts_with("new.py:1 function hooked"));
+    let strings = hits("\"tool_name\"");
+    assert!(strings
+        .iter()
+        .any(|hit| hit.starts_with("new.py:2 string in hooked")));
+    assert!(strings
+        .iter()
+        .all(|hit| !hit.starts_with(".env") && !hit.contains(&secret)));
+
+    let nothing = find("no_such_name", None, None).unwrap();
+    assert!(nothing.data.matches.is_empty() && nothing.data.warnings.len() == 1);
+    for (pattern, kinds) in [("(", None), ("\"a\"", Some(vec![SymbolKind::Method]))] {
+        let refused = find(pattern, kinds, None).unwrap_err();
+        assert_eq!(refused.aira_code(), codes::E_ARGUMENT_INVALID);
+    }
+
+    let mut many = String::from("package many\n");
+    for i in 0..300 {
+        many += &format!("\nfunc Many{i}() {{}}\n");
+    }
+    wt.write_file("many.go", &many);
+    let mut params = inspect_op(InspectOperation::Find, "many");
+    params.budget_tokens = Some(1_000);
+    let out = handle_inspect(&store, &scope, &params).unwrap();
+    assert!(out.truncated && reply_bytes(&out) <= 4_000);
+    let shown = out.data.matches.len();
+    let said = format!(
+        "{shown} of 300 matches are listed; {} are left out",
+        300 - shown
+    );
+    assert!(
+        shown > 50 && out.data.warnings.contains(&said),
+        "{:?}",
+        out.data.warnings
+    );
+}
+
+// verifies: AIRA-430
+#[test]
+fn a_ledger_lookup_without_a_ledger_says_so() {
+    let entry = (
+        "docs/decisions/entries/DL-547.md",
+        "# DL-547\n\nWe decided.\n",
+    );
+    let (_wt, scope, store) = indexed("no-ledger", &[entry]);
+    let params = DocsParams {
+        operation: DocsOperation::Ledger,
+        path: None,
+        section: None,
+        ids: Some(vec!["DL-547".into()]),
+        query: None,
+        budget_tokens: None,
+        scope_dir: None,
+    };
+    let refused = handle_docs(&store, &scope, &params).unwrap_err();
+    assert_eq!(refused.aira_code(), codes::E_NOT_FOUND);
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("no `store`") && refused.contains(entry.0),
+        "{refused}"
     );
 }

@@ -21,14 +21,15 @@ use intel_store::{IndexStore, WorktreeScope};
 use serde_json::Value;
 
 use crate::plugin_runner::PluginRunner;
+use crate::resolve::{Names, Part};
 use crate::util::{
     classify_unit, extract_citation_id_sets, find_aira_on_path, fnv1a_hash_hex, git_ahead_behind,
     git_blob_sha, git_changed_files, git_current_branch, git_dirty_files, git_resolve_base,
-    git_show_file, git_unmerged_files, is_denied_secret_path, is_denied_secret_path_in_worktree,
-    is_doc_path, is_git_worktree, is_test_path, load_aira_config, normalize_rel_path,
-    require_complete_index, resolve_worktree_path, run_command_with_timeout,
-    run_command_with_timeout_and_term_grace, should_confine_checker, strip_confine_stderr_lines,
-    wrap_checker_argv_with_confine, CommandOutput, ResolvedBase,
+    git_show_file, git_unmerged_files, is_denied_secret_path, is_doc_path, is_git_worktree,
+    is_test_path, load_aira_config, normalize_rel_path, require_complete_index,
+    resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_term_grace,
+    should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
+    CommandOutput, ResolvedBase,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -209,6 +210,7 @@ fn handle_preflight(
     let mut seeds: VecDeque<(String, u8)> = VecDeque::new();
     let mut visited_keys: HashSet<String> = HashSet::new();
     let mut unresolved_targets: Vec<String> = Vec::new();
+    let mut refusals: Vec<String> = Vec::new();
     let mut changed_paths: Vec<String> = Vec::new();
     let mut seed_symbol_kinds: Vec<SymbolKind> = Vec::new();
 
@@ -216,56 +218,57 @@ fn handle_preflight(
         Some(ref requested) if !requested.is_empty() => {
             let mut seen_files: BTreeSet<String> = BTreeSet::new();
             let mut resolved_count = 0usize;
-            let wt_canon = std::fs::canonicalize(worktree_dir).ok();
-
+            let names = Names::new(store, scope, intel_cfg);
             for raw_target in requested {
                 let trimmed = raw_target.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let file_part_opt = trimmed.split_once("::").map(|(f, _)| f);
-                let path_check = file_part_opt.unwrap_or(trimmed);
-                if is_denied_secret_path_in_worktree(
-                    worktree_dir,
-                    wt_canon.as_deref(),
-                    Path::new(path_check),
-                ) {
-                    return Err(ToolError::InvalidArgument(format!(
-                        "refusing to inspect sensitive secret/key file `{trimmed}`"
-                    )));
-                }
-                if path_check.starts_with('/') || path_check.contains("..") {
-                    let _ = resolve_worktree_path(worktree_dir, path_check)?;
-                }
-
-                if let Some(resolved_target) = resolve_preflight_target(
-                    store,
-                    scope,
-                    worktree_dir,
-                    trimmed,
-                    base_sha.as_deref(),
-                )? {
-                    resolved_count += 1;
-                    seed_symbol_kinds.extend(resolved_target.symbol_kinds);
-                    for f in resolved_target.files {
-                        if seen_files.insert(f.clone()) {
-                            changed_paths.push(f);
-                        }
+                let (path, part, symbols) = match names.resolve(trimmed) {
+                    Ok(found) if found.part == Part::Directory => {
+                        refusals.push(format!("`{trimmed}` is a directory; name files or symbols"));
+                        unresolved_targets.push(trimmed.to_string());
+                        continue;
                     }
-                    for k in resolved_target.seed_keys {
-                        if visited_keys.insert(k.clone()) {
-                            seeds.push_back((k, 0));
+                    Ok(found) => (found.path, found.part, found.symbols),
+                    Err(e @ (ToolError::NotFound(_) | ToolError::Ambiguous(_))) => {
+                        // A file that the change deletes still has callers.
+                        let path = normalize_rel_path(worktree_dir, trimmed);
+                        let base = base_sha.as_deref();
+                        let is_deleted = !worktree_dir.join(&path).exists()
+                            && base.is_some_and(|b| git_blob_sha(worktree_dir, b, &path).is_some());
+                        if !is_deleted {
+                            refusals.push(e.to_string());
+                            unresolved_targets.push(trimmed.to_string());
+                            continue;
                         }
+                        (path, Part::File, Vec::new())
                     }
-                } else {
-                    unresolved_targets.push(trimmed.to_string());
+                    Err(e) => return Err(e),
+                };
+                resolved_count += 1;
+                let mut keys = Vec::new();
+                if part == Part::File || symbols.is_empty() {
+                    keys.push(path.clone());
+                }
+                for sym in symbols {
+                    seed_symbol_kinds.push(sym.kind);
+                    keys.extend([sym.id, sym.qualified_name]);
+                }
+                if seen_files.insert(path.clone()) {
+                    changed_paths.push(path);
+                }
+                for key in keys {
+                    if visited_keys.insert(key.clone()) {
+                        seeds.push_back((key, 0));
+                    }
                 }
             }
 
             if resolved_count == 0 {
                 return Err(ToolError::NotFound(format!(
-                    "none of the requested preflight targets resolved in worktree or index: {}",
-                    unresolved_targets.join(", ")
+                    "none of the requested preflight targets resolved: {}",
+                    refusals.join("\n")
                 )));
             }
         }
@@ -299,10 +302,7 @@ fn handle_preflight(
         ..PreflightReport::default()
     };
     if !unresolved_targets.is_empty() {
-        report.warnings.push(format!(
-            "unresolved preflight target(s): {}",
-            unresolved_targets.join(", ")
-        ));
+        report.warnings.append(&mut refusals);
     }
 
     struct CandidateBlastNode {
@@ -584,165 +584,6 @@ fn handle_preflight(
             format!("citation changes were not compared: {NO_BASE}"),
         ),
     })
-}
-
-fn preflight_looks_like_file_path(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("::") {
-        return false;
-    }
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    [
-        ".py",
-        ".pyi",
-        ".rs",
-        ".go",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".mjs",
-        ".cjs",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".hpp",
-        ".md",
-        ".markdown",
-        ".toml",
-        ".json",
-        ".jsonl",
-        ".yaml",
-        ".yml",
-        ".sh",
-        ".txt",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-struct ResolvedPreflightTarget {
-    files: Vec<String>,
-    seed_keys: Vec<String>,
-    symbol_kinds: Vec<SymbolKind>,
-}
-
-/// Resolves one `preflight` target string against worktree files and indexed symbols,
-/// returning `Ok(Some(ResolvedPreflightTarget))` when matched or `Ok(None)` when unresolved.
-fn resolve_preflight_target(
-    store: &dyn IndexStore,
-    scope: &WorktreeScope,
-    worktree_dir: &Path,
-    raw_target: &str,
-    base_sha: Option<&str>,
-) -> Result<Option<ResolvedPreflightTarget>, ToolError> {
-    // 1. `file::symbol` syntax
-    if let Some((file_part, sym_part)) = raw_target.split_once("::") {
-        if preflight_looks_like_file_path(file_part) {
-            let _ = resolve_worktree_path(worktree_dir, file_part)?;
-        }
-        let file_norm = normalize_rel_path(worktree_dir, file_part);
-        let file_syms = store.symbols_in_file(scope, &file_norm)?;
-        let matching: Vec<_> = file_syms
-            .into_iter()
-            .filter(|s| {
-                s.name == sym_part
-                    || s.qualified_name == raw_target
-                    || crate::util::qualified_name_matches_suffix(&s.qualified_name, sym_part)
-            })
-            .collect();
-        if !matching.is_empty() {
-            let mut seed_keys = Vec::new();
-            let mut symbol_kinds = Vec::new();
-            for s in matching {
-                symbol_kinds.push(s.kind);
-                seed_keys.push(s.id);
-                seed_keys.push(s.qualified_name);
-            }
-            return Ok(Some(ResolvedPreflightTarget {
-                files: vec![file_norm],
-                seed_keys,
-                symbol_kinds,
-            }));
-        }
-        if preflight_looks_like_file_path(file_part) {
-            return Ok(None);
-        }
-    }
-
-    // 2. File path in store, on worktree disk, or deleted vs `base_sha`
-    let norm = normalize_rel_path(worktree_dir, raw_target);
-    let on_disk = if preflight_looks_like_file_path(raw_target)
-        || worktree_dir.join(&norm).symlink_metadata().is_ok()
-    {
-        let resolved = resolve_worktree_path(worktree_dir, raw_target)?;
-        resolved.is_file()
-    } else {
-        false
-    };
-
-    let file_syms = store.symbols_in_file(scope, &norm)?;
-    let in_store = !file_syms.is_empty()
-        || !store.doc_sections(scope, &norm)?.is_empty()
-        || !store.edges_to(scope, &norm)?.is_empty()
-        || !store.edges_from(scope, &norm)?.is_empty();
-    let in_base = base_sha
-        .and_then(|sha| git_blob_sha(worktree_dir, sha, &norm))
-        .is_some();
-
-    if on_disk || in_store || in_base {
-        let mut seed_keys = vec![norm.clone()];
-        let mut symbol_kinds = Vec::with_capacity(file_syms.len());
-        for sym in file_syms {
-            symbol_kinds.push(sym.kind);
-            seed_keys.push(sym.id);
-            seed_keys.push(sym.qualified_name);
-        }
-        return Ok(Some(ResolvedPreflightTarget {
-            files: vec![norm],
-            seed_keys,
-            symbol_kinds,
-        }));
-    }
-
-    if preflight_looks_like_file_path(raw_target) {
-        return Ok(None);
-    }
-
-    // 3. Symbol name / qualified_name in store
-    let found = store.find_symbols(scope, raw_target, 32)?;
-    if !found.is_empty() {
-        let exact: Vec<_> = found
-            .iter()
-            .filter(|s| {
-                s.id == raw_target || s.qualified_name == raw_target || s.name == raw_target
-            })
-            .cloned()
-            .collect();
-        let chosen = if !exact.is_empty() { exact } else { found };
-        let mut files = Vec::new();
-        let mut seed_keys = Vec::new();
-        let mut symbol_kinds = Vec::with_capacity(chosen.len());
-        for s in chosen {
-            symbol_kinds.push(s.kind);
-            if !files.contains(&s.file) {
-                files.push(s.file);
-            }
-            seed_keys.push(s.id);
-            seed_keys.push(s.qualified_name);
-        }
-        return Ok(Some(ResolvedPreflightTarget {
-            files,
-            seed_keys,
-            symbol_kinds,
-        }));
-    }
-
-    Ok(None)
 }
 
 fn impact_confidence_rank(c: EdgeConfidence) -> u8 {

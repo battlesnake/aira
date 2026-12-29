@@ -721,6 +721,8 @@ pub enum BackendError {
     NotProject(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("ambiguous: {0}")]
+    Ambiguous(String),
     #[error("invalid config: {0}")]
     ConfigInvalid(String),
     #[error("index is currently building: {0}")]
@@ -751,6 +753,10 @@ impl BackendError {
             }
             Self::NotFound(msg) => {
                 RpcResponse::error(request_id, codes::E_NOT_FOUND, msg, None, elapsed_ms)
+            }
+            Self::Ambiguous(msg) => {
+                let code = codes::E_SELECTOR_AMBIGUOUS;
+                RpcResponse::error(request_id, code, msg, None, elapsed_ms)
             }
             Self::ConfigInvalid(msg) => {
                 RpcResponse::error(request_id, codes::E_CONFIG_INVALID, msg, None, elapsed_ms)
@@ -908,6 +914,7 @@ fn map_tool_error(store: &dyn IndexStore, scope: &WorktreeScope, err: ToolError)
     match err {
         ToolError::InvalidArgument(msg) => BackendError::InvalidArgument(msg),
         ToolError::NotFound(msg) => BackendError::NotFound(msg),
+        ToolError::Ambiguous(msg) => BackendError::Ambiguous(msg),
         ToolError::NotProject(msg) => BackendError::NotProject(msg),
         ToolError::ConfigInvalid(msg) => BackendError::ConfigInvalid(msg),
         ToolError::Unevaluated {
@@ -2616,6 +2623,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,
@@ -2662,6 +2671,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,
@@ -3267,6 +3278,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,
@@ -3295,6 +3308,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,

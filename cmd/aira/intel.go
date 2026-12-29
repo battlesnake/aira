@@ -65,7 +65,7 @@ func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	// The size limit of the whole reply, in tokens of 4 bytes.
 	budget := fmt.Sprintf("[--budget N (default %d, maximum %d)]", intelclient.DefaultBudgetTokens, intelclient.MaxBudgetTokens)
 	usage := []map[string]string{
-		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline] [--names a,b] [--slices] [--commits] " + budget},
+		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline|find] [--names a,b] [--kind K,K] [--path P] [--slices] [--commits] " + budget},
 		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint|map] [--path P] [--section S] [--ids a,b] [--query Q] " + budget},
 		{"subcommand": "impact", "usage": "aira intel impact [--op preflight|diff_diagnostics|pr_snapshot|query_structured] [--targets a,b] [--base REF] [--checkers a,b] [--path P] [--selector S] " + budget},
 		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--exit-code CODE] [--terminated-by REASON] [--slices] " + budget},
@@ -290,7 +290,7 @@ func parseUint64Flag(vals []string, flagName string) (*uint64, error) {
 func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
 	flags, err := parseIntelFlags(argv,
 		map[string]bool{"slices": true, "include-slices": true, "commits": true},
-		map[string]bool{"target": true, "targets": true, "op": true, "operation": true, "names": true, "name": true, "budget": true, "budget-tokens": true},
+		map[string]bool{"target": true, "targets": true, "op": true, "operation": true, "names": true, "name": true, "kind": true, "path": true, "budget": true, "budget-tokens": true},
 	)
 	if err != nil {
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
@@ -326,8 +326,8 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 			op = "target"
 		}
 	}
-	if op != "target" && op != "symbol" && op != "outline" {
-		return renderIntelArgError(fmt.Errorf("%s: invalid inspect operation %q (allowed: target, symbol, outline)", intelclient.CodeIntelArgumentInvalid, op), renderJSON, stdout, stderr)
+	if op != "target" && op != "symbol" && op != "outline" && op != "find" {
+		return renderIntelArgError(fmt.Errorf("%s: invalid inspect operation %q (allowed: target, symbol, outline, find)", intelclient.CodeIntelArgumentInvalid, op), renderJSON, stdout, stderr)
 	}
 	budget, err := parseUint32Flag(append(flags.values["budget"], flags.values["budget-tokens"]...), "budget")
 	if err != nil {
@@ -343,8 +343,11 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 	if v, ok := flags.bools["commits"]; ok {
 		includeCommits = &v
 	}
+	path := lastFlagValue(flags.values["path"])
 	targetHint := target
-	if targetHint == "" && len(targets) > 0 {
+	if op == "find" {
+		targetHint = path
+	} else if targetHint == "" && len(targets) > 0 {
 		targetHint = targets[0]
 	}
 	scope, err := intelclient.ResolveRepoScope(ctx, scopeDirOption, targetHint)
@@ -356,6 +359,8 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 		Targets:        targets,
 		Operation:      op,
 		Names:          names,
+		Kinds:          splitCSVFlags(flags.values["kind"]),
+		Path:           path,
 		IncludeSlices:  includeSlices,
 		IncludeCommits: includeCommits,
 		BudgetTokens:   budget,

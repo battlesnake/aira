@@ -1,0 +1,278 @@
+//! Doc comments, read from the lines of a file. They are not in the index: the file is there at
+//! query time, and its lines match the symbols of the live overlay. covers: AIRA-430
+
+/// Attributes and decorators between a comment and its symbol are looked through this far.
+const MAX_ATTRIBUTE_LINES: usize = 30;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Go,
+    Rust,
+    Python,
+    /// C, JavaScript and TypeScript.
+    C,
+    Markdown,
+    None,
+}
+
+fn style_of(path: &str) -> Style {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match extension.to_ascii_lowercase().as_str() {
+        "go" => Style::Go,
+        "rs" => Style::Rust,
+        "py" | "pyi" => Style::Python,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "c" | "h" | "cc" | "cpp"
+        | "hpp" => Style::C,
+        "md" | "markdown" => Style::Markdown,
+        _ => Style::None,
+    }
+}
+
+/// What the file says about itself, with its paragraphs.
+pub fn file_doc(path: &str, lines: &[&str]) -> Option<String> {
+    let text = match style_of(path) {
+        Style::Python => docstring(lines),
+        Style::Rust => {
+            let from = lines
+                .iter()
+                .position(|l| l.trim_start().starts_with("//!"))?;
+            // Only the attributes and other comments of the file may stand before it.
+            let is_code =
+                |l: &&str| !l.trim().is_empty() && !l.trim_start().starts_with(['/', '#']);
+            if lines[..from].iter().any(is_code) {
+                return None;
+            }
+            let own = lines[from..].iter().map(|l| l.trim_start());
+            let own = own.map_while(|l| l.strip_prefix("//!").map(unindent));
+            Some(own.collect())
+        }
+        Style::Go => {
+            let package = lines.iter().position(|l| l.starts_with("package "))?;
+            comment_above(Style::Go, lines, package)
+        }
+        Style::C => {
+            let first = lines.iter().position(|l| !l.trim().is_empty())?;
+            let comment = |l: &&&str| l.trim_start().starts_with(['/', '*']);
+            let len = lines[first..].iter().take_while(comment).count();
+            let after = lines.get(first + len).map_or("", |l| l.trim());
+            let is_detached = after.is_empty() || after.starts_with(['#', '\'', '"']);
+            let text = comment_above(Style::C, lines, first + len)
+                .filter(|_| is_detached || after.starts_with("import"))?;
+            let is_licence = |l: &String| l.contains("Copyright") || l.contains("SPDX-");
+            (!text.iter().any(is_licence)).then_some(text)
+        }
+        Style::Markdown => {
+            let heading = lines.iter().find_map(|l| l.strip_prefix("# "));
+            heading.map(|h| vec![h.trim().to_string()])
+        }
+        Style::None => None,
+    }?;
+    let text = text.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The first paragraph of the doc comment of the symbol that starts at `start_line`.
+pub fn symbol_doc(path: &str, lines: &[&str], start_line: u32) -> Option<String> {
+    let at = (start_line as usize).checked_sub(1)?;
+    let text = match style_of(path) {
+        Style::Markdown | Style::None => return None,
+        Style::Python => docstring(lines.get(at + python_header_len(lines.get(at..)?)?..)?),
+        style => comment_above(style, lines, at.min(lines.len())),
+    }?;
+    Some(first_paragraph(&text)).filter(|text| !text.is_empty())
+}
+
+/// The first paragraph of `text` in one line.
+pub fn first_paragraph<S: AsRef<str>>(text: &[S]) -> String {
+    let lines = text.iter().map(|l| l.as_ref().trim());
+    let mut lines = lines.skip_while(|l| l.is_empty());
+    let own: Vec<&str> = lines
+        .by_ref()
+        .take_while(|l| !l.is_empty() && !l.starts_with('@'))
+        .collect();
+    own.join(" ")
+}
+
+fn unindent(line: &str) -> String {
+    let line = line.trim_end();
+    line.strip_prefix(' ').unwrap_or(line).to_string()
+}
+
+/// The lines of the comment that ends directly above line `at` (counted from 0).
+fn comment_above(style: Style, lines: &[&str], at: usize) -> Option<Vec<String>> {
+    let mut end = at;
+    // An attribute can take several lines: skip up to the one that opens it.
+    while end > 0 {
+        let line = lines[end - 1].trim();
+        let opens = |l: &&str| l.trim_start().starts_with("#[");
+        let from = lines[..end].iter().rev().take(MAX_ATTRIBUTE_LINES);
+        match style {
+            Style::Rust if line.starts_with("#[") => end -= 1,
+            Style::Rust if line.ends_with(']') && !line.starts_with("//") => {
+                end -= from.clone().position(opens)? + 1;
+            }
+            Style::C if line.starts_with('@') => end -= 1,
+            _ => break,
+        }
+    }
+    let above = &lines[..end];
+    if above.last()?.trim_end().ends_with("*/") {
+        let from = above.iter().rposition(|l| l.contains("/*"))?;
+        let first = above[from].trim_start();
+        if !first.starts_with("/*") || (style == Style::Rust && !first.starts_with("/**")) {
+            return None;
+        }
+        let strip = |line: &&str| {
+            let line = line.trim();
+            let line = line.strip_suffix("*/").unwrap_or(line);
+            let line = line.strip_prefix('/').unwrap_or(line);
+            unindent(line.trim_start_matches('*'))
+        };
+        return Some(above[from..].iter().map(strip).collect());
+    }
+    let marker = if style == Style::Rust { "///" } else { "//" };
+    let own = above.iter().rev().map(|l| l.trim_start());
+    let own = own.map_while(|l| l.strip_prefix(marker));
+    // `//go:build` and `//nolint` are for tools.
+    let is_directive = |l: &&str| {
+        let word = l.split(' ').next().unwrap_or_default();
+        style == Style::Go && (word.contains(':') || word == "nolint" || *l == " +build")
+    };
+    let mut text: Vec<String> = own.filter(|l| !is_directive(l)).map(unindent).collect();
+    text.reverse();
+    (!text.is_empty()).then_some(text)
+}
+
+/// How many lines the decorators and the header of a `def` or `class` take. `None` for other
+/// statements and for a body on the header line.
+fn python_header_len(lines: &[&str]) -> Option<usize> {
+    let is_header = |l: &&str| {
+        let l = l.trim_start();
+        ["def ", "class ", "async def "]
+            .iter()
+            .any(|word| l.starts_with(word))
+    };
+    let first = lines.iter().take(MAX_ATTRIBUTE_LINES).position(is_header)?;
+    if first > 0 && !lines[0].trim_start().starts_with('@') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, line) in lines[first..].iter().enumerate() {
+        let code = line.split(" #").next().unwrap_or_default().trim_end();
+        depth += code.matches(['(', '[', '{']).count() as i32;
+        depth -= code.matches([')', ']', '}']).count() as i32;
+        if depth <= 0 {
+            return code.ends_with(':').then_some(first + i + 1);
+        }
+    }
+    None
+}
+
+/// The string that is the first statement of `lines`.
+fn docstring(lines: &[&str]) -> Option<Vec<String>> {
+    let is_blank = |l: &&str| l.trim().is_empty() || l.trim_start().starts_with('#');
+    let from = lines.iter().position(|l| !is_blank(l))?;
+    let first = lines[from]
+        .trim_start()
+        .trim_start_matches(['r', 'R', 'u', 'U']);
+    let quote = ["\"\"\"", "'''", "\"", "'"]
+        .into_iter()
+        .find(|quote| first.starts_with(quote))?;
+    let mut text = Vec::new();
+    let rest = lines[from + 1..].iter().map(|l| l.trim_end());
+    for line in std::iter::once(&first[quote.len()..]).chain(rest) {
+        if let Some((last, _)) = line.split_once(quote) {
+            text.push(last.trim().to_string());
+            return Some(text);
+        }
+        if quote.len() == 1 {
+            return None;
+        }
+        text.push(line.trim().to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(path: &str, source: &str, at: &str) -> Option<String> {
+        let lines: Vec<&str> = source.lines().collect();
+        let line = lines.iter().position(|l| l.contains(at)).expect(at);
+        symbol_doc(path, &lines, line as u32 + 1)
+    }
+
+    fn of_file(path: &str, source: &str) -> Option<String> {
+        file_doc(path, &source.lines().collect::<Vec<_>>())
+    }
+
+    // verifies: AIRA-430
+    #[test]
+    fn go_comments() {
+        let go = "//go:build linux\n\n// Package a does\n// two things.\n//\n// More.\npackage a\n\n// Run starts\n// the job.\n//\n// It blocks.\n//\n//nolint:gocyclo\nfunc Run() {}\n\nfunc Bare() {}\n\n/*\nBlock says so.\n*/\ntype T struct{}\n\n// Far away.\n\nvar X = 1\n";
+        assert_eq!(
+            doc("a.go", go, "Run()").as_deref(),
+            Some("Run starts the job.")
+        );
+        assert_eq!(doc("a.go", go, "Bare"), None);
+        assert_eq!(doc("a.go", go, "type T").as_deref(), Some("Block says so."));
+        assert_eq!(doc("a.go", go, "var X"), None);
+        let own = of_file("a.go", go);
+        assert_eq!(own.as_deref(), Some("Package a does\ntwo things.\n\nMore."));
+        assert_eq!(of_file("a.go", "//go:build linux\n\npackage a\n"), None);
+    }
+
+    // verifies: AIRA-430
+    #[test]
+    fn rust_comments() {
+        let rust = "#![allow(dead_code)]\n//! The crate.\n//!\n//! Details.\n\n/// Runs\n/// it.\n#[derive(\n    Debug,\n    Clone,\n)]\n#[serde(default)]\npub struct Run;\n\n// Not a doc comment.\nfn quiet() {}\n\n/** Block. */\nfn block() {}\n";
+        assert_eq!(doc("a.rs", rust, "struct Run").as_deref(), Some("Runs it."));
+        assert_eq!(doc("a.rs", rust, "fn quiet"), None);
+        assert_eq!(doc("a.rs", rust, "fn block").as_deref(), Some("Block."));
+        let own = of_file("a.rs", rust);
+        assert_eq!(own.as_deref(), Some("The crate.\n\nDetails."));
+        assert_eq!(of_file("a.rs", "mod x {\n    //! Inner.\n}\n"), None);
+    }
+
+    // verifies: AIRA-430
+    #[test]
+    fn python_docstrings() {
+        let python = "#!/usr/bin/env python3\n\"\"\"Canonical JSON.\n\nRules follow.\n\"\"\"\nimport os\n\n@cache\ndef dump(\n    x: dict[str, int],\n    y=(1, 2),\n) -> str:\n    r'''Write x\n    as text.\n\n    More.\n    '''\n\ndef one(x): return x\n\nclass Box:\n    \"One line.\"\n\n    def bare(self):\n        return 1\n\nLIMIT = 3\n";
+        assert_eq!(
+            doc("a.py", python, "@cache").as_deref(),
+            Some("Write x as text.")
+        );
+        assert_eq!(
+            doc("a.py", python, "def dump").as_deref(),
+            Some("Write x as text.")
+        );
+        assert_eq!(doc("a.py", python, "def one"), None);
+        assert_eq!(
+            doc("a.py", python, "class Box").as_deref(),
+            Some("One line.")
+        );
+        assert_eq!(doc("a.py", python, "def bare"), None);
+        assert_eq!(doc("a.py", python, "LIMIT"), None);
+        let own = of_file("a.py", python);
+        assert_eq!(own.as_deref(), Some("Canonical JSON.\n\nRules follow."));
+    }
+
+    // verifies: AIRA-430
+    #[test]
+    fn other_comments() {
+        let ts = "/**\n * Reads the board.\n */\n\nimport a from 'a';\n\n/**\n * Polls it.\n * @param x the id\n */\nexport function poll(x) {}\n";
+        assert_eq!(of_file("a.ts", ts).as_deref(), Some("Reads the board."));
+        assert_eq!(
+            doc("a.ts", ts, "function poll").as_deref(),
+            Some("Polls it.")
+        );
+        assert_eq!(of_file("a.c", "// Copyright X\n\nint x;\n"), None);
+        assert_eq!(of_file("a.c", "/* Doc of x. */\nint x;\n"), None);
+        assert_eq!(
+            of_file("a.md", "text\n\n# Title\n").as_deref(),
+            Some("Title")
+        );
+        assert_eq!(of_file("a.json", "{}\n"), None);
+    }
+}

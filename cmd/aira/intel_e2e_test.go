@@ -652,14 +652,23 @@ FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
 		t.Fatalf("CLI docs map exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 
-	// 4e4. v1.1 identifier-split queries (`"exit code"` and `"webhook signature"`).
+	// 4e4. Words that are no name are refused with the nearest names, never answered with a
+	// similar symbol; `find` is for a part of a name. verifies: AIRA-430
 	isErr, splitSymResp := mcpCall(9, "aira_inspect", map[string]any{
 		"target":    "webhook signature",
 		"operation": "target",
 		"scope_dir": wtCanon,
 	})
-	if isErr || !splitSymResp.OK || !strings.Contains(string(splitSymResp.Data), "verify_webhook_signature") {
-		t.Fatalf("identifier-split inspect('webhook signature') failed: isErr=%v resp=%+v data=%s", isErr, splitSymResp, string(splitSymResp.Data))
+	if !isErr || splitSymResp.Code != "E_NOT_FOUND" || !strings.Contains(splitSymResp.Message, "function verify_webhook_signature") {
+		t.Fatalf("inspect('webhook signature'): isErr=%v resp=%+v", isErr, splitSymResp)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"--scope-dir", wtCanon, "intel", "inspect", "--op", "find", "webhook.*SIG", "--kind", "function", "--path", "src"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("CLI find exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"src/webhook.py:1 function verify_webhook_signature | `) {
+		t.Fatalf("CLI find: %s", stdout.String())
 	}
 	isErr, splitScoutResp := mcpCall(10, "aira_scout", map[string]any{
 		"question":   "Where is exit code handled in the webhook module?",
