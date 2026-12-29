@@ -54,10 +54,10 @@ func renderAgyPluginFiles(executable string) (map[string][]byte, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	if bytes.Count(files["hooks.json"], []byte(agyBoardCommandToken)) != 1 {
-		return nil, "", errors.New("embedded agy board plugin: command token must appear exactly once in hooks.json")
+	if !bytes.Contains(files["hooks.json"], []byte(agyBoardCommandToken)) {
+		return nil, "", errors.New("embedded agy board plugin: hooks.json has no command token")
 	}
-	files["hooks.json"] = bytes.Replace(files["hooks.json"], []byte(agyBoardCommandToken), cmdLiteral, 1)
+	files["hooks.json"] = bytes.ReplaceAll(files["hooks.json"], []byte(agyBoardCommandToken), cmdLiteral)
 	return files, cmd, nil
 }
 
@@ -363,7 +363,7 @@ func statusAgyBoardPlugin(d installDeps, home string, rec boardHookHarnessRecord
 	return boardHookStatus{state: "ok", binary: bin}
 }
 
-// --- OpenCode zero-dep ESM plugin ---
+// --- OpenCode 2 zero-dep ESM plugin ---
 
 func opencodeShippedTemplate() ([]byte, error) {
 	data, err := boardHooksFS.ReadFile("boardhooks/opencode/" + opencodeBoardPluginFile)

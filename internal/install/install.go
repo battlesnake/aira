@@ -23,6 +23,7 @@ import (
 
 	"aira/internal/daemon"
 	"aira/internal/runner"
+	"aira/internal/store"
 
 	"golang.org/x/sys/unix"
 )
@@ -304,6 +305,7 @@ type installDeps struct {
 	daemonPaths     func() (daemon.Paths, error)
 	daemonStatus    func(daemon.Paths) daemon.StatusInfo
 	daemonStop      func(daemon.Paths) error
+	verbUse         func(daemon.Paths, int) (store.VerbUseReport, error)
 	sleep           func(time.Duration)
 	// readMemAvailable is THE MemAvailable reader (daemon.ReadMemAvailable, the
 	// same one the watchdog and the AIRA-103/106 effective ceiling use), crossing
@@ -395,6 +397,7 @@ func realInstallDeps() installDeps {
 		unlinkat: unix.Unlinkat, flock: unix.Flock,
 		logf:        func(format string, args ...any) { fmt.Printf(format+"\n", args...) },
 		daemonPaths: daemon.PathsFromEnv, daemonStatus: daemon.Status, daemonStop: daemon.Stop, sleep: time.Sleep,
+		verbUse:          daemon.FetchVerbUse,
 		readMemAvailable: daemon.ReadMemAvailable,
 		sliceUnit:        defaultSliceUnit, anchorUnit: defaultAnchorUnit, daemonUnit: defaultDaemonUnit,
 		cgroupRoot: cgroupRoot, etcRoot: defaultEtcRoot,

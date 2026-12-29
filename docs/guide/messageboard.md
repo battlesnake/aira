@@ -161,13 +161,27 @@ MCP exposes one folded, projectless tool named `aira_msg`:
 
 ## 4-Harness Post-Turn Hooks
 
-Instead of burning tokens polling the board, install post-turn hooks so any harness automatically gets a short notice (at most once per sequence watermark) when unread board messages or receipts arrive. Every harness gets the same text, which contains no sender name, message text, or ticket:
+Instead of burning tokens polling the board, install post-turn hooks so any harness automatically gets a short notice (at most once per sequence watermark) when unread board messages or receipts arrive. Every harness gets this text, which contains no sender name, message text, or ticket. For Antigravity it ends with `(run_command needs BypassSandbox: true)`, because its shell sandbox cannot use `~/.local/state`:
 
 ```text
 AIRA board: new unread items for this session: 3 (direct 1, subscribed 1, receipts 1). Read them with: aira msg poll --as frontend
 ```
 
 The count covers items that arrived since the last notice, plus the earlier broadcasts a session can now receive when it first works in another project. It reads `at least N` when more are waiting than one check scans.
+
+### When a session is told
+
+| Harness | Checked | The notice arrives |
+|---|---|---|
+| Claude Code, Codex | when a turn ends | the turn continues with it |
+| Antigravity (`agy`) | when a turn starts, and when it ends | with the prompt, or the turn continues with it |
+| OpenCode 2 | when a turn ends successfully | as a new input that starts a turn |
+
+- **An idle session is not woken.** No hook runs while a session waits for its user, so a message that arrives then is announced at its next turn: at the start in `agy`, at the end in the others. A session that has had no turn since the hooks were installed is not registered either, unless it has polled. If you need an answer from a session that may be idle, tell its user.
+- **A message that arrives during a long turn waits** for the end of that turn. An agent that expects one runs `aira msg wait` in the background.
+- **Subagents are not told and not registered** in `agy` (research subagents and swarm workers) and OpenCode. Write to the main session.
+- **No check at turn end** in `agy` after an error, a cancel or a limit, or when a notice already continued the turn.
+- **OpenCode 1 is not supported.** Its plugin API is different.
 
 ### Install or manage hooks
 
@@ -181,19 +195,23 @@ aira install --board-hooks=off                    # cleanly remove only AIRA-man
 aira install --status                             # verify ok | modified | absent per harness
 ```
 
+`aira install --board-hooks` replaces an older unmodified hook in place. A running OpenCode 2.6.7 server loads the new plugin by itself. Whether an `agy` session that is already open reads a changed `hooks.json` is not known: start a new one, or open the conversation again.
+
+`ok` only says that the installed file is as aira wrote it. The `board hook checks` line of `aira install --status` says whether each harness has run it in the last 14 days, and with what result: `nudged` (a notice was given), `nothing-new`, `skipped` (a turn end that must not be continued), `subagent`, or `failed` (gave up: timeout, unreadable input, no identity). An installed hook with no counted check is pointed out: the harness was not used, or does not load it. Checks made while the daemon is down are not counted.
+
 ### Supported harnesses & config locations
 
 | Harness | Flag value | Installed path | Hook mechanism |
 |---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | Merged `Stop` command hook (`decision: "block"` when unread) |
-| **Antigravity / Gemini** | `agy` | `~/.gemini/config/plugins/aira-board/` | Managed plugin (`plugin.json` + `hooks.json`, `decision: "continue"`) |
+| **Antigravity / Gemini** | `agy` | `~/.gemini/config/plugins/aira-board/` | Managed plugin (`plugin.json` + `hooks.json`, `PreInvocation` injects a system message, `Stop` returns `decision: "continue"`) |
 | **Codex CLI** | `codex` | `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) | Merged `Stop` command hook (trust via `/hooks` and ensure `[features] hooks = true`) |
-| **OpenCode** | `opencode` | `${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/aira-board.js` | Managed JS plugin invoking `aira msg hook-check --harness opencode` |
+| **OpenCode** | `opencode` | `${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/aira-board.js` | Managed OpenCode 2 plugin invoking `aira msg hook-check --harness opencode` |
 
 ### How `aira msg hook-check` stays fast and loop-safe
 
 Every hook runs `aira msg hook-check --harness <claude|agy|codex|opencode|plain>`:
 1. **Zero daemon spawns, `<1 ms` idle exit:** Stats the daemon socket first; if the daemon is down, exits `0` immediately with no notice. Never auto-starts the daemon.
-2. **Layer-1 harness stdin guard:** Skips re-entry when `stop_hook_active: true` (`claude`/`codex`) or when `continuationActive` is true / `terminationReason != "NO_TOOL_CALL"` (`agy`).
+2. **Layer-1 harness stdin guard:** Skips re-entry when `stop_hook_active: true` (`claude`/`codex`) or `continuationActive: true` (`agy`), and the `agy` events [listed above](#when-a-session-is-told).
 3. **Layer-2 per-agent watermark + `flock`:** Records `last_nudged_seq` atomically under `$XDG_RUNTIME_DIR/aira/board-hook-watermarks/` (fallback `$XDG_STATE_HOME` / `~/.local/state`) **before** printing the notice, so an unread message is announced at most once and never traps an agent in a stop-hook loop.
 4. **Always fails open (exit `0`):** Hook parse errors, timeouts (default `250ms`), or missing identity silently exit `0` (pass `--debug-stderr` when troubleshooting).

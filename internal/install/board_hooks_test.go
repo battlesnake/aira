@@ -2,6 +2,7 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,9 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"aira/internal/daemon"
+	"aira/internal/store"
 )
 
 func newBoardHooksTestDeps(t *testing.T, extraEnv map[string]string) (installDeps, *fakeInstallState, string) {
@@ -253,19 +259,20 @@ func TestBoardHooksExplicitAllIdempotentAndOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var agyHooks map[string]struct {
-		Stop []struct {
-			Type    string `json:"type"`
-			Command string `json:"command"`
-			Timeout int    `json:"timeout"`
-		} `json:"Stop"`
+	type agyHandler struct {
+		Type    string `json:"type"`
+		Command string `json:"command"`
+		Timeout int    `json:"timeout"`
 	}
+	var agyHooks map[string]map[string][]agyHandler
 	if err := json.Unmarshal(agyHooksBytes, &agyHooks); err != nil {
 		t.Fatalf("invalid agy hooks.json: %v\n%s", err, agyHooksBytes)
 	}
-	if len(agyHooks["aira-board-stop"].Stop) != 1 ||
-		agyHooks["aira-board-stop"].Stop[0].Command != fakeBin+" msg hook-check --harness agy" ||
-		agyHooks["aira-board-stop"].Stop[0].Timeout != 5 {
+	handlers := []agyHandler{{"command", fakeBin + " msg hook-check --harness agy", 5}}
+	if want := map[string]map[string][]agyHandler{
+		"aira-board-turn-start": {"PreInvocation": handlers},
+		"aira-board-stop":       {"Stop": handlers},
+	}; !reflect.DeepEqual(agyHooks, want) {
 		t.Fatalf("unexpected agy hooks.json: %s", agyHooksBytes)
 	}
 
@@ -678,13 +685,6 @@ func TestOpenCodePluginTemplateSanity(t *testing.T) {
 		opencodeBoardManageMarker,
 		`import { execFile } from "node:child_process";`,
 		`const AIRA_BIN = "/opt/my tools/aira";`,
-		`"session.idle"`,
-		`"session.status"`,
-		`inFlight`,
-		`client.session.prompt`,
-		`path: { id: sessionID }`,
-		`{ sessionID, parts }`,
-		`export const AiraBoardPlugin`,
 	} {
 		if !strings.Contains(src, mustHave) {
 			t.Fatalf("rendered opencode plugin missing %q:\n%s", mustHave, src)
@@ -815,22 +815,30 @@ func TestBoardHooksSharedMatcherGroupPreservesUserHandler(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-428
+//
+// The plugin is driven through the OpenCode 2 plugin API with a turn-end event and
+// a session recorded from OpenCode 2.6.7. The V1 plugin had no default export, so
+// OpenCode 2 refused to load it, and waited for events that OpenCode 2 never sends.
 func TestOpenCodePluginRuntimeBehaviorWithNode(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not installed")
 	}
+	recorded, err := filepath.Abs("testdata/opencode-2.6.7-events.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	tmp := t.TempDir()
+	checksLog := filepath.Join(tmp, "checks.log")
 	fakeAira := filepath.Join(tmp, "fake-aira.sh")
 	script := `#!/bin/sh
-if [ "$1" = "msg" ] && [ "$2" = "hook-check" ] && [ "$3" = "--harness" ] && [ "$4" = "opencode" ]; then
-  if [ "$OPENCODE_SESSION_ID" = "empty-sess" ]; then
-    exit 0
-  fi
-  printf '{"nudge":"unread for %s"}\n' "$OPENCODE_SESSION_ID"
-  exit 0
-fi
-exit 1
+printf '%s %s %s\n' "$*" "$OPENCODE_SESSION_ID" "$(cat)" >> ` + checksLog + `
+case "$OPENCODE_SESSION_ID" in
+ses_quiet) ;;
+ses_broken) echo 'not json'; exit 3 ;;
+*) printf '{"nudge":"unread for %s"}\n' "$OPENCODE_SESSION_ID" ;;
+esac
 `
 	if err := os.WriteFile(fakeAira, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -839,62 +847,174 @@ exit 1
 	if err != nil {
 		t.Fatal(err)
 	}
-	pluginPath := filepath.Join(tmp, "aira-board.mjs")
-	if err := os.WriteFile(pluginPath, rendered, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "aira-board.mjs"), rendered, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	harnessPath := filepath.Join(tmp, "run.mjs")
-	harness := fmt.Sprintf(`
-import { AiraBoardPlugin } from %q;
+	const harness = `
+import { readFileSync } from "node:fs";
+import plugin from "./aira-board.mjs";
 
-const calls = [];
-// SDK v1 client preserving receiver 'this'
-const v1Client = {
-  session: {
-    tag: "v1",
-    async prompt(arg) {
-      if (this.tag !== "v1") throw new Error("lost this binding");
-      calls.push({ mode: "v1", arg });
-      return { ok: true };
+const [, , recordedPath, checksLog] = process.argv;
+const { event, session } = JSON.parse(readFileSync(recordedPath, "utf8"));
+const sessions = {
+  [session.id]: session,
+  ses_quiet: { ...session, id: "ses_quiet" },
+  ses_broken: { ...session, id: "ses_broken" },
+  ses_child: { ...session, id: "ses_child", parentID: session.id },
+  ses_elsewhere: { ...session, id: "ses_elsewhere", location: { directory: "/workspace/other" } },
+};
+const ended = (id) => ({ ...event, data: { sessionID: id } });
+const sent = [
+  { ...event, type: "session.execution.started" },
+  ended("ses_unknown"), // session.get rejects
+  ended("ses_child"),
+  ended("ses_elsewhere"),
+  ended("ses_quiet"),
+  ended("ses_broken"),
+  event,
+];
+
+const synthetic = [];
+let signal;
+const checks = () => {
+  try {
+    return readFileSync(checksLog, "utf8").trim().split("\n");
+  } catch {
+    return [];
+  }
+};
+const cleanup = plugin.setup({
+  location: session.location,
+  event: {
+    async *subscribe(options) {
+      signal = options.signal;
+      for (const e of sent) if (options.types.includes(e.type)) yield e;
+      await new Promise((resolve) => signal.addEventListener("abort", resolve));
     },
   },
-};
-const hooks1 = await AiraBoardPlugin({ client: v1Client, directory: "/repo" });
-await hooks1.event({ event: { type: "session.idle", properties: { sessionID: "sess-1" } } });
-await hooks1.event({ event: { type: "session.status", properties: { sessionID: "sess-2", status: { type: "idle" } } } });
-await hooks1.event({ event: { type: "session.idle", properties: { sessionID: "empty-sess" } } });
-
-// SDK v2 client (rejects v1 shape)
-const v2Client = {
   session: {
-    async prompt(arg) {
-      if (arg.path) throw new Error("v2 expects sessionID");
-      calls.push({ mode: "v2", arg });
-      return { ok: true };
+    async get({ sessionID }) {
+      if (!sessions[sessionID]) throw new Error("no such session");
+      return sessions[sessionID];
+    },
+    async synthetic(input) {
+      synthetic.push(input);
     },
   },
-};
-const hooks2 = await AiraBoardPlugin({ client: v2Client, directory: "/repo" });
-await hooks2.event({ event: { type: "session.idle", properties: { sessionID: "sess-v2" } } });
-
-console.log(JSON.stringify(calls));
-`, pluginPath)
-	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
+});
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+while (synthetic.length < 1 || checks().length < 3) await sleep(10);
+await sleep(200); // anything that should not have been sent
+cleanup();
+console.log(JSON.stringify({ id: plugin.id, synthetic, checks: checks().sort(), aborted: signal.aborted }));
+`
+	if err := os.WriteFile(filepath.Join(tmp, "run.mjs"), []byte(harness), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(nodeBin, harnessPath).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, nodeBin, filepath.Join(tmp, "run.mjs"), recorded, checksLog).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node runtime test failed: %v\n%s", err, out)
 	}
-	var calls []map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(out), &calls); err != nil {
-		t.Fatalf("parse node output %q: %v", out, err)
+	const id = "ses_d41356f42ffelt6sSEuXwRpVsN"
+	check := func(session string) string {
+		return `msg hook-check --harness opencode ` + session + ` {\"sessionID\":\"` + session + `\",\"cwd\":\"/workspace/project\"}`
 	}
-	if len(calls) != 3 {
-		t.Fatalf("got %d prompt calls, want 3: %s", len(calls), out)
+	want := `{"id":"aira-board",` +
+		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"}],` +
+		`"checks":["` + check("ses_broken") + `","` + check(id) + `","` + check("ses_quiet") + `"],"aborted":true}`
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Fatalf("plugin run:\n got %s\nwant %s", got, want)
 	}
-	if calls[0]["mode"] != "v1" || calls[1]["mode"] != "v1" || calls[2]["mode"] != "v2" {
-		t.Fatalf("unexpected call modes: %s", out)
+}
+
+// verifies: AIRA-428
+//
+// An unmodified plugin from an older aira is replaced in place by a reinstall.
+func TestBoardHooksUpgradeOlderPluginsInPlace(t *testing.T) {
+	d, state, _ := newBoardHooksTestDeps(t, nil)
+	if err := installBoardHooks(d, installOpts{boardHooks: "agy,opencode"}); err != nil {
+		t.Fatal(err)
+	}
+	agyHooks, ocPath := filepath.Join(agyPluginDir(state.home), "hooks.json"), opencodePluginPath(d, state.home)
+	marker, manifest := filepath.Join(agyPluginDir(state.home), agyBoardMarkerName), boardHooksManifestPath(d, state.home)
+	read := func(path string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	current := map[string]string{agyHooks: read(agyHooks), ocPath: read(ocPath)}
+	// What an older aira left behind: other contents, with their own checksums recorded.
+	for path, data := range current {
+		old := "older " + filepath.Base(path) + "\n"
+		for _, file := range []string{marker, manifest} {
+			text := strings.ReplaceAll(read(file), sha256Hex([]byte(data)), sha256Hex([]byte(old)))
+			if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := installBoardHooks(d, installOpts{boardHooks: "agy,opencode"}); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	for path, data := range current {
+		if read(path) != data {
+			t.Errorf("%s was not upgraded:\n%s", path, read(path))
+		}
+	}
+	if status := boardHookStatusOutput(t, d, state); !strings.Contains(status, "agy=ok, codex=absent, opencode=ok") {
+		t.Fatalf("status after upgrade:\n%s", status)
+	}
+}
+
+// verifies: AIRA-428
+//
+// "ok" says the file is as aira wrote it. OpenCode refused that file for days, so
+// the status also says whether the harness ever ran a check, and to what end.
+func TestBoardHooksStatusReportsChecksPerHarness(t *testing.T) {
+	d, state, _ := newBoardHooksTestDeps(t, nil)
+	if err := installBoardHooks(d, installOpts{boardHooks: "agy,opencode"}); err != nil {
+		t.Fatal(err)
+	}
+	row := func(verb, harness string, count int64) store.VerbUseRow {
+		return store.VerbUseRow{Day: "2026-12-28", Verb: verb, Face: "hook", Harness: harness, Count: count}
+	}
+	d.verbUse = func(daemon.Paths, int) (store.VerbUseReport, error) {
+		return store.VerbUseReport{CountingSince: "2026-12-24", Rows: []store.VerbUseRow{
+			row("msg-hook-check", "claude", 40), // counted by an aira without outcomes
+			row("msg-hook-check-nudged", "agy", 2),
+			row("msg-hook-check-skipped", "agy", 100),
+			row("msg-hook-check-skipped", "agy", 24),
+			row("msg-poll", "opencode", 9),
+		}}, nil
+	}
+	status := boardHookStatusOutput(t, d, state)
+	for _, want := range []string{
+		"board hook checks, last 14 days (counting since 2026-12-24): claude=40, agy=126 (nudged 2, skipped 124), codex=0, opencode=0\n",
+		"board hooks detail: opencode: installed, but no check was counted: ",
+	} {
+		if !strings.Contains(status+"\n", want) {
+			t.Errorf("status lacks %q:\n%s", want, status)
+		}
+	}
+	for _, harness := range []string{"agy", "codex"} { // checked; not installed
+		if strings.Contains(status, "detail: "+harness) {
+			t.Errorf("status complains about %s:\n%s", harness, status)
+		}
+	}
+	d.verbUse = func(daemon.Paths, int) (store.VerbUseReport, error) {
+		return store.VerbUseReport{}, errors.New("daemon down")
+	}
+	status = boardHookStatusOutput(t, d, state)
+	if !strings.Contains(status, "board hook checks: unevaluated (daemon down)") || strings.Contains(status, "no check was counted") {
+		t.Errorf("status without a daemon:\n%s", status)
 	}
 }
 

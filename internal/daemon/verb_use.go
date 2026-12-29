@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -12,6 +14,7 @@ import (
 	"aira/internal/codes"
 	"aira/internal/core"
 	"aira/internal/runner"
+	"aira/internal/store"
 )
 
 // The faces a verb invocation is counted under.
@@ -27,6 +30,10 @@ const (
 	verbUseRecord = "verb-use-record"
 	VerbUseRead   = "verb-use"
 )
+
+// VerbUseHookCheck is the counted name of `aira msg hook-check`. Since AIRA-428 a
+// check is counted as VerbUseHookCheck + "-" + its outcome; a bare row is older.
+const VerbUseHookCheck = "msg-hook-check"
 
 // VerbUseMaxDays bounds one read of the counts.
 const VerbUseMaxDays = 366
@@ -79,6 +86,23 @@ func validVerbUseFace(face string) bool {
 
 func validVerbUseHarness(name string) bool {
 	return name == runner.UnknownHarness || runner.IsSessionHarness(name)
+}
+
+// FetchVerbUse asks a running daemon for the counts. It never starts one.
+func FetchVerbUse(paths Paths, days int) (store.VerbUseReport, error) {
+	var report store.VerbUseReport
+	ctx, cancel := context.WithTimeout(context.Background(), dumpHistoryTimeout)
+	defer cancel()
+	frame, err := Exchange(ctx, paths.SocketPath, RequestFrame{
+		Proto: ProtocolVersion, Request: core.Request{Verb: VerbUseRead, Args: map[string]any{"days": strconv.Itoa(days)}},
+	})
+	if err != nil {
+		return report, err
+	}
+	if !frame.OK {
+		return report, errors.New(frame.Error)
+	}
+	return report, json.Unmarshal(frame.Data, &report)
 }
 
 // readVerbUse answers `aira daemon verb-use`.

@@ -1,0 +1,37 @@
+{
+  "event": {
+    "id": "evt_2becaf0c5001stSyyZR6fFOkx5",
+    "created": 1798497300677,
+    "type": "session.execution.succeeded",
+    "durable": {
+      "aggregateID": "ses_d41356f42ffelt6sSEuXwRpVsN",
+      "seq": 15,
+      "version": 1
+    },
+    "data": {
+      "sessionID": "ses_d41356f42ffelt6sSEuXwRpVsN"
+    }
+  },
+  "session": {
+    "id": "ses_d41356f42ffelt6sSEuXwRpVsN",
+    "projectID": "42e6dcfeda9528bc180b0d43e430f8dbf0db74fc",
+    "cost": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "time": {
+      "created": 1798497276282,
+      "updated": 1798497276282
+    },
+    "title": "a",
+    "location": {
+      "directory": "/workspace/project"
+    }
+  }
+}
