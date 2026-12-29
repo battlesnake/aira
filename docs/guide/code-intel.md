@@ -11,6 +11,7 @@
 - [The 5 Tools (CLI and MCP)](#the-5-tools-cli-and-mcp)
 - [Repository Configuration (`.aira/config`)](#repository-configuration-airaconfig)
 - [Optional Local GPU Sidecar](#optional-local-gpu-sidecar)
+- [What Is Masked, and What Is Not](#what-is-masked-and-what-is-not)
 - [Tri-State Honesty](#tri-state-honesty)
 
 ---
@@ -155,6 +156,29 @@ aira-intel gpu-cmd
 ```
 
 This prints a `llama-server` invocation wrapped in `aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 ...` so VRAM admission is gated cleanly alongside other GPU jobs.
+
+---
+
+## What Is Masked, and What Is Not
+
+Text taken from files, logs and ledger entries passes through one masker, which replaces a recognised secret by `[REDACTED]` and sets `redacted: true` on a source slice. Files whose name says that they hold secrets are never opened or indexed: `.env`, `.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, `*.tfvars`, `*.tfstate`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.my.cnf`, `.git-credentials`, `.htpasswd`, `.dockercfg`, `*credentials.json`, `service-account*.json`, `client_secret*.json`, `.aws/credentials`, `.kube/config`, `.docker/config.json` and SSH private keys (`id_rsa` and its siblings), also with a backup suffix. A program or document that is only named after a key (`id_rsa_test.go`) is an ordinary file. A refused file is left out of the index without a count or a warning. Other files that may hold secrets, such as `secrets.yaml`, are opened and only masked.
+
+**Masking is best effort. `redacted: false` means that no known shape was found. It does not mean that the text holds no secret.** Do not commit secrets and rely on this.
+
+| Recognised | Example |
+|---|---|
+| A value after a key that names a credential, in any spelling | `db_password = "..."`, `dbPassword: ...`, `API_KEY=...`, `token := "..."` |
+| Every string and number below such a key in `query_structured`, for every selector, and in ledger fields | `{"clientSecret": ..., "credentials": {"user": ...}}` |
+| Private key blocks, also in a slice cut from the middle of one | `-----BEGIN ... PRIVATE KEY-----` |
+| Passwords in URLs, `Bearer` tokens, `Authorization: Basic` headers, tokens with a well-known prefix | `redis://:...@host`, `ghp_...`, `sk-...` |
+
+Not recognised: a secret under a name that does not look like one; a literal passed to a function; a list, a block or a multi-line value after a key in plain text; XML element text; encoded data; and the words after the first space of an unquoted pass phrase. After `:`, a first word of fewer than 8 letters with more words behind it is taken for prose and also stays visible (`password: hunter two`).
+
+Also not recognised: `key => value`, a comparison (`password == "..."`), `#define API_KEY "..."`, `char password[] = "..."`, the names `pass`, `auth`, `secret_id` and `session_key`, and the quoted body lines of a private key that has no END line.
+
+`query_structured` masks the document before the selector runs, so a filter on a credential key compares with `[REDACTED]`.
+
+An unquoted word is read by file type. In a settings file, a document, a shell script or a log it is the value, so `password = supplied` is masked there. In source code it is usually a variable, so the same line stays readable; an unquoted secret in a source comment can therefore stay visible. A key that ends in a describing word (`token_count`, `password_file`) is not a credential, and neither is `tokens`.
 
 ---
 

@@ -11,10 +11,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk,
-    DiagnosticFinding, DiffDiagnosticsReport, EdgeConfidence, ImpactNode, ImpactOperation,
-    ImpactParams, ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport,
-    PreflightReport, StructuredQueryResult, SymbolKind, TokenBudget,
+    codes, edge_kind, estimate_tokens, redact_json_value, redact_secrets_str, redact_slice,
+    CheckerOutcome, CheckerStatus, CitationDiff, ConflictHunk, DiagnosticFinding,
+    DiffDiagnosticsReport, EdgeConfidence, ImpactNode, ImpactOperation, ImpactParams,
+    ImpactPluginInput, ImpactResult, IndexState, IntelConfig, PrSnapshotReport, PreflightReport,
+    StructuredQueryResult, SymbolKind, TokenBudget,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use serde_json::Value;
@@ -25,10 +26,9 @@ use crate::util::{
     git_blob_sha, git_changed_files, git_current_branch, git_dirty_files, git_resolve_base,
     git_show_file, git_unmerged_files, is_denied_secret_path, is_denied_secret_path_in_worktree,
     is_doc_path, is_git_worktree, is_test_path, load_aira_config, normalize_rel_path,
-    redact_json_value_with_key, redact_tool_secrets_str, require_complete_index,
-    resolve_worktree_path, run_command_with_timeout, run_command_with_timeout_and_term_grace,
-    should_confine_checker, strip_confine_stderr_lines, wrap_checker_argv_with_confine,
-    CommandOutput, ResolvedBase,
+    require_complete_index, resolve_worktree_path, run_command_with_timeout,
+    run_command_with_timeout_and_term_grace, should_confine_checker, strip_confine_stderr_lines,
+    wrap_checker_argv_with_confine, CommandOutput, ResolvedBase,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -1609,7 +1609,7 @@ fn judge_checker_exit(
         (None, _) => "was ended by a signal".to_string(),
     };
     // The end of stderr names the cause; a build prints its progress before it.
-    let stderr = redact_tool_secrets_str(stderr);
+    let stderr = redact_secrets_str(stderr);
     let skip = stderr
         .chars()
         .count()
@@ -1719,7 +1719,7 @@ fn parse_pyright_diagnostics(
             column,
             severity,
             rule,
-            message: redact_tool_secrets_str(&message),
+            message: redact_secrets_str(&message),
         });
     }
     findings
@@ -1773,7 +1773,7 @@ fn parse_generic_diagnostics(
             column,
             severity,
             rule,
-            message: redact_tool_secrets_str(&message),
+            message: redact_secrets_str(&message),
         });
     }
     findings
@@ -1872,7 +1872,7 @@ fn try_parse_cargo_clippy_ndjson(
             column,
             severity,
             rule,
-            message: redact_tool_secrets_str(&message),
+            message: redact_secrets_str(&message),
         });
     }
 
@@ -1941,7 +1941,7 @@ fn try_parse_go_vet_object(
                     column,
                     severity: "warning".to_string(),
                     rule: Some(analyzer_name.clone()),
-                    message: redact_tool_secrets_str(message),
+                    message: redact_secrets_str(message),
                 });
             }
         }
@@ -2016,7 +2016,7 @@ fn parse_go_vet_text_line(
         column: col_no,
         severity: "warning".to_string(),
         rule: None,
-        message: redact_tool_secrets_str(msg.trim()),
+        message: redact_secrets_str(msg.trim()),
     })
 }
 
@@ -2220,11 +2220,14 @@ fn extract_conflict_hunks(rel_path: &str, content: &str) -> Vec<ConflictHunk> {
             }
             let ctx_start = start_idx.saturating_sub(CONFLICT_CONTEXT_LINES);
             let ctx_end = (end_idx + CONFLICT_CONTEXT_LINES).min(lines.len().saturating_sub(1));
-            let excerpt = redact_tool_secrets_str(&lines[ctx_start..=ctx_end].join("\n"));
+            let (start_line, end_line) = ((ctx_start + 1) as u32, (ctx_end + 1) as u32);
+            let excerpt = redact_slice(rel_path, content, start_line, end_line)
+                .map(|(masked, _)| masked.text)
+                .unwrap_or_default();
             hunks.push(ConflictHunk {
                 file: rel_path.to_string(),
-                start_line: (ctx_start + 1) as u32,
-                end_line: (ctx_end + 1) as u32,
+                start_line,
+                end_line,
                 excerpt,
             });
             i = end_idx + 1;
@@ -2293,7 +2296,13 @@ fn handle_query_structured(
     let (format, root_val): (&str, Value) = match ext.as_str() {
         "toml" => {
             let tv: toml::Value = toml::from_str(&content).map_err(|e| {
-                ToolError::InvalidArgument(format!("TOML parse error in `{rel_path}`: {e}"))
+                // The full error quotes the line of the file, which may hold a secret.
+                let before = e.span().and_then(|s| content.get(..s.start)).unwrap_or("");
+                ToolError::InvalidArgument(format!(
+                    "TOML parse error in `{rel_path}` line {}: {}",
+                    before.matches('\n').count() + 1,
+                    e.message()
+                ))
             })?;
             let jv = serde_json::to_value(tv).map_err(|e| {
                 ToolError::InvalidArgument(format!("TOML conversion error in `{rel_path}`: {e}"))
@@ -2350,23 +2359,19 @@ fn handle_query_structured(
     };
 
     let steps = parse_selector(&selector)?;
-    let raw_matches = eval_selector(&root_val, &steps);
-    let top_key_hint = steps.iter().rev().find_map(|st| match st {
-        SelectorStep::Key(k) => Some(k.as_str()),
-        _ => None,
-    });
+    // Masked before the selector runs: a match has lost its key (`$.db.*`), and a filter must not
+    // confirm a guess of a hidden value.
+    let selected = eval_selector(&redact_json_value(None, root_val), &steps);
 
-    // Secret-redact string values (including credential keys like `password`, `api_key`, `client_secret`) and enforce token budget.
     let mut matches = Vec::new();
     let mut truncated = false;
     let _ = budget.try_consume(16);
 
-    for m in raw_matches {
-        let redacted_val = redact_json_value_with_key(top_key_hint, m);
-        let serialized = serde_json::to_string(&redacted_val).unwrap_or_default();
+    for value in selected {
+        let serialized = serde_json::to_string(&value).unwrap_or_default();
         let cost = estimate_tokens(&serialized);
         if budget.try_consume(cost) {
-            matches.push(redacted_val);
+            matches.push(value);
         } else {
             truncated = true;
             break;

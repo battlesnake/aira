@@ -352,7 +352,7 @@ Every local LLM output in `aira_scout` must parse as `ScoutDraft`:
 3. **Claim grounding:** Every claim references at least one declared `citation.id` (`evidence_ids` non-empty and all IDs defined).
 4. **Graph edges:** Every `edges[]` triple exists in `intel-store` (base + live overlay + plugin edges).
 5. **Ledger & retirement honesty:** Every `ledger_ids[]` exists; any dead ledger entry or `docs/retired/` citation emits an explicit warning in `retired_warnings[]` (and is flagged on `VerifiedCitation.retired`).
-6. **Secret hygiene:** `redact_secrets` runs on all snippets/text; unredacted secrets fail verification (`secret_detected`).
+6. **Secret hygiene:** the shared masker (`redact_as`, `redact_slice`) runs on all snippets/text; unredacted secrets fail verification (`secret_detected`).
 7. **Token budget:** Total serialized brief must fit within `max_tokens` (`budget_exceeded` otherwise).
 
 Failures produce `VerificationError[]` (`{kind, item_ref, detail, hint?}`) fed back to the local LLM for at most **2** repair retries. If retries are exhausted (or the GPU sidecar is unavailable/timed out), `aira_scout` strips LLM claims and returns `VerifiedBrief` with `status: "partial_facts_only"`, verified deterministic citations/edges/ledger entries, and explicit `gaps[]`.
@@ -371,3 +371,4 @@ All Rust crates share exact serde structs from `intel-proto`:
 - `SourceSlice` (`path`, `start_line`, `end_line`, `content`, `symbol?`, `truncated`, `redacted`)
 - `TokenBudget` helper (`estimate_tokens`, `try_consume`, `try_consume_text`, `truncate_text`)
 - `redact_secrets(text: &str) -> RedactionResult` & `redact_secrets_str(text: &str) -> String`
+- `redact_as(text, TextKind)` (source code or other text), `redact_slice(path, content, start, end)` (masks keys in the whole file, then cuts), `redact_json_value(key, value)`

@@ -7,7 +7,7 @@ use intel_log::{
     diagnose_with_options, handle_diagnose, DiagnoseOptions, LogError, SystemJobLogResolver,
 };
 use intel_proto::{
-    codes, contains_secret, CommitRecord, DiagnoseParams, DocSection, EdgeRecord, IndexState,
+    codes, redact_secrets, CommitRecord, DiagnoseParams, DocSection, EdgeRecord, IndexState,
     IntelConfig, LedgerRecord, PluginsConfig, SourceSlice, SymbolKind, SymbolRecord,
 };
 use intel_store::{IndexStore, StoreError, StubStore, WorktreeScope};
@@ -967,10 +967,10 @@ fn plugin_handled_fallback_and_timeout() {
     assert_eq!(c.id, "ratchet-1");
     assert_eq!(c.rerun_cmd.as_deref(), Some("make check-ratchet"));
     assert!(c.summary.contains("[REDACTED]"));
-    assert!(!contains_secret(&c.summary));
+    assert!(!redact_secrets(&c.summary).redacted);
     let t_slice = c.test_slice.as_ref().expect("plugin test slice");
     assert!(t_slice.redacted);
-    assert!(!contains_secret(&t_slice.content));
+    assert!(!redact_secrets(&t_slice.content).redacted);
     assert!(c.callee_slice.is_some());
 
     // 2. Plugin returns handled: false -> clean fallback to built-in ruff parser
@@ -1061,7 +1061,7 @@ fn gate_directory_job_name_huge_log_redaction_and_budget_truncation() {
     assert!(!serialized.contains("ghp_1234567890"));
     assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE"));
     assert!(!serialized.contains("admin:supersecret"));
-    assert!(!contains_secret(&serialized));
+    assert!(!redact_secrets(&serialized).redacted);
     assert!(
         resp.result.clusters[0]
             .test_slice
@@ -1819,7 +1819,7 @@ b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
         "// Handles bearer authentication and Bearer credentials validation",
         "const DEFAULT_BUDGET_TOKENS: u32 = 12000000;",
     ] {
-        let r = intel_log::redact_log_secrets(safe_code);
+        let r = intel_proto::redact_as(safe_code, intel_proto::TextKind::Source);
         assert!(
             !r.redacted && r.text == safe_code,
             "false-positive redaction corrupted safe code {safe_code:?} -> {:?}",
@@ -1828,7 +1828,7 @@ b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ=='''
     }
 
     let pem_then_log = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB\n2026-12-25 03:00:00 ERROR server failed\n";
-    let pem_red = intel_log::redact_log_secrets(pem_then_log);
+    let pem_red = intel_proto::redact_secrets(pem_then_log);
     assert!(pem_red.redacted);
     assert!(
         !pem_red.text.contains("MIIEpAIBAAKCAQEA")
@@ -2137,7 +2137,7 @@ FAIL	example.com/demo/q	2.005s
 #[test]
 fn v31_review_redaction_never_ran_and_ancestor_secret_dir_regressions() {
     use intel_proto::ResponseStatus;
-    // 1. P1-1: `redact_log_secrets` must NEVER corrupt Rust / Go / Python / TS code identifiers
+    // 1. P1-1: masking source code must NEVER corrupt Rust / Go / Python / TS code identifiers
     //    or `"Bearer authentication."` / `"Bearer token-based auth"` prose!
     for safe_sample in [
         "let token = cancel_token;",
@@ -2158,7 +2158,7 @@ fn v31_review_redaction_never_ran_and_ancestor_secret_dir_regressions() {
         "Supports Bearer token-based auth",
         "### Bearer Authentication",
     ] {
-        let r = intel_log::redact_log_secrets(safe_sample);
+        let r = intel_proto::redact_as(safe_sample, intel_proto::TextKind::Source);
         assert!(
             !r.redacted && r.text == safe_sample,
             "false-positive log redaction corrupted {safe_sample:?} -> {:?}",
@@ -2176,7 +2176,7 @@ fn v31_review_redaction_never_ran_and_ancestor_secret_dir_regressions() {
         ("password: supersecretalpha\n", "supersecretalpha"),
         ("password=\"MADE-UP-VALUE\"", "MADE-UP-VALUE"),
     ] {
-        let r = intel_log::redact_log_secrets(secret_input);
+        let r = intel_proto::redact_secrets(secret_input);
         assert!(
             r.redacted && !r.text.contains(leaked_needle),
             "expected secret in {secret_input:?} to be redacted, got {:?}",
@@ -2500,4 +2500,51 @@ fn a_gate_directory_passes_only_when_every_stage_has_its_own_zero_exit() {
         let msg = resp.message.unwrap_or_default();
         assert!(msg.contains("not every file"), "{msg}");
     }
+}
+
+#[test]
+fn diagnose_slice_inside_a_private_key_shows_no_key_body_and_keeps_code_readable() {
+    let wt = TempWorktree::new("key-body");
+    let body: Vec<String> = (0..12)
+        .map(|i| format!("FAKEKEYBODY{i}{}", "Zm9v".repeat(12)))
+        .collect();
+    wt.write(
+        "tests/key_fixture.py",
+        &format!(
+            "KEY = \"\"\"\n-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n\"\"\"\n",
+            body.join("\n")
+        ),
+    );
+    wt.write(
+        "src/login.py",
+        "def login():\n    password = supplied\n    raise ValueError\n",
+    );
+    wt.write(
+        "lint.log",
+        "tests/key_fixture.py:9:1: E501 Line too long\nsrc/login.py:3:1: E501 Line too long\n",
+    );
+    let resp = handle_diagnose(
+        &StubStore,
+        &wt.scope(),
+        &IntelConfig::default(),
+        DiagnoseParams {
+            log_path: Some("lint.log".into()),
+            ..Default::default()
+        },
+    )
+    .expect("diagnose");
+    let raw = serde_json::to_string(&resp).unwrap();
+    assert!(!raw.contains("FAKEKEYBODY"), "key body leaked: {raw}");
+    let slices: Vec<_> = resp
+        .result
+        .clusters
+        .iter()
+        .filter_map(|c| c.test_slice.as_ref())
+        .collect();
+    assert!(slices
+        .iter()
+        .any(|s| s.path == "tests/key_fixture.py" && s.redacted));
+    assert!(slices
+        .iter()
+        .any(|s| s.path == "src/login.py" && s.content.contains("password = supplied")));
 }

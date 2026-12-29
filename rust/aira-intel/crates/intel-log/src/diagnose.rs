@@ -2,15 +2,14 @@
 //! secret redaction, and token-budget enforcement for `aira_diagnose`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use intel_proto::{
-    codes, estimate_tokens, is_denied_secret_path, DiagnoseParams, DiagnoseResult, FailureCluster,
-    IntelConfig, LogParserPluginInput, PluginLogFailure, RedactionResult, ResponseStatus,
-    SourceSlice, TokenBudget, DEFAULT_BUDGET_TOKENS, DEFAULT_PLUGIN_TIMEOUT_MS,
+    codes, estimate_tokens, is_denied_secret_path, redact_as, redact_secrets_str, redact_slice,
+    DiagnoseParams, DiagnoseResult, FailureCluster, IntelConfig, LogParserPluginInput,
+    PluginLogFailure, ResponseStatus, SourceSlice, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS,
+    DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use intel_store::{IndexStore, WorktreeScope};
 use regex::Regex;
@@ -41,15 +40,6 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static WS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
-
-/// Canonical secret redaction delegated directly to [`intel_proto::redact_secrets`].
-pub fn redact_log_secrets(text: &str) -> RedactionResult {
-    intel_proto::redact_secrets(text)
-}
-
-pub fn redact_log_secrets_str(text: &str) -> String {
-    intel_proto::redact_secrets_str(text)
-}
 
 /// Runtime options for [`diagnose_with_options`], making limits and resolvers injectable in tests.
 #[derive(Debug, Clone, Copy)]
@@ -267,12 +257,12 @@ pub fn diagnose_with_options(
     }
 
     // Mandatory secret redaction across ALL returned fields before budget/serialization.
-    let redacted_source = redact_log_secrets_str(&resolved.source_label);
+    let redacted_source = redact_secrets_str(&resolved.source_label);
     for w in &mut warnings {
-        *w = redact_log_secrets_str(w);
+        *w = redact_secrets_str(w);
     }
     if let Some(ref mut m) = resp_message {
-        *m = redact_log_secrets_str(m);
+        *m = redact_secrets_str(m);
     }
     for cluster in &mut clusters {
         redact_cluster(cluster);
@@ -767,59 +757,37 @@ fn read_worktree_file_lines(
         return None;
     }
 
-    let file = File::open(&full_canon).ok()?;
-    let reader = BufReader::new(file);
-
-    let mut lines_out = Vec::new();
-    let mut actual_end = 0u32;
-
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line_no = u32::try_from(idx + 1).ok()?;
-        if line_no > end_line {
-            break;
-        }
-        let line = line_res.ok()?;
-        if line_no >= start_line {
-            lines_out.push(line);
-            actual_end = line_no;
-        }
-    }
-
-    if lines_out.is_empty() {
-        return None;
-    }
-
+    let content = std::fs::read_to_string(&full_canon).ok()?;
+    let (masked, last_line) = redact_slice(rel_path, &content, start_line, end_line)?;
     Some(SourceSlice {
         path: rel_path.to_string(),
         start_line,
-        end_line: actual_end,
-        content: lines_out.join("\n"),
+        end_line: last_line,
+        content: masked.text,
         symbol: None,
         truncated: false,
-        redacted: false,
+        redacted: masked.redacted,
     })
 }
 
 fn redact_cluster(cluster: &mut FailureCluster) {
-    cluster.summary = redact_log_secrets_str(&cluster.summary);
+    cluster.summary = redact_secrets_str(&cluster.summary);
     if let Some(ref mut doc) = cluster.rule_doc {
-        *doc = redact_log_secrets_str(doc);
+        *doc = redact_secrets_str(doc);
     }
     if let Some(ref mut cmd) = cluster.rerun_cmd {
-        *cmd = redact_log_secrets_str(cmd);
+        *cmd = redact_secrets_str(cmd);
     }
     if let Some(ref mut excerpt) = cluster.raw_excerpt {
-        *excerpt = redact_log_secrets_str(excerpt);
+        *excerpt = redact_secrets_str(excerpt);
     }
-    if let Some(ref mut slice) = cluster.test_slice {
-        let res = redact_log_secrets(&slice.content);
+    for slice in [&mut cluster.test_slice, &mut cluster.callee_slice]
+        .into_iter()
+        .flatten()
+    {
+        let res = redact_as(&slice.content, TextKind::from_path(&slice.path));
         slice.content = res.text;
-        slice.redacted = slice.redacted || res.redacted;
-    }
-    if let Some(ref mut slice) = cluster.callee_slice {
-        let res = redact_log_secrets(&slice.content);
-        slice.content = res.text;
-        slice.redacted = slice.redacted || res.redacted;
+        slice.redacted |= res.redacted;
     }
 }
 

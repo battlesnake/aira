@@ -3566,3 +3566,147 @@ fn a_failed_second_build_does_not_mark_the_finished_index_as_error() {
     assert!(state.complete);
     assert_eq!(store.find_symbols(&scope, "alpha", 5).unwrap().len(), 1);
 }
+
+fn committed_scope(repo: &Path) -> WorktreeScope {
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "fixture"]);
+    let common = fs::canonicalize(repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    WorktreeScope::new(common, repo.to_string_lossy())
+}
+
+#[test]
+fn slices_mask_prefixed_keys_settings_literals_and_a_key_body_cut_from_its_begin_line() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(
+        &repo,
+        "src/settings.py",
+        "db_password = \"made-up-db-value\"\nstripe_api_key = \"made-up-stripe-value\"\npassword = supplied\n",
+    );
+    write_rel(
+        &repo,
+        "src/dial.go",
+        "package src\n\nfunc dial() {\n\tpassword := \"made-up-dial-value\"\n\tuse(password)\n}\n",
+    );
+    write_rel(
+        &repo,
+        "deploy/app.ini",
+        "[db]\nhost = localhost\npassword = correcthorsebattery\n",
+    );
+    let body: Vec<String> = (0..10)
+        .map(|i| format!("FAKEKEYBODY{i}{}", "Zm9v".repeat(12)))
+        .collect();
+    write_rel(
+        &repo,
+        "tests/fixture_key.py",
+        &format!(
+            "KEY = \"\"\"\n-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n\"\"\"\nAFTER = 1\n",
+            body.join("\n")
+        ),
+    );
+    let scope = committed_scope(&repo);
+    let store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+
+    let py = store
+        .read_worktree_lines(&scope, "src/settings.py", 1, 3)
+        .unwrap();
+    assert_eq!(
+        py.content,
+        "db_password = \"[REDACTED]\"\nstripe_api_key = \"[REDACTED]\"\npassword = supplied"
+    );
+    assert!(py.redacted);
+
+    let go = store
+        .read_worktree_lines(&scope, "src/dial.go", 4, 5)
+        .unwrap();
+    assert_eq!(go.content, "\tpassword := \"[REDACTED]\"\n\tuse(password)");
+
+    let ini = store
+        .read_worktree_lines(&scope, "deploy/app.ini", 2, 3)
+        .unwrap();
+    assert_eq!(ini.content, "host = localhost\npassword = [REDACTED]");
+
+    // The window starts below the BEGIN line, and one window holds neither marker.
+    for (start, end) in [(4, 13), (5, 8)] {
+        let key = store
+            .read_worktree_lines(&scope, "tests/fixture_key.py", start, end)
+            .unwrap();
+        assert!(
+            key.redacted && !key.content.contains("FAKEKEYBODY"),
+            "key body leaked from lines {start}..={end}: {:?}",
+            key.content
+        );
+        assert_eq!((key.start_line, key.end_line), (start, end));
+    }
+    // Line numbers below the key are those of the file on disk.
+    let after = store
+        .read_worktree_lines(&scope, "tests/fixture_key.py", 15, 15)
+        .unwrap();
+    assert_eq!(after.content, "AFTER = 1");
+    assert!(!after.redacted);
+}
+
+#[test]
+fn source_and_docs_named_after_a_key_are_indexed_while_key_and_credential_files_are_not() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(
+        &repo,
+        "ssh/id_rsa_test.go",
+        "package ssh\n\nfunc CheckMadeUpKeyLoad() bool {\n\treturn true\n}\n",
+    );
+    write_rel(
+        &repo,
+        "docs/id_ed25519_rotation.md",
+        "# Rotation steps\n\nText.\n",
+    );
+    write_rel(&repo, "ssh/id_ecdsa", "made-up key file\n");
+    write_rel(&repo, "terraform.tfvars", "region = \"made-up\"\n");
+    let scope = committed_scope(&repo);
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+
+    let found = store.find_symbols(&scope, "CheckMadeUpKeyLoad", 5).unwrap();
+    assert!(
+        found.iter().any(|s| s.file == "ssh/id_rsa_test.go"),
+        "ssh/id_rsa_test.go is missing from the index: {found:?}"
+    );
+    assert!(!store
+        .search_docs(&scope, "Rotation steps", 5)
+        .unwrap()
+        .is_empty());
+    for denied in ["ssh/id_ecdsa", "terraform.tfvars"] {
+        assert!(
+            store.read_worktree_lines(&scope, denied, 1, 1).is_err(),
+            "{denied} must be refused"
+        );
+    }
+}
+
+#[test]
+fn ledger_fields_are_masked_by_key_even_when_front_matter_defeats_text_masking() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    // The first string ends in `password=`; masking the raw text would swallow the closing quote
+    // and leave the front matter unparsable.
+    write_rel(
+        &repo,
+        ".aira/tickets/AIRA-7.md",
+        "---\n{\"schema\":1,\"id\":\"AIRA-7\",\"title\":\"T\",\"status\":\"open\",\n \"note\":\"set password=\"        ,\"other\":\"api_key=made-up-value-77\",\n \"clientSecret\":\"made-up-client\",\"api_key\":12345678}\n---\nBody.\n",
+    );
+    let scope = committed_scope(&repo);
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+    let rec = store.ledger_entry(&scope, "AIRA-7").unwrap().unwrap();
+    assert_eq!(rec.fields["note"], "set password=");
+    assert_eq!(rec.fields["other"], "api_key=[REDACTED]");
+    assert_eq!(rec.fields["clientSecret"], "[REDACTED]");
+    assert_eq!(rec.fields["api_key"], "[REDACTED]");
+    assert_eq!(rec.fields["schema"], 1);
+}

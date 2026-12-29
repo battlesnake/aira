@@ -9,8 +9,9 @@ use std::sync::RwLock;
 use std::time::Instant;
 
 use intel_proto::{
-    cosine_similarity, glob_matches, is_fts_stop_word, normalize_rel_path, redact_secrets_str,
-    CommitRecord, DocSection, EdgeRecord, IntelConfig, LedgerRecord, SourceSlice, SymbolRecord,
+    cosine_similarity, glob_matches, is_fts_stop_word, normalize_rel_path, redact_as,
+    redact_secrets_str, redact_slice, CommitRecord, DocSection, EdgeRecord, IntelConfig,
+    LedgerRecord, SourceSlice, SymbolRecord, TextKind,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 use intel_verify::resolve_worktree_path;
@@ -561,7 +562,8 @@ pub fn retrieve_hybrid(
                 .as_ref()
                 .map(|s| s.content.clone())
                 .unwrap_or_else(|| {
-                    redact_secrets_str(sym.signature.as_deref().unwrap_or(&sym.qualified_name))
+                    let text = sym.signature.as_deref().unwrap_or(&sym.qualified_name);
+                    redact_as(text, TextKind::from_path(&sym.file)).text
                 });
             if let Some(sl) = slice_text {
                 bundle.slices.push(sl);
@@ -1003,7 +1005,7 @@ fn parse_canonical_sym_rest<'a>(sym_rest: &'a str, norm_path: &str) -> Option<(&
 }
 
 /// Reads lines `[start_line, end_line]` from the live worktree (preferring `IndexStore`,
-/// falling back to direct worktree read) and ALWAYS runs `redact_secrets_str`.
+/// falling back to direct worktree read) and ALWAYS masks secrets.
 pub fn read_redacted_slice(
     store: &dyn IndexStore,
     scope: &WorktreeScope,
@@ -1019,7 +1021,7 @@ pub fn read_redacted_slice(
     let capped_end = end_line.min(start_line.saturating_add(40));
 
     if let Ok(mut slice) = store.read_worktree_lines(scope, &norm, start_line, capped_end) {
-        let res = intel_proto::redact_secrets(&slice.content);
+        let res = redact_as(&slice.content, TextKind::from_path(&norm));
         slice.content = res.text;
         slice.redacted = slice.redacted || res.redacted;
         return Some(slice);
@@ -1027,20 +1029,14 @@ pub fn read_redacted_slice(
 
     let full = resolve_worktree_path(worktree_root, &norm)?;
     let content = fs::read_to_string(full).ok()?;
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() || (start_line as usize) > lines.len() {
-        return None;
-    }
-    let end_idx = (capped_end as usize).min(lines.len());
-    let raw = lines[(start_line as usize) - 1..end_idx].join("\n");
-    let res = intel_proto::redact_secrets(&raw);
+    let (res, last_line) = redact_slice(&norm, &content, start_line, capped_end)?;
     Some(SourceSlice {
         path: norm,
         start_line,
-        end_line: u32::try_from(end_idx).unwrap_or(capped_end),
+        end_line: last_line,
         content: res.text,
         symbol: None,
-        truncated: end_idx < (end_line as usize),
+        truncated: last_line < end_line,
         redacted: res.redacted,
     })
 }

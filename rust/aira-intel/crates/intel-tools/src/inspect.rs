@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use intel_proto::{
-    edge_kind, estimate_tokens, CallerGroups, CommitRecord, EdgeConfidence, EdgeRecord,
+    edge_kind, estimate_tokens, redact_as, CallerGroups, CommitRecord, EdgeConfidence, EdgeRecord,
     EdgesPluginInput, InspectBatchItem, InspectOperation, InspectParams, InspectResult,
     IntelConfig, PluginMode, SourceSlice, SymbolKind, SymbolRecord, TestCoverageItem,
-    TestCoverageKind, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
+    TestCoverageKind, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS,
+    MAX_INSPECT_BATCH,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
@@ -17,8 +18,7 @@ use crate::plugin_runner::PluginRunner;
 use crate::util::{
     classify_test_kind, compact_one_line_preview, extract_citation_id_sets, git_recent_commits,
     is_denied_secret_path_in_worktree, is_test_path, load_aira_config, normalize_rel_path,
-    package_group_key, read_redacted_slice, redact_tool_secrets_str, require_complete_index,
-    resolve_worktree_path,
+    package_group_key, read_redacted_slice, require_complete_index, resolve_worktree_path,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -1430,7 +1430,7 @@ fn suggest_test_command(
 fn redact_symbol_record(sym: &SymbolRecord) -> SymbolRecord {
     let mut out = sym.clone();
     if let Some(ref sig) = out.signature {
-        out.signature = Some(redact_tool_secrets_str(sig));
+        out.signature = Some(redact_as(sig, TextKind::from_path(&out.file)).text);
     }
     out
 }

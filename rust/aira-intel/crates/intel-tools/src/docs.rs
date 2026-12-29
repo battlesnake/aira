@@ -8,17 +8,18 @@ use std::path::Path;
 
 use intel_parse::{github_slug, DefaultMarkdownExtractor, MarkdownExtractor};
 use intel_proto::{
-    codes, edge_kind, estimate_tokens, glob_matches, CitationSite, CommitRecord, DocSection,
-    DocsConfig, DocsOperation, DocsParams, DocsResult, ExclusionsSummary, GpuMapSummary, IndexHint,
-    IndexState, IntelConfig, LanguageCount, LedgerClassSchema, LedgerDetail, LedgerRecord,
-    RepoMapResult, TokenBudget, TopDocSummary, UnitCount,
+    codes, edge_kind, estimate_tokens, glob_matches, redact_json_value, redact_secrets_str,
+    CitationSite, CommitRecord, DocSection, DocsConfig, DocsOperation, DocsParams, DocsResult,
+    ExclusionsSummary, GpuMapSummary, IndexHint, IndexState, IntelConfig, LanguageCount,
+    LedgerClassSchema, LedgerDetail, LedgerRecord, RepoMapResult, TokenBudget, TopDocSummary,
+    UnitCount,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::util::{
     compact_one_line_preview, doc_weight_and_retired, git_recent_commits, load_aira_config,
-    normalize_rel_path, read_redacted_slice, redact_json_value_with_key, redact_tool_secrets_str,
-    require_complete_index, resolve_worktree_path, unit_prefix_from_glob,
+    normalize_rel_path, read_redacted_slice, require_complete_index, resolve_worktree_path,
+    unit_prefix_from_glob,
 };
 use crate::{ToolError, ToolOutcome};
 
@@ -600,8 +601,7 @@ fn load_ledger_entry_from_disk(
         let resolved = resolve_worktree_path(worktree_dir, &cand.to_string_lossy()).ok()?;
         resolved.is_file().then_some(resolved)
     })?;
-    let raw_disk = std::fs::read_to_string(&file_path).ok()?;
-    let raw = redact_tool_secrets_str(&raw_disk);
+    let raw = std::fs::read_to_string(&file_path).ok()?;
     let rel = normalize_rel_path(worktree_dir, &file_path.to_string_lossy());
 
     let mut fields: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -619,7 +619,7 @@ fn load_ledger_entry_from_disk(
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
-                let val = redact_tool_secrets_str(v.trim());
+                let val = v.trim().to_string();
                 match key.as_str() {
                     "title" => title = val,
                     "status" => status = val,
@@ -634,11 +634,7 @@ fn load_ledger_entry_from_disk(
         }
     }
     let body = body_lines.join("\n").trim().to_string();
-    let body_excerpt = if body.is_empty() {
-        None
-    } else {
-        Some(redact_tool_secrets_str(&body))
-    };
+    let body_excerpt = if body.is_empty() { None } else { Some(body) };
 
     let mut record = LedgerRecord {
         id: id.to_string(),
@@ -655,17 +651,17 @@ fn load_ledger_entry_from_disk(
 }
 
 fn redact_ledger_record(record: &mut LedgerRecord) {
-    record.title = redact_tool_secrets_str(&record.title);
-    record.status = redact_tool_secrets_str(&record.status);
+    record.title = redact_secrets_str(&record.title);
+    record.status = redact_secrets_str(&record.status);
     if let Some(ref mut cls) = record.class {
-        *cls = redact_tool_secrets_str(cls);
+        *cls = redact_secrets_str(cls);
     }
     if let Some(ref mut excerpt) = record.body_excerpt {
-        *excerpt = redact_tool_secrets_str(excerpt);
+        *excerpt = redact_secrets_str(excerpt);
     }
     for (k, v) in &mut record.fields {
         let taken = std::mem::replace(v, serde_json::Value::Null);
-        *v = redact_json_value_with_key(Some(k.as_str()), taken);
+        *v = redact_json_value(Some(k), taken);
     }
 }
 
@@ -740,10 +736,8 @@ fn handle_search(
 
     for (_, _, mut sec) in scored {
         sec.blob_sha = None;
-        sec.heading = compact_one_line_preview(
-            &redact_tool_secrets_str(&sec.heading),
-            MAX_SEARCH_PREVIEW_CHARS,
-        );
+        sec.heading =
+            compact_one_line_preview(&redact_secrets_str(&sec.heading), MAX_SEARCH_PREVIEW_CHARS);
         sec.slug = compact_one_line_preview(&sec.slug, MAX_SEARCH_PREVIEW_CHARS);
 
         let cost = estimate_tokens(&sec.path)

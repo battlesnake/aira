@@ -2859,7 +2859,8 @@ fn v3_confine_checker_wrapping_and_stderr_trailer_stripping() {
 
 #[test]
 fn v3_security_worktree_path_guard_env_deny_and_expanded_redaction() {
-    use intel_tools::{redact_tool_secrets, resolve_worktree_path};
+    use intel_proto::redact_secrets;
+    use intel_tools::resolve_worktree_path;
     use std::os::unix::fs::symlink;
 
     let wt = TempGitWorktree::new("v3-sec-tools");
@@ -2956,7 +2957,7 @@ auth = Bearer shortTok98765
 MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
 "
     );
-    let res = redact_tool_secrets(&raw_secrets);
+    let res = redact_secrets(&raw_secrets);
     assert!(res.redacted);
     for forbidden in [
         "wJalrXUtnFEMI",
@@ -2970,7 +2971,7 @@ MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
     ] {
         assert!(
             !res.text.contains(forbidden),
-            "secret {forbidden:?} leaked in redact_tool_secrets: {}",
+            "secret {forbidden:?} leaked in redact_secrets: {}",
             res.text
         );
     }
@@ -2983,7 +2984,7 @@ MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
         "// bearer authentication and Bearer credentials",
         "const DEFAULT_BUDGET_TOKENS: u32 = 12000000;",
     ] {
-        let r = redact_tool_secrets(safe_code);
+        let r = intel_proto::redact_as(safe_code, intel_proto::TextKind::Source);
         assert!(
             !r.redacted && r.text == safe_code,
             "false-positive redaction corrupted safe code {safe_code:?} -> {:?}",
@@ -2991,7 +2992,7 @@ MHcCAQEEIN8x2a3b4c5d6e7f8g9h0i1j2k3l4m5n
         );
     }
     let pem_then_log = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB\n2026-12-25 03:00:00 ERROR server failed";
-    let pem_red = redact_tool_secrets(pem_then_log);
+    let pem_red = redact_secrets(pem_then_log);
     assert!(
         pem_red.redacted
             && !pem_red.text.contains("MIIEpAIBAAKCAQEA")
@@ -3880,7 +3881,7 @@ fn v31_review_redaction_preserves_code_identifiers_signatures_and_bearer_prose()
         "Supports Bearer token-based auth",
         "### Bearer Authentication",
     ] {
-        let r = intel_tools::redact_tool_secrets(safe_sample);
+        let r = intel_proto::redact_as(safe_sample, intel_proto::TextKind::Source);
         assert!(
             !r.redacted && r.text == safe_sample,
             "false-positive redaction corrupted {safe_sample:?} -> {:?}",
@@ -3899,7 +3900,7 @@ fn v31_review_redaction_preserves_code_identifiers_signatures_and_bearer_prose()
         ("password: supersecretalpha\n", "supersecretalpha"),
         ("password=\"MADE-UP-VALUE\"", "MADE-UP-VALUE"),
     ] {
-        let r = intel_tools::redact_tool_secrets(secret_input);
+        let r = intel_proto::redact_secrets(secret_input);
         assert!(
             r.redacted && !r.text.contains(leaked_needle),
             "expected secret in {secret_input:?} to be redacted, got {:?}",
@@ -4343,4 +4344,149 @@ echo '{"reason":"build-finished","success":false}'; exit 101
         "{:?}",
         diag.warnings
     );
+}
+
+#[test]
+fn structured_and_ledger_output_mask_every_scalar_under_a_credential_key_in_any_spelling() {
+    let wt = TempGitWorktree::new("redact-structured");
+    wt.write_file(
+        "conf/creds.json",
+        r#"{"clientSecret":"made-up-1","dbPassword":"made-up-2","accessToken":"made-up-3",
+"passphrase":"made-up-4","api_key":55512345,"password":66612345,
+"credentials":{"user":"made-up-5"},"tokenCount":777,"budget_tokens":888,"token_type":"opaque-kind"}"#,
+    );
+    wt.write_file(
+        "conf/creds.toml",
+        "clientSecret = \"made-up-1\"\npassword = 66612345\ntokenCount = 777\n",
+    );
+    let mut store = MockIndexStore::ready();
+    let query = |path: &str, selector: &str| {
+        let out = handle_impact(
+            &store,
+            &wt.scope(),
+            &ImpactParams {
+                operation: ImpactOperation::QueryStructured,
+                targets: None,
+                base: None,
+                checkers: None,
+                path: Some(path.into()),
+                selector: Some(selector.into()),
+                budget_tokens: None,
+                scope_dir: None,
+            },
+        )
+        .expect("query_structured");
+        serde_json::to_string(&out.data.structured.unwrap().matches).unwrap()
+    };
+    for (path, selector) in [
+        ("conf/creds.json", "$"),
+        ("conf/creds.json", "$.password"),
+        ("conf/creds.json", "$.clientSecret"),
+        ("conf/creds.json", "$.credentials.user"),
+        ("conf/creds.toml", "$"),
+        ("conf/creds.toml", "$.password"),
+    ] {
+        let raw = query(path, selector);
+        assert!(
+            !raw.contains("made-up-") && !raw.contains("12345") && raw.contains("[REDACTED]"),
+            "{path} {selector} leaked: {raw}"
+        );
+    }
+    // A wildcard drops the key, so nothing in the match itself says that it is secret.
+    wt.write_file(
+        "conf/nested.json",
+        r#"{"clientSecret":"made-up-1","password":66612345,"db":{"dbPassword":"made-up-2","api_key":"made-up-3","port":5432},
+"users":[{"name":"a","password":"made-up-4"}]}"#,
+    );
+    for (selector, kept) in [
+        ("$.*", "5432"),
+        ("$[*]", "5432"),
+        ("$.db.*", "5432"),
+        ("$.db[*]", "5432"),
+        ("$.users[0].*", "\"a\""),
+        ("$.users.*.*", "\"a\""),
+        ("$.users[*].password", "[REDACTED]"),
+        ("$.users[name=a].*", "\"a\""),
+    ] {
+        let raw = query("conf/nested.json", selector);
+        assert!(
+            !raw.contains("made-up-") && !raw.contains("12345") && raw.contains("[REDACTED]"),
+            "{selector} leaked: {raw}"
+        );
+        assert!(raw.contains(kept), "{selector} must keep {kept}: {raw}");
+    }
+    // A filter sees the masked value too, so it does not confirm a guess.
+    for guess in ["password=made-up-4", "password~=made-up"] {
+        assert_eq!(
+            query("conf/nested.json", &format!("$.users[{guess}].name")),
+            "[]"
+        );
+    }
+
+    let whole = query("conf/creds.json", "$");
+    for kept in ["777", "888", "opaque-kind"] {
+        assert!(whole.contains(kept), "{kept} must stay readable: {whole}");
+    }
+
+    let fields = BTreeMap::from([
+        ("clientSecret".to_string(), serde_json::json!("made-up-1")),
+        ("tokenCount".to_string(), serde_json::json!(777)),
+    ]);
+    store.ledger.insert(
+        "EV-8".into(),
+        LedgerRecord {
+            id: "EV-8".into(),
+            class: None,
+            status: "open".into(),
+            is_dead: false,
+            title: "T".into(),
+            file: ".aira/entries/EV-8.md".into(),
+            fields,
+            body_excerpt: None,
+        },
+    );
+    let led = handle_docs(
+        &store,
+        &wt.scope(),
+        &DocsParams {
+            operation: DocsOperation::Ledger,
+            path: None,
+            section: None,
+            ids: Some(vec!["EV-8".into()]),
+            query: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect("ledger");
+    let record = &led.data.ledger_entries[0].record;
+    assert_eq!(record.fields["clientSecret"], "[REDACTED]");
+    assert_eq!(record.fields["tokenCount"], 777);
+}
+
+#[test]
+fn a_toml_parse_error_names_the_line_and_does_not_quote_the_file() {
+    let wt = TempGitWorktree::new("redact-toml-error");
+    wt.write_file(
+        "conf/broken.toml",
+        "a = 1\nnotes = [\n  \"x\", made-up-pass-phrase\n]\n",
+    );
+    let err = handle_impact(
+        &MockIndexStore::ready(),
+        &wt.scope(),
+        &ImpactParams {
+            operation: ImpactOperation::QueryStructured,
+            targets: None,
+            base: None,
+            checkers: None,
+            path: Some("conf/broken.toml".into()),
+            selector: None,
+            budget_tokens: None,
+            scope_dir: None,
+        },
+    )
+    .expect_err("broken TOML")
+    .to_string();
+    assert!(err.contains("line 3"), "{err}");
+    assert!(!err.contains("made-up"), "{err}");
 }
