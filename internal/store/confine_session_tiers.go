@@ -5,7 +5,7 @@ import (
 )
 
 // ConfineSessionTiers reads every stored session priority mark (AIRA-381):
-// owner -> "high" or "low". The daemon is its one caller, once at start; it
+// owner -> tier name. The daemon is its one caller, once at start; it
 // validates the rows itself (an unusable row makes the whole table unevaluated,
 // never a silently dropped mark), so this reader returns them as stored.
 func (db *DB) ConfineSessionTiers(ctx context.Context) (map[string]string, error) {

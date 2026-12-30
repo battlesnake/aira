@@ -1865,16 +1865,16 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			_ = stringArg(args, "owner")
 			return nil, errors.New("E_CONFINE_UNAVAILABLE: confine-front requires the project-less daemon transport")
 		}},
-		// AIRA-381. Set one session's admission order tier (high / medium / low),
+		// AIRA-381. Set one session's admission order tier (runner.SessionTiers),
 		// machine-wide, so no slice. CLI and `aira top` only: no MCPTool, and the
 		// name is in the CLI-only exclusion list below (the drain/install
 		// precedent), so it is in generated help and the agent guide but never a
 		// Skill action or MCP tool. The owner sets tiers; agents do not.
-		"confine-session-tier": {Name: "confine-session-tier", Usage: "confine-session-tier <session-owner> <high|medium|low> [--owner ID]", Args: []ArgSpec{
+		"confine-session-tier": {Name: "confine-session-tier", Usage: "confine-session-tier <session-owner> <" + strings.Join(runner.SessionTierNames(), "|") + "> [--owner ID]", Args: []ArgSpec{
 			stringSpec("session", true, true, "The session's full owner string, exactly as a job's scope id carries it (see `aira confine --list`): an AIRA_CONFINE_OWNER name, an agent session owner such as cc-<session id> or codex-<session id>, a worktree id or @cwd-<dir>"),
-			stringSpec("tier", true, true, "The session's tier: high or low; medium (the default) removes the mark", runner.ConfineSessionTierHigh, runner.ConfineSessionTierMedium, runner.ConfineSessionTierLow),
+			stringSpec("tier", true, true, "The session's tier, considered first to last: "+strings.Join(runner.SessionTierNames(), ", ")+"; "+runner.SessionTierMedium.String()+" (the default) removes the mark", runner.SessionTierNames()...),
 			stringSpec("owner", false, false, "Caller owner identity (the setter, for the audit line)"),
-		}, Safety: SafetyExecute, Example: []string{"field", "high"}, Run: func(_ context.Context, args *argAccessor) (any, error) {
+		}, Safety: SafetyExecute, Example: []string{"field", runner.SessionTierHigh.String()}, Run: func(_ context.Context, args *argAccessor) (any, error) {
 			_ = stringArg(args, "session")
 			_ = stringArg(args, "tier")
 			_ = stringArg(args, "owner")
@@ -2052,7 +2052,7 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 		"confine-kill":  {summary: "Kill one ownership-checked confine job: a running job's scope is cgroup.kill'ed after populated-to-empty proof (phase running, status killed); a job still waiting for admission is cancelled before it runs (phase queued, status cancelled; its launcher exits ran=no code=U_ADMIT_CANCELLED); prefer it to kill, pkill and killall for anything launched through aira confine", safety: SafetyExecute, destructive: true, example: []string{"job"}},
 		"confine-front": {summary: "Push one ownership-checked queued confine job to the front of the admission queue", safety: SafetyExecute, example: []string{"job"}},
 		// AIRA-381. CLI-only (the exclusion list below): the owner sets tiers.
-		"confine-session-tier": {summary: "Set a session's admission order tier (queue order only). Set by the owner from `aira top`; agents do not set tiers", safety: SafetyExecute, example: []string{"field", "high"}},
+		"confine-session-tier": {summary: "Set a session's admission order tier (queue order only). Set by the owner from `aira top`; agents do not set tiers", safety: SafetyExecute, example: []string{"field", runner.SessionTierHigh.String()}},
 		// AIRA-312. The caveats live in the summary because this is the text every
 		// generated face publishes: ledger only, the cap is unchanged, the
 		// OOM-steering budget drops with the reserve, and any re-declare undoes it.

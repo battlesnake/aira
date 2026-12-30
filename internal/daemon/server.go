@@ -150,7 +150,7 @@ type Server struct {
 	// published by pointer, nil = unevaluated (ci-shim, a failed load, a Server
 	// built without Serve). tiersMu serialises the setter end to end; no admission
 	// lock is ever taken under it, and it is never taken under one.
-	tiers   atomic.Pointer[map[string]sessionTier]
+	tiers   atomic.Pointer[map[string]runner.SessionTier]
 	tiersMu sync.Mutex
 	// replaceSessionTiersFn is a TEST seam (nil in production, which writes
 	// through s.db): a set's store write, so a test can fail or pause it.

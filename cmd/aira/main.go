@@ -2820,7 +2820,7 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 		// AIRA-381. Two positionals, validated by the daemon's own validator so a
 		// bad value is refused before anything is sent.
 		if len(positional) != 2 {
-			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-session-tier requires <session-owner> <high|medium|low>")
+			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-session-tier requires <session-owner> <" + strings.Join(runner.SessionTierNames(), "|") + ">")
 		}
 		if err := runner.ValidateConfineSessionTierArgs(positional[0], positional[1]); err != nil {
 			return core.Request{}, err
@@ -3943,7 +3943,7 @@ func renderSessionTiersLine(tiers *[]runner.ConfineSessionTier) string {
 		byTier[mark.Tier] = append(byTier[mark.Tier], mark.Owner)
 	}
 	var groups []string
-	for _, tier := range []string{runner.ConfineSessionTierHigh, runner.ConfineSessionTierLow} {
+	for _, tier := range runner.MarkedSessionTierNames() {
 		if owners := byTier[tier]; len(owners) > 0 {
 			sort.Strings(owners)
 			groups = append(groups, tier+" "+strings.Join(owners, ", "))

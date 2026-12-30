@@ -52,7 +52,7 @@ Every confined scope runs with:
 | `--timeout D` | Wall-clock deadline starting once admitted (excludes queue wait) |
 | `--cpu-timeout D` | Cumulative subtree CPU-time deadline (`user+sys`), ideal on contended boxes |
 | `--retry-on-oom` | Auto-retry once if attempt 1 is OOM-killed under an auto-estimated cap (`cap-source=auto:daemon-reserve`) |
-| `--priority high\|normal` | Queue order within your session tier (for short automated hooks/Makefiles; never for long builds/suites) |
+| `--priority high\|normal` | Queue order within your session's tier (`highest` to `lowest`, set by the owner; a waiting job moves up one tier every 20 minutes). For short automated hooks/Makefiles; never for long builds/suites |
 | `--delegate-ram` | Reserve only the parent scope's footprint and wire `aitest` per-worker sibling scopes |
 | `--exclusive` | Drain the slice and run alone (fail-closed; ideal for benchmarks) |
 | `--service` | Long-lived background service (0 CPU slots unless `--cpus` is set; opt into coexistence via `--exclusive --allow-services`) |
@@ -137,7 +137,7 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
   ```sh
   aira confine --front <selector>                            # operator tool: push queued job to front
   aira confine --resize <selector> --memory-reserve 2G       # lower running job's ledger reserve (never below live RSS)
-  aira confine-session-tier <session-owner> high|medium|low  # owner-set session queue tier
+  aira confine-session-tier <session-owner> highest|high|medium|low|lowest   # owner-set session queue tier (medium = no mark)
   ```
 - **Small-job lane:** Enabled by default (`aira install --small-lane SIZE|off`, `--small-lane-job-max SIZE`). Jobs booking `<= 1G` bypass larger queued jobs while the lane holds `< 4G`, keeping short checks snappy.
 - **Right-sizing & history:**

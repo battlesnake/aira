@@ -888,8 +888,10 @@ func topSessionCell(record runner.ConfineRecord) string {
 	}
 }
 
+// topSessionTierMarks is nil only for an unevaluated table: a loaded empty one
+// is an empty map, so an unmarked session reads as the default tier.
 func topSessionTierMarks(tiers *[]runner.ConfineSessionTier) map[string]string {
-	if tiers == nil || len(*tiers) == 0 {
+	if tiers == nil {
 		return nil
 	}
 	marks := make(map[string]string, len(*tiers))
@@ -1397,7 +1399,7 @@ func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map
 	}
 	tier := "unevaluated"
 	if marks != nil {
-		tier = "medium"
+		tier = runner.SessionTierMedium.String()
 		if _, _, _, parsedOwner, ok := runner.ParseConfineScopeID(record.ScopeID); ok && parsedOwner != "" {
 			if marked := marks[parsedOwner]; marked != "" {
 				tier = marked
@@ -1628,7 +1630,7 @@ func topSessionRollupRows(result runner.ConfineListResult, previous, current top
 			} else if t := marks[entry.owner]; t != "" {
 				tier = t
 			} else {
-				tier = "medium"
+				tier = runner.SessionTierMedium.String()
 			}
 		}
 		bookedCell := "unevaluated"

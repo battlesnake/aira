@@ -548,14 +548,14 @@ func waiterAgedPast(waiter *admitWaiter, now time.Time, threshold time.Duration)
 
 // admitOrderLocked computes the admission evaluation order:
 //  1. pushed waiters (`--front`), latest push first;
-//  2. session tier (HIGH > MEDIUM > LOW) x job priority (`--priority high` > normal),
+//  2. session tier (runner.SessionTiers, best first) x job priority (`--priority high` > normal),
 //     with monotonic anti-starvation aging (1 tier promotion per 2*admitAgeStep,
 //     never above pushed jobs) and fair-share ordering by active owner weight
 //     decayed by ageSteps so older waiters cannot oscillate backwards behind
 //     newer arrivals.
-func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.Time) []*admitWaiter {
+func admitOrderLocked(queue *sliceQueue, tiers map[string]runner.SessionTier, now time.Time) []*admitWaiter {
 	var pushed []*admitWaiter
-	var buckets [6][]*admitWaiter
+	buckets := make([][]*admitWaiter, 2*len(runner.SessionTiers()))
 	activeWeight := map[string]int{}
 	for _, waiter := range queue.waiters {
 		if waiter == nil {
@@ -578,7 +578,7 @@ func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.
 			pushed = append(pushed, waiter)
 			continue
 		}
-		bucket := 2 * waiterTier(waiter, tiers).rank()
+		bucket := 2 * waiterTier(waiter, tiers).Rank()
 		if !waiter.high {
 			bucket++
 		}
@@ -1576,7 +1576,7 @@ func (s *Server) admitSliceSnapshot(path string) admitSnapshot {
 // malformed value simply matches nothing and leaves the position unestablished.
 // tiers is the session table the caller loaded (AIRA-381), so the rows,
 // position and queued-ahead total follow the order the evaluator runs.
-func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]sessionTier) admitSnapshot {
+func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]runner.SessionTier) admitSnapshot {
 	phase := admitFreezeIdle.String()
 	if s.admitFreezeMaxHold <= 0 {
 		phase = "disabled"

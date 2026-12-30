@@ -658,21 +658,16 @@ type ConfineListResult struct {
 }
 
 // ConfineSessionTier is one session priority mark (AIRA-381): the FULL owner
-// string a job's scope id carries, and "high" or "low" (medium is no mark).
+// string a job's scope id carries, and a tier name other than the default (medium
+// is no mark; session_tier.go).
 type ConfineSessionTier struct {
 	Owner string `json:"owner"`
 	Tier  string `json:"tier"`
 }
 
-// Session priority tiers (AIRA-381). Medium is the default and is never stored.
-const (
-	ConfineSessionTierHigh   = "high"
-	ConfineSessionTierMedium = "medium"
-	ConfineSessionTierLow    = "low"
-	// ConfineSessionTierCap bounds the stored marks: a set that would add a 65th
-	// mark is refused E_CONFINE_SESSION_TIERS_FULL (re-set and remove pass).
-	ConfineSessionTierCap = 64
-)
+// ConfineSessionTierCap bounds the stored marks: a set that would add a 65th
+// mark is refused E_CONFINE_SESSION_TIERS_FULL (re-set and remove pass).
+const ConfineSessionTierCap = 64
 
 // ConfineSessionTierResult is the reply to `aira confine-session-tier`: the
 // session (owner string) set, its new tier and the tier it had before.
@@ -687,7 +682,7 @@ type ConfineSessionTierResult struct {
 // The session is an owner string as a scope id carries it (an attested name, a
 // cc-<id>, a worktree id or an inferred "@cwd-<dir>"), matched exactly; empty
 // and "unknown" are refused, since neither names a session. The tier is one of
-// high, medium, low.
+// SessionTierNames.
 func ValidateConfineSessionTierArgs(session, tier string) error {
 	if session == "" || session == ConfineUnknownOwner {
 		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: session %q names no session; give the owner string a job's scope id carries (see `aira confine --list`)", session)
@@ -695,11 +690,10 @@ func ValidateConfineSessionTierArgs(session, tier string) error {
 	if err := ValidateConfineOwner(session); err != nil {
 		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: session: %w", err)
 	}
-	switch tier {
-	case ConfineSessionTierHigh, ConfineSessionTierMedium, ConfineSessionTierLow:
-		return nil
+	if _, ok := ParseSessionTier(tier); !ok {
+		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: tier %q must be one of %s", tier, strings.Join(SessionTierNames(), ", "))
 	}
-	return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: tier %q must be high, medium or low", tier)
+	return nil
 }
 
 type ConfineSliceReserve struct {

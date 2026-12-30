@@ -182,7 +182,7 @@ func TestSessionTiersT12MarksSurviveARestart(t *testing.T) {
 	restarted := NewServer(paths)
 	serveTiers(t, restarted, slice)
 	published := restarted.tiers.Load()
-	if published == nil || len(*published) != 1 || (*published)["field"] != tierHigh {
+	if published == nil || len(*published) != 1 || (*published)["field"] != runner.SessionTierHigh {
 		t.Fatalf("restarted table %v, want {field: high}", published)
 	}
 	// A survivor re-declares: granted at once, its reserve unchanged.
@@ -297,7 +297,7 @@ func TestSessionTiersT12cPublishOnlyAfterTheStoreWrite(t *testing.T) {
 	if response.Code != "E_CONFINE_UNAVAILABLE" || response.Exit != 4 || !strings.Contains(response.Error, "store session tiers") {
 		t.Fatalf("failing write: %+v", response)
 	}
-	if got := *server.tiers.Load(); len(got) != 1 || got["kept"] != tierLow {
+	if got := *server.tiers.Load(); len(got) != 1 || got["kept"] != runner.SessionTierLow {
 		t.Fatalf("published table after a failed write: %v", got)
 	}
 	if got := storedTiers(t, paths); len(got) != 1 || got["kept"] != "low" {
@@ -410,7 +410,7 @@ func TestSessionTiersT15SetsAreSerialised(t *testing.T) {
 				}
 				return
 			}
-			if !second.OK || table["first"] != tierHigh || table["second"] != tierLow || stored["first"] != "high" || stored["second"] != "low" {
+			if !second.OK || table["first"] != runner.SessionTierHigh || table["second"] != runner.SessionTierLow || stored["first"] != "high" || stored["second"] != "low" {
 				t.Fatalf("lost update: second %+v, table %v, store %v", second, table, stored)
 			}
 		})
