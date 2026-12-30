@@ -86,7 +86,7 @@ func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		{"subverb": "show", "usage": "aira msg show <msg-id> [--as A] [--full]; also who received it and who answered"},
 		{"subverb": "close", "usage": "aira msg close <msg-id> [--as A] [--force]"},
 		{"subverb": "redact", "usage": "aira msg redact <msg-id> [--as A]"},
-		{"subverb": "hook-check", "usage": "aira msg hook-check [--harness claude|agy|codex|opencode|plain] [--as A] [--cwd DIR] [--timeout D] [--watermark-dir DIR] [--debug-stderr]"},
+		{"subverb": "hook-check", "usage": "aira msg hook-check [--harness claude|agy|codex|opencode|plain] [--as A] [--cwd DIR] [--timeout D] [--debug-stderr]"},
 	}
 	if renderJSON {
 		return render(core.Response{OK: true, Code: "OK", Data: usage}, true, stdout, stderr)

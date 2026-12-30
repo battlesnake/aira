@@ -25,6 +25,8 @@ const (
 	VerbMsgRedact        = "msg-redact"
 	VerbMsgTicketSummary = "msg-ticket-summary"
 	VerbMsgAgents        = "msg-agents"
+	// VerbMsgHookCheck asks what a session is to be told at a turn start or end.
+	VerbMsgHookCheck = "msg-hook-check"
 )
 
 // MsgMCPToolName is the single folded projectless MCP tool name for the board.
@@ -43,6 +45,7 @@ var msgDaemonVerbs = map[string]bool{
 	VerbMsgRedact:        true,
 	VerbMsgTicketSummary: true,
 	VerbMsgAgents:        true,
+	VerbMsgHookCheck:     true,
 }
 
 var msgSubverbs = []string{
@@ -410,6 +413,19 @@ func BuildMsgAgentsRequest(project string) (Request, error) {
 		return Request{}, err
 	}
 	return Request{Verb: VerbMsgAgents, Args: map[string]any{"project": project}}, nil
+}
+
+// BuildMsgHookCheckRequest validates and builds a `msg-hook-check` daemon request.
+func BuildMsgHookCheckRequest(in domain.HookCheckInput) (Request, error) {
+	in.Agent = strings.TrimSpace(in.Agent)
+	if err := domain.RequireBoardAgent(in.Agent); err != nil {
+		return Request{}, err
+	}
+	args, err := structToRequestArgs(in)
+	if err != nil {
+		return Request{}, err
+	}
+	return Request{Verb: VerbMsgHookCheck, Args: args}, nil
 }
 
 // BuildMsgLsRequest validates and builds a `msg-ls` daemon request.

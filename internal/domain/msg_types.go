@@ -944,4 +944,6 @@ type BoardStore interface {
 	RedactMessage(ctx context.Context, input RedactInput) (RedactResult, error)
 	TicketThreadSummary(ctx context.Context, ticketID string) (TicketThreadSummary, error)
 	ListAgents(ctx context.Context, project string) (ListAgentsResult, error)
+	TakeNotice(ctx context.Context, input HookCheckInput) (GivenNotice, error)
+	WithdrawNotice(ctx context.Context, notice GivenNotice) error
 }

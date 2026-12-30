@@ -176,13 +176,13 @@ MCP exposes one folded, projectless tool named `aira_msg`:
 
 ## 4-Harness Post-Turn Hooks
 
-Instead of burning tokens polling the board, install post-turn hooks so any harness automatically gets a short notice (at most once per sequence watermark) when unread board messages or receipts arrive. Every harness gets this text, which contains no sender name, message text, or ticket. For Antigravity it ends with `(run_command needs BypassSandbox: true)`, because its shell sandbox cannot use `~/.local/state`:
+Instead of burning tokens polling the board, install post-turn hooks so any harness automatically gets a short notice when unread board messages or receipts arrive. Every harness gets this text, which contains no sender name, message text, or ticket. For Antigravity it ends with `(run_command needs BypassSandbox: true)`, because its shell sandbox cannot use `~/.local/state`:
 
 ```text
-AIRA board: new unread items for this session: 3 (direct 1, subscribed 1, receipts 1). Read them with: aira msg poll --as frontend
+AIRA board: unread items for this session: 3 (direct 1, subscribed 1, receipts 1). Read them with: aira msg poll --as frontend
 ```
 
-The count covers items that arrived since the last notice, plus the earlier broadcasts a session can now receive when it first works in another project. It reads `at least N` when more are waiting than one check scans.
+The counts are what the next `aira msg poll` returns, and read `at least N` when it leaves more for the one after. A session is told once about everything that is new to it, including earlier broadcasts it can receive since it works in another project. A direct message, a `nack` or a `done` that is still unread is announced again at the first turn start or end after 10 minutes.
 
 ### When a session is told
 
@@ -227,6 +227,6 @@ aira install --status                             # verify ok | modified | absen
 
 Every hook runs `aira msg hook-check --harness <claude|agy|codex|opencode|plain>`:
 1. **Zero daemon spawns, `<1 ms` idle exit:** Stats the daemon socket first; if the daemon is down, exits `0` immediately with no notice. Never auto-starts the daemon.
-2. **Layer-1 harness stdin guard:** Skips re-entry when `stop_hook_active: true` (`claude`/`codex`) or `continuationActive: true` (`agy`), and the `agy` events [listed above](#when-a-session-is-told).
-3. **Layer-2 per-agent watermark + `flock`:** Records `last_nudged_seq` atomically under `$XDG_RUNTIME_DIR/aira/board-hook-watermarks/` (fallback `$XDG_STATE_HOME` / `~/.local/state`) **before** printing the notice, so an unread message is announced at most once and never traps an agent in a stop-hook loop.
+2. **Harness stdin guard:** Skips re-entry when `stop_hook_active: true` (`claude`/`codex`) or `continuationActive: true` (`agy`), and the `agy` events [listed above](#when-a-session-is-told).
+3. **The daemon remembers what each session was told.** It is recorded only if the hook could be answered, survives a daemon restart, and keeps a session from being told the same thing at every turn end.
 4. **Always fails open (exit `0`):** Hook parse errors, timeouts (default `250ms`), or missing identity silently exit `0` (pass `--debug-stderr` when troubleshooting).

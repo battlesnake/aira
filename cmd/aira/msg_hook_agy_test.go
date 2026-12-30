@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"aira/internal/daemon"
-	"aira/internal/domain"
 )
 
 // agyPayload returns one hook payload recorded from Antigravity 1.6.4, with the
@@ -46,7 +45,7 @@ func agyPayload(t *testing.T, name string, replace map[string]any) string {
 func TestMsgHookCheckAgyEvents(t *testing.T) {
 	clearBoardEnv(t)
 	const (
-		notice   = "AIRA board: new unread items for this session: 1 (direct 1, subscribed 0, receipts 0). Read them with: aira msg poll --as me (run_command needs BypassSandbox: true)"
+		notice   = "2 unread (run_command needs BypassSandbox: true)"
 		atEnd    = `{"decision":"continue","reason":"` + notice + `"}`
 		atStart  = `{"injectSteps":[{"systemMessage":{"systemMessage":"` + notice + `"}}]}`
 		swarmEnd = "stop-swarm-worker"
@@ -80,26 +79,25 @@ func TestMsgHookCheckAgyEvents(t *testing.T) {
 		{"no reason", "stop-answer", end(""), "{}", "skipped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			polls, counted := 0, ""
+			checks, counted := 0, ""
 			deps := hookCheckDeps{
 				getenv:     func(string) string { return "" },
 				socketPath: func() (string, error) { return "/nonexistent/fake.sock", nil },
 				statSocket: func(string) error { return nil },
 				exchange: func(context.Context, string, daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					polls++
-					raw, _ := json.Marshal(domain.PollResult{Cursor: 7, Inbox: []domain.Message{{ID: "MSG-1", Seq: 7, From: "peer", To: "me"}}})
-					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+					checks++
+					return hookCheckReply("2 unread"), nil
 				},
 				count: func(harness, outcome string) { counted += harness + "/" + outcome },
 			}
 			var out, errBuf bytes.Buffer
-			argv := []string{"--harness", "agy", "--as", "me", "--timeout", "10s", "--watermark-dir", t.TempDir()}
+			argv := []string{"--harness", "agy", "--as", "me", "--timeout", "10s"}
 			code := runMsgHookCheckWithDeps(context.Background(), argv, nonTTYReader{strings.NewReader(agyPayload(t, tc.payload, tc.replace))}, &out, &errBuf, deps)
 			if code != 0 || errBuf.Len() != 0 || strings.TrimSpace(out.String()) != tc.want {
 				t.Fatalf("code=%d stderr=%q\n got %s\nwant %s", code, errBuf.String(), out.String(), tc.want)
 			}
-			if wantPolls := map[bool]int{true: 1}[tc.want != "{}"]; polls != wantPolls {
-				t.Errorf("%d polls, want %d: a poll registers the session", polls, wantPolls)
+			if wantChecks := map[bool]int{true: 1}[tc.want != "{}"]; checks != wantChecks {
+				t.Errorf("%d daemon calls, want %d: a call registers the session", checks, wantChecks)
 			}
 			want := ""
 			if tc.count != "" {
@@ -139,7 +137,7 @@ func TestMsgHookCheckCountsQuietAndFailedApart(t *testing.T) {
 			count: func(harness, outcome string) { counted += harness + "/" + outcome },
 		}
 		var out bytes.Buffer
-		argv := []string{"--harness", "claude", "--as", "me", "--timeout", "10s", "--watermark-dir", t.TempDir()}
+		argv := []string{"--harness", "claude", "--as", "me", "--timeout", "10s"}
 		if code := runMsgHookCheckWithDeps(context.Background(), argv, nonTTYReader{strings.NewReader(tc.stdin)}, &out, nil, deps); code != 0 || out.Len() != 0 {
 			t.Errorf("%s: code=%d out=%q", name, code, out.String())
 		}

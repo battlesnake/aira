@@ -2,20 +2,14 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"aira/internal/core"
@@ -24,9 +18,7 @@ import (
 )
 
 const (
-	hookCheckPollPageLimit    = 20
-	hookCheckMaxFollowUpPages = 5
-	hookCheckDefaultTimeout   = 250 * time.Millisecond
+	hookCheckDefaultTimeout = 250 * time.Millisecond
 	// An Antigravity payload carries the user's whole last prompt.
 	hookCheckMaxStdinBytes = 1024 * 1024
 )
@@ -59,32 +51,15 @@ type hookCheckStdin struct {
 	WorkspacePaths []string `json:"workspacePaths"`
 }
 
-type hookWatermarkRecord struct {
-	Agent         string `json:"agent"`
-	LastNudgedSeq int64  `json:"last_nudged_seq"`
-	NudgedAt      string `json:"nudged_at"`
-	// Projects are the ones this hook has checked from. See newProjects below.
-	Projects []string `json:"projects,omitempty"`
-}
-
 type hookCheckDeps struct {
 	getenv     func(string) string
 	socketPath func() (string, error)
 	statSocket func(string) error
 	exchange   func(ctx context.Context, socket string, req daemon.RequestFrame) (daemon.ResponseFrame, error)
 	discoverWT func(ctx context.Context, dir string) string
-	now        func() time.Time
 	stdinIsTTY func(io.Reader) bool
 	count      func(harness, outcome string)
 }
-
-type hookCheckCounts struct {
-	direct, subscribed, receipts int
-	maxSeq                       int64
-	atLeast                      bool // more pages exist
-}
-
-func (c hookCheckCounts) total() int { return c.direct + c.subscribed + c.receipts }
 
 func defaultHookCheckDeps() hookCheckDeps {
 	return hookCheckDeps{
@@ -102,7 +77,6 @@ func defaultHookCheckDeps() hookCheckDeps {
 		},
 		exchange:   daemon.Exchange,
 		discoverWT: discoverBoardWorktreeID,
-		now:        time.Now,
 		stdinIsTTY: readerIsTerminal,
 		count:      countHookCheck,
 	}
@@ -129,9 +103,6 @@ func runMsgHookCheck(ctx context.Context, argv []string, stdin io.Reader, stdout
 func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader, stdout, stderr io.Writer, deps hookCheckDeps) int {
 	if deps.getenv == nil {
 		deps.getenv = os.Getenv
-	}
-	if deps.now == nil {
-		deps.now = time.Now
 	}
 	if deps.stdinIsTTY == nil {
 		deps.stdinIsTTY = readerIsTerminal
@@ -207,7 +178,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		}
 	}
 
-	// Layer-1 harness stdin guards (loop prevention).
+	// Harness stdin guards (loop prevention).
 	switch opts.harness {
 	case "claude", "codex":
 		if payload.StopHookActive {
@@ -270,153 +241,29 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("identity unresolved: %v", err)
 	}
 
-	// Layer-2 watermark file, guarded by a non-blocking per-agent flock so
-	// concurrent hook-check invocations never race or emit duplicate nudges.
-	wmDir := opts.watermarkDir
-	if wmDir == "" {
-		wmDir = defaultHookWatermarkDir(deps.getenv)
-	}
-	if wmDir == "" {
-		return failOpen("watermark dir unavailable")
-	}
-	wmPath := hookWatermarkPath(wmDir, agent)
-	unlock, lockErr := tryLockHookWatermark(wmPath)
-	if lockErr != nil {
-		return failOpen("watermark lock busy/unavailable: %v", lockErr)
-	}
-	defer unlock()
-
-	wm, _ := readHookWatermark(wmPath)
-
-	// The first check from a project makes its recent broadcasts deliverable, and
-	// they can lie below the watermark. Count those too, or poll would return
-	// messages this session was never told about.
-	workspaces := boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...)
-	var newProjects []string
-	for _, project := range workspaces {
-		if !slices.Contains(wm.Projects, project) && !slices.Contains(newProjects, project) {
-			newProjects = append(newProjects, project)
-		}
-	}
-	checkedProjects := slices.Concat(wm.Projects, newProjects)
-	saveWatermark := func(seq int64) error {
-		wm.LastNudgedSeq = seq
-		return writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
-			Agent:         agent,
-			LastNudgedSeq: seq,
-			NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
-			Projects:      checkedProjects,
-		})
-	}
-	pollOnce := func(since *int64, limit int) (domain.PollResult, string, error) {
-		req, reqErr := core.BuildMsgPollRequest(domain.PollInput{
-			Agent: agent,
-			Since: since,
-			Peek:  true,
-			Limit: limit,
-
-			Workspaces: workspaces,
-		})
-		if reqErr != nil {
-			return domain.PollResult{}, domain.BoardErrorCode(reqErr), reqErr
-		}
-		frame, exErr := deps.exchange(hookCtx, sockPath, daemon.RequestFrame{
-			Proto:   daemon.ProtocolVersion,
-			Scope:   daemon.WorktreeScope{},
-			Request: req,
-		})
-		if exErr != nil {
-			return domain.PollResult{}, "", exErr
-		}
-		resp := frame.CoreResponse()
-		if !resp.OK {
-			return domain.PollResult{}, resp.Code, errors.New(resp.Error)
-		}
-		res, decErr := decodePollResult(resp)
-		if decErr != nil {
-			return domain.PollResult{}, "", decErr
-		}
-		return res, "", nil
-	}
-
-	resetWatermark := func() { _ = saveWatermark(0) }
-
-	// Step 1: msg-poll(since: "auto", peek: true, limit: 20).
-	res, code, err := pollOnce(nil, hookCheckPollPageLimit)
+	req, err := core.BuildMsgHookCheckRequest(domain.HookCheckInput{
+		Agent:      agent,
+		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...),
+	})
 	if err != nil {
-		if code == domain.CodeMsgCursorAhead {
-			resetWatermark()
-		}
-		return failOpen("poll error (%s): %v", code, err)
+		return failOpen("build request: %v", err)
 	}
-
-	// Detect stale watermark after DB reset (watermark > board head seq).
-	headSeq := res.NextSeq
-	if headSeq == 0 && !res.HasMore {
-		headSeq = res.Cursor
+	frame, err := deps.exchange(hookCtx, sockPath, daemon.RequestFrame{Proto: daemon.ProtocolVersion, Request: req})
+	if err != nil {
+		return failOpen("daemon: %v", err)
 	}
-	if wm.LastNudgedSeq > 0 && (res.NextSeq > 0 || !res.HasMore) && wm.LastNudgedSeq > headSeq {
-		resetWatermark()
+	resp := frame.CoreResponse()
+	if !resp.OK {
+		return failOpen("daemon: %s", resp.Error)
 	}
-
-	if len(res.Inbox) == 0 && len(res.Receipts) == 0 && !res.HasMore {
-		if len(newProjects) > 0 {
-			_ = saveWatermark(wm.LastNudgedSeq)
-		}
+	result, err := decodeResponseData[domain.HookCheckResult](resp)
+	if err != nil {
+		return failOpen("daemon reply: %v", err)
+	}
+	if result.Notice == "" {
 		return silent(hookOutcomeNothingNew, "")
 	}
-
-	counts := countHookItemsAbove(res, wm.LastNudgedSeq, newProjects)
-	advanceCursor := res.Cursor
-
-	// Bounded follow-up pagination when earlier pages only carried already-nudged
-	// items or non-inbox events (e.g. >=20 deferred items or close/redact updates).
-	if counts.total() == 0 && (res.HasMore || len(res.Inbox)+len(res.Receipts) >= hookCheckPollPageLimit) {
-		nextSince := advanceCursor
-		if len(newProjects) == 0 && wm.LastNudgedSeq > nextSince && (headSeq == 0 || wm.LastNudgedSeq <= headSeq) {
-			nextSince = wm.LastNudgedSeq
-		}
-		for page := 0; page < hookCheckMaxFollowUpPages; page++ {
-			sinceArg := nextSince
-			res2, code2, err2 := pollOnce(&sinceArg, hookCheckPollPageLimit)
-			if err2 != nil {
-				if code2 == domain.CodeMsgCursorAhead {
-					resetWatermark()
-				} else if advanceCursor > wm.LastNudgedSeq {
-					// Preserve forward scan progress made by earlier completed pages.
-					_ = saveWatermark(advanceCursor)
-				}
-				return failOpen("follow-up poll error (%s): %v", code2, err2)
-			}
-			if res2.NextSeq > 0 && wm.LastNudgedSeq > res2.NextSeq {
-				resetWatermark()
-			}
-			counts = countHookItemsAbove(res2, wm.LastNudgedSeq, newProjects)
-			if res2.Cursor > advanceCursor {
-				advanceCursor = res2.Cursor
-			}
-			if counts.total() > 0 || !res2.HasMore || res2.Cursor <= nextSince {
-				break
-			}
-			nextSince = res2.Cursor
-		}
-	}
-
-	if counts.total() == 0 {
-		// Persist scan progress past non-inbox/already-nudged lifecycle events
-		// so >100 close/redact events never starve future invocations.
-		if advanceCursor > wm.LastNudgedSeq || len(newProjects) > 0 {
-			_ = saveWatermark(max(advanceCursor, wm.LastNudgedSeq))
-		}
-		return silent(hookOutcomeNothingNew, "")
-	}
-
-	// Atomically write last_nudged_seq BEFORE printing nudge!
-	if err := saveWatermark(max(counts.maxSeq, advanceCursor, wm.LastNudgedSeq)); err != nil {
-		return failOpen("write watermark: %v", err)
-	}
-
-	notice := formatHookCheckNotice(agent, counts)
+	notice := result.Notice
 	if opts.harness == "agy" {
 		notice += agySandboxHint
 	}
@@ -500,33 +347,12 @@ func readBoundedWithContext(ctx context.Context, r io.Reader, limit int64) ([]by
 	}
 }
 
-func tryLockHookWatermark(wmPath string) (func(), error) {
-	dir := filepath.Dir(wmPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	lockPath := wmPath + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return func() {
-		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-		_ = f.Close()
-	}, nil
-}
-
 type hookCheckOpts struct {
-	harness      string
-	as           string
-	cwd          string
-	timeout      time.Duration
-	watermarkDir string
-	debugStderr  bool
+	harness     string
+	as          string
+	cwd         string
+	timeout     time.Duration
+	debugStderr bool
 }
 
 func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
@@ -582,12 +408,6 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 				return opts, fmt.Errorf("invalid --timeout %q", v)
 			}
 			opts.timeout = d
-		case "--watermark-dir":
-			v, err := nextVal()
-			if err != nil {
-				return opts, err
-			}
-			opts.watermarkDir = strings.TrimSpace(v)
 		case "--debug-stderr":
 			if hasInline {
 				b, bErr := strconv.ParseBool(strings.TrimSpace(inline))
@@ -603,120 +423,6 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 		}
 	}
 	return opts, nil
-}
-
-func defaultHookWatermarkDir(getenv func(string) string) string {
-	if runtimeDir := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
-		return filepath.Join(runtimeDir, "aira", "board-hook-watermarks")
-	}
-	if stateHome := strings.TrimSpace(getenv("XDG_STATE_HOME")); stateHome != "" {
-		return filepath.Join(stateHome, "aira", "board-hook-watermarks")
-	}
-	if home := strings.TrimSpace(getenv("HOME")); home != "" {
-		return filepath.Join(home, ".local", "state", "aira", "board-hook-watermarks")
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".local", "state", "aira", "board-hook-watermarks")
-	}
-	return ""
-}
-
-func hookWatermarkPath(dir, agent string) string {
-	sum := sha256.Sum256([]byte(agent))
-	return filepath.Join(dir, hex.EncodeToString(sum[:])+".json")
-}
-
-func readHookWatermark(path string) (hookWatermarkRecord, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return hookWatermarkRecord{}, err
-	}
-	var rec hookWatermarkRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return hookWatermarkRecord{}, err
-	}
-	return rec, nil
-}
-
-func writeHookWatermarkAtomic(path string, rec hookWatermarkRecord) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	tmp, err := os.CreateTemp(dir, ".wm-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-// countHookItemsAbove counts what this session has not been told about yet:
-// everything above the watermark, and any broadcast to one of newProjects.
-//
-// covers: AIRA-425
-func countHookItemsAbove(res domain.PollResult, watermark int64, newProjects []string) hookCheckCounts {
-	counts := hookCheckCounts{atLeast: res.HasMore}
-	for _, m := range res.Inbox {
-		if m.Seq <= watermark && (m.To != "" || !slices.Contains(newProjects, m.Project)) {
-			continue
-		}
-		if m.To != "" {
-			counts.direct++
-		} else {
-			counts.subscribed++
-		}
-		counts.maxSeq = max(counts.maxSeq, m.Seq)
-	}
-	for _, r := range res.Receipts {
-		if r.Seq <= watermark {
-			continue
-		}
-		counts.receipts++
-		counts.maxSeq = max(counts.maxSeq, r.Seq)
-	}
-	return counts
-}
-
-// formatHookCheckNotice builds the one notice every harness gets (Antigravity's
-// is followed by the fixed agySandboxHint). A harness
-// delivers it with its own authority, so it holds counts and the reader's own
-// identity only, never a byte that another session chose.
-//
-// covers: AIRA-411
-func formatHookCheckNotice(agent string, counts hookCheckCounts) string {
-	atLeast := ""
-	if counts.atLeast {
-		atLeast = "at least "
-	}
-	return fmt.Sprintf("AIRA board: new unread items for this session: %s%d (direct %d, subscribed %d, receipts %d). Read them with: aira msg poll --as %s",
-		atLeast, counts.total(), counts.direct, counts.subscribed, counts.receipts, agent)
 }
 
 func writeHookCheckEmpty(harness string, stdout io.Writer) {

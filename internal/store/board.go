@@ -1169,142 +1169,26 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		reader := domain.NewBoardReader(subSM, adhoc, projects)
 		own := domain.NewBoardReader(subSM, nil, projects)
 
-		// Unified single indexed range scan over board_events joining board_messages
-		// and current board_receipts (r.seq = e.seq filters out superseded receipt
-		// transitions without emitting duplicates or future seq numbers).
-		rows, err := conn.QueryContext(ctx, `
-			SELECT
-				e.seq, e.event_kind, e.msg_id, e.by_agent, e.target_agent,
-				m.seq, m.created_at, m.from_agent, m.to_agent, m.project, m.channel, m.ticket,
-				m.kind, m.refs_json, m.body, m.state, m.expires_at, m.closed_at, m.closed_by,
-				r.state, r.reason, r.seq, r.updated_at
-			FROM board_events e
-			LEFT JOIN board_messages m
-				ON e.event_kind IN ('msg_posted', 'msg_closed', 'msg_redacted') AND m.id = e.msg_id
-			LEFT JOIN board_receipts r
-				ON e.event_kind = 'receipt' AND r.msg_id = e.msg_id AND r.by_agent = e.by_agent AND r.seq = e.seq
-			WHERE e.seq > ?
-			ORDER BY e.seq ASC`, since)
+		scan := boardScan{
+			since: since, limit: limit, now: now, message: reader.Receives,
+			receipt: func(_ int64, _, target string) bool {
+				return domain.MatchReceiptWithFilters(effFilters, target, agent)
+			},
+		}
+		if receiptsFor != "" {
+			scan.message = nil
+			scan.receipt = func(_ int64, msgID, target string) bool {
+				return msgID == receiptsFor && domain.MatchReceiptWithFilters(effFilters, target, agent)
+			}
+		}
+		page, err := scanBoard(ctx, conn, scan)
 		if err != nil {
 			return err
 		}
-
-		inbox := make([]domain.Message, 0)
-		receipts := make([]domain.Receipt, 0)
-		seenInboxIdx := make(map[string]int)
-		matchedCount := 0
-		hasMore := false
-		lastProcessedSeq := since
-
-		for rows.Next() {
-			var (
-				evSeq                                        int64
-				evKindStr, evMsgID, evByAgent, evTargetAgent string
-
-				mSeq                                                                                                  sql.NullInt64
-				mCreatedAt, mFrom, mTo, mProject, mChannel, mTicket, mKind, mRefs, mBody, mState, mExp, mClosed, mCBy sql.NullString
-				rState, rReason, rUpdatedAt                                                                           sql.NullString
-				rSeq                                                                                                  sql.NullInt64
-			)
-			if scanErr := rows.Scan(
-				&evSeq, &evKindStr, &evMsgID, &evByAgent, &evTargetAgent,
-				&mSeq, &mCreatedAt, &mFrom, &mTo, &mProject, &mChannel, &mTicket,
-				&mKind, &mRefs, &mBody, &mState, &mExp, &mClosed, &mCBy,
-				&rState, &rReason, &rSeq, &rUpdatedAt,
-			); scanErr != nil {
-				_ = rows.Close()
-				return scanErr
-			}
-
-			evKind := domain.BoardEventKind(evKindStr)
-			switch evKind {
-			case domain.BoardEventMsgPosted, domain.BoardEventMsgClosed, domain.BoardEventMsgRedacted:
-				if receiptsFor != "" || !mSeq.Valid {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				row, msgSM, rErr := restoreMessageFromColumns(
-					evMsgID, mSeq.Int64, mCreatedAt.String, mFrom.String, mTo.String,
-					mProject.String, mChannel.String, mTicket.String, mKind.String,
-					mRefs.String, mBody.String, mState.String, mExp.String, mClosed.String, mCBy.String,
-				)
-				if rErr != nil {
-					_ = rows.Close()
-					return rErr
-				}
-				msg := row.toDomainMessage(&msgSM, now)
-				if !reader.Receives(msg) {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if idx, dup := seenInboxIdx[msg.ID]; dup {
-					inbox[idx] = msg
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if matchedCount >= limit {
-					hasMore = true
-					break
-				}
-				seenInboxIdx[msg.ID] = len(inbox)
-				inbox = append(inbox, msg)
-				matchedCount++
-				lastProcessedSeq = evSeq
-
-			case domain.BoardEventReceipt:
-				if !rSeq.Valid {
-					// Superseded receipt event; newer state appears at r.seq.
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if receiptsFor != "" && evMsgID != receiptsFor {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if !domain.MatchReceiptWithFilters(effFilters, evTargetAgent, agent) {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if matchedCount >= limit {
-					hasMore = true
-					break
-				}
-				updatedAt, tErr := parseOptionalBoardTime(rUpdatedAt.String)
-				if tErr != nil {
-					_ = rows.Close()
-					return tErr
-				}
-				var ts time.Time
-				if updatedAt != nil {
-					ts = *updatedAt
-				}
-				rsm, rErr := domain.RestoreReceiptSM(evMsgID, evByAgent, domain.ReceiptState(rState.String), rReason.String, rSeq.Int64, ts)
-				if rErr != nil {
-					_ = rows.Close()
-					return rErr
-				}
-				receipts = append(receipts, rsm.Receipt())
-				matchedCount++
-				lastProcessedSeq = evSeq
-
-			default:
-				lastProcessedSeq = evSeq
-			}
-			if hasMore {
-				break
-			}
-		}
-		if rowErr := rows.Err(); rowErr != nil {
-			_ = rows.Close()
-			return rowErr
-		}
-		if closeErr := rows.Close(); closeErr != nil {
-			return closeErr
-		}
-
+		inbox, receipts, hasMore := page.inbox, page.receipts, page.more
 		scanEndSeq := logSM.NextSeq()
 		if hasMore {
-			scanEndSeq = lastProcessedSeq
+			scanEndSeq = page.end
 		}
 
 		// Attach read-only ReceiptSummary projection and preview truncation to inbox messages.

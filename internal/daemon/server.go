@@ -1148,6 +1148,12 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 			wrote = s.reply(conn, responseFrame(response))
 			return
 		}
+		if verb == core.VerbMsgHookCheck {
+			response, notice := s.boardHookCheck(ctx, request.Request.Args)
+			wrote = s.reply(conn, responseFrame(response))
+			s.noticeReplied(notice, wrote)
+			return
+		}
 		wrote = s.reply(conn, responseFrame(s.handleBoardRequest(ctx, verb, request.Request.Args)))
 		return
 	}

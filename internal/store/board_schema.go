@@ -107,13 +107,15 @@ const boardContactsDDL = `CREATE TABLE IF NOT EXISTS board_contacts (
             PRIMARY KEY (agent, project)
         )`
 
-// boardCursorsDDL holds what one agent has read.
+// boardCursorsDDL holds what one agent has read and what it was told.
 //
 // covers: AIRA-435
 const boardCursorsDDL = `CREATE TABLE IF NOT EXISTS board_cursors (
-            agent      TEXT PRIMARY KEY,
-            read_seq   INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL
+            agent        TEXT PRIMARY KEY,
+            read_seq     INTEGER NOT NULL DEFAULT 0,
+            notified_seq INTEGER NOT NULL DEFAULT 0,
+            notified_at  TEXT NOT NULL DEFAULT '',
+            updated_at   TEXT NOT NULL
         )`
 
 // boardDeliveriesDDL records, once per message and recipient, when a command

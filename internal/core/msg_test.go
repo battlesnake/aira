@@ -23,6 +23,7 @@ func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
 		VerbMsgRedact,
 		VerbMsgTicketSummary,
 		VerbMsgAgents,
+		VerbMsgHookCheck,
 	}
 	for _, verb := range verbs {
 		if !IsMsgDaemonVerb(verb) {

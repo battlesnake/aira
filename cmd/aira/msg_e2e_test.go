@@ -530,7 +530,7 @@ func TestBoardE2E_ShowTicketBadgeAndMessagesFlag(t *testing.T) {
 }
 
 // Scenario 7: `aira msg hook-check` end-to-end against real daemon (Claude,
-// Agy, Codex, OpenCode output formats, Layer-1 & Layer-2 non-looping watermark,
+// Agy, Codex, OpenCode output formats, no loop,
 // no message marked read, and daemon-down fail-open exit 0).
 func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 	setupRealBoardDaemon(t)
@@ -539,10 +539,10 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 		t.Fatalf("post exit=%d resp=%+v", exit, resp)
 	}
 
-	runHook := func(harness, wmDir, stdinJSON string) (string, int) {
+	runHook := func(harness, agent, stdinJSON string) (string, int) {
 		t.Helper()
 		var out, errBuf bytes.Buffer
-		argv := []string{"msg", "hook-check", "--harness", harness, "--as", "agent-h", "--watermark-dir", wmDir}
+		argv := []string{"msg", "hook-check", "--harness", harness, "--as", agent}
 		exit := runWithInput(argv, &out, &errBuf, nonTTYReader{strings.NewReader(stdinJSON)})
 		if errBuf.Len() != 0 {
 			t.Fatalf("hook-check(%s) wrote unexpected stderr: %q", harness, errBuf.String())
@@ -550,16 +550,18 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 		return out.String(), exit
 	}
 
-	// Verify all 4 harness output contracts using isolated watermark dirs.
+	// One agent per harness, each with one direct message.
+	for _, agent := range []string{"claude", "agy", "codex", "opencode"} {
+		postTo(t, "agent-a", agent, "for you")
+	}
 	t.Run("claude", func(t *testing.T) {
-		wm := t.TempDir()
 		// Layer-1 skip when stop_hook_active=true.
-		out, exit := runHook("claude", wm, `{"stop_hook_active":true}`)
+		out, exit := runHook("claude", "claude", `{"stop_hook_active":true}`)
 		if exit != 0 || out != "" {
 			t.Fatalf("claude Layer-1 skip: exit=%d out=%q", exit, out)
 		}
 		// First check emits block decision.
-		out, exit = runHook("claude", wm, `{"stop_hook_active":false}`)
+		out, exit = runHook("claude", "claude", `{"stop_hook_active":false}`)
 		if exit != 0 {
 			t.Fatalf("claude exit=%d", exit)
 		}
@@ -567,26 +569,25 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["decision"] != "block" || !strings.Contains(payload["reason"], ": 1 (direct 1,") {
 			t.Fatalf("claude output = %q", out)
 		}
-		// Layer-2 watermark prevents loop on second check.
-		out2, exit2 := runHook("claude", wm, `{"stop_hook_active":false}`)
+		// The session was told, so the second check says nothing.
+		out2, exit2 := runHook("claude", "claude", `{"stop_hook_active":false}`)
 		if exit2 != 0 || out2 != "" {
-			t.Fatalf("claude Layer-2 repeat should be silent, got exit=%d out=%q", exit2, out2)
+			t.Fatalf("claude repeat should be silent, got exit=%d out=%q", exit2, out2)
 		}
 	})
 
 	t.Run("agy", func(t *testing.T) {
-		wm := t.TempDir()
 		// Layer-1 skip on a cancelled turn or continuationActive=true -> empty protojson `{}`.
-		out, exit := runHook("agy", wm, `{"terminationReason":"USER_CANCELED","continuationActive":false}`)
+		out, exit := runHook("agy", "agy", `{"terminationReason":"USER_CANCELED","continuationActive":false}`)
 		if exit != 0 || strings.TrimSpace(out) != "{}" {
 			t.Fatalf("agy Layer-1 skip: exit=%d out=%q", exit, out)
 		}
-		out, exit = runHook("agy", wm, `{"terminationReason":"NO_TOOL_CALL","continuationActive":true}`)
+		out, exit = runHook("agy", "agy", `{"terminationReason":"NO_TOOL_CALL","continuationActive":true}`)
 		if exit != 0 || strings.TrimSpace(out) != "{}" {
 			t.Fatalf("agy continuation skip: exit=%d out=%q", exit, out)
 		}
 		// First check emits continue decision.
-		out, exit = runHook("agy", wm, `{"terminationReason":"NO_TOOL_CALL","continuationActive":false}`)
+		out, exit = runHook("agy", "agy", `{"terminationReason":"NO_TOOL_CALL","continuationActive":false}`)
 		if exit != 0 {
 			t.Fatalf("agy exit=%d", exit)
 		}
@@ -594,16 +595,15 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &payload); err != nil || payload["decision"] != "continue" || !strings.Contains(payload["reason"], ": 1 (direct 1,") {
 			t.Fatalf("agy output = %q", out)
 		}
-		// Layer-2 repeat emits `{}`.
-		out2, exit2 := runHook("agy", wm, `{"terminationReason":"NO_TOOL_CALL","continuationActive":false}`)
+		// A repeat emits `{}`.
+		out2, exit2 := runHook("agy", "agy", `{"terminationReason":"NO_TOOL_CALL","continuationActive":false}`)
 		if exit2 != 0 || strings.TrimSpace(out2) != "{}" {
-			t.Fatalf("agy Layer-2 repeat: exit=%d out=%q", exit2, out2)
+			t.Fatalf("agy repeat: exit=%d out=%q", exit2, out2)
 		}
 	})
 
 	t.Run("codex", func(t *testing.T) {
-		wm := t.TempDir()
-		out, exit := runHook("codex", wm, `{"stop_hook_active":false}`)
+		out, exit := runHook("codex", "codex", `{"stop_hook_active":false}`)
 		if exit != 0 {
 			t.Fatalf("codex exit=%d", exit)
 		}
@@ -614,8 +614,7 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 	})
 
 	t.Run("opencode", func(t *testing.T) {
-		wm := t.TempDir()
-		out, exit := runHook("opencode", wm, `{}`)
+		out, exit := runHook("opencode", "opencode", `{}`)
 		if exit != 0 {
 			t.Fatalf("opencode exit=%d", exit)
 		}
@@ -636,7 +635,7 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 
 	// Daemon-down fail-open: point XDG_RUNTIME_DIR to an empty dir without socket.
 	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
-	downOut, downExit := runHook("claude", t.TempDir(), `{}`)
+	downOut, downExit := runHook("claude", "agent-h", `{}`)
 	if downExit != 0 || downOut != "" {
 		t.Fatalf("daemon-down hook-check: exit=%d out=%q, want exit=0 empty", downExit, downOut)
 	}
@@ -747,7 +746,6 @@ func int64Str(v int64) string {
 
 // Round-2 E2E regressions against real daemon + real SQLite:
 //   - P2-15: ReceiptSM guard precedence (closed/not-recipient wins over nack empty reason).
-//   - P2-11: Stale hook watermark > head seq on fresh DB resets and nudges immediately.
 //   - P2-16: Read-only MCP aira_msg (poll + peek:true + wait_ms) runs asynchronously and
 //     never blocks pipelined JSON-RPC ping.
 func TestBoardE2E_Round2Regressions(t *testing.T) {
@@ -777,52 +775,6 @@ func TestBoardE2E_Round2Regressions(t *testing.T) {
 		rClosedLong, exit := runMsgCLIJSON(t, "nack", msgID, "--as", "agent-b", "--reason", strings.Repeat("x", domain.MaxMsgReasonBytes+1))
 		if exit != 1 || rClosedLong.Code != domain.CodeMsgClosed {
 			t.Fatalf("closed nack 513B reason exit=%d resp=%+v, want exit=1 E_MSG_CLOSED", exit, rClosedLong)
-		}
-	})
-
-	t.Run("P2-6 hook-check advances watermark past >100 closed msgs against real SQLite", func(t *testing.T) {
-		setupRealBoardDaemon(t)
-		wmDir := t.TempDir()
-		// Post 105 direct messages and close all 105 so >100 lifecycle events sit after seq 105.
-		for i := 1; i <= 105; i++ {
-			p, exit := runMsgCLIJSON(t, "post", "old "+int64Str(int64(i)), "--as", "agent-a", "--to", "agent-many")
-			if exit != 0 || !p.OK {
-				t.Fatalf("post %d exit=%d resp=%+v", i, exit, p)
-			}
-		}
-		// Seed watermark at 105 (simulating user already nudged on initial posts, before closes).
-		wmPath := hookWatermarkPath(wmDir, "agent-many")
-		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: "agent-many", LastNudgedSeq: 105}); err != nil {
-			t.Fatal(err)
-		}
-		for i := 1; i <= 105; i++ {
-			id := "MSG-" + int64Str(int64(i))
-			if c, exit := runMsgCLIJSON(t, "close", id, "--as", "agent-a"); exit != 0 || !c.OK {
-				t.Fatalf("close %s exit=%d resp=%+v", id, exit, c)
-			}
-		}
-		// Post 1 fresh message after the 105 closes (MSG-106).
-		fresh, exit := runMsgCLIJSON(t, "post", "brand new after 105 closes", "--as", "agent-a", "--to", "agent-many")
-		if exit != 0 || !fresh.OK {
-			t.Fatalf("fresh post exit=%d resp=%+v", exit, fresh)
-		}
-		freshID := decodeRespData[domain.PostResult](t, fresh).Message.ID
-
-		// Run up to 4 hook-check invocations; watermark progress must persist across empty runs and reach freshID!
-		nudged := false
-		for attempt := 0; attempt < 4; attempt++ {
-			var out, errBuf bytes.Buffer
-			exit := runWithInput([]string{"msg", "hook-check", "--harness", "claude", "--as", "agent-many", "--timeout", "2s", "--watermark-dir", wmDir}, &out, &errBuf, nonTTYReader{strings.NewReader(`{}`)})
-			if exit != 0 {
-				t.Fatalf("attempt %d exit=%d err=%q", attempt, exit, errBuf.String())
-			}
-			if strings.Contains(out.String(), ": 1 (direct 1,") {
-				nudged = true
-				break
-			}
-		}
-		if !nudged {
-			t.Fatalf("hook-check starved behind >100 closed events and never nudged %s", freshID)
 		}
 	})
 
@@ -889,25 +841,6 @@ func TestBoardE2E_Round2Regressions(t *testing.T) {
 		}
 		if !strings.Contains(outBuf.String(), "wake scoped mcp") {
 			t.Fatalf("scoped MCP poll missed wake message: %q", outBuf.String())
-		}
-	})
-
-	t.Run("P2-11 stale watermark resets automatically against real fresh DB", func(t *testing.T) {
-		setupRealBoardDaemon(t)
-		wmDir := t.TempDir()
-		wmPath := hookWatermarkPath(wmDir, "agent-fresh")
-		// Simulate stale watermark from a previous DB that had reached seq 500.
-		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: "agent-fresh", LastNudgedSeq: 500}); err != nil {
-			t.Fatal(err)
-		}
-		// Fresh DB only has 1 message at seq 1 (<20 items!).
-		if p, exit := runMsgCLIJSON(t, "post", "hello fresh db", "--as", "agent-a", "--to", "agent-fresh"); exit != 0 || !p.OK {
-			t.Fatalf("post exit=%d resp=%+v", exit, p)
-		}
-		var out, errBuf bytes.Buffer
-		exit := runWithInput([]string{"msg", "hook-check", "--harness", "claude", "--as", "agent-fresh", "--watermark-dir", wmDir}, &out, &errBuf, nonTTYReader{strings.NewReader(`{}`)})
-		if exit != 0 || !strings.Contains(out.String(), ": 1 (direct 1,") {
-			t.Fatalf("stale watermark hook-check exit=%d out=%q err=%q, want nudge for MSG-1", exit, out.String(), errBuf.String())
 		}
 	})
 

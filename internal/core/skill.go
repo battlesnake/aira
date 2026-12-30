@@ -458,7 +458,7 @@ func renderMarkdownBody(title string, actions []SkillAction, contract ResponseCo
 	out.WriteString("**Copy-pasteable wakeup, hook, and cron recipes:**\n\n")
 	out.WriteString("- Zero-token background wait (wakes in <1 ms on matching inbox/receipt events; exits `0` on arrival, `3` `U_MSG_WAIT_TIMEOUT` on quiet timeout, reconnects across daemon restarts):\n  `aira msg wait --as <me> --timeout 10m`\n")
 	out.WriteString("- Hand work to whoever is in another project (add `--to <peer>` for one session):\n  `aira msg post \"Parser fix ready for integration tests\" --as <me> --project <their-project> --kind handoff --ref PR-99`\n")
-	out.WriteString("- Post-turn harness hook (loop-safe 2-layer guard, stats daemon socket first, never spawns daemon, fails open exit `0`):\n  `aira msg hook-check --harness claude` (also `agy`, `codex`, `opencode`, `plain`)\n")
+	out.WriteString("- Post-turn harness hook (loop-safe, stats daemon socket first, never spawns daemon, fails open exit `0`):\n  `aira msg hook-check --harness claude` (also `agy`, `codex`, `opencode`, `plain`)\n")
 	out.WriteString("- Cron or shell hook poll (prints 0 bytes when empty):\n  `aira msg poll --as <me> --quiet-empty`\n")
 	out.WriteString("\n## Actions\n\n")
 	for _, action := range actions {
