@@ -4605,12 +4605,12 @@ def test_collect_cuts_on_markers_and_registers_chunk_ids_with_shared_needs(pytes
 
 @pytest.mark.parametrize("marker, need_reader, value", [
     ("aira_cpu(2)", "_cpu_need_for", 2),
-    ("aira_time(5)", "_time_for", 5),
+    ("aira_time(5)", "_time_for", 10),   # summed over the pair (AIRA-432)
 ])
 def test_collect_cuts_where_only_the_cpu_or_time_mark_changes(pytester, monkeypatch, marker, need_reader, value):
     """S1 at collect(): two pairs in one module that differ ONLY in aira_cpu (or only in
-    aira_time) are two chunks, and the second chunk carries its members' mark. A chunk
-    is sized by its head, so a merged chunk would run a 2-core member under a 1-core
+    aira_time) are two chunks, and the second chunk carries its members' mark (cpu) or
+    their sum (time). A chunk's reservation is its head's, so a merged chunk would run a 2-core member under a 1-core
     reservation. Mutant: cpu (or time) replaced by a constant in collect()'s cut key."""
     monkeypatch.setenv(_BATCH, "10")
     items = pytester.getitems("""
@@ -4632,6 +4632,43 @@ def test_collect_cuts_where_only_the_cpu_or_time_mark_changes(pytester, monkeypa
     first, second = list(sup.queue)
     assert getattr(sup, need_reader)(first) == 1
     assert getattr(sup, need_reader)(second) == value
+
+
+def _cases(name, count, mark=None):
+    """One parametrised test of `count` cases; its cases are neighbours, so they batch."""
+    return (["@pytest.mark.%s" % mark] if mark else []) + [
+        "@pytest.mark.parametrize('n', range(%d))" % count, "def %s(n): pass" % name, ""]
+
+
+@pytest.mark.parametrize("cap, source, expected", [
+    # 36 cases marked 20, cut 20 + 16: worth 400 and 320, so both start before a 300.
+    (20, _cases("test_lone", 1, "aira_time(300)") + _cases("test_many", 36, "aira_time(20)"),
+     [("test_many", 20, 400), ("test_many", 16, 320), ("test_lone", 1, 300)]),
+    # a 20-case batch marked 26 starts before one test marked 60.
+    (20, _cases("test_lone", 1, "aira_time(60)") + _cases("test_many", 20, "aira_time(26)"),
+     [("test_many", 20, 520), ("test_lone", 1, 60)]),
+    # 23 unmarked cases declare no time: the batch keeps the default cost and its place
+    # in the queue, so it does not pass the fail-fast test collected before it.
+    (23, _cases("test_ff", 1, "aira_failfast") + _cases("test_many", 23),
+     [("test_ff", 1, 1), ("test_many", 23, 1)]),
+    # fail-fast tests and single-member chunks keep their own cost.
+    (20, _cases("test_ff", 2, "aira_failfast") + _cases("test_one", 1, "aira_time(7)"),
+     [("test_one", 1, 7), ("test_ff", 1, 1), ("test_ff", 1, 1)]),
+])
+def test_a_batch_is_picked_by_the_sum_of_its_members_declared_time_costs(pytester, monkeypatch, cap, source, expected):
+    """AIRA-432: a batch holds one worker for all its members, so it ranks by the sum of
+    the costs they declare. Mutants: the chunk takes its head's cost (it then starts after
+    the longer single); the default cost added up too (the batch passes the fail-fast test)."""
+    monkeypatch.setenv(_BATCH, str(cap))
+    monkeypatch.delenv("AIRA_AITEST_WORKER_MAX_TESTS", raising=False)
+    sup = Supervisor()
+    sup.collect(pytester.getitems("\n".join(["import pytest", ""] + source)))
+    picked = []
+    while sup.queue:
+        entry = sup._largest_fitting(1 << 40, 64, pop=True)
+        members = sup._members(entry)
+        picked.append((members[0].split("::")[1].split("[")[0], len(members), sup._time_for(entry)))
+    assert picked == expected
 
 
 def _idle_worker(sup):
@@ -4800,6 +4837,19 @@ def test_a_recycle_mid_chunk_requeues_the_rest_as_one_chunk_reusing_its_id(pytes
     _send(sup, again, "%s passed __recycle_next__" % c)
     assert list(sup.queue) == [d]
     assert sup.attempts == {a: 1, b: 1, c: 1}
+
+
+def test_the_requeued_rest_of_a_recycled_batch_ranks_by_what_is_left(pytester, monkeypatch):
+    """AIRA-432. Four tests marked 5, recycled after the second: the rest costs 10, so an
+    aira_time(12) test starts first. Mutant: the rest keeps the whole chunk's 20."""
+    sup, ids, _replaced = _batched_sup(pytester, monkeypatch, 4, source="\n".join(
+        ["import pytest", ""] + _cases("test_many", 4, "aira_time(5)") + _cases("test_lone", 1, "aira_time(12)")))
+    (chunk_id,) = sup._chunks
+    worker = _idle_worker(sup)
+    sup._dispatch_to_idle_workers()
+    _send(sup, worker, "%s passed" % ids[0], "%s passed __recycle_next__" % ids[1])
+    assert sup._chunks[chunk_id] == ids[2:4]
+    assert [sup._largest_fitting(1 << 40, 64, pop=True) for _ in range(2)] == [ids[4], chunk_id]
 
 
 def _crash_line_count(err):

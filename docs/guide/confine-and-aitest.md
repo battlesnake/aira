@@ -155,7 +155,8 @@ Plain `aira confine -- pytest` reserves the peak of the entire suite in one lump
 
 How it works:
 - The parent scope reserves only the supervisor/framework footprint.
-- Each forked worker is admitted individually via the daemon (`worker-admit`) into its own **sibling** cgroup scope directly under `aira.slice`, sized per test (worker overhead floor + test increment) and scheduled largest-first so heavy tests start while the slice is freest.
+- Each forked worker is admitted individually via the daemon (`worker-admit`) into its own **sibling** cgroup scope directly under `aira.slice`, sized per test (worker overhead floor + test increment). Order is longest first (`aira_time`), then largest memory need, then collection order.
+- Neighbouring tests with the same markers are dispatched as one batch (up to `AIRA_AITEST_BATCH_MAX_TESTS`) so they share fixtures. A batch ranks by the sum of its members' `aira_time` marks; a batch of unmarked tests ranks as one unmarked test.
 - A worker exceeding its reservation is OOM-killed alone without taking down the suite. Its test is retried once; a second OOM reports the test `unevaluated` rather than passed or failed.
 - `--delegate-ram` is mandatory: without it, `AIRA_AITEST_*` coordinates are stripped by design.
 
@@ -163,8 +164,10 @@ How it works:
 
 - `@pytest.mark.aira_mem("4G")` — declares memory increment above the worker overhead (supports byte counts or 1024-based suffixes like `512M`, `4G`, `1GiB`). Unannotated tests get the overhead floor alone.
 - `@pytest.mark.aira_cpu(N)` — reserves `N` CPU admission slots while the test runs (for tests that fork internal pools; admission accounting only, no CPU pinning).
+- `@pytest.mark.aira_time(N)` — relative time cost, a positive integer (default `1`), used only to start long work first. Use one scale for the whole suite, for example seconds. For a parametrised test, mark the time of one case: a batch adds its cases up.
 - `@pytest.mark.aira_failfast` — aborts the whole worker pool on failure/error/double-crash and exits pytest with code `42`.
 - `AIRA_AITEST_WORKER_OVERHEAD_BYTES` — raises the per-worker base overhead floor (default `512M`).
+- `AIRA_AITEST_BATCH_MAX_TESTS` — the most tests in one batch (default `8`, less when the suite is small for its worker count); `1` turns batching off.
 - `AIRA_AITEST_MEASURE_DIR` — opts into per-worker timing and peak-memory traces.
 
 ---

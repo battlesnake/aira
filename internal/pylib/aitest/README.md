@@ -21,8 +21,9 @@ for the full design and staging (the retirement plan is §3.8).
 
 The supervisor hands every test out from one thread. Each hand-out picks the
 test that fits the worker (its memory reservation and CPU cores) and ranks
-highest by `aira_time` (longest first), then by memory need (largest first),
-then by queue order. Since AIRA-343 that pick no longer scans the whole ready
+highest by `aira_time` (longest first; a batch counts the sum of its
+members' marks, see "Consecutive-chunk batching"), then by memory need (largest first), then by queue
+order. Since AIRA-343 that pick no longer scans the whole ready
 queue. The queue keeps one heap per (memory need, CPU need) class, and a pick
 looks only at the top of each class that fits, so its cost depends on the
 number of classes, not on the number of queued tests. The order it picks in is
@@ -141,6 +142,13 @@ A batched run prints one line at the start:
 - **Cuts.** Chunks never reorder tests. A chunk holds tests with the same
   `aira_mem` / `aira_cpu` / `aira_time` values; a module's run of such tests is
   not split below the cap; an `@aira_failfast` test always runs alone.
+- **Rank.** A chunk holds its worker for all its members, so its time cost is the
+  sum of their `aira_time` marks; the rest of a recycled chunk counts only what is
+  left. A chunk of unmarked tests keeps the default cost 1: no mark means the time
+  is not known, and adding up the default would start every chunk of quick tests
+  before a fail-fast test or a slow unmarked test, which run alone. To start a long
+  chunk of unmarked tests early, mark them; a mark of 2 or more counts. The cap is
+  a count only; a chunk is not cut by time cost.
 - **Recycling.** Before each member of a chunk the worker checks its time,
   count and memory-watermark limits. A trip never skips the member: it runs
   last, with `nextitem=None`, so every teardown happens inside a real test
