@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"aira/internal/testdeadline"
 )
 
 // verifies: AIRA-277
@@ -204,6 +206,23 @@ func TestTmuxWindowNamesAgainstARealServer(t *testing.T) {
 	}
 	if got := confinePaneLabel(names[pane], paneID); got != "deploy" || pid == "" {
 		t.Fatalf("names=%v pane=%s label=%q, want deploy", names, pane, got)
+	}
+	// verifies: AIRA-434 — the supervisor's own window name, from its own two
+	// variables, without waiting; "" outside tmux.
+	t.Setenv("TMUX", socket+","+pid+",0")
+	t.Setenv("TMUX_PANE", paneID)
+	sessionName := startConfineSessionName()
+	for deadline := testdeadline.After(10 * time.Second); sessionName() != "deploy"; time.Sleep(time.Millisecond) {
+		select {
+		case <-deadline:
+			t.Fatalf("session name %q, want deploy", sessionName())
+		default:
+		}
+	}
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	if got := startConfineSessionName()(); got != "" {
+		t.Fatalf("outside tmux: session name %q", got)
 	}
 	if _, err := tmuxWindowNames(context.Background(), filepath.Join(dir, "nonexistent")); err == nil {
 		t.Fatal("a socket with no server answered without error")

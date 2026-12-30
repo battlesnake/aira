@@ -236,6 +236,12 @@ type ConfineRecord struct {
 	// no decision. The kernel appends " (deleted)" to a removed directory and
 	// that is kept: it is true.
 	Cwd *string `json:"cwd"`
+	// Repo and RepoName are RepoIdentityAndName of Cwd (AIRA-434), filled in by the
+	// daemon from a cache: Repo nil (named "repo" in UnevaluatedFields) is not
+	// resolved yet or not resolvable; RepoIdentityNone is established, no
+	// repository, and has no name.
+	Repo     *string `json:"repo"`
+	RepoName *string `json:"repo_name"`
 	// Pane is the label of the tmux window the job's supervisor was launched from
 	// (AIRA-277), read live like Cwd: the TMUX / TMUX_PANE variables from
 	// /proc/<SupervisorPID>/environ, resolved against that tmux server.
@@ -654,14 +660,27 @@ type ConfineListResult struct {
 	// ConfineSliceReserve.Queued remains the true total waiting, so Queued shorter
 	// than that is a truncation (or a scope-less per-test reservation, which has no
 	// row) and a renderer must say so rather than present the list as complete.
-	Queued       []ConfineRecord      `json:"queued,omitempty"`
-	SliceReserve *ConfineSliceReserve `json:"slice_reserve,omitempty"`
+	Queued []ConfineRecord `json:"queued,omitempty"`
+	// QueuedByOwner counts every queued job, those beyond Queued's row limit
+	// included, by session and repository (AIRA-434). A suite's workers are not jobs
+	// and are not counted.
+	QueuedByOwner []ConfineOwnerQueue  `json:"queued_by_owner,omitempty"`
+	SliceReserve  *ConfineSliceReserve `json:"slice_reserve,omitempty"`
 	// SessionTiers is the daemon's table of session priority marks (AIRA-381),
 	// sorted by owner, from the daemon's own table, never the queue: a mark with
 	// no waiting or running job is listed. ABSENT (nil) means unevaluated: an old
 	// daemon, ci-shim mode, or stored marks that did not load at daemon start;
 	// `[]` is a loaded, empty table ("none set"). Never rendered as one another.
 	SessionTiers *[]ConfineSessionTier `json:"session_tiers,omitempty"`
+}
+
+// ConfineOwnerQueue is how many of one session's jobs from one repository are
+// queued. Repo is the identity received at admission; "" when the launcher sent
+// none.
+type ConfineOwnerQueue struct {
+	Owner  string `json:"owner"`
+	Repo   string `json:"repo,omitempty"`
+	Queued int    `json:"queued"`
 }
 
 // ConfineSessionTier is one session priority mark (AIRA-381): the FULL owner

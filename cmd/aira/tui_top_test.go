@@ -1901,9 +1901,11 @@ func TestTopControllerCKeyTogglesTheLastColumn(t *testing.T) {
 	if !state.Top.ShowCwd {
 		t.Fatalf("'c' on the top view did not set the flag")
 	}
-	if len(commands) != 1 || commands[0].Kind != cmdFetch || commands[0].View != viewTop {
-		t.Fatalf("commands=%+v, want one top fetch so the model is rebuilt", commands)
+	// AIRA-434: the snapshot on screen is shown again at once, without a request.
+	if model := state.Panels[viewTop].Model; len(commands) != 0 || model.Headers[len(model.Headers)-1] != "DIRECTORY" {
+		t.Fatalf("commands=%+v headers=%v, want the model rebuilt at once", commands, model.Headers)
 	}
+	state, _ = requestPanelRefresh(state, viewTop)
 	state, _ = onTUIFetchResult(state, fetchResult{View: viewTop, Generation: state.Panels[viewTop].InFlightGeneration, Top: &listing})
 	model := state.Panels[viewTop].Model
 	if model.Headers[len(model.Headers)-1] != "DIRECTORY" || model.Rows[0].Cells[len(model.Rows[0].Cells)-1] != cwd {

@@ -375,6 +375,8 @@ type admitWaiter struct {
 	// AIRA-434. run is the job's run-time estimate, taken once at enqueue from the
 	// history admission had already read. Published by the listing only.
 	run runner.ConfineRunInfo
+	// repo is the launcher's repository identity, for the queued-by-session count.
+	repo string
 
 	// S8 (restart/anchor state — design §3 compare-and-release, §4 restart).
 	//
@@ -1349,6 +1351,8 @@ type admitSnapshot struct {
 	// decode a name and supervisor from, so they are counted in `queued` and
 	// listed nowhere: len(queuedEntries) < queued is how a renderer sees that.
 	queuedEntries []runner.ConfineQueuedEntry
+	// queuedByOwner counts the whole queue, in evaluation order of first sight.
+	queuedByOwner []runner.ConfineOwnerQueue
 	// AIRA-186. That same waiter's OWN resolved reserve — `waiter.reserve`, the
 	// figure its admission is gated on (AIRA-324: the PIN, which head feasibility
 	// and the physical-fit rule test, even where its booking is discounted). Taken
@@ -1626,6 +1630,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		snapshot.laneUsed, snapshot.laneJobs = occ.booked, occ.jobs
 	}
 	queuedBytes := int64(0)
+	queuedByOwner := map[runner.ConfineOwnerQueue]int{}
 	// AIRA-309. The QUEUED half is walked in EVALUATION order (admitOrderLocked),
 	// so the position, the queued-ahead total and the AIRA-308 rows describe the
 	// queue the evaluator actually runs — a pushed job is position 1.
@@ -1658,6 +1663,16 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// AIRA-324: what is AHEAD is counted in booking bytes, the quantity that
 		// will occupy the ledger when those waiters are granted.
 		queuedBytes = addClamp(queuedBytes, waiter.ledgerCharge())
+		if _, _, owner, ok := waiter.scopeMeta(); ok && !waiter.isSubReservation() {
+			key := runner.ConfineOwnerQueue{Owner: owner, Repo: waiter.repo}
+			index, seen := queuedByOwner[key]
+			if !seen {
+				index = len(snapshot.queuedByOwner)
+				queuedByOwner[key] = index
+				snapshot.queuedByOwner = append(snapshot.queuedByOwner, key)
+			}
+			snapshot.queuedByOwner[index].Queued++
+		}
 		if waiter.scopeID != "" && len(snapshot.queuedEntries) < runner.ConfineQueuedRowLimit {
 			// Values, never the waiter: the entry outlives queue.mu.
 			entry := runner.ConfineQueuedEntry{
@@ -2856,7 +2871,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), historyKey: s.admitHistoryKeyOf(request)}
+	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), repo: request.repo, historyKey: s.admitHistoryKeyOf(request)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats

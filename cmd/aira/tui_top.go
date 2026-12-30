@@ -213,6 +213,9 @@ type topTick struct {
 	// else has been selected; Notice is the one-line answer to the last key.
 	SelectionLost bool
 	Notice        string
+	// SessionOnly limits the view to one session's jobs (AIRA-434): its full owner,
+	// and the name it is shown by.
+	SessionOnly, SessionOnlyName string
 }
 
 type topCPUSample struct {
@@ -631,6 +634,11 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		}
 	}
 
+	if previous.SessionOnly != "" {
+		model.Rows = slices.DeleteFunc(model.Rows, func(row tableRow) bool {
+			return row.SessionOwner != previous.SessionOnly && topRowSessionOwner(row.ID) != previous.SessionOnly
+		})
+	}
 	model.Footer = topFooterWithState(result, previous, len(model.Rows), totalBeforeFilter)
 	return model, next
 }
@@ -1696,6 +1704,9 @@ func topFooterWithState(result runner.ConfineListResult, tick topTick, shown, to
 		badges = append(badges, "sessions")
 	} else if tick.SortMode != "" && tick.SortMode != topSortSlot {
 		badges = append(badges, "sort:"+string(tick.SortMode))
+	}
+	if tick.SessionOnly != "" {
+		badges = append(badges, "only the jobs of "+tick.SessionOnlyName)
 	}
 	if tick.FilterText != "" {
 		badges = append(badges, fmt.Sprintf("filter:%q showing %d of %d", tick.FilterText, shown, total))

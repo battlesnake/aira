@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -905,7 +906,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 
 const (
 	stateSchemaVersion   = 4
-	confineSchemaVersion = 4
+	confineSchemaVersion = 5
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -1306,6 +1307,11 @@ func initConfineDB(ctx context.Context, db *sql.DB) error {
 				return fmt.Errorf("rebuild confine_session_tiers for schema version 4: %w", err)
 			}
 		}
+		if version < 5 {
+			if err := addConfineRunNames(ctx, conn); err != nil {
+				return fmt.Errorf("add the confine_runs name columns for schema version 5: %w", err)
+			}
+		}
 		for _, statement := range confineSchemaDDL() {
 			if _, err := conn.ExecContext(ctx, statement); err != nil {
 				return err
@@ -1334,6 +1340,25 @@ func rebuildConfineSessionTiers(ctx context.Context, conn *sql.Conn) error {
 		`DROP TABLE confine_session_tiers_old`,
 	} {
 		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addConfineRunNames gives an existing confine_runs the two display-name columns
+// (AIRA-434). It adds only what is absent, so it can run again after an older
+// binary has set the version back.
+func addConfineRunNames(ctx context.Context, conn *sql.Conn) error {
+	columns, err := sqliteTableColumns(ctx, conn, "confine_runs")
+	if err != nil || len(columns) == 0 {
+		return err
+	}
+	for _, name := range []string{"repo_name", "session_name"} {
+		if slices.Contains(columns, name) {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE confine_runs ADD COLUMN `+name+` TEXT`); err != nil {
 			return err
 		}
 	}
@@ -1625,7 +1650,9 @@ func confineSchemaDDL() []string {
             cgroup_peak_bytes INTEGER,
             cpu_user_us INTEGER,
             cpu_sys_us INTEGER,
-            rusage_maxrss_bytes INTEGER
+            rusage_maxrss_bytes INTEGER,
+            repo_name TEXT,
+            session_name TEXT
         )`,
 		`CREATE INDEX IF NOT EXISTS idx_confine_runs_ended
             ON confine_runs(ended_at_ms DESC, scope_id DESC)`,

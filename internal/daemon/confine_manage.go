@@ -263,6 +263,9 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 		// confine_queue_position_linux.go sized without them).
 		if stringArg(request.Args, "scope_id") == "" {
 			result.Queued = s.queuedConfineRows(ctx, snapshot.queuedEntries, result.Scopes)
+			result.QueuedByOwner = snapshot.queuedByOwner
+			s.repoNames.apply(result.Scopes)
+			s.repoNames.apply(result.Queued)
 		}
 		readMemory := s.memoryReader()
 		sliceCurrent, maximum, sliceReclaimable, ok, _ := readMemory(path)

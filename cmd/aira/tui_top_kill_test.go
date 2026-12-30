@@ -410,13 +410,14 @@ func frontPage(t *testing.T, runtime *tuiRuntime) string {
 
 // verifies: AIRA-271 review round 2 (Sol P2) — the `aira top` key legend is one
 // row, so KK must be on screen at ordinary widths, not clipped off the end: at
-// 80 columns the whole legend fits, and at 60 KK still leads the top keys.
+// 80 columns the job keys and `q quit` fit (AIRA-434: beside the Tiers tab the
+// least needed keys are dropped first), and at 60 KK still leads the top keys.
 func TestTopKillLegendFitsOrdinaryWidths(t *testing.T) {
 	for _, width := range []struct {
 		columns int
 		want    []string
 	}{
-		{80, []string{"KK kill", "f to front", "e lower reserve", "c cmd/dir", "r refresh", "q quit"}},
+		{80, []string{"KK kill", "f to front", "e lower reserve", "2:Tiers", "q quit"}},
 		{60, []string{"KK kill"}},
 	} {
 		runtime, screen, _ := startTopDialogRuntime(t, &topDialogDispatcher{}, width.columns, 24)
