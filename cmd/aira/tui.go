@@ -564,7 +564,11 @@ func (r *tuiRuntime) render() {
 	}
 	r.renderTabLine()
 	view := r.state.Active
-	r.panelPages.SwitchToPage(string(view))
+	// Only a change of view: switching gives the table the keyboard, and a refresh
+	// must not take it from an open filter line.
+	if shown, _ := r.panelPages.GetFrontPage(); shown != string(view) {
+		r.panelPages.SwitchToPage(string(view))
+	}
 	panel := r.state.Panels[view]
 	model := panel.Model
 	switch view {

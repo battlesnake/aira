@@ -93,8 +93,8 @@ func TestConfineSessionsUnreadHistoryIsUnevaluated(t *testing.T) {
 }
 
 // verifies: AIRA-434 — the queue is counted whole: 200 jobs of 5 sessions, one
-// of them in two repositories, while 64 are listed. Mutation: counted inside
-// the row limit.
+// of them in two repositories, while 64 are listed. Mutations: counted inside
+// the row limit; a suite's workers counted.
 func TestQueuedByOwnerCountsTheWholeQueue(t *testing.T) {
 	var waiters []*admitWaiter
 	want := map[runner.ConfineOwnerQueue]int{}
@@ -109,6 +109,10 @@ func TestQueuedByOwnerCountsTheWholeQueue(t *testing.T) {
 		want[runner.ConfineOwnerQueue{Owner: owner, Repo: waiter.repo}]++
 		waiters = append(waiters, waiter)
 	}
+	// A suite's waiting worker is not a job.
+	worker := queuedRowWaiter(201, admitQueued, strings.TrimSuffix(queuedTestID("worker", 9000), "@session-a")+"@session-0", gib, 0)
+	worker.repo, worker.parentScopeID = "aaaaaaaaaaaaaaaa", queuedTestID("suite", 9001)
+	waiters = append(waiters, worker)
 	server, _ := queuedTestServer(t, waiters)
 	result := reserveListing(t, server)
 	if len(result.Queued) != runner.ConfineQueuedRowLimit {

@@ -656,3 +656,22 @@ func TestTiersIsAnAiraTopView(t *testing.T) {
 		t.Fatalf("views %v and %v", allViews, topOnlyViews)
 	}
 }
+
+// verifies: AIRA-434 — a refresh while the filter line is open leaves the
+// keyboard with it, in both views. Mutation: SwitchToPage on every render, which
+// gives the table the focus back.
+func TestFilterLineKeepsTheKeyboardOverARefresh(t *testing.T) {
+	runtime, _, keys := startTiers(t, newTiersDispatcher(), 120, 40)
+	for _, view := range []rune{'2', '1'} {
+		keys.press(t, runeKey(view), runeKey('/'))
+		keys.typeText("de")
+		keys.barrier(t)
+		onUIDraw(t, runtime, func() struct{} { runtime.render(); return struct{}{} })
+		keys.typeText("ploy")
+		keys.barrier(t)
+		if got := onUI(t, runtime, runtime.topFilterInput.GetText); got != "deploy" {
+			t.Fatalf("view %c: the filter line holds %q, want deploy", view, got)
+		}
+		keys.press(t, specialKey(tcell.KeyEnter))
+	}
+}
