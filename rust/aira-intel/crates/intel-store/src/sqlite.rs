@@ -458,7 +458,7 @@ impl SqliteIndexStore {
         }
     }
 
-    /// Returns the number of cached overlay entries currently held in memory.
+    /// The number of parsed changed files currently held in memory.
     pub fn overlay_cache_len(&self) -> usize {
         self.overlay_cache.len()
     }
@@ -506,7 +506,6 @@ impl SqliteIndexStore {
 
         match build_result {
             Ok((base_sha, report, non_fatal_sync_warning)) => {
-                self.overlay_cache.clear_worktree(&scope.worktree_dir);
                 clear_thread_local_overlay_scope();
                 let (cfg, _) = try_load_aira_config(wt).unwrap_or_default();
                 let excludes = build_exclude_globset(
@@ -1034,18 +1033,7 @@ impl SqliteIndexStore {
 
         let wt = Path::new(&scope.worktree_dir);
         let (cfg, config_hash) = try_load_aira_config(wt)?;
-        let intel_cfg = cfg.intel.clone().unwrap_or_default();
-        let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
-        let registry = ParserRegistry::from_config(&intel_cfg)?;
-        let snap = Arc::new(compute_overlay(
-            scope,
-            base_sha,
-            &cfg,
-            config_hash,
-            &registry,
-            &excludes,
-            &self.overlay_cache,
-        )?);
+        let snap = compute_overlay(scope, base_sha, &cfg, config_hash, &self.overlay_cache)?;
 
         RPC_OVERLAY_SCOPE.with(|cell| {
             let mut st = cell.borrow_mut();
@@ -1926,7 +1914,8 @@ impl IndexStore for SqliteIndexStore {
             return Ok(Vec::new());
         }
         if overlay.modified_paths.contains(&norm) {
-            return Ok(overlay.doc_files.get(&norm).cloned().unwrap_or_default());
+            let live = overlay.doc_files.get(&norm);
+            return Ok(live.map(|sections| sections.to_vec()).unwrap_or_default());
         }
 
         let mut stmt = conn
@@ -2030,10 +2019,11 @@ impl IndexStore for SqliteIndexStore {
         for (path, sections) in &overlay.doc_files {
             let path_tok_str = split_identifier_tokens(path);
             let path_toks: HashSet<&str> = path_tok_str.split_whitespace().collect();
-            for sec in sections {
+            for sec in sections.iter() {
                 let body = overlay
                     .doc_bodies
-                    .get(&(path.clone(), sec.slug.clone()))
+                    .get(path)
+                    .and_then(|bodies| bodies.get(&sec.slug))
                     .map(String::as_str)
                     .unwrap_or("");
                 let score = score_overlay_doc(sec, &path_toks, body, &q_lower, &unquoted_terms);
@@ -4059,6 +4049,44 @@ fn classify_import_resolved_edge(
     Some(EdgeConfidence::Name)
 }
 
+/// How sure it is that each of `uses` is a use of `target`, judged as [`IndexStore::edges_to`]
+/// judges the edges of the index: `None` for another symbol of the same name, `Name` if nothing
+/// but the name says so. `same_name` are the definitions of the name. covers: AIRA-433
+pub fn resolve_uses<'a>(
+    target: &SymbolRecord,
+    same_name: &[SymbolRecord],
+    uses: impl Iterator<Item = &'a EdgeRecord>,
+) -> Vec<Option<EdgeConfidence>> {
+    let definition = |sym: &SymbolRecord| {
+        let own = sym.qualified_name.strip_prefix(sym.file.as_str());
+        let own = own.and_then(|name| name.strip_prefix("::"));
+        TargetSymDef {
+            file: sym.file.clone(),
+            qualified_name: own.unwrap_or(&sym.qualified_name).to_string(),
+            parent_symbol: sym.parent_symbol.clone(),
+        }
+    };
+    let all: Vec<TargetSymDef> = same_name.iter().map(definition).collect();
+    let own = [definition(target)];
+    let ctx = EdgeMatchContext {
+        query_dst: &target.id,
+        explicit_target_file: Some(&target.file),
+        target_qual: &own[0].qualified_name,
+        short_name: &target.name,
+        target_defs: &own,
+        effective_target_defs: &own,
+        all_same_name_defs: &all,
+        ambiguous_unqualified_query: false,
+    };
+    uses.map(
+        |edge| match edge.dst == target.id || edge.dst == own[0].qualified_name {
+            true => classify_exact_edge_match(edge, &ctx),
+            false => classify_dst_name_edge_match(edge, &ctx),
+        },
+    )
+    .collect()
+}
+
 fn classify_exact_edge_match(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> Option<EdgeConfidence> {
     if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
         return Some(e.confidence);
@@ -4509,7 +4537,8 @@ fn enrich_embedding_hit(
                     };
                     let body = ov
                         .doc_bodies
-                        .get(&(doc_path.to_string(), slug.to_string()))
+                        .get(doc_path)
+                        .and_then(|bodies| bodies.get(slug))
                         .map(String::as_str)
                         .unwrap_or("");
                     return Ok(Some(EmbeddingMatch {

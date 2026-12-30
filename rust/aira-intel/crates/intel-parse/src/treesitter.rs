@@ -7,9 +7,10 @@ use intel_proto::{
     edge_kind, CitationsConfig, EdgeConfidence, EdgeRecord, SymbolKind, SymbolRecord,
 };
 use serde_json::json;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::citations::CitationExtractor;
+use crate::uses::{find_uses, NameUse};
 use crate::{ImportAlias, LanguageExtractor, ParseError, ParsedFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +102,34 @@ impl LanguageExtractor for TreeSitterExtractor {
         source: &str,
         blob_sha: Option<&str>,
     ) -> Result<ParsedFile, ParseError> {
+        let tree = self.tree(path, source)?;
+        let ctx = self.extract(path, source, blob_sha, tree.root_node());
+        Ok(self.parsed(path, source, blob_sha, ctx))
+    }
+
+    fn parse_uses(
+        &self,
+        path: &str,
+        source: &str,
+        name: &str,
+    ) -> Result<(ParsedFile, Vec<NameUse>), ParseError> {
+        let tree = self.tree(path, source)?;
+        let root = tree.root_node();
+        let mut ctx = self.extract(path, source, None, root);
+        let mut uses = find_uses(self.lang, path, source, root, &ctx.imports, name);
+        // What an import binds is found for them as for the edges of the index.
+        let own = std::mem::take(&mut ctx.edges);
+        ctx.edges = uses.iter().map(|name_use| name_use.edge.clone()).collect();
+        ctx.annotate_edges_with_imports();
+        for (name_use, edge) in uses.iter_mut().zip(std::mem::replace(&mut ctx.edges, own)) {
+            name_use.edge = edge;
+        }
+        Ok((self.parsed(path, source, None, ctx), uses))
+    }
+}
+
+impl TreeSitterExtractor {
+    fn tree(&self, path: &str, source: &str) -> Result<Tree, ParseError> {
         let mut parser = Parser::new();
         parser
             .set_language(&self.lang.ts_language())
@@ -108,17 +137,22 @@ impl LanguageExtractor for TreeSitterExtractor {
                 path: path.to_string(),
                 message: format!("failed to load tree-sitter language: {e}"),
             })?;
-
-        let tree = parser
+        parser
             .parse(source, None)
             .ok_or_else(|| ParseError::Syntax {
                 path: path.to_string(),
                 message: "tree-sitter returned no parse tree".to_string(),
-            })?;
+            })
+    }
 
+    fn extract<'a>(
+        &self,
+        path: &'a str,
+        source: &'a str,
+        blob_sha: Option<&str>,
+        root: Node<'_>,
+    ) -> ExtractCtx<'a> {
         let mut ctx = ExtractCtx::new(path, source, self.lang, blob_sha);
-        let root = tree.root_node();
-
         match self.lang {
             SupportedLanguage::Python => ctx.walk_python(root, None, None),
             SupportedLanguage::JavaScript
@@ -128,13 +162,20 @@ impl LanguageExtractor for TreeSitterExtractor {
             SupportedLanguage::Go => ctx.walk_go(root, None),
             SupportedLanguage::C => ctx.walk_c(root, None),
         }
-
         ctx.annotate_edges_with_imports();
+        ctx
+    }
 
+    fn parsed(
+        &self,
+        path: &str,
+        source: &str,
+        blob_sha: Option<&str>,
+        mut ctx: ExtractCtx<'_>,
+    ) -> ParsedFile {
         let (citations, mut citation_edges) = self.citations.extract(path, source, &ctx.symbols);
         ctx.edges.append(&mut citation_edges);
-
-        Ok(ParsedFile {
+        ParsedFile {
             path: path.to_string(),
             language: self.lang.name().to_string(),
             blob_sha: blob_sha.map(ToString::to_string),
@@ -142,7 +183,7 @@ impl LanguageExtractor for TreeSitterExtractor {
             edges: ctx.edges,
             citations,
             imports: ctx.imports,
-        })
+        }
     }
 }
 
@@ -1935,7 +1976,7 @@ fn strip_quotes(raw: &str) -> String {
         .to_string()
 }
 
-fn clean_rust_type(raw: &str) -> String {
+pub(crate) fn clean_rust_type(raw: &str) -> String {
     raw.split('<')
         .next()
         .unwrap_or(raw)
@@ -1945,7 +1986,7 @@ fn clean_rust_type(raw: &str) -> String {
         .to_string()
 }
 
-fn extract_go_receiver_type(raw: &str) -> Option<String> {
+pub(crate) fn extract_go_receiver_type(raw: &str) -> Option<String> {
     let inner = raw
         .trim()
         .trim_start_matches('(')

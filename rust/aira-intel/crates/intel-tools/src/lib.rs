@@ -3,11 +3,13 @@
 
 mod doc_comments;
 pub mod docs;
+mod explain;
 mod find;
 pub mod impact;
 pub mod inspect;
 mod outline;
 pub mod plugin_runner;
+mod refs;
 mod resolve;
 mod util;
 
@@ -20,7 +22,7 @@ use thiserror::Error;
 
 pub use docs::handle_docs;
 pub use impact::{handle_impact, handle_impact_with_state, parse_checker_json, CheckerBlobCache};
-pub use inspect::{handle_inspect, handle_inspect_with_runner};
+pub use inspect::handle_inspect;
 pub use plugin_runner::{PluginError, PluginKind, PluginRunResult, PluginRunner};
 pub use util::{
     find_executable_in_path, is_denied_secret_path, resolve_worktree_path, should_confine_checker,
@@ -193,7 +195,7 @@ impl ToolsEngine {
         scope: &WorktreeScope,
         params: &InspectParams,
     ) -> Result<ToolOutcome<InspectResult>, ToolError> {
-        handle_inspect_with_runner(store, scope, params, &self.plugin_runner)
+        handle_inspect(store, scope, params)
     }
 
     pub fn docs_outcome(

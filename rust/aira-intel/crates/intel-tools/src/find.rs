@@ -18,7 +18,7 @@ const MAX_LINE_CHARS: usize = 120;
 const GIT_GREP_TIMEOUT_MS: u64 = 10_000;
 /// The least a hit costs, without and with its source line. Nothing is read for hits that
 /// cannot be listed.
-const HIT_TOKENS: u32 = 8;
+const HIT_TOKENS: u32 = 4;
 const HIT_WITH_SOURCE_TOKENS: u32 = 16;
 
 /// Where to look: everywhere, or in one file, directory or glob.
@@ -100,21 +100,30 @@ fn glob(pattern: &str) -> Result<GlobMatcher, ToolError> {
     Ok(glob.compile_matcher())
 }
 
+/// Each a place and its source line.
+struct Hits {
+    /// No more than a budget can hold.
+    listed: Vec<(String, String)>,
+    all: usize,
+    late: bool,
+}
+
 /// The hits for `params.target`, the best first, each `path:line kind name | source line`.
 /// A pattern in quotes is a string of the source; any other is a regular expression over names.
+/// The number is that of all hits.
 pub fn find(
     names: &Names,
     params: &InspectParams,
     tokens: u32,
     warnings: &mut Vec<String>,
-) -> Result<(Vec<String>, Cut), ToolError> {
+) -> Result<(Vec<String>, usize, Cut), ToolError> {
     let pattern = params.target.trim();
     let place = Place::of(names, params.path.as_deref())?;
     let quoted = ['"', '\''].into_iter().find_map(|quote| {
         let inner = pattern.strip_prefix(quote)?.strip_suffix(quote)?;
         (!inner.is_empty()).then_some(inner)
     });
-    let (hits, late) = match quoted {
+    let hits = match quoted {
         Some(_) if params.kinds.is_some() => {
             return Err(ToolError::InvalidArgument(
                 "`kind` selects symbols; a quoted pattern finds strings".to_string(),
@@ -127,9 +136,9 @@ pub fn find(
             ));
         }
         Some(text) => strings(names, &place, text, tokens, warnings)?,
-        None => (symbols(names, &place, pattern, params)?, false),
+        None => symbols(names, &place, pattern, params, tokens)?,
     };
-    if hits.is_empty() {
+    if hits.all == 0 {
         warnings.push(match quoted {
             Some(text) => format!("no quoted string {text:?} in the source"),
             None => "no symbol has such a name; put the pattern in quotes to find a string".into(),
@@ -143,13 +152,13 @@ pub fn find(
                 source => format!("{place} | {source}"),
             }
         };
-        hits.iter().map(with_source).collect()
+        hits.listed.iter().map(with_source).collect()
     });
     if form > 0 {
         let what = ["", "cut to 60 characters", "left out"][form];
         warnings.push(format!("the source lines are {what} to fit budget_tokens"));
     }
-    Ok((matches, late || form > 0))
+    Ok((matches, hits.all, hits.late || form > 0))
 }
 
 /// The symbols whose name or qualified name matches: production before tests, then the name
@@ -159,7 +168,8 @@ fn symbols(
     place_: &Place,
     pattern: &str,
     params: &InspectParams,
-) -> Result<Vec<(String, String)>, ToolError> {
+    tokens: u32,
+) -> Result<Hits, ToolError> {
     let regex = RegexBuilder::new(pattern).case_insensitive(true).build();
     let regex: Regex = regex.map_err(|e| ToolError::InvalidArgument(format!("`target`: {e}")))?;
     let keep = |name: &str| regex.is_match(name);
@@ -187,6 +197,8 @@ fn symbols(
             s.start_line,
         )
     });
+    let all = found.len();
+    found.truncate((tokens / HIT_TOKENS) as usize);
     let hit = |sym: &SymbolRecord| {
         let signature = sym.signature.as_deref().unwrap_or_default();
         let line = signature.lines().find(|l| !l.trim().is_empty());
@@ -196,7 +208,11 @@ fn symbols(
             redact_as(line, TextKind::from_path(&sym.file)).text,
         )
     };
-    Ok(found.iter().map(hit).collect())
+    Ok(Hits {
+        listed: found.iter().map(hit).collect(),
+        all,
+        late: false,
+    })
 }
 
 /// The lines with `text` as a whole string in quotes, which is also how the keys of JSON and
@@ -207,7 +223,7 @@ fn strings(
     text: &str,
     tokens: u32,
     warnings: &mut Vec<String>,
-) -> Result<(Vec<(String, String)>, Cut), ToolError> {
+) -> Result<Hits, ToolError> {
     let forms = [
         format!("\"{text}\""),
         format!("'{text}'"),
@@ -254,19 +270,19 @@ fn strings(
     }
 
     let mut in_file: BTreeMap<String, Vec<SymbolRecord>> = BTreeMap::new();
-    let mut hits = Vec::with_capacity(lines.len());
+    let (mut listed, all) = (Vec::new(), lines.len());
     let mut late = false;
-    let no_source = lines.len() > (tokens / HIT_WITH_SOURCE_TOKENS) as usize;
+    let no_source = all > (tokens / HIT_WITH_SOURCE_TOKENS) as usize;
     if no_source {
         warnings.push(format!(
             "{} hits: the source lines are left out",
             lines.len()
         ));
     }
-    for (i, (_, path, line)) in lines.into_iter().enumerate() {
+    for (_, path, line) in lines.into_iter().take((tokens / HIT_TOKENS) as usize) {
         late = late || check_deadline().is_err();
-        if late || i >= (tokens / HIT_TOKENS) as usize {
-            hits.push((format!("{path}:{line} string"), String::new()));
+        if late {
+            listed.push((format!("{path}:{line} string"), String::new()));
             continue;
         }
         if !in_file.contains_key(&path) {
@@ -289,12 +305,13 @@ fn strings(
             Some(sym) => format!("{path}:{line} string in {}", name_in_file(sym)),
             None => format!("{path}:{line} string"),
         };
-        hits.push((place, from_near(&source, at).to_string()));
+        listed.push((place, from_near(&source, at).to_string()));
     }
     if late {
         warnings.push("the request deadline passed; some source lines are missing".to_string());
     }
-    Ok((hits, late || no_source))
+    let late = late || no_source;
+    Ok(Hits { listed, all, late })
 }
 
 /// The rest of a long line from shortly before byte `at`.

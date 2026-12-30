@@ -125,6 +125,13 @@ impl ParserRegistry {
         self.extractor_for_path(path).is_some()
     }
 
+    /// The file extensions of all languages, sorted.
+    pub fn extensions(&self) -> Vec<&str> {
+        let mut own: Vec<&str> = self.by_ext.keys().map(String::as_str).collect();
+        own.sort_unstable();
+        own
+    }
+
     /// Returns the deduplicated list of registered language names.
     pub fn supported_languages(&self) -> Vec<&'static str> {
         let mut seen = HashSet::new();

@@ -133,7 +133,7 @@ func TestCLIIntelSubcommandsRoundTrip(t *testing.T) {
 
 	for _, tc := range cases {
 		var stdout, stderr bytes.Buffer
-		exit := Run(tc.argv, &stdout, &stderr)
+		exit := Run(append(tc.argv, "--json"), &stdout, &stderr)
 		if exit != 0 {
 			t.Fatalf("%v: exit=%d stdout=%q stderr=%q", tc.argv, exit, stdout.String(), stderr.String())
 		}
@@ -284,7 +284,7 @@ func TestCLIIntelV2WireParamsAndDoctorFormatting(t *testing.T) {
 	defer func() { newIntelClient = origClient }()
 
 	var stdout, stderr bytes.Buffer
-	if exit := Run([]string{"intel", "inspect", "--targets", "a.go,b.go", "--targets", "c.go", "--op", "outline", "--scope-dir", repo}, &stdout, &stderr); exit != 0 {
+	if exit := Run([]string{"intel", "inspect", "--targets", "a.go,b.go", "--targets", "c.go", "--op", "outline", "--scope-dir", repo, "--json"}, &stdout, &stderr); exit != 0 {
 		t.Fatalf("batch inspect exit=%d stderr=%q", exit, stderr.String())
 	}
 	stdout.Reset()
@@ -751,19 +751,17 @@ func TestIntelReadPrintsTheReplyAsTheServiceSentIt(t *testing.T) {
 	}
 	defer func() { newIntelClient = origClient }()
 
-	for _, extra := range [][]string{nil, {"--json"}} {
-		argv := append([]string{"--scope-dir", repo, "intel", "inspect", "a.go", "--commits"}, extra...)
-		var stdout, stderr bytes.Buffer
-		if exit := Run(argv, &stdout, &stderr); exit != 0 {
-			t.Fatalf("%v: exit=%d stderr=%q", argv, exit, stderr.String())
-		}
-		if !strings.Contains(stdout.String(), data) {
-			t.Errorf("%v: want the data unchanged\n%s", argv, stdout.String())
-		}
+	argv := []string{"--scope-dir", repo, "intel", "inspect", "a.go", "--json"}
+	var stdout, stderr bytes.Buffer
+	if exit := Run(argv, &stdout, &stderr); exit != 0 {
+		t.Fatalf("%v: exit=%d stderr=%q", argv, exit, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), data) {
+		t.Errorf("%v: want the data unchanged\n%s", argv, stdout.String())
 	}
 	var params intelclient.InspectParams
-	if err := json.Unmarshal(got.Params, &params); err != nil || params.IncludeCommits == nil || !*params.IncludeCommits {
-		t.Fatalf("--commits did not reach the service: %s", got.Params)
+	if err := json.Unmarshal(got.Params, &params); err != nil || params.AsText || params.Operation != "explain" {
+		t.Fatalf("want the lists of the default operation: %s", got.Params)
 	}
 	resp := intelMCPResponse(1, intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: json.RawMessage(data)})
 	var result struct {
@@ -785,5 +783,83 @@ func TestIntelHelpStatesTheBudgetLimits(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "(default 2000, maximum 8192)") {
 		t.Errorf("help: %s", stdout.String())
+	}
+}
+
+// verifies: AIRA-433
+func TestIntelInspectPrintsTextWithoutAnEnvelope(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	const text = "a.go:3 function run\ndefinition:\n3: func run(a <-chan int) {\n"
+	var reply intelclient.Response
+	var got intelclient.Request
+	sock := startTestIntelServer(t, func(req intelclient.Request) intelclient.Response {
+		got = req
+		resp := reply
+		resp.ProtocolVersion, resp.RequestID = intelclient.ProtocolVersion, req.RequestID
+		return resp
+	})
+	origClient := newIntelClient
+	newIntelClient = func() *intelclient.Client {
+		return &intelclient.Client{SocketPath: sock, Timeout: 5 * time.Second}
+	}
+	defer func() { newIntelClient = origClient }()
+
+	data, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const partial, missing, building = "W_INTEL_PARTIAL_FACTS", "E_NOT_FOUND", "U_INTEL_INDEX_MISSING"
+	for _, tc := range []struct {
+		reply          intelclient.Response
+		exit           int
+		stdout, stderr string
+	}{
+		{intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: data, Truncated: true}, 0, text, ""},
+		{
+			intelclient.Response{OK: true, Status: intelclient.StatusPartialFactsOnly, Code: partial, Message: "late", Data: data},
+			0, partial + ": late\n" + text, "",
+		},
+		{
+			intelclient.Response{
+				OK: true, Status: intelclient.StatusOK, Data: data,
+				IndexState: &intelclient.IndexState{Status: intelclient.IndexStatusReady, LastSyncError: "disk full"},
+			},
+			0, "note: the last sync of the index failed: disk full\n" + text, "",
+		},
+		{intelclient.Response{Status: intelclient.StatusError, Code: missing, Message: "no `x`"}, 2, "", missing + ": no `x`\n"},
+		{intelclient.Response{Status: intelclient.StatusUnevaluated, Code: building, Message: "no index"}, 3, "", building + ": no index\n"},
+		// A service that is older than this command does not know the text.
+		{
+			intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: json.RawMessage(`{"symbols":[]}`)},
+			4, "", "E_INTEL_PROTOCOL: the reply has no text; use --json, or restart aira-intel with the version of this aira\n",
+		},
+	} {
+		reply = tc.reply
+		var stdout, stderr bytes.Buffer
+		exit := Run([]string{"--scope-dir", repo, "intel", "inspect", "run"}, &stdout, &stderr)
+		if exit != tc.exit || stdout.String() != tc.stdout || stderr.String() != tc.stderr {
+			t.Errorf("%+v: exit=%d stdout=%q stderr=%q", tc.reply, exit, stdout.String(), stderr.String())
+		}
+	}
+	var params intelclient.InspectParams
+	if err := json.Unmarshal(got.Params, &params); err != nil || !params.AsText || params.Operation != "explain" {
+		t.Fatalf("want the text of the default operation: %s", got.Params)
+	}
+	var stdout, stderr bytes.Buffer
+	reply = intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: data}
+	for _, op := range intelclient.InspectOperations {
+		if exit := Run([]string{"--scope-dir", repo, "intel", "inspect", "run", "--op", op}, &stdout, &stderr); exit != 0 {
+			t.Errorf("--op %s: exit=%d stderr=%q", op, exit, stderr.String())
+		}
+	}
+	if exit := Run([]string{"--scope-dir", repo, "intel", "inspect", "a.go", "--names", "run"}, &stdout, &stderr); exit != 0 {
+		t.Fatalf("--names: exit=%d stderr=%q", exit, stderr.String())
+	}
+	if err := json.Unmarshal(got.Params, &params); err != nil || params.Operation != "symbol" {
+		t.Errorf("names ask for the source: %s", got.Params)
+	}
+	stderr.Reset()
+	if exit := Run([]string{"--scope-dir", repo, "intel", "inspect", "run", "--op", "target"}, &stdout, &stderr); exit != 2 || !strings.HasPrefix(stderr.String(), "E_ARGUMENT_INVALID") {
+		t.Errorf("--op target: exit=%d stderr=%q", exit, stderr.String())
 	}
 }

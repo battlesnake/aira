@@ -189,13 +189,10 @@ impl ToolBackend for MockBackend {
                 entries: Vec::new(),
                 matches: Vec::new(),
                 slices: Vec::new(),
-                callers: Default::default(),
-                callees: Vec::new(),
-                tests: Vec::new(),
                 covers_ids: vec!["AIRA-1".to_string()],
                 verifies_ids: Vec::new(),
-                test_command: Some("pytest -q".to_string()),
-                recent_commits: Vec::new(),
+                text: String::new(),
+                sections: Vec::new(),
                 warnings: Vec::new(),
                 batch: Vec::new(),
             },
@@ -491,12 +488,12 @@ fn tri_state_envelopes_and_exit_codes() {
         serde_json::to_value(InspectParams {
             target: "src/app.py".to_string(),
             targets: Vec::new(),
-            operation: InspectOperation::Target,
+            operation: InspectOperation::Explain,
             names: None,
             kinds: None,
             path: None,
             include_slices: None,
-            include_commits: None,
+            as_text: false,
             budget_tokens: None,
             scope_dir: None,
         })
@@ -536,7 +533,7 @@ fn tri_state_envelopes_and_exit_codes() {
         "/repo/.git",
         "/repo",
         ToolName::AiraInspect,
-        serde_json::json!({"target": "building.py", "operation": "target"}),
+        serde_json::json!({"target": "building.py", "operation": "explain"}),
     );
     let r_uneval = UnixRpcClient::call(&sock, &inspect_building, Duration::from_secs(2)).unwrap();
     assert!(!r_uneval.ok);
@@ -553,7 +550,7 @@ fn tri_state_envelopes_and_exit_codes() {
         "/repo/.git",
         "/repo",
         ToolName::AiraInspect,
-        serde_json::json!({"target": "missing.py", "operation": "target"}),
+        serde_json::json!({"target": "missing.py", "operation": "explain"}),
     );
     let r_err = UnixRpcClient::call(&sock, &inspect_missing, Duration::from_secs(2)).unwrap();
     assert!(!r_err.ok);
@@ -738,7 +735,7 @@ fn fast_path_never_blocks_behind_stalled_gpu_scouts() {
         "/repo/.git",
         "/repo",
         ToolName::AiraInspect,
-        serde_json::json!({"target": "src/main.rs", "operation": "target"}),
+        serde_json::json!({"target": "src/main.rs", "operation": "explain"}),
     );
     let inspect_resp = UnixRpcClient::call(&sock, &inspect_req, Duration::from_secs(1))
         .expect("fast inspect must succeed");
@@ -1102,7 +1099,7 @@ fn long_sync_and_embed_never_starve_fast_pool_and_scoped_health_reports_index_st
             "/repo-0/.git",
             "/repo-0",
             ToolName::AiraInspect,
-            serde_json::json!({"target": "src/main.rs", "operation": "target"}),
+            serde_json::json!({"target": "src/main.rs", "operation": "explain"}),
         ),
         Duration::from_secs(1),
     )
@@ -1179,7 +1176,7 @@ fn inspect_request(id: &str, target: &str) -> RpcRequest {
         "/repo/.git",
         "/repo",
         ToolName::AiraInspect,
-        serde_json::json!({"target": target, "operation": "target"}),
+        serde_json::json!({"target": target, "operation": "explain"}),
     )
 }
 

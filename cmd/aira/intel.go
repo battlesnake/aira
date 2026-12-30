@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,7 +25,9 @@ var newIntelClient = func() *intelclient.Client {
 	return intelclient.NewClient()
 }
 
-func runIntelCommand(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
+// runIntelCommand runs one intel subcommand. jsonAsked is an explicit --json: `inspect` prints text
+// without it, also into a pipe, because its reader is an agent.
+func runIntelCommand(ctx context.Context, argv []string, scopeDirOption string, jsonAsked, renderJSON bool, stdout, stderr io.Writer) int {
 	if len(argv) == 0 || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
 		return renderIntelHelp(renderJSON, stdout, stderr)
 	}
@@ -36,7 +39,7 @@ func runIntelCommand(ctx context.Context, argv []string, scopeDirOption string, 
 
 	switch sub {
 	case "inspect":
-		return runIntelInspect(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
+		return runIntelInspect(ctx, rest, scopeDirOption, jsonAsked, stdout, stderr)
 	case "docs":
 		return runIntelDocs(ctx, rest, scopeDirOption, renderJSON, stdout, stderr)
 	case "impact":
@@ -65,7 +68,7 @@ func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	// The size limit of the whole reply, in tokens of 4 bytes.
 	budget := fmt.Sprintf("[--budget N (default %d, maximum %d)]", intelclient.DefaultBudgetTokens, intelclient.MaxBudgetTokens)
 	usage := []map[string]string{
-		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op target|symbol|outline|find] [--names a,b] [--kind K,K] [--path P] [--slices] [--commits] " + budget},
+		{"subcommand": "inspect", "usage": "aira intel inspect [<target>] [--targets a,b,c] [--op " + strings.Join(intelclient.InspectOperations, "|") + "] [--names a,b] [--kind K,K] [--path P] [--slices] " + budget},
 		{"subcommand": "docs", "usage": "aira intel docs [--op section|toc|ledger|search|index_hint|map] [--path P] [--section S] [--ids a,b] [--query Q] " + budget},
 		{"subcommand": "impact", "usage": "aira intel impact [--op preflight|diff_diagnostics|pr_snapshot|query_structured] [--targets a,b] [--base REF] [--checkers a,b] [--path P] [--selector S] " + budget},
 		{"subcommand": "diagnose", "usage": "aira intel diagnose [<log-path|job-name>] [--log-path P] [--job-name N] [--exit-code CODE] [--terminated-by REASON] [--slices] " + budget},
@@ -80,6 +83,7 @@ func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		return render(core.Response{OK: true, Code: "OK", Data: usage}, true, stdout, stderr)
 	}
 	_, _ = fmt.Fprintln(stdout, "Usage: aira [--scope-dir DIR] intel <subcommand> [flags] [--json]")
+	_, _ = fmt.Fprintln(stdout, "inspect prints text; --json gives its lists.")
 	for _, row := range usage {
 		_, _ = fmt.Fprintf(stdout, "  %-10s %s\n", row["subcommand"], row["usage"])
 	}
@@ -155,6 +159,36 @@ func renderIntel(resp intelclient.Response, indent string, renderJSON bool, stdo
 	if len(resp.Data) > 0 && string(resp.Data) != "null" {
 		_ = writeIntelJSON(stdout, resp.Data, indent)
 	}
+	return exit
+}
+
+// renderInspectText prints the text of the reply and nothing around it. A reply that is no full
+// answer begins with its code, and the text says itself what is cut. covers: AIRA-433
+func renderInspectText(resp intelclient.Response, stdout, stderr io.Writer) int {
+	exit := intelResponseExit(resp)
+	head := stdout
+	if !resp.OK {
+		head = stderr
+	}
+	if resp.Code != "" {
+		_, _ = fmt.Fprintf(head, "%s: %s\n", resp.Code, resp.Message)
+	} else if resp.Message != "" {
+		_, _ = fmt.Fprintln(head, resp.Message)
+	}
+	if state := resp.IndexState; state != nil && strings.TrimSpace(state.LastSyncError) != "" {
+		_, _ = fmt.Fprintf(stdout, "note: the last sync of the index failed: %s\n", strings.TrimSpace(state.LastSyncError))
+	}
+	if len(resp.Data) == 0 || string(resp.Data) == "null" {
+		return exit
+	}
+	var data struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(resp.Data, &data); err != nil || data.Text == "" {
+		_, _ = fmt.Fprintln(stderr, "E_INTEL_PROTOCOL: the reply has no text; use --json, or restart aira-intel with the version of this aira")
+		return max(exit, 4)
+	}
+	_, _ = io.WriteString(stdout, data.Text)
 	return exit
 }
 
@@ -289,7 +323,7 @@ func parseUint64Flag(vals []string, flagName string) (*uint64, error) {
 
 func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, renderJSON bool, stdout, stderr io.Writer) int {
 	flags, err := parseIntelFlags(argv,
-		map[string]bool{"slices": true, "include-slices": true, "commits": true},
+		map[string]bool{"slices": true, "include-slices": true},
 		map[string]bool{"target": true, "targets": true, "op": true, "operation": true, "names": true, "name": true, "kind": true, "path": true, "budget": true, "budget-tokens": true},
 	)
 	if err != nil {
@@ -319,15 +353,9 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 	if op == "" {
 		op = lastFlagValue(flags.values["op"])
 	}
-	if op == "" {
-		if len(names) > 0 {
-			op = "symbol"
-		} else {
-			op = "target"
-		}
-	}
-	if op != "target" && op != "symbol" && op != "outline" && op != "find" {
-		return renderIntelArgError(fmt.Errorf("%s: invalid inspect operation %q (allowed: target, symbol, outline, find)", intelclient.CodeIntelArgumentInvalid, op), renderJSON, stdout, stderr)
+	op = intelclient.InspectOperation(op, names)
+	if !slices.Contains(intelclient.InspectOperations, op) {
+		return renderIntelArgError(fmt.Errorf("%s: invalid inspect operation %q (allowed: %s)", intelclient.CodeIntelArgumentInvalid, op, strings.Join(intelclient.InspectOperations, ", ")), renderJSON, stdout, stderr)
 	}
 	budget, err := parseUint32Flag(append(flags.values["budget"], flags.values["budget-tokens"]...), "budget")
 	if err != nil {
@@ -338,10 +366,6 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 		includeSlices = &v
 	} else if v, ok := flags.bools["include-slices"]; ok {
 		includeSlices = &v
-	}
-	var includeCommits *bool
-	if v, ok := flags.bools["commits"]; ok {
-		includeCommits = &v
 	}
 	path := lastFlagValue(flags.values["path"])
 	targetHint := target
@@ -355,16 +379,19 @@ func runIntelInspect(ctx context.Context, argv []string, scopeDirOption string, 
 		return renderIntelArgError(err, renderJSON, stdout, stderr)
 	}
 	resp := newIntelClient().Inspect(ctx, scope, intelclient.InspectParams{
-		Target:         target,
-		Targets:        targets,
-		Operation:      op,
-		Names:          names,
-		Kinds:          splitCSVFlags(flags.values["kind"]),
-		Path:           path,
-		IncludeSlices:  includeSlices,
-		IncludeCommits: includeCommits,
-		BudgetTokens:   budget,
+		Target:        target,
+		Targets:       targets,
+		Operation:     op,
+		Names:         names,
+		Kinds:         splitCSVFlags(flags.values["kind"]),
+		Path:          path,
+		IncludeSlices: includeSlices,
+		AsText:        !renderJSON,
+		BudgetTokens:  budget,
 	})
+	if !renderJSON {
+		return renderInspectText(resp, stdout, stderr)
+	}
 	return renderIntelRead(resp, renderJSON, stdout, stderr)
 }
 

@@ -79,7 +79,7 @@ SUBCOMMANDS:\n\
   ping        [--socket PATH] [--direct]\n\
   index       [--repo PATH] [--scip PATH] [--force] [--socket PATH] [--direct]\n\
   sync        [--repo PATH] [--force] [--socket PATH] [--direct]\n\
-  inspect     <TARGET> [--targets A,B,C] [--op target|symbol|outline|find] [--names A,B] [--kind K,K] [--path P] [--include-slices] [--include-commits]\n\
+  inspect     <TARGET> [--targets A,B,C] [--op explain|refs|tests|symbol|outline|find] [--names A,B] [--kind K,K] [--path P] [--include-slices]\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   docs        --op section|toc|ledger|search|index_hint|map [--path PATH] [--section SEC]\n\
               [--ids ID1,ID2] [--query Q] [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
@@ -508,7 +508,7 @@ fn cmd_sync(args: &[String]) -> i32 {
 }
 
 fn cmd_inspect(args: &[String]) -> i32 {
-    let parsed = match parse_args(args, &["include-slices", "include-commits", "direct"]) {
+    let parsed = match parse_args(args, &["include-slices", "direct"]) {
         Ok(p) => p,
         Err(e) => return emit_error("cli-inspect", codes::E_ARGUMENT_INVALID, e),
     };
@@ -521,7 +521,6 @@ fn cmd_inspect(args: &[String]) -> i32 {
         "kind",
         "path",
         "include-slices",
-        "include-commits",
         "budget",
         "repo",
         "socket",
@@ -557,7 +556,9 @@ fn cmd_inspect(args: &[String]) -> i32 {
     }
 
     let operation = match parsed.get("op").or_else(|| parsed.get("operation")) {
-        None | Some("target") => InspectOperation::Target,
+        None | Some("explain") => InspectOperation::Explain,
+        Some("refs") => InspectOperation::Refs,
+        Some("tests") => InspectOperation::Tests,
         Some("symbol") => InspectOperation::Symbol,
         Some("outline") => InspectOperation::Outline,
         Some("find") => InspectOperation::Find,
@@ -566,7 +567,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
                 "cli-inspect",
                 codes::E_ARGUMENT_INVALID,
                 format!(
-                    "unknown inspect operation {other:?} (expected target|symbol|outline|find)"
+                    "unknown inspect operation {other:?} (expected explain|refs|tests|symbol|outline|find)"
                 ),
             );
         }
@@ -608,9 +609,9 @@ fn cmd_inspect(args: &[String]) -> i32 {
         } else {
             None
         },
-        include_commits: parsed.has("include-commits").then_some(true),
         budget_tokens: budget,
         scope_dir: None,
+        as_text: false,
     };
 
     let mut req = RpcRequest::new(
