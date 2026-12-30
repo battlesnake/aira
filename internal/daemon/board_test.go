@@ -608,7 +608,7 @@ func (m *memBoardStore) ListMessages(_ context.Context, input domain.ListMessage
 	return out, nil
 }
 
-func (m *memBoardStore) GetMessage(_ context.Context, msgID string, full bool) (domain.Message, error) {
+func (m *memBoardStore) GetMessage(_ context.Context, msgID, _ string, full bool) (domain.Message, error) {
 	if err := domain.ValidateMessageID(msgID); err != nil {
 		return domain.Message{}, err
 	}
@@ -1932,7 +1932,7 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 		if resp.OK || resp.Code != domain.CodeMsgNotRecipient {
 			t.Fatalf("atomic batch resp=%+v, want E_MSG_NOT_RECIPIENT", resp)
 		}
-		got, _ := ms.GetMessage(context.Background(), m1.Message.ID, true)
+		got, _ := ms.GetMessage(context.Background(), m1.Message.ID, "", true)
 		if len(got.ReceiptItems) != 0 {
 			t.Fatalf("partial receipt committed on %s: %+v", m1.Message.ID, got.ReceiptItems)
 		}

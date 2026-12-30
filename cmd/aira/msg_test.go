@@ -378,7 +378,7 @@ func TestMsgCLISubverbs(t *testing.T) {
 		t.Fatalf("ack batch: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 4. nack requires reason; seen forbids reason; done works
+	// 4. nack requires reason; done works
 	code, out, _ = run("msg", "nack", "MSG-1", "--as", "agent-b")
 	if code != 2 || !strings.Contains(out, domain.CodeMsgReasonRequired) {
 		t.Fatalf("nack missing reason: code=%d out=%q", code, out)
@@ -386,14 +386,6 @@ func TestMsgCLISubverbs(t *testing.T) {
 	code, _, errOut = run("msg", "nack", "MSG-1", "--as", "agent-b", "--reason", "blocked")
 	if code != 0 {
 		t.Fatalf("nack: code=%d err=%q", code, errOut)
-	}
-	code, out, _ = run("msg", "seen", "MSG-1", "--as", "agent-b", "--reason", "nope")
-	if code != 2 || !strings.Contains(out, domain.CodeMsgInvalid) {
-		t.Fatalf("seen with reason: code=%d out=%q", code, out)
-	}
-	code, _, errOut = run("msg", "seen", "MSG-1", "--as", "agent-b")
-	if code != 0 {
-		t.Fatalf("seen: code=%d err=%q", code, errOut)
 	}
 	code, _, errOut = run("msg", "done", "MSG-1", "--as", "agent-b", "--reason", "merged")
 	if code != 0 {
@@ -811,7 +803,6 @@ func TestMCPMsgToolOperationsAndIdentityEnforcement(t *testing.T) {
 		{map[string]any{"operation": "ack", "agent": "b", "msg_id": "MSG-1"}, core.VerbMsgReceipt},
 		{map[string]any{"operation": "done", "agent": "b", "msg_ids": []string{"MSG-1", "MSG-2"}, "reason": "ok"}, core.VerbMsgReceipt},
 		{map[string]any{"operation": "nack", "agent": "b", "msg_id": "MSG-1", "reason": "blocked"}, core.VerbMsgReceipt},
-		{map[string]any{"operation": "seen", "agent": "b", "msg_id": "MSG-1"}, core.VerbMsgReceipt},
 		{map[string]any{"operation": "subscribe", "agent": "b", "projects": []string{"aira"}}, core.VerbMsgSubscribe},
 		{map[string]any{"operation": "unsubscribe", "agent": "b"}, core.VerbMsgUnsubscribe},
 		{map[string]any{"operation": "ls", "project": "aira"}, core.VerbMsgLs},

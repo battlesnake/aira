@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -9,17 +10,14 @@ import (
 type ReceiptEventKind string
 
 const (
-	ReceiptEventMarkSeen ReceiptEventKind = "seen"
-	ReceiptEventAck      ReceiptEventKind = "ack"
-	ReceiptEventNack     ReceiptEventKind = "nack"
-	ReceiptEventDone     ReceiptEventKind = "done"
+	ReceiptEventAck  ReceiptEventKind = "ack"
+	ReceiptEventNack ReceiptEventKind = "nack"
+	ReceiptEventDone ReceiptEventKind = "done"
 )
 
 // ReceiptEventKindFromState converts a persisted ReceiptState to its matching event kind.
 func ReceiptEventKindFromState(state ReceiptState) (ReceiptEventKind, error) {
 	switch state {
-	case ReceiptStateSeen:
-		return ReceiptEventMarkSeen, nil
 	case ReceiptStateAcked:
 		return ReceiptEventAck, nil
 	case ReceiptStateNacked:
@@ -27,7 +25,7 @@ func ReceiptEventKindFromState(state ReceiptState) (ReceiptEventKind, error) {
 	case ReceiptStateDone:
 		return ReceiptEventDone, nil
 	default:
-		return "", newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: seen, ack, nack, done", state)
+		return "", newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: ack, nack, done", state)
 	}
 }
 
@@ -97,13 +95,6 @@ func RestoreReceiptSM(msgID, by string, state ReceiptState, reason string, seq i
 		if reason != "" || seq != 0 {
 			return ReceiptSM{}, newBoardError(CodeMsgInvalid, "none receipt must have empty reason and seq 0")
 		}
-	case ReceiptStateSeen:
-		if reason != "" {
-			return ReceiptSM{}, newBoardError(CodeMsgInvalid, "seen receipt must not carry a reason")
-		}
-		if seq == 0 {
-			return ReceiptSM{}, newBoardError(CodeMsgInvalid, "persisted receipt requires seq > 0")
-		}
 	case ReceiptStateAcked, ReceiptStateDone:
 		if seq == 0 {
 			return ReceiptSM{}, newBoardError(CodeMsgInvalid, "persisted receipt requires seq > 0")
@@ -141,26 +132,9 @@ func (sm *ReceiptSM) UpdatedAt() time.Time { return sm.updatedAt }
 func (sm *ReceiptSM) LegalNextStates() []ReceiptState {
 	switch sm.state {
 	case ReceiptStateNone:
-		return []ReceiptState{ReceiptStateSeen, ReceiptStateAcked, ReceiptStateNacked, ReceiptStateDone}
-	case ReceiptStateSeen:
 		return []ReceiptState{ReceiptStateAcked, ReceiptStateNacked, ReceiptStateDone}
 	case ReceiptStateAcked:
 		return []ReceiptState{ReceiptStateNacked, ReceiptStateDone}
-	case ReceiptStateNacked, ReceiptStateDone:
-		return nil
-	default:
-		return nil
-	}
-}
-
-func receiptLegalNextStrings(state ReceiptState) []string {
-	switch state {
-	case ReceiptStateNone:
-		return []string{string(ReceiptStateSeen), string(ReceiptStateAcked), string(ReceiptStateNacked), string(ReceiptStateDone)}
-	case ReceiptStateSeen:
-		return []string{string(ReceiptStateAcked), string(ReceiptStateNacked), string(ReceiptStateDone)}
-	case ReceiptStateAcked:
-		return []string{string(ReceiptStateNacked), string(ReceiptStateDone)}
 	default:
 		return nil
 	}
@@ -224,8 +198,6 @@ func (sm *ReceiptSM) Transition(parent *MessageSM, ev ReceiptEvent) (ReceiptTran
 	// Validate event kind before guards so unknown verbs fail as E_MSG_INVALID.
 	var targetState ReceiptState
 	switch ev.Kind {
-	case ReceiptEventMarkSeen:
-		targetState = ReceiptStateSeen
 	case ReceiptEventAck:
 		targetState = ReceiptStateAcked
 	case ReceiptEventNack:
@@ -233,7 +205,7 @@ func (sm *ReceiptSM) Transition(parent *MessageSM, ev ReceiptEvent) (ReceiptTran
 	case ReceiptEventDone:
 		targetState = ReceiptStateDone
 	default:
-		return ReceiptTransitionResult{}, newBoardError(CodeMsgInvalid, "unknown receipt event %q; allowed: seen, ack, nack, done", ev.Kind)
+		return ReceiptTransitionResult{}, newBoardError(CodeMsgInvalid, "unknown receipt event %q; allowed: ack, nack, done", ev.Kind)
 	}
 
 	// Guard 1: Parent MessageSM.Resolve(now) must be Open.
@@ -264,137 +236,40 @@ func (sm *ReceiptSM) Transition(parent *MessageSM, ev ReceiptEvent) (ReceiptTran
 	if err := ValidateMessageReason(reason); err != nil {
 		return ReceiptTransitionResult{}, err
 	}
-	if ev.Kind == ReceiptEventMarkSeen && reason != "" {
-		return ReceiptTransitionResult{}, newBoardError(CodeMsgInvalid, "seen receipt forbids reason")
-	}
 	if ev.Kind == ReceiptEventNack && reason == "" {
 		return ReceiptTransitionResult{}, newBoardError(CodeMsgReasonRequired, "nack receipt requires a non-empty reason")
 	}
 
 	// Evaluate SM-4 transition table.
 	prev := sm.state
-	switch prev {
-	case ReceiptStateNone:
+	legal := sm.LegalNextStates()
+	changed := false
+	switch {
+	case targetState == prev && reason == sm.reason:
+		// The same answer again is a retry.
+	case targetState == prev:
+		return ReceiptTransitionResult{}, newBoardError(CodeMsgReceiptConflict, "receipt for %s by %s is already %s with a different reason", sm.msgID, sm.by, prev)
+	case slices.Contains(legal, targetState):
 		sm.apply(targetState, reason, ev.Now)
-		return ReceiptTransitionResult{
-			Previous: prev,
-			Current:  targetState,
-			Reason:   reason,
-			Changed:  true,
-			Target:   parent.From(),
-		}, nil
-
-	case ReceiptStateSeen:
-		if targetState == ReceiptStateSeen {
-			return ReceiptTransitionResult{
-				Previous: prev,
-				Current:  prev,
-				Reason:   sm.reason,
-				Changed:  false,
-				Target:   parent.From(),
-			}, nil
-		}
-		sm.apply(targetState, reason, ev.Now)
-		return ReceiptTransitionResult{
-			Previous: prev,
-			Current:  targetState,
-			Reason:   reason,
-			Changed:  true,
-			Target:   parent.From(),
-		}, nil
-
-	case ReceiptStateAcked:
-		switch targetState {
-		case ReceiptStateAcked:
-			if reason == sm.reason {
-				return ReceiptTransitionResult{
-					Previous: prev,
-					Current:  prev,
-					Reason:   sm.reason,
-					Changed:  false,
-					Target:   parent.From(),
-				}, nil
-			}
-			return ReceiptTransitionResult{}, newBoardError(
-				CodeMsgReceiptConflict,
-				"receipt for %s by %s is already ack with a different reason",
-				sm.msgID,
-				sm.by,
-			)
-		case ReceiptStateNacked, ReceiptStateDone:
-			sm.apply(targetState, reason, ev.Now)
-			return ReceiptTransitionResult{
-				Previous: prev,
-				Current:  targetState,
-				Reason:   reason,
-				Changed:  true,
-				Target:   parent.From(),
-			}, nil
-		default:
-			return ReceiptTransitionResult{}, newTransitionError(
-				"receipt",
-				string(prev),
-				string(ev.Kind),
-				receiptLegalNextStrings(prev),
-				"",
-			)
-		}
-
-	case ReceiptStateNacked:
-		if targetState == ReceiptStateNacked {
-			if reason == sm.reason {
-				return ReceiptTransitionResult{
-					Previous: prev,
-					Current:  prev,
-					Reason:   sm.reason,
-					Changed:  false,
-					Target:   parent.From(),
-				}, nil
-			}
-			return ReceiptTransitionResult{}, newBoardError(
-				CodeMsgReceiptConflict,
-				"receipt for %s by %s is already nack with a different reason",
-				sm.msgID,
-				sm.by,
-			)
-		}
-		return ReceiptTransitionResult{}, newTransitionError(
-			"receipt",
-			string(prev),
-			string(ev.Kind),
-			receiptLegalNextStrings(prev),
-			"nack receipt is terminal",
-		)
-
-	case ReceiptStateDone:
-		if targetState == ReceiptStateDone {
-			if reason == sm.reason {
-				return ReceiptTransitionResult{
-					Previous: prev,
-					Current:  prev,
-					Reason:   sm.reason,
-					Changed:  false,
-					Target:   parent.From(),
-				}, nil
-			}
-			return ReceiptTransitionResult{}, newBoardError(
-				CodeMsgReceiptConflict,
-				"receipt for %s by %s is already done with a different reason",
-				sm.msgID,
-				sm.by,
-			)
-		}
-		return ReceiptTransitionResult{}, newTransitionError(
-			"receipt",
-			string(prev),
-			string(ev.Kind),
-			receiptLegalNextStrings(prev),
-			"done receipt is terminal",
-		)
-
+		changed = true
 	default:
-		return ReceiptTransitionResult{}, newBoardError(CodeMsgInvalid, "unknown receipt state %q", prev)
+		names := make([]string, len(legal))
+		for i, state := range legal {
+			names[i] = string(state)
+		}
+		detail := ""
+		if len(legal) == 0 {
+			detail = string(prev) + " receipt is terminal"
+		}
+		return ReceiptTransitionResult{}, newTransitionError("receipt", string(prev), string(ev.Kind), names, detail)
 	}
+	return ReceiptTransitionResult{
+		Previous: prev,
+		Current:  sm.state,
+		Reason:   sm.reason,
+		Changed:  changed,
+		Target:   parent.From(),
+	}, nil
 }
 
 func (sm *ReceiptSM) apply(next ReceiptState, reason string, now time.Time) {

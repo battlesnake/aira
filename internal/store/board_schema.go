@@ -116,15 +116,29 @@ const boardCursorsDDL = `CREATE TABLE IF NOT EXISTS board_cursors (
             updated_at TEXT NOT NULL
         )`
 
-// rebuildBoardCursorsV5 replaces the two-phase cursor with one read position:
-// where the last poll got to. Without the copy every session on the machine
-// would be told of the whole retained backlog again.
-func rebuildBoardCursorsV5(ctx context.Context, conn *sql.Conn) error {
+// boardDeliveriesDDL records, once per message and recipient, when a command
+// run under the recipient's name was given the message.
+//
+// covers: AIRA-435
+const boardDeliveriesDDL = `CREATE TABLE IF NOT EXISTS board_deliveries (
+            msg_id      TEXT NOT NULL,
+            agent       TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            PRIMARY KEY (msg_id, agent)
+        )`
+
+// rebuildBoardV5 replaces the two-phase cursor with one read position, where
+// the last poll got to, and the receipt state "seen" with a delivery. Without
+// the copy every session on the machine would be told of the whole retained
+// backlog again.
+func rebuildBoardV5(ctx context.Context, conn *sql.Conn) error {
 	for _, stmt := range []string{
 		`ALTER TABLE board_cursors RENAME TO board_cursors_v4`,
 		boardCursorsDDL,
 		`INSERT INTO board_cursors(agent, read_seq, updated_at) SELECT agent, delivered_seq, updated_at FROM board_cursors_v4`,
 		`DROP TABLE board_cursors_v4`,
+		`INSERT INTO board_deliveries(msg_id, agent, received_at) SELECT msg_id, by_agent, updated_at FROM board_receipts`,
+		`DELETE FROM board_receipts WHERE state = 'seen'`,
 	} {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			return err

@@ -28,7 +28,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			"operation": {
 				Type:        "string",
 				Enum:        ops,
-				Description: "Board operation: post, ack, nack, done, seen, poll, subscribe, unsubscribe, agents, ls, show, close, or redact",
+				Description: "Board operation: post, ack, nack, done, poll, subscribe, unsubscribe, agents, ls, show, close, or redact",
 			},
 			"agent": {
 				Type:        "string",
@@ -41,7 +41,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			"msg_ids": {
 				Type:        "array",
 				Items:       map[string]string{"type": "string"},
-				Description: "Batch target message IDs for ack, nack, done, or seen",
+				Description: "Batch target message IDs for ack, nack, or done",
 			},
 			"body": {
 				Type:        "string",
@@ -111,7 +111,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			},
 			"reason": {
 				Type:        "string",
-				Description: "Receipt reason (required for nack, optional for ack/done, forbidden for seen)",
+				Description: "Receipt reason (required for nack, optional for ack/done)",
 			},
 			"since": {
 				Type:        "integer",
@@ -161,7 +161,7 @@ func registerMsgMCPTool(server *mcpServer) {
 	binding := mcpToolBinding{
 		tool: mcpTool{
 			Name:        core.MsgMCPToolName,
-			Description: "Machine-wide, out-of-git agent messageboard (post, receipts ack/nack/done/seen, poll with optional bounded wait_ms 0..25000, subscribe/unsubscribe, agents, ls, show, close, redact). Projectless; requires explicit agent or attested session env.",
+			Description: "Machine-wide, out-of-git agent messageboard (post, receipts ack/nack/done, poll with optional bounded wait_ms 0..25000, subscribe/unsubscribe, agents, ls, show, close, redact). Projectless; requires explicit agent or attested session env.",
 			InputSchema: schema,
 			Annotations: mcpToolAnnotations{
 				ReadOnlyHint:    false,
@@ -316,7 +316,7 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		}
 		return dispatch(ctx, req), nil
 
-	case "ack", "nack", "done", "seen":
+	case "ack", "nack", "done":
 		agent, idErr := resolveMCPBoardAgent(values)
 		if idErr != nil {
 			return boardErrorResponse(idErr), nil
@@ -533,7 +533,11 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if full != nil {
 			fullVal = *full
 		}
-		req, reqErr := core.BuildMsgShowRequest(msgID, fullVal)
+		reader, idErr := resolveMCPBoardAgent(values)
+		if idErr != nil && domain.BoardErrorCode(idErr) != domain.CodeMsgAgentRequired {
+			return boardErrorResponse(idErr), nil
+		}
+		req, reqErr := core.BuildMsgShowRequest(msgID, reader, fullVal)
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}

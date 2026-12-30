@@ -211,26 +211,25 @@ func ValidateMessageState(s MessageState) error {
 }
 
 // ReceiptState is the per-(msg_id, by_agent) state owned by ReceiptSM.
-// Persisted/wire values are "seen", "ack", "nack", "done"; "none" represents
+// Persisted/wire values are "ack", "nack", "done"; "none" represents
 // the initial unreceipted state before any row exists.
 type ReceiptState string
 
 const (
 	ReceiptStateNone   ReceiptState = "none"
-	ReceiptStateSeen   ReceiptState = "seen"
 	ReceiptStateAcked  ReceiptState = "ack"
 	ReceiptStateNacked ReceiptState = "nack"
 	ReceiptStateDone   ReceiptState = "done"
 )
 
 // ValidateReceiptState checks whether s is a valid persisted receipt state
-// ("seen", "ack", "nack", "done").
+// ("ack", "nack", "done").
 func ValidateReceiptState(s ReceiptState) error {
 	switch s {
-	case ReceiptStateSeen, ReceiptStateAcked, ReceiptStateNacked, ReceiptStateDone:
+	case ReceiptStateAcked, ReceiptStateNacked, ReceiptStateDone:
 		return nil
 	default:
-		return newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: seen, ack, nack, done", s)
+		return newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: ack, nack, done", s)
 	}
 }
 
@@ -364,12 +363,22 @@ func NormaliseMessageRefs(refs []string) ([]string, error) {
 
 // Canonical domain structs.
 
-// ReceiptSummary is a read-only projection of child ReceiptSM counts for a Message.
+// ReceiptSummary counts the agents that were given a message and those that
+// answered it.
 type ReceiptSummary struct {
-	Seen   int `json:"seen"`
-	Acked  int `json:"acked"`
-	Nacked int `json:"nacked"`
-	Done   int `json:"done"`
+	Received int `json:"received"`
+	Acked    int `json:"acked"`
+	Nacked   int `json:"nacked"`
+	Done     int `json:"done"`
+}
+
+// Delivery records that a command run under Agent's name was given a message
+// that is addressed to it. It does not say that anyone read the message.
+//
+// covers: AIRA-435
+type Delivery struct {
+	Agent      string `json:"agent"`
+	ReceivedAt string `json:"received_at"`
 }
 
 // SummarizeReceipts computes a ReceiptSummary from a slice of receipts.
@@ -377,8 +386,6 @@ func SummarizeReceipts(receipts []Receipt) ReceiptSummary {
 	var sum ReceiptSummary
 	for _, r := range receipts {
 		switch r.State {
-		case ReceiptStateSeen:
-			sum.Seen++
 		case ReceiptStateAcked:
 			sum.Acked++
 		case ReceiptStateNacked:
@@ -421,6 +428,10 @@ type Message struct {
 	ClosedBy      string          `json:"closed_by,omitempty"`
 	Receipts      *ReceiptSummary `json:"receipts,omitempty"`
 	ReceiptItems  []Receipt       `json:"receipt_items,omitempty"`
+	// Deliveries and Audience are filled by show. Audience names the agents that
+	// receive this broadcast and used the board within BoardActiveWindow.
+	Deliveries []Delivery `json:"deliveries,omitempty"`
+	Audience   []string   `json:"audience,omitempty"`
 }
 
 // Preview returns a copy of m with Body capped at <= maxBytes on a valid UTF-8
@@ -928,7 +939,7 @@ type BoardStore interface {
 	Unsubscribe(ctx context.Context, agent string) (SubscriptionRecord, error)
 	GetSubscription(ctx context.Context, agent string) (SubscriptionRecord, error)
 	ListMessages(ctx context.Context, input ListMessagesInput) ([]Message, error)
-	GetMessage(ctx context.Context, msgID string, full bool) (Message, error)
+	GetMessage(ctx context.Context, msgID, reader string, full bool) (Message, error)
 	CloseMessage(ctx context.Context, input CloseInput) (CloseResult, error)
 	RedactMessage(ctx context.Context, input RedactInput) (RedactResult, error)
 	TicketThreadSummary(ctx context.Context, ticketID string) (TicketThreadSummary, error)

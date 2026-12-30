@@ -2,7 +2,7 @@
 
 **Status:** Frozen (Wave 0 Contract)  
 **Protocol Version:** `1`  
-**Schema Version:** `stateSchemaVersion = 5` (v3 board tables, v4 `board_contacts`, v5 one read position per agent; all in machine-wide `store.DB`)  
+**Schema Version:** `stateSchemaVersion = 5` (v3 board tables, v4 `board_contacts`, v5 one read position per agent and `board_deliveries`; all in machine-wide `store.DB`)  
 **Scope:** SQLite schema v3 DDL, wire JSON contracts, stable error codes, all 7 encapsulated state machines, caller identity resolution, and the `domain.BoardStore` interface for `aira msg`.
 
 ---
@@ -136,14 +136,27 @@ CREATE TABLE IF NOT EXISTS board_contacts (
 );
 ```
 
+Schema v5 (AIRA-435) records who was given a message:
+
+```sql
+CREATE TABLE IF NOT EXISTS board_deliveries (
+    msg_id      TEXT NOT NULL,
+    agent       TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    PRIMARY KEY (msg_id, agent)
+);
+```
+
 ### Column & Retention Notes
+
+- **`board_deliveries`:** one row per message and recipient, written the first time a non-peek response carried that message to that recipient (poll, scoped wait, show), or when the agent sent a receipt for it. The first time stands. Writing it allocates no `seq` and appends no event, so it wakes and notifies nobody. Deleted with its message by retention.
 
 - **`board_subscriptions.filters_json`:** the saved filters, or `null` after an explicit unsubscribe. No row means the agent never chose.
 
 - **Message ID format:** `MSG-<n>` (`^MSG-[1-9][0-9]*$`) allocated from `board_meta.next_msg_num` inside the posting transaction.
 - **Timestamps:** RFC 3339 UTC (`time.RFC3339Nano` or `time.RFC3339`). Empty string `''` represents absent `expires_at` / `closed_at`.
 - **`board_messages.state`:** `"open" | "closed" | "expired" | "redacted"`.
-- **`board_receipts.state`:** `"seen" | "ack" | "nack" | "done"` (matches wire JSON and CLI subverbs; `"none"` is the in-memory initial state of `ReceiptSM` when no row exists).
+- **`board_receipts.state`:** `"ack" | "nack" | "done"` (matches wire JSON and CLI subverbs; `"none"` is the in-memory initial state of `ReceiptSM` when no row exists).
 - **`board_cursors.read_seq`:** an unscoped, non-peek poll by this agent has returned everything up to here. Nothing else moves it, and it never decreases. No row means 0.
 - **`board_events.event_kind`:** `"msg_posted" | "msg_closed" | "msg_redacted" | "receipt"`.
 - **Default Retention Compaction:** Triggered opportunistically during `PostMessage` in bounded batches (`<= 200` events per pass), preserving at least `10,000` events and `14 days` of history (configurable via env/test seams). Advances `board_meta.floor_seq` via `BoardLogSM.Compact` in the same SQLite transaction.
@@ -202,12 +215,12 @@ MCP servers share one working directory across sessions, so cwd/worktree inferen
   "body_bytes": 58,
   "state": "open",
   "expires_at": "2026-12-23T22:00:00Z",
-  "receipts": { "seen": 0, "acked": 1, "nacked": 0, "done": 0 }
+  "receipts": { "received": 2, "acked": 1, "nacked": 0, "done": 0 }
 }
 ```
 - `body_truncated` and `body_bytes` are omitted when `body` is not truncated (`omitempty`).
 - `closed_at` and `closed_by` are omitted unless closed (`omitempty`).
-- `receipt_items` (`[]Receipt`) is populated on `show` and omitted on `poll`/`ls`.
+- `receipt_items` (`[]Receipt`), `deliveries` (`[{agent, received_at}]`) and, for a broadcast, `audience` (names active in the last 24 hours that receive it) are populated on `show` and omitted on `poll`/`ls`.
 
 #### `Receipt`
 ```json
@@ -274,7 +287,7 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 ### 4.3 MCP Folded Tool (`aira_msg`)
 
 Single projectless tool `aira_msg`:
-- `operation`: `"post" | "ack" | "nack" | "done" | "seen" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact"`.
+- `operation`: `"post" | "ack" | "nack" | "done" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact"`.
 - `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait` as a background task.
 
 ---
@@ -291,7 +304,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_CLOSED` | 1 | State conflict | Receipt attempted on a `closed` message |
 | `E_MSG_EXPIRED` | 1 | State conflict | Receipt attempted on an `expired` message |
 | `E_MSG_REDACTED` | 1 | State conflict | Receipt attempted on a `redacted` message |
-| `E_MSG_INVALID` | 2 | Bad request | Malformed ID, identity, kind, label, NUL/invalid UTF-8, forbidden reason on `seen`, negative seq |
+| `E_MSG_INVALID` | 2 | Bad request | Malformed ID, identity, kind, label, NUL/invalid UTF-8, negative seq |
 | `E_MSG_NOT_FOUND` | 2 | Bad request | Referenced `MSG-<n>` does not exist |
 | `E_MSG_TOO_LARGE` | 2 | Bad request | Body `> 8,192` B, reason `> 512` B, refs `> 16`, ref `> 256` B, idempotency key `> 256` B |
 | `E_MSG_AGENT_REQUIRED` | 2 | Bad request | Caller identity missing or unattested on MCP |
@@ -349,21 +362,20 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 
 ### SM-4: `ReceiptSM` (`internal/domain/msg_receipt_sm.go`) — Strict Leaf
 
-- **States:** `none`, `seen`, `ack`, `nack`, `done`.
+- **States:** `none`, `ack`, `nack`, `done`.
 - **Guards (evaluated in strict order):**
   1. Parent `MessageSM.Resolve(now) == open` (else `E_MSG_CLOSED` / `E_MSG_EXPIRED` / `E_MSG_REDACTED`).
   2. `by != parent.From()` (else `E_MSG_SELF_RECEIPT`).
   3. If `parent.To() != ""` then `by == parent.To()` (else `E_MSG_NOT_RECIPIENT`).
-  4. Reason: UTF-8/no-NUL (`E_MSG_INVALID`), `<= 512` B (`E_MSG_TOO_LARGE`); forbidden on `seen` (`E_MSG_INVALID`); required non-empty on `nack` (`E_MSG_REASON_REQUIRED`); optional on `ack`/`done`.
+  4. Reason: UTF-8/no-NUL (`E_MSG_INVALID`), `<= 512` B (`E_MSG_TOO_LARGE`); required non-empty on `nack` (`E_MSG_REASON_REQUIRED`); optional on `ack`/`done`.
 - **Transition Table:**
 
-| Current \ Event | `seen` | `ack(reason?)` | `nack(reason)` | `done(reason?)` |
-|---|---|---|---|---|
-| `none` | `seen` | `ack` | `nack` | `done` |
-| `seen` | no-op | `ack` | `nack` | `done` |
-| `ack` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `nack` *(mid-flight block)* | `done` *(work finished)* |
-| `nack` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `E_MSG_TRANSITION_INVALID` |
-| `done` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` |
+| Current \ Event | `ack(reason?)` | `nack(reason)` | `done(reason?)` |
+|---|---|---|---|
+| `none` | `ack` | `nack` | `done` |
+| `ack` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `nack` *(mid-flight block)* | `done` *(work finished)* |
+| `nack` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `E_MSG_TRANSITION_INVALID` |
+| `done` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` |
 
 - **Side Effect:** On `Changed == true`, store allocates 1 `seq` from `BoardLogSM` and appends `board_events(event_kind='receipt', target_agent=parent.From())`.
 
@@ -412,7 +424,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 - `Unsubscribe(ctx, agent) (SubscriptionRecord, error)`
 - `GetSubscription(ctx, agent) (SubscriptionRecord, error)`
 - `ListMessages(ctx, ListMessagesInput) ([]Message, error)`
-- `GetMessage(ctx, msgID, full) (Message, error)`
+- `GetMessage(ctx, msgID, reader, full) (Message, error)`
 - `CloseMessage(ctx, CloseInput) (CloseResult, error)`
 - `RedactMessage(ctx, RedactInput) (RedactResult, error)`
 - `TicketThreadSummary(ctx, ticketID) (TicketThreadSummary, error)`

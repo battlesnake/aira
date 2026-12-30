@@ -58,6 +58,15 @@ func (r BoardReader) Receives(msg Message) bool {
 	return worksThere && openAtFirstContact(msg, first)
 }
 
+// Recipient reports whether msg is addressed to the agent: it is the direct
+// target, or it receives this broadcast.
+func (r BoardReader) Recipient(msg Message) bool {
+	if msg.To != "" {
+		return msg.To == r.agent && msg.From != r.agent
+	}
+	return r.Receives(msg)
+}
+
 // openAtFirstContact admits everything posted from first on and, before that,
 // what was at most BoardBacklogWindow old and still open. It depends only on
 // stored times, so a nudge and a later poll agree.

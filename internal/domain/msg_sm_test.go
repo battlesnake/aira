@@ -223,13 +223,12 @@ func TestBoardValidationHelpers(t *testing.T) {
 
 		// SummarizeReceipts.
 		sum := SummarizeReceipts([]Receipt{
-			{State: ReceiptStateSeen},
 			{State: ReceiptStateAcked},
 			{State: ReceiptStateAcked},
 			{State: ReceiptStateNacked},
 			{State: ReceiptStateDone},
 		})
-		if sum != (ReceiptSummary{Seen: 1, Acked: 2, Nacked: 1, Done: 1}) {
+		if sum != (ReceiptSummary{Acked: 2, Nacked: 1, Done: 1}) {
 			t.Fatalf("SummarizeReceipts = %+v", sum)
 		}
 	})
@@ -736,33 +735,23 @@ func TestReceiptSM_Matrix(t *testing.T) {
 
 	matrix := []testCase{
 		// From None
-		{"None + Seen -> Seen", ReceiptStateNone, "", ReceiptEventMarkSeen, "", ReceiptStateSeen, "", true, "", nil},
 		{"None + Ack -> Acked", ReceiptStateNone, "", ReceiptEventAck, "on it", ReceiptStateAcked, "on it", true, "", nil},
 		{"None + Nack -> Nacked", ReceiptStateNone, "", ReceiptEventNack, "blocked", ReceiptStateNacked, "blocked", true, "", nil},
 		{"None + Done -> Done", ReceiptStateNone, "", ReceiptEventDone, "PR #9", ReceiptStateDone, "PR #9", true, "", nil},
 
-		// From Seen
-		{"Seen + Seen -> no-op", ReceiptStateSeen, "", ReceiptEventMarkSeen, "", ReceiptStateSeen, "", false, "", nil},
-		{"Seen + Ack -> Acked", ReceiptStateSeen, "", ReceiptEventAck, "", ReceiptStateAcked, "", true, "", nil},
-		{"Seen + Nack -> Nacked", ReceiptStateSeen, "", ReceiptEventNack, "rate limited", ReceiptStateNacked, "rate limited", true, "", nil},
-		{"Seen + Done -> Done", ReceiptStateSeen, "", ReceiptEventDone, "", ReceiptStateDone, "", true, "", nil},
-
 		// From Acked
-		{"Acked + Seen -> E_MSG_TRANSITION_INVALID", ReceiptStateAcked, "ok", ReceiptEventMarkSeen, "", ReceiptStateAcked, "ok", false, CodeMsgTransitionInvalid, []string{"nack", "done"}},
 		{"Acked + Ack(same reason) -> no-op", ReceiptStateAcked, "ok", ReceiptEventAck, "ok", ReceiptStateAcked, "ok", false, "", nil},
 		{"Acked + Ack(different reason) -> E_MSG_RECEIPT_CONFLICT", ReceiptStateAcked, "ok", ReceiptEventAck, "different", ReceiptStateAcked, "ok", false, CodeMsgReceiptConflict, nil},
 		{"Acked + Nack -> Nacked (mid-flight block)", ReceiptStateAcked, "ok", ReceiptEventNack, "hit blocker", ReceiptStateNacked, "hit blocker", true, "", nil},
 		{"Acked + Done -> Done (work finished)", ReceiptStateAcked, "ok", ReceiptEventDone, "merged", ReceiptStateDone, "merged", true, "", nil},
 
 		// From Nacked (terminal)
-		{"Nacked + Seen -> E_MSG_TRANSITION_INVALID", ReceiptStateNacked, "nope", ReceiptEventMarkSeen, "", ReceiptStateNacked, "nope", false, CodeMsgTransitionInvalid, nil},
 		{"Nacked + Ack -> E_MSG_TRANSITION_INVALID", ReceiptStateNacked, "nope", ReceiptEventAck, "", ReceiptStateNacked, "nope", false, CodeMsgTransitionInvalid, nil},
 		{"Nacked + Nack(same reason) -> no-op", ReceiptStateNacked, "nope", ReceiptEventNack, "nope", ReceiptStateNacked, "nope", false, "", nil},
 		{"Nacked + Nack(different reason) -> E_MSG_RECEIPT_CONFLICT", ReceiptStateNacked, "nope", ReceiptEventNack, "other", ReceiptStateNacked, "nope", false, CodeMsgReceiptConflict, nil},
 		{"Nacked + Done -> E_MSG_TRANSITION_INVALID", ReceiptStateNacked, "nope", ReceiptEventDone, "", ReceiptStateNacked, "nope", false, CodeMsgTransitionInvalid, nil},
 
 		// From Done (terminal)
-		{"Done + Seen -> E_MSG_TRANSITION_INVALID", ReceiptStateDone, "shipped", ReceiptEventMarkSeen, "", ReceiptStateDone, "shipped", false, CodeMsgTransitionInvalid, nil},
 		{"Done + Ack -> E_MSG_TRANSITION_INVALID", ReceiptStateDone, "shipped", ReceiptEventAck, "", ReceiptStateDone, "shipped", false, CodeMsgTransitionInvalid, nil},
 		{"Done + Nack -> E_MSG_TRANSITION_INVALID", ReceiptStateDone, "shipped", ReceiptEventNack, "oops", ReceiptStateDone, "shipped", false, CodeMsgTransitionInvalid, nil},
 		{"Done + Done(same reason) -> no-op", ReceiptStateDone, "shipped", ReceiptEventDone, "shipped", ReceiptStateDone, "shipped", false, "", nil},
@@ -867,8 +856,6 @@ func TestReceiptSM_GuardsAndWireProjection(t *testing.T) {
 
 	// Guard 4: Reason rules.
 	rReason, _ := NewReceiptSM("MSG-21", "recip-b")
-	_, err = rReason.Transition(&parentDirect, ReceiptEvent{Kind: ReceiptEventMarkSeen, By: "recip-b", Reason: "nope", Now: t0})
-	assertBoardErrCode(t, err, CodeMsgInvalid)
 	_, err = rReason.Transition(&parentDirect, ReceiptEvent{Kind: ReceiptEventNack, By: "recip-b", Reason: "   ", Now: t0})
 	assertBoardErrCode(t, err, CodeMsgReasonRequired)
 	_, err = rReason.Transition(&parentDirect, ReceiptEvent{Kind: ReceiptEventAck, By: "recip-b", Reason: strings.Repeat("x", MaxMsgReasonBytes+1), Now: t0})

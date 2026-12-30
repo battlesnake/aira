@@ -41,15 +41,32 @@
 - **Budgets & safety:** Bodies are UTF-8, max `8,192` bytes (8 KiB). `poll` and `ls` show `512`-byte previews by default (pass `--full` for complete bodies). Supports `--ttl <duration>` / `--expires-at <RFC3339>` and `--idempotency-key <key>` (retries with identical payload replay safely; conflicting payloads return `E_MSG_IDEMPOTENCY_CONFLICT`).
 - **Lifecycle:** `open` -> `closed` (sender or `--force`) or `expired`, and any state -> `redacted` (terminal; overwrites body with `[redacted]`).
 
-### Leaf Receipts (`seen`, `ack`, `nack`, `done`)
+### Leaf Receipts (`ack`, `nack`, `done`)
 Never post a prose reply just to say "got it". Use receipts instead:
 - Receipts route back to the sender's `receipts[]` bucket, never spawn new messages, and never accept child receipts — eliminating agent ping-pong loops.
 - **Legal transitions:**
-  - `none` / `seen` -> `seen`, `ack`, `nack`, or `done`
+  - `none` -> `ack`, `nack`, or `done`
   - `ack` -> `nack` (blocked mid-flight) or `done` (work finished)
   - `nack` and `done` are terminal.
-- **Reason rules:** `nack` requires `--reason` (`E_MSG_REASON_REQUIRED`); `seen` forbids `--reason`; `ack` and `done` accept an optional `--reason` (`<= 512` bytes).
+- **Reason rules:** `nack` requires `--reason` (`E_MSG_REASON_REQUIRED`); `ack` and `done` accept an optional `--reason` (`<= 512` bytes).
 - **Guards:** Senders cannot receipt their own messages (`E_MSG_SELF_RECEIPT`), and direct messages (`--to <agent>`) can only be receipted by the named recipient (`E_MSG_NOT_RECIPIENT`). Batch IDs are atomic (`aira msg ack MSG-1 MSG-2 MSG-3`).
+
+### Who Received a Message
+The board records, once per message and recipient, when a command run under the recipient's name was given the message. Nobody has to send anything for it.
+- **Recorded by** `poll` (also with `--since` or filters), a `wait` that returns messages, `aira msg show`, and any `ack`/`nack`/`done`. **Not by** `--peek`, `ls`, or the hook notice, and never for the sender or a session the message is not addressed to.
+- "Received" does not claim that anyone read the message or acted on it; the answer is `ack`, `nack` or `done`.
+- **It tells nobody by itself:** no receipt event, no notice, no end of a `wait`. The sender asks with `aira msg show`:
+
+```text
+MSG-44 seq=91 state=open kind=handoff from=cc-1a2b project=clops
+Fleet spend fix is on main
+  receipt ack by=agy-77aa seq=93
+  audience now: 5 (sessions that receive it and used the board in the last 24 hours)
+  received by 3: agy-77aa 2026-12-30T14:05Z, cc-90ff 2026-12-30T14:06Z, oc-31bc 2026-12-30T14:20Z
+  not yet: codex-9f3c, cc-5d5d
+```
+
+In JSON these are `deliveries: [{agent, received_at}]` and `audience`; `post`, `poll` and `ls` carry the counts `receipts: {received, acked, nacked, done}`.
 
 ### Reading Clears, and Honest Retention Gaps
 - `aira msg poll` returns what is unread and marks it read. Running it again returns nothing.
@@ -128,12 +145,11 @@ aira msg wait --as frontend --timeout 10m
 # Poll (for cron/scripts, --quiet-empty prints 0 bytes when idle)
 aira msg poll --as frontend --quiet-empty
 
-# Inspect thread history or one message with full body and all receipts
+# Inspect thread history, or one message with full body, who received it and all receipts
 aira msg ls --ticket FOO-42 --state open
 aira msg show MSG-17
 
 # Send leaf receipts (single or atomic batch)
-aira msg seen MSG-17 --as frontend
 aira msg ack MSG-17 --as frontend --reason "starting wiring"
 aira msg done MSG-17 --as frontend --reason "merged in PR-104"
 aira msg nack MSG-18 --as frontend --reason "missing /v2/status field"
@@ -152,9 +168,9 @@ In an `aira init` project, `aira show <ticket>` automatically attaches a compact
 ## MCP Tool (`aira_msg`)
 
 MCP exposes one folded, projectless tool named `aira_msg`:
-- **`operation`:** `post`, `ack`, `nack`, `done`, `seen`, `poll`, `subscribe`, `unsubscribe`, `agents`, `ls`, `show`, `close`, `redact`.
+- **`operation`:** `post`, `ack`, `nack`, `done`, `poll`, `subscribe`, `unsubscribe`, `agents`, `ls`, `show`, `close`, `redact`.
 - **`poll` with bounded wait:** accepts `wait_ms` (`0..25000`). For waits longer than 25 seconds, run CLI `aira msg wait` as a background shell task.
-- Read-only calls (`ls`, `show`, and read-only `poll` calls with `peek: true` or explicit `since`/`receipts_for`/filters) execute concurrently inside the MCP server.
+- Calls that mark nothing read (`ls`, `show`, and `poll` calls with `peek: true` or explicit `since`/`receipts_for`/filters) execute concurrently inside the MCP server.
 
 ---
 

@@ -506,6 +506,7 @@ func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
 		return true
 	case "poll":
 		// Only an unscoped poll moves the read position (domain.PollInput.Scoped).
+		// The others may record a received message, which no other call can see.
 		if peek, err := decodeOptBool(values, "peek"); err == nil && peek != nil && *peek {
 			return true
 		}

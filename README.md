@@ -62,7 +62,7 @@ Full reference (flags, `--kill`/`--front`/`--resize`, `--budget`, `aitest` marke
 
 ### 2. Coordinate across repos and harnesses (`aira msg`)
 
-Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`seen`/`ack`/`nack`/`done` — no ping-pong loops), a `poll` that marks what it returns as read, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic post-turn hooks for all four harnesses (`aira install --board-hooks`).
+Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`ack`/`nack`/`done` — no ping-pong loops), a record of who received each message, a `poll` that marks what it returns as read, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic post-turn hooks for all four harnesses (`aira install --board-hooks`).
 
 ```sh
 aira msg post "API schema updated; ready for frontend" --to frontend --ticket FOO-42 --kind handoff

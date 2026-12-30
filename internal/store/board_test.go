@@ -237,7 +237,7 @@ func TestBoardPostIdempotencyLifecycleAndExpiry(t *testing.T) {
 
 	// 4. Advance clock past 60s TTL -> deterministic expiry resolution & materialization.
 	now = now.Add(60 * time.Second) // t = +65s > +60s
-	got, err := db.GetMessage(ctx, "MSG-1", true)
+	got, err := db.GetMessage(ctx, "MSG-1", "", true)
 	if err != nil {
 		t.Fatalf("GetMessage expired: %v", err)
 	}
@@ -300,11 +300,11 @@ func TestBoardPostIdempotencyLifecycleAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Verify preview truncation when full=false vs full=true.
-	preview, err := db.GetMessage(ctx, m2.Message.ID, false)
+	preview, err := db.GetMessage(ctx, m2.Message.ID, "", false)
 	if err != nil || !preview.BodyTruncated || preview.BodyBytes != 700 || len(preview.Body) > domain.MsgBodyPreviewBytes {
 		t.Fatalf("preview = truncated:%v bytes:%d len:%d err:%v", preview.BodyTruncated, preview.BodyBytes, len(preview.Body), err)
 	}
-	fullMsg, err := db.GetMessage(ctx, m2.Message.ID, true)
+	fullMsg, err := db.GetMessage(ctx, m2.Message.ID, "", true)
 	if err != nil || fullMsg.BodyTruncated || len(fullMsg.Body) != 700 {
 		t.Fatalf("fullMsg = truncated:%v len:%d err:%v", fullMsg.BodyTruncated, len(fullMsg.Body), err)
 	}
@@ -347,31 +347,15 @@ func TestBoardReceiptsGuardsTransitionsAndDeduplication(t *testing.T) {
 	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-c", State: domain.ReceiptStateAcked}); domain.BoardErrorCode(err) != domain.CodeMsgNotRecipient {
 		t.Fatalf("non-recipient err = %v, want %s", err, domain.CodeMsgNotRecipient)
 	}
-	// Seen with reason refused.
-	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen, Reason: "no"}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
-		t.Fatalf("seen with reason err = %v, want %s", err, domain.CodeMsgInvalid)
-	}
 	// Nack without reason refused.
 	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateNacked}); domain.BoardErrorCode(err) != domain.CodeMsgReasonRequired {
 		t.Fatalf("nack without reason err = %v, want %s", err, domain.CodeMsgReasonRequired)
 	}
 
-	// B transitions: none -> seen -> ack -> done (and verifies idempotency & conflicts).
-	rSeen, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen})
-	if err != nil || rSeen.Idempotent || rSeen.Receipt.State != domain.ReceiptStateSeen {
-		t.Fatalf("seen = %+v (err=%v)", rSeen, err)
-	}
-	rSeen2, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen})
-	if err != nil || !rSeen2.Idempotent || rSeen2.Receipt.Seq != rSeen.Receipt.Seq {
-		t.Fatalf("seen repeat = %+v (err=%v)", rSeen2, err)
-	}
+	// B transitions: none -> ack -> done (and verifies idempotency & conflicts).
 	rAck, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateAcked, Reason: "on it"})
-	if err != nil || rAck.Idempotent || rAck.Receipt.Seq <= rSeen.Receipt.Seq {
+	if err != nil || rAck.Idempotent || rAck.Receipt.Seq == 0 {
 		t.Fatalf("ack = %+v (err=%v)", rAck, err)
-	}
-	// Ack -> seen refused.
-	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen}); domain.BoardErrorCode(err) != domain.CodeMsgTransitionInvalid {
-		t.Fatalf("ack->seen err = %v, want %s", err, domain.CodeMsgTransitionInvalid)
 	}
 	// Ack with different reason refused with E_MSG_RECEIPT_CONFLICT.
 	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateAcked, Reason: "other"}); domain.BoardErrorCode(err) != domain.CodeMsgReceiptConflict {
@@ -424,7 +408,7 @@ func TestBoardReceiptsGuardsTransitionsAndDeduplication(t *testing.T) {
 	}
 
 	// GetMessage includes ReceiptSummary AND ReceiptItems; ListMessages includes ReceiptSummary only.
-	shown, err := db.GetMessage(ctx, bcast.Message.ID, true)
+	shown, err := db.GetMessage(ctx, bcast.Message.ID, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,11 +635,11 @@ func TestBoardRetentionCompactionAndGapHonesty(t *testing.T) {
 		t.Fatalf("floor_seq after pass 1 = %d (err=%v), want 4", floor, err)
 	}
 	// MSG-1 must STILL exist because its receipt event at seq=11 is retained!
-	if _, err := db.GetMessage(ctx, "MSG-1", false); err != nil {
+	if _, err := db.GetMessage(ctx, "MSG-1", "", false); err != nil {
 		t.Fatalf("MSG-1 with retained receipt event was prematurely deleted: %v", err)
 	}
 	// MSG-2 (seq=2, no retained events) was cleaned up.
-	if _, err := db.GetMessage(ctx, "MSG-2", false); domain.BoardErrorCode(err) != domain.CodeMsgNotFound {
+	if _, err := db.GetMessage(ctx, "MSG-2", "", false); domain.BoardErrorCode(err) != domain.CodeMsgNotFound {
 		t.Fatalf("MSG-2 after compaction err = %v, want %s", err, domain.CodeMsgNotFound)
 	}
 
@@ -706,12 +690,12 @@ func TestBoardTicketThreadSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 2: open, seen only (still unacked per spec!)
+	// 2: open, received only (still unacked)
 	m2, err := db.PostMessage(ctx, domain.PostInput{From: "a", Ticket: "FAST-99", Body: "m2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: m2.Message.ID, By: "b", State: domain.ReceiptStateSeen}); err != nil {
+	if _, err := db.GetMessage(ctx, m2.Message.ID, "b", true); err != nil {
 		t.Fatal(err)
 	}
 	// 3: open, acked
@@ -1025,7 +1009,7 @@ func TestBoardStoreRound2Regressions(t *testing.T) {
 			t.Fatalf("batch err=%v, want E_MSG_NOT_RECIPIENT", err)
 		}
 		// Confirm m1 has ZERO receipts committed.
-		got, err := db.GetMessage(ctx, m1.Message.ID, true)
+		got, err := db.GetMessage(ctx, m1.Message.ID, "", true)
 		if err != nil {
 			t.Fatal(err)
 		}

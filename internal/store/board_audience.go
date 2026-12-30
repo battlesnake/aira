@@ -110,37 +110,39 @@ func loadBoardAgents(ctx context.Context, conn *sql.Conn) ([]domain.BoardAgent, 
 	return agents, rows.Err()
 }
 
+// loadAudience names the recently active agents that receive msg, most recent
+// first, and returns every agent the board knows.
+func loadAudience(ctx context.Context, conn *sql.Conn, msg domain.Message, now time.Time) (names []string, known []domain.BoardAgent, err error) {
+	if known, err = loadBoardAgents(ctx, conn); err != nil {
+		return nil, nil, err
+	}
+	cutoff := now.Add(-domain.BoardActiveWindow)
+	for _, agent := range known {
+		if at, err := time.Parse(time.RFC3339Nano, agent.LastSeen); err != nil || at.Before(cutoff) {
+			continue
+		}
+		reader, err := loadBoardReader(ctx, conn, agent.Agent)
+		if err != nil {
+			return nil, nil, err
+		}
+		if reader.Receives(msg) {
+			names = append(names, agent.Agent)
+		}
+	}
+	return names, known, nil
+}
+
 // boardAudience counts the recently active agents that receive msg and, when
 // there are none, says why.
 //
 // covers: AIRA-425
 func (db *DB) boardAudience(ctx context.Context, msg domain.Message) (count int, warning string, err error) {
-	cutoff := db.boardNowUTC().Add(-domain.BoardActiveWindow)
 	err = db.withBoardRead(ctx, func(conn *sql.Conn) error {
-		known, err := loadBoardAgents(ctx, conn)
-		if err != nil {
-			return err
-		}
-		for _, agent := range known {
-			if at, err := time.Parse(time.RFC3339Nano, agent.LastSeen); err != nil || at.Before(cutoff) {
-				continue
-			}
-			sub, _, err := loadSubscriptionSM(ctx, conn, agent.Agent)
-			if err != nil {
-				return err
-			}
-			projects, _, err := loadBoardContacts(ctx, conn, agent.Agent)
-			if err != nil {
-				return err
-			}
-			if domain.NewBoardReader(sub, nil, projects).Receives(msg) {
-				count++
-			}
-		}
-		if count == 0 {
+		names, known, err := loadAudience(ctx, conn, msg, db.boardNowUTC())
+		if count = len(names); err == nil && count == 0 {
 			warning = domain.EmptyAudienceWarning(msg, known)
 		}
-		return nil
+		return err
 	})
 	return count, warning, err
 }

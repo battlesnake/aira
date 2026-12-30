@@ -338,6 +338,7 @@ func (s *Server) handleBoardShow(ctx context.Context, bs domain.BoardStore, args
 	var req struct {
 		MsgID string `json:"msg_id"`
 		ID    string `json:"id"`
+		Agent string `json:"agent"`
 		Full  *bool  `json:"full"`
 	}
 	if err := decodeBoardArgs(args, &req); err != nil {
@@ -354,7 +355,7 @@ func (s *Server) handleBoardShow(ctx context.Context, bs domain.BoardStore, args
 	if req.Full != nil {
 		full = *req.Full
 	}
-	msg, err := bs.GetMessage(ctx, msgID, full)
+	msg, err := bs.GetMessage(ctx, msgID, req.Agent, full)
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,8 +43,6 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 		return runMsgReceipt(ctx, domain.ReceiptStateNacked, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "done":
 		return runMsgReceipt(ctx, domain.ReceiptStateDone, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
-	case "seen":
-		return runMsgReceipt(ctx, domain.ReceiptStateSeen, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "poll":
 		return runMsgPoll(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "wait":
@@ -57,7 +56,7 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 	case "ls", "list":
 		return runMsgLs(ctx, rest, renderJSON, stdin, stdout, stderr, injected)
 	case "show", "get":
-		return runMsgShow(ctx, rest, renderJSON, stdin, stdout, stderr, injected)
+		return runMsgShow(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "close":
 		return runMsgClose(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "redact":
@@ -78,14 +77,13 @@ func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		{"subverb": "ack", "usage": "aira msg ack <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "nack", "usage": "aira msg nack <msg-id>... --reason R [--as A]"},
 		{"subverb": "done", "usage": "aira msg done <msg-id>... [--as A] [--reason R]"},
-		{"subverb": "seen", "usage": "aira msg seen <msg-id>... [--as A]"},
 		{"subverb": "poll", "usage": "aira msg poll [--as A] [--peek] [--since N|auto] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]; returns what is unread and marks it read, except with --peek, --since, --receipts-for or a filter"},
 		{"subverb": "wait", "usage": "aira msg wait [--as A] [--timeout D] [--since N|auto] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full]"},
 		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]; replaces the broadcasts of your own projects, which you get by default; without a scope it brings them back"},
 		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no broadcasts, only direct messages and receipts"},
 		{"subverb": "agents", "usage": "aira msg agents [--project P]; the names to use with --to"},
 		{"subverb": "ls", "usage": "aira msg ls [--project P] [--channel C] [--ticket T] [--from A] [--to B] [--state open|closed|expired|redacted|all] [--since N] [--limit N] [--full]"},
-		{"subverb": "show", "usage": "aira msg show <msg-id> [--full]"},
+		{"subverb": "show", "usage": "aira msg show <msg-id> [--as A] [--full]; also who received it and who answered"},
 		{"subverb": "close", "usage": "aira msg close <msg-id> [--as A] [--force]"},
 		{"subverb": "redact", "usage": "aira msg redact <msg-id> [--as A]"},
 		{"subverb": "hook-check", "usage": "aira msg hook-check [--harness claude|agy|codex|opencode|plain] [--as A] [--cwd DIR] [--timeout D] [--watermark-dir DIR] [--debug-stderr]"},
@@ -361,14 +359,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 }
 
 func runMsgReceipt(ctx context.Context, state domain.ReceiptState, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	valueFlags := map[string]bool{"as": true}
-	if state != domain.ReceiptStateSeen {
-		valueFlags["reason"] = true
-	} else {
-		// Accept --reason in parser only to raise the explicit spec E_MSG_INVALID message.
-		valueFlags["reason"] = true
-	}
-	parsed, err := parseMsgFlags(argv, valueFlags, nil, nil)
+	parsed, err := parseMsgFlags(argv, map[string]bool{"as": true, "reason": true}, nil, nil)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -783,8 +774,8 @@ func runMsgLs(ctx context.Context, argv []string, renderJSON bool, stdin io.Read
 	return render(resp, false, stdout, stderr)
 }
 
-func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	parsed, err := parseMsgFlags(argv, nil, nil, map[string]bool{"full": true})
+func runMsgShow(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
+	parsed, err := parseMsgFlags(argv, map[string]bool{"as": true}, nil, map[string]bool{"full": true})
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -795,7 +786,11 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 	if parsed.present["full"] {
 		full = parsed.bools["full"]
 	}
-	req, err := core.BuildMsgShowRequest(parsed.positional[0], full)
+	reader, err := resolveCLIBoardAgent(ctx, parsed.values["as"], scopeDir)
+	if err != nil && domain.BoardErrorCode(err) != domain.CodeMsgAgentRequired {
+		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
+	}
+	req, err := core.BuildMsgShowRequest(parsed.positional[0], reader, full)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -834,7 +829,37 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 		}
 		_, _ = fmt.Fprintf(stdout, "  receipt %s by=%s seq=%d%s\n", r.State, r.By, r.Seq, extra)
 	}
+	renderMsgReceivedHuman(m, stdout)
 	return 0
+}
+
+// renderMsgReceivedHuman says who was given the message and, for a broadcast,
+// who of its audience was not.
+//
+// covers: AIRA-435
+func renderMsgReceivedHuman(m domain.Message, stdout io.Writer) {
+	minute := func(at string) string { return at[:min(len(at), len("2006-01-02T15:04"))] + "Z" }
+	if m.To != "" {
+		at := "not yet"
+		if len(m.Deliveries) > 0 {
+			at = minute(m.Deliveries[0].ReceivedAt)
+		}
+		_, _ = fmt.Fprintf(stdout, "  received: %s\n", at)
+		return
+	}
+	_, _ = fmt.Fprintf(stdout, "  audience now: %d (sessions that receive it and used the board in the last %d hours)\n", len(m.Audience), int(domain.BoardActiveWindow.Hours()))
+	missing := slices.Clone(m.Audience)
+	received := make([]string, len(m.Deliveries))
+	for i, d := range m.Deliveries {
+		received[i] = d.Agent + " " + minute(d.ReceivedAt)
+		missing = slices.DeleteFunc(missing, func(agent string) bool { return agent == d.Agent })
+	}
+	if len(received) > 0 {
+		_, _ = fmt.Fprintf(stdout, "  received by %d: %s\n", len(received), strings.Join(received, ", "))
+	}
+	if len(missing) > 0 {
+		_, _ = fmt.Fprintf(stdout, "  not yet: %s\n", strings.Join(missing, ", "))
+	}
 }
 
 func runMsgClose(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {

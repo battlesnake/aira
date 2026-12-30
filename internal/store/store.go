@@ -951,8 +951,13 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 				return err
 			}
 		}
+		if version < 5 {
+			if _, err := conn.ExecContext(ctx, boardDeliveriesDDL); err != nil {
+				return err
+			}
+		}
 		if version >= 3 && version < 5 {
-			if err := rebuildBoardCursorsV5(ctx, conn); err != nil {
+			if err := rebuildBoardV5(ctx, conn); err != nil {
 				return err
 			}
 		}

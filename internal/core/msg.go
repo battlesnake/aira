@@ -50,7 +50,6 @@ var msgSubverbs = []string{
 	"ack",
 	"nack",
 	"done",
-	"seen",
 	"poll",
 	"wait",
 	"subscribe",
@@ -68,7 +67,6 @@ var msgMCPOperations = []string{
 	"ack",
 	"nack",
 	"done",
-	"seen",
 	"poll",
 	"subscribe",
 	"unsubscribe",
@@ -284,7 +282,7 @@ func BuildMsgPostRequest(in domain.PostInput) (Request, error) {
 
 // BuildMsgReceiptRequest validates structural shape and builds a single
 // `msg-receipt` daemon request. Semantic guards (parent open, self-receipt,
-// recipient check, and nack/seen reason rules) are owned exclusively by
+// recipient check, and nack reason rule) are owned exclusively by
 // domain.ReceiptSM.Transition so guard precedence is never inverted.
 func BuildMsgReceiptRequest(in domain.ReceiptInput) (Request, error) {
 	in.MsgID = strings.TrimSpace(in.MsgID)
@@ -432,13 +430,17 @@ func BuildMsgLsRequest(in domain.ListMessagesInput) (Request, error) {
 	return Request{Verb: VerbMsgLs, Args: args}, nil
 }
 
-// BuildMsgShowRequest validates and builds a `msg-show` daemon request.
-func BuildMsgShowRequest(msgID string, full bool) (Request, error) {
+// BuildMsgShowRequest validates and builds a `msg-show` daemon request. reader
+// is the caller's board name, empty when it has none.
+func BuildMsgShowRequest(msgID, reader string, full bool) (Request, error) {
 	msgID = strings.TrimSpace(msgID)
 	if err := domain.ValidateMessageID(msgID); err != nil {
 		return Request{}, err
 	}
 	args := map[string]any{"msg_id": msgID}
+	if reader != "" {
+		args["agent"] = reader
+	}
 	if full {
 		args["full"] = true
 	}
