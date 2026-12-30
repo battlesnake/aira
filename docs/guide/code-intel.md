@@ -69,13 +69,13 @@ aira intel inspect --op target internal/daemon/board.go
 aira intel inspect internal/daemon/board.go --op symbol --names handleBoardPost,handleBoardPoll
 ```
 
-**What a target names.** `inspect` and `impact --op preflight` accept a file, `path:line`, `path:start-end`, an id that an outline printed (`path::Type.name`), a name, or the end of a qualified name (`DB.PollBoard`; `.` and `::` are the same). A name must mean one symbol. Tests count only if nothing else has the name. If several symbols have it, the answer is `E_SELECTOR_AMBIGUOUS` with the candidates as `path:line kind name`. If none has it, it is `E_NOT_FOUND` with up to 5 of the nearest names. A path that `intel.exclude_globs` excludes is reported as excluded. In `--names` and in preflight targets, a name that fails is a warning as long as another one is found.
+**What a target names.** `inspect` and `impact --op preflight` accept a file, `path:line`, `path:start-end`, an id that an outline printed (`path::Type.name`), a name, or the end of a qualified name (`DB.PollBoard`; `.` and `::` are the same). A name must mean one symbol. Tests count only if nothing else has the name. If several symbols have it, the answer is `E_SELECTOR_AMBIGUOUS` with the candidates as `path:line kind name`. If none has it, it is `E_NOT_FOUND` with up to 5 of the nearest names. A path that `intel.exclude_globs` excludes is reported as excluded. A bare name that is also a directory means the directory; `symbol` and `target` refuse it and list the symbols of that name. In `--names` and in preflight targets, a name that fails is a warning as long as another one is found.
 
 **`find`** lists `path:line kind name | source line`, production before tests.
 
 - A plain pattern is a regular expression, in any letter case, over the names and qualified names of symbols; a part of a name is enough. `--kind` takes `function`, `method`, `struct`, `class`, `enum`, `trait`, `interface`, `const`, `var`, `type_alias`, `macro`, `module` or `other`.
-- A pattern in quotes is a whole string literal in any text file that is not ignored or excluded, which is also how the keys of JSON and dictionaries look, or the name in a Go struct tag. Keys without quotes (YAML, TOML, JavaScript) are not found. The hit names the symbol around it.
-- `--path` is a file, a directory or a glob.
+- A pattern in quotes is a whole string literal in any text file that is not ignored or excluded, which is also how the keys of JSON and dictionaries look, or the name in a Go struct tag. Keys without quotes (YAML, TOML, JavaScript) are not found. The pattern is one line. The hit names the symbol around it.
+- `--path` is a file, a directory or a glob. The directory that a glob begins with must be in the worktree and not excluded.
 
 **`outline <file>`** gives the doc of the file, and for each symbol its id, lines, signature and the first paragraph of its doc comment (Go, Rust, Python, JavaScript, TypeScript and C). **`outline <directory>`** gives each indexed file with one line of its doc and its main symbols, source before documents and tests. It goes as deep as the budget allows; a directory it does not enter is one entry with its number of files. Both give up docs before they leave out symbols or files, and say so.
 

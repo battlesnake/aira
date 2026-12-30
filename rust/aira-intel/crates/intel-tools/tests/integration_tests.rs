@@ -5321,10 +5321,12 @@ fn an_excluded_path_is_reported_and_never_returned() {
             "gen/b.go",
             "package b\n\nfunc Shared() {}\n\nfunc OnlyThere() {}\n\nvar k = \"the_key\"\n",
         ),
+        ("docs/private.md", "# Private\n\nSet \"the_key\".\n"),
+        ("docs/public.md", "# Public\n"),
     ];
     // The files are indexed first, and excluded later.
     let (wt, scope, store) = indexed("excluded", &files);
-    let config = r#"{"schema": 2, "intel": {"exclude_globs": ["gen/**"]}}"#;
+    let config = r#"{"schema": 2, "intel": {"exclude_globs": ["gen/**", "docs/private.md"]}}"#;
     wt.write_file(".aira/config", config);
     let run =
         |operation, target: &str| handle_inspect(&store, &scope, &inspect_op(operation, target));
@@ -5351,10 +5353,14 @@ fn an_excluded_path_is_reported_and_never_returned() {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].starts_with("src/a.go:"), "{hits:?}");
     }
-    let mut inside = inspect_op(InspectOperation::Find, "shared");
-    inside.path = Some("gen".into());
-    let refused = handle_inspect(&store, &scope, &inside).unwrap_err();
-    assert!(refused.to_string().contains("is excluded"), "{refused}");
+    for path in ["gen", "gen/*.go", "docs/private.md"] {
+        let mut inside = inspect_op(InspectOperation::Find, "\"the_key\"");
+        inside.path = Some(path.into());
+        let refused = handle_inspect(&store, &scope, &inside).unwrap_err();
+        assert!(refused.to_string().contains("is excluded"), "{refused}");
+    }
+    let docs = run(InspectOperation::Outline, "docs").unwrap().data.entries;
+    assert_eq!(docs.len(), 1, "{docs:?}");
     let root = run(InspectOperation::Outline, ".").unwrap().data;
     assert!(root.entries.iter().all(|e| !e.path.starts_with("gen")));
     assert!(root.entries.iter().any(|e| e.path == "src/a.go"));
@@ -5452,6 +5458,17 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
             "// Package sub is below.\npackage sub\n".into(),
         ),
         ("pkgother/x.go".into(), "package pkgother\n".into()),
+        (
+            "pkg/gone.go".into(),
+            "package pkg\n\nfunc Gone() {}\n".into(),
+        ),
+        ("pkg/old.go".into(), "package pkg\n\nfunc Old() {}\n".into()),
+        (
+            "pkg/shape.rs".into(),
+            "struct Quiet;\n\n#[derive(Debug, Clone)]\n#[serde(tag = \"]\")]\npub struct Shape;\n"
+                .into(),
+        ),
+        ("pkg/empty.py".into(), String::new()),
     ];
     for i in 0..60 {
         files.push((
@@ -5462,6 +5479,8 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
     let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
     let (wt, scope, store) = indexed("outline-dir", &files);
     wt.write_file("pkg/new.go", "package pkg\n\nfunc New() {}\n");
+    wt.write_file("pkg/old.go", "package pkg\n\nfunc Edited() {}\n");
+    std::fs::remove_file(wt.path().join("pkg/gone.go")).unwrap();
     // The index holds no files of this type, so a new one is not listed either.
     wt.write_file("pkg/new.dat", "1 2 3\n");
     let outline = |target: &str, budget: u32| {
@@ -5478,9 +5497,19 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
     let all = outline("pkg/", 8_192);
     assert!(!all.truncated, "{:?}", all.data.warnings);
     let paths: Vec<&str> = all.data.entries.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(paths.len(), 66);
-    assert_eq!(&paths[..3], ["pkg/a.go", "pkg/doc.go", "pkg/new.go"]);
-    assert_eq!(&paths[64..], ["pkg/README.md", "pkg/a_test.go"]);
+    assert_eq!(paths.len(), 69);
+    assert_eq!(
+        &paths[..6],
+        [
+            "pkg/a.go",
+            "pkg/doc.go",
+            "pkg/empty.py",
+            "pkg/new.go",
+            "pkg/old.go",
+            "pkg/shape.rs"
+        ]
+    );
+    assert_eq!(&paths[67..], ["pkg/README.md", "pkg/a_test.go"]);
     let entry = |out: &intel_proto::InspectResult, path: &str| {
         out.entries.iter().find(|e| e.path == path).unwrap().clone()
     };
@@ -5488,6 +5517,16 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
         entry(&all.data, "pkg/a.go").symbols.as_deref(),
         Some("T, Run, quiet")
     );
+    assert_eq!(
+        entry(&all.data, "pkg/old.go").symbols.as_deref(),
+        Some("Edited")
+    );
+    assert_eq!(
+        entry(&all.data, "pkg/shape.rs").symbols.as_deref(),
+        Some("Shape, Quiet")
+    );
+    let empty = outline("pkg/empty.py", 2_000);
+    assert!(empty.data.warnings.is_empty(), "{:?}", empty.data.warnings);
     assert_eq!(
         entry(&all.data, "pkg/doc.go").doc.as_deref(),
         Some("Package pkg is the top.")
@@ -5544,8 +5583,17 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
         );
     }
 
-    let refused = handle_inspect(&store, &scope, &inspect_op(InspectOperation::Target, "pkg"));
-    assert_eq!(refused.unwrap_err().aira_code(), codes::E_ARGUMENT_INVALID);
+    // A bare name that is also a directory is refused, with the symbols of that name.
+    wt.write_file("other.go", "package other\n\nfunc pkg() {}\n");
+    let refused = || {
+        let target = inspect_op(InspectOperation::Target, "pkg");
+        let refused = handle_inspect(&store, &scope, &target).unwrap_err();
+        assert_eq!(refused.aira_code(), codes::E_ARGUMENT_INVALID);
+        refused.to_string()
+    };
+    assert!(refused().contains("other.go:3 function pkg"));
+    wt.write_file("other2.go", "package other\n\nfunc pkg() {}\n");
+    assert!(refused().contains("other2.go:3 function pkg"));
 }
 
 // verifies: AIRA-430
@@ -5557,6 +5605,8 @@ fn find_lists_symbols_and_strings() {
         ("lib/json.py", JSON_PY),
         ("docs/hooks.md", "# Hooks\n\nSet \"tool_name\", not `tool_name`.\n"),
         ("web/hook.json", "{\"tool_name\": 1, \"other_tool_name\": 2}\n"),
+        ("lib/old.py", "def old_probe():\n    return \"old_key\"\n"),
+        ("lib/gone.py", "def gone_probe():\n    return \"old_key\"\n"),
     ];
     let (wt, scope, store) = indexed("find", &files);
     let find = |pattern: &str, kinds: Option<Vec<SymbolKind>>, path: Option<&str>| {
@@ -5613,6 +5663,38 @@ fn find_lists_symbols_and_strings() {
             .len(),
         3
     );
+    // A glob is checked like a path, and is one of the names in it.
+    let absolute = format!("{}/cmd/*_test.go", scope.worktree_dir);
+    let found = find("hook", None, Some(&absolute)).unwrap().data.matches;
+    assert_eq!(found.len(), 1, "{found:?}");
+    for (path, code) in [
+        ("/etc/*", codes::E_ARGUMENT_INVALID),
+        ("/*.go", codes::E_ARGUMENT_INVALID),
+        ("../other/*.go", codes::E_ARGUMENT_INVALID),
+        ("cmd/*/../../../x", codes::E_ARGUMENT_INVALID),
+        ("no_such_dir/*.go", codes::E_NOT_FOUND),
+    ] {
+        for pattern in ["hook", "\"tool_name\""] {
+            let refused = find(pattern, None, Some(path)).unwrap_err();
+            assert_eq!(refused.aira_code(), code, "{path}: {refused}");
+        }
+    }
+
+    // The rows and lines of an edited or deleted file are gone, and its new ones come once.
+    assert_eq!((hits("_probe").len(), hits("\"old_key\"").len()), (2, 2));
+    wt.write_file(
+        "lib/old.py",
+        "\n\ndef new_probe():\n    return \"old_key\"\n",
+    );
+    std::fs::remove_file(wt.path().join("lib/gone.py")).unwrap();
+    assert_eq!(
+        hits("_probe"),
+        ["lib/old.py:3 function new_probe | def new_probe()"]
+    );
+    assert_eq!(
+        hits("\"old_key\""),
+        ["lib/old.py:4 string in new_probe | return \"old_key\""]
+    );
 
     // Edits and new files count; a secret file and a secret value do not come out.
     let secret = format!("sk-{}", "a1B2".repeat(10));
@@ -5646,7 +5728,12 @@ fn find_lists_symbols_and_strings() {
 
     let nothing = find("no_such_name", None, None).unwrap();
     assert!(nothing.data.matches.is_empty() && nothing.data.warnings.len() == 1);
-    for (pattern, kinds) in [("(", None), ("\"a\"", Some(vec![SymbolKind::Method]))] {
+    for (pattern, kinds) in [
+        ("(", None),
+        ("\"a\"", Some(vec![SymbolKind::Method])),
+        // Git reads a pattern of two lines as two patterns.
+        ("\"tool_name\nhook\"", None),
+    ] {
         let refused = find(pattern, kinds, None).unwrap_err();
         assert_eq!(refused.aira_code(), codes::E_ARGUMENT_INVALID);
     }

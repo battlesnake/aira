@@ -64,14 +64,27 @@ impl Place {
                 }
             });
         }
-        let dir = parent(&path[..literal]);
-        let pathspec = match dir.as_str() {
-            "" => ":/".to_string(),
-            dir => format!(":(top,literal){dir}"),
+        // The directory that a glob begins with is checked like any other path.
+        let (dir, rest) = path.split_at(path[..literal].rfind('/').unwrap_or(0));
+        if (dir.is_empty() && rest.starts_with('/')) || rest.split('/').any(|part| part == "..") {
+            return Err(ToolError::InvalidArgument(format!(
+                "`path` must be in the worktree, not `{path}`"
+            )));
+        }
+        let dir = match dir {
+            "" => String::new(),
+            dir => names.directory(dir)?,
+        };
+        let pattern = match dir.as_str() {
+            "" => rest.trim_start_matches('/').to_string(),
+            dir => format!("{}{rest}", globset::escape(dir)),
         };
         Ok(Self {
-            only: Some(glob(path)?),
-            pathspec,
+            only: Some(glob(&pattern)?),
+            pathspec: match dir.as_str() {
+                "" => ":/".to_string(),
+                dir => format!(":(top,literal){dir}"),
+            },
             dir,
         })
     }
@@ -105,6 +118,12 @@ pub fn find(
         Some(_) if params.kinds.is_some() => {
             return Err(ToolError::InvalidArgument(
                 "`kind` selects symbols; a quoted pattern finds strings".to_string(),
+            ));
+        }
+        // Git would read each line as a pattern of its own.
+        Some(text) if text.contains(['\n', '\0']) => {
+            return Err(ToolError::InvalidArgument(
+                "a quoted pattern must be one line".to_string(),
             ));
         }
         Some(text) => strings(names, &place, text, tokens, warnings)?,
@@ -203,7 +222,8 @@ fn strings(
             .flat_map(|form| ["-e".to_string(), form.clone()]),
     );
     argv.extend(["--".to_string(), place.pathspec.clone()]);
-    // Only to save time: the hits are filtered below, by the rules of the index.
+    // Only to save time: 1 to 2 s instead of 8 to 9 s in fastest-ee, which excludes large
+    // directories. The filter below is what keeps excluded files out: git gets only some globs.
     argv.extend(names.excluding_pathspecs());
     let worktree = Path::new(&names.scope.worktree_dir);
     let limit = within_deadline_ms(GIT_GREP_TIMEOUT_MS);

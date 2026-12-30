@@ -61,7 +61,8 @@ fn style_of(path: &str) -> Style {
 
 /// What the file says about itself, with its paragraphs.
 pub fn file_doc(path: &str, lines: &[&str]) -> Option<String> {
-    let text = match style_of(path) {
+    let style = style_of(path);
+    let text = match style {
         Style::Python => docstring(lines),
         Style::Rust => {
             let from = lines
@@ -87,17 +88,22 @@ pub fn file_doc(path: &str, lines: &[&str]) -> Option<String> {
             let len = lines[first..].iter().take_while(comment).count();
             let after = lines.get(first + len).map_or("", |l| l.trim());
             let is_detached = after.is_empty() || after.starts_with(['#', '\'', '"']);
-            let text = comment_above(Style::C, lines, first + len)
-                .filter(|_| is_detached || after.starts_with("import"))?;
-            let is_licence = |l: &String| l.contains("Copyright") || l.contains("SPDX-");
-            (!text.iter().any(is_licence)).then_some(text)
+            comment_above(Style::C, lines, first + len)
+                .filter(|_| is_detached || after.starts_with("import"))
         }
         Style::Markdown => {
-            let heading = lines.iter().find_map(|l| l.strip_prefix("# "));
+            // In a block of code, `# ` begins a comment.
+            let is_fence = |l: &&&str| ["```", "~~~"].iter().any(|f| l.trim_start().starts_with(f));
+            let mut text = lines.iter().take_while(|l| !is_fence(l));
+            let heading = text.find_map(|l| l.strip_prefix("# "));
             heading.map(|h| vec![h.trim().to_string()])
         }
         Style::None => None,
     }?;
+    let is_licence = |l: &String| l.contains("Copyright") || l.contains("SPDX-");
+    if matches!(style, Style::Go | Style::C) && text.iter().any(is_licence) {
+        return None;
+    }
     let text = text.join("\n").trim().to_string();
     (!text.is_empty()).then_some(text)
 }
@@ -151,13 +157,44 @@ fn find_token<'t>(
     None
 }
 
+/// How the attributes or decorators of a language begin, and its tokens.
+fn decorations(style: Style) -> Option<(&'static str, &'static Regex)> {
+    match style {
+        Style::Rust => Some(("#[", &RUST_TOKENS)),
+        Style::C => Some(("@", &C_TOKENS)),
+        _ => None,
+    }
+}
+
+/// `text` after the attributes or decorators, and the comments, that it begins with. `None` if
+/// one of them has no end.
+fn after_decorations(style: Style, text: &str) -> Option<&str> {
+    let (mark, tokens) = decorations(style)?;
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(own) = rest.strip_prefix(&mark[..1]) {
+            let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+            rest = own.trim_start_matches(is_name);
+            if rest.starts_with(['(', '[']) {
+                rest = &rest[find_token(tokens, rest, |depth, _| depth == 0)?.end()..];
+            }
+        } else {
+            return Some(rest);
+        }
+        rest = rest.trim_start();
+    }
+}
+
+/// The signature of a symbol without its attributes or decorators.
+pub fn without_decorations<'t>(path: &str, signature: &'t str) -> &'t str {
+    after_decorations(style_of(path), signature).unwrap_or(signature)
+}
+
 /// The line that opens the attributes or decorators that are all of the lines up to the last.
 fn decoration_start(style: Style, lines: &[&str]) -> Option<usize> {
-    let (mark, tokens) = match style {
-        Style::Rust => ("#[", &RUST_TOKENS),
-        Style::C => ("@", &C_TOKENS),
-        _ => return None,
-    };
+    let (mark, _) = decorations(style)?;
     let last = lines.last()?.trim();
     if last.is_empty() || last.starts_with("//") || last.ends_with("*/") {
         return None;
@@ -165,20 +202,7 @@ fn decoration_start(style: Style, lines: &[&str]) -> Option<usize> {
     let mut near = lines.iter().rev().take(MAX_ATTRIBUTE_LINES);
     let from = lines.len() - 1 - near.position(|l| l.trim_start().starts_with(mark))?;
     let text = lines[from..].join("\n");
-    let mut rest = text.trim_start();
-    while !rest.is_empty() {
-        if rest.starts_with("//") {
-            rest = rest.split_once('\n').map_or("", |(_, rest)| rest);
-        } else {
-            let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
-            rest = rest.strip_prefix(&mark[..1])?.trim_start_matches(is_name);
-            if rest.starts_with(['(', '[']) {
-                rest = &rest[find_token(tokens, rest, |depth, _| depth == 0)?.end()..];
-            }
-        }
-        rest = rest.trim_start();
-    }
-    Some(from)
+    after_decorations(style, &text)?.is_empty().then_some(from)
 }
 
 /// The lines of the comment that ends directly above line `at` (counted from 0).
@@ -192,6 +216,12 @@ fn comment_above(style: Style, lines: &[&str], at: usize) -> Option<Vec<String>>
         let from = above.iter().rposition(|l| l.contains("/*"))?;
         let first = above[from].trim_start();
         if !first.starts_with("/*") || (style == Style::Rust && !first.starts_with("/**")) {
+            return None;
+        }
+        // The comment that ends here is not the one that begins the line.
+        let text = above[from..].join("\n");
+        let text = text.trim();
+        if text.find("*/") != Some(text.len() - 2) {
             return None;
         }
         let strip = |line: &&str| {
@@ -252,9 +282,11 @@ fn docstring(lines: &[&str]) -> Option<Vec<String>> {
     let mut text = Vec::new();
     let rest = lines[from + 1..].iter().map(|l| l.trim_end());
     for line in std::iter::once(&first[quote.len()..]).chain(rest) {
-        if let Some((last, _)) = line.split_once(quote) {
+        if let Some((last, after)) = line.split_once(quote) {
             text.push(last.trim().to_string());
-            return Some(text);
+            // Else the string is a part of an expression.
+            let after = after.trim_start();
+            return (after.is_empty() || after.starts_with(['#', ';'])).then_some(text);
         }
         if quote.len() == 1 {
             return None;
@@ -292,6 +324,12 @@ mod tests {
         let own = of_file("a.go", go);
         assert_eq!(own.as_deref(), Some("Package a does\ntwo things.\n\nMore."));
         assert_eq!(of_file("a.go", "//go:build linux\n\npackage a\n"), None);
+        assert_eq!(of_file("a.go", "// Copyright X\npackage a\n"), None);
+        // The line above begins with one comment, and another one ends on it.
+        let two = "/* a */ var x = 2 /* tail\n more */\nfunc F() {}\n/* a */ var y = 2 /* b */\nfunc G() {}\n/* of src/*.go */\nfunc H() {}\n";
+        assert_eq!(doc("a.go", two, "func F"), None);
+        assert_eq!(doc("a.go", two, "func G"), None);
+        assert_eq!(doc("a.go", two, "func H").as_deref(), Some("of src/*.go"));
     }
 
     // verifies: AIRA-430
@@ -351,6 +389,9 @@ mod tests {
         ] {
             assert_eq!(doc("a.py", strings, at).as_deref(), own, "{at}");
         }
+        let part = "def f():\n    \"%s\" % 1\n\ndef g():\n    'Doc of g.'  # why\n";
+        assert_eq!(doc("a.py", part, "def f"), None);
+        assert_eq!(doc("a.py", part, "def g").as_deref(), Some("Doc of g."));
         let lines: Vec<&str> = "\n@cache\ndef f():\n    'Doc of f.'\n".lines().collect();
         assert_eq!(symbol_doc("a.py", &lines, 1), None);
         assert_eq!(symbol_doc("a.py", &lines, 2).as_deref(), Some("Doc of f."));
@@ -385,6 +426,7 @@ mod tests {
             of_file("a.md", "text\n\n# Title\n").as_deref(),
             Some("Title")
         );
+        assert_eq!(of_file("a.md", "Text.\n\n```sh\n# install\n```\n"), None);
         assert_eq!(of_file("a.json", "{}\n"), None);
     }
 }

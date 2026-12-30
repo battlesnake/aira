@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -915,10 +916,11 @@ fn bulk_purge_avoids_fts_full_scans_and_skips_unparseable_files() {
     let elapsed = start.elapsed();
     assert_eq!(state.status, IndexStatus::Ready);
     // Under unoptimized debug builds with parallel git/sqlite tests, sync takes ~150-800ms
-    // (vs >10s with the old O(N_deleted * N_fts_rows) per-file FTS5 scan).
+    // (vs >10s with the old O(N_deleted * N_fts_rows) per-file FTS5 scan). It took up to 2.8 s
+    // next to the other tests on a machine with a load of 100 on 16 CPUs.
     assert!(
-        elapsed.as_millis() < 2500,
-        "bulk purge of 602 files with 1,100 symbols took {:?} (want <2500ms)",
+        elapsed.as_millis() < 5000,
+        "bulk purge of 602 files with 1,100 symbols took {:?} (want <5000ms)",
         elapsed
     );
 
@@ -3770,4 +3772,238 @@ fn a_passed_deadline_refuses_lookups_and_is_remembered_until_the_scope_ends() {
     );
     drop(past);
     assert_eq!(store.symbols_in_file(&scope, "a.py").unwrap().len(), 1);
+}
+
+/// What every read method of [`IndexStore`] says about the files of the test below.
+fn all_reads(store: &SqliteIndexStore, scope: &WorktreeScope) -> Vec<(&'static str, Vec<String>)> {
+    fn rows<T: std::fmt::Debug>(found: Vec<T>) -> Vec<String> {
+        // The blob is known only for committed files. It is the last field.
+        let row = |row: &T| {
+            format!("{row:?}")
+                .split(", blob_sha: ")
+                .next()
+                .map(String::from)
+        };
+        let mut rows: Vec<String> = found.iter().filter_map(row).collect();
+        rows.sort();
+        rows
+    }
+    let code = ["src/edited.py", "src/gone.py"];
+    let docs = ["docs/edited.md", "docs/gone.md"];
+    let callers = ["old_shared", "new_shared", "gone_shared"].map(|name| {
+        let file = if name == "gone_shared" {
+            code[1]
+        } else {
+            code[0]
+        };
+        format!("{file}::{name}")
+    });
+    let read = |path: &&str| store.read_worktree_lines(scope, path, 1, 1).ok();
+    let known = |path: &&str| store.is_indexed_file(scope, path).unwrap();
+    let in_file = |path: &str| store.symbols_in_file(scope, path).unwrap();
+    let sections = |path: &str| store.doc_sections(scope, path).unwrap();
+    let from = |src: &String| store.edges_from(scope, src).unwrap();
+    let to = |dst: &str| store.edges_to(scope, dst).unwrap();
+    let search = |query: &str| store.find_symbols(scope, query, 50).unwrap();
+    let files = |query: &str| store.find_files(scope, query, 50).unwrap();
+    let ledger = |id: &str| store.ledger_entry(scope, id).unwrap();
+    let is_shared = |name: &str| name.contains("shared");
+    vec![
+        (
+            "symbols_in_file",
+            rows(code.into_iter().flat_map(in_file).collect()),
+        ),
+        (
+            "find_symbols",
+            rows(["shared", "twice"].into_iter().flat_map(search).collect()),
+        ),
+        ("edges_from", rows(callers.iter().flat_map(from).collect())),
+        (
+            "edges_to",
+            // How sure an edge is depends on where the callee is defined.
+            rows(
+                ["callee", "src/gone.py::gone_shared"]
+                    .into_iter()
+                    .flat_map(to)
+                    .collect(),
+            ),
+        ),
+        (
+            "doc_sections",
+            rows(docs.into_iter().flat_map(sections).collect()),
+        ),
+        (
+            "search_docs",
+            rows(store.search_docs(scope, "shared", 50).unwrap()),
+        ),
+        (
+            "ledger_entry",
+            rows(
+                ["AIRA-1", "AIRA-2"]
+                    .into_iter()
+                    .filter_map(ledger)
+                    .collect(),
+            ),
+        ),
+        (
+            "read_worktree_lines",
+            rows(code.iter().filter_map(read).collect()),
+        ),
+        (
+            "find_files",
+            // `one` is a word of no path, only a part of one.
+            rows(
+                ["edited gone new", "one"]
+                    .into_iter()
+                    .flat_map(files)
+                    .collect(),
+            ),
+        ),
+        (
+            "repo_map_stats",
+            rows(vec![store.repo_map_stats(scope).unwrap()]),
+        ),
+        (
+            "count_same_name_definitions",
+            rows(vec![store
+                .count_same_name_definitions(scope, "twice")
+                .unwrap()]),
+        ),
+        (
+            "symbols_named",
+            rows(store.symbols_named(scope, "twice").unwrap()),
+        ),
+        (
+            "symbols_matching",
+            rows(
+                ["", "src"]
+                    .into_iter()
+                    .flat_map(|dir| store.symbols_matching(scope, dir, &is_shared).unwrap())
+                    .collect(),
+            ),
+        ),
+        ("files_under", rows(store.files_under(scope, "").unwrap())),
+        (
+            "is_indexed_file",
+            rows(code.iter().filter(|path| known(path)).collect()),
+        ),
+    ]
+}
+
+// A dirty worktree reads like an index that was built from its files: no row of an edited or
+// deleted file comes back, and none comes twice.
+// verifies: AIRA-430
+#[test]
+fn every_read_sees_the_worktree_and_not_the_rows_it_replaced() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let ticket = |id: &str, title: &str| {
+        write_rel(
+            &repo,
+            &format!(".aira/tickets/{id}.md"),
+            &format!("---\n{{\"schema\":1,\"id\":\"{id}\",\"title\":\"{title}\",\"status\":\"open\",\"kind\":\"bug\"}}\n---\nBody.\n"),
+        );
+    };
+    let twice = "def twice():\n    return 1\n";
+    write_rel(
+        &repo,
+        "src/kept.py",
+        &format!("from src.gone import gone_shared\n\n\ndef callee():\n    return gone_shared()\n\n\n{twice}"),
+    );
+    for (path, name) in [
+        ("src/edited.py", "old_shared"),
+        ("src/gone.py", "gone_shared"),
+    ] {
+        let source = format!("def {name}():\n    return callee()\n\n\n{twice}");
+        write_rel(&repo, path, &source);
+    }
+    write_rel(&repo, "docs/edited.md", "# Old shared\n\nText.\n");
+    write_rel(&repo, "docs/gone.md", "# Gone shared\n\nText.\n");
+    ticket("AIRA-1", "Old");
+    ticket("AIRA-2", "Gone");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+    let base = all_reads(&store, &scope);
+
+    // A new read method has to be in the list above.
+    let source = include_str!("../src/lib.rs");
+    let source = source.split_once("pub trait IndexStore").unwrap().1;
+    let source = source.split_once("\n}\n").unwrap().0;
+    let methods = source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("fn "));
+    let methods: std::collections::BTreeSet<&str> =
+        methods.filter_map(|line| line.split('(').next()).collect();
+    // These two are about the index and the history, not about files of the worktree.
+    let other = ["index_state", "recent_commits"];
+    let read = base.iter().map(|(method, _)| *method).chain(other);
+    assert_eq!(read.collect::<std::collections::BTreeSet<_>>(), methods);
+
+    write_rel(
+        &repo,
+        "src/edited.py",
+        "\ndef new_shared():\n    return callee()\n",
+    );
+    write_rel(&repo, "src/new.py", twice);
+    write_rel(&repo, "docs/edited.md", "# New shared\n\nText.\n");
+    ticket("AIRA-1", "New");
+    for path in ["src/gone.py", "docs/gone.md", ".aira/tickets/AIRA-2.md"] {
+        fs::remove_file(repo.join(path)).unwrap();
+    }
+    let live = all_reads(&store, &scope);
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "edited"]);
+    let mut rebuilt = SqliteIndexStore::with_cache_dir(tmp.path().join("rebuilt"));
+    rebuilt.sync(&scope, true).unwrap();
+    let rebuilt = all_reads(&rebuilt, &scope);
+    for ((base, live), rebuilt) in base.iter().zip(&live).zip(&rebuilt) {
+        assert_ne!(base, live, "the edits do not show");
+        assert_eq!(live, rebuilt);
+    }
+}
+
+// verifies: AIRA-430
+#[test]
+fn a_search_over_all_names_stops_soon_after_its_deadline() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let source: String = (0..600)
+        .map(|i| format!("def f{i}():\n    pass\n"))
+        .collect();
+    write_rel(&repo, "a.py", &source);
+    write_rel(&repo, "empty.py", "");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let common = fs::canonicalize(repo.join(".git")).unwrap();
+    let scope = WorktreeScope::new(common.to_string_lossy(), repo.to_string_lossy());
+    let mut store = SqliteIndexStore::with_cache_dir(tmp.path().join("cache"));
+    store.sync(&scope, false).unwrap();
+
+    // The deadline passes while the first name is looked at.
+    let (looked_at, deadline) = (Cell::new(0), RefCell::new(None));
+    let keep = |_: &str| {
+        looked_at.set(looked_at.get() + 1);
+        let mut deadline = deadline.borrow_mut();
+        deadline.get_or_insert_with(|| DeadlineScope::enter(Instant::now()));
+        true
+    };
+    assert!(matches!(
+        store.symbols_matching(&scope, "", &keep),
+        Err(StoreError::DeadlineExceeded)
+    ));
+    assert!(looked_at.get() <= 256, "{}", looked_at.get());
+    deadline.take();
+
+    // An empty file can be read, but not from its second line.
+    let whole = store.read_worktree_lines(&scope, "empty.py", 1, u32::MAX);
+    let whole = whole.unwrap();
+    assert_eq!((whole.content.as_str(), whole.end_line), ("", 1));
+    assert!(store.read_worktree_lines(&scope, "empty.py", 2, 3).is_err());
 }

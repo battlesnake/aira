@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use intel_proto::{json_tokens, redact_as, OutlineEntry, SymbolKind, SymbolRecord, TextKind};
 use intel_store::{check_deadline, StoreError};
 
-use crate::doc_comments::{file_doc, first_paragraph, symbol_doc};
+use crate::doc_comments::{file_doc, first_paragraph, symbol_doc, without_decorations};
 use crate::resolve::{is_test_symbol, Names};
 use crate::util::{compact_one_line_preview, is_doc_path, is_test_path, read_redacted_slice};
 use crate::ToolError;
@@ -272,7 +272,8 @@ fn main_symbols(mut symbols: Vec<SymbolRecord>) -> Option<String> {
 }
 
 fn is_exported(sym: &SymbolRecord) -> bool {
-    let signature = sym.signature.as_deref().unwrap_or_default().trim_start();
+    let signature = sym.signature.as_deref().unwrap_or_default();
+    let signature = without_decorations(&sym.file, signature);
     match sym.language.as_str() {
         "go" => sym.name.starts_with(char::is_uppercase),
         "rust" => signature.starts_with("pub"),

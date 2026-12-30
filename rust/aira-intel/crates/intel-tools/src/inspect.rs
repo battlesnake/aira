@@ -226,9 +226,7 @@ fn inspect_single_target(
     let target = names.resolve(raw_target)?;
     if target.part == Part::Directory {
         if !matches!(params.operation, InspectOperation::Outline) {
-            return Err(ToolError::InvalidArgument(format!(
-                "`{raw_target}` is a directory: list it with operation `outline`"
-            )));
+            return Err(names.is_a_directory(raw_target));
         }
         let (entries, cut) =
             outline::outline_directory(names, &target.path, listing, &mut warnings)?;

@@ -142,6 +142,25 @@ impl<'a> Names<'a> {
         self.one_of(file.symbols.clone(), name)
     }
 
+    /// The path of the directory at `raw`.
+    pub fn directory(&self, raw: &str) -> Result<String, ToolError> {
+        let found = self.path(raw)?.filter(|at| at.part == Part::Directory);
+        let missing = || ToolError::NotFound(format!("no directory `{raw}` in the worktree"));
+        found.map(|at| at.path).ok_or_else(missing)
+    }
+
+    /// The refusal of a directory where a file or a symbol is wanted. A symbol of the same name
+    /// is listed in it, since the bare name does not reach that.
+    pub fn is_a_directory(&self, raw: &str) -> ToolError {
+        let mut message = format!("`{raw}` is a directory: list it with operation `outline`");
+        match self.symbol(raw) {
+            Ok(sym) => message.push_str(&format!("; the symbol is:\n{}", place(&sym))),
+            Err(ToolError::Ambiguous(symbols)) => message.push_str(&format!("; {symbols}")),
+            Err(_) => {}
+        }
+        ToolError::InvalidArgument(message)
+    }
+
     /// The one symbol of the repository with this name.
     fn symbol(&self, name: &str) -> Result<SymbolRecord, ToolError> {
         let mut named = self.store.symbols_named(self.scope, name)?;

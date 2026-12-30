@@ -2359,23 +2359,17 @@ fn extract_ledger_ids(text: &str) -> Vec<String> {
 
 /// Maps an [`RpcResponse`] onto the frozen protocol v1 CLI exit buckets (§3.4):
 /// - `0`: `ok` or `partial_facts_only`
-/// - `2`: bad arguments / config / not-project / not-found / protocol error
+/// - `2`: bad arguments / config / not-project / not-found / ambiguous / protocol error
 /// - `3`: `unevaluated` (never exit 0!)
 /// - `4`: internal or plugin error
 pub fn exit_code_for_response(resp: &RpcResponse) -> i32 {
     match resp.status {
         ResponseStatus::Ok | ResponseStatus::PartialFactsOnly => 0,
         ResponseStatus::Unevaluated => 3,
+        // Every other error code is about the request.
         ResponseStatus::Error => match resp.code.as_deref() {
-            Some(
-                codes::E_ARGUMENT_INVALID
-                | codes::E_NOT_PROJECT
-                | codes::E_NOT_FOUND
-                | codes::E_CONFIG_INVALID
-                | codes::E_INTEL_PROTOCOL,
-            ) => 2,
-            Some(codes::E_INTEL_INTERNAL | codes::E_INTEL_PLUGIN_FAILED) => 4,
-            _ => 4,
+            Some(codes::E_INTEL_INTERNAL | codes::E_INTEL_PLUGIN_FAILED) | None => 4,
+            Some(_) => 2,
         },
     }
 }
@@ -2385,6 +2379,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    // verifies: AIRA-430
+    #[test]
+    fn an_error_about_the_request_exits_2_and_one_of_the_server_4() {
+        let text = String::new;
+        for (error, exit) in [
+            (BackendError::InvalidArgument(text()), 2),
+            (BackendError::NotProject(text()), 2),
+            (BackendError::NotFound(text()), 2),
+            (BackendError::Ambiguous(text()), 2),
+            (BackendError::ConfigInvalid(text()), 2),
+            (BackendError::IndexBuilding(text()), 3),
+            (BackendError::PluginFailed(text()), 4),
+            (BackendError::Internal(text()), 4),
+        ] {
+            let said = format!("{error:?}");
+            let exits = exit_code_for_response(&error.into_response("r", 0));
+            assert_eq!(exits, exit, "{said}");
+        }
+    }
 
     #[test]
     fn auto_sync_ignores_heavy_overlay_and_only_triggers_on_default_branch_drift() {

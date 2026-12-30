@@ -2173,13 +2173,18 @@ impl IndexStore for SqliteIndexStore {
         }
 
         let content = fs::read_to_string(&abs)?;
-        let Some((redacted, clamped_end)) = redact_slice(&norm, &content, start_line, end_line)
-        else {
+        let slice = match redact_slice(&norm, &content, start_line, end_line) {
+            // An empty file is all of itself.
+            None if content.is_empty() && start_line == 1 => Some(Default::default()),
+            slice => slice,
+        };
+        let Some((redacted, clamped_end)) = slice else {
             return Err(StoreError::Backend(format!(
                 "line range {start_line}..={end_line} out of bounds for {norm} ({} lines)",
                 content.lines().count()
             )));
         };
+        let clamped_end = clamped_end.max(start_line);
 
         Ok(SourceSlice {
             path: norm,
@@ -2532,7 +2537,7 @@ impl IndexStore for SqliteIndexStore {
                 .map_err(sql_err)?;
             while let Some(row) = rows.next().map_err(sql_err)? {
                 seen += 1;
-                if seen.is_multiple_of(4096) {
+                if seen.is_multiple_of(256) {
                     crate::check_deadline()?;
                 }
                 let is_match = |i| row.get_ref(i).is_ok_and(|v| v.as_str().is_ok_and(keep));
