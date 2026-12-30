@@ -139,6 +139,7 @@ type tuiState struct {
 	ReconnectAttempt      int
 	ConfineOwner          string
 	TopKill               topKillArm
+	Mouse                 mouseState
 	// Projectless is `aira top` outside a project: no palette and no execute.
 	Projectless bool
 }
@@ -466,6 +467,8 @@ func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (
 		return onExecuteKey(state, descriptors)
 	case keyTab:
 		return onNextViewKey(state, descriptors)
+	case 'M':
+		return onMouseKey(state, descriptors)
 	}
 	return onViewDigit(state, key)
 }
@@ -577,6 +580,7 @@ func onTopTogglePause(state tuiState) (tuiState, []tuiCmd) {
 }
 
 func onTUIActivate(state tuiState, view tuiView) (tuiState, []tuiCmd) {
+	state = dropDrag(state, "the view was changed")
 	state.Active = view
 	if !isTopView(view) {
 		return state, nil

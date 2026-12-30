@@ -42,10 +42,15 @@ func topKeys(state tuiState) []topKey {
 	} else {
 		keys = jobKeys()
 	}
+	mouse := "M mouse off (Shift-drag selects text)"
+	if state.Mouse.Off {
+		mouse = "M mouse on"
+	}
 	keys = append(keys,
 		topKey{Key: '/', Hint: "/ filter", Legend: true, Do: onTopFilterOpen},
 		topKey{Key: ' ', Hint: "Space pause", Legend: true, Do: onTopPauseKey},
 		topKey{Key: 'i', Hint: "i inspect", Legend: true, Do: onTopInspectKey},
+		topKey{Key: 'M', Hint: mouse, Legend: true, Drop: 1, Do: onMouseKey},
 		topKey{Key: 'r', Hint: "r refresh", Do: onRefreshKey},
 		topKey{Key: keyTab, Do: onNextViewKey},
 	)
@@ -189,6 +194,11 @@ func onTopInspectKey(state tuiState, _ []core.DispatchDescriptor) (tuiState, []t
 	if state.Top.InspectorOpen {
 		state.Top.LogTailOpen = false
 	}
+	return state, nil
+}
+
+func onMouseKey(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+	state.Mouse = mouseState{Off: !state.Mouse.Off}
 	return state, nil
 }
 

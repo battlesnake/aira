@@ -371,6 +371,9 @@ func rebuildTiers(state tuiState) tuiState {
 	panel.Model = tiersViewModel(*list, sessions, state.Tiers, nowMS)
 	panel.SelectedID = followTierSelection(before, panel.Model.Rows, panel.SelectedID)
 	state.Panels[viewTiers] = panel
+	if drag := state.Mouse.Drag; drag.Owner != "" && rowIndexOf(panel.Model.Rows, drag.Owner) < 0 {
+		state = dropDrag(state, "it is no longer listed")
+	}
 	return state
 }
 
@@ -433,6 +436,9 @@ func tierKeys() []topKey {
 				return state, nil
 			}
 			return sendTier(state, state.Tiers.Undo.Owner, state.Tiers.Undo.Tier)
+		}},
+		{Key: keyEscape, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+			return dropDrag(state, "Esc was pressed"), nil
 		}},
 		{Key: keyEnter, Hint: "Enter jobs", Drop: 1, Do: onSelectedSession(func(state tuiState, row tableRow) (tuiState, []tuiCmd) {
 			state.Top.SessionOnly, state.Top.SessionOnlyName = row.ID, row.Label
@@ -559,7 +565,11 @@ func scheduleTiersHistory(state tuiState) (tuiState, []tuiCmd) {
 // could not be read.
 func tiersFooter(state tuiState) string {
 	var parts []string
-	if state.Top.Notice != "" {
+	if drag := state.Mouse.Drag; drag.Moving && drag.Over != "" {
+		parts = append(parts, "move "+drag.Label+" -> "+drag.Over+": release to set it, Esc to cancel")
+	} else if drag.Moving {
+		parts = append(parts, "move "+drag.Label+": no tier here, a release moves nothing")
+	} else if state.Top.Notice != "" {
 		parts = append(parts, state.Top.Notice)
 	} else if state.Tiers.Sending != "" {
 		parts = append(parts, "sending "+state.Tiers.Sending)
@@ -593,6 +603,7 @@ func tiersTitle(state tuiState) string {
 type bandTable struct {
 	*tview.Table
 	rows func() []tableRow
+	drag func() tierDrag
 }
 
 func (b bandTable) Draw(screen tcell.Screen) {
@@ -605,7 +616,8 @@ func (b bandTable) Draw(screen tcell.Screen) {
 		if row.Style != rowStyleBand || len(row.Cells) == 0 {
 			continue
 		}
-		style := tcell.StyleDefault.Foreground(tcell.ColorAqua).Bold(true)
+		drag := b.drag()
+		style := tcell.StyleDefault.Foreground(tcell.ColorAqua).Bold(true).Reverse(drag.Moving && drag.Over == row.Band)
 		text := []rune(row.Cells[0])
 		for column := range width {
 			r := '-'

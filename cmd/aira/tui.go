@@ -67,7 +67,9 @@ type tuiRuntime struct {
 	confineDetachDir     string
 	readConfineLog       func(context.Context, string, runner.ConfineLogRequest) (*runner.ConfineLogChunk, error)
 	views                []tuiView
-	tabsWidth            int
+	screenSize           [2]int
+	tabHints             []barHint // what the tab line and the legend were last drawn with
+	legendHints          []barHint
 	isBoard              bool
 	isOverview           bool
 	boardUI              *boardWidgets
@@ -282,7 +284,8 @@ func (r *tuiRuntime) buildWidgets() {
 				}
 			})
 			r.tiersFlex = tview.NewFlex().SetDirection(tview.FlexRow).
-				AddItem(bandTable{Table: table, rows: func() []tableRow { return r.state.Panels[viewTiers].Model.Rows }}, 0, 1, true).
+				AddItem(bandTable{Table: table, rows: func() []tableRow { return r.state.Panels[viewTiers].Model.Rows },
+					drag: func() tierDrag { return r.state.Mouse.Drag }}, 0, 1, true).
 				AddItem(r.topFilterInput, 0, 0, false).
 				AddItem(r.topDetailPane, 0, 0, false).
 				AddItem(footer, 1, 0, false).
@@ -305,13 +308,21 @@ func (r *tuiRuntime) buildWidgets() {
 		AddItem(r.panelPages, 0, 1, true)
 	r.paletteList = r.makePaletteList()
 	r.outerPages = tview.NewPages().
-		AddPage(dashboardPage, dashboard, true, true).
+		AddPage(dashboardPage, dashboardFrame{Flex: dashboard, inFront: r.dashboardInFront}, true, true).
 		AddPage(palettePage, centeredPrimitive(r.paletteList, 80, 22), true, false)
 	r.app.SetRoot(r.outerPages, true)
 	r.app.SetInputCapture(r.captureInput)
+	r.app.EnableMouse(true).SetMouseCapture(r.captureMouse)
 	r.app.SetBeforeDrawFunc(func(screen tcell.Screen) bool {
-		if width, _ := screen.Size(); width != r.tabsWidth {
-			r.tabsWidth = width
+		width, height := screen.Size()
+		if size := [2]int{width, height}; size != r.screenSize {
+			r.screenSize = size
+			// tview holds its lock here, so nothing that moves the focus may run:
+			// the text only, not render().
+			if r.state.Mouse.Drag.Owner != "" {
+				r.state = dropDrag(r.state, "the terminal was resized")
+				r.footers[viewTiers].SetText(tiersFooter(r.state))
+			}
 			r.renderTabLine()
 		}
 		return false
@@ -400,6 +411,9 @@ func (r *tuiRuntime) pressKey(key rune) {
 	r.state, commands = onTUIKey(r.state, key, r.descriptors)
 	if key == 'r' && r.state.Active == viewTop && r.state.Top.LogTailOpen {
 		r.topLogTailLoaded = ""
+	}
+	if key == 'M' {
+		r.app.EnableMouse(!r.state.Mouse.Off)
 	}
 	r.render()
 	r.submitCommands(commands)
@@ -636,6 +650,8 @@ func (r *tuiRuntime) resumeHighlight(key tcell.Key) bool {
 func (r *tuiRuntime) renderTabLine() {
 	views := r.runtimeViews()
 	tabNames := make([]string, 0, len(views))
+	r.tabHints, r.legendHints = nil, nil
+	column := 0
 	for index, view := range views {
 		title := strings.Title(string(view)) //nolint:staticcheck
 		if view == viewTop && r.state.Projectless {
@@ -646,6 +662,9 @@ func (r *tuiRuntime) renderTabLine() {
 			name = "[black:white] " + name + " [-:-]"
 		}
 		tabNames = append(tabNames, name)
+		width := tview.TaggedStringWidth(name)
+		r.tabHints = append(r.tabHints, barHint{Column: column, Width: width, Key: rune('1' + index)})
+		column += width + len("  ")
 	}
 	line := strings.Join(tabNames, "  ")
 	switch arm := r.state.TopKill; {
@@ -655,13 +674,16 @@ func (r *tuiRuntime) renderTabLine() {
 			action = "CANCEL"
 		}
 		line = "[red::b]" + action + " ARMED:[-:-:-] " + tview.Escape(arm.Job) + " · K again to confirm, any other key cancels"
+		r.tabHints = nil
 	case isTopView(r.state.Active):
 		const gap = "   "
 		keys := topKeys(r.state)
-		hints, _ := topKeyBar(keys, false, "  ", tview.TaggedStringWidth(line)+len(gap), r.tabsWidth)
-		line += gap + hints
-		legend, _ := topKeyBar(keys, true, " · ", 0, r.tabsWidth)
+		bar, hints := topKeyBar(keys, false, "  ", tview.TaggedStringWidth(line)+len(gap), r.screenSize[0])
+		line += gap + bar
+		r.tabHints = append(r.tabHints, hints...)
+		legend, hints := topKeyBar(keys, true, " · ", 0, r.screenSize[0])
 		r.topKeyLegend.SetText(legend)
+		r.legendHints = hints
 	case r.canExecute:
 		line += "    r refresh  : palette  x execute  q quit"
 	default:
