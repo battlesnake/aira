@@ -131,6 +131,26 @@ zeta | - | (none known) | 0 | 0 | 1h ago | recent-a
 	}
 }
 
+// verifies: AIRA-434 — a repository recorded under two names (its directory was
+// renamed) reads the same at every refresh: the name a session with a job reports,
+// else the latest stored one. Mutation: the first name met in map order.
+func TestTiersRepositoryNameIsTheLatest(t *testing.T) {
+	live, repo, now := "deploy", "aaaaaaaaaaaaaaaa", "renamed"
+	for range 50 { // map order must not choose
+		sessions := tierSessions(tierList(nil, []runner.ConfineRecord{tierRecord("a", ownerSpeed, &live, &repo, &now)}, nil), nil,
+			tierHistory(pastSession("aa-first", "", 500, repo, "old"), pastSession(ownerDeploy, "", 100, repo, "older"),
+				pastSession("bb", "", 100, "bbbbbbbbbbbbbbbb", "newer-b"), pastSession("aa-second", "", 900, "bbbbbbbbbbbbbbbb", "older-b")), tiersNow)
+		if len(sessions) != 5 {
+			t.Fatalf("%d sessions, want 5", len(sessions))
+		}
+		for _, session := range sessions {
+			if want := map[string]string{repo: "renamed", "bbbbbbbbbbbbbbbb": "newer-b"}[session.Repos[0].Repo]; session.Repos[0].RepoName != want {
+				t.Fatalf("%s: repository %q, want %q", session.Owner, session.Repos[0].RepoName, want)
+			}
+		}
+	}
+}
+
 // verifies: AIRA-434 — where each cell's fact comes from: a live name over a
 // stored one; the stored one for a session whose jobs are all beyond the 64
 // listed rows, with its repositories from the count's hashes, by name when any

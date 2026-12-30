@@ -286,7 +286,10 @@ func TestMouseOnTabsHintsHeadersAndDialogs(t *testing.T) {
 // under the pointer and the footer say what a release would do, one release is one
 // request; a refresh that puts another session under the pressed row does not
 // change whose tier is set; a release outside, Esc, and a resize send nothing.
-// Mutations: the row looked up again at the release; the drag kept over a resize.
+// So does a release whose report is the first at its position (tmux keeps one made
+// outside the pane to itself), and a click after any of these is only a click.
+// Mutations: the row looked up again at the release; the drag kept over a resize;
+// the end of a drag taken from tview's actions, not from the report's buttons.
 func TestMouseDragMovesASession(t *testing.T) {
 	dispatcher := newTiersDispatcher()
 	runtime, screen, keys := startTiers(t, dispatcher, 120, 24)
@@ -327,6 +330,29 @@ func TestMouseDragMovesASession(t *testing.T) {
 	sent := dispatcher.sentTiers()
 	for name, end := range map[string]func(x, y int){
 		"outside": func(int, int) { keys.mouse(t, 3, 23, tcell.ButtonPrimary); keys.mouse(t, 3, 23, tcell.ButtonNone) },
+		// The release's own report is the first at its position, as when the pointer
+		// comes back into a tmux pane.
+		"outside, unannounced": func(int, int) { keys.mouse(t, 3, 23, tcell.ButtonNone) },
+		"another band, unannounced": func(int, int) {
+			x, y := onScreen(t, runtime, screen, "-- MEDIUM")
+			keys.mouse(t, x+5, y, tcell.ButtonNone)
+		},
+		"one cell on in the same band": func(x, y int) { keys.mouse(t, x+1, y, tcell.ButtonNone) },
+		"wheel in place":               func(x, y int) { keys.mouse(t, x, y, tcell.WheelDown); keys.mouse(t, x, y, tcell.ButtonNone) },
+		"filter line opened, then in place": func(x, y int) {
+			keys.press(t, runeKey('/'))
+			keys.mouse(t, x, y, tcell.ButtonNone)
+			keys.press(t, specialKey(tcell.KeyEscape))
+		},
+		"held again after a silence": func(x, y int) {
+			silenceDrag(t, runtime, 2*dragSilence)
+			keys.mouse(t, x+1, y, tcell.ButtonPrimary)
+			keys.mouse(t, x+1, y, tcell.ButtonNone)
+		},
+		"released in place after a silence": func(x, y int) {
+			silenceDrag(t, runtime, 2*dragSilence)
+			keys.mouse(t, x, y, tcell.ButtonNone)
+		},
 		"Esc": func(x, y int) {
 			keys.press(t, specialKey(tcell.KeyEscape))
 			keys.mouse(t, x, y, tcell.ButtonNone)
@@ -343,14 +369,56 @@ func TestMouseDragMovesASession(t *testing.T) {
 			t.Fatalf("%s: no drag to end", name)
 		}
 		end(x, y)
-		if drag := stateOf(t, runtime).Mouse.Drag; drag != (tierDrag{}) || dispatcher.sentTiers() != sent {
-			t.Errorf("%s: drag %+v, sent %q", name, drag, dispatcher.sentTiers())
+		state := stateOf(t, runtime)
+		if state.Mouse.Drag != (tierDrag{}) || dispatcher.sentTiers() != sent || !strings.HasPrefix(state.Top.Notice, "aaa-first was not moved") {
+			t.Errorf("%s: drag %+v, sent %q, notice %q", name, state.Mouse.Drag, dispatcher.sentTiers(), state.Top.Notice)
+		}
+		// The next click, at a cell not reported before, is not this drag's release.
+		clickOn(t, runtime, screen, keys, "- HIGH (")
+		if got := dispatcher.sentTiers(); got != sent {
+			t.Fatalf("%s: a click after it sent %q", name, got)
 		}
 	}
 	// A click after all that is still a click.
 	clickOn(t, runtime, screen, keys, "aaa-first")
 	if got := stateOf(t, runtime).Panels[viewTiers].SelectedID; got != "newcomer" {
 		t.Fatalf("selected %q", got)
+	}
+}
+
+// A loaded box can take seconds between two reports of one drag.
+func init() { dragSilence = time.Hour }
+
+// silenceDrag makes the drag's last report that old.
+func silenceDrag(t *testing.T, runtime *tuiRuntime, age time.Duration) {
+	t.Helper()
+	onUI(t, runtime, func() struct{} {
+		runtime.state.Mouse.Drag.Seen = time.Now().Add(-age)
+		return struct{}{}
+	})
+}
+
+// verifies: AIRA-434 — a release tmux kept to itself, with no report before the
+// next press: that press reads as the drag still held, so only the silence tells.
+// The screen says the drag is over by itself, at a refresh, and the click on a band
+// line then sends nothing. A drag whose pointer keeps moving lasts. Mutations: a
+// drag that never ends without a report; the silence counted from the press.
+func TestMouseDragEndsWithoutAReport(t *testing.T) {
+	dispatcher := newTiersDispatcher()
+	runtime, screen, keys := startTiers(t, dispatcher, 120, 24)
+	x, y := onScreen(t, runtime, screen, "speed-sweep")
+	keys.mouse(t, x+1, y, tcell.ButtonPrimary)
+	silenceDrag(t, runtime, dragSilence*3/4)
+	keys.mouse(t, 119, y+3, tcell.ButtonPrimary)
+	if drag := stateOf(t, runtime).Mouse.Drag; !drag.Moving || time.Since(drag.Seen) > dragSilence/2 {
+		t.Fatalf("after a motion with the button held: %+v", drag)
+	}
+	silenceDrag(t, runtime, 2*dragSilence)
+	keys.press(t, runeKey('r'))
+	waitForSimulationText(t, runtime, screen, "speed-sweep was not moved")
+	clickOn(t, runtime, screen, keys, "- LOW (")
+	if drag, sent := stateOf(t, runtime).Mouse.Drag, dispatcher.sentTiers(); drag != (tierDrag{}) || sent != "" {
+		t.Fatalf("drag %+v, sent %q", drag, sent)
 	}
 }
 

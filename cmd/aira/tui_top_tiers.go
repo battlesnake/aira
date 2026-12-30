@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -161,14 +162,19 @@ func tierSessions(list runner.ConfineListResult, recent map[string]tierSession, 
 	for owner := range marks {
 		session(owner)
 	}
+	// The name a repository has now, which only a session with a job reports, goes
+	// before a stored one, and a later stored one before an earlier.
+	entries := slices.SortedFunc(maps.Values(byOwner), func(a, b *tierSession) int {
+		return cmp.Or(cmp.Compare(b.LastMS, a.LastMS), cmp.Compare(a.Owner, b.Owner))
+	})
 	names := map[string]string{}
-	for _, entry := range byOwner {
+	for _, entry := range entries {
 		for _, repo := range entry.Repos {
 			names[repo.Repo] = cmp.Or(names[repo.Repo], repo.RepoName)
 		}
 	}
 	var sessions []tierSession
-	for _, entry := range byOwner {
+	for _, entry := range entries {
 		marked := marks[entry.Owner] != ""
 		if !marked && !entry.working() && entry.LastMS < nowMS-tiersWindow.Milliseconds() {
 			continue
@@ -374,7 +380,7 @@ func rebuildTiers(state tuiState) tuiState {
 	if drag := state.Mouse.Drag; drag.Owner != "" && rowIndexOf(panel.Model.Rows, drag.Owner) < 0 {
 		state = dropDrag(state, "it is no longer listed")
 	}
-	return state
+	return dropSilentDrag(state)
 }
 
 // followTierSelection keeps the highlight on its session. If that one is no

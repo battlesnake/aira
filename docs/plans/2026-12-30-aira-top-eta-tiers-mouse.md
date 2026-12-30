@@ -369,14 +369,23 @@ target through a hit map the renderer fills, and calls the pure `onTUIMouse(stat
 | Tab line: a view name | click | switch view | the number keys, Tab |
 | Key bar: a key hint | click | exactly that entry of the key table (kill still needs `K` twice and its dialog) | the key |
 | Jobs: a sortable column header | click | sort by it (`s` cycles the same modes) | `s` |
-| Tiers: a session row | press, move to another band, release | set that tier; the band under the pointer is highlighted and the footer names the pending move; release elsewhere or Esc cancels | `+`, `-`, `m`, `t` |
+| Tiers: a session row | press, move to another band, release | set that tier; the band under the pointer is highlighted and the footer names the pending move; Esc, or a release at any cell but the last one the pointer was held on, cancels | `+`, `-`, `m`, `t` |
 | Anywhere | `M` | turn mouse reporting off or on | - |
 
 - Drag exists only in Tiers; it starts only once the pointer leaves the pressed row, so a click stays a click.
   Every mouse action has a key. Pointer motion with no button held is ignored and redraws nothing; there is no hover.
 - **A drag holds the owner string captured at the press, never a row index:** the one-second refresh can reorder rows
   while the button is down. The hit map is rebuilt on every draw. **A release sets the tier the footer names**, the band
-  under the pointer at its last motion, even if a refresh has since shifted the rows (a release elsewhere is a motion first). A resize, a view change or the dragged session leaving the list cancels the drag.
+  under the pointer at its last motion, even if a refresh has since shifted the rows. A resize, a view change or the dragged session leaving the list cancels the drag.
+- **The report's own buttons end a drag, not tview's actions.** A report without the left button is the release: at the
+  cell of the last button-held motion it sets the tier; at any other cell, inside the same band too, or with the wheel
+  or another button in it, it cancels with a notice. tmux never delivers a release made outside the pane; the next
+  motion inside it, with no button, is then such a report.
+- **A drag with no report for 3 seconds is cancelled** (at the next refresh, or by the next report). When tmux kept the
+  release and the next report is a new press, tcell gives the same event as for a button still held, and only the time
+  between them differs. Two things remain: a new press on a tier within 3 seconds of the lost release sets that tier for
+  the session dragged (`u` undoes it), and so does a pointer that returns within that time to exactly the cell where
+  it was last seen held. The cost: holding the pointer still for over 3 seconds ends the drag, with a notice.
 - tmux passes mouse events through when its `mouse` option is on (it is, here); with it off the keyboard works as
   before. Windows Terminal is expected to deliver clicks, drags and wheel; that is untested here and is an acceptance
   step for the owner. With reporting on, selecting text needs Shift-drag; the legend says so, and `M` switches it off.
@@ -394,6 +403,8 @@ dialogs' mouse handler, unreachable today, starts working. Deferral: hover figur
 | Click a tab, a key hint, a header, before and after a resize | a hit map that is stale after a resize |
 | Drag a row to a band: exactly one `confine-session-tier` with the right owner and tier; release outside: none; Esc mid-drag: none and no leftover drag state | a drop on the wrong band; a move sent twice |
 | Drag with a list refresh between press and release that puts another session on the pressed row: the request names the session that was pressed | a drag that remembers a row number |
+| After a held motion onto band A: no button at a cell of band B, one cell on in A, or the wheel: no request, no drag state, a notice, and a later click on a band sends nothing | a release lost with the motion of its report |
+| No report at all after the held motion, then a press on a band after the 3 seconds: no request | a drag that only a report can end |
 | Resize between press and release: no request, no drag state | a release resolved against the old layout |
 | `M` off: injected events change nothing | a half-disabled mouse |
 

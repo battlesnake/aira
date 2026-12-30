@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -26,10 +27,16 @@ type tierDrag struct {
 	Line         int  // the screen line of the press
 	Moving       bool // the pointer has left that line
 	// Over is the band under the pointer at its last motion, "" outside them. The
-	// screen names it and a release sets it, though a refresh has since shifted the
-	// rows. A release elsewhere is a motion first.
+	// screen names it and a release there sets it, though a refresh has since shifted
+	// the rows.
 	Over string
+	Seen time.Time // the last report with the button down
 }
+
+// dragSilence is how long a drag lasts without a report. tmux keeps a release made
+// outside the pane to itself, and the next press then reads as the button still
+// held: only the time between the two tells them apart.
+var dragSilence = 3 * time.Second
 
 // mouseTarget is what is under the pointer; the zero value is nothing.
 type mouseTarget struct {
@@ -47,8 +54,9 @@ var topSortColumns = map[string]topSortMode{
 	"SLOT": topSortSlot, "AGE": topSortAge, "RESERVATION": topSortBooked, "RAM": topSortRAM, "CPU CORES": topSortCPU,
 }
 
-// onTUIMouse is one left-button action or, during a drag, one motion. A key other
-// than 0 is one the caller then presses.
+// onTUIMouse is one left-button action or, during a drag, one motion with the
+// button held; a release is one where that motion ended (endedDrag has the others).
+// A key other than 0 is one the caller then presses.
 func onTUIMouse(state tuiState, target mouseTarget, action tview.MouseAction) (next tuiState, commands []tuiCmd, key rune) {
 	state = cloneTUIState(state)
 	drag := state.Mouse.Drag
@@ -67,7 +75,7 @@ func onTUIMouse(state tuiState, target mouseTarget, action tview.MouseAction) (n
 		case viewTiers:
 			state = onTiersHighlight(state, target.Row)
 			if row, ok := inlineSelectedRow(state.Panels[viewTiers], target.RowID); ok && target.RowID != "" {
-				state.Mouse.Drag = tierDrag{Owner: row.ID, Label: row.Label, Line: target.Line, Over: row.Band}
+				state.Mouse.Drag = tierDrag{Owner: row.ID, Label: row.Label, Line: target.Line, Over: row.Band, Seen: time.Now()}
 			}
 		}
 	case tview.MouseMove:
@@ -108,6 +116,34 @@ func dropDrag(state tuiState, why string) tuiState {
 	return state
 }
 
+// dropSilentDrag ends a drag that has had no report for dragSilence.
+func dropSilentDrag(state tuiState) tuiState {
+	if drag := state.Mouse.Drag; drag.Owner != "" && time.Since(drag.Seen) > dragSilence {
+		return dropDrag(state, "the pointer was still for too long")
+	}
+	return state
+}
+
+// endedDrag is state after a report that ends the drag without a move, and
+// otherwise state with the drag seen now. The buttons of the report decide, not
+// tview's actions: tview loses the release of a report whose motion was handled
+// here. A motion action without the button is a release at a new position.
+func endedDrag(state tuiState, event *tcell.EventMouse, action tview.MouseAction) tuiState {
+	state = dropSilentDrag(cloneTUIState(state))
+	if state.Mouse.Drag.Owner == "" {
+		return state
+	}
+	held := event.Buttons()&tcell.ButtonPrimary != 0
+	inPlace := event.Buttons() == tcell.ButtonNone && action == tview.MouseLeftUp
+	if state.Top.FilterInputOpen || !held && !inPlace {
+		_, y := event.Position()
+		state.Mouse.Drag.Moving = state.Mouse.Drag.Moving || y != state.Mouse.Drag.Line
+		return dropDrag(state, "it was not released where the pointer last held it")
+	}
+	state.Mouse.Drag.Seen = time.Now()
+	return state
+}
+
 // captureMouse sees every mouse action before the widgets do. A nil event is one
 // handled here; tview then redraws, so an action that changes nothing is returned.
 func (r *tuiRuntime) captureMouse(event *tcell.EventMouse, action tview.MouseAction) (*tcell.EventMouse, tview.MouseAction) {
@@ -122,6 +158,13 @@ func (r *tuiRuntime) captureMouse(event *tcell.EventMouse, action tview.MouseAct
 			action = tview.MouseLeftClick
 		}
 		return event, action
+	}
+	if r.state.Mouse.Drag.Owner != "" {
+		r.state = endedDrag(r.state, event, action)
+		if r.state.Mouse.Drag.Owner == "" {
+			r.render()
+			return nil, action
+		}
 	}
 	switch action {
 	case tview.MouseMove:

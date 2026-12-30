@@ -37,25 +37,31 @@ func recordSessionRun(t testing.TB, db *DB, id, owner, repo, repoName, sessionNa
 
 // verifies: AIRA-434 — a database as the previous schema left it (no name
 // columns, rows in it): the open adds the columns, twice over without an error,
-// and the old rows are read with their hash and no name. Mutations: the ALTER
-// run without the column check; the columns only in the create list.
+// and the old rows are read with their hash and no name; from version 3 as from 4.
+// Mutations: the ALTER run without the column check; the columns only in the
+// create list; the step taken from version 4 only.
 func TestConfineRunNamesColumnStepOnAnExistingDatabase(t *testing.T) {
 	base := t.TempDir()
 	db := openConfineSessionsDB(t, base)
 	recordSessionRun(t, db, "old", "cc-idle", repoA, "", "", 1000)
 	conn := rawConfineDB(t, base)
-	execAll(t, conn, `DROP INDEX confine_runs_repo_name`, `DROP INDEX confine_runs_session_name`,
-		`ALTER TABLE confine_runs DROP COLUMN repo_name`, `ALTER TABLE confine_runs DROP COLUMN session_name`, `PRAGMA user_version = 4`)
 	_ = db.Close()
-	for _, version := range []int{4, 3} {
-		execAll(t, conn, fmt.Sprintf(`PRAGMA user_version = %d`, version))
+	for _, from := range []struct {
+		version int
+		columns bool // an older binary set the version back
+	}{{3, false}, {4, false}, {4, true}, {3, true}} {
+		if !from.columns {
+			execAll(t, conn, `DROP INDEX confine_runs_repo_name`, `DROP INDEX confine_runs_session_name`,
+				`ALTER TABLE confine_runs DROP COLUMN repo_name`, `ALTER TABLE confine_runs DROP COLUMN session_name`)
+		}
+		execAll(t, conn, fmt.Sprintf(`PRAGMA user_version = %d`, from.version))
 		db = openConfineSessionsDB(t, base)
 		got, err := db.ConfineSessions(context.Background(), 500, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(got) != 1 || got[0].Owner != "cc-idle" || got[0].SessionName != "" || len(got[0].Repos) != 1 || got[0].Repos[0] != (runner.ConfineSessionRepo{Repo: repoA, LastEndedMS: 1000}) {
-			t.Fatalf("version %d: %+v", version, got)
+			t.Fatalf("%+v: %+v", from, got)
 		}
 		_ = db.Close()
 	}
