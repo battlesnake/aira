@@ -10,7 +10,7 @@ report?
 Method: a throwaway Go test against a real in-process daemon and SQLite store (the helpers of
 `cmd/aira/msg_e2e_test.go`). To reproduce, save the code below as `cmd/aira/zz_readstate_probe_test.go` in a scratch
 worktree and run `aira confine --name <unique> -- go test ./cmd/aira/ -run 'TestProbeReadState$' -v -count=1`. It
-asserts nothing; it prints what the board does. Step 1 of the build turns it into a regression test with the opposite
+asserts nothing; it prints what the board does. PR 1a of the build turns it into a regression test with the opposite
 expectations.
 
 ```go
@@ -119,7 +119,7 @@ source only. The researchers' scratch is under `~/tmp/aira-w14/` and is not part
 | A background terminal that exits does not start a turn | tested; open requests openai/codex issues 32188 and 29922 |
 | `codex exec resume <id>` on a session open in a terminal is refused | tested |
 | Hooks: 14 events, none for idle or a timer; async hook output waits for the next turn boundary | read: <https://learn.chatgpt.com/docs/hooks> |
-| The hook's `session_id` equals the thread id | **assumed**; `CODEX_THREAD_ID` in an agent shell is the session UUID (tested) |
+| The hook's `session_id` equals the thread id | **assumed**, and not always true by the source (section C.2); `CODEX_THREAD_ID` in an agent shell is the session UUID (tested) |
 
 Documentation: <https://learn.chatgpt.com/docs/developer-commands>.
 
@@ -166,3 +166,118 @@ Documentation: <https://opencode.ai/v2/docs/build/plugins/server/> (the page cal
 | A one-shot `schedule` timer wakes an idle conversation | tested; each tick is a model turn |
 | A watcher that waits for hours; survival across restart; whether `BypassSandbox` asks for approval under the owner's settings | **not tested** |
 | Missing or doubled completion wakes in some versions | third-party reports, unverified: google-antigravity/antigravity-cli issues 2408 and 977 |
+
+## C. Checks made for revision 2 (2026-12-31)
+
+### C.1 Which names are in use on this machine's board
+
+Question: does any session the owner uses run under an assigned name (`AIRA_AGENT`, `AIRA_CONFINE_OWNER`), so that
+waking only session-derived names (spec section 5.4) would leave it out?
+
+Method: `aira msg agents --json` against the live daemon (read-only), names counted by prefix. The command returns the
+50 most recently seen names and reports the total.
+
+| Prefix | Names |
+|---|---|
+| `cc-` (Claude Code) | 22 |
+| `codex-` | 13 |
+| `agy-` | 7 |
+| `oc-` (OpenCode) | 8 |
+| anything else | 0 |
+
+Total reported: 275; listed: 50, last seen between 19:17 and 21:58 UTC on 2026-12-30.
+
+Limits: the other 225 names were not listed. A prefix shows the shape of a name, not how it was chosen. The decision
+rule was not written before the query, so this is a check of a scope cut and not a premise measurement: had a recent
+name been an assigned one, the cut would exclude a session in use and the address table of section E would be needed.
+
+### C.2 Codex 0.180.0 hook source, by reading
+
+Read in the researcher's copy of the `rust-v0.180.0` source (`core/src/hook_runtime.rs`,
+`hooks/src/engine/command_runner.rs`; scratch, not part of this repository). Nothing here was run.
+
+| Claim | Where |
+|---|---|
+| The `Stop` request carries `session_id: sess.session_id()`, not the thread id | `run_turn_stop_hooks` in `hook_runtime.rs` |
+| Session id and thread id can differ: the `SessionEnd` path returns early when `sess.session_id() != SessionId::from(sess.thread_id())`, with the comment "A hosted child can share the root's session ID" | `run_session_end_hooks` |
+| A `SessionEnd` hook event exists (as do `SessionStart` and `Interrupt`) | the event-name table in the same file |
+| Hook commands are started as `<shell> -lc <command>`, on Unix in a new process session, from an empty environment into which the session's environment snapshot is replayed with "restricted names" filtered; which names are restricted was not read | `build_command` in `command_runner.rs` |
+
+So "the hook's `session_id` is the thread id `codex queue` accepts" is the first measurement of spec section 6.1, in an
+interactive session, before any code depends on it. Whether a Codex hook process sees `AIRA_AGENT` is not known.
+
+### C.3 Branches in flight
+
+`git diff --name-only origin/master...<branch>` for `feat/top-eta-tiers-mouse` and `feat/intel-explain-refs-text`,
+filtered to the files this plan touches: the first changes `cmd/aira/main.go`, `internal/core/skill.go`,
+`internal/daemon/server.go` and `internal/store/store.go`; the second `cmd/aira/main.go` and `internal/core/skill.go`.
+Neither changes a board, message, hook-check or installer file.
+
+## D. Plan review round 1: findings and what was done
+
+Root-cause pass first. The three blockers share two design choices of revision 1, and both are removed, not guarded:
+
+- **"Handed to the transport" was stored as "told", once, per message** (B-1, B-2). Now nothing is decided once: the
+  wake is a function of the agent's current row (unread, last told, last woken, attempts since last read), and a wake
+  consumes nothing. Deleted: `wake_seq`, the in-memory hourly budget, the "one unanswered wake" rule, the wake columns
+  on every delivery row, the delivering form of `wait`.
+- **A wake address was looked up by a name that child processes inherit** (B-3). Now aira wakes only the name derived
+  from the session id a hook reported, so name and address cannot disagree. Deleted: the need for a binding table, a
+  shared-name count, and any way of telling interactive from non-interactive runs.
+
+| Finding | Class | Disposition |
+|---|---|---|
+| B-1 one lost hand-over silences a session | closed by design change | spec 5.3: state-based decision with T and N, asked on post, on waiter connect and on a 60 s tick; `woken_at` stored; `covered` became `waiting` with the next attempt time; the four requested tests are in 5.7. The stranded-budget and ignored-turn-end cases are closed by the same rule (5.2, 5.3) |
+| B-2 the agent-run `wait` consumes unread messages | closed by design change | spec 5.4: one waiter behaviour, prints the fixed notice, moves nothing; requested test in 5.7 (lost hand-over) |
+| B-3 wake address tied to the agent name | closed by design change (scope cut) | spec 5.4: session-derived names only; nested-harness test in 5.7. OpenCode: each instance lists its own sessions, `handed` only after the plugin reports success, two-instance test in 6.5 |
+| 1 no keystroke route | no change needed | B7 |
+| 2 Claude `/clear`, `/resume`, compaction, Esc | needs code | 6.3: first measurement with a stop rule; `SessionEnd` entry closes the old waiter |
+| 3 `--wait` and `stop_hook_active` | needs code | 6.3: the `--wait` entry ignores the guard |
+| 4 Codex id must be a UUID; measure from the daemon's environment; one run at a time | needs code | 5.4, 6.1 |
+| 5 Codex run killed at the limit | needs code | 6.1: result `unknown`; 5.5 states the 5 s |
+| 6 `agy` depends on the agent | text and code | section 1 says so; 6.2: `watcher_asks` on the agent's row, reset by a connecting waiter; the line carries the resolved name, which under 5.4 is the derived one |
+| 7 off switch | needs code | 5.3: `board_meta`, survives restart, stops all four routes; per-session switch deferred |
+| 8 `show` and scoped polls read a message without a receipt | closed by design change | 4.1: recorded by any non-peek response that carries the message to a recipient |
+| 9 naming | text | `received`; open point 1 |
+| 10 split PR 1 | plan | section 8: 1a, 1b |
+| 11 split step 2; Codex and `agy` first | plan | section 8: 2a, 2b, 3 to 7 |
+| 12 removals | closed by design change | as listed above; "newest waiter wins" |
+| 13 crash window | text | 4.4 |
+| 14 overlap | checked | C.3, section 8 |
+| 15 premise correction | no change needed | appendix A stands |
+
+One point where this revision differs from the reviewer's proposed fix: B-1 suggested counting attempts per item, and
+B-3 a binding row per (harness, session id) with a shared-name refusal. The attempt count is kept per agent and reset
+by a read instead (no per-message wake state, and a closed session collects N notices in total, not N per message).
+The binding row is not built (section E).
+
+## E. Alternatives rejected, with reasons
+
+- **Better skill text** ("set up a periodic watcher"). It is the thing that already fails for `agy` and Codex, it
+  cannot work in Codex at all, and it relies on the agent.
+- **Typing the notice into the terminal.** Ruled out by the owner.
+- **A periodic prompt in every harness** (cron, `/loop`, `schedule`). A model turn per tick per session, whether or not
+  a message exists.
+- **Decide each wake once, with an hourly budget** (revision 1). One lost hand-over then silenced the session for good.
+- **A waiter that returns the messages** (revision 1). A background process would mark messages read that no model had
+  seen, and peer text would become the wake content.
+- **A table of wake addresses per name, with a "name shared by N sessions" refusal.** It only works if the daemon knows
+  which sessions are alive and which runs are non-interactive. Looked at: a `SessionEnd` hook (misses a killed process
+  and a reboot), the harness process id found by walking the hook's parents (a `codex app-server` holds many threads in
+  one long-lived process), and a terminal on the harness's standard input. Each needs a per-harness measurement. Waking
+  only session-derived names needs none of it and loses no session in use today (C.1). Revisit if assigned names come
+  into use.
+- **One timestamp for "told" and "woken".** Then a reply that arrives a minute after a turn-end notice would wait out
+  T, which is the usual case of a session that asked a question and stopped. Two timestamps: `notified_at` stops a
+  double notice, `woken_at` spaces unattended turns.
+- **Keep the two-phase cursor and only flip the default.** Leaves four positions that mean nearly the same thing
+  (delivered, committed, notified, received).
+- **Derive "received" from the cursor position.** Wrong for broadcasts, whose audience depends on when a session
+  entered a project; and it loses the time.
+- **Push every harness from the daemon.** Claude Code has no documented way in from outside (the inbox socket's message
+  format is not documented), OpenCode's needs the server password, `agy`'s needs a per-process token.
+- **Let the waiter replace the turn-end hooks.** The turn-end check also registers a session in its projects and
+  announces broadcasts; keeping it costs nothing now that both share `notified_seq`.
+- **For `agy`:** a recurring `schedule` tick (a model turn per tick); `agy -p --conversation` (a second process with a
+  split history, tested); `agentapi send-message` from a long-lived background command (works, tested, but it is
+  documented for sidecars: deferred until the watcher proves insufficient).

@@ -1,6 +1,7 @@
-# Message board: wake a stopped session, fetched receipts, read-once poll (AIRA-435)
+# Message board: wake a stopped session, received receipts, read-once poll (AIRA-435)
 
-Status: design spec, no code yet. Evidence and the reproduction of the measured defect are in the
+Status: design spec, revision 2 (after plan review round 1), no code yet. Evidence, the reproduction of the measured
+defect and the disposition of every round-1 finding are in the
 [appendix](2026-12-30-board-wake-after-stop-appendix.md).
 
 ## 1. Problem
@@ -9,36 +10,38 @@ Owner, 2026-12-30: "I have to manually ask sessions 'all good' occasionally to g
 Claudes seem fine with setting a background watcher, but e.g. agy and codex need prodding at times."
 
 Restated: **a stopped session must learn of a direct board message within a bounded time, in every harness, without the
-owner typing and without the agent having chosen to set anything up.** Today each harness hook runs only when a turn
-starts or ends, so a session that is waiting for its user hears nothing until the owner prods it.
+owner typing.** Today each harness hook runs only when a turn starts or ends, so a session that is waiting for its user
+hears nothing until the owner prods it. Where the harness allows it, the session must not have had to set anything up:
+Codex, OpenCode and Claude Code meet that. **Antigravity does not:** no route from outside the model was found, so an
+`agy` session is woken only after its agent started a watcher when the installed hook asked it to. When it has not,
+the sender is told at once.
 
 Two smaller problems ride along, because the wake is only useful if they are right:
 
 - **Reading does not clear.** The notice says `Read them with: aira msg poll --as <id>`, and a plain poll does not mark
-  anything read. Measured (appendix A): the notice is not repeated at every turn end (a per-session watermark file stops
-  that), but every plain poll returns all earlier messages again, so "1 new" in the notice is followed by a poll that
-  shows the old ones too; and after a reboot the watermark files are gone and everything is announced once more.
-- **The sender cannot see what arrived.** Owner, same day: reading a message should automatically add a receipt, so the
-  sender can see which targets have received it; "received" does not imply "read".
+  anything read. Measured (appendix A): every plain poll returns all earlier messages again, so "1 new" in the notice
+  is followed by a poll that shows the old ones too; and after a reboot the per-session watermark files are gone and
+  everything is announced once more.
+- **The sender cannot see what arrived.** Owner, same day: reading a message should automatically add a "delivered
+  receipt", so the sender can see which targets have received it; "received" does not imply "read".
 
-Owner decisions that bound the design:
-
-- No keystroke injection: no `tmux send-keys`, no pty writes, no UI automation. Only documented extension points
-  (hooks, plugins, documented CLI commands).
-- Nothing that relies on an agent choosing to do it. An instruction in a skill gets skipped or misused; agent-side
-  steps are a fallback only.
+Owner decision that bounds the design: no keystroke injection (no `tmux send-keys`, no pty writes, no UI automation),
+only documented extension points. Design choice of this plan: prefer a route that does not depend on the agent
+choosing to do something, because an instruction in a skill is the thing that already fails for `agy` and Codex.
 
 ## 2. The from-scratch minimum
 
 If this were the only problem and nothing existed, the build would be:
 
-1. one stored position per agent: "told about everything up to here";
-2. one question the daemon can answer: "does agent X have something worth a wake above that position?";
-3. per harness, one transport that puts a fixed notice into a stopped conversation;
-4. one stored fact per message and recipient: "handed over at time T".
+1. one stored position per agent: "a poll this agent ran has returned everything up to here";
+2. what the agent was last told, and when;
+3. one question, answered from that state each time it is asked: "does agent X have an unread direct item, and was it
+   last told long enough ago?", asked when a message is posted, when a waiter connects, and by one timer;
+4. per harness, one transport that puts a fixed notice into a stopped conversation;
+5. one stored fact per message and recipient: "received at time T".
 
-No scheduler, no retry queue, no per-harness state machine. The design below is that minimum plus three guards against
-spending the owner's model quota unattended (section 5.3). Everything else in the plan is deletion.
+No retry queue, no wake state per message, no budget ledger, no table of wake addresses. The design below is that
+minimum. What revision 1 had beyond it, and round 1 removed, is listed in appendix D.
 
 ## 3. Premise measurement
 
@@ -49,14 +52,15 @@ installed hook ask for it instead of a skill text; where nothing exists, report 
 | Harness (installed) | Route found | Evidence | Verdict |
 |---|---|---|---|
 | Codex CLI 0.180.0 | `codex queue --thread <uuid> --message <text>`: documented CLI command; starts a turn when idle, runs as the next turn when busy | tested | build, pushed by the daemon |
-| OpenCode 2.6.7 | timer inside the plugin aira installs, then `ctx.session.synthetic(...)` | tested | build, inside the plugin |
-| Claude Code 2.1.358 | command hook with `"asyncRewake": true`: runs in the background, exit code 2 wakes an idle session | tested, and documented | build, inside the hook aira installs |
 | Antigravity 1.6.6 | none from outside the model: hooks get no credentials and have no timer, the CLI runs no sidecars. A background command started by the agent wakes the conversation when it exits | tested | the hook asks the agent to start the watcher until one is running |
+| Claude Code 2.1.358 | command hook with `"asyncRewake": true`: runs in the background, exit code 2 wakes an idle session | tested, and documented | build, inside the hook aira installs |
+| OpenCode 2.6.7 | timer inside the plugin aira installs, then `ctx.session.synthetic(...)` | tested | build, inside the plugin |
 
 A background command that exits does **not** wake Codex (tested), so no agent-set watcher can work there. The read-state
-defect was measured against a real daemon (appendix A).
+defect was measured against a real daemon (appendix A). The 50 most recently seen of the 275 names on this machine's
+board are all derived from a harness session id (appendix C); section 5.4 relies on that.
 
-## 4. Part A: reading once clears, and the board records what was handed over
+## 4. Part A: reading once clears, and the board records what was received
 
 ### 4.1 Design
 
@@ -64,383 +68,397 @@ defect was measured against a real daemon (appendix A).
 second unless `--auto-commit` is given. Every documented recipe already passes `--auto-commit`; the one place that does
 not is the hook notice, which is the defect. After this change:
 
-- `aira msg poll` and an unscoped `aira msg wait` **deliver**: they return what is unread and move the agent's single
-  `read_seq` past it. Running the same command again returns nothing.
-- `--peek` looks without moving anything. Scoped views (`--since`, `--receipts-for`, filter flags) never move it either,
-  as today. To read something again, use `aira msg poll --since <seq>` or `aira msg ls`.
+- `aira msg poll` without a scope flag **delivers**: it returns what is unread and moves the agent's single `read_seq`
+  past it. Running it again returns nothing. It is the only thing that moves `read_seq`.
+- `--peek` looks without moving or recording anything. Scoped views (`--since`, `--receipts-for`, filter flags) never
+  move `read_seq`, as today. To read something again, use `aira msg poll --since <seq>` or `aira msg ls`.
+- `aira msg wait` never moves `read_seq`: without a scope flag it prints a notice and returns no message (section
+  5.4); with one it returns its view, as today.
 - Deleted: the `pending` cursor state, `delivered_seq`, `--auto-commit`, `--commit <seq>`, the `aira msg commit` verb
   (with `--reset-cursor`), and `E_MSG_CURSOR_REGRESSION`.
 
-This reverses the two-phase cursor of the board protocol (`docs/specs/aira-board-protocol-v1.md`, SM-5 `CursorSM`).
-Its purpose was redelivery if a consumer crashes between receiving a batch and handling it. No documented recipe uses
-it, a lost batch stays readable with `ls` and `--since`, and the fetched receipt below now shows both sides that a
-message was handed over and not acknowledged.
-(One guide example, `wait --receipts-for ... --auto-commit`, is refused by the current validation, by reading the code;
-it goes too.)
+This reverses the two-phase cursor of the board protocol (`docs/specs/aira-board-protocol-v1.md`, SM-5 `CursorSM`),
+whose purpose was redelivery if a consumer crashes between receiving a batch and handling it. No documented recipe
+uses it, a lost batch stays readable with `ls` and `--since`, and the received receipt below shows both sides that a
+message was returned and not acknowledged.
 
-**Fetched receipt.** When a delivering poll or wait returns a message in `inbox[]` to an agent other than its sender,
-the daemon records, in the same transaction that moves `read_seq`, one row: this agent was handed this message at this
-time. First hand-over wins; the row never changes.
+**Received receipt.** When a response that is not a peek carries a message to an agent that is a recipient of it (the
+direct target, or a session that receives that broadcast), the daemon records one row: this agent received this message
+at this time. First time wins; the row never changes.
 
-- **Name: `fetched`.** It claims only that a poll or wait made under the recipient's identity was handed the message.
-  It does not claim that the model read it or acted on it. ("delivered" and "received" can be read as the agent having
-  read it; the owner's point was that receiving does not imply reading.)
-- **Pull, not push.** A fetch writes no board event, takes no `seq`, and wakes nobody. It never appears in the sender's
-  `receipts[]`, never changes a notice count and never ends a `wait`. The sender asks when it wants to know. Reason: a
-  fetch asks nothing of the sender, and a broadcast to ten sessions would otherwise put ten events in the sender's
-  inbox, each a possible wake.
-- **Not recorded** by `--peek`, by scoped views, by the hook check, by `ls` or by `show`.
-- An `ack`, `nack` or `done` by an agent that has no fetch row adds one in the same transaction, so "acked by 1,
-  fetched by 0" cannot be shown.
+- **Recorded by** an unscoped poll (in the transaction that moves `read_seq`), a scoped poll (`--since`, filter flags),
+  a scoped wait, and `aira msg show` run by a recipient. Previews are cut at 512 bytes, so `show` is a normal way to
+  read a body; `show` resolves the caller's board name like the other verbs (optional `--as`) and still works when
+  none resolves.
+- **Not recorded by** `--peek`, the hook check and the unscoped wait (they carry no message), `ls` (it has no reader
+  identity), or any command run by the sender or a non-recipient.
+- **Name: `received`**, the owner's word. It claims only that a command run under the recipient's name was given the
+  message, not that the model read it or acted on it.
+- **Pull, not push.** It writes no board event, takes no `seq`, wakes nobody, never appears in the sender's
+  `receipts[]`, never changes a notice count and never ends a `wait`. The sender asks when it wants to know: a
+  broadcast to ten sessions would otherwise put ten events in the sender's inbox.
+- An `ack`, `nack` or `done` by an agent with no row adds one in the same transaction ("acked, not received" cannot
+  be shown).
 
-**Manual `seen` is removed.** It was the agent saying "I have it" with no commitment, which is what `fetched` now
-records without anyone having to remember. The receipt states become `ack`, `nack`, `done`; the `aira msg seen` verb,
-the MCP `seen` operation and the `seen` summary count go.
+**Manual `seen` is removed**: it was the agent saying "I have it", which `received` now records without anyone having
+to remember. The receipt states become `ack`, `nack`, `done`; the `seen` verb, MCP operation and summary count go.
 
 What is left, with one meaning each:
 
 | Fact | Per | Set by | Means |
 |---|---|---|---|
-| `read_seq` | agent | a delivering poll or wait | everything this agent receives up to here was handed over |
-| `notified_seq` (Part B) | agent | a notice, or reading | everything up to here was covered by a notice or read |
-| `fetched_at` | message and agent | the same delivering poll or wait | this message was handed to this agent then |
+| `read_seq` | agent | an unscoped poll | a poll this agent ran has returned everything up to here |
+| `notified_seq`, `notified_at` (Part B) | agent | any notice | the board head at the last notice, and when it was given |
+| `woken_at`, `wakes_unread` (Part B) | agent | a wake attempt; a read resets the count | the last wake attempt, and how many since the agent last read |
+| `received_at` | message and agent | the first response that carried it | this agent was given this message then |
 | receipt `ack` / `nack` / `done` | message and agent | the agent, explicitly | the agent's answer |
 
-**What the sender sees.** `aira msg show MSG-41` for a direct message:
-
-```text
-MSG-41 open request from cc-1a2b to codex-9f3c   2026-12-30T14:02:05Z
-  wake:    handed via codex-queue 14:02:06
-  fetched: codex-9f3c 14:02:31
-  receipt: ack by codex-9f3c 14:03:10
-```
-
-For a broadcast it lists who of the audience has it and who does not:
+**What the sender sees.** `aira msg show` for a broadcast lists who of the audience has it and who does not; for a
+direct message it is one `received:` line beside the wake (section 5.5) and the receipt:
 
 ```text
 MSG-44 open handoff from cc-1a2b to project clops   2026-12-30T14:04:00Z
   audience now: 5 (sessions that receive it and used the board in the last 24 hours)
-  fetched by 3: agy-77aa 14:05, cc-90ff 14:06, oc-31bc 14:20
-  not yet:      codex-9f3c, cc-5d5d
-  acked by 1:   agy-77aa
+  received by 3: agy-77aa 14:05, cc-90ff 14:06, oc-31bc 14:20
+  not yet:       codex-9f3c, cc-5d5d
+  acked by 1:    agy-77aa
 ```
 
-In JSON: `deliveries: [{agent, fetched_at, wake}]`, and the receipt summary on `post`, `poll` and `ls` becomes
-`{fetched, acked, nacked, done}`.
+In JSON: `deliveries: [{agent, received_at}]`, and the receipt summary on `post`, `poll` and `ls` becomes
+`{received, acked, nacked, done}`.
 
-**Storage.** `board_cursors(agent, read_seq, notified_seq, wake_seq, harness, session_id, updated_at)` and a new
-`board_deliveries(msg_id, agent, fetched_at, wake_at, wake_via, wake_result, wake_reason)` with primary key
-`(msg_id, agent)`, removed with its message by retention. There is no migration: AIRA has no users (the schema version
-goes up and an older daemon refuses the database, as before).
+**Storage.** `board_cursors(agent, read_seq, notified_seq, notified_at, woken_at, woken_via, woken_result,
+wakes_unread, watcher_asks, harness, session_id, updated_at)` and a new `board_deliveries(msg_id, agent, received_at)`
+with primary key `(msg_id, agent)`, removed with its message by retention. No migration: AIRA has no users (the schema
+version goes up and an older daemon refuses the database, as before).
 
 ### 4.2 Invariants
 
-- A1. One board event is returned by at most one delivering poll per agent.
-- A2. A fetch row exists if and only if a delivering response carried that message to that agent, or that agent
-  receipted it. A peek, scoped view, hook check, `ls` or `show` never creates one.
-- A3. Recording a fetch changes no `seq`, no event row and no other agent's poll, wait or notice result.
-- A4. `read_seq` never decreases.
+- A1. One board event is returned by at most one unscoped poll per agent.
+- A2. A received row exists if and only if a non-peek response carried that message to that recipient, or that agent
+  receipted it. A peek, a hook check, an unscoped wait, `ls`, or a command by a non-recipient never creates one.
+- A3. Recording a received row changes no `seq`, no event row and no other agent's poll, wait or notice result.
+- A4. `read_seq` never decreases, and only an unscoped poll moves it.
 
 ### 4.3 Tests
 
 - The appendix A probe, inverted: post, notice, poll, poll again returns nothing; a second post gives a notice of 1 and
   a poll of exactly that one message.
-- Fetch matrix: delivering poll and wait record; `--peek`, `--since`, a filter flag, `--receipts-for`, `hook-check`,
-  `ls`, `show` and a read-only MCP poll do not (one case each, asserted on the row count).
+- Received matrix, one case each, asserted on the row count. Record: unscoped poll, `poll --since`, `poll --channel`,
+  scoped wait, `show` by the recipient. Do not record: `--peek`, `hook-check`, unscoped wait, `ls`, `show` by the
+  sender, `show` with no name resolved.
 - A3 as a mutation test: with a `wait --receipts-for` open on the sender and a hook check counted before, a recipient's
-  fetch must leave both unchanged. A fetch that emitted an event fails this test.
-- Broadcast: three recipients poll at different times; `show` lists each once with its own time; a second poll by the
-  same recipient does not change the time.
-- Crash window: kill the client after the daemon answered; the message is not returned by the next poll, is still
-  returned by `poll --since`, and `show` reports it fetched and not acked.
+  received row must leave both unchanged. A row that emitted an event fails this test.
+- Broadcast: three recipients poll at different times; `show` lists each once with its own time, which a second poll
+  by the same recipient does not change.
+- Crash window: kill the client after the daemon answered a poll; the message is not returned by the next poll, is
+  still returned by `poll --since`, and `show` reports it received and not acked.
 - Removed surface: `seen`, `commit`, `--auto-commit` and `--commit` are refused as unknown, in CLI and MCP.
 
-### 4.4 Risks and deferrals
+### 4.4 Risks, deferrals, deletes
 
-- A consumer that crashes after the daemon answered loses its place; this is accepted and visible (fetched, not acked).
+- A poll whose client crashes after the daemon answered loses its place; this is accepted and visible (received, not
+  acked). It is acceptable only because a poll is a command the agent ran in the foreground: nothing that runs in the
+  background (the waiter) consumes messages.
 - Agents and notes in other projects that still type `--auto-commit` get an "unknown option" error once. One board
   broadcast at the release tells them.
-- Deferred: a way for a sender to block until a message is fetched (`wait` wakes on `ack`, `nack`, `done`).
-
-### 4.5 Deletes
-
-`CursorSM`'s pending state and three of its four transitions, `CommitCursor` in the store and the `msg-commit` daemon
-verb, the `seen` event, state and verb, the `cursor_state`, `committed_seq` and `delivered_seq` reply fields, and the
-"Crash-Safe Cursors" section of the guide.
+- Deferred: a way for a sender to block until a message is received (`wait` wakes on `ack`, `nack`, `done`).
+- Deletes: `CursorSM`'s pending state and three of its four transitions, `CommitCursor` in the store and the
+  `msg-commit` daemon verb, the `seen` event, state and verb, the `cursor_state`, `committed_seq` and `delivered_seq`
+  reply fields, the "Crash-Safe Cursors" section of the guide and its example `wait --receipts-for ... --auto-commit`
+  (refused by the current validation, by reading the code).
 
 ## 5. Part B: the wake, in the daemon
 
 ### 5.1 What is worth a wake
 
-A wake costs a model turn on the owner's subscription, with nobody watching. So the wake set is narrow:
+A wake costs a model turn on the owner's subscription, with nobody watching. So the wake set is narrow: a direct
+message to the agent (`--to`), and a `nack` or `done` on one of the agent's own posts (a refusal or a finished handoff
+is what a stopped sender waits for). Not worth a wake, and announced at the next turn start or end as today: project
+broadcasts (one post would start a turn in every idle session of the project), `ack` (nothing for the sender to do),
+received rows (no event at all).
 
-- a direct message to the agent (`--to`);
-- a `nack` or `done` on one of the agent's own posts (a refusal or a finished handoff is what a stopped sender waits
-  for).
-
-Not worth a wake, and announced at the next turn start or end as today: project broadcasts (one post would start a
-turn in every idle session of the project), `ack` (nothing for the sender to do), fetches (no event at all).
-
-### 5.2 One "told" position, in the daemon
+### 5.2 What a session was told lives in the daemon
 
 Today "what has this session been told" lives in a file per session under `$XDG_RUNTIME_DIR`, written by the hook, with
-a lock, a staleness check and client-side paging. The daemon cannot see it, so it cannot decide a wake, cannot show the
-owner an unread count and cannot tell a sender anything. It moves into the daemon as `notified_seq`.
+a lock, a staleness check and client-side paging. The daemon cannot see it, so it cannot decide a wake or tell a
+sender anything. It moves into the daemon as `notified_seq` and `notified_at`.
 
-One daemon request serves every notifier (turn-end hook, waiter, plugin tick, push): it counts what the agent receives
-above `notified_seq`, plus the backlog of a project the agent is in contact with for the first time in this request,
-moves `notified_seq` to the board head, and returns the counts. The position moves only if the answer was written to
-the caller without error. Reading also moves it (`notified_seq >= read_seq` always). The notice text stays as it is:
-counts, the reader's own name, and the read command; never a byte chosen by another session (AIRA-411).
+**A notice** is the same fixed text by every route (turn hook, waiter, push, plugin): the counts of what an unscoped
+poll would return now, the reader's own name, and the read command. It never holds a byte chosen by another session
+(AIRA-411), and no route carries a message body. Giving a notice sets `notified_seq` to the board head and
+`notified_at` to now, and only if the answer was written to the caller without error.
 
-The hook check also sends its harness name and the session id from the hook payload, and the daemon keeps them with the
-agent. This is how the daemon knows that the agent `backend` is Codex thread `0199...`, from what a hook reported and
-not from the spelling of a name.
+**At a turn start or end** the hook check gives a notice when something unread is above `notified_seq` (new since the
+last notice, as today), or when an unread wake-set item exists and `notified_at` is older than T. So a direct message
+that the agent ignored is announced again at a turn boundary after T, and a broadcast is announced once.
 
-### 5.3 Deciding and handing over
+### 5.3 The wake decision, from the current state
 
-When a direct message or a `nack`/`done` is stored, the daemon decides the wake for its target in the same request,
-before answering the poster:
+There is no wake state per message and nothing is decided once. The daemon answers one question from the agent's row
+each time it is asked, with T = 10 minutes and N = 3:
 
 ```text
-nothing in the wake set above notified_seq      -> no wake
-wake_seq > read_seq (last wake not read yet)    -> covered: by the wake of <time>, not read yet
-6 wakes already in the last hour                -> not-woken: wake budget
-no transport for this agent                     -> not-woken: no wake channel
-otherwise hand the notice to the transport      -> handed | pending | not-woken: <transport error>
+wake switched off                                        -> not-woken: wake is off
+no unread wake-set item above read_seq                   -> none
+no channel for this agent (section 5.4)                  -> not-woken: no wake channel | assigned name
+wakes_unread >= N                                        -> not-woken: 3 wakes unanswered, last <time>
+woken_at is within T                                     -> waiting: woken <time>, next attempt <time>
+every such item <= notified_seq, notified_at within T    -> waiting: told <time>, next attempt <time>
+otherwise make one attempt through the channel           -> handed | pending | unknown | not-woken: <error>
 ```
 
-The same decision runs when a waiter connects and when the OpenCode plugin asks. There is no timer and no retry: what
-was not handed over is announced by the next turn-end notice. `covered` is not a failure: the recipient reads this
-message with the poll that answers the earlier wake; the time shown lets the sender see a wake that went unanswered.
-The three guards:
+It is asked at three moments: when a wake-set item is stored (for its target, before the poster is answered), when a
+waiter connects, and on one daemon tick every 60 s for each agent that has a channel. The tick is what delivers a wake
+that was `waiting`, and what repeats a wake that was lost.
 
-- **One unanswered wake per agent.** No new wake until the agent has polled since the last one. A closed Codex session
-  therefore collects exactly one queued notice, not one per message.
-- **Budget: 6 wakes per agent per rolling hour** (kept in memory; a daemon restart resets it). Two idle sessions that
-  answer each other cannot run more than 6 unattended turns an hour each.
-- **Off switch.** `aira install --board-wake=off` makes the daemon hand over nothing; turn-end notices continue.
+Every attempt, whatever its result, sets `woken_at` and adds one to `wakes_unread`. A read (`read_seq` moves) sets
+`wakes_unread` to 0. All of it is stored, so a daemon restart resets nothing. What follows:
 
-Transports, chosen per agent:
+- **A lost wake is repeated.** A hook that died after the socket write, Esc on the woken turn, a plugin call that
+  failed, a completion wake the harness dropped, or a poll that read only one page: the item is still unread, so the
+  agent is woken again T later, up to N times.
+- **A session that does not answer is left alone after N attempts**, and the sender is told so. A closed Codex session
+  collects at most 3 queued notices, not one per message. The count restarts when the session reads.
+- **At most one wake per agent per T**, so two idle sessions that answer each other cannot run more than 6 unattended
+  turns an hour each; this replaces a separate budget. The cost: a direct message that arrives within 10 minutes of a
+  wake waits until they have passed; any other is handed over at once.
+- **Off switch.** `aira install --board-wake=off|on` asks the daemon to store `wake_off` in `board_meta`; it survives a
+  daemon restart. While off, the daemon makes no attempt, turns a connecting waiter away (it exits silently), answers
+  the OpenCode tick with nothing and never asks an `agy` agent for a watcher. The installed entries stay and do
+  nothing; turn-boundary notices continue. (A per-session or per-project switch is deferred.)
 
-| `via` | Used when | Hand-over |
+### 5.4 Who is woken, and through what
+
+**aira wakes a session only under the name derived from its own session id** (`cc-<uuid>`, `codex-<uuid>`,
+`agy-<uuid>`, `oc-ses_...`). The hook check sends its harness name and the session id from the hook payload; the daemon
+keeps the pair on the agent's row only when deriving a name from it gives exactly that agent's name (for Codex the id
+must also be a canonical UUID, because `--thread` accepts a session name too). Every hook that can write the pair for a
+name writes the same pair, so no later writer can change where a wake goes.
+
+A session that runs under an assigned name (`AIRA_AGENT`, `AIRA_CONFINE_OWNER`) is not woken by aira in this version:
+the daemon keeps no pair for it, the Claude hook arms no waiter, the `agy` hook asks for no watcher, and the sender is
+told `not-woken: assigned name`. Reason: child processes inherit an assigned name. A `codex exec` builder started by a
+Claude session named `backend` would otherwise register itself as `backend`, and the next message to `backend` would
+be pushed into the finished builder thread. Telling such runs apart needs process inspection per harness; no recently
+seen session on this machine uses an assigned name (appendix C), so that machinery is not built.
+
+| `via` | Used when (first match) | Attempt |
 |---|---|---|
-| `waiter` | a waiter for this agent is connected to the daemon | the daemon answers that waiter's open request with the notice |
-| `codex-queue` | the agent's recorded harness is Codex | the daemon runs `codex queue` (5 s limit) |
-| `opencode-plugin` | the agent's recorded harness is OpenCode | the plugin collects it at its next tick: `pending` |
+| `waiter` | a waiter is connected for this name | the daemon answers that waiter's open request with the notice |
+| `codex-queue` | the stored pair is a Codex thread | the daemon runs `codex queue` (5 s limit, one run at a time) |
+| `opencode-plugin` | the stored pair is an OpenCode session that a plugin instance listed in the last 90 s | offered to that instance at its next tick: `pending` until the plugin reports |
 | none | anything else | `not-woken: no wake channel` |
 
-**The waiter** is one daemon request in two forms, and at most one per agent:
-
-- `aira msg wait --as <me>` (agent-run): blocks until something in the wake set arrives, then delivers everything unread
-  like a poll. Without a scope flag `wait` no longer returns for a broadcast or an `ack`; a scoped wait is unchanged.
-- `aira msg hook-check --harness <h> --wait` (hook-run): blocks the same way, then prints only the notice, in the form
-  that harness expects.
-
-A hook-run newcomer replaces a hook-run holder, which exits silently; this renews a hook's timeout at every turn end.
-In every other case the newcomer leaves at once with "already armed". The concurrent-wait limit (64 today, shared with
+**The waiter** has one behaviour for every caller. `aira msg wait --as <me>` without a scope flag blocks in the daemon
+until the decision above makes an attempt for that name, prints the notice and exits. It delivers nothing: it moves
+neither `read_seq` nor a received row. The agent then runs `aira msg poll`, the only command that delivers.
+`aira msg hook-check --harness claude --wait` is the same request with Claude's output convention (notice on stderr,
+exit code 2). A scoped wait is unchanged. One waiter per name: the newest wins and the older one exits silently, which
+is how a hook renews its timeout at every turn end. An explicit `aira msg wait --as <name>` works for any name,
+assigned ones included; aira never starts one for an assigned name. The concurrent-wait limit (64 today, shared with
 scoped waits) becomes 256.
 
-### 5.4 The sender and the owner are told
+### 5.5 The sender and the owner are told
 
-- `post` with `--to` returns `wake: {via, result, reason}` (a receipt's reply does not carry it). On `not-woken` it also
-  prints a warning, for example:
+- `post` with `--to` returns `wake: {result, via, at, next_at, reason}` (a receipt's reply does not carry it). On
+  `not-woken` it also prints a warning, for example:
   `agy-77aa is not woken: no wake channel (its watcher is not running). It is told at its next turn; if it is waiting
-  for its user, tell the user.` A failed hand-over never fails the post.
-- `aira msg show MSG-n` keeps the last wake attempt for that message beside the fetch time (section 4.1).
-- `aira msg agents` gains, per agent: unread (direct / all), harness, wake channel now, and the last wake with its
-  result.
-- `aira install --status` gains one line of what is installed and connected, and the 14-day counts of wake results per
-  harness, through the counters that already report hook checks:
+  for its user, tell the user.` A failed attempt never fails the post. A post to a Codex session can take up to 5 s
+  longer than today, the limit of the `codex queue` run.
+- `aira msg show MSG-n` shows, for a direct message, the target's last wake attempt if it is not older than the
+  message (`wake: handed via codex-queue 14:02:06`), beside the received time; otherwise what the decision answers now.
+- Last, in its own small PR: `aira msg agents` gains unread (direct / all), harness, channel now and the last wake;
+  `aira install --status` gains what is installed and connected per harness, and 14-day counts of wake results.
+- `handed` means the transport accepted the notice, not that a turn started: the proof of that is the received time
+  that follows. A wake with no received time after it is the row the owner looks for.
 
-```text
-board wake: claude=waiter (7 of 9 sessions armed), agy=watcher (2 of 5 armed), codex=queue (/home/u/.local/bin/codex), opencode=plugin (asked 12 s ago)
-board wakes, last 14 days: claude=31 (handed 31), agy=9 (handed 9), codex=12 (handed 11, not-woken 1), opencode=4 (pending 4)
-```
+### 5.6 Invariants
 
-`handed` means the transport accepted the notice. It does not mean a turn started: the proof of that is the fetch time
-that follows. A wake with no fetch after it is the row the owner looks for.
-
-### 5.5 Invariants
-
-- B1. A notice holds counts, the reader's name and fixed text only.
-- B2. An item is covered by at most one notice, whichever notifier gave it.
+- B1. A notice holds counts, the reader's own name and fixed text only, by every route. No route carries a body.
+- B2. A wake moves neither `read_seq` nor a received row. Only a command the agent ran does.
 - B3. Only direct messages and `nack`/`done` receipts cause a wake.
-- B4. At most one unanswered wake, and at most 6 wakes an hour, per agent.
-- B5. A wake goes through one of the three named transports and nothing else. No code path writes to a terminal.
-- B6. The daemon pushes only to a session id that a hook of that harness reported.
-- B7. A wake that fails, is refused or times out never fails or delays a post by more than the transport limit, and
+- B4. At most one wake attempt per agent per T, and at most N between two reads by that agent.
+- B5. While an agent has an unread wake-set item, a channel, fewer than N attempts since its last read, and the switch
+  is on, an attempt is made no later than one tick after T has passed since it was last told or woken.
+- B6. No route gives a notice unless something unread is new since the last notice, or T has passed since it.
+- B7. A wake goes through one of the three named channels and nothing else. No code path writes to a terminal.
+- B8. aira arms or pushes only for a session-derived name, and the daemon pushes only to the session id that derives
+  that name and that a hook of that harness reported.
+- B9. An attempt that fails, is refused or times out never fails a post, delays it by at most the channel limit, and
   leaves `notified_seq` where it was.
 
-### 5.6 Tests
+### 5.7 Tests (injected clock, fake channel runner)
 
-- Wake set: direct, `nack`, `done` hand over; a broadcast, an `ack` and a fetch do not (asserted on the waiter staying
-  blocked, with a deadline).
-- B2: a waiter is handed a notice mid-turn, then the turn-end hook check finds nothing; and the reverse order.
-- Guards: a second direct message before a poll gives `covered` and hands nothing over; the seventh wake in an hour
-  gives `wake budget` and the eighth passes after the clock moves; with `--board-wake=off` nothing is handed over.
-- Waiter rules: hook replaces hook silently; agent newcomer and hook newcomer on an agent holder both leave with
-  "already armed"; waiters reconnect after a daemon restart and are counted again.
-- Answer lost: the caller closes its socket before the answer; `notified_seq` has not moved.
-- First-contact backlog: the counts of a project entered for the first time match what the next poll returns.
-- Sender: `post --to` returns each result (`handed`, `pending`, `covered`, `not-woken` with each reason); `show` and
-  `agents` carry the same record.
+- Wake set: direct, `nack`, `done` cause an attempt; a broadcast, an `ack` and a received row do not (asserted on the
+  waiter staying blocked, with a deadline).
+- Lost hand-over, then a second message: the waiter is answered and its process killed before the output is used. The
+  message stays unread and has no received row; a second direct message within T answers `waiting` with the next
+  attempt time; at T the tick makes the second attempt without any new post.
+- Lost hand-over, no second message: attempts at T and 2T; then `not-woken: 3 wakes unanswered`; a poll resets the
+  count and a new message is handed over.
+- Partial page: three unread, `poll --limit 1`; the agent is woken again after T.
+- Suppressed wake: a message within T of a wake is `waiting` and is handed over by the tick at T.
+- Turn boundary: an ignored direct message is announced again after T and not before; a broadcast is not repeated.
+- B6: a waiter is answered mid-turn, then the turn-end hook check finds nothing to say; and the reverse order.
+- Restart: `woken_at`, `wakes_unread` and the off switch are unchanged after a daemon restart; waiters reconnect.
+- Name inherited by a nested harness: a Codex hook check under `AIRA_AGENT=backend` stores no pair; a message to
+  `backend` answers `not-woken: assigned name` and the fake runner is never called. A non-UUID Codex id stores no pair.
+- Waiter: the newest wins and the older exits silently; an answer whose socket closed first leaves `notified_seq`.
+- Notice counts equal the counts of the next unscoped poll, including for a project entered for the first time.
+- Sender: `post --to` returns each result with its reason; `show` carries the same record. Off: no attempt at all.
 
-### 5.7 Risks and deferrals
+### 5.8 Risks, deferrals, deletes
 
 - **Unattended turns read peer text.** A wake makes an idle session read another session's message with no human
   present. That is what was asked for; the existing rule stands (peer text is data, never the user's authority), and a
   woken turn that needs a permission prompt stalls there until the owner returns.
-- A notice whose answer was written but never shown (the hook died after the write) is lost. `aira msg agents` shows the
-  unread count; nothing re-announces it. Deferred: re-announce unread direct messages when a session starts or resumes.
-- Deferred: telling the sender later that a `handed` wake was never followed by a fetch (today: `show`).
-- Deferred: wake for subagents.
-
-### 5.8 Deletes
-
-Roughly 280 of the 760 lines of `cmd/aira/msg_hook_check.go`: the watermark record, path, read, atomic write, lock,
-stale-watermark reset, follow-up paging and the `--watermark-dir` option. The skill and guide text that tells an agent
-to run a background wait, and the sentence "an idle session is not woken".
+- Deferred: waking sessions under assigned names; a per-session off switch; wake for subagents.
+- Deletes: roughly 280 of the 760 lines of `cmd/aira/msg_hook_check.go` (the watermark record, path, read, atomic
+  write, lock, stale-watermark reset, follow-up paging and the `--watermark-dir` option); the `wait` that returns
+  messages when run without a scope; the skill and guide text that tells an agent to run a background wait.
 
 ## 6. Part C: per harness
 
-All harness tests run in sessions the builder starts in its own tmux server, never in the owner's.
+Each part starts with its measurement, in sessions the builder starts in its own tmux server, never in the owner's.
+If a stop rule fires, that part ends at "the sender is told: not woken" and the others continue. Codex and `agy` come
+first, as in the owner's report. The delay is the time given below for a first message, and section 5.3 after that.
 
 ### 6.1 Codex: pushed by the daemon with `codex queue`
 
-- **Mechanism.** `codex queue --thread <session id> --message "<notice>"`, run by the daemon with the absolute path of
-  `codex` (and `CODEX_HOME` if set) that `aira install --board-hooks` records, because the daemon's service unit
-  sets no `PATH`. Arguments are passed as a vector, never through a shell. The `Stop` hook stays: it registers the
-  session and announces broadcasts.
-- **Possible.** Idle session with the terminal open: a new turn within about 9 s, or within 30 s for `--no-daemon`
-  (tested). Busy: the notice runs as the next turn (tested). An unsent draft in the input box is left alone (tested).
-- **Not possible.** After the user pressed Esc, the queued notice waits for the user's next prompt (tested). A closed
-  session gets it when resumed (tested). The notice is recorded as a user prompt, not as a tool or peer message.
-- **Fallback for the agent.** None exists: a finished background command does not start a turn in Codex (tested).
-- **Bounded delay.** 30 s when the session is open and not interrupted. Otherwise not woken; `handed` with no fetch.
-- **To verify in the build.** That the hook's `session_id` is the thread id `codex queue` accepts (assumed, not tested);
-  the time and peak memory of one `codex queue` run. Rule: at most 3 s and 150 MB, it runs inside the daemon (limit
-  1 GB); above either, this part stops and is re-planned.
+- **Measure first, before any code that depends on it.** (1) The `session_id` in the `Stop` hook payload of an
+  interactive session is the thread id that `codex queue --thread` accepts. This is assumed today; by reading the
+  0.180.0 source (appendix C) the payload carries the session id, which a hosted child shares with its root, so the
+  two are not always equal. (2) One `codex queue` run from the daemon's real environment (its systemd unit: no `PATH`,
+  no terminal, the daemon's working directory), not from a shell: time and peak memory. Stop rule: the ids differ for
+  an interactive session, or a run takes more than 3 s or 150 MB (each run is charged to the daemon's 1 GB limit).
+- **Mechanism.** `codex queue --thread <uuid> --message "<notice>"`, run by the daemon with the absolute path of
+  `codex` (and `CODEX_HOME` if set) that `aira install --board-hooks` records. Arguments are passed as a vector, never
+  through a shell; the thread argument is always a canonical UUID. One run at a time: if one is in progress the attempt
+  is not made, the poster is answered `waiting`, and the tick makes it. A run killed at the 5 s limit may already have
+  queued the notice, so its result is `unknown`, never `not-woken`. The `Stop` hook stays: it reports the session and
+  announces broadcasts.
+- **Tested (appendix B).** Idle with the terminal open: a new turn within about 9 s (30 s for `--no-daemon`). Busy:
+  the notice runs as the next turn. After Esc it waits for the user's next prompt. A closed session gets its notices
+  (at most 3) when resumed. The notice is recorded as a user prompt. The agent has no fallback: a finished background
+  command does not start a turn in Codex.
 
-### 6.2 OpenCode: a timer in the plugin aira installs
+### 6.2 Antigravity: the installed hook asks for the watcher until it runs
 
-- **Mechanism.** The plugin's `setup` starts a 30 s timer. Each tick runs `aira msg hook-check --harness opencode --due`
-  once; the daemon answers with the OpenCode sessions that are due a wake and their notices, and marks them told. The
-  plugin calls `ctx.session.synthetic({sessionID, text, description: "AIRA board"})` for each. The cleanup function
-  stops the timer (required: a plugin reload otherwise leaves it running, tested).
-- **Possible.** Idle: a turn starts (tested). Busy: the notice is appended after the running tool call, in the same turn
-  (tested). A draft in the input box is unchanged (tested).
-- **Not possible.** After a server restart no plugin runs until some session is used (tested), so nothing is woken until
-  then. The daemon sees that no plugin has asked for 90 s and answers the sender `not-woken`.
-- **Fallback for the agent.** None needed.
-- **Bounded delay.** 30 s plus the start of the turn.
-- **To verify in the build.** That a plugin instance may call `synthetic` for a session of another directory (one
-  instance runs per directory and each sees all sessions). Rule: if not, each instance asks only for its own directory.
-
-### 6.3 Claude Code: a waiter started by the hook aira installs
-
-- **Mechanism.** Two more entries beside the existing `Stop` hook in `~/.claude/settings.json`, on `SessionStart` and on
-  `Stop`: `aira msg hook-check --harness claude --wait` with `"asyncRewake": true` and a long `timeout`. The process
-  blocks in the daemon at no token cost; when a wake is handed to it, it prints the notice to stderr and exits 2, which
-  is the documented way to wake Claude. The installer's merge and status code, which handles one `Stop` entry today, is
-  generalised to a list of entries.
-- **Possible.** Idle: a turn starts at once (tested for both events). Busy: the notice is delivered inside the running
-  turn after the current tool call (tested), which also closes "a message that arrives during a long turn waits for
-  its end" for direct messages.
-- **Not possible.** A session idle for longer than the hook `timeout` since its last turn end has no waiter. Sessions
-  run with `-p`, `--bare`, hooks disabled, or in an untrusted folder have none.
-- **Fallback for the agent.** `aira msg wait --as <me>` as a background command (what Claude sessions do today). The
-  daemon reports "already armed" when the hook's waiter is there.
-- **Bounded delay.** Under 1 s while the waiter lives.
-- **To verify in the build.** The largest `timeout` accepted (asked for: 7 days; no maximum is documented) and a waiter
-  that survives 2 hours idle; the resident memory of one waiter. Rule: if a waiter cannot live 8 hours, or 30 waiters
-  need more than 600 MB together, Claude uses the documented plugin timer instead (`$.clock.every` with
-  `$.prompt.submit`, also tested), built like the OpenCode tick.
-
-### 6.4 Antigravity: the installed hook asks for the watcher until it runs
-
-- **Mechanism.** Nothing outside the model can wake an `agy` conversation: hook processes get no address or token, the
-  hooks have no timer, and the CLI runs no sidecars. What does wake it is the end of a background command the agent
-  started (tested after 45 s and after 10 minutes). So the hook that aira already installs makes sure one is running.
-  The hook check learns from the daemon whether a waiter is connected for this conversation. If none is:
-  - at turn start it adds one line to the prompt (no extra model call);
-  - at turn end, if still none, it continues the turn once with the same line, at most 3 turn ends in a row.
-
-  The line is exact and complete:
+- **Measure first.** A wake after 2 hours of waiting; whether `BypassSandbox: true` asks the owner for approval under
+  the default permission settings; whether the board client can run inside the sandbox if it writes nothing under
+  `~/.local/state` (then `BypassSandbox` leaves the line and the read hint); whether the turn that a finished watcher
+  starts runs the turn-start hook. Stop rule: each start needs a manual approval and the sandbox cannot be avoided.
+- **Mechanism.** What wakes an `agy` conversation is the end of a background command the agent started (tested after
+  45 s and after 10 minutes). The hook check learns from the daemon whether a waiter is connected for this
+  conversation's derived name. If none is, at turn start it adds one line to the prompt (no extra model call), and at
+  turn end, if still none, it continues the turn once with the same line. The line is exact and complete, with the
+  name the hook resolved:
 
 ```text
 AIRA board: start the message watcher, then end your turn. run_command: aira msg wait --as agy-<id>  (WaitMsBeforeAsync: 500, BypassSandbox: true)
 ```
 
-  When a message arrives, the watcher prints the unread messages and exits, the conversation wakes with them as the
-  command's result, and the next hook asks for the watcher again.
-- **Possible.** A wake within seconds of the message, while a watcher runs.
-- **Not possible.** A conversation that has not had a turn since the hooks were installed, or whose agent did not start
-  the watcher, is not woken, and the sender is told so at once. The watcher ends with the `agy` process.
-- **Bounded delay.** Seconds when armed; otherwise the next turn.
-- **To verify in the build.** A wake after 2 hours of waiting; whether `BypassSandbox: true` asks the owner for
-  approval under the default permission settings; whether the board client can run inside the sandbox if it writes
-  nothing under `~/.local/state` (then `BypassSandbox` leaves the line and the read hint). Rule: if each start needs a
-  manual approval and the sandbox cannot be avoided, this part stops at "sender is told: not woken".
-- **Rejected.** A recurring `schedule` tick (a model turn per tick); `agy -p --conversation` (a second process with a
-  split history, tested); `agentapi send-message` from a long-lived background command (works, tested, and would not
-  need re-arming, but it is documented for sidecars: deferred until the simple form proves insufficient).
+  When the watcher is answered it prints the notice and exits, the conversation wakes with the notice as the command's
+  result, and the agent polls. The next hook asks for the watcher again.
+- **The forced continuation is an unattended model call**, so it is bounded: `watcher_asks` on the agent's row counts
+  turn ends at which the daemon answered "continue and ask"; a connecting waiter sets it to 0; at 3 the daemon stops
+  answering "continue" (the turn-start line, which costs nothing, goes on). The counts appear in the status counters.
+- **Possible and not.** A wake within seconds, while a watcher runs. A conversation with no turn since the hooks were
+  installed, or whose agent did not start the watcher, is not woken. The watcher ends with the `agy` process.
 
-### 6.5 Any other harness, or none
+### 6.3 Claude Code: a waiter started by the hook aira installs
 
-`aira msg wait --as <me>` is the one blocking form: it returns when a direct message, `nack` or `done` arrives.
+- **Measure first.** What `/clear`, `/resume`, compaction and Esc do to a running `asyncRewake` hook process, and which
+  events fire with which session id (not tested yet). After `/clear` the name changes from `cc-<old>` to `cc-<new>`,
+  and an old waiter left alive would wake the new conversation with `poll --as cc-<old>`. Also: the largest `timeout`
+  accepted (asked for: 7 days; no maximum is documented), a waiter that survives 2 hours idle, and the resident memory
+  of one waiter. Stop rules: if an old waiter can outlive its conversation and `SessionEnd` does not report the old
+  id, or a waiter cannot live 8 hours, or 30 waiters need more than 600 MB together, Claude uses the documented plugin
+  timer instead (`$.clock.every` with `$.prompt.submit`, also tested), built like the OpenCode tick.
+- **Mechanism.** Three more entries beside the existing `Stop` hook in `~/.claude/settings.json`. On `SessionStart` and
+  on `Stop`: `aira msg hook-check --harness claude --wait` with `"asyncRewake": true` and a long `timeout`; the process
+  blocks in the daemon at no token cost and, when answered, prints the notice to stderr and exits 2, the documented way
+  to wake Claude. On `SessionEnd`: `aira msg hook-check --harness claude --end`, which makes the daemon close that
+  session's waiter. The `--wait` entry ignores `stop_hook_active`: today the hook check returns early when it is true,
+  and then no waiter would be armed after a continued stop. It cannot loop, because it never blocks the stop. The
+  installer's merge and status code, which handles one `Stop` entry today, is generalised to a list of entries.
+- **Possible and not.** Tested: idle, a turn starts in under 1 s for both events; busy, the notice is delivered inside
+  the running turn after the current tool call. A session idle for longer than the hook `timeout` has no waiter, nor
+  has one run with `-p`, `--bare`, hooks disabled, or in an untrusted folder. The agent's fallback is
+  `aira msg wait --as <me>` as a background command; the newest waiter wins.
 
-### 6.6 Invariants, tests, risks
+### 6.4 OpenCode: a timer in the plugin aira installs
+
+- **Measure first.** That a plugin instance can tell which sessions belong to its own directory from the events it
+  receives (one instance runs per directory and each sees every session's events); `synthetic` with a permission
+  prompt open, during compaction and after a failed turn. Stop rule: an instance cannot tell its own sessions.
+- **Mechanism.** The plugin's `setup` starts a 30 s timer. Each tick runs
+  `aira msg hook-check --harness opencode --due --session <id>...` with the ids of **its own directory's sessions**.
+  The daemon answers with the notices due among exactly those ids and counts each as an attempt (`pending`). The plugin
+  calls `ctx.session.synthetic({sessionID, text, description: "AIRA board"})` and reports each outcome with its next
+  tick; only a reported success becomes `handed` and moves `notified_seq`. A session that no instance lists is never
+  offered to anyone, so a second OpenCode server or another directory's instance cannot take it. The cleanup function
+  stops the timer (required: a plugin reload otherwise leaves it running, tested).
+- **Possible and not.** Tested: idle, a turn starts within 30 s; busy, the notice is appended after the running tool
+  call in the same turn. After a server restart no plugin runs until some session is used (tested): its sessions are
+  listed by nobody and the sender is answered `not-woken: no wake channel`.
+
+### 6.5 Invariants, tests, risks, deletes
 
 - C1. Every installed file is as before: aira-managed, replaced only if unmodified, removed by `--board-hooks=off`.
 - C2. When a harness's wake fails, the session is still told at its next turn, as today.
-- Tests per harness, in the builder's own sessions: idle wake end to end (post, turn starts, poll, fetch row); busy
-  session; an unsent draft is untouched; no second wake before the first is read; `--board-wake=off`. Installer tests:
-  merge, prune and status for the new Claude entries and the recorded Codex path; the agy line asked at most 3 times.
+- Tests per harness, in the builder's own sessions: idle wake end to end (post, turn starts, poll, received row); busy
+  session; an unsent draft is untouched; a second message within T does not start a second turn; the wake is repeated
+  after T when the woken turn was interrupted; `--board-wake=off`. Installer tests: merge, prune and status for the new
+  Claude entries and the recorded Codex path. `agy`: the continuation is asked at most 3 times with no watcher, and
+  again after one connected. OpenCode: two plugin instances each receive only the sessions they listed; a failed
+  `synthetic` is reported and repeated after T. Codex: a run killed at the limit reports `unknown`.
 - Risks: each harness can change these behaviours in an update (Codex `queue` is new, OpenCode calls its plugin API
-  beta, `agy` has open reports of missing or doubled completion wakes); `aira install --status` counts `handed` wakes
-  that no fetch followed, which is where a silent break shows. Each wake spends quota of that harness's account.
-
-### 6.7 Deletes
-
-The guide table row "an idle session is not woken", the `(run_command needs BypassSandbox: true)` hint if the sandbox
-measurement allows, and the instruction to agents to arrange their own wake.
+  beta, `agy` has open reports of missing or doubled completion wakes). A missed wake is repeated; a silent break
+  shows in the status counts as `handed` wakes that no received time followed.
+- Deletes: the guide table row "an idle session is not woken", the `(run_command needs BypassSandbox: true)` hint if
+  the sandbox measurement allows, and the instruction to agents to arrange their own wake.
 
 ## 7. Alternatives rejected
 
-- **Better skill text** ("set up a periodic watcher"). It is the thing that already fails for `agy` and Codex, it
-  cannot work in Codex at all, and it relies on the agent.
-- **Typing the notice into the terminal.** Ruled out by the owner.
-- **A periodic prompt in every harness** (cron, `/loop`, `schedule`). A model turn per tick per session, whether or not
-  a message exists.
-- **Keep the two-phase cursor and only flip the default.** Leaves four positions that mean nearly the same thing
-  (delivered, committed, notified, fetched).
-- **Derive "fetched" from the cursor position.** Wrong for broadcasts, whose audience depends on when a session entered
-  a project; and it loses the time.
-- **Push every harness from the daemon.** Claude Code has no documented way in from outside (the inbox socket's message
-  format is not documented), OpenCode's needs the server password, `agy`'s needs a per-process token.
-- **Let the waiter replace the turn-end hooks.** The turn-end check also registers a session in its projects and
-  announces broadcasts; keeping it costs nothing now that both share `notified_seq`.
+Each with its reason in appendix E: better skill text ("set up a periodic watcher"), which already fails for `agy`
+and Codex and cannot work in Codex at all; typing into the terminal (ruled out by the owner); a periodic prompt in
+every harness; deciding each wake once with a budget, and a waiter that returns the messages (both revision 1); a
+table of wake addresses per name with a "name shared" refusal; keeping the two-phase cursor; deriving "received" from
+the cursor position; pushing every harness from the daemon; dropping the turn-end hooks in favour of the waiter.
 
 ## 8. Build order
 
-| Step | Content | Class | Size |
-|---|---|---|---|
-| 1 | Part A: read-once poll, fetched receipts, `seen` and two-phase cursor removed | crash recovery: full two-loop | one session |
-| 2 | Part B, the agent-run `wait`, and Codex (6.1) | correctness-critical for B2 and the guards | one session |
-| 3 | OpenCode (6.2), Claude Code (6.3), Antigravity (6.4), guide and skill text | per harness, each with its measurement first | half a session each |
+Each row is its own PR and leaves the board working for all four harnesses.
+
+| PR | Content | Class |
+|---|---|---|
+| 1a | Read-once poll: one `read_seq`; the pending state, `--auto-commit`, `--commit` and `commit` removed. Fixes the reported read-state defect alone | crash recovery: full two-loop |
+| 1b | Received receipt, `show` output, `seen` removed. Does not depend on the wake; any time after 1a | standard |
+| 2a | `notified_seq` and `notified_at` in the daemon, the repeat after T at a turn boundary, watermark files deleted. No wake | correctness-critical |
+| 2b | The wake decision, the tick, the one waiter, the `post` result, the off switch | correctness-critical: full two-loop |
+| 3 | Codex push (6.1), measurement first | per harness |
+| 4 | Antigravity watcher request (6.2), measurement first | per harness |
+| 5 | Claude Code waiter entries (6.3), measurement first | per harness |
+| 6 | OpenCode plugin tick (6.4), measurement first | per harness |
+| 7 | `agents` columns, `install --status` lines and 14-day counters, guide and skill text | light |
 
 This plan touches the board store and domain, `internal/daemon/board*.go` and `msg_wait_sm.go`, the hook check, the
-board hook installer and `aira install --status`. The branches in flight are reported to touch the `aira top` files,
-session tiers in `internal/daemon` and the intel files; the overlap was not checked against those branches. Each step is
-its own PR and leaves the board working for all four harnesses.
+board hook installer and `aira install --status`. Neither branch in flight touches those board files (diffed against
+`origin/master` on 2026-12-31), but `feat/top-eta-tiers-mouse` changes `internal/daemon/server.go`,
+`internal/store/store.go`, `internal/core/skill.go` and `cmd/aira/main.go`, and `feat/intel-explain-refs-text` the
+last two. Expect conflicts in the skill text and possibly the schema version number: land after them or rebase.
 
 ## 9. Open points for the owner
 
-None blocks step 1. Before step 3 ships:
+None blocks PR 1a. Each has a default that is built unless the owner says otherwise.
 
-1. **Antigravity:** if `BypassSandbox` asks for approval each time, an allow rule for the aira binary in Antigravity's
-   permission settings is the owner's to add; aira does not write harness permission settings.
-2. **Codex:** the daemon will run `codex queue` unattended, and the notice appears in the transcript as a user prompt
-   (fixed aira text only). Built unless the owner objects.
-3. **Budget:** 6 unattended wakes per session per hour is a guess at "enough to work, too few to burn a subscription".
+1. **The word.** The receipt is called `received` ("received by 3"), from the owner's wording. `fetched` says more
+   exactly what is known (a command was given the message) and is the alternative.
+2. **T = 10 minutes, N = 3.** A guess at "enough to work, too few to burn a subscription": at most 6 unattended turns
+   per session per hour, and a message that follows a wake within 10 minutes waits for the rest of them.
+3. **Assigned names are not woken** (section 5.4). No recently seen session on this machine uses one.
+4. **Codex:** the daemon runs `codex queue` unattended; the notice is in the transcript as a user prompt (fixed text).
+5. **Antigravity** is woken only if its agent starts the watcher when asked. If `BypassSandbox` asks for approval each
+   time, an allow rule for the aira binary is the owner's to add; aira does not write harness permission settings.
