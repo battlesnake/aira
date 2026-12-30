@@ -5252,6 +5252,23 @@ fn a_name_is_one_symbol_or_a_refusal_with_the_candidates() {
     assert_eq!((out.slices[0].start_line, out.slices[0].end_line), (1, 3));
     assert!(out.symbols.is_empty());
 
+    // Lines that are not one symbol are read as asked, not as the symbols in them.
+    let params = inspect_op(InspectOperation::Symbol, "internal/store/board.go:9-14");
+    let out = handle_inspect(&store, &scope, &params).unwrap().data;
+    let slices: Vec<_> = out
+        .slices
+        .iter()
+        .map(|s| (s.start_line, s.end_line))
+        .collect();
+    assert_eq!((slices, out.symbols.len()), (vec![(9, 14)], 2));
+    for (lines, count) in [("13", 1), ("999", 1), ("1-3", 0), ("12", 0)] {
+        let target = format!("internal/store/board.go:{lines}");
+        let params = inspect_op(InspectOperation::Symbol, &target);
+        let out = handle_inspect(&store, &scope, &params).unwrap().data;
+        let named = out.warnings.iter().filter(|w| w.contains("names nothing"));
+        assert_eq!(named.count(), count, "{target}: {:?}", out.warnings);
+    }
+
     // The other operation that takes names has the same rule.
     let preflight = |target: &str| {
         let params = ImpactParams {
@@ -5278,6 +5295,18 @@ fn a_name_is_one_symbol_or_a_refusal_with_the_candidates() {
         .iter()
         .any(|w| w.contains("board.go:18 method File.Close")));
     assert_eq!(preflight("PollBoards").unresolved_targets, ["PollBoards"]);
+    for (targets, code) in [
+        (vec!["Close"], codes::E_SELECTOR_AMBIGUOUS),
+        (vec!["Close", "PollBoards"], codes::E_NOT_FOUND),
+    ] {
+        let params = ImpactParams {
+            targets: Some(targets.into_iter().map(String::from).collect()),
+            base: Some("HEAD".into()),
+            ..impact_params(ImpactOperation::Preflight)
+        };
+        let refused = handle_impact(&store, &scope, &params).unwrap_err();
+        assert_eq!(refused.aira_code(), code, "{refused}");
+    }
 }
 
 // verifies: AIRA-430
@@ -5433,6 +5462,8 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
     let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
     let (wt, scope, store) = indexed("outline-dir", &files);
     wt.write_file("pkg/new.go", "package pkg\n\nfunc New() {}\n");
+    // The index holds no files of this type, so a new one is not listed either.
+    wt.write_file("pkg/new.dat", "1 2 3\n");
     let outline = |target: &str, budget: u32| {
         let mut params = inspect_op(InspectOperation::Outline, target);
         params.budget_tokens = Some(budget);
@@ -5489,6 +5520,29 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
     assert!((1..60).contains(&left));
     let said = format!("{left} more files are left out");
     assert!(few.data.warnings.contains(&said), "{:?}", few.data.warnings);
+
+    // Files in a listed subdirectory and files that are left out are counted apart.
+    let many: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("top/d{i:02}/a.go"), "package a\n".to_string()))
+        .collect();
+    for (path, content) in &many {
+        wt.write_file(path, content);
+    }
+    let few = outline("top", 500);
+    let shown = few.data.entries.len();
+    assert!((1..40).contains(&shown), "{shown}");
+    let said = [
+        format!("{shown} files in {shown} subdirectories are not listed"),
+        format!("{} more files are left out", 40 - shown),
+    ];
+    for said in said {
+        let mut warnings = few.data.warnings.iter();
+        assert!(
+            warnings.any(|w| w.starts_with(&said)),
+            "{said}: {:?}",
+            few.data.warnings
+        );
+    }
 
     let refused = handle_inspect(&store, &scope, &inspect_op(InspectOperation::Target, "pkg"));
     assert_eq!(refused.unwrap_err().aira_code(), codes::E_ARGUMENT_INVALID);
@@ -5566,6 +5620,20 @@ fn find_lists_symbols_and_strings() {
         "new.py",
         &format!("def hooked():\n    return (\"tool_name\", \"{secret}\")\n"),
     );
+    // The signature of a constant is its source line, value included.
+    wt.write_file("probe.py", &format!("PROBE_VALUE = \"{secret}\"\n"));
+    wt.write_file(
+        "probe.go",
+        &format!("package main\n\nconst probeValue = \"{secret}\"\n"),
+    );
+    let probes = hits("probe_?value");
+    assert_eq!(probes.len(), 2, "{probes:?}");
+    for hit in &probes {
+        assert!(
+            hit.contains(" = ") && hit.contains("REDACTED") && !hit.contains(&secret),
+            "{hit}"
+        );
+    }
     wt.write_file(".env", "X=\"tool_name\"\n");
     assert!(hits("hooked")[0].starts_with("new.py:1 function hooked"));
     let strings = hits("\"tool_name\"");

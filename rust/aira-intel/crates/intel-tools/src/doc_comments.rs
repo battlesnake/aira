@@ -1,8 +1,39 @@
 //! Doc comments, read from the lines of a file. They are not in the index: the file is there at
 //! query time, and its lines match the symbols of the live overlay. covers: AIRA-430
 
+use std::sync::LazyLock;
+
+use regex::{Match, Regex, RegexBuilder};
+
 /// Attributes and decorators between a comment and its symbol are looked through this far.
 const MAX_ATTRIBUTE_LINES: usize = 30;
+/// The decorators and the header of a Python function can be this long.
+const MAX_HEADER_LINES: usize = 200;
+
+// Strings and comments as a whole, and brackets. A quote alone opens a string that has no end.
+static RUST_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    tokens(
+        r##"r"[^"]*"|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.[^']*|[^'\\])'|//[^\n]*|/\*.*?\*/|["()\[\]{}]"##,
+    )
+});
+static C_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    tokens(
+        r#""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*.*?\*/|["'`()\[\]{}]"#,
+    )
+});
+/// Also the colons, and the words that begin a header.
+static PYTHON_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    tokens(
+        r#""""(?:\\.|[^\\])*?"""|'''(?:\\.|[^\\])*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?m:^[ \t]*(?:async[ \t]+def|def|class)\b)|["'()\[\]{}:]"#,
+    )
+});
+
+fn tokens(pattern: &str) -> Regex {
+    let regex = RegexBuilder::new(pattern)
+        .dot_matches_new_line(true)
+        .build();
+    regex.expect("a valid pattern")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -98,22 +129,63 @@ fn unindent(line: &str) -> String {
     line.strip_prefix(' ').unwrap_or(line).to_string()
 }
 
+/// The first token of `text` that `is_stop` accepts, given how many brackets are open after it.
+/// Brackets in strings and comments do not count. `None` if a string is not closed.
+fn find_token<'t>(
+    tokens: &Regex,
+    text: &'t str,
+    is_stop: impl Fn(i32, &str) -> bool,
+) -> Option<Match<'t>> {
+    let mut depth = 0;
+    for token in tokens.find_iter(text) {
+        match token.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "\"" | "'" | "`" => return None,
+            _ => {}
+        }
+        if is_stop(depth, token.as_str()) {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// The line that opens the attributes or decorators that are all of the lines up to the last.
+fn decoration_start(style: Style, lines: &[&str]) -> Option<usize> {
+    let (mark, tokens) = match style {
+        Style::Rust => ("#[", &RUST_TOKENS),
+        Style::C => ("@", &C_TOKENS),
+        _ => return None,
+    };
+    let last = lines.last()?.trim();
+    if last.is_empty() || last.starts_with("//") || last.ends_with("*/") {
+        return None;
+    }
+    let mut near = lines.iter().rev().take(MAX_ATTRIBUTE_LINES);
+    let from = lines.len() - 1 - near.position(|l| l.trim_start().starts_with(mark))?;
+    let text = lines[from..].join("\n");
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, rest)| rest);
+        } else {
+            let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+            rest = rest.strip_prefix(&mark[..1])?.trim_start_matches(is_name);
+            if rest.starts_with(['(', '[']) {
+                rest = &rest[find_token(tokens, rest, |depth, _| depth == 0)?.end()..];
+            }
+        }
+        rest = rest.trim_start();
+    }
+    Some(from)
+}
+
 /// The lines of the comment that ends directly above line `at` (counted from 0).
 fn comment_above(style: Style, lines: &[&str], at: usize) -> Option<Vec<String>> {
     let mut end = at;
-    // An attribute can take several lines: skip up to the one that opens it.
-    while end > 0 {
-        let line = lines[end - 1].trim();
-        let opens = |l: &&str| l.trim_start().starts_with("#[");
-        let from = lines[..end].iter().rev().take(MAX_ATTRIBUTE_LINES);
-        match style {
-            Style::Rust if line.starts_with("#[") => end -= 1,
-            Style::Rust if line.ends_with(']') && !line.starts_with("//") => {
-                end -= from.clone().position(opens)? + 1;
-            }
-            Style::C if line.starts_with('@') => end -= 1,
-            _ => break,
-        }
+    while let Some(from) = decoration_start(style, &lines[..end]) {
+        end = from;
     }
     let above = &lines[..end];
     if above.last()?.trim_end().ends_with("*/") {
@@ -133,10 +205,16 @@ fn comment_above(style: Style, lines: &[&str], at: usize) -> Option<Vec<String>>
     let marker = if style == Style::Rust { "///" } else { "//" };
     let own = above.iter().rev().map(|l| l.trim_start());
     let own = own.map_while(|l| l.strip_prefix(marker));
-    // `//go:build` and `//nolint` are for tools.
+    // `//go:build`, `//nolint` and `// eslint-disable-next-line` are for tools.
     let is_directive = |l: &&str| {
         let word = l.split(' ').next().unwrap_or_default();
-        style == Style::Go && (word.contains(':') || word == "nolint" || *l == " +build")
+        match style {
+            Style::Go => word.contains(':') || word == "nolint" || *l == " +build",
+            Style::C => ["eslint-", "@ts-", "prettier-"]
+                .iter()
+                .any(|tool| l.trim_start().starts_with(tool)),
+            _ => false,
+        }
     };
     let mut text: Vec<String> = own.filter(|l| !is_directive(l)).map(unindent).collect();
     text.reverse();
@@ -146,26 +224,19 @@ fn comment_above(style: Style, lines: &[&str], at: usize) -> Option<Vec<String>>
 /// How many lines the decorators and the header of a `def` or `class` take. `None` for other
 /// statements and for a body on the header line.
 fn python_header_len(lines: &[&str]) -> Option<usize> {
-    let is_header = |l: &&str| {
-        let l = l.trim_start();
-        ["def ", "class ", "async def "]
-            .iter()
-            .any(|word| l.starts_with(word))
-    };
-    let first = lines.iter().take(MAX_ATTRIBUTE_LINES).position(is_header)?;
-    if first > 0 && !lines[0].trim_start().starts_with('@') {
+    let is_header = |token: &str| token.trim_start().starts_with(['a', 'c', 'd']);
+    let text = lines[..lines.len().min(MAX_HEADER_LINES)].join("\n");
+    let header = find_token(&PYTHON_TOKENS, &text, |_, token| is_header(token))?;
+    if header.start() > 0 && !lines[0].trim_start().starts_with('@') {
         return None;
     }
-    let mut depth = 0i32;
-    for (i, line) in lines[first..].iter().enumerate() {
-        let code = line.split(" #").next().unwrap_or_default().trim_end();
-        depth += code.matches(['(', '[', '{']).count() as i32;
-        depth -= code.matches([')', ']', '}']).count() as i32;
-        if depth <= 0 {
-            return code.ends_with(':').then_some(first + i + 1);
-        }
-    }
-    None
+    // In code that is being written, the next header can come before the end of this one.
+    let is_end = |depth, token: &str| is_header(token) || (depth == 0 && token == ":");
+    let after = &text[header.end()..];
+    let end = find_token(&PYTHON_TOKENS, after, is_end).filter(|token| token.as_str() == ":")?;
+    let body = after[end.end()..].lines().next().unwrap_or_default().trim();
+    let header_lines = text[..header.end() + end.end()].lines().count();
+    (body.is_empty() || body.starts_with('#')).then_some(header_lines)
 }
 
 /// The string that is the first statement of `lines`.
@@ -233,6 +304,20 @@ mod tests {
         let own = of_file("a.rs", rust);
         assert_eq!(own.as_deref(), Some("The crate.\n\nDetails."));
         assert_eq!(of_file("a.rs", "mod x {\n    //! Inner.\n}\n"), None);
+
+        // Only whole attributes stand between a comment and its symbol.
+        let inner = "/// Doc of the module tests.\n#[cfg(test)]\nmod inner {\n    #![allow(clippy::unwrap_used)]\n    fn helper_no_doc() {}\n}\n";
+        assert_eq!(doc("a.rs", inner, "fn helper_no_doc"), None);
+        assert_eq!(
+            doc("a.rs", inner, "mod inner").as_deref(),
+            Some("Doc of the module tests.")
+        );
+        let same_line = "trait T {\n    /// Doc of a.\n    #[must_use] fn a() -> [u8; 2];\n    fn b();\n    /// Doc of c.\n    #[x] #[y(\n        1)] // why\n    fn c();\n    #[doc = \"]\"] const D: [u8; 1] = [\n        1]\n    fn e();\n}\n";
+        assert_eq!(doc("a.rs", same_line, "fn b"), None);
+        assert_eq!(doc("a.rs", same_line, "fn c").as_deref(), Some("Doc of c."));
+        assert_eq!(doc("a.rs", same_line, "fn e"), None);
+        let text = "/// Says it.\n#[error(\n    \"no ] {name:?} // here\", c = '[',\n    r = r#\"a \"[\" b\"#, l = x::<'a>\n)]\nenum E {}\n";
+        assert_eq!(doc("a.rs", text, "enum E").as_deref(), Some("Says it."));
     }
 
     // verifies: AIRA-430
@@ -254,6 +339,26 @@ mod tests {
         );
         assert_eq!(doc("a.py", python, "def bare"), None);
         assert_eq!(doc("a.py", python, "LIMIT"), None);
+
+        // Brackets, colons and headers in strings are text.
+        let strings = "def f(sep=\"(\"):\n    return 1\n\ndef g(x):\n    \"\"\"Doc of g.\"\"\"\n\ndef h(end=\")\"):\n    \"\"\"Doc of h.\"\"\"\n\ndef i(sep='(', *, a: str = \"\\\"[\"):  # (:\n    \"\"\"Doc of i.\"\"\"\n\n@mark(\"\"\"\ndef inner():\n    'Doc of inner.'\n\"\"\")\ndef j(): # one\n    'Doc of j.'\n";
+        for (at, own) in [
+            ("def f", None),
+            ("def g", Some("Doc of g.")),
+            ("def h", Some("Doc of h.")),
+            ("def i(", Some("Doc of i.")),
+            ("@mark", Some("Doc of j.")),
+        ] {
+            assert_eq!(doc("a.py", strings, at).as_deref(), own, "{at}");
+        }
+        let lines: Vec<&str> = "\n@cache\ndef f():\n    'Doc of f.'\n".lines().collect();
+        assert_eq!(symbol_doc("a.py", &lines, 1), None);
+        assert_eq!(symbol_doc("a.py", &lines, 2).as_deref(), Some("Doc of f."));
+        // A header without an end has no doc, and does not take the next one.
+        for open in ["def f(x", "def f(x)", "def f(x=\"):", "class F(A, [)"] {
+            let source = format!("{open}\n    return 1\n\ndef g(x)):\n    \"Doc of g.\"\n");
+            assert_eq!(doc("a.py", &source, open), None, "{open}");
+        }
         let own = of_file("a.py", python);
         assert_eq!(own.as_deref(), Some("Canonical JSON.\n\nRules follow."));
     }
@@ -267,6 +372,13 @@ mod tests {
             doc("a.ts", ts, "function poll").as_deref(),
             Some("Polls it.")
         );
+        let class = "/** The part. */\n@Component({\n  selector: ')',\n})\nclass Part {\n  /** Doc of a. */\n  @Input() a() {}\n  b() {}\n}\n// eslint-disable-next-line\nfunction c() {}\n";
+        assert_eq!(
+            doc("a.ts", class, "class Part").as_deref(),
+            Some("The part.")
+        );
+        assert_eq!(doc("a.ts", class, "b()"), None);
+        assert_eq!(doc("a.ts", class, "function c"), None);
         assert_eq!(of_file("a.c", "// Copyright X\n\nint x;\n"), None);
         assert_eq!(of_file("a.c", "/* Doc of x. */\nint x;\n"), None);
         assert_eq!(

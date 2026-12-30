@@ -2580,11 +2580,13 @@ impl IndexStore for SqliteIndexStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_err)?;
         paths.retain(|path| !overlay.shadows_path(path));
-        let live = overlay.modified_paths.iter();
-        paths.extend(
-            live.filter(|path| (from.as_str()..to.as_str()).contains(&path.as_str()))
-                .cloned(),
-        );
+        let (cfg, _) = try_load_aira_config(Path::new(&scope.worktree_dir))?;
+        let registry = ParserRegistry::from_config(&cfg.intel.clone().unwrap_or_default())?;
+        let live = overlay.modified_paths.iter().filter(|path| {
+            (from.as_str()..to.as_str()).contains(&path.as_str())
+                && should_index_path(path, &registry, &cfg)
+        });
+        paths.extend(live.cloned());
         paths.sort();
         Ok(paths)
     }

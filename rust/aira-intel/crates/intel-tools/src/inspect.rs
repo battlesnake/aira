@@ -7,9 +7,10 @@ use std::path::Path;
 
 use intel_proto::{
     edge_kind, json_tokens, redact_as, CallerGroups, EdgeConfidence, EdgeRecord, EdgesPluginInput,
-    InspectBatchItem, InspectOperation, InspectParams, InspectResult, IntelConfig, PluginMode,
-    SymbolKind, SymbolRecord, TestCoverageItem, TestCoverageKind, TextKind, TokenBudget,
-    DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, REPLY_OVERHEAD_TOKENS,
+    InspectBatchItem, InspectOperation, InspectParams, InspectResult, IntelConfig, OutlineEntry,
+    PluginMode, SymbolKind, SymbolRecord, TestCoverageItem, TestCoverageKind, TextKind,
+    TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
+    REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
@@ -279,6 +280,13 @@ fn inspect_single_target(
                 break;
             }
         }
+    }
+
+    let is_blank = result.slices.iter().all(|s| s.content.trim().is_empty());
+    if matches!(part, Part::Lines(..)) && selected_symbols.is_empty() && is_blank {
+        warnings.push(format!(
+            "`{raw_target}` names nothing: no symbol is there, or the file is shorter"
+        ));
     }
 
     // 4. An outline is the compact symbols, their citations and optional slices.
@@ -566,7 +574,17 @@ fn fit_reply(
         ));
     }
     let listed = std::mem::take(&mut out.entries);
+    // The files in the subdirectories that are entries themselves.
+    let closed = |entries: &[OutlineEntry]| {
+        let counts = entries.iter().filter_map(|entry| entry.files);
+        let (dirs, files) = counts.fold((0, 0), |(dirs, files), n| (dirs + 1, files + n));
+        (dirs > 0).then(|| {
+            format!("{files} files in {dirs} subdirectories are not listed; outline one of them, or raise budget_tokens")
+        })
+    };
+    budget.charge(closed(&listed).map_or(0, |warning| json_tokens(&warning)));
     let shown = budget.fit_count(&listed);
+    out.warnings.extend(closed(&listed[..shown]));
     if shown < listed.len() {
         cut = true;
         let files: usize = listed[shown..].iter().map(|e| e.files.unwrap_or(1)).sum();

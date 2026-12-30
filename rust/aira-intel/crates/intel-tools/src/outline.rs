@@ -207,14 +207,8 @@ pub fn outline_directory(
         ][form];
         warnings.push(format!("{what} to fit budget_tokens"));
     }
-    let closed: usize = entries.iter().filter_map(|entry| entry.files).sum();
-    if closed > 0 {
-        let dirs = entries.iter().filter(|entry| entry.files.is_some()).count();
-        warnings.push(format!(
-            "{closed} files in {dirs} subdirectories are not listed; outline one of them, or raise budget_tokens"
-        ));
-    }
-    Ok((entries, late || form > 0 || closed > 0))
+    let is_closed = entries.iter().any(|entry| entry.files.is_some());
+    Ok((entries, late || form > 0 || is_closed))
 }
 
 /// Source, then documents, then tests.

@@ -308,6 +308,20 @@ impl IntelServer {
     ) -> RpcResponse {
         let limits = ReadLimits::of(req.timeout_ms);
         let label = req.tool.as_str();
+        if limits.work.is_zero() {
+            let mut resp = RpcResponse::unevaluated(
+                &req.request_id,
+                codes::U_INTEL_TIMEOUT,
+                format!(
+                    "{label} was not started: its time limit must be more than {} ms, which are kept for the reply",
+                    (MIN_REPLY_SLACK * 2).as_millis()
+                ),
+                None,
+                elapsed_ms(start),
+            );
+            resp.queue_ms = Some(0);
+            return resp;
+        }
         let work_by = start + limits.work;
         let started = Arc::new(OnceLock::new());
         let started_in_worker = Arc::clone(&started);

@@ -1254,6 +1254,16 @@ fn a_read_whose_client_stopped_waiting_never_starts() {
     for reply in busy {
         assert!(reply.join().unwrap().ok);
     }
+    // A limit without time for the work is the cause that is named, not a busy worker.
+    let mut short = inspect_request("short", "src/short.py");
+    short.timeout_ms = Some(300);
+    let short = UnixRpcClient::call(&sock, &short, patience).unwrap();
+    assert_eq!(short.code.as_deref(), Some(codes::U_INTEL_TIMEOUT));
+    let why = short.message.unwrap();
+    assert!(
+        why.contains("more than 300 ms") && !why.contains("worker"),
+        "{why}"
+    );
     // The workers are free again, and the late read was dropped from the queue.
     let next = inspect_request("next", "src/next.py");
     assert!(UnixRpcClient::call(&sock, &next, patience).unwrap().ok);

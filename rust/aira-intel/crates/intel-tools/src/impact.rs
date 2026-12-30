@@ -218,6 +218,7 @@ fn handle_preflight(
         Some(ref requested) if !requested.is_empty() => {
             let mut seen_files: BTreeSet<String> = BTreeSet::new();
             let mut resolved_count = 0usize;
+            let mut ambiguous_count = 0usize;
             let names = Names::new(store, scope, intel_cfg);
             for raw_target in requested {
                 let trimmed = raw_target.trim();
@@ -238,6 +239,7 @@ fn handle_preflight(
                         let is_deleted = !worktree_dir.join(&path).exists()
                             && base.is_some_and(|b| git_blob_sha(worktree_dir, b, &path).is_some());
                         if !is_deleted {
+                            ambiguous_count += usize::from(matches!(e, ToolError::Ambiguous(_)));
                             refusals.push(e.to_string());
                             unresolved_targets.push(trimmed.to_string());
                             continue;
@@ -266,10 +268,15 @@ fn handle_preflight(
             }
 
             if resolved_count == 0 {
-                return Err(ToolError::NotFound(format!(
+                let message = format!(
                     "none of the requested preflight targets resolved: {}",
                     refusals.join("\n")
-                )));
+                );
+                let is_ambiguous = ambiguous_count > 0 && ambiguous_count == refusals.len();
+                return Err(match is_ambiguous {
+                    true => ToolError::Ambiguous(message),
+                    false => ToolError::NotFound(message),
+                });
             }
         }
         _ => {
