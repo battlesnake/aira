@@ -133,6 +133,8 @@ type tuiState struct {
 	ReconnectAttempt      int
 	ConfineOwner          string
 	TopKill               topKillArm
+	// Projectless is `aira top` outside a project: no palette and no execute.
+	Projectless bool
 }
 
 type topKillArm struct {
@@ -443,6 +445,14 @@ func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (
 	if key != 'K' {
 		state.TopKill = topKillArm{}
 	}
+	state.Top.Notice = ""
+	if state.Active == viewTop && state.Panels[viewTop].SelectedID == "" && strings.ContainsRune("Ketf", key) {
+		state.Top.Notice = "no job is selected: pick one with the arrow keys"
+		if state.Top.SelectionLost {
+			state.Top.Notice = "the selected job is no longer listed: pick another with the arrow keys"
+		}
+		return state, nil
+	}
 	if !state.PaletteOpen && !state.PaletteDispatching && state.Panels[state.Active].SelectedID != "" {
 		if action, ok := inlineActionFor(state.Active, key); ok {
 			return onInlineActionStart(state, action, descriptors)
@@ -460,7 +470,9 @@ func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (
 		}
 		return requestPanelRefresh(state, state.Active)
 	case ':':
-		state.PaletteOpen = true
+		if !state.Projectless {
+			state.PaletteOpen = true
+		}
 		return state, nil
 	case 'c':
 		if state.Active == viewTop && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteOpen {
@@ -524,7 +536,7 @@ func onTUIKey(state tuiState, key rune, descriptors []core.DispatchDescriptor) (
 			return refreshOrRebuildTop(state)
 		}
 	case 'x':
-		if !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteRunning {
+		if !state.Projectless && !state.PaletteOpen && !state.PaletteDispatching && !state.ExecuteRunning {
 			return onExecuteOpen(state), nil
 		}
 	case '\t':
@@ -548,22 +560,39 @@ func rebuildTopFromSnapshot(state tuiState, snapshot runner.ConfineListResult) t
 	panel.Model, state.Top = topViewModel(state.Top, snapshot)
 	panel.Status, panel.ErrorCode = panelReady, ""
 	state.Panels[viewTop] = panel
+	return followTopSelection(state)
+}
+
+// followTopSelection keeps the remembered job selected across new rows. A job
+// that is no longer listed clears the selection: the highlight never passes to
+// whatever job now sits on its row. Before anything was ever selected the first
+// row is.
+func followTopSelection(state tuiState) tuiState {
+	panel := state.Panels[viewTop]
+	if _, listed := inlineSelectedRow(panel, panel.SelectedID); panel.SelectedID != "" && !listed {
+		panel.SelectedID, state.Top.SelectionLost = "", true
+	}
+	if panel.SelectedID == "" && !state.Top.SelectionLost && len(panel.Model.Rows) > 0 {
+		panel.SelectedID = panel.Model.Rows[0].ID
+	}
+	state.Panels[viewTop] = panel
 	return state
 }
 
+// refreshOrRebuildTop applies the operator's own change of what is shown (sort,
+// filter, grouping), so a selection it hides moves to the first row.
 func refreshOrRebuildTop(state tuiState) (tuiState, []tuiCmd) {
-	if state.Top.Paused {
-		snap := state.Top.PausedSnapshot
-		if snap == nil {
-			snap = state.Top.lastSnapshot
-		}
-		if snap != nil {
-			return rebuildTopFromSnapshot(state, *snap), nil
-		}
-		return state, nil
+	snap := state.Top.lastSnapshot
+	if state.Top.Paused && state.Top.PausedSnapshot != nil {
+		snap = state.Top.PausedSnapshot
 	}
-	if state.Top.lastSnapshot != nil {
-		return rebuildTopFromSnapshot(state, *state.Top.lastSnapshot), nil
+	if snap != nil {
+		state = rebuildTopFromSnapshot(state, *snap)
+		state.Top.SelectionLost = false
+		return followTopSelection(state), nil
+	}
+	if state.Top.Paused {
+		return state, nil
 	}
 	return requestPanelRefresh(state, viewTop)
 }
@@ -770,6 +799,9 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 		state.TopKill = topKillArm{}
 	}
 	state.Panels[result.View] = panel
+	if result.View == viewTop && panel.Status == panelReady {
+		state = followTopSelection(state)
+	}
 	if dirty {
 		return requestPanelRefresh(state, result.View)
 	}
@@ -783,9 +815,9 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 func onTopHighlight(state tuiState, tableRow int) tuiState {
 	state = cloneTUIState(state)
 	panel := state.Panels[viewTop]
-	panel.SelectedID = ""
+	panel.SelectedID, state.Top.Notice = "", ""
 	if tableRow >= 1 && tableRow <= len(panel.Model.Rows) {
-		panel.SelectedID = panel.Model.Rows[tableRow-1].ID
+		panel.SelectedID, state.Top.SelectionLost = panel.Model.Rows[tableRow-1].ID, false
 	}
 	state.Panels[viewTop] = panel
 	if state.Top.LogTailOpen && panel.SelectedID != state.Top.LogTailScopeID {

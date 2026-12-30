@@ -209,6 +209,10 @@ type topTick struct {
 	LogTailScopeID   string
 	LogTailText      string
 	SessionRollup    bool
+	// SelectionLost is set while the selected job has left the list and nothing
+	// else has been selected; Notice is the one-line answer to the last key.
+	SelectionLost bool
+	Notice        string
 }
 
 type topCPUSample struct {
@@ -643,7 +647,7 @@ func topQueuedRow(record runner.ConfineRecord, showCwd bool, position int, marks
 		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0),
 		Colour:        topColourQueued,
 		Cells: []string{
-			"-", record.Name, confineNum(record.SupervisorPID),
+			"q" + strconv.Itoa(position), record.Name, confineNum(record.SupervisorPID),
 			topQueuedState(record), topAgeCell(record.AgeSeconds), topQueuedBytesCell(record.ReserveBytes, "0M req"),
 			"-", "-", topQueuedBytesCell(record.VRAMBytes, topVRAMCell(new(int64))),
 			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
@@ -1187,6 +1191,10 @@ func topFooter(result runner.ConfineListResult) string {
 	if tiersUnevaluated != "" {
 		parts = append(parts, "tiers unevaluated")
 	}
+	truncated := len(result.Queued) < reserve.Queued
+	if truncated {
+		parts = append(parts, fmt.Sprintf("showing %d of %d queued", len(result.Queued), reserve.Queued))
+	}
 	if pressure, busy := runner.ConfineBoxCPUBusy(reserve); busy {
 		parts = append(parts, fmt.Sprintf("box CPU busy %.0f%%", pressure))
 	}
@@ -1194,16 +1202,15 @@ func topFooter(result runner.ConfineListResult) string {
 	if reserve.FreezePhase != "" {
 		parts = append(parts, fmt.Sprintf("%d queued, freeze %s", reserve.Queued, reserve.FreezePhase))
 	}
-	if len(result.Queued) < reserve.Queued {
-		parts = append(parts, fmt.Sprintf("showing %d of %d queued (some queued jobs have no row, e.g. per-test reservations; at most %d are listed)",
-			len(result.Queued), reserve.Queued, runner.ConfineQueuedRowLimit))
-	}
 	if reserve.Exclusive != nil {
 		exclusive := "EXCLUSIVE " + reserve.Exclusive.State
 		if reason := strings.TrimSpace(reserve.Exclusive.Reason); reason != "" {
 			exclusive += " " + strconv.Quote(confineReasonForDisplay(reason))
 		}
 		parts = append(parts, exclusive)
+	}
+	if truncated {
+		parts = append(parts, fmt.Sprintf("some queued jobs have no row, e.g. per-test reservations; at most %d are listed", runner.ConfineQueuedRowLimit))
 	}
 	return strings.Join(parts, " | ")
 }
