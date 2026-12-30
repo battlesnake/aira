@@ -388,7 +388,12 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 	}
 	if len(cleanWalls) > 0 {
 		sort.Slice(cleanWalls, func(i, j int) bool { return cleanWalls[i] < cleanWalls[j] })
-		stats.P80WallMS = cleanWalls[nearestRankIdx(len(cleanWalls), 80)]
+		for _, percentile := range []struct {
+			rank int
+			into *int64
+		}{{10, &stats.P10WallMS}, {50, &stats.P50WallMS}, {80, &stats.P80WallMS}, {90, &stats.P90WallMS}} {
+			*percentile.into = cleanWalls[nearestRankIdx(len(cleanWalls), percentile.rank)]
+		}
 	}
 	stats.CPUSampleCount = len(cleanAvgCores)
 	if len(cleanAvgCores) > 0 {

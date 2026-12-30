@@ -41,7 +41,7 @@ const (
 	topBarIdleGlyph    = "▒"
 	topBarUnknownGlyph = "?"
 	confirmArgLimit    = 80
-	topDetailPaneRows  = 10
+	topDetailPaneRows  = 12
 	topPanelKeyLegend  = "w pools · s sort · / filter · Space pause · i inspect · l logs · S sessions"
 )
 
@@ -815,9 +815,10 @@ func topShadeLegend(bar *topBar) string {
 func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelState) {
 	table := r.tables[view]
 	table.Clear()
-	reservationCol := -1
+	reservationCol, estimateCol := -1, -1
 	if view == viewTop {
 		reservationCol = slices.Index(model.Headers, "RESERVATION")
+		estimateCol = slices.Index(model.Headers, "EST")
 	}
 	for column, header := range model.Headers {
 		table.SetCell(0, column, tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold))
@@ -838,6 +839,14 @@ func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelStat
 			}
 			if view == viewTop && row.WasteHighlight && column == reservationCol {
 				tableCell.SetTextColor(tcell.ColorYellow)
+			}
+			if column == estimateCol {
+				switch row.EstimateStyle {
+				case estimateLoose:
+					tableCell.SetAttributes(tcell.AttrDim)
+				case estimateOutrun:
+					tableCell.SetTextColor(tcell.ColorYellow)
+				}
 			}
 			table.SetCell(rowIndex+1, column, tableCell)
 		}

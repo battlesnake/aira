@@ -345,7 +345,7 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		if previous.ShowCwd {
 			lastHeader = "DIRECTORY"
 		}
-		headers = []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}
+		headers = []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "EST", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}
 	}
 	model := panelModel{Headers: headers}
 	if result.Verdict == "unevaluated" {
@@ -640,15 +640,17 @@ func topQueuedRow(record runner.ConfineRecord, showCwd bool, position int, marks
 	if showCwd {
 		lastText = record.Cwd
 	}
+	estimate, estimateStyle := topEstimate(record, true)
 	return tableRow{
-		ID: record.ScopeID, Queued: true, KillText: topKillText(record),
+		EstimateStyle: estimateStyle,
+		ID:            record.ScopeID, Queued: true, KillText: topKillText(record),
 		ConfirmText: fmt.Sprintf("push %s (owner %s, requested %s, listed queue position %d) to the front of the admission queue",
 			record.Name, record.Owner, topQueuedBytesCell(record.ReserveBytes, "0M req"), position),
-		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0),
+		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0, true),
 		Colour:        topColourQueued,
 		Cells: []string{
 			"q" + strconv.Itoa(position), record.Name, confineNum(record.SupervisorPID),
-			topQueuedState(record), topAgeCell(record.AgeSeconds), topQueuedBytesCell(record.ReserveBytes, "0M req"),
+			topQueuedState(record), topAgeCell(record.AgeSeconds), estimate, topQueuedBytesCell(record.ReserveBytes, "0M req"),
 			"-", "-", topQueuedBytesCell(record.VRAMBytes, topVRAMCell(new(int64))),
 			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
 		},
@@ -1268,20 +1270,22 @@ func topBuildLiveRow(slotCell, nameCell, poolParentID string, isPoolHeader bool,
 	inspRecord.PinBytes = pinBytes
 	inspRecord.RSSBytes = rssBytes
 	inspRecord.PeakRSS = peakBytes
+	estimate, estimateStyle := topEstimate(record, false)
 	return tableRow{
+		EstimateStyle:   estimateStyle,
 		ID:              record.ScopeID,
 		Colour:          colour,
 		PoolParentID:    poolParentID,
 		IsPoolHeader:    isPoolHeader,
 		WorkerCount:     workerCount,
 		SuggestedResize: topSuggestedResize(record.RSSBytes, record.ReserveBytes),
-		InspectorText:   topInspectorText(inspRecord, reserve, marks, workerCount),
+		InspectorText:   topInspectorText(inspRecord, reserve, marks, workerCount, false),
 		WasteHighlight:  topWasteHighlight(record, reserve, rssBytes),
 		ConfirmText:     fmt.Sprintf("%s (owner %s, current reserve %s, live usage %s)", record.Name, owner, confirmReserve.String(), topRAMCell(confirmRSS)),
 		KillText:        topKillText(record),
 		Cells: []string{
 			slotCell, nameCell, confineNum(record.SupervisorPID),
-			topLiveCell(record), topAgeCell(record.AgeSeconds), topReservationCell(resRecord, reserve),
+			topLiveCell(record), topAgeCell(record.AgeSeconds), estimate, topReservationCell(resRecord, reserve),
 			topRAMCell(rssBytes), topCPUCell(rate, rateKnown), topVRAMCell(vramBytes),
 			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
 		},
@@ -1399,7 +1403,7 @@ func topWasteHighlight(record runner.ConfineRecord, reserve topReserve, rss *int
 	return *rss < reserve.Bytes/4
 }
 
-func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map[string]string, workerCount int) string {
+func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map[string]string, workerCount int, queued bool) string {
 	owner := strings.TrimSpace(record.Owner)
 	if owner == "" {
 		owner = runner.ConfineUnknownOwner
@@ -1454,6 +1458,7 @@ func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map
 	return strings.Join([]string{
 		"scope_id: " + topPrintable(record.ScopeID),
 		fmt.Sprintf("owner: %s  tier: %s  pid: %s  age: %s", topPrintable(owner), tier, confineNum(record.SupervisorPID), topAgeCell(record.AgeSeconds)),
+		topEstimateText(record, queued),
 		fmt.Sprintf("booked: %s  pin: %s  cap: %s  rss: %s  peak: %s", reserve.String(), pinText, capText, topRAMCell(record.RSSBytes), topRAMCell(record.PeakRSS)),
 		"flags: " + flags,
 		"queue: " + queueLine,

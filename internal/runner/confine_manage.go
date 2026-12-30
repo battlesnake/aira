@@ -345,10 +345,17 @@ type ConfineRecord struct {
 	// evaluate the job (it arrived since, or the pass could not read the slice)
 	// or the daemon predates the field: unevaluated, never "not blocked".
 	// Diagnosis only, lane on or off.
-	BlockedBy         []string `json:"blocked_by,omitempty"`
-	Service           bool     `json:"service,omitempty"`
-	AutoResized       bool     `json:"auto_resized,omitempty"`
-	UnevaluatedFields []string `json:"unevaluated_fields,omitempty"`
+	BlockedBy   []string `json:"blocked_by,omitempty"`
+	Service     bool     `json:"service,omitempty"`
+	AutoResized bool     `json:"auto_resized,omitempty"`
+	// RunEstimate (AIRA-434) is how long past runs of this command took. When it
+	// is null RunEstimateUnknown says why (RunEstimate* reasons); both are empty
+	// for a job the daemon holds no admission record of. RunStartedMS is when a
+	// live job was admitted, absent when the daemon did not see it.
+	RunEstimate        *RunEstimate `json:"run_estimate"`
+	RunEstimateUnknown string       `json:"run_estimate_unknown,omitempty"`
+	RunStartedMS       *int64       `json:"run_started_ms,omitempty"`
+	UnevaluatedFields  []string     `json:"unevaluated_fields,omitempty"`
 }
 
 // The `aira confine --priority` vocabulary (AIRA-340), spelled once: the CLI

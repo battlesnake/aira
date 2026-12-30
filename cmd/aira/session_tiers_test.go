@@ -24,7 +24,7 @@ import (
 // AIRA-381. The setter verb, `confine --list` and `aira top` faces of session
 // tiers. T-numbers are the spec's §5.
 
-const topSessionColumn = 9
+const topSessionColumn = 10
 
 // tierDaemon serves a real daemon on a temp state dir whose slice resolves to
 // sliceDir, from outside any project, and returns its paths.
@@ -573,7 +573,7 @@ func TestTopTierMarksTellEmptyFromUnevaluated(t *testing.T) {
 		t.Fatal("a loaded empty table reads as unevaluated")
 	}
 	record := topTestRecord("CONFINE-alpha-101-aa@field", "alpha", gib, gib)
-	if text := topInspectorText(record, topReserve{}, marks, 0); !strings.Contains(text, runner.SessionTierMedium.String()) || strings.Contains(text, "tier: unevaluated") {
+	if text := topInspectorText(record, topReserve{}, marks, 0, false); !strings.Contains(text, runner.SessionTierMedium.String()) || strings.Contains(text, "tier: unevaluated") {
 		t.Fatalf("inspector %q", text)
 	}
 }

@@ -68,6 +68,7 @@ type tableRow struct {
 	SuggestedResize string
 	InspectorText   string
 	WasteHighlight  bool
+	EstimateStyle   string
 	Detached        bool
 	SessionOwner    string
 }

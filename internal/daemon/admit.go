@@ -372,6 +372,9 @@ type admitWaiter struct {
 	// the job's peak history up by, nil when nothing is recorded. No admission
 	// decision reads it.
 	historyKey *admitHistoryKey
+	// AIRA-434. run is the job's run-time estimate, taken once at enqueue from the
+	// history admission had already read. Published by the listing only.
+	run runner.ConfineRunInfo
 
 	// S8 (restart/anchor state — design §3 compare-and-release, §4 restart).
 	//
@@ -1466,6 +1469,7 @@ type admitSnapshot struct {
 	scopeSmall            map[string]bool
 	scopeService          map[string]bool
 	scopeAutoResized      map[string]bool
+	scopeRuns             map[string]runner.ConfineRunInfo
 	queuedLaneWait        string
 	queuedHeldByHead      bool
 	// AIRA-370. The matched queued waiter's last-pass wait diagnosis (lane on or
@@ -1612,6 +1616,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		scopeSmall:       map[string]bool{},
 		scopeService:     map[string]bool{},
 		scopeAutoResized: map[string]bool{},
+		scopeRuns:        make(map[string]runner.ConfineRunInfo, len(queue.waiters)),
 	}
 	now := s.admitNowTime()
 	snapshot.restartFrozen = s.restartFrozenAt(now)
@@ -1657,7 +1662,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 			// Values, never the waiter: the entry outlives queue.mu.
 			entry := runner.ConfineQueuedEntry{
 				ScopeID: waiter.scopeID, ReserveBytes: waiter.reserve, VRAMBytes: waiter.vram,
-				Pushed: waiter.pushSeq > 0, High: waiter.high,
+				Pushed: waiter.pushSeq > 0, High: waiter.high, Run: waiter.run,
 			}
 			if snapshot.laneOn {
 				entry.LaneWait, entry.HeldByHead = waiter.laneWait, waiter.heldByHead
@@ -1734,6 +1739,11 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		if waiter.service {
 			snapshot.scopeService[waiter.scopeID] = true
 		}
+		run := waiter.run
+		if run.Unknown != runner.RunEstimateRedeclared {
+			run.Started = waiter.grantedAt
+		}
+		snapshot.scopeRuns[waiter.scopeID] = run
 		if waiter.autoResized {
 			snapshot.scopeAutoResized[waiter.scopeID] = true
 		}
@@ -1845,6 +1855,18 @@ func (s *Server) populateAdmitPeakStats(request *admitRequest) {
 		return
 	}
 	request.stats, request.familyStats, request.statsAttempted, request.statsErr = s.readAdmitPeakStats(*request)
+}
+
+// estimateRunFor is the run-time estimate from the statistics the request
+// already carries. It never reads history itself.
+func estimateRunFor(request admitRequest) (*runner.RunEstimate, string) {
+	switch {
+	case request.signature == "":
+		return nil, runner.RunEstimateNoKey
+	case !request.statsAttempted || request.statsErr != nil:
+		return nil, runner.RunEstimateNotRead
+	}
+	return runner.EstimateRun(request.stats, request.familyStats)
 }
 
 func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
@@ -2510,6 +2532,7 @@ func newEstablishedWaiter(seq, reserve, cpu int64, basis string, request admitRe
 		parentScopeID: request.parentScopeID,
 		service:       request.service,
 		fastClass:     fastNone,
+		run:           runner.ConfineRunInfo{Unknown: runner.RunEstimateRedeclared},
 	}
 }
 
@@ -2838,6 +2861,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats
 	}
+	waiter.run.Estimate, waiter.run.Unknown = estimateRunFor(request)
 	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, fastStats)
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 	queue.waiters = append(queue.waiters, waiter)
