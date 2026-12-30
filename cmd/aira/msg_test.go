@@ -295,7 +295,7 @@ func TestMsgCLISubverbs(t *testing.T) {
 				}}
 			}
 			return core.Response{OK: true, Code: "OK", Data: domain.PollResult{
-				Cursor: 6, CursorState: domain.CursorStatePending,
+				Cursor:   6,
 				Inbox:    []domain.Message{{ID: "MSG-1", Seq: 6, From: "a", Kind: domain.MessageKindFYI, Body: "hello"}},
 				Receipts: []domain.Receipt{},
 			}}
@@ -329,10 +329,6 @@ func TestMsgCLISubverbs(t *testing.T) {
 		case core.VerbMsgRedact:
 			return core.Response{OK: true, Code: "OK", Data: domain.RedactResult{
 				Message: domain.Message{ID: "MSG-1", State: domain.MessageStateRedacted, Body: domain.RedactedMsgBody},
-			}}
-		case core.VerbMsgCommit:
-			return core.Response{OK: true, Code: "OK", Data: domain.CommitCursorResult{
-				Agent: fmt.Sprint(req.Args["agent"]), State: domain.CursorStateClean, CommittedSeq: 6, DeliveredSeq: 6,
 			}}
 		default:
 			return core.Response{Code: "E_UNKNOWN_VERB", Error: "unknown: " + req.Verb, Exit: 2}
@@ -409,21 +405,20 @@ func TestMsgCLISubverbs(t *testing.T) {
 	if code != 0 || out != "" || errOut != "" {
 		t.Fatalf("poll quiet-empty: code=%d out=%q err=%q", code, out, errOut)
 	}
-	code, out, errOut = run("msg", "poll", "--as", "agent-b", "--quiet-empty", "--commit", "5", "--full")
+	code, out, errOut = run("msg", "poll", "--as", "agent-b", "--quiet-empty", "--full")
 	if code != 0 || !strings.Contains(out, `"MSG-1"`) {
 		t.Fatalf("poll non-empty: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 6. wait, subscribe, unsubscribe, ls, show, close, redact, commit, help
+	// 6. wait, subscribe, unsubscribe, ls, show, close, redact, help
 	for _, argv := range [][]string{
-		{"msg", "wait", "--as", "agent-b", "--timeout", "2s", "--auto-commit"},
+		{"msg", "wait", "--as", "agent-b", "--timeout", "2s"},
 		{"msg", "subscribe", "--as", "agent-b", "--project", "aira", "--channel", "handoff"},
 		{"msg", "unsubscribe", "--as", "agent-b"},
 		{"msg", "ls", "--project", "aira", "--state", "all", "--limit", "10"},
 		{"msg", "show", "MSG-1"},
 		{"msg", "close", "MSG-1", "--as", "agent-a", "--force"},
 		{"msg", "redact", "MSG-1", "--as", "agent-a"},
-		{"msg", "commit", "6", "--as", "agent-b", "--reset-cursor"},
 		{"msg", "help"},
 	} {
 		code, out, errOut = run(argv...)
@@ -738,8 +733,6 @@ func TestMCPMsgToolOperationsAndIdentityEnforcement(t *testing.T) {
 			return core.Response{OK: true, Code: "OK", Data: domain.CloseResult{Message: domain.Message{ID: "MSG-1", State: domain.MessageStateClosed}}}
 		case core.VerbMsgRedact:
 			return core.Response{OK: true, Code: "OK", Data: domain.RedactResult{Message: domain.Message{ID: "MSG-1", State: domain.MessageStateRedacted}}}
-		case core.VerbMsgCommit:
-			return core.Response{OK: true, Code: "OK", Data: domain.CommitCursorResult{Agent: fmt.Sprint(req.Args["agent"]), State: domain.CursorStateClean, CommittedSeq: 5}}
 		default:
 			return core.Response{Code: "E_UNKNOWN_VERB", Error: req.Verb, Exit: 2}
 		}
@@ -825,7 +818,6 @@ func TestMCPMsgToolOperationsAndIdentityEnforcement(t *testing.T) {
 		{map[string]any{"operation": "show", "msg_id": "MSG-1"}, core.VerbMsgShow},
 		{map[string]any{"operation": "close", "agent": "a", "msg_id": "MSG-1", "force": true}, core.VerbMsgClose},
 		{map[string]any{"operation": "redact", "agent": "a", "msg_id": "MSG-1"}, core.VerbMsgRedact},
-		{map[string]any{"operation": "commit", "agent": "b", "seq": 5, "reset": true}, core.VerbMsgCommit},
 	}
 	for _, tc := range cases {
 		isErr, coreResp := decodeToolCoreResp(callMCP(tc.args))
@@ -915,12 +907,12 @@ func TestShowTicketBoardMessagesBadgeAndFlag(t *testing.T) {
 
 // Round-2 adversarial regression tests for P1-5, P2-6, P2-7, P2-12, P2-13, P2-14.
 func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
-	t.Run("P1-5 RequestOutcomeUnknownError fails closed on --auto-commit", func(t *testing.T) {
+	t.Run("a wait reads nothing, so an unknown outcome is retried", func(t *testing.T) {
 		var calls int
 		var out, errBuf bytes.Buffer
 		exit := runMsgWaitLoop(
 			context.Background(),
-			domain.PollInput{Agent: "agent-b", AutoCommit: true},
+			domain.PollInput{Agent: "agent-b"},
 			5*time.Second,
 			true,
 			&out,
@@ -929,52 +921,20 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 			msgWaitDeps{
 				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
 					calls++
-					return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
-				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
-			},
-		)
-		if exit != 3 || calls != 1 || !strings.Contains(out.String(), "U_DAEMON_OUTCOME_UNKNOWN") {
-			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 U_DAEMON_OUTCOME_UNKNOWN", exit, calls, out.String())
-		}
-	})
-
-	t.Run("P2-6 WaitClientSM clears CommitSeq after daemon EOF before reconnect", func(t *testing.T) {
-		commitSeq := int64(4)
-		var seenCommits []bool
-		var out, errBuf bytes.Buffer
-		exit := runMsgWaitLoop(
-			context.Background(),
-			domain.PollInput{Agent: "agent-b", CommitSeq: &commitSeq},
-			5*time.Second,
-			true,
-			&out,
-			&errBuf,
-			nil,
-			msgWaitDeps{
-				exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					_, hasCommit := frame.Request.Args["commit_seq"]
-					seenCommits = append(seenCommits, hasCommit)
-					if len(seenCommits) == 1 {
-						raw, _ := json.Marshal(msgWaitWireResult{
-							PollResult: domain.PollResult{Cursor: 4, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}},
-							EOF:        true,
-						})
-						return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+					if calls == 1 {
+						return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
 					}
 					raw, _ := json.Marshal(msgWaitWireResult{
-						PollResult: domain.PollResult{
-							Cursor: 5,
-							Inbox:  []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "hi"}},
-						},
+						PollResult: domain.PollResult{Cursor: 5, Inbox: []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "hi"}}},
 					})
 					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
 				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+				ensureDaemon: func(context.Context) error { return nil },
+				sleep:        func(_ context.Context, _ time.Duration) bool { return true },
 			},
 		)
-		if exit != 0 || len(seenCommits) != 2 || !seenCommits[0] || seenCommits[1] {
-			t.Fatalf("exit=%d seenCommits=%v, want exit=0 [true, false]", exit, seenCommits)
+		if exit != 0 || calls != 2 || !strings.Contains(out.String(), "MSG-5") {
+			t.Fatalf("exit=%d calls=%d out=%q, want a second attempt that returns MSG-5", exit, calls, out.String())
 		}
 	})
 
@@ -1132,31 +1092,6 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P2-7 RequestOutcomeUnknownError fails closed on inline --commit", func(t *testing.T) {
-		cSeq := int64(5)
-		var calls int
-		var out, errBuf bytes.Buffer
-		exit := runMsgWaitLoop(
-			context.Background(),
-			domain.PollInput{Agent: "agent-b", CommitSeq: &cSeq},
-			5*time.Second,
-			true,
-			&out,
-			&errBuf,
-			nil,
-			msgWaitDeps{
-				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					calls++
-					return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
-				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
-			},
-		)
-		if exit != 3 || calls != 1 || !strings.Contains(out.String(), "U_DAEMON_OUTCOME_UNKNOWN") {
-			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 U_DAEMON_OUTCOME_UNKNOWN", exit, calls, out.String())
-		}
-	})
-
 	t.Run("P2-9 ensureDaemon probe is bounded by remaining wait timeout", func(t *testing.T) {
 		var hasDeadline bool
 		var out, errBuf bytes.Buffer
@@ -1189,31 +1124,6 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 		// promptly with E_DAEMON_UNAVAILABLE (exit 4) without escaping --timeout.
 		if exit != 4 || !strings.Contains(out.String(), daemon.CodeUnavailable) || elapsed > time.Second {
 			t.Fatalf("exit=%d elapsed=%v out=%q, want exit=4 E_DAEMON_UNAVAILABLE within budget", exit, elapsed, out.String())
-		}
-	})
-
-	t.Run("Round-4 P2 structured transient E_DAEMON_TIMEOUT fails closed on inline --commit", func(t *testing.T) {
-		cSeq := int64(5)
-		var calls int
-		var out, errBuf bytes.Buffer
-		exit := runMsgWaitLoop(
-			context.Background(),
-			domain.PollInput{Agent: "agent-b", CommitSeq: &cSeq},
-			5*time.Second,
-			true,
-			&out,
-			&errBuf,
-			nil,
-			msgWaitDeps{
-				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					calls++
-					return daemon.ResponseFrame{OK: false, Code: daemon.CodeTimeout, Error: "E_DAEMON_TIMEOUT: drain timed out", Exit: 3}, nil
-				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
-			},
-		)
-		if exit != 3 || calls != 1 || !strings.Contains(out.String(), daemon.CodeTimeout) {
-			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 E_DAEMON_TIMEOUT (no replay)", exit, calls, out.String())
 		}
 	})
 }

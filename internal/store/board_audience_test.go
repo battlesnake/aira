@@ -153,6 +153,44 @@ func TestBoardAudienceCountsRecentReaders(t *testing.T) {
 	}
 }
 
+// twoPhaseCursors puts back the cursor table of schema versions 3 and 4, with one
+// agent that had polled MSG-1 and never committed.
+var twoPhaseCursors = []string{
+	`DROP TABLE board_cursors`,
+	`CREATE TABLE board_cursors (agent TEXT PRIMARY KEY, state TEXT NOT NULL, committed_seq INTEGER NOT NULL, delivered_seq INTEGER NOT NULL, updated_at TEXT NOT NULL)`,
+	`INSERT INTO board_cursors VALUES('polled', 'pending', 0, 1, '2026-12-30T00:00:00Z')`,
+}
+
+// verifies: AIRA-435
+func TestTheReadPositionSurvivesTheVersion5Upgrade(t *testing.T) {
+	dir := t.TempDir()
+	dbPath, registry := filepath.Join(dir, "state.db"), filepath.Join(dir, "registry.jsonl")
+	db, err := OpenDB(dbPath, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"old", "new"} {
+		if _, err := db.PostMessage(context.Background(), domain.PostInput{From: "sender", To: "polled", Body: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, stmt := range append(twoPhaseCursors, `PRAGMA user_version = 4`) {
+		if _, err := db.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = OpenDB(dbPath, registry); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := pollIDs(t, db, domain.PollInput{Agent: "polled"}); got != "MSG-2" {
+		t.Fatalf("poll after the upgrade = %q, want only the message no poll returned", got)
+	}
+}
+
 // verifies: AIRA-425
 func TestBoardContactsAreAddedToAVersion3Database(t *testing.T) {
 	dir := t.TempDir()
@@ -164,7 +202,7 @@ func TestBoardContactsAreAddedToAVersion3Database(t *testing.T) {
 	if _, err := db.PostMessage(context.Background(), domain.PostInput{From: "sender", Project: "clops", Body: "kept"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`DROP TABLE board_contacts`, `PRAGMA user_version = 3`} {
+	for _, stmt := range append(twoPhaseCursors, `DROP TABLE board_contacts`, `PRAGMA user_version = 3`) {
 		if _, err := db.db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}

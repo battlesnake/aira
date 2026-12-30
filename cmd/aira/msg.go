@@ -62,8 +62,6 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 		return runMsgClose(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "redact":
 		return runMsgRedact(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
-	case "commit":
-		return runMsgCommit(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	default:
 		resp := core.Response{
 			Code:  domain.CodeMsgInvalid,
@@ -81,8 +79,8 @@ func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		{"subverb": "nack", "usage": "aira msg nack <msg-id>... --reason R [--as A]"},
 		{"subverb": "done", "usage": "aira msg done <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "seen", "usage": "aira msg seen <msg-id>... [--as A]"},
-		{"subverb": "poll", "usage": "aira msg poll [--as A] [--since N|auto] [--commit N] [--auto-commit] [--peek] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]"},
-		{"subverb": "wait", "usage": "aira msg wait [--as A] [--since N|auto] [--commit N] [--auto-commit] [--peek] [--timeout D] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full]"},
+		{"subverb": "poll", "usage": "aira msg poll [--as A] [--peek] [--since N|auto] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]; returns what is unread and marks it read, except with --peek, --since, --receipts-for or a filter"},
+		{"subverb": "wait", "usage": "aira msg wait [--as A] [--timeout D] [--since N|auto] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full]"},
 		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]; replaces the broadcasts of your own projects, which you get by default; without a scope it brings them back"},
 		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no broadcasts, only direct messages and receipts"},
 		{"subverb": "agents", "usage": "aira msg agents [--project P]; the names to use with --to"},
@@ -90,7 +88,6 @@ func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		{"subverb": "show", "usage": "aira msg show <msg-id> [--full]"},
 		{"subverb": "close", "usage": "aira msg close <msg-id> [--as A] [--force]"},
 		{"subverb": "redact", "usage": "aira msg redact <msg-id> [--as A]"},
-		{"subverb": "commit", "usage": "aira msg commit <seq> [--as A] [--reset-cursor]"},
 		{"subverb": "hook-check", "usage": "aira msg hook-check [--harness claude|agy|codex|opencode|plain] [--as A] [--cwd DIR] [--timeout D] [--watermark-dir DIR] [--debug-stderr]"},
 	}
 	if renderJSON {
@@ -441,7 +438,6 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 	}
 	in := domain.PollInput{
 		Agent:       agent,
-		AutoCommit:  parsed.bools["auto-commit"],
 		Peek:        parsed.bools["peek"],
 		ReceiptsFor: parsed.values["receipts-for"],
 		Full:        parsed.bools["full"],
@@ -453,13 +449,6 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 			return domain.PollInput{}, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("invalid --since %q; expected non-negative integer or 'auto'", rawSince)}
 		}
 		in.Since = &n
-	}
-	if rawCommit := strings.TrimSpace(parsed.values["commit"]); rawCommit != "" {
-		n, convErr := strconv.ParseInt(rawCommit, 10, 64)
-		if convErr != nil || n < 0 {
-			return domain.PollInput{}, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("invalid --commit %q; expected non-negative integer", rawCommit)}
-		}
-		in.CommitSeq = &n
 	}
 	if rawLimit := strings.TrimSpace(parsed.values["limit"]); rawLimit != "" {
 		n, convErr := strconv.Atoi(rawLimit)
@@ -489,9 +478,9 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 
 func runMsgPoll(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
 	parsed, err := parseMsgFlags(argv,
-		map[string]bool{"as": true, "since": true, "commit": true, "receipts-for": true, "limit": true},
+		map[string]bool{"as": true, "since": true, "receipts-for": true, "limit": true},
 		map[string]bool{"project": true, "channel": true, "ticket": true, "kind": true},
-		map[string]bool{"auto-commit": true, "peek": true, "full": true, "quiet-empty": true, "no-direct": true, "no-receipts": true},
+		map[string]bool{"peek": true, "full": true, "quiet-empty": true, "no-direct": true, "no-receipts": true},
 	)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -546,9 +535,6 @@ func decodePollResult(resp core.Response) (domain.PollResult, error) {
 
 func renderMsgPollHuman(res domain.PollResult, stdout io.Writer) {
 	header := fmt.Sprintf("cursor=%d inbox=%d receipts=%d", res.Cursor, len(res.Inbox), len(res.Receipts))
-	if res.CursorState != "" {
-		header += fmt.Sprintf(" state=%s", res.CursorState)
-	}
 	if res.Gap {
 		header += fmt.Sprintf(" gap=true floor_seq=%d", res.FloorSeq)
 	}
@@ -595,9 +581,9 @@ func renderMsgLineHuman(m domain.Message, stdout io.Writer) {
 
 func runMsgWait(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdout, stderr io.Writer, injected Dispatcher) int {
 	parsed, err := parseMsgFlags(argv,
-		map[string]bool{"as": true, "since": true, "commit": true, "timeout": true, "receipts-for": true, "limit": true},
+		map[string]bool{"as": true, "since": true, "timeout": true, "receipts-for": true, "limit": true},
 		map[string]bool{"project": true, "channel": true, "ticket": true, "kind": true},
-		map[string]bool{"auto-commit": true, "peek": true, "full": true, "no-direct": true, "no-receipts": true},
+		map[string]bool{"peek": true, "full": true, "no-direct": true, "no-receipts": true},
 	)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -919,47 +905,6 @@ func runMsgRedact(ctx context.Context, argv []string, scopeDir string, renderJSO
 		return render(resp, false, stdout, stderr)
 	}
 	_, _ = fmt.Fprintf(stdout, "%s state=%s\n", res.Message.ID, res.Message.State)
-	return 0
-}
-
-func runMsgCommit(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	parsed, err := parseMsgFlags(argv, map[string]bool{"as": true}, nil, map[string]bool{"reset-cursor": true})
-	if err != nil {
-		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	if len(parsed.positional) != 1 {
-		return render(boardErrorResponse(&domain.BoardError{Code: domain.CodeMsgInvalid, Message: "msg commit requires <seq>"}), renderJSON, stdout, stderr)
-	}
-	seq, convErr := strconv.ParseInt(strings.TrimSpace(parsed.positional[0]), 10, 64)
-	if convErr != nil || seq < 0 {
-		return render(boardErrorResponse(&domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("invalid seq %q; expected non-negative integer", parsed.positional[0])}), renderJSON, stdout, stderr)
-	}
-	agent, err := resolveCLIBoardAgent(ctx, parsed.values["as"], scopeDir)
-	if err != nil {
-		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	req, err := core.BuildMsgCommitRequest(domain.CommitCursorInput{
-		Agent: agent,
-		Seq:   seq,
-		Reset: parsed.bools["reset-cursor"],
-	})
-	if err != nil {
-		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	dispatcher, err := resolveMsgDispatcher(stdin, stdout, stderr, renderJSON, injected)
-	if err != nil {
-		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
-	if renderJSON || !resp.OK {
-		return render(resp, renderJSON, stdout, stderr)
-	}
-	res, decErr := decodeResponseData[domain.CommitCursorResult](resp)
-	if decErr != nil {
-		return render(resp, false, stdout, stderr)
-	}
-	_, _ = fmt.Fprintf(stdout, "cursor agent=%s state=%s committed_seq=%d delivered_seq=%d\n",
-		res.Agent, res.State, res.CommittedSeq, res.DeliveredSeq)
 	return 0
 }
 

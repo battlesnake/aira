@@ -2,8 +2,8 @@
 
 **Status:** Frozen (Wave 0 Contract)  
 **Protocol Version:** `1`  
-**Schema Version:** `stateSchemaVersion = 4` (v3 board tables, v4 `board_contacts`; both additive in machine-wide `store.DB`)  
-**Scope:** SQLite schema v3 DDL, wire JSON contracts, stable error codes, all 8 encapsulated state machines, caller identity resolution, and the `domain.BoardStore` interface for `aira msg`.
+**Schema Version:** `stateSchemaVersion = 5` (v3 board tables, v4 `board_contacts`, v5 one read position per agent; all in machine-wide `store.DB`)  
+**Scope:** SQLite schema v3 DDL, wire JSON contracts, stable error codes, all 7 encapsulated state machines, caller identity resolution, and the `domain.BoardStore` interface for `aira msg`.
 
 ---
 
@@ -13,12 +13,12 @@
 2. **Encapsulated state machines, zero overlap, zero implicit SMs:**
    - Every durable lifecycle in `internal/domain/msg_*_sm.go` owns unexported state mutated exclusively through validated constructors and transition methods.
    - No conflated message/receipt status (`MessageSM` never transitions in response to child `ReceiptSM` events).
-   - No cursor/receipt coupling (`CursorSM` never fabricates receipts; `ReceiptSM` never mutates cursors).
+   - No coupling between reading and receipts (a poll never fabricates an `ack`; a receipt never moves a read position).
    - No dual truth for expiry (`MessageSM.Resolve(now)` is the sole state reader; write transactions materialize `Open -> Expired` before evaluating child guards).
    - No presence / liveness registry (`SubscriptionSM` is a pure declarative filter predicate; `board_contacts` records past polls and claims nothing about a session being alive).
    - No receipt loops (`ReceiptSM` is a strict leaf node: receipts never spawn messages and never accept child receipts).
 3. **Zero-token event-driven wakeup:** `aira msg wait` blocks inside the daemon and wakes on an in-process broadcast channel captured **before** scanning SQLite (preventing lost wakeups). Quiet timeouts return `U_MSG_WAIT_TIMEOUT` (exit `3`).
-4. **Honest retention gaps & fail-closed cursors:** `since > next_seq` fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). `since < floor_seq` reports `gap: true, floor_seq: <N>` honestly without fabricating continuity.
+4. **Honest retention gaps & fail-closed positions:** `since > next_seq` fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). `since < floor_seq` reports `gap: true, floor_seq: <N>` honestly without fabricating continuity.
 5. **Payload & MCP budgets:**
    - Message body `<= 8,192` bytes (8 KiB), UTF-8, no NUL, non-empty after trim.
    - Compact preview in `poll`/`ls` capped at `512` bytes on a UTF-8 rune boundary unless `--full`.
@@ -100,11 +100,9 @@ CREATE INDEX IF NOT EXISTS idx_board_receipts_seq
     ON board_receipts (seq);
 
 CREATE TABLE IF NOT EXISTS board_cursors (
-    agent         TEXT PRIMARY KEY,
-    state         TEXT NOT NULL,
-    committed_seq INTEGER NOT NULL,
-    delivered_seq INTEGER NOT NULL,
-    updated_at    TEXT NOT NULL
+    agent      TEXT PRIMARY KEY,
+    read_seq   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS board_subscriptions (
@@ -146,7 +144,7 @@ CREATE TABLE IF NOT EXISTS board_contacts (
 - **Timestamps:** RFC 3339 UTC (`time.RFC3339Nano` or `time.RFC3339`). Empty string `''` represents absent `expires_at` / `closed_at`.
 - **`board_messages.state`:** `"open" | "closed" | "expired" | "redacted"`.
 - **`board_receipts.state`:** `"seen" | "ack" | "nack" | "done"` (matches wire JSON and CLI subverbs; `"none"` is the in-memory initial state of `ReceiptSM` when no row exists).
-- **`board_cursors.state`:** `"clean" | "pending"` (`"uninitialized"` when no row exists).
+- **`board_cursors.read_seq`:** an unscoped, non-peek poll by this agent has returned everything up to here. Nothing else moves it, and it never decreases. No row means 0.
 - **`board_events.event_kind`:** `"msg_posted" | "msg_closed" | "msg_redacted" | "receipt"`.
 - **Default Retention Compaction:** Triggered opportunistically during `PostMessage` in bounded batches (`<= 200` events per pass), preserving at least `10,000` events and `14 days` of history (configurable via env/test seams). Advances `board_meta.floor_seq` via `BoardLogSM.Compact` in the same SQLite transaction.
 
@@ -232,13 +230,10 @@ MCP servers share one working directory across sessions, so cwd/worktree inferen
   "receipts": []
 }
 ```
-Full fields when non-empty / gap / pending:
+Full fields when non-empty or after a gap:
 ```json
 {
   "cursor": 45,
-  "committed_seq": 42,
-  "delivered_seq": 45,
-  "cursor_state": "pending",
   "next_seq": 45,
   "gap": false,
   "floor_seq": 0,
@@ -248,7 +243,7 @@ Full fields when non-empty / gap / pending:
 }
 ```
 - `inbox` and `receipts` are always JSON arrays (`[]`, never `null`).
-- `committed_seq`, `delivered_seq`, `cursor_state`, `next_seq`, `gap`, `floor_seq`, `has_more` carry `omitempty` so empty clean polls stay ultra-compact.
+- `next_seq`, `gap`, `floor_seq`, `has_more` carry `omitempty` so empty polls stay ultra-compact.
 
 #### `TicketThreadSummary` (Embedded in `aira show <ticket>`)
 ```json
@@ -268,7 +263,6 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 - `msg-receipt` -> single `ReceiptInput` -> `ReceiptResult`, OR atomic batch `{"items": []ReceiptInput}` / `{"msg_ids": []string, "by": ..., "state": ..., "reason": ...}` -> `{"results": []ReceiptResult}` (all-or-nothing in a single SQLite `IMMEDIATE` transaction)
 - `msg-poll` -> `PollInput` -> `PollResult`
 - `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`) -> `PollResult` (`eof: true` on daemon shutdown drain; `U_MSG_WAIT_TIMEOUT` on timeout)
-- `msg-commit` -> `CommitCursorInput` -> `CommitCursorResult`
 - `msg-subscribe` -> `SubscribeInput` -> `SubscriptionRecord`
 - `msg-unsubscribe` -> `{agent}` -> `SubscriptionRecord`
 - `msg-agents` -> `{project}` -> `{agents: [{agent, projects, last_seen}], total}` (the 50 most recent)
@@ -280,7 +274,7 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 ### 4.3 MCP Folded Tool (`aira_msg`)
 
 Single projectless tool `aira_msg`:
-- `operation`: `"post" | "ack" | "nack" | "done" | "seen" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact" | "commit"`.
+- `operation`: `"post" | "ack" | "nack" | "done" | "seen" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact"`.
 - `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait` as a background task.
 
 ---
@@ -297,7 +291,6 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_CLOSED` | 1 | State conflict | Receipt attempted on a `closed` message |
 | `E_MSG_EXPIRED` | 1 | State conflict | Receipt attempted on an `expired` message |
 | `E_MSG_REDACTED` | 1 | State conflict | Receipt attempted on a `redacted` message |
-| `E_MSG_CURSOR_REGRESSION` | 1 | State conflict | `Commit` or `DeliverAndCommit` seq `< committed_seq` (use `--reset-cursor` to rewind) |
 | `E_MSG_INVALID` | 2 | Bad request | Malformed ID, identity, kind, label, NUL/invalid UTF-8, forbidden reason on `seen`, negative seq |
 | `E_MSG_NOT_FOUND` | 2 | Bad request | Referenced `MSG-<n>` does not exist |
 | `E_MSG_TOO_LARGE` | 2 | Bad request | Body `> 8,192` B, reason `> 512` B, refs `> 16`, ref `> 256` B, idempotency key `> 256` B |
@@ -306,7 +299,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_SELF_RECEIPT` | 2 | Bad request | Message sender attempted to receipt their own message |
 | `E_MSG_NOT_RECIPIENT` | 2 | Bad request | Non-target agent attempted to receipt a direct (`to != ""`) message |
 | `E_MSG_REASON_REQUIRED` | 2 | Bad request | `nack` submitted with empty/whitespace-only `reason` |
-| `E_MSG_CURSOR_AHEAD` | 2 | Bad request | `since` or cursor seq `> BoardLogSM.NextSeq` (fail closed, never clamp) |
+| `E_MSG_CURSOR_AHEAD` | 2 | Bad request | `since` `> BoardLogSM.NextSeq` (fail closed, never clamp) |
 | `U_MSG_WAIT_TIMEOUT` | 3 | Unevaluated | `aira msg wait` reached its timeout with no matching events |
 
 ---
@@ -374,19 +367,11 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 
 - **Side Effect:** On `Changed == true`, store allocates 1 `seq` from `BoardLogSM` and appends `board_events(event_kind='receipt', target_agent=parent.From())`.
 
-### SM-5: `CursorSM` (`internal/domain/msg_cursor_sm.go`)
+### Read position (no state machine; was SM-5 `CursorSM`)
 
-- **States:** `uninitialized` (`0, 0`) | `clean(c)` (`c >= 0, d == c`) | `pending(c, d)` (`0 <= c < d`).
-- **Global Bounds Guard:** All events require `0 <= seq <= BoardLogSM.NextSeq()` (`< 0` -> `E_MSG_INVALID`; `> NextSeq` -> `E_MSG_CURSOR_AHEAD`).
-- **Transition Table:**
-
-| Current \ Event | `Deliver(d, log)` | `Commit(s, log)` | `DeliverAndCommit(d, log)` | `Reset(s, log)` |
-|---|---|---|---|---|
-| `uninitialized` | `pending(0, d)` if `d > 0`, else `clean(0)` | `clean(s)` | `clean(d)` | `clean(s)` |
-| `clean(c)` | `pending(c, d)` if `d > c`, else `clean(c)` | `clean(s)` *(guard `s >= c`)* | `clean(d)` *(guard `d >= c`)* | `clean(s)` |
-| `pending(c, d0)` | `pending(c, max(d0, d))` | `clean(s)` if `s >= d0`, else `pending(s, d0)` *(guard `s >= c`)* | `clean(max(d0, d))` *(guard `d >= c`)* | `clean(s)` |
-
-- **Regression Guard:** `Commit(s)` or `DeliverAndCommit(d)` with value `< c` refuses with `E_MSG_CURSOR_REGRESSION`. `EffectiveSince()` returns `committedSeq` (`0` when `uninitialized`), so crashing in `pending(c, d0)` redelivers from `c` with zero dropped events.
+- One number per agent, `read_seq`. An unscoped poll that is not a peek returns the events after it and moves it to the end of what was scanned, in one transaction, so one event is returned by at most one such poll.
+- `--peek`, scoped views (`since`, `receipts_for`, filters) and `msg-wait` never move it.
+- A client that dies after the daemon answered its poll loses its place, not the messages: they stay readable with `poll --since`, `ls` and `show`.
 
 ### SM-6: `SubscriptionSM` (`internal/domain/msg_subscription_sm.go`)
 
@@ -423,7 +408,6 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 - `RecordReceipt(ctx, ReceiptInput) (ReceiptResult, error)`
 - `RecordReceiptBatch(ctx, []ReceiptInput) ([]ReceiptResult, error)`
 - `PollBoard(ctx, PollInput) (PollResult, error)`
-- `CommitCursor(ctx, CommitCursorInput) (CommitCursorResult, error)`
 - `Subscribe(ctx, SubscribeInput) (SubscriptionRecord, error)`
 - `Unsubscribe(ctx, agent) (SubscriptionRecord, error)`
 - `GetSubscription(ctx, agent) (SubscriptionRecord, error)`

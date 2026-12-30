@@ -64,13 +64,7 @@ func boardSchemaDDL() []string {
         )`,
 		`CREATE INDEX IF NOT EXISTS idx_board_receipts_seq
             ON board_receipts (seq)`,
-		`CREATE TABLE IF NOT EXISTS board_cursors (
-            agent         TEXT PRIMARY KEY,
-            state         TEXT NOT NULL,
-            committed_seq INTEGER NOT NULL,
-            delivered_seq INTEGER NOT NULL,
-            updated_at    TEXT NOT NULL
-        )`,
+		boardCursorsDDL,
 		`CREATE TABLE IF NOT EXISTS board_subscriptions (
             agent        TEXT PRIMARY KEY,
             filters_json TEXT NOT NULL,
@@ -112,3 +106,29 @@ const boardContactsDDL = `CREATE TABLE IF NOT EXISTS board_contacts (
             last_seen  TEXT NOT NULL,
             PRIMARY KEY (agent, project)
         )`
+
+// boardCursorsDDL holds what one agent has read.
+//
+// covers: AIRA-435
+const boardCursorsDDL = `CREATE TABLE IF NOT EXISTS board_cursors (
+            agent      TEXT PRIMARY KEY,
+            read_seq   INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )`
+
+// rebuildBoardCursorsV5 replaces the two-phase cursor with one read position:
+// where the last poll got to. Without the copy every session on the machine
+// would be told of the whole retained backlog again.
+func rebuildBoardCursorsV5(ctx context.Context, conn *sql.Conn) error {
+	for _, stmt := range []string{
+		`ALTER TABLE board_cursors RENAME TO board_cursors_v4`,
+		boardCursorsDDL,
+		`INSERT INTO board_cursors(agent, read_seq, updated_at) SELECT agent, delivered_seq, updated_at FROM board_cursors_v4`,
+		`DROP TABLE board_cursors_v4`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}

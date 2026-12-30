@@ -229,7 +229,7 @@ func TestBoardE2E_ExplicitChoiceBeatsTheDefault(t *testing.T) {
 	direct := post("to one", "--to", "off")
 	elsewhere := post("away", "--project", "elsewhere")
 
-	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "narrow", "--auto-commit")); got != elsewhere {
+	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "narrow")); got != elsewhere {
 		t.Errorf("explicit subscription delivered %q, want %q", got, elsewhere)
 	}
 	if out := agyStop(t, t.TempDir(), "x", map[string]any{"cwd": clops}); !strings.Contains(out, "subscribed 1") {

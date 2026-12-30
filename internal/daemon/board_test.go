@@ -28,7 +28,7 @@ type memBoardStore struct {
 	msgOrder    []string
 	idempotency map[string]*domain.IdempotencyGateSM
 	receipts    map[string]map[string]*domain.ReceiptSM // msgID -> byAgent -> SM
-	cursors     map[string]*domain.CursorSM
+	readSeq     map[string]int64
 	subs        map[string]*domain.SubscriptionSM
 	subUpdated  map[string]string
 	events      []domain.BoardEvent
@@ -61,7 +61,7 @@ func newMemBoardStore() *memBoardStore {
 		messages:    map[string]*memBoardMessage{},
 		idempotency: map[string]*domain.IdempotencyGateSM{},
 		receipts:    map[string]map[string]*domain.ReceiptSM{},
-		cursors:     map[string]*domain.CursorSM{},
+		readSeq:     map[string]int64{},
 		subs:        map[string]*domain.SubscriptionSM{},
 		subUpdated:  map[string]string{},
 	}
@@ -388,23 +388,7 @@ func (m *memBoardStore) pollBoardCore(ctx context.Context, input domain.PollInpu
 	defer m.mu.Unlock()
 
 	now := time.Now().UTC()
-	cursor := m.cursors[input.Agent]
-	if cursor == nil {
-		fresh, err := domain.NewCursorSM(input.Agent)
-		if err != nil {
-			return domain.PollResult{}, err
-		}
-		cursor = &fresh
-		m.cursors[input.Agent] = cursor
-	}
-
-	if input.CommitSeq != nil {
-		if _, err := cursor.Commit(*input.CommitSeq, &m.log); err != nil {
-			return domain.PollResult{}, err
-		}
-	}
-
-	since := cursor.EffectiveSince()
+	since := m.readSeq[input.Agent]
 	if input.Since != nil {
 		since = *input.Since
 	}
@@ -474,66 +458,22 @@ func (m *memBoardStore) pollBoardCore(ctx context.Context, input domain.PollInpu
 		scannedSeq = m.log.NextSeq()
 	}
 
-	if !input.Peek && input.Since == nil {
-		if input.AutoCommit {
-			if _, err := cursor.DeliverAndCommit(scannedSeq, &m.log); err != nil {
-				return domain.PollResult{}, err
-			}
-		} else if len(inbox) > 0 || len(receipts) > 0 {
-			if _, err := cursor.Deliver(scannedSeq, &m.log); err != nil {
-				return domain.PollResult{}, err
-			}
-		}
+	if !input.Peek && !input.Scoped() {
+		m.readSeq[input.Agent] = max(m.readSeq[input.Agent], scannedSeq)
 	}
 
 	out := domain.PollResult{
-		Cursor:       scannedSeq,
-		CommittedSeq: cursor.CommittedSeq(),
-		DeliveredSeq: cursor.DeliveredSeq(),
-		CursorState:  cursor.State(),
-		NextSeq:      m.log.NextSeq(),
-		Inbox:        inbox,
-		Receipts:     receipts,
-		HasMore:      hasMore,
+		Cursor:   scannedSeq,
+		NextSeq:  m.log.NextSeq(),
+		Inbox:    inbox,
+		Receipts: receipts,
+		HasMore:  hasMore,
 	}
 	if win.Status == domain.CursorWindowRetentionGap {
 		out.Gap = true
 		out.FloorSeq = win.FloorSeq
 	}
 	return out, nil
-}
-
-func (m *memBoardStore) CommitCursor(_ context.Context, input domain.CommitCursorInput) (domain.CommitCursorResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.CommitCursorResult{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	cursor := m.cursors[input.Agent]
-	if cursor == nil {
-		fresh, err := domain.NewCursorSM(input.Agent)
-		if err != nil {
-			return domain.CommitCursorResult{}, err
-		}
-		cursor = &fresh
-		m.cursors[input.Agent] = cursor
-	}
-	if input.Reset {
-		if _, err := cursor.Reset(input.Seq, &m.log); err != nil {
-			return domain.CommitCursorResult{}, err
-		}
-	} else {
-		if _, err := cursor.Commit(input.Seq, &m.log); err != nil {
-			return domain.CommitCursorResult{}, err
-		}
-	}
-	return domain.CommitCursorResult{
-		Agent:        input.Agent,
-		State:        cursor.State(),
-		CommittedSeq: cursor.CommittedSeq(),
-		DeliveredSeq: cursor.DeliveredSeq(),
-	}, nil
 }
 
 func (m *memBoardStore) Subscribe(_ context.Context, input domain.SubscribeInput) (domain.SubscriptionRecord, error) {
@@ -1129,7 +1069,6 @@ func TestBoardErrorExitMapping(t *testing.T) {
 		domain.CodeMsgClosed:              1,
 		domain.CodeMsgExpired:             1,
 		domain.CodeMsgRedacted:            1,
-		domain.CodeMsgCursorRegression:    1,
 		domain.CodeMsgInvalid:             2,
 		domain.CodeMsgNotFound:            2,
 		domain.CodeMsgTooLarge:            2,
@@ -1224,11 +1163,12 @@ func TestBoardLostWakeupRaceStress(t *testing.T) {
 			defer waiterWG.Done()
 			<-startGate
 			got := map[string]struct{}{}
+			var since int64
 			for len(got) < writersPerWaiter {
 				resp := s.handleBoardRequest(context.Background(), "msg-wait", map[string]any{
-					"agent":       agent,
-					"auto_commit": true,
-					"timeout_ms":  int64(testdeadline.Wait(8*time.Second) / time.Millisecond),
+					"agent":      agent,
+					"since":      since,
+					"timeout_ms": int64(testdeadline.Wait(8*time.Second) / time.Millisecond),
 				})
 				if !resp.OK {
 					waiterErrs <- fmt.Errorf("%s wait failed (got %d/%d): %+v", agent, len(got), writersPerWaiter, resp)
@@ -1239,6 +1179,7 @@ func TestBoardLostWakeupRaceStress(t *testing.T) {
 					waiterErrs <- fmt.Errorf("%s unexpected data type %T", agent, resp.Data)
 					return
 				}
+				since = data.Cursor
 				for _, msg := range data.Inbox {
 					got[msg.ID] = struct{}{}
 				}
@@ -1351,53 +1292,6 @@ func TestBoardWaitTimeoutAndPollShortWait(t *testing.T) {
 		}
 	}
 
-	// 4. msg-wait with CommitSeq clears CommitSeq after InitialScan so re-scan
-	// on wake does not trigger E_MSG_CURSOR_REGRESSION.
-	p1 := s.handleBoardRequest(context.Background(), "msg-post", map[string]any{
-		"from": "bob", "to": "dave", "body": "first",
-	})
-	if !p1.OK {
-		t.Fatalf("p1 failed: %+v", p1)
-	}
-	seq1 := p1.Data.(domain.PostResult).Message.Seq
-	// Deliver seq1 without committing, then post an unrelated seq2.
-	_ = s.handleBoardRequest(context.Background(), "msg-poll", map[string]any{"agent": "dave"})
-	_ = s.handleBoardRequest(context.Background(), "msg-post", map[string]any{
-		"from": "bob", "to": "charlie", "body": "unrelated",
-	})
-	firstScanDone := make(chan struct{}, 1)
-	ms.setAfterPoll(func(_ context.Context, _ domain.PollInput, _ domain.PollResult, _ error) {
-		select {
-		case firstScanDone <- struct{}{}:
-		default:
-		}
-	})
-	waitDone := make(chan core.Response, 1)
-	go func() {
-		waitDone <- s.handleBoardRequest(context.Background(), "msg-wait", map[string]any{
-			"agent":       "dave",
-			"commit_seq":  seq1,
-			"auto_commit": true,
-			"timeout_ms":  int64(5000),
-		})
-	}()
-	<-firstScanDone
-	ms.setAfterPoll(nil)
-	// InitialScan committed seq1 and auto-committed past seq2; now post seq3 for dave.
-	p3 := s.handleBoardRequest(context.Background(), "msg-post", map[string]any{
-		"from": "bob", "to": "dave", "body": "third",
-	})
-	if !p3.OK {
-		t.Fatalf("p3 failed: %+v", p3)
-	}
-	wResp := <-waitDone
-	if !wResp.OK {
-		t.Fatalf("wait with CommitSeq failed on re-scan: %+v", wResp)
-	}
-	wData := wResp.Data.(MsgWaitResponse)
-	if len(wData.Inbox) != 1 || wData.Inbox[0].Body != "third" {
-		t.Fatalf("unexpected dave inbox: %+v", wData.Inbox)
-	}
 }
 
 func TestBoardWaitDaemonStoppingTerminalDrain(t *testing.T) {
@@ -1773,25 +1667,8 @@ func TestBoardProjectlessUnixSocketAllVerbsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(pollFrame.Data, &pollRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(pollRes.Inbox) != 1 || pollRes.Inbox[0].ID != "MSG-1" || pollRes.CursorState != domain.CursorStatePending {
+	if len(pollRes.Inbox) != 1 || pollRes.Inbox[0].ID != "MSG-1" {
 		t.Fatalf("pollRes=%+v", pollRes)
-	}
-
-	// 7. msg-commit (advance to clean, regression -> exit 1, ahead -> exit 2).
-	commitFrame := call(t, "msg-commit", map[string]any{"agent": "claude.fee", "seq": pollRes.Cursor})
-	if !commitFrame.OK {
-		t.Fatalf("msg-commit failed: %+v", commitFrame)
-	}
-	var commitRes domain.CommitCursorResult
-	if err := json.Unmarshal(commitFrame.Data, &commitRes); err != nil {
-		t.Fatal(err)
-	}
-	if commitRes.State != domain.CursorStateClean || commitRes.CommittedSeq != pollRes.Cursor {
-		t.Fatalf("commitRes=%+v", commitRes)
-	}
-	aheadFrame := call(t, "msg-commit", map[string]any{"agent": "claude.fee", "seq": pollRes.Cursor + 50})
-	if aheadFrame.OK || aheadFrame.Code != domain.CodeMsgCursorAhead || aheadFrame.Exit != 2 {
-		t.Fatalf("aheadFrame=%+v", aheadFrame)
 	}
 
 	// 8. msg-wait over ExchangeLongWait woken by msg-receipt from claude.fee.
@@ -1804,9 +1681,9 @@ func TestBoardProjectlessUnixSocketAllVerbsRoundTrip(t *testing.T) {
 			Request: core.Request{
 				Verb: "msg-wait",
 				Args: map[string]any{
-					"agent":       "gemini.aira",
-					"auto_commit": true,
-					"timeout_ms":  int64(5000),
+					"agent":      "gemini.aira",
+					"since":      int64(0),
+					"timeout_ms": int64(5000),
 				},
 			},
 		})
@@ -2013,23 +1890,13 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P2-8 commit reset, subscribe, and unsubscribe notify boardNotifier", func(t *testing.T) {
+	t.Run("P2-8 subscribe and unsubscribe notify boardNotifier", func(t *testing.T) {
 		ms := newMemBoardStore()
 		s := NewServer(testPaths(t))
 		s.BoardStore = ms
 		_, _ = ms.PostMessage(context.Background(), domain.PostInput{From: "a", To: "b", Body: "hi"})
 
 		ch := s.boardNotifier.Current()
-		if resp := s.handleBoardCommit(context.Background(), ms, map[string]any{"agent": "b", "seq": 0, "reset": true}); !resp.OK {
-			t.Fatalf("reset commit failed: %+v", resp)
-		}
-		select {
-		case <-ch:
-		default:
-			t.Fatal("reset commit did not notify boardNotifier")
-		}
-
-		ch = s.boardNotifier.Current()
 		if resp := s.handleBoardSubscribe(context.Background(), ms, map[string]any{"agent": "b", "projects": []string{"aira"}}); !resp.OK {
 			t.Fatalf("subscribe failed: %+v", resp)
 		}

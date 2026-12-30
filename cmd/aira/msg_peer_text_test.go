@@ -119,8 +119,6 @@ func peerTextDispatcher(messages []domain.Message, receipts []domain.Receipt) di
 			data = domain.CloseResult{Message: messages[0]}
 		case core.VerbMsgRedact:
 			data = domain.RedactResult{Message: messages[0]}
-		case core.VerbMsgCommit:
-			data = domain.CommitCursorResult{Agent: "me"}
 		case core.VerbMsgTicketSummary:
 			data = domain.TicketThreadSummary{Total: len(messages)}
 		case "show":
@@ -182,7 +180,6 @@ func TestMsgOutputWithoutPeerTextIsUnchanged(t *testing.T) {
 		emptyPoll    = `{"ok":true,"code":"OK","data":{"cursor":1,"gap":true,"floor_seq":1,"inbox":[],"receipts":[]}}`
 		noReasonPoll = `{"ok":true,"code":"OK","data":{"cursor":1,"gap":true,"floor_seq":1,"inbox":[],"receipts":[{"msg_id":"MSG-9","seq":2,"by":"peer","state":"seen","ts":""}]}}`
 		emptyLs      = `{"ok":true,"code":"OK","data":{"messages":[]}}`
-		commit       = `{"ok":true,"code":"OK","data":{"agent":"me","state":"","committed_seq":0,"delivered_seq":0}}`
 	)
 	empty := peerTextDispatcher([]domain.Message{}, []domain.Receipt{})
 	noReason := peerTextDispatcher([]domain.Message{}, []domain.Receipt{{MsgID: "MSG-9", Seq: 2, By: "peer", State: domain.ReceiptStateSeen}})
@@ -194,7 +191,6 @@ func TestMsgOutputWithoutPeerTextIsUnchanged(t *testing.T) {
 		{"poll", "cursor=1 inbox=0 receipts=0 gap=true floor_seq=1\n", emptyPoll, "poll", []string{"msg", "poll", "--as", "me"}, empty},
 		{"wait", "cursor=1 inbox=0 receipts=0 gap=true floor_seq=1\n", emptyPoll, "", []string{"msg", "wait", "--as", "me", "--timeout", "2s"}, empty},
 		{"ls", "(no messages)\n", emptyLs, "ls", []string{"msg", "ls"}, empty},
-		{"commit", "cursor agent=me state= committed_seq=0 delivered_seq=0\n", commit, "", []string{"msg", "commit", "1", "--as", "me"}, empty},
 		{"receipt without a reason", "cursor=1 inbox=0 receipts=1 gap=true floor_seq=1\n  receipt seq=2 MSG-9 seen by=peer\n", noReasonPoll, "poll", []string{"msg", "poll", "--as", "me"}, noReason},
 	} {
 		text, jsonOut := peerTextRun(t, tc.argv, tc.disp)

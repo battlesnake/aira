@@ -25,7 +25,6 @@ const (
 	CodeMsgClosed              = "E_MSG_CLOSED"
 	CodeMsgExpired             = "E_MSG_EXPIRED"
 	CodeMsgRedacted            = "E_MSG_REDACTED"
-	CodeMsgCursorRegression    = "E_MSG_CURSOR_REGRESSION"
 
 	// Exit 2 — bad request / invalid target / malformed input.
 	CodeMsgInvalid          = "E_MSG_INVALID"
@@ -232,25 +231,6 @@ func ValidateReceiptState(s ReceiptState) error {
 		return nil
 	default:
 		return newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: seen, ack, nack, done", s)
-	}
-}
-
-// CursorState is the durable two-phase state owned by CursorSM.
-type CursorState string
-
-const (
-	CursorStateUninitialized CursorState = "uninitialized"
-	CursorStateClean         CursorState = "clean"
-	CursorStatePending       CursorState = "pending"
-)
-
-// ValidateCursorState checks whether s is a valid CursorState.
-func ValidateCursorState(s CursorState) error {
-	switch s {
-	case CursorStateUninitialized, CursorStateClean, CursorStatePending:
-		return nil
-	default:
-		return newBoardError(CodeMsgInvalid, "cursor state %q is invalid; allowed: uninitialized, clean, pending", s)
 	}
 }
 
@@ -764,8 +744,6 @@ type ReceiptResult struct {
 type PollInput struct {
 	Agent       string               `json:"agent"`
 	Since       *int64               `json:"since,omitempty"`
-	CommitSeq   *int64               `json:"commit_seq,omitempty"`
-	AutoCommit  bool                 `json:"auto_commit,omitempty"`
 	Peek        bool                 `json:"peek,omitempty"`
 	Filters     *SubscriptionFilters `json:"filters,omitempty"`
 	ReceiptsFor string               `json:"receipts_for,omitempty"`
@@ -776,25 +754,20 @@ type PollInput struct {
 	Workspaces []string `json:"workspaces,omitempty"`
 }
 
-// Validate checks PollInput bounds and mutually incompatible flags.
+// Scoped reports a view of the caller's own choosing (--since, --receipts-for or
+// filters). It never moves the caller's read position, so it cannot skip an
+// unread message it did not show.
+func (in PollInput) Scoped() bool {
+	return in.Since != nil || in.Filters != nil || strings.TrimSpace(in.ReceiptsFor) != ""
+}
+
+// Validate checks PollInput bounds.
 func (in PollInput) Validate() error {
 	if err := RequireBoardAgent(in.Agent); err != nil {
 		return err
 	}
 	if in.Since != nil && *in.Since < 0 {
 		return newBoardError(CodeMsgInvalid, "poll --since %d must be non-negative", *in.Since)
-	}
-	if in.CommitSeq != nil && *in.CommitSeq < 0 {
-		return newBoardError(CodeMsgInvalid, "poll --commit %d must be non-negative", *in.CommitSeq)
-	}
-	if in.Peek && in.AutoCommit {
-		return newBoardError(CodeMsgInvalid, "poll --peek and --auto-commit are mutually exclusive")
-	}
-	if in.Peek && in.CommitSeq != nil {
-		return newBoardError(CodeMsgInvalid, "poll --peek and --commit are mutually exclusive")
-	}
-	if in.AutoCommit && (in.Filters != nil || strings.TrimSpace(in.ReceiptsFor) != "" || in.Since != nil) {
-		return newBoardError(CodeMsgInvalid, "poll --auto-commit cannot be combined with ad-hoc filters, --receipts-for, or explicit --since")
 	}
 	if in.Limit < 0 || in.Limit > MaxMsgPollLimit {
 		return newBoardError(CodeMsgInvalid, "poll --limit %d is out of range; allowed: 1..%d", in.Limit, MaxMsgPollLimit)
@@ -815,42 +788,13 @@ func (in PollInput) Validate() error {
 
 // PollResult is the compact wire response for poll and wait.
 type PollResult struct {
-	Cursor       int64       `json:"cursor"`
-	CommittedSeq int64       `json:"committed_seq,omitempty"`
-	DeliveredSeq int64       `json:"delivered_seq,omitempty"`
-	CursorState  CursorState `json:"cursor_state,omitempty"`
-	NextSeq      int64       `json:"next_seq,omitempty"`
-	Gap          bool        `json:"gap,omitempty"`
-	FloorSeq     int64       `json:"floor_seq,omitempty"`
-	Inbox        []Message   `json:"inbox"`
-	Receipts     []Receipt   `json:"receipts"`
-	HasMore      bool        `json:"has_more,omitempty"`
-}
-
-// CommitCursorInput advances (or resets) an agent's CursorSM.
-type CommitCursorInput struct {
-	Agent string `json:"agent"`
-	Seq   int64  `json:"seq"`
-	Reset bool   `json:"reset,omitempty"`
-}
-
-// Validate checks CommitCursorInput bounds.
-func (in CommitCursorInput) Validate() error {
-	if err := RequireBoardAgent(in.Agent); err != nil {
-		return err
-	}
-	if in.Seq < 0 {
-		return newBoardError(CodeMsgInvalid, "cursor seq %d must be non-negative", in.Seq)
-	}
-	return nil
-}
-
-// CommitCursorResult reports the persisted CursorSM state after commit/reset.
-type CommitCursorResult struct {
-	Agent        string      `json:"agent"`
-	State        CursorState `json:"state"`
-	CommittedSeq int64       `json:"committed_seq"`
-	DeliveredSeq int64       `json:"delivered_seq"`
+	Cursor   int64     `json:"cursor"`
+	NextSeq  int64     `json:"next_seq,omitempty"`
+	Gap      bool      `json:"gap,omitempty"`
+	FloorSeq int64     `json:"floor_seq,omitempty"`
+	Inbox    []Message `json:"inbox"`
+	Receipts []Receipt `json:"receipts"`
+	HasMore  bool      `json:"has_more,omitempty"`
 }
 
 // SubscribeInput replaces an agent's declarative SubscriptionSM filters.
@@ -980,7 +924,6 @@ type BoardStore interface {
 	RecordReceipt(ctx context.Context, input ReceiptInput) (ReceiptResult, error)
 	RecordReceiptBatch(ctx context.Context, items []ReceiptInput) ([]ReceiptResult, error)
 	PollBoard(ctx context.Context, input PollInput) (PollResult, error)
-	CommitCursor(ctx context.Context, input CommitCursorInput) (CommitCursorResult, error)
 	Subscribe(ctx context.Context, input SubscribeInput) (SubscriptionRecord, error)
 	Unsubscribe(ctx context.Context, agent string) (SubscriptionRecord, error)
 	GetSubscription(ctx context.Context, agent string) (SubscriptionRecord, error)

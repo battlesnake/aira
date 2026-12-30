@@ -15,7 +15,6 @@ func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
 		VerbMsgReceipt,
 		VerbMsgPoll,
 		VerbMsgWait,
-		VerbMsgCommit,
 		VerbMsgSubscribe,
 		VerbMsgUnsubscribe,
 		VerbMsgLs,

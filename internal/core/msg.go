@@ -17,7 +17,6 @@ const (
 	VerbMsgReceipt       = "msg-receipt"
 	VerbMsgPoll          = "msg-poll"
 	VerbMsgWait          = "msg-wait"
-	VerbMsgCommit        = "msg-commit"
 	VerbMsgSubscribe     = "msg-subscribe"
 	VerbMsgUnsubscribe   = "msg-unsubscribe"
 	VerbMsgLs            = "msg-ls"
@@ -36,7 +35,6 @@ var msgDaemonVerbs = map[string]bool{
 	VerbMsgReceipt:       true,
 	VerbMsgPoll:          true,
 	VerbMsgWait:          true,
-	VerbMsgCommit:        true,
 	VerbMsgSubscribe:     true,
 	VerbMsgUnsubscribe:   true,
 	VerbMsgLs:            true,
@@ -62,7 +60,6 @@ var msgSubverbs = []string{
 	"show",
 	"close",
 	"redact",
-	"commit",
 	"hook-check",
 }
 
@@ -80,7 +77,6 @@ var msgMCPOperations = []string{
 	"show",
 	"close",
 	"redact",
-	"commit",
 }
 
 // PeerTextNotice precedes the first byte of board text that another agent
@@ -380,19 +376,6 @@ func BuildMsgWaitRequest(in domain.PollInput, timeoutMS int64) (Request, error) 
 		req.Args["timeout_ms"] = timeoutMS
 	}
 	return req, nil
-}
-
-// BuildMsgCommitRequest validates and builds a `msg-commit` daemon request.
-func BuildMsgCommitRequest(in domain.CommitCursorInput) (Request, error) {
-	in.Agent = strings.TrimSpace(in.Agent)
-	if err := in.Validate(); err != nil {
-		return Request{}, err
-	}
-	args, err := structToRequestArgs(in)
-	if err != nil {
-		return Request{}, err
-	}
-	return Request{Verb: VerbMsgCommit, Args: args}, nil
 }
 
 // BuildMsgSubscribeRequest validates and builds a `msg-subscribe` daemon request.

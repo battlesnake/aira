@@ -433,40 +433,23 @@ func saveReceiptSM(ctx context.Context, conn *sql.Conn, sm *domain.ReceiptSM) er
 	return err
 }
 
-func loadCursorSM(ctx context.Context, conn *sql.Conn, agent string) (domain.CursorSM, error) {
-	var (
-		stateStr     string
-		committedSeq int64
-		deliveredSeq int64
-	)
-	err := conn.QueryRowContext(ctx, `
-		SELECT state, committed_seq, delivered_seq
-		FROM board_cursors
-		WHERE agent = ?`, agent,
-	).Scan(&stateStr, &committedSeq, &deliveredSeq)
+// loadReadSeq returns the board event up to which an unscoped poll by agent has
+// returned everything; 0 for an agent that never polled.
+func loadReadSeq(ctx context.Context, conn *sql.Conn, agent string) (int64, error) {
+	var seq int64
+	err := conn.QueryRowContext(ctx, `SELECT read_seq FROM board_cursors WHERE agent = ?`, agent).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NewCursorSM(agent)
+		return 0, nil
 	}
-	if err != nil {
-		return domain.CursorSM{}, err
-	}
-	return domain.RestoreCursorSM(agent, domain.CursorState(stateStr), committedSeq, deliveredSeq)
+	return seq, err
 }
 
-func saveCursorSM(ctx context.Context, conn *sql.Conn, sm *domain.CursorSM, nowStr string) error {
-	if sm.State() == domain.CursorStateUninitialized {
-		return nil
-	}
+// advanceReadSeq moves agent's read position forward to seq and never back.
+func advanceReadSeq(ctx context.Context, conn *sql.Conn, agent string, seq int64, nowStr string) error {
 	_, err := conn.ExecContext(ctx, `
-		INSERT INTO board_cursors(agent, state, committed_seq, delivered_seq, updated_at)
-		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(agent) DO UPDATE SET
-			state         = excluded.state,
-			committed_seq = excluded.committed_seq,
-			delivered_seq = excluded.delivered_seq,
-			updated_at    = excluded.updated_at`,
-		sm.Agent(), string(sm.State()), sm.CommittedSeq(), sm.DeliveredSeq(), nowStr,
-	)
+		INSERT INTO board_cursors(agent, read_seq, updated_at) VALUES(?, ?, ?)
+		ON CONFLICT(agent) DO UPDATE SET read_seq = excluded.read_seq, updated_at = excluded.updated_at
+		WHERE excluded.read_seq > read_seq`, agent, seq, nowStr)
 	return err
 }
 
@@ -1062,8 +1045,11 @@ func (db *DB) RecordReceiptBatch(ctx context.Context, items []domain.ReceiptInpu
 }
 
 // PollBoard performs one unified indexed board_events range scan returning
-// {inbox, receipts, cursor, gap, floor_seq} while driving BoardLogSM, CursorSM,
-// SubscriptionSM, MessageSM.Resolve(now), and ReceiptSummary read-only projection.
+// {inbox, receipts, cursor, gap, floor_seq}. An unscoped poll that is not a peek
+// also moves the agent's read position past what it returns, in the same
+// transaction; nothing else moves it.
+//
+// covers: AIRA-435
 func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.PollResult, error) {
 	if err := input.Validate(); err != nil {
 		return domain.PollResult{}, err
@@ -1074,7 +1060,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 	if limit == 0 {
 		limit = domain.DefaultMsgPollLimit
 	}
-	scopedView := input.Filters != nil || receiptsFor != "" || input.Since != nil
+	moves := !input.Peek && !input.Scoped()
 
 	// Every poll is a contact, a peek included: the row is what makes the nudge
 	// (a peek) and the poll it asks for agree.
@@ -1090,22 +1076,10 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		if err != nil {
 			return err
 		}
-		cursorSM, err := loadCursorSM(ctx, conn, agent)
+		since, err := loadReadSeq(ctx, conn, agent)
 		if err != nil {
 			return err
 		}
-		cursorDirty := false
-
-		// Optional inline commit of a previously delivered batch before scanning.
-		if input.CommitSeq != nil {
-			res, commitErr := cursorSM.Commit(*input.CommitSeq, &logSM)
-			if commitErr != nil {
-				return commitErr
-			}
-			cursorDirty = cursorDirty || res.Changed
-		}
-
-		since := cursorSM.EffectiveSince()
 		if input.Since != nil {
 			since = *input.Since
 		}
@@ -1297,59 +1271,9 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 			}
 		}
 
-		// Drive CursorSM transitions according to poll mode.
-		// Scoped views (ad-hoc filters, --receipts-for, or explicit --since)
-		// must NEVER advance CursorSM, so unrelated unread messages are never
-		// silently skipped.
-		if !input.Peek && !scopedView {
-			switch {
-			case input.AutoCommit:
-				var (
-					res   domain.CursorTransitionResult
-					trErr error
-				)
-				if cursorSM.State() == domain.CursorStatePending && scanEndSeq < cursorSM.DeliveredSeq() {
-					// Preserve undelivered remainder of an earlier larger Pending batch.
-					res, trErr = cursorSM.Commit(scanEndSeq, &logSM)
-				} else {
-					res, trErr = cursorSM.DeliverAndCommit(scanEndSeq, &logSM)
-				}
-				if trErr != nil {
-					return trErr
-				}
-				cursorDirty = cursorDirty || res.Changed
-
-			case len(inbox) > 0 || len(receipts) > 0:
-				res, trErr := cursorSM.Deliver(scanEndSeq, &logSM)
-				if trErr != nil {
-					return trErr
-				}
-				cursorDirty = cursorDirty || res.Changed
-
-			case gap:
-				// Preserve retention gap visibility until explicitly committed.
-				res, trErr := cursorSM.Deliver(scanEndSeq, &logSM)
-				if trErr != nil {
-					return trErr
-				}
-				cursorDirty = cursorDirty || res.Changed
-
-			case cursorSM.State() != domain.CursorStatePending:
-				// Clean empty auto poll with no gap: advance clean cursor past unrelated
-				// events so subsequent empty polls stay clean and ultra-compact.
-				if scanEndSeq > 0 || cursorSM.State() == domain.CursorStateClean {
-					res, trErr := cursorSM.DeliverAndCommit(scanEndSeq, &logSM)
-					if trErr != nil {
-						return trErr
-					}
-					cursorDirty = cursorDirty || res.Changed
-				}
-			}
-		}
-
-		if cursorDirty {
-			if saveErr := saveCursorSM(ctx, conn, &cursorSM, nowStr); saveErr != nil {
-				return saveErr
+		if moves && scanEndSeq > since {
+			if err := advanceReadSeq(ctx, conn, agent, scanEndSeq, nowStr); err != nil {
+				return err
 			}
 		}
 
@@ -1358,11 +1282,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 			Inbox:    inbox,
 			Receipts: receipts,
 		}
-		compactEmpty := len(inbox) == 0 && len(receipts) == 0 && !gap && !hasMore && cursorSM.State() != domain.CursorStatePending
-		if !compactEmpty {
-			res.CommittedSeq = cursorSM.CommittedSeq()
-			res.DeliveredSeq = cursorSM.DeliveredSeq()
-			res.CursorState = cursorSM.State()
+		if len(inbox) > 0 || len(receipts) > 0 || gap || hasMore {
 			res.NextSeq = logSM.NextSeq()
 			res.Gap = gap
 			res.FloorSeq = win.FloorSeq
@@ -1372,7 +1292,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		return nil
 	}
 
-	if (input.Peek || scopedView) && input.CommitSeq == nil {
+	if !moves {
 		if err := db.withBoardRead(ctx, run); err != nil {
 			return domain.PollResult{}, err
 		}
@@ -1380,52 +1300,6 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 	}
 	if err := db.withBoardImmediate(ctx, run); err != nil {
 		return domain.PollResult{}, err
-	}
-	return result, nil
-}
-
-// CommitCursor advances or resets an agent's CursorSM inside an IMMEDIATE txn.
-func (db *DB) CommitCursor(ctx context.Context, input domain.CommitCursorInput) (domain.CommitCursorResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.CommitCursorResult{}, err
-	}
-	agent := strings.TrimSpace(input.Agent)
-
-	var result domain.CommitCursorResult
-	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
-		nowStr := formatBoardTime(db.boardNowUTC())
-		logSM, _, err := loadBoardLogSM(ctx, conn)
-		if err != nil {
-			return err
-		}
-		cursorSM, err := loadCursorSM(ctx, conn, agent)
-		if err != nil {
-			return err
-		}
-		var tr domain.CursorTransitionResult
-		if input.Reset {
-			tr, err = cursorSM.Reset(input.Seq, &logSM)
-		} else {
-			tr, err = cursorSM.Commit(input.Seq, &logSM)
-		}
-		if err != nil {
-			return err
-		}
-		if tr.Changed {
-			if saveErr := saveCursorSM(ctx, conn, &cursorSM, nowStr); saveErr != nil {
-				return saveErr
-			}
-		}
-		result = domain.CommitCursorResult{
-			Agent:        cursorSM.Agent(),
-			State:        cursorSM.State(),
-			CommittedSeq: cursorSM.CommittedSeq(),
-			DeliveredSeq: cursorSM.DeliveredSeq(),
-		}
-		return nil
-	})
-	if err != nil {
-		return domain.CommitCursorResult{}, err
 	}
 	return result, nil
 }

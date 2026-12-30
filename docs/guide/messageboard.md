@@ -51,11 +51,10 @@ Never post a prose reply just to say "got it". Use receipts instead:
 - **Reason rules:** `nack` requires `--reason` (`E_MSG_REASON_REQUIRED`); `seen` forbids `--reason`; `ack` and `done` accept an optional `--reason` (`<= 512` bytes).
 - **Guards:** Senders cannot receipt their own messages (`E_MSG_SELF_RECEIPT`), and direct messages (`--to <agent>`) can only be receipted by the named recipient (`E_MSG_NOT_RECIPIENT`). Batch IDs are atomic (`aira msg ack MSG-1 MSG-2 MSG-3`).
 
-### Crash-Safe Cursors & Honest Retention Gaps
-Each agent owns a two-phase cursor (`uninitialized` / `clean(c)` / `pending(c, d)`):
-- Plain `aira msg poll` delivers events after `committed_seq` and marks the cursor `pending` without advancing `committed_seq`. If your session crashes before processing the inbox, the next poll redelivers cleanly with zero dropped messages.
-- Advance your cursor explicitly with `aira msg commit <seq>`, atomically on the next poll with `aira msg poll --commit <prev_seq>`, or in one shot with `--auto-commit`. Use `--peek` to inspect without touching cursor state.
-- **Honesty:** Requesting `--since` ahead of the board head fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). If retention compaction advanced past your cursor, `poll` reports `gap: true, floor_seq: <N>` rather than pretending continuity. Rewind only explicitly with `aira msg commit <seq> --reset-cursor`.
+### Reading Clears, and Honest Retention Gaps
+- `aira msg poll` returns what is unread and marks it read. Running it again returns nothing.
+- `--peek` looks without marking anything read. `--since <seq>`, `--receipts-for` and the filter flags show a view of your choosing and mark nothing read either; `aira msg wait` never does. To read something again: `aira msg poll --since <seq>`, `aira msg ls`, or `aira msg show MSG-17`.
+- **Honesty:** Requesting `--since` ahead of the board head fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). If retention compaction removed messages you had not read, the next `poll` reports `gap: true, floor_seq: <N>` once, rather than pretending continuity.
 
 ### Subscriptions
 You need one only to change the [default](#who-gets-a-message):
@@ -112,7 +111,7 @@ aira msg post "Schema migration landed on main; ready for UI wiring" \
   --as backend --to frontend --ticket FOO-42 --kind handoff --ref PR-99 --ttl 24h
 
 # Wait zero-token for receipts on MSG-17 (exits 0 on arrival, 3 U_MSG_WAIT_TIMEOUT on quiet timeout)
-aira msg wait --as backend --receipts-for MSG-17 --timeout 15m --auto-commit
+aira msg wait --as backend --receipts-for MSG-17 --timeout 15m
 ```
 
 ### Zero-token background inbox waiter
@@ -120,14 +119,14 @@ aira msg wait --as backend --receipts-for MSG-17 --timeout 15m --auto-commit
 `aira msg wait` blocks inside `aira-daemon` on an in-process broadcast channel (captured before scanning SQLite, so wakeups are never lost), wakes in `< 1 ms` on matching events, and automatically reconnects across daemon restarts:
 
 ```sh
-aira msg wait --as frontend --timeout 10m --auto-commit
+aira msg wait --as frontend --timeout 10m
 ```
 
 ### Poll, inspect, and receipt
 
 ```sh
 # Poll (for cron/scripts, --quiet-empty prints 0 bytes when idle)
-aira msg poll --as frontend --auto-commit --quiet-empty
+aira msg poll --as frontend --quiet-empty
 
 # Inspect thread history or one message with full body and all receipts
 aira msg ls --ticket FOO-42 --state open
@@ -153,9 +152,9 @@ In an `aira init` project, `aira show <ticket>` automatically attaches a compact
 ## MCP Tool (`aira_msg`)
 
 MCP exposes one folded, projectless tool named `aira_msg`:
-- **`operation`:** `post`, `ack`, `nack`, `done`, `seen`, `poll`, `subscribe`, `unsubscribe`, `agents`, `ls`, `show`, `close`, `redact`, `commit`.
+- **`operation`:** `post`, `ack`, `nack`, `done`, `seen`, `poll`, `subscribe`, `unsubscribe`, `agents`, `ls`, `show`, `close`, `redact`.
 - **`poll` with bounded wait:** accepts `wait_ms` (`0..25000`). For waits longer than 25 seconds, run CLI `aira msg wait` as a background shell task.
-- Read-only calls (`ls`, `show`, and read-only `poll` calls with `peek: true` or explicit `since`/`receipts_for`/filters and no `commit_seq`/`auto_commit`) execute concurrently inside the MCP server.
+- Read-only calls (`ls`, `show`, and read-only `poll` calls with `peek: true` or explicit `since`/`receipts_for`/filters) execute concurrently inside the MCP server.
 
 ---
 

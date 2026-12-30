@@ -78,8 +78,6 @@ func (s *Server) handleBoardRequest(ctx context.Context, verb string, args map[s
 		return s.handleBoardPoll(ctx, bs, args)
 	case "msg-wait":
 		return s.handleBoardWait(ctx, bs, args)
-	case "msg-commit":
-		return s.handleBoardCommit(ctx, bs, args)
 	case "msg-subscribe":
 		return s.handleBoardSubscribe(ctx, bs, args)
 	case "msg-unsubscribe":
@@ -243,25 +241,12 @@ func (s *Server) handleBoardWait(ctx context.Context, bs domain.BoardStore, args
 	if err := req.PollInput.Validate(); err != nil {
 		return boardStoreErrorResponse(err)
 	}
+	// A wait runs in the background, where no model may ever see its output: it
+	// leaves the unread messages unread.
+	if !req.Scoped() {
+		req.Peek = true
+	}
 	return s.runBoardWait(ctx, bs, req.PollInput, time.Duration(timeoutMS)*time.Millisecond, WaitTimeoutError)
-}
-
-func (s *Server) handleBoardCommit(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
-	var input domain.CommitCursorInput
-	if err := decodeBoardArgs(args, &input); err != nil {
-		return boardStoreErrorResponse(err)
-	}
-	if err := input.Validate(); err != nil {
-		return boardStoreErrorResponse(err)
-	}
-	res, err := bs.CommitCursor(ctx, input)
-	if err != nil {
-		return boardStoreErrorResponse(err)
-	}
-	if input.Reset {
-		s.boardNotifier.Notify()
-	}
-	return core.Response{OK: true, Code: "OK", Data: res}
 }
 
 func (s *Server) handleBoardSubscribe(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {

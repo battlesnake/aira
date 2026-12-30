@@ -166,7 +166,7 @@ func TestBoardE2E_CrossProjectHandoffAndReceipts(t *testing.T) {
 	if exit != 0 || !ackResp.OK {
 		t.Fatalf("ack exit=%d resp=%+v", exit, ackResp)
 	}
-	pollA1, exit := runMsgCLIJSON(t, "poll", "--as", "agent-a", "--auto-commit")
+	pollA1, exit := runMsgCLIJSON(t, "poll", "--as", "agent-a")
 	if exit != 0 || !pollA1.OK {
 		t.Fatalf("pollA1 exit=%d resp=%+v", exit, pollA1)
 	}
@@ -183,7 +183,7 @@ func TestBoardE2E_CrossProjectHandoffAndReceipts(t *testing.T) {
 	if exit != 0 || !doneResp.OK {
 		t.Fatalf("done exit=%d resp=%+v", exit, doneResp)
 	}
-	pollA2, exit := runMsgCLIJSON(t, "poll", "--as", "agent-a", "--auto-commit")
+	pollA2, exit := runMsgCLIJSON(t, "poll", "--as", "agent-a")
 	if exit != 0 || !pollA2.OK {
 		t.Fatalf("pollA2 exit=%d resp=%+v", exit, pollA2)
 	}
@@ -216,7 +216,7 @@ func TestBoardE2E_BroadcastAndMidFlightNack(t *testing.T) {
 
 	// Both B and C see the broadcast via their saved SubscriptionSM.
 	for _, agent := range []string{"agent-b", "agent-c"} {
-		pr, exit := runMsgCLIJSON(t, "poll", "--as", agent, "--auto-commit")
+		pr, exit := runMsgCLIJSON(t, "poll", "--as", agent)
 		if exit != 0 || !pr.OK {
 			t.Fatalf("poll %s exit=%d resp=%+v", agent, exit, pr)
 		}
@@ -244,7 +244,7 @@ func TestBoardE2E_BroadcastAndMidFlightNack(t *testing.T) {
 	}
 
 	// Sender A sees both B's ack and C's nack in receipts[] (never inbox[]).
-	pollA, exit := runMsgCLIJSON(t, "poll", "--as", "agent-a", "--auto-commit")
+	pollA, exit := runMsgCLIJSON(t, "poll", "--as", "agent-a")
 	if exit != 0 || !pollA.OK {
 		t.Fatalf("pollA exit=%d resp=%+v", exit, pollA)
 	}
@@ -264,69 +264,24 @@ func TestBoardE2E_BroadcastAndMidFlightNack(t *testing.T) {
 	}
 }
 
-// Scenario 3: Crash-before-commit recovery (`Pending` redelivery -> idempotent
-// `ack` -> `commit` -> `Clean`).
-func TestBoardE2E_CrashBeforeCommitRecovery(t *testing.T) {
+// Scenario 3: a client that dies after the daemon answered its poll loses its
+// place, not its messages: they stay readable, and the sender sees no ack.
+func TestBoardE2E_CrashAfterPollLeavesMessagesReadable(t *testing.T) {
 	setupRealBoardDaemon(t)
+	postTo(t, "agent-a", "agent-b", "job one")
+	postTo(t, "agent-a", "agent-b", "job two")
 
-	p1, exit := runMsgCLIJSON(t, "post", "job one", "--as", "agent-a", "--to", "agent-b")
-	if exit != 0 || !p1.OK {
-		t.Fatalf("post 1 exit=%d resp=%+v", exit, p1)
+	if got := pollAs(t, "agent-b"); got != "MSG-1,MSG-2" { // the answer is lost with the client
+		t.Fatalf("poll = %q", got)
 	}
-	id1 := decodeRespData[domain.PostResult](t, p1).Message.ID
-
-	p2, exit := runMsgCLIJSON(t, "post", "job two", "--as", "agent-a", "--to", "agent-b")
-	if exit != 0 || !p2.OK {
-		t.Fatalf("post 2 exit=%d resp=%+v", exit, p2)
+	if got := pollAs(t, "agent-b"); got != "" {
+		t.Fatalf("the next poll repeats %q", got)
 	}
-	id2 := decodeRespData[domain.PostResult](t, p2).Message.ID
-
-	// First poll delivers batch -> CursorSM enters Pending(0, cursor).
-	poll1Resp, exit := runMsgCLIJSON(t, "poll", "--as", "agent-b")
-	if exit != 0 || !poll1Resp.OK {
-		t.Fatalf("poll1 exit=%d resp=%+v", exit, poll1Resp)
-	}
-	poll1 := decodeRespData[domain.PollResult](t, poll1Resp)
-	if poll1.CursorState != domain.CursorStatePending || len(poll1.Inbox) != 2 {
-		t.Fatalf("poll1 = %+v, want pending with 2 messages", poll1)
+	if got := pollAs(t, "agent-b", "--since", "0"); got != "MSG-1,MSG-2" {
+		t.Fatalf("poll --since 0 = %q", got)
 	}
 
-	// Agent B acks MSG-1 then crashes before committing cursor.
-	if resp, exit := runMsgCLIJSON(t, "ack", id1, "--as", "agent-b", "--reason", "started"); exit != 0 || !resp.OK {
-		t.Fatalf("first ack exit=%d resp=%+v", exit, resp)
-	}
-
-	// Restart: second poll redelivers from committed_seq=0 (zero dropped messages).
-	poll2Resp, exit := runMsgCLIJSON(t, "poll", "--as", "agent-b")
-	if exit != 0 || !poll2Resp.OK {
-		t.Fatalf("poll2 exit=%d resp=%+v", exit, poll2Resp)
-	}
-	poll2 := decodeRespData[domain.PollResult](t, poll2Resp)
-	if len(poll2.Inbox) != 2 || poll2.Inbox[0].ID != id1 || poll2.Inbox[1].ID != id2 {
-		t.Fatalf("redelivered inbox = %+v, want [%s, %s]", poll2.Inbox, id1, id2)
-	}
-
-	// Re-acking MSG-1 with same reason is an idempotent no-op.
-	reAckResp, exit := runMsgCLIJSON(t, "ack", id1, "--as", "agent-b", "--reason", "started")
-	if exit != 0 || !reAckResp.OK {
-		t.Fatalf("idempotent re-ack exit=%d resp=%+v", exit, reAckResp)
-	}
-	reAck := decodeRespData[domain.ReceiptResult](t, reAckResp)
-	if !reAck.Idempotent {
-		t.Fatalf("expected idempotent=true on retry ack, got %+v", reAck)
-	}
-
-	// Commit advances CursorSM to Clean.
-	commitResp, exit := runMsgCLIJSON(t, "commit", int64Str(poll2.Cursor), "--as", "agent-b")
-	if exit != 0 || !commitResp.OK {
-		t.Fatalf("commit exit=%d resp=%+v", exit, commitResp)
-	}
-	committed := decodeRespData[domain.CommitCursorResult](t, commitResp)
-	if committed.State != domain.CursorStateClean || committed.CommittedSeq != poll2.Cursor {
-		t.Fatalf("commit result = %+v, want clean at %d", committed, poll2.Cursor)
-	}
-
-	// Quiet empty poll after commit prints 0 bytes.
+	// Quiet empty poll prints 0 bytes.
 	var qOut, qErr bytes.Buffer
 	if exit := runWithInput([]string{"msg", "poll", "--as", "agent-b", "--quiet-empty"}, &qOut, &qErr, strings.NewReader("")); exit != 0 {
 		t.Fatalf("quiet-empty poll exit=%d stderr=%q", exit, qErr.String())
@@ -457,11 +412,11 @@ func TestBoardE2E_RetentionGapHonesty(t *testing.T) {
 	t.Setenv("AIRA_BOARD_RETENTION_DAYS", "0")
 	setupRealBoardDaemon(t)
 
-	// Post initial message and commit B's cursor at seq 1.
+	// Post initial message and let B read it (seq 1).
 	if resp, exit := runMsgCLIJSON(t, "post", "msg 1", "--as", "agent-a", "--to", "agent-b"); exit != 0 || !resp.OK {
 		t.Fatalf("post 1 exit=%d resp=%+v", exit, resp)
 	}
-	poll1Resp, exit := runMsgCLIJSON(t, "poll", "--as", "agent-b", "--auto-commit")
+	poll1Resp, exit := runMsgCLIJSON(t, "poll", "--as", "agent-b")
 	if exit != 0 || !poll1Resp.OK {
 		t.Fatalf("poll1 exit=%d resp=%+v", exit, poll1Resp)
 	}
@@ -576,7 +531,7 @@ func TestBoardE2E_ShowTicketBadgeAndMessagesFlag(t *testing.T) {
 
 // Scenario 7: `aira msg hook-check` end-to-end against real daemon (Claude,
 // Agy, Codex, OpenCode output formats, Layer-1 & Layer-2 non-looping watermark,
-// zero CursorSM mutation, and daemon-down fail-open exit 0).
+// no message marked read, and daemon-down fail-open exit 0).
 func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 	setupRealBoardDaemon(t)
 
@@ -670,7 +625,7 @@ func TestBoardE2E_HookCheckAgainstRealDaemon(t *testing.T) {
 		}
 	})
 
-	// hook-check must NEVER mutate CursorSM: normal poll still delivers MSG-1.
+	// hook-check must never mark anything read: normal poll still delivers MSG-1.
 	pollResp, exit := runMsgCLIJSON(t, "poll", "--as", "agent-h")
 	if exit != 0 || !pollResp.OK || pollResp.Notice != core.PeerTextNotice {
 		t.Fatalf("poll after hook-check exit=%d resp=%+v", exit, pollResp)
@@ -749,9 +704,8 @@ func TestBoardE2E_MCPAiraMsgRoundTrip(t *testing.T) {
 	msgID := decodeRespData[domain.PostResult](t, postEnv).Message.ID
 
 	pollBEnv := callMCP(3, map[string]any{
-		"operation":   "poll",
-		"agent":       "mcp-b",
-		"auto_commit": true,
+		"operation": "poll",
+		"agent":     "mcp-b",
 	})
 	if !pollBEnv.OK || pollBEnv.Notice != core.PeerTextNotice {
 		t.Fatalf("MCP pollB failed or lacks the notice: %+v", pollBEnv)
@@ -772,9 +726,8 @@ func TestBoardE2E_MCPAiraMsgRoundTrip(t *testing.T) {
 	}
 
 	pollAEnv := callMCP(5, map[string]any{
-		"operation":   "poll",
-		"agent":       "mcp-a",
-		"auto_commit": true,
+		"operation": "poll",
+		"agent":     "mcp-a",
 	})
 	if !pollAEnv.OK {
 		t.Fatalf("MCP pollA failed: %+v", pollAEnv)
