@@ -1,0 +1,36 @@
+slice limit GB n=120039 p10=50 p50=50 p80=50 p90=50 p95=50 p99=50 p100=50
+samples 8515 {'n': 8515, 'queued': 8108, 'full': 6761, 'full&q': 6671, 'full&q&room1': 2084, 'full&q&room4': 1377, 'full&q&room8': 726, 'q_noncpu': 1437, 'qsum': 472167, 'anonroom': 6671}
+share of queued minutes with slots full 0.823  of those with >=1G/4G/8G unbooked: [0.312, 0.206, 0.109]
+slots over the ceiling [(0, 8474), (1, 26), (2, 5), (3, 1), (4, 1), (5, 2), (6, 2), (7, 1)]
+00 n=359 queued=1.00 full&queued=0.58 ..and>=4G=0.07 meanqueue=84
+01 n=315 queued=1.00 full&queued=0.84 ..and>=4G=0.21 meanqueue=65
+02 n=320 queued=1.00 full&queued=0.90 ..and>=4G=0.20 meanqueue=64
+03 n=360 queued=1.00 full&queued=0.92 ..and>=4G=0.18 meanqueue=63
+04 n=359 queued=0.99 full&queued=0.81 ..and>=4G=0.21 meanqueue=49
+05 n=359 queued=0.96 full&queued=0.75 ..and>=4G=0.11 meanqueue=45
+06 n=359 queued=0.93 full&queued=0.81 ..and>=4G=0.22 meanqueue=36
+07 n=360 queued=0.81 full&queued=0.72 ..and>=4G=0.22 meanqueue=32
+08 n=360 queued=0.77 full&queued=0.70 ..and>=4G=0.17 meanqueue=32
+09 n=360 queued=0.82 full&queued=0.58 ..and>=4G=0.09 meanqueue=27
+10 n=359 queued=0.93 full&queued=0.80 ..and>=4G=0.14 meanqueue=30
+11 n=349 queued=0.95 full&queued=0.75 ..and>=4G=0.06 meanqueue=41
+12 n=352 queued=0.99 full&queued=0.77 ..and>=4G=0.18 meanqueue=33
+13 n=360 queued=0.95 full&queued=0.79 ..and>=4G=0.11 meanqueue=42
+14 n=360 queued=0.99 full&queued=0.81 ..and>=4G=0.20 meanqueue=61
+15 n=360 queued=0.99 full&queued=0.91 ..and>=4G=0.11 meanqueue=61
+16 n=360 queued=0.94 full&queued=0.79 ..and>=4G=0.24 meanqueue=77
+17 n=360 queued=0.88 full&queued=0.72 ..and>=4G=0.28 meanqueue=89
+18 n=356 queued=1.00 full&queued=0.88 ..and>=4G=0.27 meanqueue=90
+19 n=359 queued=1.00 full&queued=0.79 ..and>=4G=0.12 meanqueue=84
+20 n=360 queued=1.00 full&queued=0.85 ..and>=4G=0.13 meanqueue=63
+21 n=360 queued=1.00 full&queued=0.91 ..and>=4G=0.19 meanqueue=54
+22 n=358 queued=1.00 full&queued=0.75 ..and>=4G=0.11 meanqueue=50
+23 n=351 queued=0.97 full&queued=0.69 ..and>=4G=0.06 meanqueue=59
+head observations by reason, non-worker [('cpu', 23367), ('ram,cpu', 4486), ('ram', 4443), ('ram,ceiling-cut', 1409), ('ram,ceiling-cut,cpu', 1196), ('restart-freeze', 28), ('exclusive', 27), ('ram,ceiling-cut,vram', 1)]
+12-25 full&queued 0.55 mean queue 14 n=1261
+12-26 full&queued 0.91 mean queue 32 n=1438
+12-27 full&queued 0.63 mean queue 38 n=1427
+12-28 full&queued 0.85 mean queue 80 n=1438
+12-29 full&queued 0.93 mean queue 67 n=1437
+12-30 full&queued 0.83 mean queue 93 n=1439
+12-31 full&queued 0.16 mean queue 125 n=75

@@ -1,0 +1,50 @@
+base rate wall [(10, 0.3795), (30, 0.5711), (60, 0.6945), (120, 0.7699)]
+wall T = 10
+  exact: >=3 runs, all under         covered=  5923 (11.2%) stay=99.02% miss: n=58 p50=17.61 p90=101.4 p99=246 p100=246 | over-T seconds=1445
+  exact: >=1 run, p80 under          covered=  8881 (16.8%) stay=92.95% miss: n=626 p50=33.37 p90=670.1 p99=4579 p100=1.378e+04 | over-T seconds=180815
+  key: >=3 runs, all under           covered=  7228 (13.7%) stay=96.97% miss: n=219 p50=194.6 p90=1152 p99=3983 p100=4597 | over-T seconds=107947
+  key: >=1 run, p80 under            covered= 10906 (20.6%) stay=92.44% miss: n=825 p50=29.21 p90=699.5 p99=3429 p100=6413 | over-T seconds=188382
+  daemon rule: exact else key, p80   covered= 12238 (23.2%) stay=90.82% miss: n=1123 p50=32.57 p90=705.6 p99=4380 p100=1.378e+04 | over-T seconds=316395
+wall T = 30
+  exact: >=3 runs, all under         covered=  8371 (15.8%) stay=98.58% miss: n=119 p50=41.99 p90=202.2 p99=560.9 p100=749.8 | over-T seconds=6808
+  exact: >=1 run, p80 under          covered= 13876 (26.3%) stay=92.58% miss: n=1030 p50=60.47 p90=893 p99=8257 p100=2.11e+04 | over-T seconds=446535
+  key: >=3 runs, all under           covered= 11363 (21.5%) stay=97.11% miss: n=328 p50=126.9 p90=1120 p99=3983 p100=4597 | over-T seconds=144022
+  key: >=1 run, p80 under            covered= 18714 (35.4%) stay=92.54% miss: n=1396 p50=67.83 p90=734.8 p99=3849 p100=1.634e+04 | over-T seconds=386351
+  daemon rule: exact else key, p80   covered= 20333 (38.5%) stay=91.74% miss: n=1680 p50=74.18 p90=806.1 p99=4465 p100=1.634e+04 | over-T seconds=542343
+wall T = 60
+  exact: >=3 runs, all under         covered= 12389 (23.5%) stay=98.73% miss: n=157 p50=87.48 p90=349.9 p99=9957 p100=1.236e+04 | over-T seconds=45564
+  exact: >=1 run, p80 under          covered= 19173 (36.3%) stay=94.32% miss: n=1089 p50=117.7 p90=1578 p99=1.12e+04 p100=2.11e+04 | over-T seconds=752325
+  key: >=3 runs, all under           covered= 16475 (31.2%) stay=97.70% miss: n=379 p50=179.8 p90=1133 p99=4382 p100=1.236e+04 | over-T seconds=181029
+  key: >=1 run, p80 under            covered= 25350 (48.0%) stay=93.85% miss: n=1558 p50=134.1 p90=1003 p99=6611 p100=1.634e+04 | over-T seconds=678084
+  daemon rule: exact else key, p80   covered= 27008 (51.1%) stay=93.36% miss: n=1792 p50=137.4 p90=1087 p99=7279 p100=1.634e+04 | over-T seconds=843953
+wall T = 120
+  exact: >=3 runs, all under         covered= 15575 (29.5%) stay=99.05% miss: n=148 p50=188.8 p90=819.9 p99=1.02e+04 p100=1.236e+04 | over-T seconds=78135
+  exact: >=1 run, p80 under          covered= 22374 (42.4%) stay=95.90% miss: n=917 p50=302.2 p90=3985 p99=1.332e+04 p100=3.12e+04 | over-T seconds=1160510
+  key: >=3 runs, all under           covered= 20601 (39.0%) stay=98.26% miss: n=358 p50=477.9 p90=1293 p99=8969 p100=1.634e+04 | over-T seconds=239025
+  key: >=1 run, p80 under            covered= 30639 (58.0%) stay=94.86% miss: n=1576 p50=281.8 p90=1955 p99=9071 p100=1.634e+04 | over-T seconds=1173208
+  daemon rule: exact else key, p80   covered= 32249 (61.0%) stay=94.64% miss: n=1729 p50=286.2 p90=1992 p99=9271 p100=3.12e+04 | over-T seconds=1365080
+base rate cpu [(10, 0.6061), (30, 0.7982), (60, 0.8703), (120, 0.9063)]
+cpu T = 10
+  exact: >=3 runs, all under         covered=  9118 (17.3%) stay=99.18% miss: n=75 p50=14.82 p90=61.78 p99=293.6 p100=293.6 | over-T seconds=1419
+  exact: >=1 run, p80 under          covered= 14224 (26.9%) stay=95.71% miss: n=610 p50=20.53 p90=120.2 p99=508.3 p100=1194 | over-T seconds=27329
+  key: >=3 runs, all under           covered= 12081 (22.9%) stay=98.35% miss: n=199 p50=17.98 p90=103.5 p99=1155 p100=1309 | over-T seconds=10552
+  key: >=1 run, p80 under            covered= 21913 (41.5%) stay=93.02% miss: n=1529 p50=17.82 p90=107.6 p99=771.9 p100=2010 | over-T seconds=74619
+  daemon rule: exact else key, p80   covered= 23559 (44.6%) stay=93.36% miss: n=1565 p50=18.02 p90=115.6 p99=920.4 p100=2010 | over-T seconds=77681
+cpu T = 30
+  exact: >=3 runs, all under         covered= 15053 (28.5%) stay=99.52% miss: n=72 p50=57.42 p90=215 p99=651 p100=651 | over-T seconds=4335
+  exact: >=1 run, p80 under          covered= 21016 (39.8%) stay=97.56% miss: n=513 p50=56.79 p90=237.3 p99=4352 p100=5790 | over-T seconds=89630
+  key: >=3 runs, all under           covered= 22925 (43.4%) stay=99.04% miss: n=219 p50=52.69 p90=265.9 p99=1155 p100=1434 | over-T seconds=21240
+  key: >=1 run, p80 under            covered= 33480 (63.4%) stay=96.28% miss: n=1246 p50=62.38 p90=256.7 p99=2276 p100=5790 | over-T seconds=176239
+  daemon rule: exact else key, p80   covered= 34409 (65.1%) stay=96.42% miss: n=1233 p50=63.41 p90=270.7 p99=2276 p100=5790 | over-T seconds=180398
+cpu T = 60
+  exact: >=3 runs, all under         covered= 17576 (33.3%) stay=99.64% miss: n=64 p50=96.85 p90=404.5 p99=6375 p100=6375 | over-T seconds=21829
+  exact: >=1 run, p80 under          covered= 23995 (45.4%) stay=98.13% miss: n=448 p50=101 p90=2914 p99=5255 p100=6375 | over-T seconds=271299
+  key: >=3 runs, all under           covered= 27532 (52.1%) stay=99.19% miss: n=222 p50=108.3 p90=478.3 p99=4352 p100=6375 | over-T seconds=46107
+  key: >=1 run, p80 under            covered= 38931 (73.7%) stay=96.86% miss: n=1223 p50=109.3 p90=754.5 p99=4680 p100=6375 | over-T seconds=393253
+  daemon rule: exact else key, p80   covered= 39633 (75.0%) stay=97.03% miss: n=1178 p50=108.8 p90=722.2 p99=4714 p100=6375 | over-T seconds=385584
+cpu T = 120
+  exact: >=3 runs, all under         covered= 18837 (35.7%) stay=99.78% miss: n=42 p50=382.8 p90=4352 p99=6375 p100=6375 | over-T seconds=54569
+  exact: >=1 run, p80 under          covered= 24994 (47.3%) stay=99.05% miss: n=237 p50=288.6 p90=4261 p99=5913 p100=6375 | over-T seconds=292622
+  key: >=3 runs, all under           covered= 31310 (59.3%) stay=99.38% miss: n=194 p50=240 p90=1066 p99=5505 p100=6375 | over-T seconds=86123
+  key: >=1 run, p80 under            covered= 42553 (80.5%) stay=97.93% miss: n=880 p50=234.2 p90=1462 p99=5083 p100=6375 | over-T seconds=449688
+  daemon rule: exact else key, p80   covered= 42894 (81.2%) stay=98.15% miss: n=793 p50=232.2 p90=1678 p99=5232 p100=6375 | over-T seconds=418934
