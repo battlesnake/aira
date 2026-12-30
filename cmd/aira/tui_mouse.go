@@ -23,9 +23,12 @@ type mouseState struct {
 // session, not its row: the list is refreshed every second.
 type tierDrag struct {
 	Owner, Label string
-	Line         int    // the screen line of the press
-	Moving       bool   // the pointer has left that line
-	Over         string // the band under the pointer, "" outside them
+	Line         int  // the screen line of the press
+	Moving       bool // the pointer has left that line
+	// Over is the band under the pointer at its last motion, "" outside them. The
+	// screen names it and a release sets it, though a refresh has since shifted the
+	// rows. A release elsewhere is a motion first.
+	Over string
 }
 
 // mouseTarget is what is under the pointer; the zero value is nothing.
@@ -75,10 +78,10 @@ func onTUIMouse(state tuiState, target mouseTarget, action tview.MouseAction) (n
 		state.Mouse.Drag = tierDrag{}
 		switch {
 		case !drag.Moving:
-		case target.Band == "":
+		case drag.Over == "":
 			state.Top.Notice = drag.Label + " was not moved"
 		default:
-			state, commands = moveSession(state, drag.Owner, target.Band)
+			state, commands = moveSession(state, drag.Owner, drag.Over)
 		}
 	case tview.MouseLeftClick, tview.MouseLeftDoubleClick:
 		again := action == tview.MouseLeftDoubleClick && target.RowID != "" && target.RowID == state.Mouse.Clicked

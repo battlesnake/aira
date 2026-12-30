@@ -140,6 +140,39 @@ func TestListingCarriesTheAdmissionTimeEstimate(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-434 I-A1 — a job with no known repository has no estimate and
+// says so: every directory outside a repository, and every one git did not answer
+// for, shares one history key, so six runs of this command line there may be runs
+// of unrelated projects. The same runs in a real repository do give one.
+// Mutations: the check dropped; only "none", or only "", refused.
+func TestNoEstimateWithoutAKnownRepository(t *testing.T) {
+	now := time.Unix(434700, 0)
+	server, _ := estimateServer(t, &now)
+	for _, tc := range []struct{ repo, unknown string }{
+		{runner.RepoIdentityNone, runner.RunEstimateNoRepo}, {"", runner.RunEstimateNoRepo}, {"aaaaaaaaaaaaaaaa", ""},
+	} {
+		for i := range 6 {
+			peak, wall := int64(100<<20), int64(60000)
+			if err := server.db.RecordConfinePeak(context.Background(), store.ResourcePeakObservation{
+				Kind: store.ResourcePeakKindConfine, Signature: "elsewhere", CommandKey: "fam", Peak: &peak, WallMS: &wall,
+				Repo: tc.repo, At: time.Unix(int64(2000+i), 0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		request := estimateRequest("elsewhere", 9301, "elsewhere", "fam")
+		request.repo = tc.repo
+		server.populateAdmitPeakStats(&request)
+		if request.stats.WallSampleCount != 6 {
+			t.Fatalf("repo %q: admission read %d runs, want its own history unchanged", tc.repo, request.stats.WallSampleCount)
+		}
+		estimate, unknown := estimateRunFor(request)
+		if unknown != tc.unknown || (estimate == nil) != (tc.unknown != "") {
+			t.Errorf("repo %q: estimate %+v unknown %q, want unknown %q", tc.repo, estimate, unknown, tc.unknown)
+		}
+	}
+}
+
 // verifies: AIRA-434 — a lease re-declared after a daemon restart has neither an
 // estimate nor a start time, and says why. Mutation: grantedAt, which is the
 // re-declare time, published as the start.

@@ -20,6 +20,7 @@ const (
 
 	// Why there is no estimate (ConfineRecord.RunEstimateUnknown).
 	RunEstimateNoKey      = "no-key"
+	RunEstimateNoRepo     = "no-repository" // outside one, or git did not answer
 	RunEstimateTooFewRuns = "too-few-runs"
 	RunEstimateNotRead    = "not-read"
 	RunEstimateRedeclared = "redeclared"

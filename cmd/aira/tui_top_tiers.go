@@ -219,8 +219,8 @@ func repoLabels(sessions []tierSession) map[string]string {
 		for repo := range repos {
 			short := repo[:min(len(repo), 8)]
 			switch {
-			case repo == runner.RepoIdentityNone:
-				labels[repo] = "(no repository)"
+			case repo == runner.RepoIdentityNone: // also stored when git did not answer
+				labels[repo] = "(none known)"
 			case name == "":
 				labels[repo] = "repo " + short
 			case len(repos) > 1:

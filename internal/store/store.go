@@ -1660,6 +1660,10 @@ func confineSchemaDDL() []string {
             ON confine_runs(repo, command_key, ended_at_ms DESC)`,
 		`CREATE INDEX IF NOT EXISTS confine_runs_owner_ended
             ON confine_runs(owner, ended_at_ms DESC)`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_session_name
+            ON confine_runs(owner, ended_at_ms DESC) WHERE session_name IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_repo_name
+            ON confine_runs(repo, ended_at_ms DESC) WHERE repo_name IS NOT NULL`,
 		confineSessionTiersDDL(),
 		// AIRA-413. A NULL measurement is unevaluated, never zero.
 		`CREATE TABLE IF NOT EXISTS confine_admit_observations (

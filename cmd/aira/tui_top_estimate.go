@@ -85,6 +85,7 @@ func topSpan(ms int64, up bool) string {
 
 var topEstimateUnknownText = map[string]string{
 	runner.RunEstimateNoKey:      "the command has no history key",
+	runner.RunEstimateNoRepo:     "no repository is known for this job, so past runs cannot be told apart by project",
 	runner.RunEstimateTooFewRuns: "fewer than 5 usable past runs of this command in this repository",
 	runner.RunEstimateNotRead:    "admission did not read this command's history",
 	runner.RunEstimateRedeclared: "the daemon restarted after this job started",

@@ -13,8 +13,8 @@ import (
 // ConfineSessions reads which sessions have run a confined job (AIRA-434): each
 // owner with a run that ended at or after sinceMS, with its repositories in that
 // window, and for each marked owner without one its latest run. A name is the
-// latest one recorded in the runs read: a session's from its own runs, a
-// repository's from any session's. Latest session first.
+// latest one recorded: a session's in its own runs, a repository's in any
+// session's. Runs of no known owner are left out. Latest session first.
 func (db *DB) ConfineSessions(ctx context.Context, sinceMS int64, marked []string) ([]runner.ConfineSession, error) {
 	conn, err := db.getConfineReadDB(ctx)
 	if err != nil {
@@ -31,7 +31,7 @@ func (db *DB) ConfineSessions(ctx context.Context, sinceMS int64, marked []strin
 		session.Repos = append(session.Repos, runner.ConfineSessionRepo{Repo: repo, LastEndedMS: endedMS})
 	}
 	rows, err := conn.QueryContext(ctx, `SELECT owner, repo, MAX(ended_at_ms) FROM confine_runs
-		WHERE ended_at_ms >= ? AND owner <> '' GROUP BY owner, repo`, sinceMS)
+		WHERE ended_at_ms >= ? AND owner NOT IN ('', ?) GROUP BY owner, repo`, sinceMS, runner.ConfineUnknownOwner)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
@@ -47,23 +47,14 @@ func (db *DB) ConfineSessions(ctx context.Context, sinceMS int64, marked []strin
 	if err := rows.Err(); err != nil {
 		return nil, translateDBError(err)
 	}
-	sessionNames, err := latestConfineNames(ctx, conn, "owner", "session_name", sinceMS)
-	if err != nil {
-		return nil, err
-	}
-	repoNames, err := latestConfineNames(ctx, conn, "repo", "repo_name", sinceMS)
-	if err != nil {
-		return nil, err
-	}
 	for _, owner := range marked {
 		if byOwner[owner] != nil {
 			continue
 		}
 		var repo string
-		var repoName, sessionName sql.NullString
 		var ended int64
-		err := conn.QueryRowContext(ctx, `SELECT repo, repo_name, session_name, ended_at_ms FROM confine_runs
-			WHERE owner = ? ORDER BY ended_at_ms DESC LIMIT 1`, owner).Scan(&repo, &repoName, &sessionName, &ended)
+		err := conn.QueryRowContext(ctx, `SELECT repo, ended_at_ms FROM confine_runs
+			WHERE owner = ? ORDER BY ended_at_ms DESC LIMIT 1`, owner).Scan(&repo, &ended)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -71,16 +62,16 @@ func (db *DB) ConfineSessions(ctx context.Context, sinceMS int64, marked []strin
 			return nil, translateDBError(err)
 		}
 		add(owner, repo, ended)
-		sessionNames[owner] = sessionName.String
-		if repoNames[repo] == "" {
-			repoNames[repo] = repoName.String
-		}
 	}
 	sessions := make([]runner.ConfineSession, 0, len(byOwner))
 	for _, session := range byOwner {
-		session.SessionName = sessionNames[session.Owner]
-		for i := range session.Repos {
-			session.Repos[i].RepoName = repoNames[session.Repos[i].Repo]
+		if session.SessionName, err = latestConfineName(ctx, conn, "owner", "session_name", session.Owner); err != nil {
+			return nil, err
+		}
+		for i, seen := range session.Repos {
+			if session.Repos[i].RepoName, err = latestConfineName(ctx, conn, "repo", "repo_name", seen.Repo); err != nil {
+				return nil, err
+			}
 		}
 		slices.SortFunc(session.Repos, func(a, b runner.ConfineSessionRepo) int {
 			return cmp.Or(cmp.Compare(b.LastEndedMS, a.LastEndedMS), cmp.Compare(a.Repo, b.Repo))
@@ -93,24 +84,15 @@ func (db *DB) ConfineSessions(ctx context.Context, sinceMS int64, marked []strin
 	return sessions, nil
 }
 
-// latestConfineNames maps each value of key to the latest name recorded since
-// sinceMS. With a lone MAX, SQLite takes the bare column from the row that holds
-// the maximum.
-func latestConfineNames(ctx context.Context, conn *sql.DB, key, name string, sinceMS int64) (map[string]string, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT `+key+`, `+name+`, MAX(ended_at_ms) FROM confine_runs
-		WHERE ended_at_ms >= ? AND `+name+` IS NOT NULL GROUP BY `+key, sinceMS)
-	if err != nil {
-		return nil, translateDBError(err)
+// latestConfineName is the latest name recorded for value, "" when there is none:
+// a later run that recorded no name hides nothing. Each name column has an index
+// of the rows that hold one, so this is one probe.
+func latestConfineName(ctx context.Context, conn *sql.DB, key, name, value string) (string, error) {
+	var latest string
+	err := conn.QueryRowContext(ctx, `SELECT `+name+` FROM confine_runs
+		WHERE `+key+` = ? AND `+name+` IS NOT NULL ORDER BY ended_at_ms DESC LIMIT 1`, value).Scan(&latest)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", translateDBError(err)
 	}
-	defer rows.Close()
-	names := map[string]string{}
-	for rows.Next() {
-		var of, latest string
-		var ended int64
-		if err := rows.Scan(&of, &latest, &ended); err != nil {
-			return nil, translateDBError(err)
-		}
-		names[of] = latest
-	}
-	return names, translateDBError(rows.Err())
+	return latest, nil
 }

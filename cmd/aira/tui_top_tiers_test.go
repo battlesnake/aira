@@ -21,6 +21,7 @@ import (
 	"aira/internal/testdeadline"
 
 	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
 )
 
 const (
@@ -110,7 +111,7 @@ speed | agy | clops +1 | 0 | 0 | 3h ago | agy-00000002
 -- MEDIUM (default; 4 with a job in 24h, 2 with work now; board-only sessions not shown) --
 - | - | - | 1 | 0 | now | field
 speed-sweep | codex | - | 0 | 1 | now | codex-000000aa
-zeta | - | (no repository) | 0 | 0 | 1h ago | recent-a
+zeta | - | (none known) | 0 | 0 | 1h ago | recent-a
 - | - | repo cccccccc | 0 | 0 | 2h ago | recent-b
 -- LOW (0) --
 -- LOWEST (0) --`
@@ -273,8 +274,8 @@ func TestTiersKeysMoveTheHighlightedSession(t *testing.T) {
 }
 
 // verifies: AIRA-434 I-C5 — a move pressed while one is on its way sends
-// nothing and the footer names the move that is, in the Jobs view too. Mutation:
-// dispatchTopAction's silent return.
+// nothing and the footer names the move that is, in the Jobs view too; so does a drop of the mouse. Mutation:
+// dispatchTopAction's silent return, for a key or for a drop.
 func TestTiersSecondMoveWhileOneIsInFlight(t *testing.T) {
 	state := tiersTestState(tierList(nil, []runner.ConfineRecord{tierRecord("a", ownerDeploy, nil, nil, nil)}, nil), nil)
 	state, first := onTUIKey(state, '+', nil)
@@ -293,6 +294,11 @@ func TestTiersSecondMoveWhileOneIsInFlight(t *testing.T) {
 				t.Fatalf("%s %c: %d commands, notice %q", view, key, len(commands), next.Top.Notice)
 			}
 		}
+	}
+	state.Active, state.Mouse.Drag = viewTiers, tierDrag{Owner: ownerDeploy, Label: "cc-1a2b3c4d", Moving: true, Over: "low"}
+	next, commands, _ := onTUIMouse(state, mouseTarget{}, tview.MouseLeftUp)
+	if len(commands) != 0 || next.Top.Notice != "still sending cc-1a2b3c4d -> high; press again" || next.Tiers.Sending != state.Tiers.Sending {
+		t.Fatalf("a drop: %d commands, notice %q, sending %q", len(commands), next.Top.Notice, next.Tiers.Sending)
 	}
 }
 

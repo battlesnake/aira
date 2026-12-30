@@ -127,6 +127,11 @@ func seedTiers(t *testing.T, paths Paths, rows map[string]string) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	// Rows this build would refuse to store, as a newer one or a hand could leave them.
+	conn.SetMaxOpenConns(1)
+	if _, err := conn.Exec(`PRAGMA ignore_check_constraints = ON`); err != nil {
+		t.Fatal(err)
+	}
 	for owner, tier := range rows {
 		if _, err := conn.Exec(`INSERT INTO confine_session_tiers(owner, tier) VALUES(?, ?)`, owner, tier); err != nil {
 			t.Fatal(err)
@@ -207,21 +212,29 @@ func TestSessionTiersT12MarksSurviveARestart(t *testing.T) {
 }
 
 // verifies: AIRA-381 T12b (I8) — a failed load (a stored owner the setter would
-// refuse; more than 64 rows) leaves the daemon SERVING with an unevaluated
-// table: ordered as no marks, no session_tiers in the list reply, the journal
+// refuse; a tier word this build does not know, or a stored medium; more than 64
+// rows) leaves the daemon SERVING with an unevaluated table: ordered as no marks, no session_tiers in the list reply, the journal
 // naming the cause and the manual sqlite remedy, every set refused
 // E_CONFINE_UNAVAILABLE exit 4, and the stored rows untouched. Mutations: the
 // load failure refuses start; a failed load reported as an empty ("none set")
-// table; a set accepted on an unloaded table.
+// table; a set accepted on an unloaded table; an unknown tier dropped, so read as
+// medium.
 func TestSessionTiersT12bFailedLoadIsUnevaluated(t *testing.T) {
 	tooMany := map[string]string{}
 	for i := 0; i <= runner.ConfineSessionTierCap; i++ {
 		tooMany[fmt.Sprintf("s%02d", i)] = "low"
 	}
-	for name, rows := range map[string]map[string]string{
-		"bad owner": {"field": "high", "bad owner!": "low"},
-		"over cap":  tooMany,
+	validMarks := "tiers: " + strings.Join(runner.MarkedSessionTierNames(), ", ")
+	for name, tc := range map[string]struct {
+		rows   map[string]string
+		reason string
+	}{
+		"bad owner":     {map[string]string{"field": "high", "bad owner!": "low"}, validMarks},
+		"unknown tier":  {map[string]string{"field": "high", "later": "topmost"}, validMarks},
+		"stored medium": {map[string]string{"field": "high", "plain": "medium"}, validMarks},
+		"over cap":      {tooMany, "over the cap"},
 	} {
+		rows := tc.rows
 		t.Run(name, func(t *testing.T) {
 			paths := testPaths(t)
 			seedTiers(t, paths, rows)
@@ -232,7 +245,7 @@ func TestSessionTiersT12bFailedLoadIsUnevaluated(t *testing.T) {
 				t.Fatalf("table published after a failed load: %v", *server.tiers.Load())
 			}
 			text := journal.String()
-			if !strings.Contains(text, "session tiers: did not load") || !strings.Contains(text, "sqlite3 "+store.ConfineDBPathFor(paths.DBPath)) ||
+			if !strings.Contains(text, "session tiers: did not load") || !strings.Contains(text, tc.reason) || !strings.Contains(text, "sqlite3 "+store.ConfineDBPathFor(paths.DBPath)) ||
 				!strings.Contains(text, "DELETE FROM confine_session_tiers") {
 				t.Fatalf("journal does not name the cause and the remedy:\n%s", text)
 			}

@@ -550,10 +550,6 @@ func onTopFilterSet(state tuiState, text string) tuiState {
 	return state
 }
 
-func onTopFilterClear(state tuiState) tuiState {
-	return onTopFilterSet(state, "")
-}
-
 func onTopTogglePause(state tuiState) (tuiState, []tuiCmd) {
 	if !state.Top.Paused {
 		state.Top.Paused = true

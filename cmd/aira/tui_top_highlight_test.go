@@ -44,8 +44,12 @@ func (d *swapListingDispatcher) Dispatch(ctx context.Context, _ daemon.WorktreeS
 // startSwapTop runs `aira top` over dispatcher's listing until ready is on screen.
 func startSwapTop(t *testing.T, dispatcher Dispatcher, width, height int, ready string) (*tuiRuntime, tcell.SimulationScreen, *keyTracker) {
 	t.Helper()
+	return startSwapTopOn(t, tcell.NewSimulationScreen("UTF-8"), dispatcher, width, height, ready)
+}
+
+func startSwapTopOn(t *testing.T, screen tcell.SimulationScreen, dispatcher Dispatcher, width, height int, ready string) (*tuiRuntime, tcell.SimulationScreen, *keyTracker) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	screen := tcell.NewSimulationScreen("UTF-8")
 	runtime := newTopRuntime(ctx, dispatcher, nil, nil, nil, screen)
 	keys := trackKeys(runtime, screen)
 	done := make(chan error, 1)
@@ -200,6 +204,34 @@ func TestTopOpensAtTheFirstRow(t *testing.T) {
 				t.Fatalf("a refresh moved the view from the selected last job (%+v):\n%s", got, text)
 			}
 		})
+	}
+}
+
+// verifies: AIRA-434 E-4 — a refresh that gives the highlighted job another row
+// does not scroll back to it once the wheel has taken it off the screen.
+// Mutation: placeHighlight following the highlight always.
+func TestRefreshKeepsAWheelScrollWhenTheHighlightedRowMoves(t *testing.T) {
+	dispatcher := &swapListingDispatcher{}
+	jobs := swapRecords("job", 60)
+	listing := topTestListing(topTestFrame())
+	listing.Queued = jobs
+	dispatcher.set(t, listing)
+	runtime, screen, keys := startSwapTop(t, dispatcher, 140, 40, "job000")
+	x, y := onScreen(t, runtime, screen, "job003")
+	for range 9 {
+		keys.mouse(t, x, y, tcell.WheelDown)
+	}
+	offset := func() int {
+		return onUIDraw(t, runtime, func() int { row, _ := runtime.tables[viewTop].GetOffset(); return row })
+	}
+	before := offset()
+	swapTo(t, runtime, dispatcher, append([]runner.ConfineRecord{jobs[1], jobs[0]}, jobs[2:]...))
+	offset() // draws the refreshed table
+	if after := offset(); before == 0 || after != before {
+		t.Fatalf("scrolled to %d, after the refresh %d", before, after)
+	}
+	if got := readHighlight(t, runtime); got.selected != jobs[0].ScopeID {
+		t.Fatalf("selected %q, want %q", got.selected, jobs[0].ScopeID)
 	}
 }
 

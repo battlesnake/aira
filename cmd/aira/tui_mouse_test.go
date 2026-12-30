@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +68,9 @@ func TestTUIMouseTable(t *testing.T) {
 		}},
 		{name: "a drag to a band sets its tier once", view: viewTiers, sent: ownerDeploy + " high", steps: func(s tuiState) []step {
 			return []step{{rowAt(s, ownerDeploy, 9), down}, {high, move}, {high, up}, {high, up}, {high, click}}
+		}},
+		{name: "a release sets the tier last named, whatever a refresh put there", view: viewTiers, sent: ownerDeploy + " high", steps: func(s tuiState) []step {
+			return []step{{rowAt(s, ownerDeploy, 9), down}, {high, move}, {mouseTarget{Line: 4, Row: 2, Band: "low"}, up}}
 		}},
 		{name: "a drag along the pressed line is no drag", view: viewTiers, steps: func(s tuiState) []step {
 			other := rowAt(s, ownerSpeed, 9) // a refresh put another session there
@@ -347,6 +351,61 @@ func TestMouseDragMovesASession(t *testing.T) {
 	clickOn(t, runtime, screen, keys, "aaa-first")
 	if got := stateOf(t, runtime).Panels[viewTiers].SelectedID; got != "newcomer" {
 		t.Fatalf("selected %q", got)
+	}
+}
+
+// verifies: AIRA-434 — when a refresh shifts the bands under a pointer that is
+// still, the release sets the tier the footer names. Mutation: the release looking
+// the band up again.
+func TestMouseDropSetsTheTierOnScreen(t *testing.T) {
+	dispatcher := newTiersDispatcher()
+	runtime, screen, keys := startTiers(t, dispatcher, 120, 24)
+	x, y := onScreen(t, runtime, screen, "speed-sweep")
+	keys.mouse(t, x+1, y, tcell.ButtonPrimary)
+	x, y = onScreen(t, runtime, screen, "-- MEDIUM")
+	keys.mouse(t, x+5, y, tcell.ButtonPrimary)
+	dispatcher.set(func(d *tiersDispatcher) { d.marks["another"] = "high" })
+	keys.press(t, runeKey('r'))
+	waitForSimulationText(t, runtime, screen, "-- HIGH (3)")
+	if band := onUI(t, runtime, func() string { return runtime.mouseTargetAt(x+5, y).Band }); band != "high" {
+		t.Fatalf("the refresh left %q under the pointer; the test needs another band there", band)
+	}
+	if text := simulationTextOnUI(t, runtime, screen); !strings.Contains(text, "move speed-sweep -> medium: release to set it") {
+		t.Fatalf("after the refresh:\n%s", text)
+	}
+	keys.mouse(t, x+5, y, tcell.ButtonNone)
+	waitSent(t, runtime, dispatcher, ownerSpeed+" medium")
+}
+
+// mouseModeScreen records whether the terminal was last asked to report the mouse.
+type mouseModeScreen struct {
+	tcell.SimulationScreen
+	on atomic.Bool
+}
+
+func (s *mouseModeScreen) EnableMouse(flags ...tcell.MouseFlags) {
+	s.on.Store(true)
+	s.SimulationScreen.EnableMouse(flags...)
+}
+
+func (s *mouseModeScreen) DisableMouse() {
+	s.on.Store(false)
+	s.SimulationScreen.DisableMouse()
+}
+
+// verifies: AIRA-434 — `M` stops the terminal's mouse reporting, so its own text
+// selection works again, and a second `M` starts it. Mutation: `M` only ignoring
+// the events.
+func TestMTurnsTheTerminalsMouseReportingOff(t *testing.T) {
+	screen := &mouseModeScreen{SimulationScreen: tcell.NewSimulationScreen("UTF-8")}
+	_, _, keys := startSwapTopOn(t, screen, newTiersDispatcher(), 120, 24, "2:Tiers")
+	for press, want := range []bool{true, false, true} {
+		if press > 0 {
+			keys.press(t, runeKey('M'))
+		}
+		if got := screen.on.Load(); got != want {
+			t.Fatalf("after %d presses of M the terminal reports the mouse: %v, want %v", press, got, want)
+		}
 	}
 }
 

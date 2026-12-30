@@ -1878,6 +1878,10 @@ func estimateRunFor(request admitRequest) (*runner.RunEstimate, string) {
 	switch {
 	case request.signature == "":
 		return nil, runner.RunEstimateNoKey
+	case request.repo == "" || request.repo == runner.RepoIdentityNone:
+		// Every directory outside a repository, and every one git did not answer
+		// for, shares this value: its history mixes unrelated projects.
+		return nil, runner.RunEstimateNoRepo
 	case !request.statsAttempted || request.statsErr != nil:
 		return nil, runner.RunEstimateNotRead
 	}

@@ -44,7 +44,8 @@ func TestConfineRunNamesColumnStepOnAnExistingDatabase(t *testing.T) {
 	db := openConfineSessionsDB(t, base)
 	recordSessionRun(t, db, "old", "cc-idle", repoA, "", "", 1000)
 	conn := rawConfineDB(t, base)
-	execAll(t, conn, `ALTER TABLE confine_runs DROP COLUMN repo_name`, `ALTER TABLE confine_runs DROP COLUMN session_name`, `PRAGMA user_version = 4`)
+	execAll(t, conn, `DROP INDEX confine_runs_repo_name`, `DROP INDEX confine_runs_session_name`,
+		`ALTER TABLE confine_runs DROP COLUMN repo_name`, `ALTER TABLE confine_runs DROP COLUMN session_name`, `PRAGMA user_version = 4`)
 	_ = db.Close()
 	for _, version := range []int{4, 3} {
 		execAll(t, conn, fmt.Sprintf(`PRAGMA user_version = %d`, version))
@@ -63,7 +64,7 @@ func TestConfineRunNamesColumnStepOnAnExistingDatabase(t *testing.T) {
 // verifies: AIRA-434 — which sessions, repositories and names are read: a
 // session in the window with both its repositories, latest first; a marked one
 // outside it by its latest run only; an unmarked old one and a mark with no run
-// not at all. A name survives a later run that recorded none, and a repository's
+// not at all, nor a run of an unknown owner. A name survives a later run that recorded none, and a repository's
 // name comes from another session's run. Mutations: the latest run's name even
 // when empty; the window dropped; names read per session only.
 func TestConfineSessionsReader(t *testing.T) {
@@ -75,6 +76,7 @@ func TestConfineSessionsReader(t *testing.T) {
 	recordSessionRun(t, db, "5", "agy-marked", repoA, "", "", 100)
 	recordSessionRun(t, db, "6", "cc-old", repoA, "", "", 999)
 	recordSessionRun(t, db, "7", "", repoA, "", "", 9000)
+	recordSessionRun(t, db, "8", runner.ConfineUnknownOwner, repoA, "", "", 9000)
 	got, err := db.ConfineSessions(context.Background(), 1000, []string{"agy-marked", "never-ran", "cc-now"})
 	if err != nil {
 		t.Fatal(err)
@@ -89,9 +91,39 @@ func TestConfineSessionsReader(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-434 — a name recorded before the window is still the latest one:
+// for a marked session by its latest run, and for a session in the window whose
+// runs there recorded none. Mutations: the latest run's name even when empty;
+// names looked up inside the window only.
+func TestConfineSessionsKeepANameOlderThanTheWindow(t *testing.T) {
+	db := openConfineSessionsDB(t, t.TempDir())
+	recordSessionRun(t, db, "1", "agy-marked", repoA, "aira", "sweeper", 100)
+	recordSessionRun(t, db, "2", "agy-marked", repoA, "", "", 900)
+	recordSessionRun(t, db, "3", "cc-now", repoB, "clops", "older", 200)
+	recordSessionRun(t, db, "4", "cc-now", repoB, "clops-moved", "newer", 300)
+	recordSessionRun(t, db, "5", "cc-now", repoB, "", "", 6000)
+	got, err := db.ConfineSessions(context.Background(), 5000, []string{"agy-marked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []runner.ConfineSession{
+		{Owner: "cc-now", SessionName: "newer", LastEndedMS: 6000, Repos: []runner.ConfineSessionRepo{{Repo: repoB, RepoName: "clops-moved", LastEndedMS: 6000}}},
+		{Owner: "agy-marked", SessionName: "sweeper", LastEndedMS: 900, Repos: []runner.ConfineSessionRepo{{Repo: repoA, RepoName: "aira", LastEndedMS: 900}}},
+	}
+	if fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+}
+
 // BenchmarkConfineSessions is the Tiers screen's read at the retention limit:
-// 100,000 runs over 11 days, 256 owners, 64 of them marked and out of the window.
+// 100,000 runs over 11 days, 256 owners, 64 of them marked and out of the window;
+// with every name recorded, and with none.
 func BenchmarkConfineSessions(b *testing.B) {
+	b.Run("named", func(b *testing.B) { benchmarkConfineSessions(b, "repo", "name") })
+	b.Run("unnamed", func(b *testing.B) { benchmarkConfineSessions(b, nil, nil) })
+}
+
+func benchmarkConfineSessions(b *testing.B, repoName, sessionName any) {
 	db := openConfineSessionsDB(b, b.TempDir())
 	conn, err := db.getConfineDB(context.Background())
 	if err != nil {
@@ -116,7 +148,7 @@ func BenchmarkConfineSessions(b *testing.B) {
 		}
 		if _, err := tx.Exec(`INSERT INTO confine_runs(scope_id, owner, repo, argv_preview, enqueued_at_ms, ended_at_ms, admit_outcome, containment, exit_code, repo_name, session_name)
 			VALUES(?,?,?,?,?,?,'immediate','enforced',0,?,?)`,
-			fmt.Sprintf("s-%d", i), fmt.Sprintf("cc-%03d", owner), fmt.Sprintf("%016x", owner%40), preview, ended, ended, "repo", "name"); err != nil {
+			fmt.Sprintf("s-%d", i), fmt.Sprintf("cc-%03d", owner), fmt.Sprintf("%016x", owner%40), preview, ended, ended, repoName, sessionName); err != nil {
 			b.Fatal(err)
 		}
 	}

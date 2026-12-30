@@ -1,7 +1,8 @@
 # aira top: typical run time, five session tiers, tiers screen, mouse, allocation and statistics
 
-Status: PROPOSED, revision 2 of 2026-12-30 (after plan review round 1). Ticket: AIRA-434. Read against
-`origin/master` at `022645dd`. No code yet. Measurement record and its script:
+Status: BUILT, IN REVIEW, revision 2 of 2026-12-30 (after plan review round 1). Ticket: AIRA-434. Read against
+`origin/master` at `022645dd`. Built on `feat/top-eta-tiers-mouse`: stages 1, 2a, 2b and 2c together; stage R (part 2)
+is not built. Measurement record and its script:
 [`docs/dev/2026-12-30-top-eta-tiers/`](../dev/2026-12-30-top-eta-tiers/results.md). This is part 1: tiers, run-time
 estimates, the Tiers screen, mouse and small improvements. Recording, the Alloc screen and the Stats screen (requests
 F and G) are [part 2](2026-12-30-aira-top-alloc-stats.md), split off at revision 2 to keep each file within the cap.
@@ -219,7 +220,7 @@ with AGE: time already spent queued (grant time minus launch time, fixed once th
 | 5+ runs, spread at most 2 | `~17m` | `+~8m` | about this long (95.7% of such runs landed within 2x, E7) |
 | 5+ runs, wider | `14-25m`, dimmed when the spread is above 4 | `+5-16m`, dimmed likewise | past runs' 10th to 90th percentile; dimmed means loose (for long runs under half land inside it, E8) |
 | job has passed the 90th percentile | `>25m` (yellow) | - | it has outrun its history |
-| under 5 runs, no key, history not read, or a re-declared lease | `?` | `?` | unknown, with the reason in the inspector |
+| under 5 runs, no key, no known repository, history not read, or a re-declared lease | `?` | `?` | unknown, with the reason in the inspector |
 
 - A queued job shows `+`: run time once it starts. Its remaining wait is unknown and is never estimated.
 - The lower end of a figure is never below AGE: `~17m` becomes `17-19m` once the job passes its median and `>19m`
@@ -232,9 +233,12 @@ with AGE: time already spent queued (grant time minus launch time, fixed once th
 
 **Where it is computed.** In the daemon, once, when the job is enqueued, from statistics it has already loaded. The
 waiter keeps `{basis, n, p10, p50, p90}`. The list reply stamps `run_estimate` (or null with `run_estimate_unknown`:
-`no-key`, `too-few-runs`, `not-read`, `redeclared`) on live and queued rows and `run_started_ms` on live rows, from
+`no-key`, `no-repository`, `too-few-runs`, `not-read`, `redeclared`) on live and queued rows and `run_started_ms` on live rows, from
 the same locked snapshot that stamps reserves. The client formats one cell of at most 12 characters. Admission's
 decision about when to read history is not touched; a job whose history admission did not read shows `?`.
+
+A job outside any repository, or whose repository git did not name in time, gets `no-repository`: all such directories
+share one history key, so its runs may belong to unrelated projects.
 
 Invariants: (I-A1) unknown is never a number, a zero or a blank; (I-A2) the estimate takes part in no admission
 decision; (I-A3) the list reply does no history read.
@@ -300,7 +304,8 @@ queued}]`: the daemon's count over the WHOLE queue, per session and repository h
 optional run-report fields: the same repository name, and the tmux window name, resolved by the supervisor from its
 own `TMUX` and `TMUX_PANE` with the existing label function, in the background, never delaying launch or exit (empty
 when not in tmux or not resolved). The reader takes the latest non-empty value: per owner for the session name, and
-per repository hash over every session's rows for the repository name. A column is added only when
+per repository hash over every session's rows for the repository name, however old, each one probe of an index over the
+rows that hold a name. A column is added only when
 `pragma_table_info` lacks it, so the step is safe to run again (E3). On the day this ships, owner, harness, repository
 hash and LAST JOB come from rows that already exist, and a repository has its name as soon as any session has a job in
 it; only the window name of a session that has run nothing since the build is `-`.
@@ -370,8 +375,8 @@ target through a hit map the renderer fills, and calls the pure `onTUIMouse(stat
 - Drag exists only in Tiers; it starts only once the pointer leaves the pressed row, so a click stays a click.
   Every mouse action has a key. Pointer motion with no button held is ignored and redraws nothing; there is no hover.
 - **A drag holds the owner string captured at the press, never a row index:** the one-second refresh can reorder rows
-  while the button is down. The hit map is rebuilt on every draw, and the release is looked up in the map of the frame
-  then on screen. A resize, a view change or the dragged session leaving the list cancels the drag.
+  while the button is down. The hit map is rebuilt on every draw. **A release sets the tier the footer names**, the band
+  under the pointer at its last motion, even if a refresh has since shifted the rows (a release elsewhere is a motion first). A resize, a view change or the dragged session leaving the list cancels the drag.
 - tmux passes mouse events through when its `mouse` option is on (it is, here); with it off the keyboard works as
   before. Windows Terminal is expected to deliver clicks, drags and wheel; that is untested here and is an acceptance
   step for the owner. With reporting on, selecting text needs Shift-drag; the legend says so, and `M` switches it off.
@@ -449,7 +454,7 @@ Stages R and 3 are listed in part 2.
 | Tier names in `confine-session-tier` and `session_tiers` | 1 | old daemon refuses a new name; old client's text list omits new tiers (JSON complete) |
 | Confine database 3 to 4: tier table rebuilt, rows copied | 1 | an older binary refuses the table (unevaluated), never misreads it |
 | List rows: `run_estimate`, `run_estimate_unknown`, `run_started_ms` | 2a | additive; an old client ignores them |
-| List rows: `repo`, `repo_name`; reply: `queued_by_owner` | 2b | additive |
+| List rows: `repo`, `repo_name`; reply: `queued_by_owner` | 2b | an old daemon sends no counts, so until it is restarted Tiers leaves out sessions with queued jobs only. No fallback code is added |
 | Run report: optional `repo_name`, `session_name`; the same two columns on `confine_runs` | 2b | an old daemon refuses a report that carries them (E21): run rows of jobs ending between installing the binary and restarting the daemon are lost. No re-send code is added |
 | Verb `confine-sessions` | 2b | an old daemon refuses the verb; the client adds its existing restart hint |
 
