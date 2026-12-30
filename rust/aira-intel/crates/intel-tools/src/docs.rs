@@ -386,9 +386,9 @@ fn handle_ledger(
                         index_state,
                     });
                 } else {
-                    return Err(ToolError::NotFound(format!(
-                        "ledger entry `{id}` not found"
-                    )));
+                    return Err(ToolError::NotFound(ledger_not_found(
+                        store, scope, aira_cfg, id,
+                    )?));
                 }
             }
         };
@@ -524,6 +524,27 @@ fn handle_ledger(
         truncated,
         index_state,
     ))
+}
+
+/// Says which ledger was looked in, or that there is none, and names a document called `id`.
+fn ledger_not_found(
+    store: &dyn IndexStore,
+    scope: &WorktreeScope,
+    aira_cfg: &intel_proto::AiraConfigSubset,
+    id: &str,
+) -> Result<String, ToolError> {
+    let mut message = match &aira_cfg.store {
+        Some(ledger) => format!("ledger entry `{id}` not found in `{}`", ledger.dir),
+        None => format!("no ledger to look for `{id}` in: .aira/config has no `store`"),
+    };
+    let files = store.find_files(scope, id, 5)?;
+    let stem = |path: &str| Path::new(path).file_stem().is_some_and(|stem| stem == id);
+    if let Some(path) = files.iter().find(|path| stem(path)) {
+        message.push_str(&format!(
+            "; `{path}` is a document, read it with `toc` or `section`"
+        ));
+    }
+    Ok(message)
 }
 
 /// Minimal fallback parser for an `entry-v1` file on disk in `<worktree>/<store.dir>/`.

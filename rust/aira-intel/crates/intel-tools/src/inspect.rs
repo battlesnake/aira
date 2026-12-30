@@ -7,31 +7,32 @@ use std::path::Path;
 
 use intel_proto::{
     edge_kind, json_tokens, redact_as, CallerGroups, EdgeConfidence, EdgeRecord, EdgesPluginInput,
-    InspectBatchItem, InspectOperation, InspectParams, InspectResult, IntelConfig, PluginMode,
-    SymbolKind, SymbolRecord, TestCoverageItem, TestCoverageKind, TextKind, TokenBudget,
-    DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, REPLY_OVERHEAD_TOKENS,
+    InspectBatchItem, InspectOperation, InspectParams, InspectResult, IntelConfig, OutlineEntry,
+    PluginMode, SymbolKind, SymbolRecord, TestCoverageItem, TestCoverageKind, TextKind,
+    TokenBudget, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH,
+    REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
 use crate::plugin_runner::PluginRunner;
+use crate::resolve::{Names, Part};
 use crate::util::{
-    classify_test_kind, compact_one_line_preview, extract_citation_id_sets, git_recent_commits,
-    is_denied_secret_path_in_worktree, is_test_path, load_aira_config, normalize_rel_path,
-    package_group_key, read_redacted_slice, require_complete_index, resolve_worktree_path,
+    classify_test_kind, extract_citation_id_sets, git_recent_commits, is_test_path,
+    load_aira_config, package_group_key, read_redacted_slice, require_complete_index,
+    resolve_worktree_path,
 };
-use crate::{ToolError, ToolOutcome};
+use crate::{find, outline, ToolError, ToolOutcome};
 
 const MAX_TEST_CLOSURE_HOPS: u8 = 3;
 /// Bounds the closure of a helper that a whole test suite uses.
 const MAX_TEST_CLOSURE_ITEMS: usize = 500;
 const MAX_RECENT_COMMITS: usize = 3;
-/// The definitions of one requested name that is not in the target file.
-const MAX_SAME_NAME_SYMBOLS: usize = 8;
 /// The overhead of one item of a batch, whose envelope is charged once.
 const BATCH_ITEM_OVERHEAD_TOKENS: u32 = 25;
 /// The field names of the lists in an [`InspectResult`].
 const RESULT_FIELDS_TOKENS: u32 = 50;
-const MAX_OUTLINE_SIGNATURE_CHARS: usize = 160;
+/// Kept free for what a listing says about its own cuts.
+const LISTING_WARNINGS_TOKENS: u32 = 90;
 const MAX_GO_TEST_PACKAGES: usize = 6;
 
 /// Execute `aira_inspect` using a fresh (ephemeral) `PluginRunner`.
@@ -57,6 +58,13 @@ pub fn handle_inspect_with_runner(
     let worktree_dir = Path::new(&scope.worktree_dir);
     let aira_cfg = load_aira_config(worktree_dir)?;
     let intel_cfg = aira_cfg.intel.unwrap_or_default();
+
+    let names = Names::new(store, scope, &intel_cfg);
+    if !params.targets.is_empty() && matches!(params.operation, InspectOperation::Find) {
+        return Err(ToolError::InvalidArgument(
+            "`find` takes one pattern in `target`".to_string(),
+        ));
+    }
 
     // Batch multi-target mode when `params.targets` is non-empty.
     if !params.targets.is_empty() {
@@ -103,9 +111,7 @@ pub fn handle_inspect_with_runner(
             let remaining_targets = (combined.len() - idx) as u32;
             let item_budget = remaining_budget / remaining_targets;
             match inspect_single_target(
-                store,
-                scope,
-                worktree_dir,
+                &names,
                 &intel_cfg,
                 plugin_runner,
                 params,
@@ -126,6 +132,7 @@ pub fn handle_inspect_with_runner(
                 }
                 Err(
                     e @ (ToolError::NotFound(_)
+                    | ToolError::Ambiguous(_)
                     | ToolError::InvalidArgument(_)
                     | ToolError::Store(StoreError::NotFound(_) | StoreError::DeadlineExceeded)),
                 ) => {
@@ -146,20 +153,9 @@ pub fn handle_inspect_with_runner(
 
         return Ok(ToolOutcome::ok(
             InspectResult {
-                target: String::new(),
                 operation: params.operation,
-                resolved_path: None,
-                symbols: Vec::new(),
-                slices: Vec::new(),
-                callers: CallerGroups::default(),
-                callees: Vec::new(),
-                tests: Vec::new(),
-                covers_ids: Vec::new(),
-                verifies_ids: Vec::new(),
-                test_command: None,
-                recent_commits: Vec::new(),
-                warnings: Vec::new(),
                 batch,
+                ..InspectResult::default()
             },
             any_truncated,
             index_state,
@@ -175,9 +171,7 @@ pub fn handle_inspect_with_runner(
     }
     let budget_limit = params.budget_tokens.unwrap_or(DEFAULT_BUDGET_TOKENS);
     let (mut data, truncated, _used) = inspect_single_target(
-        store,
-        scope,
-        worktree_dir,
+        &names,
         &intel_cfg,
         plugin_runner,
         params,
@@ -191,9 +185,7 @@ pub fn handle_inspect_with_runner(
 
 #[allow(clippy::too_many_arguments)]
 fn inspect_single_target(
-    store: &dyn IndexStore,
-    scope: &WorktreeScope,
-    worktree_dir: &Path,
+    names: &Names,
     intel_cfg: &IntelConfig,
     plugin_runner: &PluginRunner,
     params: &InspectParams,
@@ -201,83 +193,11 @@ fn inspect_single_target(
     budget_limit: u32,
     is_batch: bool,
 ) -> Result<(InspectResult, bool, u32), ToolError> {
-    // 2. Resolve target to file path and symbols.
-    let ResolvedTarget {
-        path: resolved_path,
-        file_symbols,
-        focused_symbols,
-    } = resolve_target(store, scope, worktree_dir, raw_target)?;
-
+    let (store, scope) = (names.store, names.scope);
+    let worktree_dir = Path::new(&scope.worktree_dir);
     let mut warnings: Vec<String> = Vec::new();
     let mut gaps = Gaps::default();
     let mut capped = false;
-
-    // 3. Determine selected symbols based on operation.
-    let selected_symbols: Vec<SymbolRecord> = match params.operation {
-        InspectOperation::Symbol => {
-            if let Some(ref names) = params.names {
-                if names.is_empty() {
-                    focused_symbols.clone()
-                } else {
-                    let mut matched = Vec::new();
-                    let mut seen_ids = HashSet::new();
-                    for wanted in names {
-                        let w = wanted.trim();
-                        if w.is_empty() {
-                            continue;
-                        }
-                        let mut found_any = false;
-                        for sym in &file_symbols {
-                            if sym.name == w || sym.qualified_name == w || sym.id == w {
-                                if seen_ids.insert(sym.id.clone()) {
-                                    matched.push(sym.clone());
-                                }
-                                found_any = true;
-                            }
-                        }
-                        if !found_any {
-                            // The name can belong to a symbol of another file.
-                            let elsewhere = store.symbols_named(scope, w)?;
-                            found_any = !elsewhere.is_empty();
-                            if elsewhere.len() > MAX_SAME_NAME_SYMBOLS {
-                                capped = true;
-                                warnings.push(format!(
-                                    "`{w}` has {} definitions in other files; the first {MAX_SAME_NAME_SYMBOLS} are listed",
-                                    elsewhere.len()
-                                ));
-                            }
-                            for sym in elsewhere.into_iter().take(MAX_SAME_NAME_SYMBOLS) {
-                                if seen_ids.insert(sym.id.clone()) {
-                                    matched.push(sym);
-                                }
-                            }
-                        }
-                        if !found_any {
-                            warnings.push(format!("requested symbol `{w}` not found"));
-                        }
-                    }
-                    matched
-                }
-            } else {
-                focused_symbols.clone()
-            }
-        }
-        InspectOperation::Target | InspectOperation::Outline => focused_symbols.clone(),
-    };
-
-    if matches!(params.operation, InspectOperation::Symbol)
-        && selected_symbols.is_empty()
-        && params.names.as_ref().is_some_and(|n| !n.is_empty())
-    {
-        return Err(ToolError::NotFound(format!(
-            "none of the requested symbols were found for target `{raw_target}`"
-        )));
-    }
-
-    let include_slices = params
-        .include_slices
-        .unwrap_or(matches!(params.operation, InspectOperation::Symbol));
-
     let mut result = InspectResult {
         target: if is_batch && matches!(params.operation, InspectOperation::Outline) {
             String::new()
@@ -285,45 +205,86 @@ fn inspect_single_target(
             raw_target.to_string()
         },
         operation: params.operation,
-        resolved_path: resolved_path.clone(),
-        warnings: Vec::new(),
-        slices: Vec::new(),
-        symbols: Vec::new(),
-        callers: CallerGroups::default(),
-        callees: Vec::new(),
-        tests: Vec::new(),
-        covers_ids: Vec::new(),
-        verifies_ids: Vec::new(),
-        test_command: None,
-        recent_commits: Vec::new(),
-        batch: Vec::new(),
+        ..InspectResult::default()
     };
+    // What a listing may cost: its own warnings and the fields around it are charged too.
+    let listing = TokenBudget::new(budget_limit).limit().saturating_sub(
+        REPLY_OVERHEAD_TOKENS
+            + RESULT_FIELDS_TOKENS
+            + LISTING_WARNINGS_TOKENS
+            + json_tokens(raw_target),
+    );
+
+    if matches!(params.operation, InspectOperation::Find) {
+        let (matches, cut) = find::find(names, params, listing, &mut warnings)?;
+        result.matches = matches;
+        let (data, truncated, used) = fit_reply(result, warnings, &gaps, budget_limit, is_batch);
+        return Ok((data, truncated || cut, used));
+    }
+
+    // 2. Resolve the target, and the names asked for in it.
+    let target = names.resolve(raw_target)?;
+    if target.part == Part::Directory {
+        if !matches!(params.operation, InspectOperation::Outline) {
+            return Err(names.is_a_directory(raw_target));
+        }
+        let (entries, cut) =
+            outline::outline_directory(names, &target.path, listing, &mut warnings)?;
+        result.entries = entries;
+        result.resolved_path = Some(target.path);
+        let (data, truncated, used) = fit_reply(result, warnings, &gaps, budget_limit, is_batch);
+        return Ok((data, truncated || cut, used));
+    }
+    let wanted = params.names.iter().flatten().map(|name| name.trim());
+    let wanted: Vec<&str> = wanted.filter(|name| !name.is_empty()).collect();
+    let mut part = target.part;
+    let selected_symbols =
+        if matches!(params.operation, InspectOperation::Symbol) && !wanted.is_empty() {
+            part = Part::Symbol;
+            requested_symbols(names, &target.path, &wanted, &mut warnings)?
+        } else {
+            target.symbols
+        };
+    let resolved_path = Some(target.path);
+    result.resolved_path = resolved_path.clone();
+
+    let include_slices = params
+        .include_slices
+        .unwrap_or(matches!(params.operation, InspectOperation::Symbol));
 
     // The source is what most readers came for, so it is read before the deadline can pass.
     if include_slices {
         let mut reading = TokenBudget::new(budget_limit);
-        for sym in &selected_symbols {
-            match read_redacted_slice(
-                store,
-                scope,
-                &sym.file,
-                sym.start_line,
-                sym.end_line,
-                Some(sym.qualified_name.clone()),
-            ) {
+        let mut places: Vec<(&str, u32, u32, Option<String>)> = Vec::new();
+        if let (Part::Lines(start, end), Some(path)) = (part, &resolved_path) {
+            places.push((path, start, end, None));
+        } else {
+            places.extend(selected_symbols.iter().map(|sym| {
+                let name = Some(sym.qualified_name.clone());
+                (sym.file.as_str(), sym.start_line, sym.end_line, name)
+            }));
+        }
+        for (path, start, end, name) in places {
+            match read_redacted_slice(store, scope, path, start, end, name) {
                 Ok(slice) => {
                     reading.charge(json_tokens(&slice));
                     result.slices.push(slice);
                 }
-                Err(e) => warnings.push(format!(
-                    "failed to read slice for `{}` ({}:{}-{}): {e}",
-                    sym.qualified_name, sym.file, sym.start_line, sym.end_line
-                )),
+                Err(e) => {
+                    warnings.push(format!("failed to read {path}:{start}-{end}: {e}"));
+                }
             }
             if reading.is_exhausted() {
                 break;
             }
         }
+    }
+
+    let is_blank = result.slices.iter().all(|s| s.content.trim().is_empty());
+    if matches!(part, Part::Lines(..)) && selected_symbols.is_empty() && is_blank {
+        warnings.push(format!(
+            "`{raw_target}` names nothing: no symbol is there, or the file is shorter"
+        ));
     }
 
     // 4. An outline is the compact symbols, their citations and optional slices.
@@ -337,11 +298,18 @@ fn inspect_single_target(
             intel_cfg,
             &mut gaps,
         )?;
-        result.symbols = selected_symbols
-            .iter()
-            .map(|sym| compact_outline_symbol(sym, resolved_path.as_deref(), is_batch))
-            .collect();
-        return Ok(fit_reply(result, warnings, &gaps, budget_limit, is_batch));
+        let share = if result.slices.is_empty() { 1 } else { 2 };
+        let (doc, symbols, cut) = outline::outline_file(
+            names,
+            resolved_path.as_deref().unwrap_or_default(),
+            &selected_symbols,
+            part == Part::File,
+            listing / share,
+            &mut warnings,
+        )?;
+        (result.doc, result.symbols) = (doc, symbols);
+        let (data, truncated, used) = fit_reply(result, warnings, &gaps, budget_limit, is_batch);
+        return Ok((data, truncated || cut, used));
     }
 
     // 5. Collect callers, callees, and optional `edges` plugin edges.
@@ -495,6 +463,47 @@ fn inspect_single_target(
     Ok((data, truncated || capped, used))
 }
 
+/// The symbols called `wanted`: those of the file at `path`, or else of the repository. A name
+/// that is not there or is ambiguous is a warning, unless no other gives a symbol.
+fn requested_symbols(
+    names: &Names,
+    path: &str,
+    wanted: &[&str],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<SymbolRecord>, ToolError> {
+    let file = names.resolve(path)?;
+    let mut found: Vec<SymbolRecord> = Vec::new();
+    let mut refused = None;
+    for name in wanted {
+        let symbols = match names.in_file(&file, name) {
+            Ok(Some(sym)) => Ok(vec![sym]),
+            Ok(None) => names.resolve(name).and_then(|other| match other.part {
+                Part::Symbol => Ok(other.symbols),
+                _ => Err(ToolError::NotFound(format!("`{name}` is not a symbol"))),
+            }),
+            Err(e) => Err(e),
+        };
+        match symbols {
+            Ok(symbols) => {
+                for sym in symbols {
+                    if !found.iter().any(|known| known.id == sym.id) {
+                        found.push(sym);
+                    }
+                }
+            }
+            Err(e @ (ToolError::NotFound(_) | ToolError::Ambiguous(_))) => {
+                warnings.push(e.to_string());
+                refused.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match refused {
+        Some(refusal) if found.is_empty() => Err(refusal),
+        _ => Ok(found),
+    }
+}
+
 /// The parts of an answer that the request deadline cut short.
 #[derive(Default)]
 struct Gaps(BTreeSet<&'static str>);
@@ -552,6 +561,37 @@ fn fit_reply(
     let mut cut = budget.fit(&mut warnings);
     out.warnings.append(&mut warnings);
 
+    budget.charge(json_tokens(&out.doc));
+    let listed = out.matches.len();
+    if budget.fit(&mut out.matches) {
+        cut = true;
+        let shown = out.matches.len();
+        out.warnings.push(format!(
+            "{shown} of {listed} matches are listed; {} are left out",
+            listed - shown
+        ));
+    }
+    let listed = std::mem::take(&mut out.entries);
+    // The files in the subdirectories that are entries themselves.
+    let closed = |entries: &[OutlineEntry]| {
+        let counts = entries.iter().filter_map(|entry| entry.files);
+        let (dirs, files) = counts.fold((0, 0), |(dirs, files), n| (dirs + 1, files + n));
+        (dirs > 0).then(|| {
+            format!("{files} files in {dirs} subdirectories are not listed; outline one of them, or raise budget_tokens")
+        })
+    };
+    budget.charge(closed(&listed).map_or(0, |warning| json_tokens(&warning)));
+    let shown = budget.fit_count(&listed);
+    out.warnings.extend(closed(&listed[..shown]));
+    if shown < listed.len() {
+        cut = true;
+        let files: usize = listed[shown..].iter().map(|e| e.files.unwrap_or(1)).sum();
+        out.warnings
+            .push(format!("{files} more files are left out"));
+    }
+    out.entries = listed;
+    out.entries.truncate(shown);
+
     // The symbol records of a large file must leave room for what was asked about them.
     let symbols_only = matches!(out.operation, InspectOperation::Outline) && out.slices.is_empty();
     let share = if symbols_only { 1 } else { 2 };
@@ -600,204 +640,12 @@ fn fit_reply(
             "truncated to fit budget_tokens".to_string()
         } else {
             format!(
-                "output truncated to fit budget_tokens={}; ask for fewer names or raise it (maximum {MAX_BUDGET_TOKENS})",
+                "output truncated to fit budget_tokens={}; ask for less or raise it (maximum {MAX_BUDGET_TOKENS})",
                 budget.limit()
             )
         });
     }
     (out, cut || !gaps.0.is_empty(), budget.used())
-}
-
-struct ResolvedTarget {
-    path: Option<String>,
-    file_symbols: Vec<SymbolRecord>,
-    focused_symbols: Vec<SymbolRecord>,
-}
-
-fn resolve_target(
-    store: &dyn IndexStore,
-    scope: &WorktreeScope,
-    worktree_dir: &Path,
-    raw_target: &str,
-) -> Result<ResolvedTarget, ToolError> {
-    let trimmed_target = raw_target.trim();
-    let wt_canon = std::fs::canonicalize(worktree_dir).ok();
-    if let Some((file_part, _)) = trimmed_target.split_once("::") {
-        if is_denied_secret_path_in_worktree(
-            worktree_dir,
-            wt_canon.as_deref(),
-            Path::new(file_part),
-        ) {
-            return Err(ToolError::InvalidArgument(format!(
-                "refusing to inspect sensitive secret/key file `{file_part}`"
-            )));
-        }
-        if file_part.starts_with('/')
-            || file_part.contains("..")
-            || looks_like_file_path(file_part)
-            || worktree_dir
-                .join(normalize_rel_path(worktree_dir, file_part))
-                .symlink_metadata()
-                .is_ok()
-        {
-            let _ = resolve_worktree_path(worktree_dir, file_part)?;
-        }
-    } else if is_denied_secret_path_in_worktree(
-        worktree_dir,
-        wt_canon.as_deref(),
-        Path::new(trimmed_target),
-    ) {
-        return Err(ToolError::InvalidArgument(format!(
-            "refusing to inspect sensitive secret/key file `{raw_target}`"
-        )));
-    }
-
-    let norm = normalize_rel_path(worktree_dir, raw_target);
-    let is_path_shaped = !trimmed_target.contains("::")
-        && (trimmed_target.starts_with('/')
-            || trimmed_target.contains("..")
-            || looks_like_file_path(trimmed_target)
-            || worktree_dir.join(&norm).symlink_metadata().is_ok());
-
-    let validated_disk_path = if is_path_shaped {
-        Some(resolve_worktree_path(worktree_dir, raw_target)?)
-    } else {
-        None
-    };
-
-    // Case A: target is a known indexed file path.
-    let syms_in_file = store.symbols_in_file(scope, &norm)?;
-    if !syms_in_file.is_empty() {
-        return Ok(ResolvedTarget {
-            path: Some(norm),
-            file_symbols: syms_in_file.clone(),
-            focused_symbols: syms_in_file,
-        });
-    }
-
-    // Case B: target is an existing file on disk in the worktree (even if 0 symbols).
-    let disk_candidate = match validated_disk_path {
-        Some(p) => Some(p),
-        None => resolve_worktree_path(worktree_dir, raw_target).ok(),
-    };
-    if let Some(full_path) = disk_candidate {
-        if full_path.is_file() {
-            return Ok(ResolvedTarget {
-                path: Some(norm),
-                file_symbols: Vec::new(),
-                focused_symbols: Vec::new(),
-            });
-        }
-    }
-
-    // Case C: `file.py::SymbolName` syntax.
-    if let Some((file_part, sym_part)) = raw_target.split_once("::") {
-        let file_norm = normalize_rel_path(worktree_dir, file_part);
-        let file_syms = store.symbols_in_file(scope, &file_norm)?;
-        if !file_syms.is_empty() {
-            let matching: Vec<SymbolRecord> = file_syms
-                .iter()
-                .filter(|s| {
-                    s.name == sym_part
-                        || s.qualified_name == raw_target
-                        || crate::util::qualified_name_matches_suffix(&s.qualified_name, sym_part)
-                })
-                .cloned()
-                .collect();
-            if !matching.is_empty() {
-                return Ok(ResolvedTarget {
-                    path: Some(file_norm),
-                    file_symbols: file_syms,
-                    focused_symbols: matching,
-                });
-            }
-        }
-        // Fail closed when the path side looks like a file path (e.g. deleted in worktree).
-        if looks_like_file_path(file_part) {
-            return Err(ToolError::NotFound(format!(
-                "target `{raw_target}` not found in worktree or index"
-            )));
-        }
-    }
-
-    // Fail closed if target looks like a file path (e.g. deleted in worktree overlay)
-    // instead of falling through to fuzzy FTS symbol search on another file.
-    if looks_like_file_path(raw_target) {
-        return Err(ToolError::NotFound(format!(
-            "file `{raw_target}` not found in worktree"
-        )));
-    }
-
-    // Case D: symbol name / qualified name search via `find_symbols`.
-    let found = store.find_symbols(scope, raw_target, 32)?;
-    if !found.is_empty() {
-        // Prefer exact matches on id / qualified_name / name.
-        let exact: Vec<SymbolRecord> = found
-            .iter()
-            .filter(|s| {
-                s.id == raw_target || s.qualified_name == raw_target || s.name == raw_target
-            })
-            .cloned()
-            .collect();
-        let chosen = if !exact.is_empty() { exact } else { found };
-        let resolved_file = chosen.first().map(|s| s.file.clone());
-        let file_syms = if let Some(ref f) = resolved_file {
-            let fs = store.symbols_in_file(scope, f)?;
-            if fs.is_empty() {
-                chosen.clone()
-            } else {
-                fs
-            }
-        } else {
-            chosen.clone()
-        };
-        return Ok(ResolvedTarget {
-            path: resolved_file,
-            file_symbols: file_syms,
-            focused_symbols: chosen,
-        });
-    }
-
-    Err(ToolError::NotFound(format!(
-        "target `{raw_target}` not found in worktree or index"
-    )))
-}
-
-fn looks_like_file_path(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("::") {
-        return false;
-    }
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    const KNOWN_EXTS: &[&str] = &[
-        ".py",
-        ".rs",
-        ".go",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".mjs",
-        ".cjs",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".hpp",
-        ".md",
-        ".markdown",
-        ".toml",
-        ".json",
-        ".jsonl",
-        ".yaml",
-        ".yml",
-        ".sh",
-        ".txt",
-    ];
-    KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
 fn collect_lookup_keys(resolved_path: Option<&str>, symbols: &[SymbolRecord]) -> BTreeSet<String> {
@@ -890,7 +738,7 @@ fn is_test_caller(
         return Ok(cached);
     }
     let named = store.symbols_named(scope, &edge.src)?;
-    let is_test = named.iter().any(|s| s.is_test);
+    let is_test = named.iter().any(|s| s.id == edge.src && s.is_test);
     sym_test_cache.insert(edge.src.clone(), is_test);
     Ok(is_test)
 }
@@ -1409,44 +1257,6 @@ fn redact_symbol_record(sym: &SymbolRecord) -> SymbolRecord {
     let mut out = sym.clone();
     if let Some(ref sig) = out.signature {
         out.signature = Some(redact_as(sig, TextKind::from_path(&out.file)).text);
-    }
-    out
-}
-
-fn strip_redundant_file_prefix(raw: &str, header_file: &str) -> String {
-    if header_file.is_empty() {
-        return raw.to_string();
-    }
-    if let Some(rest) = raw.strip_prefix(header_file) {
-        if let Some(stripped) = rest.strip_prefix("::") {
-            if !stripped.is_empty() {
-                return stripped.to_string();
-            }
-        }
-    }
-    raw.to_string()
-}
-
-fn compact_outline_symbol(
-    sym: &SymbolRecord,
-    header_file: Option<&str>,
-    is_batch: bool,
-) -> SymbolRecord {
-    let mut out = redact_symbol_record(sym);
-    out.blob_sha = None;
-    if let Some(ref sig) = out.signature {
-        out.signature = Some(compact_one_line_preview(sig, MAX_OUTLINE_SIGNATURE_CHARS));
-    }
-    if let Some(hf) = header_file.filter(|f| *f == out.file) {
-        out.id = strip_redundant_file_prefix(&out.id, hf);
-        out.qualified_name = strip_redundant_file_prefix(&out.qualified_name, hf);
-        if let Some(ref parent) = out.parent_symbol {
-            let stripped = strip_redundant_file_prefix(parent, hf);
-            out.parent_symbol = (!stripped.is_empty()).then_some(stripped);
-        }
-        if is_batch {
-            out.file.clear();
-        }
     }
     out
 }

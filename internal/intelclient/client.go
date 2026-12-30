@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -612,6 +613,9 @@ func resolveRepoScopedPath(raw string, scope RepoScope) (string, error) {
 	return CanonicalizePath(trimmed, inWT)
 }
 
+// lineSuffix is the `:12` or `:12-40` after a path.
+var lineSuffix = regexp.MustCompile(`:\d+(-\d+)?$`)
+
 func canonicalizeTargetIfPath(raw string, scope RepoScope) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
@@ -629,6 +633,8 @@ func canonicalizeTargetIfPath(raw string, scope RepoScope) string {
 		} else {
 			return trimmed
 		}
+	} else if at := lineSuffix.FindStringIndex(trimmed); at != nil {
+		pathPart, symSuffix = trimmed[:at[0]], trimmed[at[0]:]
 	}
 
 	inWT := scope.inWorktreeBase()
@@ -714,8 +720,12 @@ func (c *Client) Doctor(ctx context.Context, scope RepoScope) Response {
 }
 
 func (c *Client) Inspect(ctx context.Context, scope RepoScope, params InspectParams) Response {
-	if params.Target != "" {
+	// The target of `find` is a pattern, and a glob in Path is no file.
+	if params.Operation != "find" {
 		params.Target = canonicalizeTargetIfPath(params.Target, scope)
+	}
+	if !strings.ContainsAny(params.Path, "*?[{") {
+		params.Path = canonicalizeTargetIfPath(params.Path, scope)
 	}
 	if len(params.Targets) > 0 {
 		out := make([]string, len(params.Targets))

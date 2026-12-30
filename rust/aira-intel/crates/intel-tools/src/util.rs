@@ -98,18 +98,6 @@ pub fn normalize_rel_path(worktree_dir: &Path, raw: &str) -> String {
     out.join("/")
 }
 
-/// Returns `true` if `qualified_name` equals `sym_part` or ends with `sym_part`
-/// immediately after a `::` or `.` qualifier separator.
-pub fn qualified_name_matches_suffix(qualified_name: &str, sym_part: &str) -> bool {
-    if qualified_name == sym_part {
-        return true;
-    }
-    let Some(prefix) = qualified_name.strip_suffix(sym_part) else {
-        return false;
-    };
-    prefix.ends_with("::") || prefix.ends_with('.')
-}
-
 fn lexical_clean_abs(p: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     let mut depth = 0usize;

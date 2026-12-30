@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::domain::{
     CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
-    LedgerClassSchema, LedgerRecord, SourceSlice, SymbolRecord,
+    LedgerClassSchema, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
 };
 
 // ---------------------------------------------------------------------------
@@ -22,6 +22,8 @@ pub enum InspectOperation {
     Target,
     Symbol,
     Outline,
+    /// `target` is part of a name, a regular expression over names, or a quoted string.
+    Find,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,12 @@ pub struct InspectParams {
     pub operation: InspectOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<Vec<String>>,
+    /// `find` only: the kinds of symbols to look for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<SymbolKind>>,
+    /// `find` only: the file, directory or glob to look in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Adds the last commits that touch the target. Off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_commits: Option<bool>,
@@ -47,6 +55,12 @@ pub struct InspectParams {
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
+}
+
+impl CallerGroups {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -100,8 +114,23 @@ pub struct InspectBatchItem {
     pub result: Option<Box<InspectResult>>,
 }
 
+/// One file or subdirectory in the outline of a directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineEntry {
+    pub path: String,
+    /// How many indexed files a subdirectory holds. Absent for a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
+    /// The first line of its own documentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// The names of its main symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<String>,
+}
+
 /// The fields are in the order in which a reader needs them, which is the order on the wire.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InspectResult {
     pub target: String,
     pub operation: InspectOperation,
@@ -109,11 +138,20 @@ pub struct InspectResult {
     pub resolved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `outline`: what the file says about itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// `outline` of a directory: its files and subdirectories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<OutlineEntry>,
+    /// `find`: one `path:line kind name | source line` each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<SourceSlice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<SymbolRecord>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "CallerGroups::is_empty")]
     pub callers: CallerGroups,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callees: Vec<EdgeRecord>,

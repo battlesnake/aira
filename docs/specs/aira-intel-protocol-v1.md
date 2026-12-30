@@ -198,7 +198,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 - **`doctor`** *(v1.1, repo scope optional)*: `params: {}` -> inspects daemon, registered repos, indexes, and optional GPU sidecars, returning `DoctorResult`: `{"daemon_pid": <u32>, "version": "<semver>", "socket_path": "<path>", "checks": [{"name", "status", "detail"}]}`. `status` is one of `ok`, `ready`, `missing`, `not_configured`, `building`, `warning`, `error`, `unreachable`. The CLI derives the verdict: `error` and `unreachable` give `E_INTEL_DOCTOR_FAILED` (exit 1), a status it does not know gives `U_INTEL_UNEVALUATED` (exit 3), and `project:` checks (other registered projects) are shown but decide nothing.
 
 ### 3.6 Deadline of a Read
-`aira_inspect`, `aira_docs`, `aira_impact` (except `diff_diagnostics`), `aira_diagnose`, `metrics` and `doctor` share a small pool of read workers. The service stops a read before the client gives up: index lookups end at `timeout_ms` minus a margin (a fifth of it, at most 3 s).
+`aira_inspect`, `aira_docs`, `aira_impact` (except `diff_diagnostics`), `aira_diagnose`, `metrics` and `doctor` share a small pool of read workers. The service stops a read before the client gives up: index lookups end at `timeout_ms` minus a margin (a fifth of it, at least 300 ms and at most 3 s). With a `timeout_ms` of 300 or less a read is not started, and `U_INTEL_TIMEOUT` says so.
 - A read that is still queued then never starts: `unevaluated`, `U_INTEL_TIMEOUT`.
 - A read that is running stops at its next index lookup. A repo plugin that it runs gets no more than the time that is left.
 - `aira_inspect` and `aira_diagnose` then return what they have: `partial_facts_only`, `W_INTEL_PARTIAL_FACTS`, `truncated: true`. `message` gives the deadline, and `aira_inspect` names the incomplete parts in `warnings`.
@@ -211,13 +211,14 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 All five tools are exposed via `aira mcp` with `readOnlyHint: true`, `destructiveHint: false`, and accept face-level `scope_dir` (absolute path, AIRA-82).
 
 ### 4.1 `aira_inspect`
-Inspects a file or symbol: outline, exact AST symbol body slices, grouped callers/callees, covering tests/helpers, traceability IDs, local test command, and (on request) recent commits.
+Finds names and strings, outlines a file or directory, and inspects a file or symbol: exact AST symbol body slices, grouped callers/callees, covering tests/helpers, traceability IDs, local test command, and (on request) recent commits.
 
 - **Params (`InspectParams`):**
-  - `target?: string` (relative/absolute file path or symbol name; required unless `targets` is non-empty)
+  - `target?: string` (required unless `targets` is non-empty): a file, `path:line`, `path:start-end`, an id as an outline prints it, or the end of a qualified name; for `outline` also a directory; for `find` the pattern: a regular expression over symbol names, or a string in quotes
   - `targets?: string[]` *(v1.1)* (batch multi-target inspect, capped at `MAX_INSPECT_BATCH = 16`; single-target requests remain 100% backwards-compatible)
-  - `operation: "target" | "symbol" | "outline"` (required on MCP; defaults to `"target"` on CLI/RPC if omitted)
+  - `operation: "target" | "symbol" | "outline" | "find"` (required on MCP; defaults to `"target"` on CLI/RPC if omitted)
   - `names?: string[]` (symbol names to fetch for `operation: "symbol"`)
+  - `kinds?: SymbolKind[]`, `path?: string` (`find` only: the kinds of symbols, and the file, directory or glob to look in)
   - `include_slices?: bool` (include source slices; default `false` for `target`/`outline`, `true` for `symbol`)
   - `include_commits?: bool` (add `recent_commits`; default `false`)
   - `budget_tokens?: uint32` (default `2000`)
@@ -225,15 +226,20 @@ Inspects a file or symbol: outline, exact AST symbol body slices, grouped caller
 - **Result (`InspectResult`):** fields come in this order. The budget is spent on source, resolved calls, tests and citations, then on edges with `confidence: "name"`.
   - `target`, `operation`, `resolved_path?`
   - `warnings: string[]`
+  - `doc?: string` (`outline` of a file: its own leading doc)
+  - `entries?: {path: string, files?: usize, doc?: string, symbols?: string}[]` (`outline` of a directory; `files` is the number of files in a subdirectory that is not entered)
+  - `matches?: string[]` (`find`: `path:line kind name | source line`, or `path:line string in name | source line`)
   - `slices: SourceSlice[]` (a cut slice has `truncated: true` and the `end_line` it reaches)
-  - `symbols: SymbolRecord[]`
-  - `callers: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[], unresolved_name_matches?: usize, same_name_definitions?: usize, caller_note?: string}`
+  - `symbols: SymbolRecord[]` (an outline adds `doc` and leaves out `file`, `qualified_name`, `language` and `parent_symbol`, which the `id` says)
+  - `callers?: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[], unresolved_name_matches?: usize, same_name_definitions?: usize, caller_note?: string}`
   - `callees: EdgeRecord[]` (no import statements)
   - `tests: {path: string, symbol?: string, kind: "test"|"fixture"|"helper", distance: u8}[]` (at most 500, nearest first)
   - `test_command?: string`
   - `covers_ids: string[]`, `verifies_ids: string[]`
   - `recent_commits: CommitRecord[]` (up to 3, only with `include_commits`)
   - `batch?: InspectBatchItem[]` *(v1.1, omitted when empty)* (`{target, ok, code?, message?, result?}`)
+
+- **Names.** A name that several symbols have is `E_SELECTOR_AMBIGUOUS` (exit 2) and the message lists them as `path:line kind name`; tests count only if nothing else has the name. An unknown name is `E_NOT_FOUND` with the nearest ones. No operation takes a symbol that is only similar. `aira_impact` `preflight` resolves its targets in the same way.
 
 ### 4.2 `aira_docs`
 Deterministic Markdown section/ToC reader, `entry-v1` ledger lookup, weighted doc search, index insertion hints, and compact structural repo map.

@@ -164,6 +164,22 @@ pub trait IndexStore: Send + Sync {
         Ok(found)
     }
 
+    /// The symbols whose name or qualified name passes `keep`, in the files of the directory `dir`
+    /// (all files if it is empty). Looks at every name there. No order.
+    fn symbols_matching(
+        &self,
+        _scope: &WorktreeScope,
+        _dir: &str,
+        _keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<SymbolRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The indexed files in the directory `dir` and below it, sorted.
+    fn files_under(&self, _scope: &WorktreeScope, _dir: &str) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Whether `path` is a file of the index, seen through the worktree overlay.
     fn is_indexed_file(&self, scope: &WorktreeScope, path: &str) -> Result<bool, StoreError> {
         Ok(!self.symbols_in_file(scope, path)?.is_empty())

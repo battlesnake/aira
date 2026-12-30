@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -259,10 +261,26 @@ func TestMCPIntelBatchInspectAndDocsMap(t *testing.T) {
 		t.Fatalf("docs map error: %+v", resp.Error)
 	}
 
+	// The pattern of find is sent as it is, also when a file has that name.
+	if err := os.WriteFile(filepath.Join(repo, "hook"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"find","target":"../hook","kinds":["method"],"path":"*.go","scope_dir":%q}}}`, repo))
+	if resp.Error != nil {
+		t.Fatalf("find error: %+v", resp.Error)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(gotReqs) != 3 {
-		t.Fatalf("got %d requests, want 3", len(gotReqs))
+	if len(gotReqs) != 4 {
+		t.Fatalf("got %d requests, want 4", len(gotReqs))
+	}
+	var find intelclient.InspectParams
+	if err := json.Unmarshal(gotReqs[3].Params, &find); err != nil {
+		t.Fatal(err)
+	}
+	if find.Operation != "find" || find.Target != "../hook" || find.Path != "*.go" || !slices.Equal(find.Kinds, []string{"method"}) {
+		t.Fatalf("unexpected find params: %+v", find)
 	}
 	var p intelclient.InspectParams
 	if err := json.Unmarshal(gotReqs[1].Params, &p); err != nil {

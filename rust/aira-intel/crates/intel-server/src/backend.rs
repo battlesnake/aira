@@ -721,6 +721,8 @@ pub enum BackendError {
     NotProject(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("ambiguous: {0}")]
+    Ambiguous(String),
     #[error("invalid config: {0}")]
     ConfigInvalid(String),
     #[error("index is currently building: {0}")]
@@ -751,6 +753,10 @@ impl BackendError {
             }
             Self::NotFound(msg) => {
                 RpcResponse::error(request_id, codes::E_NOT_FOUND, msg, None, elapsed_ms)
+            }
+            Self::Ambiguous(msg) => {
+                let code = codes::E_SELECTOR_AMBIGUOUS;
+                RpcResponse::error(request_id, code, msg, None, elapsed_ms)
             }
             Self::ConfigInvalid(msg) => {
                 RpcResponse::error(request_id, codes::E_CONFIG_INVALID, msg, None, elapsed_ms)
@@ -908,6 +914,7 @@ fn map_tool_error(store: &dyn IndexStore, scope: &WorktreeScope, err: ToolError)
     match err {
         ToolError::InvalidArgument(msg) => BackendError::InvalidArgument(msg),
         ToolError::NotFound(msg) => BackendError::NotFound(msg),
+        ToolError::Ambiguous(msg) => BackendError::Ambiguous(msg),
         ToolError::NotProject(msg) => BackendError::NotProject(msg),
         ToolError::ConfigInvalid(msg) => BackendError::ConfigInvalid(msg),
         ToolError::Unevaluated {
@@ -2352,23 +2359,17 @@ fn extract_ledger_ids(text: &str) -> Vec<String> {
 
 /// Maps an [`RpcResponse`] onto the frozen protocol v1 CLI exit buckets (§3.4):
 /// - `0`: `ok` or `partial_facts_only`
-/// - `2`: bad arguments / config / not-project / not-found / protocol error
+/// - `2`: bad arguments / config / not-project / not-found / ambiguous / protocol error
 /// - `3`: `unevaluated` (never exit 0!)
 /// - `4`: internal or plugin error
 pub fn exit_code_for_response(resp: &RpcResponse) -> i32 {
     match resp.status {
         ResponseStatus::Ok | ResponseStatus::PartialFactsOnly => 0,
         ResponseStatus::Unevaluated => 3,
+        // Every other error code is about the request.
         ResponseStatus::Error => match resp.code.as_deref() {
-            Some(
-                codes::E_ARGUMENT_INVALID
-                | codes::E_NOT_PROJECT
-                | codes::E_NOT_FOUND
-                | codes::E_CONFIG_INVALID
-                | codes::E_INTEL_PROTOCOL,
-            ) => 2,
-            Some(codes::E_INTEL_INTERNAL | codes::E_INTEL_PLUGIN_FAILED) => 4,
-            _ => 4,
+            Some(codes::E_INTEL_INTERNAL | codes::E_INTEL_PLUGIN_FAILED) | None => 4,
+            Some(_) => 2,
         },
     }
 }
@@ -2378,6 +2379,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    // verifies: AIRA-430
+    #[test]
+    fn an_error_about_the_request_exits_2_and_one_of_the_server_4() {
+        let text = String::new;
+        for (error, exit) in [
+            (BackendError::InvalidArgument(text()), 2),
+            (BackendError::NotProject(text()), 2),
+            (BackendError::NotFound(text()), 2),
+            (BackendError::Ambiguous(text()), 2),
+            (BackendError::ConfigInvalid(text()), 2),
+            (BackendError::IndexBuilding(text()), 3),
+            (BackendError::PluginFailed(text()), 4),
+            (BackendError::Internal(text()), 4),
+        ] {
+            let said = format!("{error:?}");
+            let exits = exit_code_for_response(&error.into_response("r", 0));
+            assert_eq!(exits, exit, "{said}");
+        }
+    }
 
     #[test]
     fn auto_sync_ignores_heavy_overlay_and_only_triggers_on_default_branch_drift() {
@@ -2616,6 +2637,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,
@@ -2662,6 +2685,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,
@@ -3267,6 +3292,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,
@@ -3295,6 +3322,8 @@ mod tests {
                     targets: Vec::new(),
                     operation: intel_proto::InspectOperation::Outline,
                     names: None,
+                    kinds: None,
+                    path: None,
                     include_slices: None,
                     include_commits: None,
                     budget_tokens: None,

@@ -79,7 +79,7 @@ SUBCOMMANDS:\n\
   ping        [--socket PATH] [--direct]\n\
   index       [--repo PATH] [--scip PATH] [--force] [--socket PATH] [--direct]\n\
   sync        [--repo PATH] [--force] [--socket PATH] [--direct]\n\
-  inspect     <TARGET> [--targets A,B,C] [--op target|symbol|outline] [--names A,B] [--include-slices] [--include-commits]\n\
+  inspect     <TARGET> [--targets A,B,C] [--op target|symbol|outline|find] [--names A,B] [--kind K,K] [--path P] [--include-slices] [--include-commits]\n\
               [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
   docs        --op section|toc|ledger|search|index_hint|map [--path PATH] [--section SEC]\n\
               [--ids ID1,ID2] [--query Q] [--budget N] [--repo PATH] [--socket PATH] [--direct]\n\
@@ -518,6 +518,8 @@ fn cmd_inspect(args: &[String]) -> i32 {
         "op",
         "operation",
         "names",
+        "kind",
+        "path",
         "include-slices",
         "include-commits",
         "budget",
@@ -558,15 +560,29 @@ fn cmd_inspect(args: &[String]) -> i32 {
         None | Some("target") => InspectOperation::Target,
         Some("symbol") => InspectOperation::Symbol,
         Some("outline") => InspectOperation::Outline,
+        Some("find") => InspectOperation::Find,
         Some(other) => {
             return emit_error(
                 "cli-inspect",
                 codes::E_ARGUMENT_INVALID,
-                format!("unknown inspect operation {other:?} (expected target|symbol|outline)"),
+                format!(
+                    "unknown inspect operation {other:?} (expected target|symbol|outline|find)"
+                ),
             );
         }
     };
 
+    let kinds = parse_csv_opt(&parsed, "kind").map(serde_json::to_value);
+    let kinds = match kinds
+        .map(|k| k.and_then(serde_json::from_value))
+        .transpose()
+    {
+        Ok(kinds) => kinds,
+        Err(e) => {
+            let message = format!("--kind: {e}");
+            return emit_error("cli-inspect", codes::E_ARGUMENT_INVALID, message);
+        }
+    };
     let budget = match parse_u32_opt(&parsed, "budget") {
         Ok(v) => v,
         Err(e) => return emit_error("cli-inspect", codes::E_ARGUMENT_INVALID, e),
@@ -585,6 +601,8 @@ fn cmd_inspect(args: &[String]) -> i32 {
         targets,
         operation,
         names: parse_csv_opt(&parsed, "names"),
+        kinds,
+        path: parsed.get("path").map(ToOwned::to_owned),
         include_slices: if parsed.has("include-slices") {
             Some(true)
         } else {

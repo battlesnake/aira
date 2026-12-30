@@ -241,6 +241,7 @@ impl<'a> ExtractCtx<'a> {
             start_line,
             end_line,
             signature,
+            doc: None,
             parent_symbol,
             is_test,
             blob_sha: self.blob_sha.clone(),

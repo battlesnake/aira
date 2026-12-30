@@ -34,7 +34,7 @@ use serde_json::Value;
 
 const REDACTED: &str = "[REDACTED]";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RedactionResult {
     pub text: String,
     pub redacted: bool,

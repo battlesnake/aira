@@ -23,21 +23,49 @@ pub enum SymbolKind {
     Other,
 }
 
+impl SymbolKind {
+    /// The name on the wire and in the index.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Module => "module",
+            Self::Class => "class",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Trait => "trait",
+            Self::Interface => "interface",
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::Const => "const",
+            Self::Var => "var",
+            Self::TypeAlias => "type_alias",
+            Self::Macro => "macro",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolRecord {
     pub id: String,
     pub name: String,
+    /// An outline leaves out this one, `language` and `file`: the id says the same.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub qualified_name: String,
     pub kind: SymbolKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub language: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,
     pub start_line: u32,
     pub end_line: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// The first paragraph of its doc comment, read from the file for an outline. Not indexed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_symbol: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_test: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_sha: Option<String>,

@@ -22,14 +22,16 @@ func registerIntelMCPTools(server *mcpServer) {
 	bindings := []mcpToolBinding{
 		makeIntelToolBinding(
 			intelclient.ToolInspect,
-			"Inspect one or up to 16 files/symbols in the caller's worktree: outline, AST symbol bodies, callers/callees split, covering tests and citations.",
+			"Find names and strings, outline a file or directory with doc comments, and inspect one or up to 16 files/symbols in the caller's worktree: AST symbol bodies, callers/callees split, covering tests and citations.",
 			mcpInputSchema{
 				Type: "object",
 				Properties: map[string]mcpProperty{
-					"target":          {Type: "string", Description: "Relative or absolute file path, or symbol name to inspect"},
+					"target":          {Type: "string", Description: "File, symbol name, an id from an outline (path::Type.name), or path:line and path:start-end. For outline also a directory. For find: a regular expression over symbol names (part of a name is enough), or a string in quotes"},
 					"targets":         {Type: "array", Items: map[string]string{"type": "string"}, Description: "Batch of up to 16 relative or absolute file paths, or symbol names to inspect in one call"},
-					"operation":       {Type: "string", Enum: []string{"target", "symbol", "outline"}, Description: "Operation: target (full anticipatory bundle), symbol (AST bodies for names), or outline (symbol/line index)"},
+					"operation":       {Type: "string", Enum: []string{"target", "symbol", "outline", "find"}, Description: "Operation: target (full anticipatory bundle), symbol (AST bodies for names), outline (the symbols of a file, or the files of a directory, with their docs), or find (symbols by name; quoted strings in source, such as keys)"},
 					"names":           {Type: "array", Items: map[string]string{"type": "string"}, Description: "Symbol names to fetch when operation is symbol"},
+					"kinds":           {Type: "array", Items: map[string]string{"type": "string"}, Description: "find: only these kinds of symbols, e.g. function, method, struct, class, const"},
+					"path":            {Type: "string", Description: "find: only in this file, directory or glob"},
 					"include_slices":  {Type: "boolean", Description: "Include bounded source slices in output"},
 					"include_commits": {Type: "boolean", Description: "Add the last 3 commits that touch the target (default false)"},
 					"budget_tokens":   {Type: "integer", Description: intelBudgetDescription},
@@ -308,10 +310,18 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 	if err != nil {
 		return intelclient.Response{}, err
 	}
-	if err := checkEnumValue("operation", op, []string{"target", "symbol", "outline"}); err != nil {
+	if err := checkEnumValue("operation", op, []string{"target", "symbol", "outline", "find"}); err != nil {
 		return intelclient.Response{}, err
 	}
 	names, err := decodeOptStringList(values, "names")
+	if err != nil {
+		return intelclient.Response{}, err
+	}
+	kinds, err := decodeOptStringList(values, "kinds")
+	if err != nil {
+		return intelclient.Response{}, err
+	}
+	path, err := decodeOptString(values, "path")
 	if err != nil {
 		return intelclient.Response{}, err
 	}
@@ -328,7 +338,9 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 		return intelclient.Response{}, err
 	}
 	hint := target
-	if hint == "" && len(targets) > 0 {
+	if op == "find" {
+		hint = path
+	} else if hint == "" && len(targets) > 0 {
 		hint = targets[0]
 	}
 	scope, errResp := resolveMCPIntelScope(ctx, scopeDir, hint, false)
@@ -340,6 +352,8 @@ func handleMCPInspect(ctx context.Context, values map[string]json.RawMessage, sc
 		Targets:        targets,
 		Operation:      op,
 		Names:          names,
+		Kinds:          kinds,
+		Path:           strings.TrimSpace(path),
 		IncludeSlices:  includeSlices,
 		IncludeCommits: includeCommits,
 		BudgetTokens:   budget,

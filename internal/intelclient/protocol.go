@@ -111,10 +111,13 @@ type Response struct {
 
 // InspectParams are the typed parameters for `aira_inspect`.
 type InspectParams struct {
-	Target        string   `json:"target,omitempty"`
-	Targets       []string `json:"targets,omitempty"`
-	Operation     string   `json:"operation"`
-	Names         []string `json:"names,omitempty"`
+	Target    string   `json:"target,omitempty"`
+	Targets   []string `json:"targets,omitempty"`
+	Operation string   `json:"operation"`
+	Names     []string `json:"names,omitempty"`
+	// Kinds and Path narrow the operation `find`, whose pattern is Target.
+	Kinds         []string `json:"kinds,omitempty"`
+	Path          string   `json:"path,omitempty"`
 	IncludeSlices *bool    `json:"include_slices,omitempty"`
 	// IncludeCommits adds the last commits that touch the target.
 	IncludeCommits *bool   `json:"include_commits,omitempty"`

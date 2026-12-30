@@ -236,6 +236,7 @@ impl ScipIngester for DefaultScipIngester {
                     start_line: range_start,
                     end_line: enc_end.max(range_end),
                     signature,
+                    doc: None,
                     parent_symbol: parent,
                     is_test,
                     blob_sha: None,

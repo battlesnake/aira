@@ -308,6 +308,20 @@ impl IntelServer {
     ) -> RpcResponse {
         let limits = ReadLimits::of(req.timeout_ms);
         let label = req.tool.as_str();
+        if limits.work.is_zero() {
+            let mut resp = RpcResponse::unevaluated(
+                &req.request_id,
+                codes::U_INTEL_TIMEOUT,
+                format!(
+                    "{label} was not started: its time limit must be more than {} ms, which are kept for the reply",
+                    (MIN_REPLY_SLACK * 2).as_millis()
+                ),
+                None,
+                elapsed_ms(start),
+            );
+            resp.queue_ms = Some(0);
+            return resp;
+        }
         let work_by = start + limits.work;
         let started = Arc::new(OnceLock::new());
         let started_in_worker = Arc::clone(&started);
@@ -716,6 +730,9 @@ impl IntelServer {
     }
 }
 
+/// The least time kept between the end of the work, the reply, and the client's own limit.
+const MIN_REPLY_SLACK: Duration = Duration::from_millis(150);
+
 /// How long a read may take, counted from its arrival.
 #[derive(Clone, Copy)]
 struct ReadLimits {
@@ -731,9 +748,11 @@ impl ReadLimits {
             .map_or(DEFAULT_READ_TIMEOUT, Duration::from_millis)
             .min(MAX_READ_TIMEOUT);
         let margin = (client / 5).min(Duration::from_secs(3));
+        // Building a reply takes about as long whatever the limit is.
+        let slack = (margin / 3).max(MIN_REPLY_SLACK);
         Self {
-            work: client - margin,
-            reply: client - margin / 3,
+            work: client.saturating_sub(margin.max(slack * 2)),
+            reply: client.saturating_sub(slack),
         }
     }
 }
@@ -943,7 +962,9 @@ mod tests {
             (limits.work.as_millis(), limits.reply.as_millis())
         };
         assert_eq!(ms(None), (12_000, 14_000));
-        assert_eq!(ms(Some(1_500)), (1_200, 1_400));
+        assert_eq!(ms(Some(1_500)), (1_200, 1_350));
+        assert_eq!(ms(Some(500)), (200, 350));
+        assert_eq!(ms(Some(100)), (0, 0));
         assert_eq!(ms(Some(3_600_000)), (57_000, 59_000));
         assert_eq!(ms(Some(0)), (0, 0));
     }

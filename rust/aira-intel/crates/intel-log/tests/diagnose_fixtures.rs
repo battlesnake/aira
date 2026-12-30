@@ -286,6 +286,7 @@ FAILED tests/test_pricing.py::test_discount[tier-b] - ZeroDivisionError: divisio
             start_line: 10,
             end_line: 24,
             signature: Some("def apply_discount(amount, divisor):".to_string()),
+            doc: None,
             parent_symbol: None,
             is_test: false,
             blob_sha: None,

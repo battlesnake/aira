@@ -55,9 +55,9 @@ pub use tools::{
     DiagnoseResult, DiagnosticFinding, DiffDiagnosticsReport, DocsOperation, DocsParams,
     DocsResult, ExclusionsSummary, GpuMapSummary, ImpactNode, ImpactOperation, ImpactParams,
     ImpactResult, IndexHint, InspectBatchItem, InspectOperation, InspectParams, InspectResult,
-    LanguageCount, LedgerDetail, PrSnapshotReport, PreflightReport, RepoMapResult, ScoutParams,
-    StructuredQueryResult, TestCoverageItem, TestCoverageKind, TopDocSummary, UnitCount,
-    MAX_INSPECT_BATCH,
+    LanguageCount, LedgerDetail, OutlineEntry, PrSnapshotReport, PreflightReport, RepoMapResult,
+    ScoutParams, StructuredQueryResult, TestCoverageItem, TestCoverageKind, TopDocSummary,
+    UnitCount, MAX_INSPECT_BATCH,
 };
 pub use vector::{
     cosine_similarity, cosine_similarity_f16, decode_f16_le, encode_f16_le, f16_to_f32, f32_to_f16,
@@ -89,6 +89,8 @@ pub mod codes {
     pub const E_NOT_PROJECT: &str = "E_NOT_PROJECT";
     /// Named file, symbol, section, or log does not exist (exit 2).
     pub const E_NOT_FOUND: &str = "E_NOT_FOUND";
+    /// A name that several symbols have; the message lists them (exit 2).
+    pub const E_SELECTOR_AMBIGUOUS: &str = "E_SELECTOR_AMBIGUOUS";
     /// Invalid `.aira/config` or `"intel"` block (exit 2).
     pub const E_CONFIG_INVALID: &str = "E_CONFIG_INVALID";
     /// Protocol version mismatch, invalid frame, or unknown tool (exit 2).
