@@ -55,6 +55,18 @@ func registerMsgMCPTool(server *mcpServer) {
 				Type:        "string",
 				Description: "Sender agent filter for ls",
 			},
+			"all": {
+				Type:        "boolean",
+				Description: "On post: send to every session on this machine, once each, instead of to or project. Only for machine-wide conditions (disk, memory, an outage), not project talk",
+			},
+			"dry_run": {
+				Type:        "boolean",
+				Description: "On post: report who would receive it and store nothing",
+			},
+			"harness": {
+				Type:        "string",
+				Description: "On agents: only sessions of this harness (claude, agy, codex, opencode, or unknown for a chosen name)",
+			},
 			"project": {
 				Type:        "string",
 				Description: "Project label for post, ls or agents; a post with no to reaches the sessions working in this project",
@@ -310,6 +322,14 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if err != nil {
 			return core.Response{}, err
 		}
+		all, err := decodeOptBool(values, "all")
+		if err != nil {
+			return core.Response{}, err
+		}
+		dryRun, err := decodeOptBool(values, "dry_run")
+		if err != nil {
+			return core.Response{}, err
+		}
 		var ttlVal int64
 		if ttl != nil {
 			ttlVal = *ttl
@@ -326,6 +346,8 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 			TTLSeconds:     ttlVal,
 			ExpiresAt:      expiresAt,
 			IdempotencyKey: idemKey,
+			All:            all != nil && *all,
+			DryRun:         dryRun != nil && *dryRun,
 		})
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
@@ -482,7 +504,11 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if err != nil {
 			return core.Response{}, err
 		}
-		req, reqErr := core.BuildMsgAgentsRequest(project)
+		harness, err := decodeOptString(values, "harness")
+		if err != nil {
+			return core.Response{}, err
+		}
+		req, reqErr := core.BuildMsgAgentsRequest(project, harness)
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
