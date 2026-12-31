@@ -254,6 +254,10 @@ type ConfineRecord struct {
 	// it inherits Command's known gap: SupervisorPID comes from the scope directory
 	// name, so a reused PID could carry another process's environment.
 	Pane *string `json:"pane"`
+	// PaneError is why this job's tmux server gave no window names (AIRA-442): the
+	// socket is missing, tmux is not installed, or the command failed. "" when Pane
+	// is nil for another reason.
+	PaneError string `json:"pane_error,omitempty"`
 	// CPUUsageUsec is the scope's CUMULATIVE cpu.stat `usage_usec` — total CPU
 	// time charged to this cgroup and its descendants since the cgroup was
 	// created, in microseconds — read live at listing time exactly as RSSBytes

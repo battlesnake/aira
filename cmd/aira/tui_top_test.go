@@ -909,7 +909,7 @@ func TestTopSessionCellSurfacesTheSessionWithoutTheHex(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid})
+			got, _ := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid}, nil)
 			if got != tc.want {
 				t.Fatalf("topSessionCell(%q)=%q, want %q", tc.owner, got, tc.want)
 			}
@@ -918,7 +918,7 @@ func TestTopSessionCellSurfacesTheSessionWithoutTheHex(t *testing.T) {
 
 	// The PID fallback is honest about an unestablished PID rather than printing
 	// "#unevaluated": with no owner AND no supervisor PID the cell is "unevaluated".
-	if got := topSessionCell(runner.ConfineRecord{Owner: "unknown"}); got != "unevaluated" {
+	if got, _ := topSessionCell(runner.ConfineRecord{Owner: "unknown"}, nil); got != "unevaluated" {
 		t.Fatalf("topSessionCell(unknown, nil pid)=%q, want unevaluated", got)
 	}
 }
@@ -1950,7 +1950,7 @@ func TestTopSessionCellPrefersPaneOverNamelessIdentifiers(t *testing.T) {
 		{"unknown owner, no pane", runner.ConfineUnknownOwner, nil, "#4242"},
 		{"hostile pane label is escaped", hash, pane("a[red]b\x1b"), tview.Escape("a[red]b'\\x1b'")},
 	} {
-		got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane})
+		got, _ := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane}, nil)
 		if got != tc.want {
 			t.Errorf("%s: topSessionCell=%q, want %q", tc.name, got, tc.want)
 		}
@@ -1983,7 +1983,7 @@ func TestTopSessionCellClaudeSessionOwner(t *testing.T) {
 		{"codex session, no pane", "codex-01890a5d-ac96-774b-bcce-b302099a8057", nil, "codex-099a8057"},
 		{"chosen codex- name beats pane", "codex-review", pane("deploy"), "codex-review"},
 	} {
-		got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane})
+		got, _ := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane}, nil)
 		if got != tc.want {
 			t.Errorf("%s: topSessionCell=%q, want %q", tc.name, got, tc.want)
 		}

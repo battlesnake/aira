@@ -4,8 +4,12 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,11 +153,14 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 // tmuxWindowNames returns "<server pid> <pane id>" -> raw window name for every
-// pane on the server behind socket.
+// pane on the server behind socket. An error is a sentence for the operator.
 func tmuxWindowNames(ctx context.Context, socket string) (map[string]string, error) {
 	path, err := exec.LookPath("tmux")
 	if err != nil {
-		return nil, err
+		return nil, errors.New("tmux is not installed")
+	}
+	if _, err := os.Stat(socket); errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("the tmux socket %s is missing", socket)
 	}
 	ctx, cancel := context.WithTimeout(ctx, confineTmuxTimeout)
 	defer cancel()
@@ -162,9 +169,14 @@ func tmuxWindowNames(ctx context.Context, socket string) (map[string]string, err
 	// would keep Output() waiting past the timeout.
 	cmd.WaitDelay = 100 * time.Millisecond
 	out := &cappedBuffer{max: confineTmuxOutputLimit}
-	cmd.Stdout = out
+	diagnostic := &cappedBuffer{max: 4096}
+	cmd.Stdout, cmd.Stderr = out, diagnostic
 	if err := cmd.Run(); err != nil {
-		return nil, err
+		line, _, _ := strings.Cut(strings.TrimSpace(diagnostic.buf.String()), "\n")
+		if ctx.Err() != nil {
+			line = "no answer within " + confineTmuxTimeout.String()
+		}
+		return nil, fmt.Errorf("tmux list-panes failed: %s", cmp.Or(line, err.Error()))
 	}
 	names := make(map[string]string)
 	for _, line := range strings.Split(out.buf.String(), "\n") {
@@ -236,13 +248,13 @@ func resolveConfinePanes(ctx context.Context, byID map[string]ConfineRecord, ref
 		names = tmuxWindowNames
 	}
 	bySocket := make(map[string]map[string]string)
-	failed := make(map[string]bool)
+	failed := make(map[string]string)
 	for scopeID, ref := range refs {
-		if _, done := bySocket[ref.socket]; !done && !failed[ref.socket] {
+		if _, done := bySocket[ref.socket]; !done && failed[ref.socket] == "" {
 			if table, err := names(ctx, ref.socket); err == nil {
 				bySocket[ref.socket] = table
 			} else {
-				failed[ref.socket] = true
+				failed[ref.socket] = err.Error()
 			}
 		}
 		record := byID[scopeID]
@@ -250,6 +262,7 @@ func resolveConfinePanes(ctx context.Context, byID map[string]ConfineRecord, ref
 			label := confinePaneLabel(name, ref.pane)
 			record.Pane = &label
 		} else {
+			record.PaneError = failed[ref.socket]
 			record.UnevaluatedFields = append(record.UnevaluatedFields, "pane")
 		}
 		byID[scopeID] = record

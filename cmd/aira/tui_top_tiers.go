@@ -50,6 +50,7 @@ type tierUndo struct{ Owner, Tier string }
 // tierSession is one row of the Tiers view.
 type tierSession struct {
 	Owner, Name     string
+	StoredName      bool   // Name is a recorded one: tmux does not name the session now
 	Tier            string // "" while the daemon's tiers are unevaluated
 	Repos           []runner.ConfineSessionRepo
 	Running, Queued int
@@ -145,7 +146,9 @@ func tierSessions(list runner.ConfineListResult, recent map[string]tierSession, 
 	}
 	past := func(owner, name string, repos []runner.ConfineSessionRepo, lastMS int64) {
 		entry := session(owner)
-		entry.Name = cmp.Or(entry.Name, name)
+		if entry.Name == "" && name != "" {
+			entry.Name, entry.StoredName = name, true
+		}
 		if !entry.working() {
 			entry.LastMS, entry.Repos = max(entry.LastMS, lastMS), repos
 		}
@@ -309,6 +312,9 @@ func tiersViewModel(list runner.ConfineListResult, sessions []tierSession, tiers
 			if !session.working() && session.LastMS < nowMS-tiersWindow.Milliseconds() {
 				row.Style = rowStyleDim
 			}
+			if session.working() && session.StoredName {
+				row.Styles = []string{cellDim}
+			}
 			model.Rows = append(model.Rows, row)
 		}
 		model.Rows[header].Cells = []string{bandTitle(band, total, working, historyRead)}
@@ -334,12 +340,16 @@ func (s tierSession) inspect(labels map[string]string, nowMS int64, historyRead 
 	if !s.working() && s.LastMS > 0 {
 		last += " (" + time.UnixMilli(s.LastMS).Format("2006-01-02 15:04") + ")"
 	}
+	name := topPrintable(cmp.Or(s.Name, "- (no window name known)"))
+	if s.StoredName {
+		name += " (last recorded name)"
+	}
 	repos := make([]string, 0, len(s.Repos))
 	for _, repo := range s.Repos {
 		repos = append(repos, labels[repo.Repo]+" ["+repo.Repo+"]")
 	}
 	return strings.Join([]string{
-		"session: " + topPrintable(cmp.Or(s.Name, "- (no window name known)")) + "  harness: " + sessionHarnessName(s.Owner),
+		"session: " + name + "  harness: " + sessionHarnessName(s.Owner),
 		"owner: " + topPrintable(s.Owner),
 		"tier: " + cmp.Or(s.Tier, "unevaluated"),
 		fmt.Sprintf("jobs: %d running, %d queued  last job: %s", s.Running, s.Queued, last),
@@ -547,6 +557,27 @@ func onTierSet(state tuiState, reply json.RawMessage) tuiState {
 	return rebuildTiers(state)
 }
 
+// namesUnread is why tmux gave no window name for some listed job, "" when it did
+// for all.
+func namesUnread(state tuiState) string {
+	list := topSnapshot(state)
+	if list == nil {
+		return ""
+	}
+	for _, record := range slices.Concat(list.Scopes, list.Queued) {
+		if record.PaneError != "" {
+			return record.PaneError
+		}
+	}
+	return ""
+}
+
+// historyWanted reports whether the active view needs the run history: the Tiers
+// view for its rows, any top view for the names tmux did not give.
+func historyWanted(state tuiState) bool {
+	return state.Active == viewTiers || isTopView(state.Active) && namesUnread(state) != ""
+}
+
 func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty bool) (tuiState, []tuiCmd) {
 	panel.Status, panel.ErrorCode = panelReady, ""
 	switch {
@@ -556,6 +587,13 @@ func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty 
 		panel.Status, panel.ErrorCode = panelError, result.Sessions.Reason
 	default:
 		state.Tiers.History = result.Sessions
+		state.Top.StoredNames = map[string]string{}
+		for _, session := range result.Sessions.Sessions {
+			state.Top.StoredNames[session.Owner] = session.SessionName
+		}
+		if list := topSnapshot(state); list != nil {
+			state = rebuildTopFromSnapshot(state, *list)
+		}
 	}
 	state.Panels[viewTiers] = panel
 	state = rebuildTiers(state)
@@ -566,7 +604,7 @@ func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty 
 }
 
 func scheduleTiersHistory(state tuiState) (tuiState, []tuiCmd) {
-	if state.Active != viewTiers || state.PendingRefresh[viewTiers] {
+	if !historyWanted(state) || state.PendingRefresh[viewTiers] {
 		return state, nil
 	}
 	state.PendingRefresh[viewTiers] = true

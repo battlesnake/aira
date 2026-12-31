@@ -41,10 +41,10 @@ func numberCell(text string, value *int64) topCell {
 }
 
 // topLook is what a job's cells need beside the job: the sessions' tiers (nil
-// when unevaluated), and which text the last column shows.
+// when unevaluated) and last recorded names, and which text the last column shows.
 type topLook struct {
-	marks map[string]string
-	cwd   bool
+	marks, names map[string]string
+	cwd          bool
 }
 
 func (look topLook) lastText(record runner.ConfineRecord) *string {
@@ -145,8 +145,11 @@ var topColumns = []topColumn{
 		return numberCell(topVRAMCell(job.vram), job.vram)
 	}},
 	{"SESSION", false, func(job topJob, look topLook) topCell {
-		text := topSessionCell(job.record)
+		text, stored := topSessionCell(job.record, look.names)
 		cell := wordCell(text + topTierSuffix(job.record.ScopeID, look.marks))
+		if stored {
+			cell.style = cellDim
+		}
 		cell.missing = text == "unevaluated"
 		return cell
 	}},
@@ -269,7 +272,7 @@ func topRepoKey(repo *string) string {
 func topRecordMatchesFilter(record runner.ConfineRecord, look topLook, needleLower string) bool {
 	owner := topSessionOwnerKey(record)
 	shown := []string{record.Name, topSessionOwnerDisplay(owner)}
-	if session := topSessionCell(record); session != "unevaluated" {
+	if session, _ := topSessionCell(record, look.names); session != "unevaluated" {
 		shown = append(shown, session)
 	}
 	if tier := look.marks[owner]; tier != "" {

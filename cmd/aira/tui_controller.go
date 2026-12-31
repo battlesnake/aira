@@ -756,11 +756,17 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 	if dirty {
 		return requestPanelRefresh(state, result.View)
 	}
+	var commands []tuiCmd
 	if result.View == viewTop && isTopView(state.Active) && !state.PendingRefresh[viewTop] && !state.Top.Paused {
 		state.PendingRefresh[viewTop] = true
-		return state, []tuiCmd{{Kind: cmdScheduleRefresh, View: viewTop, Backoff: topRefreshInterval}}
+		commands = append(commands, tuiCmd{Kind: cmdScheduleRefresh, View: viewTop, Backoff: topRefreshInterval})
 	}
-	return state, nil
+	if result.View == viewTop && historyWanted(state) && !state.Panels[viewTiers].InFlight && !state.PendingRefresh[viewTiers] {
+		var history []tuiCmd
+		state, history = requestPanelRefresh(state, viewTiers)
+		commands = append(commands, history...)
+	}
+	return state, commands
 }
 
 func onTopHighlight(state tuiState, tableRow int) tuiState {
@@ -849,7 +855,7 @@ func onTUIRefreshDue(state tuiState, view tuiView) (tuiState, []tuiCmd) {
 	if view == viewTop && state.Top.Paused {
 		return state, nil
 	}
-	if view == viewTiers && (state.Top.Paused || state.Active != viewTiers) {
+	if view == viewTiers && (state.Top.Paused || !historyWanted(state)) {
 		return scheduleTiersHistory(state)
 	}
 	return requestPanelRefresh(state, view)

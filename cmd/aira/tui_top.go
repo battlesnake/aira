@@ -186,6 +186,9 @@ type topTick struct {
 	Notice        string
 	// Only limits the view to some of the jobs (AIRA-434).
 	Only topLimit
+	// StoredNames is each session's last recorded name, from the run history: shown
+	// for one tmux does not name now.
+	StoredNames map[string]string
 }
 
 // topLimit is a session's jobs, a repository's, or a session's in one repository;
@@ -322,7 +325,7 @@ func formatConfineAgeShort(seconds int64) string {
 }
 
 func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel, topTick) {
-	look := topLook{marks: topSessionTierMarks(result.SessionTiers), cwd: previous.ShowCwd}
+	look := topLook{marks: topSessionTierMarks(result.SessionTiers), names: previous.StoredNames, cwd: previous.ShowCwd}
 	model := panelModel{Headers: topHeaders(look), SortColumn: previous.Sort.Column, SortMarker: previous.Sort.marker()}
 	if result.Verdict == "unevaluated" {
 		reason := strings.TrimSpace(result.Reason)
@@ -737,26 +740,30 @@ func topKillText(record runner.ConfineRecord) string {
 }
 
 // topSessionCell names a job's session: the name it was given, its tmux window,
-// or its short id.
-func topSessionCell(record runner.ConfineRecord) string {
+// its last recorded name when tmux does not name it now (stored), else its short
+// id.
+func topSessionCell(record runner.ConfineRecord, names map[string]string) (text string, stored bool) {
 	owner := strings.TrimSpace(record.Owner)
 	short, session := runner.ShortConfineSessionOwner(owner)
 	chosen := runner.ConfineOwnerIsAttested(owner) && !isWorktreeHash(owner) && !session
 	if !chosen && record.Pane != nil && *record.Pane != "" {
-		return topUntrustedCell(record.Pane)
+		return topUntrustedCell(record.Pane), false
+	}
+	if name := names[topSessionOwnerKey(record)]; !chosen && record.Pane == nil && name != "" {
+		return topUntrustedCell(&name), true
 	}
 	switch {
 	case isWorktreeHash(owner):
-		return owner[:8]
+		return owner[:8], false
 	case session:
-		return short
+		return short, false
 	case owner == "" || owner == runner.ConfineUnknownOwner:
 		if record.SupervisorPID != nil {
-			return "#" + strconv.Itoa(*record.SupervisorPID)
+			return "#" + strconv.Itoa(*record.SupervisorPID), false
 		}
-		return "unevaluated"
+		return "unevaluated", false
 	}
-	return owner
+	return owner, false
 }
 
 // topSessionTierMarks is nil only for an unevaluated table: a loaded empty one

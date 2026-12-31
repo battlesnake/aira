@@ -58,6 +58,8 @@ type tuiRuntime struct {
 	topFilterInput       *tview.InputField
 	topDetailPane        *tview.TextView
 	topKeyLegend         *tview.TextView
+	dashboard            *tview.Flex
+	namesNotice          *tview.TextView
 	topFilterWasOpen     bool
 	topLogTailSeq        uint64
 	topLogTailFetching   string
@@ -305,12 +307,14 @@ func (r *tuiRuntime) buildWidgets() {
 		}
 		r.panelPages.AddPage(string(view), content, true, false)
 	}
-	dashboard := tview.NewFlex().SetDirection(tview.FlexRow).
+	r.namesNotice = tview.NewTextView().SetWrap(false).SetTextColor(tcell.ColorYellow)
+	r.dashboard = tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(r.tabs, 1, 0, false).
+		AddItem(r.namesNotice, 0, 0, false).
 		AddItem(r.panelPages, 0, 1, true)
 	r.paletteList = r.makePaletteList()
 	r.outerPages = tview.NewPages().
-		AddPage(dashboardPage, dashboardFrame{Flex: dashboard, inFront: r.dashboardInFront}, true, true).
+		AddPage(dashboardPage, dashboardFrame{Flex: r.dashboard, inFront: r.dashboardInFront}, true, true).
 		AddPage(palettePage, centeredPrimitive(r.paletteList, 80, 22), true, false)
 	r.app.SetRoot(r.outerPages, true)
 	r.app.SetInputCapture(r.captureInput)
@@ -571,6 +575,12 @@ func (r *tuiRuntime) render() {
 	if shown, _ := r.panelPages.GetFrontPage(); shown != string(view) {
 		r.panelPages.SwitchToPage(string(view))
 	}
+	lines := 0
+	if why := namesUnread(r.state); isTopView(view) && why != "" {
+		lines = 1
+		r.namesNotice.SetText("no tmux window names: " + topPrintable(why) + "; a dimmed session name is its last recorded one")
+	}
+	r.dashboard.ResizeItem(r.namesNotice, lines, 0)
 	panel := r.state.Panels[view]
 	model := panel.Model
 	switch view {
