@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -211,8 +212,47 @@ func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent
 	if err := bs.FinishWake(ctx, d.Notice, out); err != nil {
 		log.Printf("aira daemon: record board wake: %v", err)
 	}
+	s.countBoardWake(agent, out.Result)
 	d.Wake.Result, d.Wake.Reason = out.Result, out.Reason
 	return d.Wake
+}
+
+// countBoardWake counts what a wake came to, for `aira install --status`.
+func (s *Server) countBoardWake(agent string, result domain.WakeResult) {
+	s.recordVerbUse(map[string]any{
+		"verb": VerbUseBoardWake + "-" + string(result), "face": VerbUseFaceHook, "harness": runner.SessionHarnessOfName(agent),
+	})
+}
+
+// connectedSessions counts the sessions with a waiter or a plugin, per harness.
+func (s *Server) connectedSessions() map[string]int {
+	s.boardWaitersMu.Lock()
+	defer s.boardWaitersMu.Unlock()
+	counts := map[string]int{}
+	for agent := range s.boardWaiters {
+		counts[runner.SessionHarnessOfName(agent)]++
+	}
+	for agent, ses := range s.pluginSessions {
+		if s.boardWaiters[agent] == nil && s.admitNowTime().Sub(ses.listed) < pluginListedFor {
+			counts[runner.SessionHarnessOfName(agent)]++
+		}
+	}
+	return counts
+}
+
+// FetchBoardAgents asks a running daemon for its agents. It never starts one.
+func FetchBoardAgents(paths Paths) (domain.ListAgentsResult, error) {
+	var res domain.ListAgentsResult
+	ctx, cancel := context.WithTimeout(context.Background(), dumpHistoryTimeout)
+	defer cancel()
+	frame, err := Exchange(ctx, paths.SocketPath, RequestFrame{Proto: ProtocolVersion, Request: core.Request{Verb: core.VerbMsgAgents, Args: map[string]any{}}})
+	if err != nil {
+		return res, err
+	}
+	if !frame.OK {
+		return res, errors.New(frame.Error)
+	}
+	return res, json.Unmarshal(frame.Data, &res)
 }
 
 // wakeRoute returns how agent can be woken now; the store calls it with the

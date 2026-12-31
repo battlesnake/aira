@@ -91,12 +91,28 @@ type BoardAgent struct {
 	Agent    string   `json:"agent"`
 	Projects []string `json:"projects"`
 	LastSeen string   `json:"last_seen"`
+	// Unread and UnreadDirect count what its next unscoped poll returns;
+	// UnreadMore says that others follow.
+	Unread       int  `json:"unread"`
+	UnreadDirect int  `json:"unread_direct"`
+	UnreadMore   bool `json:"unread_more,omitempty"`
+	// Harness is set once a hook of that harness has checked the board.
+	Harness string `json:"harness,omitempty"`
+	// WakeVia is the route by which it can be woken now, empty when there is none.
+	WakeVia string `json:"wake_via,omitempty"`
+	// LastWake is its last wake attempt.
+	LastWake *Wake `json:"last_wake,omitempty"`
 }
 
 // ListAgentsResult holds the most recently seen agents; Total counts them all.
 type ListAgentsResult struct {
 	Agents []BoardAgent `json:"agents"`
 	Total  int          `json:"total"`
+	// WakeOff is the owner's switch.
+	WakeOff bool `json:"wake_off,omitempty"`
+	// Connected counts, per harness, the sessions whose waiter or plugin is
+	// connected now, of all agents.
+	Connected map[string]int `json:"connected,omitempty"`
 }
 
 // EmptyAudienceWarning explains to a sender why nobody is told about msg and

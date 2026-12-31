@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"aira/internal/daemon"
+	"aira/internal/domain"
 	"aira/internal/store"
 )
 
@@ -1024,11 +1025,19 @@ func TestBoardHooksStatusReportsChecksPerHarness(t *testing.T) {
 			row("msg-hook-check-skipped", "agy", 100),
 			row("msg-hook-check-skipped", "agy", 24),
 			row("msg-poll", "opencode", 9),
+			row("board-wake-handed", "codex", 7),
+			row("board-wake-not-woken", "codex", 2),
+			row("board-wake-not-woken", "agy", 1),
 		}}, nil
+	}
+	d.boardAgents = func(daemon.Paths) (domain.ListAgentsResult, error) {
+		return domain.ListAgentsResult{WakeOff: true, Connected: map[string]int{"claude": 3, "unknown": 1}}, nil
 	}
 	status := boardHookStatusOutput(t, d, state)
 	for _, want := range []string{
 		"board hook checks, last 14 days (counting since 2026-12-24): claude=40, agy=126 (nudged 2, skipped 124), codex=0, opencode=0\n",
+		"board wakes, last 14 days: claude=0, agy=1 (not-woken 1), codex=9 (handed 7, not-woken 2), opencode=0\n",
+		"board wake: off; sessions connected now: claude=3, agy=0, opencode=0; codex: no program recorded\n",
 		"board hooks detail: opencode: installed, but no check was counted: ",
 	} {
 		if !strings.Contains(status+"\n", want) {

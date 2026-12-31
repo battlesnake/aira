@@ -26,6 +26,16 @@ type boardSession struct {
 	sessionID   string
 }
 
+// lastWake is the last attempt to wake the agent, nil when there was none.
+func (s boardSession) lastWake() *domain.Wake {
+	if s.wokenAt.IsZero() {
+		return nil
+	}
+	last := s.woken
+	last.At = s.wokenAt.Format(time.RFC3339)
+	return &last
+}
+
 func loadBoardSession(ctx context.Context, conn *sql.Conn, agent string) (boardSession, error) {
 	s := boardSession{agent: agent}
 	var notifiedAt, wokenAt string
@@ -265,11 +275,7 @@ func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func
 		}
 		s := u.session
 		d = domain.WakeDecision{SessionID: s.sessionID}
-		if !s.wokenAt.IsZero() {
-			last := s.woken
-			last.At = s.wokenAt.Format(time.RFC3339)
-			d.Last, d.LastAt = &last, s.wokenAt
-		}
+		d.Last, d.LastAt = s.lastWake(), s.wokenAt
 		off, err := loadWakeOff(ctx, conn)
 		if err != nil {
 			return err

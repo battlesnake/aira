@@ -642,6 +642,9 @@ func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
 
 	r.wantWake("no instance names it", r.post("peer", "oc-"+a), domain.WakeNotWoken, "no wake channel")
 	want("another directory's instance", r.pluginTick(true, there), "")
+	if got := r.connectedSessions(); len(got) != 1 || got["opencode"] != 1 {
+		t.Errorf("connected: %v", got)
+	}
 	want("its own instance", r.pluginTick(true, here), a)
 	last("not reported yet", domain.WakePending, "")
 	want("the next tick", r.pluginTick(true, here, map[string]any{"session_id": a}), "")
@@ -655,6 +658,9 @@ func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
 	r.pluginTick(true, here)
 	r.wantWake("while the instance ticks", r.post("peer", "oc-"+a), domain.WakePending, "")
 	r.advance(pluginListedFor)
+	if got := r.connectedSessions(); len(got) != 0 {
+		t.Errorf("connected after the instance is gone: %v", got)
+	}
 	r.wantWake("the instance is gone", r.post("peer", "oc-"+a), domain.WakeNotWoken, "no wake channel")
 	r.pluginTick(false, here)
 	last("the instance died before it read the answer", domain.WakeNotWoken, "did not take it")

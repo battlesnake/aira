@@ -169,6 +169,19 @@ func IsSessionName(harness, id, name string) bool {
 	return ok && derived == name && (harness != "codex" || isCanonicalLowerUUID(id))
 }
 
+// SessionHarnessOfName names the harness whose session prefix name has, else
+// UnknownHarness.
+func SessionHarnessOfName(name string) string {
+	if _, generated := ShortConfineSessionOwner(name); generated {
+		for _, h := range sessionHarnesses {
+			if strings.HasPrefix(name, h.Prefix) {
+				return h.Name
+			}
+		}
+	}
+	return UnknownHarness
+}
+
 // SessionName returns the name that a harness session id gives.
 func SessionName(harness, id string) (string, bool) {
 	for _, h := range sessionHarnesses {

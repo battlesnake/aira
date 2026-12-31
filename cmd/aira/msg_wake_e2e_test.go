@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,6 +57,30 @@ func TestBoardE2E_CodexIsWokenAfterItsFirstTurn(t *testing.T) {
 	got, _ := os.ReadFile(calls)
 	if want := "queue --thread " + wakeE2EUUID + " --message " + domain.BoardNotice(agent, domain.UnreadCounts{Direct: 1}) + "\n"; string(got) != want {
 		t.Errorf("codex got %q, want %q", got, want)
+	}
+
+	// The board shows it, and counts it with the posts that reached no session.
+	postTo(t, "agent-a", "cc-"+wakeE2EUUID, "for you")
+	var out ttyBuffer
+	if exit := runWithInput([]string{"msg", "agents"}, &out, io.Discard, strings.NewReader("")); exit != 0 {
+		t.Fatalf("agents: exit %d", exit)
+	}
+	line := regexp.MustCompile(`(?m)^  ` + agent + ` .* unread=1 \(direct 1\) harness=codex wake_via=codex-queue last_wake=handed via codex-queue 20.*$`)
+	if !strings.Contains(out.String(), " wake=on\n") || !line.MatchString(out.String()) {
+		t.Errorf("agents:\n%s", out.String())
+	}
+	report, err := daemon.FetchVerbUse(paths, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counted := map[string]int64{}
+	for _, row := range report.Rows {
+		if strings.HasPrefix(row.Verb, "board-wake") {
+			counted[row.Verb+"/"+row.Harness] = row.Count
+		}
+	}
+	if want := map[string]int64{"board-wake-handed/codex": 1, "board-wake-not-woken/claude": 1}; !maps.Equal(counted, want) {
+		t.Errorf("counted %v, want %v", counted, want)
 	}
 }
 

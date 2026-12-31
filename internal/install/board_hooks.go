@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"aira/internal/daemon"
+	"aira/internal/domain"
 	"aira/internal/runner"
 	"aira/internal/store"
 )
@@ -454,6 +455,7 @@ func reportBoardHooksStatus(d installDeps) {
 	)
 
 	reportBoardHookChecks(d, statuses)
+	reportBoardWake(d)
 
 	seenBinaries := map[string]bool{}
 	var binaries []string
@@ -505,10 +507,52 @@ func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
 		d.logf("board hook checks: none counted yet for any harness")
 		return
 	}
+	line, totals := countsPerHarness(report, daemon.VerbUseHookCheck)
+	var unseen []string
+	for _, h := range allBoardHookHarnesses {
+		if totals[h] == 0 && statuses[h].state != "absent" {
+			unseen = append(unseen, h)
+		}
+	}
+	d.logf("board hook checks, last %d days (counting since %s): %s", boardHookChecksDays, report.CountingSince, line)
+	for _, h := range unseen {
+		d.logf("board hooks detail: %s: installed, but no check was counted: either %s has not finished a turn since, or it does not load or run the hook", h, h)
+	}
+	line, _ = countsPerHarness(report, daemon.VerbUseBoardWake)
+	d.logf("board wakes, last %d days: %s", boardHookChecksDays, line)
+}
+
+// reportBoardWake says whether stopped sessions are woken and which could be now.
+//
+// covers: AIRA-435
+func reportBoardWake(d installDeps) {
+	paths, err := d.daemonPaths()
+	var board domain.ListAgentsResult
+	if err == nil {
+		board, err = d.boardAgents(paths)
+	}
+	if err != nil {
+		d.logf("board wake: unevaluated (%v)", err)
+		return
+	}
+	state, codex := "on", "no program recorded"
+	if board.WakeOff {
+		state = "off"
+	}
+	if rec, ok := runner.ReadCodexWake(runner.CodexWakePathFor(paths.StateHome)); ok {
+		codex = rec.Binary + " queue"
+	}
+	d.logf("board wake: %s; sessions connected now: claude=%d, agy=%d, opencode=%d; codex: %s",
+		state, board.Connected[HarnessClaude], board.Connected[HarnessAgy], board.Connected[HarnessOpenCode], codex)
+}
+
+// countsPerHarness sums the counted verbs prefix and prefix-<outcome> of each
+// harness, as text and as totals.
+func countsPerHarness(report store.VerbUseReport, prefix string) (string, map[string]int64) {
 	totals, outcomes := map[string]int64{}, map[string]map[string]int64{}
 	for _, row := range report.Rows {
-		suffix, isCheck := strings.CutPrefix(row.Verb, daemon.VerbUseHookCheck)
-		if !isCheck {
+		suffix, counted := strings.CutPrefix(row.Verb, prefix)
+		if !counted {
 			continue
 		}
 		totals[row.Harness] += row.Count
@@ -519,7 +563,7 @@ func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
 			outcomes[row.Harness][outcome] += row.Count
 		}
 	}
-	var line, unseen []string
+	var line []string
 	for _, h := range allBoardHookHarnesses {
 		text := fmt.Sprintf("%s=%d", h, totals[h])
 		if len(outcomes[h]) > 0 {
@@ -530,14 +574,8 @@ func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
 			text += " (" + strings.Join(parts, ", ") + ")"
 		}
 		line = append(line, text)
-		if totals[h] == 0 && statuses[h].state != "absent" {
-			unseen = append(unseen, h)
-		}
 	}
-	d.logf("board hook checks, last %d days (counting since %s): %s", boardHookChecksDays, report.CountingSince, strings.Join(line, ", "))
-	for _, h := range unseen {
-		d.logf("board hooks detail: %s: installed, but no check was counted: either %s has not finished a turn since, or it does not load or run the hook", h, h)
-	}
+	return strings.Join(line, ", "), totals
 }
 
 func xdgConfigHome(d installDeps, home string) string {

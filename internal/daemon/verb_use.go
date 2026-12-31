@@ -35,6 +35,10 @@ const (
 // check is counted as VerbUseHookCheck + "-" + its outcome; a bare row is older.
 const VerbUseHookCheck = "msg-hook-check"
 
+// VerbUseBoardWake is the counted name of what a wake came to, as
+// VerbUseBoardWake + "-" + the result, under the harness of the session.
+const VerbUseBoardWake = "board-wake"
+
 // VerbUseMaxDays bounds one read of the counts.
 const VerbUseMaxDays = 366
 

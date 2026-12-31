@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"aira/internal/daemon"
+	"aira/internal/domain"
 	"aira/internal/runner"
 	"aira/internal/store"
 
@@ -310,6 +311,7 @@ type installDeps struct {
 	daemonStop      func(daemon.Paths) error
 	verbUse         func(daemon.Paths, int) (store.VerbUseReport, error)
 	boardWake       func(paths daemon.Paths, off bool) error
+	boardAgents     func(daemon.Paths) (domain.ListAgentsResult, error)
 	sleep           func(time.Duration)
 	// readMemAvailable is THE MemAvailable reader (daemon.ReadMemAvailable, the
 	// same one the watchdog and the AIRA-103/106 effective ceiling use), crossing
@@ -403,6 +405,7 @@ func realInstallDeps() installDeps {
 		daemonPaths: daemon.PathsFromEnv, daemonStatus: daemon.Status, daemonStop: daemon.Stop, sleep: time.Sleep,
 		verbUse:          daemon.FetchVerbUse,
 		boardWake:        daemon.SetBoardWake,
+		boardAgents:      daemon.FetchBoardAgents,
 		readMemAvailable: daemon.ReadMemAvailable,
 		sliceUnit:        defaultSliceUnit, anchorUnit: defaultAnchorUnit, daemonUnit: defaultDaemonUnit,
 		cgroupRoot: cgroupRoot, etcRoot: defaultEtcRoot,

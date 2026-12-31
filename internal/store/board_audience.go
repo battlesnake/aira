@@ -156,16 +156,32 @@ func (db *DB) ListAgents(ctx context.Context, project string) (domain.ListAgents
 	if err := domain.ValidateBoardLabel("project", project); err != nil {
 		return domain.ListAgentsResult{}, err
 	}
-	var agents []domain.BoardAgent
-	err := db.withBoardRead(ctx, func(conn *sql.Conn) (err error) {
-		agents, err = loadBoardAgents(ctx, conn)
+	var res domain.ListAgentsResult
+	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
+		agents, err := loadBoardAgents(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if project != "" {
+			agents = slices.DeleteFunc(agents, func(a domain.BoardAgent) bool { return !slices.Contains(a.Projects, project) })
+		}
+		res.Total, res.Agents = len(agents), agents[:min(len(agents), domain.DefaultMsgListLimit)]
+		now := db.boardNowUTC()
+		for i := range res.Agents {
+			a := &res.Agents[i]
+			u, err := loadUnreadBoard(ctx, conn, a.Agent, now)
+			if err != nil {
+				return err
+			}
+			counts, err := u.counts(ctx, conn, now)
+			if err != nil {
+				return err
+			}
+			a.Unread, a.UnreadDirect, a.UnreadMore = counts.Total(), counts.Direct, counts.AtLeast
+			a.Harness, a.LastWake = u.session.harness, u.session.lastWake()
+		}
+		res.WakeOff, err = loadWakeOff(ctx, conn)
 		return err
 	})
-	if err != nil {
-		return domain.ListAgentsResult{}, err
-	}
-	if project != "" {
-		agents = slices.DeleteFunc(agents, func(a domain.BoardAgent) bool { return !slices.Contains(a.Projects, project) })
-	}
-	return domain.ListAgentsResult{Agents: agents[:min(len(agents), domain.DefaultMsgListLimit)], Total: len(agents)}, nil
+	return res, err
 }

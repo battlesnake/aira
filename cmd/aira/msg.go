@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -726,9 +727,21 @@ func runMsgAgents(ctx context.Context, argv []string, renderJSON bool, stdin io.
 	if renderJSON || !resp.OK || decErr != nil {
 		return render(resp, renderJSON, stdout, stderr)
 	}
-	_, _ = fmt.Fprintf(stdout, "agents=%d shown=%d\n", result.Total, len(result.Agents))
+	switched := "on"
+	if result.WakeOff {
+		switched = "off"
+	}
+	_, _ = fmt.Fprintf(stdout, "agents=%d shown=%d wake=%s\n", result.Total, len(result.Agents), switched)
 	for _, a := range result.Agents {
-		_, _ = fmt.Fprintf(stdout, "  %s projects=%s last_seen=%s\n", a.Agent, strings.Join(a.Projects, ","), a.LastSeen)
+		more, lastWake := "", "never"
+		if a.UnreadMore {
+			more = "+"
+		}
+		if a.LastWake != nil {
+			lastWake = wakeText(*a.LastWake)
+		}
+		_, _ = fmt.Fprintf(stdout, "  %s projects=%s last_seen=%s unread=%d%s (direct %d) harness=%s wake_via=%s last_wake=%s\n",
+			a.Agent, strings.Join(a.Projects, ","), a.LastSeen, a.Unread, more, a.UnreadDirect, cmp.Or(a.Harness, "-"), cmp.Or(a.WakeVia, "none"), lastWake)
 	}
 	return 0
 }

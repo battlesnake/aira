@@ -80,6 +80,7 @@ func (s *Server) boardWakeDue(ctx context.Context, args map[string]any) (core.Re
 		if err := bs.FinishWake(ctx, *n, out); err != nil {
 			log.Printf("aira daemon: record board wake of %s: %v", agent, err)
 		}
+		s.countBoardWake(agent, out.Result)
 	}
 	for _, o := range in.Outcomes {
 		agent, _ := runner.SessionName("opencode", o.SessionID)

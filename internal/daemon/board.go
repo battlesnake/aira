@@ -141,6 +141,9 @@ func (s *Server) handleBoardPost(ctx context.Context, bs domain.BoardStore, args
 	if to := res.Message.To; to != "" {
 		wake := s.wakeBoardAgent(ctx, bs, to)
 		res.Wake = &wake
+		if wake.Result == domain.WakeNotWoken && wake.At == "" {
+			s.countBoardWake(to, wake.Result) // refused without an attempt
+		}
 		// A name nobody has used says so already.
 		if res.Warning == "" {
 			res.Warning = domain.WakeWarning(to, wake)
@@ -357,6 +360,12 @@ func (s *Server) handleBoardAgents(ctx context.Context, bs domain.BoardStore, ar
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
+	for i := range res.Agents {
+		route, _, release := s.wakeRoute(res.Agents[i].Agent)
+		res.Agents[i].WakeVia = route(res.Agents[i].Harness, "").Via
+		release()
+	}
+	res.Connected = s.connectedSessions()
 	return core.Response{OK: true, Code: "OK", Data: res}
 }
 
