@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -199,32 +200,15 @@ func (s *Server) handleBoardReceipt(ctx context.Context, bs domain.BoardStore, a
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	s.receiptsStored(ctx, bs, []domain.ReceiptResult{res})
+	s.receiptsStored(res)
 	return core.Response{OK: true, Code: "OK", Data: res}
 }
 
-// receiptsStored tells the waits, and wakes the senders whose message was refused
-// or finished: a stopped sender may wait for just that.
-func (s *Server) receiptsStored(ctx context.Context, bs domain.BoardStore, results []domain.ReceiptResult) {
-	news := false
-	wake := map[string]bool{}
-	for _, res := range results {
-		if res.Idempotent {
-			continue
-		}
-		news = true
-		if res.Receipt.State != domain.ReceiptStateNacked && res.Receipt.State != domain.ReceiptStateDone {
-			continue
-		}
-		if msg, err := bs.GetMessage(ctx, res.Receipt.MsgID, "", false); err == nil {
-			wake[msg.From] = true
-		}
-	}
-	if news {
+// receiptsStored tells the waits that asked for receipts. It wakes no session:
+// see domain.WakeState.StartsTurn.
+func (s *Server) receiptsStored(results ...domain.ReceiptResult) {
+	if slices.ContainsFunc(results, func(res domain.ReceiptResult) bool { return !res.Idempotent }) {
 		s.boardNotifier.Notify()
-	}
-	for sender := range wake {
-		s.wakeBoardAgent(ctx, bs, sender)
 	}
 }
 
@@ -241,7 +225,7 @@ func (s *Server) executeReceiptBatch(ctx context.Context, bs domain.BoardStore, 
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	s.receiptsStored(ctx, bs, results)
+	s.receiptsStored(results...)
 	return core.Response{OK: true, Code: "OK", Data: MsgReceiptBatchResponse{Results: results}}
 }
 

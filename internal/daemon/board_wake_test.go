@@ -157,6 +157,16 @@ func (r *wakeRig) post(from, to string) domain.Wake {
 	return *res.Wake
 }
 
+// postID stores one direct message and returns its id.
+func (r *wakeRig) postID(from, to string) string {
+	r.t.Helper()
+	res, err := r.bs.PostMessage(context.Background(), domain.PostInput{From: from, To: to, Body: "x"})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return res.Message.ID
+}
+
 func (r *wakeRig) wantWake(why string, got domain.Wake, result domain.WakeResult, reason string) {
 	r.t.Helper()
 	if got.Result != result || !strings.Contains(got.Reason, reason) {
@@ -221,16 +231,18 @@ func (r *wakeRig) eventually(what string, ok func() bool) {
 	}
 }
 
-func (w *waiting) woken(why string) {
+func (w *waiting) woken(why string) (notice string) {
 	w.t.Helper()
 	select {
 	case res := <-w.reply:
 		if !strings.HasPrefix(res.Notice, "AIRA board: unread items") {
 			w.t.Fatalf("%s: reply %+v, want a notice", why, res)
 		}
+		return res.Notice
 	case <-testdeadline.After(5 * time.Second):
 		w.t.Fatalf("%s: not woken", why)
 	}
+	return ""
 }
 
 func (w *waiting) dismissed(why string) {
@@ -254,50 +266,99 @@ func (w *waiting) asleep(why string) {
 	}
 }
 
-// verifies: AIRA-435
+// verifies: AIRA-435, AIRA-445
 //
-// Only a direct message, a nack and a done wake a session.
+// Only a direct message wakes a session, by every route: no broadcast, no receipt
+// of any state and no received record does, when it is stored, at a tick, or when
+// a waiter connects. The wake then counts everything unread, once.
 func TestBoardWakeSet(t *testing.T) {
-	r := newWakeRig(t)
-	ctx := context.Background()
-	if err := r.bs.TouchBoardContact(ctx, "asker", []string{"p"}); err != nil {
-		t.Fatal(err)
+	const opencodeID = "ses_d41356f42ffelt6sSEuXwRpVsN"
+	const wakeAgy = "agy-71d781ac-ec12-4871-bfb4-cc9258f5e578"
+	for _, tc := range []struct{ route, agent string }{
+		{"claude waiter", wakeClaude}, {"agy watcher", wakeAgy}, {"wait under a chosen name", "asker"},
+		{"codex queue", wakeCodex}, {"opencode plugin", "oc-" + opencodeID},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			r, ctx := newWakeRig(t), context.Background()
+			r.admitNow = func() time.Time { return time.Unix(0, r.now.Load()) }
+			if err := r.bs.TouchBoardContact(ctx, tc.agent, []string{"p"}); err != nil {
+				t.Fatal(err)
+			}
+			var w *waiting
+			fetched := ""
+			switch tc.agent {
+			case wakeCodex:
+				boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": wakeCodex, "harness": "codex", "session_id": codexUUID, "turn_end": true}, true)
+			case "oc-" + opencodeID:
+			default:
+				w = r.wait(tc.agent)
+			}
+			// tick lets every route look once more.
+			tick := func() {
+				r.tick()
+				if tc.agent == "oc-"+opencodeID {
+					fetched += r.pluginTick(true, []string{opencodeID})
+				}
+			}
+			quiet := func(why string) {
+				t.Helper()
+				tick()
+				if w != nil {
+					w.asleep(why)
+					w = r.wait(tc.agent) // a session that connects with it unread
+					w.asleep(why + ", connecting")
+				}
+				if calls := r.codexCalls(); len(calls) != 0 || fetched != "" {
+					t.Fatalf("%s: codex runs %q, notices for %q", why, calls, fetched)
+				}
+				r.advance(domain.BoardNoticeRepeat)
+			}
+			tick()
+			if got := r.post("peer", ""); got.Result != "" {
+				t.Errorf("a broadcast reports a wake: %+v", got)
+			}
+			quiet("project broadcast")
+			if resp := r.handleBoardRequest(ctx, "msg-post", map[string]any{"from": "peer", "body": "x", "all": true}); !resp.OK {
+				t.Fatalf("post --all: %+v", resp)
+			}
+			quiet("machine broadcast")
+			for i, state := range []string{"received", "ack", "nack", "done"} {
+				by := fmt.Sprint("h", i)
+				id := r.postID(tc.agent, by)
+				if state == "received" {
+					r.read(by, 0)
+				} else if resp := r.handleBoardRequest(ctx, "msg-receipt", map[string]any{"msg_id": id, "by": by, "state": state, "reason": "why"}); !resp.OK {
+					t.Fatalf("%s: %+v", state, resp)
+				}
+				quiet(state)
+			}
+
+			tick()
+			got := r.post("peer", tc.agent)
+			tick()
+			counts := domain.BoardNotice(tc.agent, domain.UnreadCounts{Direct: 1, Subscribed: 2, Receipts: 3})
+			switch {
+			case w != nil:
+				r.wantWake("direct", got, domain.WakeHanded, "")
+				if notice := w.woken("direct"); notice != counts {
+					t.Errorf("woken with %q, want %q", notice, counts)
+				}
+				w = r.wait(tc.agent)
+				tick()
+				w.asleep("woken already")
+			case tc.agent == wakeCodex:
+				r.wantWake("direct", got, domain.WakeHanded, "")
+				if calls := r.codexCalls(); len(calls) != 1 || !strings.Contains(calls[0], counts) {
+					t.Errorf("codex runs %q, want one with %q", calls, counts)
+				}
+			default:
+				r.wantWake("direct", got, domain.WakePending, "")
+				if tick(); fetched != opencodeID {
+					t.Errorf("notices for %q, want one for %q", fetched, opencodeID)
+				}
+			}
+		})
 	}
-	w := r.wait("asker")
-	if got := r.post("peer", ""); got.Result != "" {
-		t.Errorf("a broadcast reports a wake: %+v", got)
-	}
-	r.tick()
-	w.asleep("broadcast")
-	answer := func(by string, state domain.ReceiptState) {
-		t.Helper()
-		r.post("asker", by)
-		msgs, err := r.bs.ListMessages(ctx, domain.ListMessagesInput{To: by})
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp := r.handleBoardRequest(ctx, "msg-receipt", map[string]any{"msg_id": msgs[len(msgs)-1].ID, "by": by, "state": string(state), "reason": "why"})
-		if !resp.OK {
-			t.Fatalf("%s: %+v", state, resp)
-		}
-	}
-	answer("h1", domain.ReceiptStateAcked)
-	if _, err := r.bs.GetMessage(ctx, "MSG-1", "h1", true); err != nil {
-		t.Fatal(err)
-	}
-	w.asleep("ack and received")
-	answer("h2", domain.ReceiptStateNacked)
-	w.woken("nack")
-	r.read("asker", 0)
-	r.advance(domain.BoardNoticeRepeat)
-	w = r.wait("asker")
-	answer("h3", domain.ReceiptStateDone)
-	w.woken("done")
-	r.read("asker", 0)
-	r.advance(domain.BoardNoticeRepeat)
-	w = r.wait("asker")
-	r.wantWake("direct", r.post("peer", "asker"), domain.WakeHanded, "")
-	w.woken("direct")
 }
 
 // verifies: AIRA-435
@@ -637,9 +698,11 @@ func TestBoardHookCheckAsksForAWatcher(t *testing.T) {
 	r := newWakeRig(t)
 	const id = "71d781ac-ec12-4871-bfb4-cc9258f5e578"
 	const agent = "agy-" + id
-	asked := func(why, as string, at domain.WatcherAsk, want bool) {
+	type moment struct{ watcher, end bool }
+	none, start, end := moment{}, moment{watcher: true}, moment{watcher: true, end: true}
+	asked := func(why, as string, at moment, want bool) {
 		t.Helper()
-		resp := boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": as, "harness": "agy", "session_id": id, "watcher": string(at)}, true)
+		resp := boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": as, "harness": "agy", "session_id": id, "watcher": at.watcher, "turn_end": at.end}, true)
 		var res domain.HookCheckResult
 		if err := decodeBoardArgs(resp.Data.(map[string]any), &res); err != nil {
 			t.Fatal(err)
@@ -648,30 +711,30 @@ func TestBoardHookCheckAsksForAWatcher(t *testing.T) {
 			t.Errorf("%s: asked = %v, want %v", why, res.Watcher, want)
 		}
 	}
-	asked("a harness that cannot run one", agent, "", false)
-	asked("an assigned name", "backend", domain.WatcherAskTurnStart, false)
+	asked("a harness that cannot run one", agent, none, false)
+	asked("an assigned name", "backend", start, false)
 	for range domain.BoardWatcherAskLimit {
-		asked("turn end, none connected", agent, domain.WatcherAskTurnEnd, true)
+		asked("turn end, none connected", agent, end, true)
 	}
-	asked("turn end, asked often enough", agent, domain.WatcherAskTurnEnd, false)
-	asked("turn start", agent, domain.WatcherAskTurnStart, true)
+	asked("turn end, asked often enough", agent, end, false)
+	asked("turn start", agent, start, true)
 
 	w := r.wait(agent)
 	dismissBoardWaiter(r.setBoardWaiter(agent, nil))
 	w.dismissed("ended early")
-	asked("turn end, after a watcher that woke nobody", agent, domain.WatcherAskTurnEnd, false)
+	asked("turn end, after a watcher that woke nobody", agent, end, false)
 	w = r.wait(agent)
-	asked("turn start with a watcher", agent, domain.WatcherAskTurnStart, false)
-	asked("turn end with a watcher", agent, domain.WatcherAskTurnEnd, false)
+	asked("turn start with a watcher", agent, start, false)
+	asked("turn end with a watcher", agent, end, false)
 	r.wantWake("through the watcher", r.post("peer", agent), domain.WakeHanded, "")
 	w.woken("asked for")
-	asked("turn end after the watcher has done its work", agent, domain.WatcherAskTurnEnd, true)
+	asked("turn end after the watcher has done its work", agent, end, true)
 
 	if err := r.bs.SetWakeOff(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	asked("wakes are off, turn start", agent, domain.WatcherAskTurnStart, false)
-	asked("wakes are off, turn end", agent, domain.WatcherAskTurnEnd, false)
+	asked("wakes are off, turn start", agent, start, false)
+	asked("wakes are off, turn end", agent, end, false)
 }
 
 // pluginTick is one tick of an OpenCode plugin instance: it returns the sessions that

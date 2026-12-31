@@ -45,8 +45,8 @@ func (s *Server) boardHookCheck(ctx context.Context, args map[string]any) (core.
 		return boardStoreErrorResponse(err), none
 	}
 	res := domain.HookCheckResult{Notice: notice.Text}
-	if in.Watcher != "" && in.SessionID != "" && !s.boardWaiterConnected(notice.Agent) {
-		if res.Watcher, err = bs.AskForWatcher(ctx, notice.Agent, in.Watcher); err != nil {
+	if in.Watcher && in.SessionID != "" && !s.boardWaiterConnected(notice.Agent) {
+		if res.Watcher, err = bs.AskForWatcher(ctx, notice.Agent, in.TurnEnd); err != nil {
 			log.Printf("aira daemon: ask for a board watcher: %v", err)
 		}
 	}

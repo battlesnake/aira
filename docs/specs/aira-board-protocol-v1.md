@@ -396,14 +396,15 @@ One row per agent in `board_cursors` holds what it has read (`read_seq`), what i
 | State | Answer |
 |---|---|
 | `wake_off` in `board_meta` | `not-woken: wake is off` |
-| no open direct message, `nack` or `done` after `read_seq` | `none` |
+| no open direct message after `read_seq` | `none` |
 | no route | `not-woken: no wake channel`, or `assigned name` |
 | `wakes_unread >= 3` | `not-woken: 3 wakes unanswered, last <time>` |
 | woken less than 10 minutes ago | `waiting: woken <time>, next attempt <time>` |
-| told of all of it less than 10 minutes ago | `waiting: told <time>, next attempt <time>` |
+| told of it less than 10 minutes ago | `waiting: told <time>, next attempt <time>` |
 | otherwise | one attempt: `handed`, `pending`, `unknown` or `not-woken: <error>`. For the OpenCode plugin a post answers `pending` and the attempt is made when the plugin comes for it |
 
-- **Asked** when a direct message, `nack` or `done` is stored (before the poster is answered), when a waiter connects, and every 60 s for each agent the daemon can reach. Nothing is decided once, so a lost wake is made again 10 minutes later.
+- **One rule (`domain.WakeState.StartsTurn`)** for every wake and for a notice that would continue an ended turn (`turn_end` in `msg-hook-check`): an unread direct message that the session was not told of, or was last told of 10 minutes ago. A receipt of any state or a broadcast never qualifies. A check at a turn start also gives a notice for anything unread that is new since the last one.
+- **Asked** when a direct message is stored (before the poster is answered), when a waiter connects, and every 60 s for each agent the daemon can reach. Nothing is decided once, so a lost wake is made again 10 minutes later.
 - **An attempt is recorded, with its notice, before it is made.** One that may have told nobody takes the notice back (`notified_*` returns to what it was); `woken_at` and `wakes_unread` stay. A read sets `wakes_unread` to 0.
 - **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin, for a session that an instance named in the last 90 s. Codex gets the session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`); the plugin names its sessions by id, and the name is derived from that.
 - **The watcher request (`agy`):** a `msg-hook-check` with `watcher` set is answered `watcher: true` while no waiter is connected and wakes are on. At a turn end each such answer adds one to `watcher_asks`, up to 3; a connecting waiter sets it to 0.

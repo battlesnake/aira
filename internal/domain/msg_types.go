@@ -970,7 +970,7 @@ type BoardStore interface {
 	TouchBoardContact(ctx context.Context, agent string, projects []string) error
 	DecideWake(ctx context.Context, agent string, act bool, route func(harness string) WakeRoute) (WakeDecision, error)
 	FinishWake(ctx context.Context, notice GivenNotice, outcome WakeOutcome) error
-	AskForWatcher(ctx context.Context, agent string, ask WatcherAsk) (bool, error)
+	AskForWatcher(ctx context.Context, agent string, turnEnd bool) (bool, error)
 	WakeTargets(ctx context.Context) ([]string, error)
 	SetWakeOff(ctx context.Context, off bool) error
 }

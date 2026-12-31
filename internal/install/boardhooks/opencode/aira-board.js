@@ -1,6 +1,7 @@
 // aira-managed: board-hook-opencode
-// Tells an OpenCode session about unread messages on the local AIRA message
-// board: when its turn ends, and while it is idle if a message needs it.
+// Tells an OpenCode session about unread items on the local AIRA message board:
+// with its next prompt, and for a direct message also when a turn ends or while
+// it is idle.
 // OpenCode 2 plugin API.
 import { execFile } from "node:child_process";
 
@@ -38,16 +39,33 @@ export default {
     const own = new Set();
     let outcomes = []; // of the notices given since the last answered tick
 
-    const give = (sessionID, text) => ctx.session.synthetic({ sessionID, text, description: "AIRA board" });
+    const give = (sessionID, text, options) =>
+      ctx.session.synthetic({ sessionID, text, description: "AIRA board", ...options });
 
-    async function onTurn(sessionID, ended) {
+    async function ownDirectory(sessionID) {
       const session = await ctx.session.get({ sessionID });
       const cwd = session.location.directory;
-      if (session.parentID || cwd !== ctx.location.directory) return;
+      return !session.parentID && cwd === ctx.location.directory ? cwd : undefined;
+    }
+
+    async function check(sessionID, cwd, turnStart) {
+      const { nudge } = await hookCheck([], { sessionID, cwd, turnStart }, { OPENCODE_SESSION_ID: sessionID });
+      return nudge;
+    }
+
+    async function onTurn(sessionID, ended) {
+      const cwd = await ownDirectory(sessionID);
+      if (!cwd) return;
       own.add(sessionID);
-      if (!ended) return;
-      const { nudge } = await hookCheck([], { sessionID, cwd }, { OPENCODE_SESSION_ID: sessionID });
+      const nudge = ended && (await check(sessionID, cwd, false));
       if (nudge) await give(sessionID, nudge);
+    }
+
+    // The notice goes in before the prompt and must not start a turn by itself.
+    async function onPrompt(sessionID) {
+      const cwd = await ownDirectory(sessionID);
+      const nudge = cwd && (await check(sessionID, cwd, true));
+      if (nudge) await give(sessionID, nudge, { resume: false });
     }
 
     async function tick() {
@@ -69,6 +87,9 @@ export default {
       }
     }
 
+    // A failed check must not refuse the prompt.
+    const prompts = Promise.resolve(ctx.session.hook("prompt", ({ sessionID }) => onPrompt(sessionID).catch(() => {})));
+    prompts.catch(() => {});
     const timer = setInterval(() => tick().catch(() => {}), TICK_MS);
     timer.unref?.(); // never keep a finished `opencode run` alive
     const controller = new AbortController();
@@ -85,6 +106,7 @@ export default {
     return () => {
       clearInterval(timer);
       controller.abort();
+      prompts.then((hook) => hook.dispose()).catch(() => {});
     };
   },
 };

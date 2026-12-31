@@ -59,11 +59,11 @@ func inboxIDs(t *testing.T, resp core.Response) string {
 	return strings.Join(ids, " ")
 }
 
-// agyStop runs the installed Antigravity Stop hook for one conversation. The
-// hook process itself runs somewhere unrelated to the workspace.
-func agyStop(t *testing.T, conversation string, payload map[string]any) string {
+// agyTurn runs the installed Antigravity turn-start hook for one conversation.
+// The hook process itself runs somewhere unrelated to the workspace.
+func agyTurn(t *testing.T, conversation string, payload map[string]any) string {
 	t.Helper()
-	payload["terminationReason"] = "NO_TOOL_CALL"
+	payload["hookEventName"] = "PreInvocation"
 	payload["conversationId"] = conversation
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -94,7 +94,7 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 		"c-cwd":       {"cwd": clops},
 		"c-workspace": {"cwd": outside, "workspacePaths": []string{other, clops}},
 	} {
-		if out := agyStop(t, name, payload); !strings.Contains(out, `"decision":"continue"`) || !strings.Contains(out, "session: 1 (direct 0, subscribed 1, receipts 0)") {
+		if out := agyTurn(t, name, payload); !strings.Contains(out, `{"injectSteps":`) || !strings.Contains(out, "session: 1 (direct 0, subscribed 1, receipts 0)") {
 			t.Errorf("%s: hook output = %q, want a nudge for one broadcast", name, out)
 		}
 		// The nudge names this command. The agent may run it from anywhere.
@@ -103,7 +103,7 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 		}
 	}
 
-	if out := agyStop(t, "c-other", map[string]any{"cwd": other}); out != "{}" {
+	if out := agyTurn(t, "c-other", map[string]any{"cwd": other}); out != "{}" {
 		t.Errorf("a session in another project was nudged: %q", out)
 	}
 	if got := inboxIDs(t, mustMsgFrom(t, other, "poll", "--as", "agy-c-other")); got != "" {
@@ -132,7 +132,7 @@ func TestBoardE2E_NudgeCoversTheBacklogOfANewProject(t *testing.T) {
 	}
 	notice := func(agent, dir, why string) {
 		t.Helper()
-		out := agyStop(t, agent, map[string]any{"cwd": dir})
+		out := agyTurn(t, agent, map[string]any{"cwd": dir})
 		next := decodeRespData[domain.PollResult](t, mustMsgFrom(t, "/", "poll", "--as", "agy-"+agent, "--peek"))
 		want := fmt.Sprintf("session: %d (direct 0, subscribed %[1]d,", len(next.Inbox))
 		if next.HasMore {
@@ -145,7 +145,7 @@ func TestBoardE2E_NudgeCoversTheBacklogOfANewProject(t *testing.T) {
 	quietFrom := func(agent string, dirs ...string) {
 		t.Helper()
 		for _, dir := range dirs {
-			if out := agyStop(t, agent, map[string]any{"cwd": dir}); out != "{}" {
+			if out := agyTurn(t, agent, map[string]any{"cwd": dir}); out != "{}" {
 				t.Errorf("announced again from %s: %q", filepath.Base(dir), out)
 			}
 		}
@@ -217,7 +217,7 @@ func TestBoardE2E_ExplicitChoiceBeatsTheDefault(t *testing.T) {
 	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "narrow")); got != elsewhere {
 		t.Errorf("explicit subscription delivered %q, want %q", got, elsewhere)
 	}
-	if out := agyStop(t, "x", map[string]any{"cwd": clops}); !strings.Contains(out, "subscribed 1") {
+	if out := agyTurn(t, "x", map[string]any{"cwd": clops}); !strings.Contains(out, "subscribed 1") {
 		t.Errorf("control: a default session was not nudged: %q", out)
 	}
 	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "off", "--peek")); got != direct {
