@@ -1,6 +1,6 @@
-//! Which definition a name means at a place, by the rules of the language: what the file defines
-//! or imports there, followed by module path. It only says what the text establishes; a path that
-//! cannot be followed is unclear. covers: AIRA-433
+//! Which definition a name means at a place, matched from the text by the rules of the language:
+//! what the file defines or imports there, followed by module path. There is no compiler, so a rare
+//! layout can mislead it; a path that cannot be followed is unclear. covers: AIRA-433
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -91,6 +91,13 @@ pub fn words(path: &str) -> Vec<&str> {
 
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// `dir` and the directories above it, up to the root of the worktree.
+fn ancestors(dir: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(dir), |own| {
+        (!own.is_empty()).then(|| split_path(own).0)
+    })
 }
 
 fn joined(dir: &str, rest: &str) -> String {
@@ -243,9 +250,7 @@ impl Definition {
 pub enum Lead {
     /// To the definition with this [`Definition::home`].
     To(String),
-    /// Out of the files of the project.
-    Outside,
-    /// To one of several, or to something that is not known here.
+    /// To one of several, out of the project, or to something that is not known here.
     Unclear,
     /// What was read does not have the name.
     Unknown,
@@ -397,6 +402,11 @@ impl<'a> Scopes<'a> {
             if defined.is_some_and(|own| own > nearest) {
                 break;
             }
+            // A binding as near as the import, as `Kind = Other` after it: the name can be either.
+            let is_bound = |at: &u32| sees(&space.symbols, *at, line) >= Some(nearest);
+            if lang == Lang::Python && self.files.bindings(space, own[0]).iter().any(is_bound) {
+                return Lead::Unclear;
+            }
             let mut named: Vec<&ImportAlias> = named
                 .filter(|(scope, ..)| *scope == nearest)
                 .map(|(.., import)| *import)
@@ -436,7 +446,8 @@ impl<'a> Scopes<'a> {
             true => self.rust_path(own, space, line),
             false => Lead::Unknown,
         };
-        if found.is_found() || found == Lead::Outside {
+        // A path that leads out of the project, or to one of several, ends the search too.
+        if found.is_found() || found == Lead::Unclear {
             return found;
         }
         let globs = seen.iter().filter(|(_, alias, _)| *alias == ["*"]);
@@ -448,7 +459,6 @@ impl<'a> Scopes<'a> {
         };
         match from_glob {
             Lead::Unknown => found,
-            Lead::Outside => Lead::Unclear,
             from_glob => from_glob,
         }
     }
@@ -499,7 +509,7 @@ impl<'a> Scopes<'a> {
                 let own = own.filter(|def| def.local.is_none() && def.words == rest);
                 // A package hands nothing on.
                 match of_package.is_empty() {
-                    true => Lead::Outside,
+                    true => Lead::Unclear,
                     false => Lead::of(own.map(|def| def.home())),
                 }
             }
@@ -579,7 +589,7 @@ impl<'a> Scopes<'a> {
                 || inside.any(|sym| sym.kind == SymbolKind::Module && sym.name == name)
         };
         match own[0] {
-            "std" | "core" | "alloc" if !is_module(own[0]) => Lead::Outside,
+            "std" | "core" | "alloc" if !is_module(own[0]) => Lead::Unclear,
             "crate" => self.reach(
                 &within(if is_crate { &file } else { root }, &own[1..]),
                 &here,
@@ -614,7 +624,7 @@ impl<'a> Scopes<'a> {
                         let path = joined(&joined(&dir, "src"), &own[1..].join("/"));
                         self.reach(&path, &here)
                     }
-                    Some(None) => Lead::Outside,
+                    Some(None) => Lead::Unclear,
                     // `use Kind::*` after `use crate::kind::Kind`.
                     None if space.imports.iter().any(|i| {
                         let is_it = i.alias == first && i.target != first;
@@ -631,26 +641,39 @@ impl<'a> Scopes<'a> {
 
     /// A path from a directory where imports begin, which the importing file does not name.
     /// `dir` is the directory of that. A module that is only a file is one of a program beside it:
-    /// elsewhere `import select` is that of the standard library.
+    /// elsewhere `import select` is that of the standard library. A package or module of the first
+    /// name in a directory of the importer below the root is nearer: the path can be that one.
     fn below_a_root(&self, path: &str, dir: &str, all: bool) -> Lead {
         let first = path.split('/').next().unwrap_or_default();
         let leads = self.roots.iter().filter_map(|root| {
-            let first = joined(root, first);
-            let is_package = self.worktree.join(&first).is_dir();
-            if !is_package && self.files_of(&first, self.lang).is_empty() {
+            let is_package = self.worktree.join(joined(root, first)).is_dir();
+            if !self.is_module(&joined(root, first)) {
+                return None;
+            }
+            let mut nearer = ancestors(dir).take_while(|own| !is_within(root, own));
+            let nearer = nearer.find(|own| self.is_module(&joined(own, first)));
+            // A nearer root has its own lead.
+            if nearer.is_some_and(|own| self.roots.contains(own)) {
                 return None;
             }
             let path = joined(root, path);
-            Some(match is_package || is_within(dir, root) {
-                true => self.reach(&path, if all { &path } else { "" }),
-                false => Lead::Unclear,
-            })
+            Some(
+                match (is_package || is_within(dir, root)) && nearer.is_none() {
+                    true => self.reach(&path, if all { &path } else { "" }),
+                    false => Lead::Unclear,
+                },
+            )
         });
         let leads: Vec<Lead> = leads.collect();
         match leads.is_empty() {
-            true => Lead::Outside,
+            true => Lead::Unclear,
             false => Lead::any(leads.into_iter()),
         }
+    }
+
+    /// Whether a module of the path `module` is in the project: a directory or a file.
+    fn is_module(&self, module: &str) -> bool {
+        self.worktree.join(module).is_dir() || !self.files_of(module, self.lang).is_empty()
     }
 
     /// Whether `path` ends in the name of the target, with its type. A second name is not followed.
@@ -665,9 +688,7 @@ impl<'a> Scopes<'a> {
     /// know its private names.
     fn reach(&self, path: &str, from: &str) -> Lead {
         if !self.is_wanted(path) {
-            // No more is asked than whether it is another definition, for the order of the places.
-            let is_it = |def: &&Definition| joined(&def.module, &def.words.join("/")) == path;
-            return Lead::of(self.defs.iter().filter(is_it).map(Definition::home));
+            return Lead::Unknown;
         }
         let key = (path.to_string(), from.to_string());
         let mut reached = self.reached.borrow_mut();
@@ -704,6 +725,9 @@ impl<'a> Scopes<'a> {
             if files.is_empty() {
                 continue;
             }
+            if self.lang == Lang::Rust && self.is_inline(module) {
+                return Lead::Unclear;
+            }
             let rest: Vec<&str> = rest.split('/').collect();
             let all = is_within(from, module);
             return Lead::any(files.iter().map(|space| match self.lang {
@@ -712,6 +736,21 @@ impl<'a> Scopes<'a> {
             }));
         }
         Lead::Unknown
+    }
+
+    /// Whether the file of the parent of `module` has it inline, as `mod kinds { .. }`: that is
+    /// nearer than any file of its path.
+    fn is_inline(&self, module: &str) -> bool {
+        let (parent, name) = split_path(module);
+        let is_inline = |space: &Arc<Space>| {
+            space.symbols.iter().any(|sym| {
+                sym.kind == SymbolKind::Module
+                    && sym.name == name
+                    && sym.start_line < sym.end_line
+                    && around(&space.symbols, sym.start_line, &MODULES).is_none()
+            })
+        };
+        !module.is_empty() && self.files_of(parent, Lang::Rust).iter().any(is_inline)
     }
 
     /// The files that can be the module at `module`.
@@ -840,7 +879,7 @@ impl<'a> Scopes<'a> {
                 return joined(module, below) == target;
             }
             if root.is_empty() {
-                return !dir.is_empty() && (target == dir || target.ends_with(&format!("/{dir}")));
+                return false;
             }
             root = split_path(root).0;
         }

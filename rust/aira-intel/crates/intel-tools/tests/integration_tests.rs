@@ -4488,6 +4488,15 @@ fn an_excluded_path_is_reported_and_never_returned() {
     }
     let shared = run(InspectOperation::Symbol, "Shared").unwrap().data;
     assert_eq!(shared.symbols[0].file, "src/a.go");
+    // A list of places says that the excluded paths were not searched.
+    for operation in [
+        InspectOperation::Refs,
+        InspectOperation::Tests,
+        InspectOperation::Explain,
+    ] {
+        let head = &run(operation, "Shared").unwrap().data.sections[0];
+        assert_eq!(head.lines[2], "2 excluded paths not searched", "{head:?}");
+    }
     let missing = run(InspectOperation::Symbol, "OnlyThere").unwrap_err();
     assert!(!missing.to_string().contains("gen/b.go"), "{missing}");
     for pattern in ["shared", "\"the_key\""] {
@@ -4964,8 +4973,8 @@ fn a_ledger_lookup_without_a_ledger_says_so() {
 // ===========================================================================
 
 /// The beginning of the one title for the places that are not known to use a symbol.
-const OTHERS: &str = "other places with this name, not established as uses";
-const OTHERS_IN_TESTS: &str = "other places in tests with this name, not established as uses";
+const OTHERS: &str = "other places with this name";
+const OTHERS_IN_TESTS: &str = "other places in tests with this name";
 
 /// The lines of the section whose title begins with `title`; none if it is not there.
 fn lines_in<'a>(data: &'a intel_proto::InspectResult, title: &str) -> Vec<&'a str> {
@@ -5003,7 +5012,14 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
         out.data
     };
     let refs = run(InspectOperation::Refs, "Tool");
-    assert_eq!(refs.sections[0].lines, ["app/src/tool.rs:6 enum Tool"]);
+    // The place, and what the lists rest on.
+    assert_eq!(
+        refs.sections[0].lines,
+        [
+            "app/src/tool.rs:6 enum Tool",
+            "uses are matched from the text of imports and paths, no compiler; a rare layout can list a place wrongly or leave a real use under other places with this name",
+        ]
+    );
     assert_eq!(
         lines_in(&refs, "match (2)"),
         [
@@ -5064,8 +5080,8 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
     ] {
         let refs = run(InspectOperation::Refs, name);
         assert_eq!(
-            refs.sections[0].lines,
-            ["app/src/tool.rs:8 member Tool::Docs"]
+            refs.sections[0].lines[0],
+            "app/src/tool.rs:8 member Tool::Docs"
         );
         assert_eq!(
             places(&refs, "construct"),
@@ -5138,17 +5154,22 @@ fn refs_tell_what_only_has_the_same_name() {
             "app/b.py:1 import"
         ]
     );
-    // What `s` and `x` are is not known. Those that the text leads elsewhere are after them.
+    // What `s` and `x` are is not known. Calls and imports come first.
     assert_eq!(
         places(&refs, OTHERS),
         [
+            "app/a.py:6 call in one",
             "app/a.py:11 call in two",
+            "app/b.py:6 call in three",
             "app/b.py:7 call in three",
-            "app/a.py:6",
-            "app/b.py:2,6,11,12",
-            "app/store.py:8"
+            "app/store.py:8 call in Store.again",
+            "app/b.py:2 import",
+            "app/b.py:11 name in four",
+            "app/b.py:12 name in four",
         ]
     );
+    // Without exclusions the head is the place and what the lists rest on.
+    assert_eq!(refs.sections[0].lines.len(), 2, "{:?}", refs.sections[0]);
     let refs = run("Store.load");
     assert_eq!(
         places(&refs, "call"),
@@ -5159,13 +5180,18 @@ fn refs_tell_what_only_has_the_same_name() {
     assert_eq!(
         places(&refs, OTHERS),
         [
+            "app/a.py:6 call in one",
+            "app/a.py:7 call in one",
             "app/a.py:11 call in two",
+            "app/b.py:6 call in three",
             "app/b.py:7 call in three",
             "app/b.py:8 call in three",
+            "app/__init__.py:1 import",
+            "app/a.py:1 import",
             "app/b.py:1 import",
-            "app/__init__.py:1",
-            "app/a.py:1,6,7",
-            "app/b.py:2,6,11,12"
+            "app/b.py:2 import",
+            "app/b.py:11 name in four",
+            "app/b.py:12 name in four",
         ]
     );
     // A method of an object without a name: a call can mean it.
@@ -5217,8 +5243,8 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
             "definition",
             "implemented or extended by (2)",
             "implemented or extended in tests by (1)",
-            "other established uses (1)",
-            "tests established to use it, directly or by one helper (0)",
+            "other uses, matched by import and name (1)",
+            "tests that use it, directly or by one helper, matched by import and name (0)",
         ]
     );
     assert_eq!(
@@ -5248,7 +5274,7 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
         ]
     );
     assert_eq!(
-        places(&data, "other established uses"),
+        places(&data, "other uses, matched by import and name"),
         ["la/src/lib.rs:20 type in run"]
     );
     assert_eq!(
@@ -5280,7 +5306,7 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
     assert_eq!(data.symbols.len(), 3);
     let data = run("run");
     assert_eq!(lines_in(&data, "definition").len(), 3);
-    let empty = |own: &intel_proto::Section| own.title == "established callers (0)";
+    let empty = |own: &intel_proto::Section| own.title == "callers, matched by import and name (0)";
     assert!(data.sections.iter().any(empty), "{:?}", data.sections);
 }
 
@@ -5303,7 +5329,7 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
     };
     let data = run("resume_input");
     assert_eq!(
-        lines_in(&data, "tests established"),
+        lines_in(&data, "tests that use it"),
         [
             "tests/test_a.py:5 test_input",
             "tests/test_a.py:21 test_by_helper via check",
@@ -5317,18 +5343,18 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
         ["pytest tests/test_a.py tests/test_b.py tests/test_c.py"]
     );
     assert_eq!(
-        lines_in(&run("resume"), "tests established"),
+        lines_in(&run("resume"), "tests that use it"),
         ["tests/test_a.py:9 test_other"]
     );
     let data = run("Box.open");
-    assert!(lines_in(&data, "tests established").is_empty());
+    assert!(lines_in(&data, "tests that use it").is_empty());
     assert_eq!(
         lines_in(&data, OTHERS_IN_TESTS),
         ["tests/test_b.py:6 call in test_open | thing.open()"]
     );
     let data = run("Run");
     assert_eq!(
-        lines_in(&data, "tests established"),
+        lines_in(&data, "tests that use it"),
         ["go/a_test.go:3 TestRun"]
     );
     assert_eq!(lines_in(&data, "run them"), ["go test ./go"]);
@@ -5553,8 +5579,8 @@ fn refs_have_the_edges_of_the_plugin() {
 // 12. What a name means at a place
 // ===========================================================================
 
-/// The likelier places are first, so that a small budget drops the others, and says so. The text
-/// has the same lists as the JSON.
+/// Calls and imports are first, so that a small budget drops the names, and says so. The text has
+/// the same lists as the JSON.
 // verifies: AIRA-433
 #[test]
 fn a_cut_list_of_places_drops_the_less_likely_and_says_so() {
@@ -5579,18 +5605,13 @@ fn a_cut_list_of_places_drops_the_less_likely_and_says_so() {
     let out = handle_inspect(&store, &scope, &params).unwrap();
     let own = out.data.sections.last().unwrap();
     assert!(own.title.starts_with(OTHERS), "{}", own.title);
-    assert!(
-        own.title.ends_with("the likelier first (802)"),
-        "{}",
-        own.title
-    );
-    assert_eq!(own.lines[0], "app/z.py:5 call in one | job.run()");
-    assert_eq!(own.lines[1], "app/z.py:6 call in one | Job.run(job)");
-    assert_eq!(own.lines[2], "app/a000.py:4,5");
+    assert_eq!(own.title, "other places with this name (802)");
+    assert_eq!(own.lines[0], "app/a000.py:5");
+    assert!(own.lines.iter().all(|own| own.ends_with(":5")), "{own:?}");
     assert!(out.truncated);
     let said = [
         format!(
-            "cut in `{}`: {} of 402 lines are shown",
+            "cut in `{}`: {} of 801 lines are shown",
             own.title,
             own.lines.len()
         ),
@@ -5672,7 +5693,7 @@ fn f(s: &Sqlite, d: &dyn Store) {{
     for (operation, titles) in [
         (
             InspectOperation::Explain,
-            ["tests established to use it, directly or by one helper (0)"; 2],
+            ["tests that use it, directly or by one helper, matched by import and name (0)"; 2],
         ),
         (
             InspectOperation::Refs,
@@ -5680,7 +5701,7 @@ fn f(s: &Sqlite, d: &dyn Store) {{
         ),
         (
             InspectOperation::Tests,
-            ["tests established to use it, directly or by one helper (0)"; 2],
+            ["tests that use it, directly or by one helper, matched by import and name (0)"; 2],
         ),
     ] {
         for target in ["Sqlite.load", "Store.load"] {
@@ -5690,7 +5711,7 @@ fn f(s: &Sqlite, d: &dyn Store) {{
                 assert!(own.contains(&title), "{target}: {own:?}");
             }
             for title in own.iter().filter(|title| title.ends_with("(0)")) {
-                assert!(title.contains("established"), "{title}");
+                assert!(title.contains("matched by import and name"), "{title}");
             }
         }
     }
@@ -5833,12 +5854,13 @@ fn only_a_path_or_self_resolves_a_member() {
         [
             "src/a.rs:16 call in fill",
             "src/a.rs:17 call in fill",
+            "src/b.rs:5 call in Queue::push",
             "src/b.rs:10 call in fill",
+            "src/b.rs:11 call in fill",
+            "src/c.rs:5 call in both",
             "tests/queue.rs:12 call in vec_push_only",
+            "tests/queue.rs:17 call in b_push",
             "tests/queue.rs:21 call in helper",
-            "src/b.rs:5,11",
-            "src/c.rs:5",
-            "tests/queue.rs:17",
         ]
     );
     assert_eq!(
@@ -5864,24 +5886,29 @@ fn only_a_path_or_self_resolves_a_member() {
     // `gamma.Loader` can inherit this one, and nothing says that `beta.Loader` does not.
     assert_eq!(
         places(&data, OTHERS),
-        ["alpha.py:11 call in use", "beta.py:6,10", "gamma.py:6"]
+        [
+            "alpha.py:11 call in use",
+            "beta.py:6 call in Loader.load",
+            "beta.py:10 call in use",
+            "gamma.py:6 call in Loader.run"
+        ]
     );
 
     let data = listed(&index, InspectOperation::Tests, "src/a.rs::Queue.push");
     assert_eq!(
-        lines_in(&data, "tests established to use it"),
+        lines_in(&data, "tests that use it"),
         ["tests/queue.rs:5 real_push"]
     );
     assert_eq!(
         places(&data, OTHERS_IN_TESTS),
         [
             "tests/queue.rs:12 call in vec_push_only",
+            "tests/queue.rs:17 call in b_push",
             "tests/queue.rs:21 call in helper",
-            "and 1 more: operation `refs`"
         ]
     );
     let data = listed(&index, InspectOperation::Explain, "Seen.is_empty");
-    let empty = |own: &intel_proto::Section| own.title == "established callers (0)";
+    let empty = |own: &intel_proto::Section| own.title == "callers, matched by import and name (0)";
     assert!(data.sections.iter().any(empty), "{:?}", data.sections);
     assert_eq!(places(&data, OTHERS), ["src/c.rs:15 call in seen"]);
 }
@@ -5921,15 +5948,15 @@ fn explain_and_refs_count_the_same_places() {
         let count = own.title.rsplit(['(', ')']).nth(1).unwrap();
         count.parse().unwrap()
     };
-    assert_eq!(count(&explained, "established callers"), 60);
+    assert_eq!(count(&explained, "callers, matched by import and name"), 60);
     assert_eq!(count(&refs, "call"), 60);
     assert_eq!(count(&explained, OTHERS), 60);
     assert_eq!(count(&refs, OTHERS), 60);
 
     let last = |title: &str| *lines_in(&explained, title).last().unwrap();
-    let callers = last("established callers");
+    let callers = last("callers, matched by import and name");
     assert!(callers.starts_with("and ") && callers.ends_with("more: operation `refs`"));
-    let tests = last("tests established to use it");
+    let tests = last("tests that use it");
     assert!(tests.starts_with("and ") && tests.ends_with("more: operation `tests`"));
 }
 
@@ -6079,7 +6106,7 @@ mod tests {
         ["src/lib.rs:34 implements Mock"]
     );
     assert_eq!(
-        places(&data, "other established uses"),
+        places(&data, "other uses, matched by import and name"),
         ["src/lib.rs:11 type in run"]
     );
     let methods = |data: &intel_proto::InspectResult| {
@@ -6097,7 +6124,7 @@ mod tests {
         ["src/lib.rs:37 implements Mock"]
     );
     assert_eq!(
-        places(&data, "other established uses"),
+        places(&data, "other uses, matched by import and name"),
         ["src/lib.rs:25 type in impl dyn Backend"]
     );
     assert_eq!(methods(&data), 0, "{:?}", data.sections);
@@ -6142,7 +6169,11 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
             "app/src/main.rs:5 call in main",
             "core/src/std_user.rs:6 call in a",
         ],
-        &["app/src/main.rs:7", "core/src/std_user.rs:4,5"],
+        &[
+            "app/src/main.rs:7 call in main",
+            "core/src/std_user.rs:4 call in a",
+            "core/src/std_user.rs:5 call in a",
+        ],
     );
     calls(
         "core/src/load.rs::load",
@@ -6153,7 +6184,7 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
         "go/a/a.go::Open",
         &["go/b/b.go:6 call in Run"],
         // `a` is a variable of an unknown type; the other import is of no package here.
-        &["go/b/b.go:10 call in Not", "go/c/c.go:6"],
+        &["go/b/b.go:10 call in Not", "go/c/c.go:6 call in Run"],
     );
     assert_eq!(
         places(&refs("go/a/a.go::Store"), "type"),
@@ -6162,14 +6193,18 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "py/json.py::dumps",
         &["py/app.py:8 call in a", "py/app.py:9 call in a"],
-        &["py/app.py:7"],
+        &["py/app.py:7 call in a"],
     );
     calls(
         "web/api.ts::poll",
         &["web/view/a.ts:6 call in a", "web/view/a.ts:7 call in a"],
-        &["web/view/a.ts:3,8"],
+        &["web/view/a.ts:8 call in a", "web/view/a.ts:3 import"],
     );
-    calls("c/a.c::tick", &["c/a.c:2 call in used_a"], &["c/b.c:2"]);
+    calls(
+        "c/a.c::tick",
+        &["c/a.c:2 call in used_a"],
+        &["c/b.c:2 call in used_b"],
+    );
     calls("c/a.c::shared", &["c/b.c:2 call in used_b"], &[]);
     let lone = refs("c/a.c::lone");
     assert!(places(&lone, "call").is_empty(), "{:?}", lone.sections);
@@ -6178,7 +6213,7 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     // A module in a file knows by `super::*` what the file imports.
     let data = listed(&index, InspectOperation::Tests, "core/src/load.rs::load");
     assert_eq!(
-        lines_in(&data, "tests established to use it"),
+        lines_in(&data, "tests that use it"),
         ["app/src/main.rs:16 reads"]
     );
 }
@@ -6199,7 +6234,10 @@ fn source_lines_of_uses_are_masked() {
     for (operation, title) in [
         (InspectOperation::Refs, "call"),
         (InspectOperation::Refs, "uses in tests"),
-        (InspectOperation::Explain, "established callers"),
+        (
+            InspectOperation::Explain,
+            "callers, matched by import and name",
+        ),
     ] {
         let data = listed(&index, operation, "lib.py::send");
         let lines = lines_in(&data, title);
@@ -6264,7 +6302,7 @@ fn a_fixture_is_used_by_the_tests_that_can_see_it() {
         ),
     ] {
         let data = listed(&index, InspectOperation::Tests, target);
-        assert_eq!(lines_in(&data, "tests established to use it"), [expected]);
+        assert_eq!(lines_in(&data, "tests that use it"), [expected]);
     }
 }
 
@@ -6278,7 +6316,7 @@ const USES: [&str; 10] = [
     "field",
     "value",
     "import",
-    "established uses outside of tests",
+    "uses outside of tests, matched by import and name",
     "uses in tests",
 ];
 
@@ -6461,6 +6499,43 @@ enum Side { First } // D
             ),
             ("src/kinds.rs", "pub enum Kind {\n    First,\n}\n"),
             ("src/shapes.rs", shapes),
+            ("src/user.rs", user),
+        ],
+    );
+}
+
+/// Review round 7, B: a module that the file of its parent has inline is nearer than a file of its
+/// path.
+// verifies: AIRA-433
+#[test]
+fn an_inline_module_is_nearer_than_a_file_of_its_path() {
+    let lib = "\
+pub mod user;
+pub mod kinds {
+    pub struct Kind;
+    impl Kind {
+        pub fn run(&self) {} // D
+    }
+}
+fn f(k: kinds::Kind) {
+    kinds::Kind::run(&k); // U
+}
+";
+    let user = "\
+use crate::kinds::Kind;
+fn f(k: Kind) {
+    Kind::run(&k); // U
+    crate::kinds::Kind::run(&k); // U
+}
+";
+    let kinds = "pub struct Kind;\nimpl Kind {\n    pub fn run(&self) {}\n}\n";
+    check_marks(
+        "leads-rust-inline",
+        "src/kinds.rs::Kind.run",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            ("src/lib.rs", lib),
+            ("src/kinds.rs", kinds),
             ("src/user.rs", user),
         ],
     );
@@ -7009,12 +7084,28 @@ func use(k a.Kind) {
 	_ = Run // U
 }
 ";
+    // A definition in the external test package of the directory is not of the package.
+    let outside = "package a_test\n\ntype Kind struct{}\n\nfunc (k Kind) Run() {} // D\n";
     check_marks(
         "leads-go",
         "a/a.go::Kind.Run",
         &[
             ("go.mod", "module example.org/fx\n"),
             ("a/a.go", a),
+            ("a/a_test.go", outside),
+            ("b/b.go", b),
+        ],
+    );
+    // Without `go.mod` no import path is that of a directory, whatever its end.
+    let b = "package b\n\nimport \"example.org/fx/a\"\n\nfunc use(k a.Kind) {\n\ta.Kind.Run(k) // U\n}\n";
+    check_marks(
+        "leads-go-without-module",
+        "a/a.go::Kind.Run",
+        &[
+            (
+                "a/a.go",
+                "package a\n\ntype Kind struct{}\n\nfunc (k Kind) Run() {}\n",
+            ),
             ("b/b.go", b),
         ],
     );
@@ -7181,6 +7272,52 @@ def again():
                 "{\"schema\": 2, \"intel\": {\"exclude_globs\": [\"kept/**\"]}}",
             ),
             ("kept/__init__.py", "from scripts.near import *\n"),
+        ],
+    );
+    // Review round 7, A and C: a package of the first name nearer to the importer, and a binding
+    // of the name beside the import, can be what the path means.
+    let kinds = "class Kind:\n    def run(self):\n        pass\n";
+    let user = "from app.kinds import Kind\n\n\ndef use(k):\n    Kind.run(k)  # R\n";
+    let near = "from app.kinds import Kind\n\n\ndef use(k):\n    Kind.run(k)  # U\n";
+    let rebound = "\
+from app.kinds import Kind
+from app.other import Other
+
+Kind = Other
+
+
+def use(k):
+    Kind.run(k)  # U
+";
+    check_marks(
+        "leads-python-nearer",
+        "app/kinds.py::Kind.run",
+        &[
+            ("app/__init__.py", ""),
+            ("app/kinds.py", kinds),
+            ("app/user.py", user),
+            (
+                "app/other.py",
+                "class Other:\n    def run(self):  # D\n        pass\n",
+            ),
+            ("app/rebound.py", rebound),
+            ("tools/app/__init__.py", ""),
+            ("tools/user.py", near),
+            ("tools/sub/user.py", near),
+        ],
+    );
+    // The nearer package is the target: the one further away does not make it unclear.
+    let other = "class Kind:\n    def run(self):  # D\n        pass\n";
+    check_marks(
+        "leads-python-nearer-root",
+        "tools/app/kinds.py::Kind.run",
+        &[
+            ("app/__init__.py", ""),
+            ("app/kinds.py", other),
+            ("app/user.py", near),
+            ("tools/app/__init__.py", ""),
+            ("tools/app/kinds.py", kinds),
+            ("tools/user.py", user),
         ],
     );
     // The name of the project itself is not in it.

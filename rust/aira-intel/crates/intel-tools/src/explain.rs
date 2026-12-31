@@ -45,9 +45,10 @@ macro_rules! titles {
     };
 }
 
-// Every title of these operations. The last four are the only ones with places that are not known
-// to use the symbol, and none of them says that a place does not. A list that is shown when it is
-// empty says so of what is established. covers: AIRA-433
+// Every title of these operations. The last four are the only ones with places that are not matched
+// as uses of the symbol, and none of them says that a place is no use. A list of uses that is shown
+// when it is empty says how they are matched, by import and name: what the text of imports and
+// paths leads to, without a compiler. covers: AIRA-433
 titles! {
     Place: "",
     Doc: "doc",
@@ -61,22 +62,38 @@ titles! {
     Field: word(UseKind::Field),
     Value: word(UseKind::Value),
     Import: word(UseKind::Import),
-    NoUses: "established uses outside of tests",
+    NoUses: "uses outside of tests, matched by import and name",
     UsesInTests: "uses in tests",
     HasMethods: "implemented by, as they have all its methods",
     HasMethodsInTests: "implemented in tests by, as they have all its methods",
     Implementors: "implemented or extended by",
     ImplementorsInTests: "implemented or extended in tests by",
     Constructed: "constructed or selected",
-    Callers: "established callers",
-    UsedBy: "other established uses",
+    Callers: "callers, matched by import and name",
+    UsedBy: "other uses, matched by import and name",
     Plugin: "from the edges plugin",
-    Tests: "tests established to use it, directly or by one helper",
+    Tests: "tests that use it, directly or by one helper, matched by import and name",
     RunThem: "run them",
-    Others: "other places with this name, not established as uses, the likelier first",
-    OthersInTests: "other places in tests with this name, not established as uses, the likelier first",
+    Others: "other places with this name",
+    OthersInTests: "other places in tests with this name",
     Definitions: "other definitions of the name",
     Mentions: "in comments, strings and other files",
+}
+
+/// How a use is matched, in the titles of the lists of uses that are shown when they are empty.
+const METHOD: &str = "matched by import and name";
+/// What the lists rest on.
+const LEGEND: &str = "uses are matched from the text of imports and paths, no compiler; a rare layout can list a place wrongly or leave a real use under other places with this name";
+
+/// The place of the target, what the lists rest on, and what was not searched.
+fn head(names: &Names, target: &SymbolRecord) -> Section {
+    let mut lines = vec![place(target), LEGEND.to_string()];
+    let globs = names.cfg.exclude_globs.iter();
+    let excluded = globs.filter(|glob| !glob.trim().is_empty()).count();
+    if excluded > 0 {
+        lines.push(format!("{excluded} excluded paths not searched"));
+    }
+    section(Title::Place, lines)
 }
 
 fn section(title: Title, lines: Vec<String>) -> Section {
@@ -87,7 +104,7 @@ fn section(title: Title, lines: Vec<String>) -> Section {
 }
 
 fn counted(title: Title, count: usize, lines: Vec<String>) -> Section {
-    debug_assert!(count > 0 || title.text().contains("established"));
+    debug_assert!(count > 0 || title.text().contains(METHOD));
     Section {
         title: format!("{} ({count})", title.text()),
         lines,
@@ -346,25 +363,13 @@ pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Sec
     if !own.is_empty() {
         lists.push(List::of_uses(Title::UsesInTests, own.into_iter()).minor());
     }
-    // The likelier ones as lines of their own, and then the others by file.
-    let (mut late, first): (Vec<&Use>, Vec<&Use>) = uses.others.iter().partition(|own| own.is_late);
-    late.sort_by_key(|own| (own.is_test, &own.path, own.line));
     if !uses.others.is_empty() {
-        let own = List::of_uses(Title::Others, first.into_iter()).minor();
-        lists.push(List {
-            count: uses.others.len(),
-            ..own
-        });
+        lists.push(List::of_uses(Title::Others, uses.others.iter()).minor());
     }
-    let mut sections = vec![section(Title::Place, vec![place(target)])];
+    let mut sections = vec![head(names, target)];
     sections.extend(unread(&uses));
     let left = tokens.saturating_sub(120);
     sections.extend(render(names, lists, left));
-
-    if let Some(others) = sections.last_mut().filter(|_| !late.is_empty()) {
-        let places = late.iter().map(|own| (own.path.as_str(), own.line));
-        others.lines.extend(by_file(places));
-    }
     for (title, places) in [
         (Title::Definitions, &uses.definitions),
         (Title::Mentions, &uses.mentions),
@@ -398,7 +403,7 @@ fn plugin_edges(names: &Names, target: &SymbolRecord) -> Result<Vec<Line>, Store
 /// `inspect --op tests`.
 pub fn tests(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Section>, ToolError> {
     let uses = uses_of(names, target, true)?;
-    let mut sections = vec![section(Title::Place, vec![place(target)])];
+    let mut sections = vec![head(names, target)];
     sections.extend(unread(&uses));
     let left = tokens.saturating_sub(60);
     let others = uses.others.iter().filter(|own| own.is_test).collect();
@@ -416,10 +421,8 @@ pub fn tests(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Se
     Ok(sections)
 }
 
-/// The likelier ones of the places that are not known to be uses, and how many more there are.
+/// The first of the places that are not matched as uses, and how many more there are.
 fn short(title: Title, others: Vec<&Use>, cap: usize) -> Option<List> {
-    let first: Vec<&Use> = others.iter().copied().filter(|own| !own.is_late).collect();
-    let cap = by_function(title, &first).lines.len().min(cap);
     let list = by_function(title, &others).cut_to(cap).minor();
     (!others.is_empty()).then_some(list)
 }
@@ -513,7 +516,7 @@ pub fn explain(
     let source = read_redacted_slice(names.store, scope, path, 1, u32::MAX, None)?.content;
     let lines: Vec<&str> = source.lines().collect();
     let children = names.store.symbols_in_file(scope, path)?;
-    let mut sections = vec![section(Title::Place, vec![place(target)])];
+    let mut sections = vec![head(names, target)];
     let doc = whole_symbol_doc(path, &lines, target.start_line);
     let inside = doc.as_ref().map_or(0..0, |doc| doc.inside.clone());
     if let Some(doc) = doc {
@@ -823,34 +826,42 @@ mod tests {
                 "field",
                 "value",
                 "import",
-                "established uses outside of tests",
+                "uses outside of tests, matched by import and name",
                 "uses in tests",
                 "implemented by, as they have all its methods",
                 "implemented in tests by, as they have all its methods",
                 "implemented or extended by",
                 "implemented or extended in tests by",
                 "constructed or selected",
-                "established callers",
-                "other established uses",
+                "callers, matched by import and name",
+                "other uses, matched by import and name",
                 "from the edges plugin",
-                "tests established to use it, directly or by one helper",
+                "tests that use it, directly or by one helper, matched by import and name",
             ]
         );
         assert_eq!(
             said(Says::Nothing),
             [
-                "other places with this name, not established as uses, the likelier first",
-                "other places in tests with this name, not established as uses, the likelier first",
+                "other places with this name",
+                "other places in tests with this name",
                 "other definitions of the name",
                 "in comments, strings and other files",
             ]
         );
 
-        // A place that uses it can be among the others: these are shown when they are empty.
+        // A place that uses it can be among the others: these are shown when they are empty, and
+        // say how a use is matched.
         for title in [Title::NoUses, Title::Callers, Title::UsedBy, Title::Tests] {
             let own = counted(title, 0, Vec::new()).title;
-            assert!(own.contains("established"), "{own}");
+            assert!(own.contains("matched by import and name"), "{own}");
         }
+        // Round 7: what is matched from the text is no more than that. No title claims more.
+        for title in Title::ALL {
+            for word in ["establish", "resolved", "verified", "confirmed", "known"] {
+                assert!(!title.text().contains(word), "{title:?}: {word}");
+            }
+        }
+        assert!(LEGEND.contains("no compiler"), "{LEGEND}");
 
         // The mark of a line is what the syntax is there, also in the lists that say nothing.
         let marks = [
@@ -868,7 +879,6 @@ mod tests {
         ];
         let place = |kind: UseKind, implementor: Option<&str>| {
             use_line(&Use {
-                is_late: true,
                 is_test: false,
                 kind,
                 path: "a.rs".into(),
@@ -897,7 +907,6 @@ mod tests {
 
     fn place_of(path: &str) -> Use {
         Use {
-            is_late: false,
             is_test: false,
             kind: UseKind::Call,
             path: path.into(),

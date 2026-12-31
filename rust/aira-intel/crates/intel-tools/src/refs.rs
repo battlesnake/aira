@@ -1,11 +1,14 @@
-//! Every use of a symbol, resolved when it is asked for: git finds the files with the name, the
-//! parser says what each place is, and the scopes of the language say whether the text leads to
-//! this symbol. Of all other places nothing is said: that one is no use would take the types of
-//! the whole program, as a call of a trait or a base class can reach it too. covers: AIRA-433
+//! Every use of a symbol, matched by import and name when it is asked for: git finds the files
+//! with the name, the parser says what each place is, and the scopes of the language say whether
+//! the text of the imports and paths leads to this symbol. There is no compiler, so a rare layout
+//! can list a place wrongly or leave a real use among the others. Of those nothing more is said:
+//! that one is no use would take the types of the whole program, as a call of a trait or a base
+//! class can reach it too. covers: AIRA-433
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -88,7 +91,11 @@ pub struct Files<'a> {
     names: &'a Names<'a>,
     registry: OnceCell<Option<ParserRegistry>>,
     known: RefCell<HashMap<String, Option<Arc<Space>>>>,
+    bound: RefCell<HashMap<(String, String), Lines>>,
 }
+
+/// Lines of a file, shared.
+type Lines = Rc<Vec<u32>>;
 
 impl<'a> Files<'a> {
     fn new(names: &'a Names<'a>) -> Self {
@@ -96,6 +103,7 @@ impl<'a> Files<'a> {
             names,
             registry: OnceCell::new(),
             known: RefCell::default(),
+            bound: RefCell::default(),
         }
     }
 
@@ -118,6 +126,28 @@ impl<'a> Files<'a> {
         let mut known = self.known.borrow_mut();
         known.insert(path.to_string(), found.clone());
         found
+    }
+
+    /// The lines where the file `space` defines or binds `name`, as the parser reports them.
+    pub fn bindings(&self, space: &Space, name: &str) -> Lines {
+        let key = (space.path.clone(), name.to_string());
+        if let Some(known) = self.bound.borrow().get(&key) {
+            return known.clone();
+        }
+        let new = || ParserRegistry::from_config(self.names.cfg).ok();
+        let registry = self.registry.get_or_init(new).as_ref();
+        let extractor = registry.and_then(|own| own.extractor_for_path(&space.path));
+        let uses = extractor.and_then(|own| own.parse_uses(&space.path, &space.text, name).ok());
+        let uses = uses.map_or(Vec::new(), |(_, uses)| uses);
+        let is_bound = |own: &NameUse| own.kind == UseKind::Definition && own.path == name;
+        let lines = Rc::new(
+            uses.iter()
+                .filter(|own| is_bound(own))
+                .map(|own| own.line)
+                .collect(),
+        );
+        self.bound.borrow_mut().insert(key, Rc::clone(&lines));
+        lines
     }
 
     fn read(&self, path: &str) -> Option<Arc<Space>> {
@@ -387,21 +417,8 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// What is known of a place with the name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sure {
-    /// The text leads to the definition: by an import, by a path, or by `self`.
-    Resolved,
-    /// It leads nowhere: a member of a value of unknown type, or one of several.
-    Open,
-    /// No more is known, but in a list it stands after those that are open.
-    Late,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Use {
-    /// [`Sure::Late`], so that these are sorted last.
-    pub is_late: bool,
     pub is_test: bool,
     pub kind: UseKind,
     pub path: String,
@@ -414,16 +431,16 @@ pub struct Use {
 }
 
 pub struct Uses {
-    /// What is known to use the symbol.
+    /// What is matched by import and name as a use of the symbol.
     pub resolved: Vec<Use>,
-    /// All other places in the code with its name, those first that are likely to use it.
+    /// All other places in the code with its name, calls and imports first.
     pub others: Vec<Use>,
     /// Other definitions of the name.
     pub definitions: BTreeSet<(String, u32)>,
     /// Places in comments, strings and files that are not code.
     pub mentions: BTreeSet<(String, u32)>,
     pub unread: Vec<String>,
-    /// Only those that are known to use it.
+    /// Only those that are matched as uses.
     pub tests: Vec<Test>,
 }
 
@@ -579,11 +596,13 @@ impl<'a> Judge<'a> {
         })
     }
 
-    fn judge(&self, name_use: &NameUse, file: &File) -> Sure {
+    /// Whether the text leads from the place to the target: by an import, by a path, or by
+    /// `self`.
+    fn judge(&self, name_use: &NameUse, file: &File) -> bool {
         let (space, line) = (&file.space, name_use.line);
         let language = lang(&space.path);
         if language != lang(&self.target.file) {
-            return Sure::Late;
+            return false;
         }
         let mut path = words(&name_use.path);
         // `Tool::Docs::page`: the field is one of the enum.
@@ -632,18 +651,11 @@ impl<'a> Judge<'a> {
             _ if is_member || is_module || name_use.is_unclear => Lead::Unknown,
             _ => self.scopes.find(&path, space, line),
         };
-        match lead {
-            Lead::To(home) if home == self.home => match self.is_one_of_several {
-                true => Sure::Open,
-                false => Sure::Resolved,
-            },
-            Lead::To(_) | Lead::Outside => Sure::Late,
-            _ => Sure::Open,
-        }
+        lead == Lead::To(self.home.clone()) && !self.is_one_of_several
     }
 
-    /// What each place of the name has to do with the target.
-    fn all(&self, scan: &Scan) -> Vec<Vec<Sure>> {
+    /// Of each place of the name whether it is matched as a use of the target.
+    fn all(&self, scan: &Scan) -> Vec<Vec<bool>> {
         let own_file = |file: &&File| file.space.path == self.target.file;
         let own_file = scan.files.iter().find(own_file);
         let is_fixture = own_file.is_some_and(|file| file.is_fixture(self.target));
@@ -654,9 +666,9 @@ impl<'a> Judge<'a> {
                     && is_test_path(&file.space.path)
                     && self.is_fixture_of(&file.space.path) =>
             {
-                Sure::Resolved
+                true
             }
-            UseKind::Local | UseKind::Definition => Sure::Late,
+            UseKind::Local | UseKind::Definition => false,
             _ => self.judge(name_use, file),
         };
         let of_file = |file: &File| file.uses.iter().map(|own| judge(file, own)).collect();
@@ -693,7 +705,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     let mut helpers: BTreeMap<String, SymbolRecord> = BTreeMap::new();
     let is_variant = judge.owner_kind == Some(SymbolKind::Enum) && !is_function(target);
     for (file, own) in scan.files.iter().zip(judged) {
-        for (name_use, sure) in file.uses.iter().zip(own) {
+        for (name_use, is_known) in file.uses.iter().zip(own) {
             let is_own = name_use.kind == UseKind::Definition
                 && file.space.path == target.file
                 && (target.start_line..=target.end_line).contains(&name_use.line)
@@ -711,7 +723,6 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     .insert((file.space.path.clone(), name_use.line));
                 continue;
             }
-            let is_known = sure == Sure::Resolved;
             let around = file.around(name_use.line);
             let is_test = is_test_path(&file.space.path) || around.is_some_and(is_test_symbol);
             // A variant is chosen where it stands as a value.
@@ -741,7 +752,6 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                 false => &mut uses.others,
             };
             list.push(Use {
-                is_late: sure == Sure::Late,
                 is_test,
                 kind,
                 path: file.space.path.clone(),
@@ -757,8 +767,12 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     }
     uses.resolved.sort();
     uses.resolved.dedup();
-    // Each line once, where it comes first: in `load::load()` the first is only the module.
-    uses.others.sort();
+    // Each line once, where it comes first: in `load::load()` the first is only the module. Calls
+    // and imports are the likelier uses.
+    let rank = |own: &Use| !matches!(own.kind, UseKind::Call | UseKind::Import);
+    let key = |own: &Use| (own.is_test, rank(own));
+    uses.others
+        .sort_by(|a, b| key(a).cmp(&key(b)).then(a.cmp(b)));
     let known = uses.resolved.iter().map(|u| (u.path.clone(), u.line));
     let mut seen: HashSet<(String, u32)> = known.collect();
     uses.others
@@ -792,13 +806,13 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
         let scan = &scans[wanted.partition_point(|name| *name < helper.name.as_str())];
         let judged = Judge::new(&files, helper, scan)?.all(scan);
         for (file, own) in scan.files.iter().zip(judged) {
-            for (name_use, sure) in file.uses.iter().zip(own) {
+            for (name_use, is_known) in file.uses.iter().zip(own) {
                 let around = file.around(name_use.line).filter(|sym| file.is_test(sym));
                 let is_call = !matches!(
                     name_use.kind,
                     UseKind::Definition | UseKind::Import | UseKind::Text
                 );
-                let Some(test) = around.filter(|_| is_call && sure == Sure::Resolved) else {
+                let Some(test) = around.filter(|_| is_call && is_known) else {
                     continue;
                 };
                 let name = Some(name_in_file(test).to_string());
