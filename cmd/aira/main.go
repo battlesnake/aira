@@ -1031,6 +1031,11 @@ func parseInstallDescriptorArgs(argv []string) ([]string, map[string]string, err
 				}
 				options[name] = value
 			}
+		case "board-wake":
+			if value != "on" && value != "off" {
+				return nil, nil, fmt.Errorf("E_INSTALL_ARGUMENT_INVALID: option --%s takes =on or =off", name)
+			}
+			options[name] = value
 		case "memory-max", "memory-high", "watchdog", "watchdog-interval", "slice-ceiling", "cpu-slots-per-core", "pin-charge", "pin-charge-factor", "small-lane", "small-lane-job-max", "register-project":
 			if !hasValue {
 				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {

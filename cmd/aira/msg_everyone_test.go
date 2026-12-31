@@ -71,13 +71,17 @@ func TestBoardE2E_PostAll(t *testing.T) {
 	}
 
 	ids := cli.ID + " " + mcp.ID
-	if out := agyStop(t, t.TempDir(), "new", map[string]any{"cwd": outside}); !strings.Contains(out, "session: 2 (direct 0, subscribed 2, receipts 0)") {
+	if out := agyStop(t, "new", map[string]any{"cwd": outside}); !strings.Contains(out, "session: 2 (direct 0, subscribed 2, receipts 0)") {
 		t.Errorf("a new session's hook = %q", out)
 	}
 	for agent, wantIDs := range map[string]string{"both": ids, "nowhere": ids, "agy-new": ids, "sender": ""} {
 		if got := inboxIDs(t, mustMsgFrom(t, other, "poll", "--as", agent)); got != wantIDs {
 			t.Errorf("%s polled %q, want %q", agent, got, wantIDs)
 		}
+	}
+	// covers the receipts of AIRA-435: the sender sees who has it.
+	if got := decodeRespData[domain.Message](t, mustMsgFrom(t, clops, "show", cli.ID, "--as", "sender")); len(got.Deliveries) != 3 || got.To != "" {
+		t.Errorf("received by %+v, want both, nowhere and agy-new", got.Deliveries)
 	}
 
 	for name, resp := range map[string]core.Response{
@@ -119,7 +123,7 @@ func TestBoardE2E_PostAllText(t *testing.T) {
 	if out, _ := run("post", "--all", "x", "--as", "sender"); !strings.HasPrefix(out, "MSG-1 seq=1 ") || !strings.HasSuffix(out, "\n  recipients: cc-reader\n") {
 		t.Errorf("post: %q", out)
 	}
-	if out, _ := run("agents", "--harness", "claude"); !strings.HasPrefix(out, "agents=1 shown=1\n  cc-reader harness=claude unread=1 projects= last_seen=") {
+	if out, _ := run("agents", "--harness", "claude"); !strings.HasPrefix(out, "agents=1 shown=1 wake=on\n  cc-reader harness=claude unread=1 (direct 0) wake_via=none last_wake=never projects= last_seen=") {
 		t.Errorf("agents: %q", out)
 	}
 	if got := mcpMsg(t, `{"operation":"agents","harness":"claude"}`); !got.OK || decodeRespData[domain.ListAgentsResult](t, got).Total != 1 {

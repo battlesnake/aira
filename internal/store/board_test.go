@@ -237,7 +237,7 @@ func TestBoardPostIdempotencyLifecycleAndExpiry(t *testing.T) {
 
 	// 4. Advance clock past 60s TTL -> deterministic expiry resolution & materialization.
 	now = now.Add(60 * time.Second) // t = +65s > +60s
-	got, err := db.GetMessage(ctx, "MSG-1", true)
+	got, err := db.GetMessage(ctx, "MSG-1", "", true)
 	if err != nil {
 		t.Fatalf("GetMessage expired: %v", err)
 	}
@@ -300,11 +300,11 @@ func TestBoardPostIdempotencyLifecycleAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Verify preview truncation when full=false vs full=true.
-	preview, err := db.GetMessage(ctx, m2.Message.ID, false)
+	preview, err := db.GetMessage(ctx, m2.Message.ID, "", false)
 	if err != nil || !preview.BodyTruncated || preview.BodyBytes != 700 || len(preview.Body) > domain.MsgBodyPreviewBytes {
 		t.Fatalf("preview = truncated:%v bytes:%d len:%d err:%v", preview.BodyTruncated, preview.BodyBytes, len(preview.Body), err)
 	}
-	fullMsg, err := db.GetMessage(ctx, m2.Message.ID, true)
+	fullMsg, err := db.GetMessage(ctx, m2.Message.ID, "", true)
 	if err != nil || fullMsg.BodyTruncated || len(fullMsg.Body) != 700 {
 		t.Fatalf("fullMsg = truncated:%v len:%d err:%v", fullMsg.BodyTruncated, len(fullMsg.Body), err)
 	}
@@ -347,31 +347,15 @@ func TestBoardReceiptsGuardsTransitionsAndDeduplication(t *testing.T) {
 	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-c", State: domain.ReceiptStateAcked}); domain.BoardErrorCode(err) != domain.CodeMsgNotRecipient {
 		t.Fatalf("non-recipient err = %v, want %s", err, domain.CodeMsgNotRecipient)
 	}
-	// Seen with reason refused.
-	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen, Reason: "no"}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
-		t.Fatalf("seen with reason err = %v, want %s", err, domain.CodeMsgInvalid)
-	}
 	// Nack without reason refused.
 	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateNacked}); domain.BoardErrorCode(err) != domain.CodeMsgReasonRequired {
 		t.Fatalf("nack without reason err = %v, want %s", err, domain.CodeMsgReasonRequired)
 	}
 
-	// B transitions: none -> seen -> ack -> done (and verifies idempotency & conflicts).
-	rSeen, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen})
-	if err != nil || rSeen.Idempotent || rSeen.Receipt.State != domain.ReceiptStateSeen {
-		t.Fatalf("seen = %+v (err=%v)", rSeen, err)
-	}
-	rSeen2, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen})
-	if err != nil || !rSeen2.Idempotent || rSeen2.Receipt.Seq != rSeen.Receipt.Seq {
-		t.Fatalf("seen repeat = %+v (err=%v)", rSeen2, err)
-	}
+	// B transitions: none -> ack -> done (and verifies idempotency & conflicts).
 	rAck, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateAcked, Reason: "on it"})
-	if err != nil || rAck.Idempotent || rAck.Receipt.Seq <= rSeen.Receipt.Seq {
+	if err != nil || rAck.Idempotent || rAck.Receipt.Seq == 0 {
 		t.Fatalf("ack = %+v (err=%v)", rAck, err)
-	}
-	// Ack -> seen refused.
-	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateSeen}); domain.BoardErrorCode(err) != domain.CodeMsgTransitionInvalid {
-		t.Fatalf("ack->seen err = %v, want %s", err, domain.CodeMsgTransitionInvalid)
 	}
 	// Ack with different reason refused with E_MSG_RECEIPT_CONFLICT.
 	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: direct.Message.ID, By: "agent-b", State: domain.ReceiptStateAcked, Reason: "other"}); domain.BoardErrorCode(err) != domain.CodeMsgReceiptConflict {
@@ -424,7 +408,7 @@ func TestBoardReceiptsGuardsTransitionsAndDeduplication(t *testing.T) {
 	}
 
 	// GetMessage includes ReceiptSummary AND ReceiptItems; ListMessages includes ReceiptSummary only.
-	shown, err := db.GetMessage(ctx, bcast.Message.ID, true)
+	shown, err := db.GetMessage(ctx, bcast.Message.ID, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +434,7 @@ func TestBoardReceiptsGuardsTransitionsAndDeduplication(t *testing.T) {
 	}
 }
 
-func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
+func TestBoardReadPositionPollModesAndSubscriptions(t *testing.T) {
 	db := openBoardTestDB(t)
 	ctx := context.Background()
 
@@ -477,37 +461,22 @@ func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
 	if len(peeked.Inbox) != 1 || peeked.Inbox[0].ID != mDirect.Message.ID {
 		t.Fatalf("peek inbox = %+v, want [%s] (no unsolicited broadcast)", peeked.Inbox, mDirect.Message.ID)
 	}
-	if peeked.CursorState != domain.CursorStateUninitialized {
-		t.Fatalf("peek mutated cursor state to %q", peeked.CursorState)
-	}
 
-	// Normal poll delivers and transitions Uninitialized -> Pending(0, 2).
+	// The first poll returns what the peek showed and moves the read position.
 	p1, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p1.Inbox) != 1 || p1.CursorState != domain.CursorStatePending || p1.CommittedSeq != 0 || p1.DeliveredSeq != mBcast.Message.Seq {
+	if len(p1.Inbox) != 1 || p1.Cursor != mBcast.Message.Seq {
 		t.Fatalf("p1 = %+v", p1)
 	}
 
-	// Simulate crash before commit: next poll with since=auto redelivers from committed_seq=0!
-	pCrashRetry, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
+	// The next poll has nothing left: compact empty JSON.
+	pEmpty, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pCrashRetry.Inbox) != 1 || pCrashRetry.Inbox[0].ID != mDirect.Message.ID {
-		t.Fatalf("crash retry did not redeliver %s: %+v", mDirect.Message.ID, pCrashRetry)
-	}
-
-	// Commit cursor via inline --commit on next poll -> transitions to Clean(2) and returns compact empty JSON!
-	pCommitted, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", CommitSeq: int64Ptr(p1.Cursor)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pCommitted.Inbox) != 0 || len(pCommitted.Receipts) != 0 || pCommitted.Cursor != mBcast.Message.Seq {
-		t.Fatalf("pCommitted = %+v", pCommitted)
-	}
-	rawJSON, err := json.Marshal(pCommitted)
+	rawJSON, err := json.Marshal(pEmpty)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,19 +489,6 @@ func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
 	if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Since: int64Ptr(999)}); domain.BoardErrorCode(err) != domain.CodeMsgCursorAhead {
 		t.Fatalf("since ahead err = %v, want %s", err, domain.CodeMsgCursorAhead)
 	}
-	if _, err := db.CommitCursor(ctx, domain.CommitCursorInput{Agent: "agent-b", Seq: 999}); domain.BoardErrorCode(err) != domain.CodeMsgCursorAhead {
-		t.Fatalf("commit ahead err = %v, want %s", err, domain.CodeMsgCursorAhead)
-	}
-	if _, err := db.CommitCursor(ctx, domain.CommitCursorInput{Agent: "agent-b", Seq: 1}); domain.BoardErrorCode(err) != domain.CodeMsgCursorRegression {
-		t.Fatalf("commit regression err = %v, want %s", err, domain.CodeMsgCursorRegression)
-	}
-
-	// Reset cursor rewinds cleanly to 0.
-	resetRes, err := db.CommitCursor(ctx, domain.CommitCursorInput{Agent: "agent-b", Seq: 0, Reset: true})
-	if err != nil || resetRes.State != domain.CursorStateClean || resetRes.CommittedSeq != 0 || resetRes.DeliveredSeq != 0 {
-		t.Fatalf("reset = %+v (err=%v)", resetRes, err)
-	}
-
 	// Subscribe to channel=dev (broadcasts) + ad-hoc override without mutating saved subscription.
 	subRec, err := db.Subscribe(ctx, domain.SubscribeInput{
 		Agent: "agent-b",
@@ -546,7 +502,16 @@ func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
 		t.Fatalf("Subscribe = %+v (err=%v)", subRec, err)
 	}
 
-	// Ad-hoc filter override for channel=other returns 0 items and must NOT commit cursor past unread messages!
+	mDirect2, err := db.PostMessage(ctx, domain.PostInput{From: "agent-a", To: "agent-b", Body: "direct msg 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mBcast2, err := db.PostMessage(ctx, domain.PostInput{From: "agent-a", Project: "aira", Channel: "dev", Body: "broadcast 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An ad-hoc filter that matches nothing must not mark the unread messages read.
 	adhoc, err := db.PollBoard(ctx, domain.PollInput{
 		Agent:   "agent-b",
 		Filters: &domain.SubscriptionFilters{Channels: []string{"other"}},
@@ -555,19 +520,19 @@ func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
 		t.Fatalf("adhoc = %+v (err=%v)", adhoc, err)
 	}
 
-	// Now normal auto poll sees BOTH mDirect and mBcast with auto-commit + limit pagination.
-	page1, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 1, AutoCommit: true})
+	// A page marks only itself read.
+	page1, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page1.Inbox) != 1 || page1.Inbox[0].ID != mDirect.Message.ID || !page1.HasMore || page1.CursorState != domain.CursorStateClean {
+	if len(page1.Inbox) != 1 || page1.Inbox[0].ID != mDirect2.Message.ID || !page1.HasMore {
 		t.Fatalf("page1 = %+v", page1)
 	}
-	page2, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 1, AutoCommit: true})
+	page2, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page2.Inbox) != 1 || page2.Inbox[0].ID != mBcast.Message.ID || page2.HasMore {
+	if len(page2.Inbox) != 1 || page2.Inbox[0].ID != mBcast2.Message.ID || page2.HasMore {
 		t.Fatalf("page2 = %+v", page2)
 	}
 
@@ -575,7 +540,7 @@ func TestBoardCursorCrashRedeliveryPollModesAndSubscriptions(t *testing.T) {
 	if _, err := db.CloseMessage(ctx, domain.CloseInput{MsgID: mDirect.Message.ID, By: "agent-a"}); err != nil {
 		t.Fatal(err)
 	}
-	pClose, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", AutoCommit: true})
+	pClose, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
 	if err != nil || len(pClose.Inbox) != 1 || pClose.Inbox[0].ID != mDirect.Message.ID || pClose.Inbox[0].State != domain.MessageStateClosed {
 		t.Fatalf("close observation = %+v (err=%v)", pClose, err)
 	}
@@ -645,8 +610,8 @@ func TestBoardRetentionCompactionAndGapHonesty(t *testing.T) {
 		t.Fatalf("floor_seq before age cutoff = %d (err=%v), want 0", floor, err)
 	}
 
-	// Agent B commits at seq 2 (will fall behind floor_seq once compacted).
-	if _, err := db.CommitCursor(ctx, domain.CommitCursorInput{Agent: "agent-b", Seq: 2}); err != nil {
+	// Agent B has read up to seq 2 (will fall behind floor_seq once compacted).
+	if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 2}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -670,11 +635,11 @@ func TestBoardRetentionCompactionAndGapHonesty(t *testing.T) {
 		t.Fatalf("floor_seq after pass 1 = %d (err=%v), want 4", floor, err)
 	}
 	// MSG-1 must STILL exist because its receipt event at seq=11 is retained!
-	if _, err := db.GetMessage(ctx, "MSG-1", false); err != nil {
+	if _, err := db.GetMessage(ctx, "MSG-1", "", false); err != nil {
 		t.Fatalf("MSG-1 with retained receipt event was prematurely deleted: %v", err)
 	}
 	// MSG-2 (seq=2, no retained events) was cleaned up.
-	if _, err := db.GetMessage(ctx, "MSG-2", false); domain.BoardErrorCode(err) != domain.CodeMsgNotFound {
+	if _, err := db.GetMessage(ctx, "MSG-2", "", false); domain.BoardErrorCode(err) != domain.CodeMsgNotFound {
 		t.Fatalf("MSG-2 after compaction err = %v, want %s", err, domain.CodeMsgNotFound)
 	}
 
@@ -686,7 +651,7 @@ func TestBoardRetentionCompactionAndGapHonesty(t *testing.T) {
 		t.Fatalf("floor_seq after pass 2 = %d (err=%v), want 8", floor, err)
 	}
 
-	// Agent B (committed at 2 < floor_seq 8) polls -> MUST report Gap: true, FloorSeq: 8 honestly.
+	// Agent B (read up to 2 < floor_seq 8) polls -> MUST report Gap: true, FloorSeq: 8 honestly.
 	pollLag, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
 	if err != nil {
 		t.Fatal(err)
@@ -694,13 +659,10 @@ func TestBoardRetentionCompactionAndGapHonesty(t *testing.T) {
 	if !pollLag.Gap || pollLag.FloorSeq != 8 {
 		t.Fatalf("lagging poll = gap:%v floor:%d, want gap:true floor:8", pollLag.Gap, pollLag.FloorSeq)
 	}
-	if pollLag.CursorState != domain.CursorStatePending || pollLag.CommittedSeq != 2 {
-		t.Fatalf("lagging poll cursor = state:%s committed:%d, want pending committed:2", pollLag.CursorState, pollLag.CommittedSeq)
-	}
-	// Crash before commit -> Gap: true is preserved on retry!
-	pollLagRetry, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
-	if err != nil || !pollLagRetry.Gap || pollLagRetry.FloorSeq != 8 {
-		t.Fatalf("lagging retry = gap:%v floor:%d err:%v", pollLagRetry.Gap, pollLagRetry.FloorSeq, err)
+	// The gap was reported; the next poll is past it.
+	pollNext, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
+	if err != nil || pollNext.Gap || len(pollNext.Inbox) != 0 {
+		t.Fatalf("poll after the gap = %+v err:%v", pollNext, err)
 	}
 
 	// Explicit since == floor_seq (8) -> Gap: false.
@@ -728,12 +690,12 @@ func TestBoardTicketThreadSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 2: open, seen only (still unacked per spec!)
+	// 2: open, received only (still unacked)
 	m2, err := db.PostMessage(ctx, domain.PostInput{From: "a", Ticket: "FAST-99", Body: "m2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.RecordReceipt(ctx, domain.ReceiptInput{MsgID: m2.Message.ID, By: "b", State: domain.ReceiptStateSeen}); err != nil {
+	if _, err := db.GetMessage(ctx, m2.Message.ID, "b", true); err != nil {
 		t.Fatal(err)
 	}
 	// 3: open, acked
@@ -877,7 +839,7 @@ func TestBoardConcurrentMultiAgentStress(t *testing.T) {
 				postedTotal.Add(1)
 
 				// Concurrent poll + receipt on inbox items.
-				polled, err := db.PollBoard(ctx, domain.PollInput{Agent: agentName, AutoCommit: true})
+				polled, err := db.PollBoard(ctx, domain.PollInput{Agent: agentName})
 				if err != nil {
 					recordErr("%s poll: %v", agentName, err)
 					continue
@@ -961,7 +923,7 @@ func TestBoardStoreRound2Regressions(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Empty and non-empty ReceiptsFor, ad-hoc Filters, and explicit Since must NOT mutate CursorSM.
+		// Empty and non-empty ReceiptsFor, ad-hoc Filters, and explicit Since must not move the read position.
 		if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", ReceiptsFor: m2.Message.ID}); err != nil {
 			t.Fatalf("empty ReceiptsFor poll: %v", err)
 		}
@@ -980,11 +942,6 @@ func TestBoardStoreRound2Regressions(t *testing.T) {
 			t.Fatalf("explicit since poll: %v", err)
 		}
 
-		// AutoCommit on any scoped view is refused.
-		if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", ReceiptsFor: m2.Message.ID, AutoCommit: true}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
-			t.Fatalf("AutoCommit+ReceiptsFor err=%v, want E_MSG_INVALID", err)
-		}
-
 		// Unscoped poll still receives m1 (never discarded!).
 		got, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b"})
 		if err != nil {
@@ -992,41 +949,6 @@ func TestBoardStoreRound2Regressions(t *testing.T) {
 		}
 		if len(got.Inbox) != 1 || got.Inbox[0].ID != m1.Message.ID {
 			t.Fatalf("unread direct msg lost after scoped polls: inbox=%+v", got.Inbox)
-		}
-	})
-
-	t.Run("P1-2 pending cursor with smaller auto-commit page preserves undelivered tail", func(t *testing.T) {
-		db := openBoardTestDB(t)
-		for i := 1; i <= 3; i++ {
-			if _, err := db.PostMessage(ctx, domain.PostInput{
-				From: "agent-a", To: "agent-b", Body: fmt.Sprintf("msg %d", i),
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// Poll 3 messages -> Pending(0, 3), then crash before commit.
-		p1, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 3})
-		if err != nil || p1.CursorState != domain.CursorStatePending || len(p1.Inbox) != 3 {
-			t.Fatalf("p1=%+v err=%v", p1, err)
-		}
-		// Retry with smaller Limit:1 + AutoCommit:true -> must commit ONLY seq 1, keeping Pending(1, 3)!
-		p2, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", Limit: 1, AutoCommit: true})
-		if err != nil {
-			t.Fatalf("p2 err=%v", err)
-		}
-		if len(p2.Inbox) != 1 || p2.Inbox[0].ID != "MSG-1" || !p2.HasMore {
-			t.Fatalf("p2=%+v, want MSG-1 with HasMore", p2)
-		}
-		if p2.CursorState != domain.CursorStatePending || p2.CommittedSeq != 1 || p2.DeliveredSeq != 3 {
-			t.Fatalf("cursor after smaller auto-commit = (%s, c=%d, d=%d), want (pending, 1, 3)", p2.CursorState, p2.CommittedSeq, p2.DeliveredSeq)
-		}
-		// Next poll delivers remaining MSG-2 and MSG-3.
-		p3, err := db.PollBoard(ctx, domain.PollInput{Agent: "agent-b", AutoCommit: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(p3.Inbox) != 2 || p3.Inbox[0].ID != "MSG-2" || p3.Inbox[1].ID != "MSG-3" {
-			t.Fatalf("lost tail messages: p3=%+v", p3.Inbox)
 		}
 	})
 
@@ -1087,7 +1009,7 @@ func TestBoardStoreRound2Regressions(t *testing.T) {
 			t.Fatalf("batch err=%v, want E_MSG_NOT_RECIPIENT", err)
 		}
 		// Confirm m1 has ZERO receipts committed.
-		got, err := db.GetMessage(ctx, m1.Message.ID, true)
+		got, err := db.GetMessage(ctx, m1.Message.ID, "", true)
 		if err != nil {
 			t.Fatal(err)
 		}

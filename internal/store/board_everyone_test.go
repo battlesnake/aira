@@ -214,7 +214,7 @@ func TestBoardAgentsReportUnreadAndHarness(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "codex-1", AutoCommit: true}); err != nil {
+	if _, err := db.PollBoard(ctx, domain.PollInput{Agent: "codex-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.PostMessage(ctx, domain.PostInput{From: "sender", To: "codex-1", Body: "x"}); err != nil {

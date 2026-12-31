@@ -79,6 +79,15 @@ func (r BoardReader) Receives(msg Message) bool {
 	return worksThere && openAtFirstContact(msg, first)
 }
 
+// Recipient reports whether msg is addressed to the agent: it is the direct
+// target, or it receives this broadcast.
+func (r BoardReader) Recipient(msg Message) bool {
+	if msg.To != "" {
+		return msg.To == r.agent && msg.From != r.agent
+	}
+	return r.Receives(msg)
+}
+
 // openAtFirstContact admits everything posted from first on and, before that,
 // what was at most BoardBacklogWindow old and still open. It depends only on
 // stored times, so a nudge and a later poll agree.
@@ -109,12 +118,25 @@ type BoardAgent struct {
 	// Unread counts the messages posted after the agent's committed cursor that
 	// its next poll returns. Receipts are not counted.
 	Unread int `json:"unread"`
+	// UnreadDirect counts those that are addressed to it.
+	UnreadDirect int `json:"unread_direct"`
+	// WakeVia is the route by which it can be woken now, empty when there is none.
+	WakeVia string `json:"wake_via,omitempty"`
+	// WakeHarness is that of the session stored for the name, "" for none.
+	WakeHarness string `json:"-"`
+	// LastWake is its last wake attempt.
+	LastWake *Wake `json:"last_wake,omitempty"`
 }
 
 // ListAgentsResult holds the most recently seen agents; Total counts them all.
 type ListAgentsResult struct {
 	Agents []BoardAgent `json:"agents"`
 	Total  int          `json:"total"`
+	// WakeOff is the owner's switch.
+	WakeOff bool `json:"wake_off,omitempty"`
+	// Connected counts, per harness, the sessions whose waiter or plugin is
+	// connected now, of all agents.
+	Connected map[string]int `json:"connected,omitempty"`
 }
 
 // EmptyAudienceWarning explains to a sender why nobody is told about msg and

@@ -505,15 +505,8 @@ func isReadOnlyMsgMCPCall(values map[string]json.RawMessage) bool {
 	case "ls", "show", "agents":
 		return true
 	case "poll":
-		// Match internal/store/board.go's exact read-only predicate:
-		// never async if commit_seq or auto_commit is requested; async if
-		// peek=true OR any scoped view (since, receipts_for, or ad-hoc filters).
-		if commitSeq, err := decodeOptInt64(values, "commit_seq"); err != nil || commitSeq != nil {
-			return false
-		}
-		if autoCommit, err := decodeOptBool(values, "auto_commit"); err != nil || (autoCommit != nil && *autoCommit) {
-			return false
-		}
+		// Only an unscoped poll moves the read position (domain.PollInput.Scoped).
+		// The others may record a received message, which no other call can see.
 		if peek, err := decodeOptBool(values, "peek"); err == nil && peek != nil && *peek {
 			return true
 		}

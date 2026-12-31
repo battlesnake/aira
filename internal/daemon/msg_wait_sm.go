@@ -446,9 +446,6 @@ func (s *Server) runBoardWait(
 		resp, _ := sm.Response()
 		return resp
 	}
-	// InitialScan already applied any explicit CommitSeq; clear it so re-scans
-	// never regress a cursor advanced during InitialScan.
-	scanInput.CommitSeq = nil
 
 	for {
 		if connCtx.Err() != nil {

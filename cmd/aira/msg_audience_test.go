@@ -61,7 +61,7 @@ func inboxIDs(t *testing.T, resp core.Response) string {
 
 // agyStop runs the installed Antigravity Stop hook for one conversation. The
 // hook process itself runs somewhere unrelated to the workspace.
-func agyStop(t *testing.T, wmDir, conversation string, payload map[string]any) string {
+func agyStop(t *testing.T, conversation string, payload map[string]any) string {
 	t.Helper()
 	payload["terminationReason"] = "NO_TOOL_CALL"
 	payload["conversationId"] = conversation
@@ -70,7 +70,7 @@ func agyStop(t *testing.T, wmDir, conversation string, payload map[string]any) s
 		t.Fatal(err)
 	}
 	var out, errBuf bytes.Buffer
-	argv := []string{"msg", "hook-check", "--harness", "agy", "--timeout", "10s", "--debug-stderr", "--watermark-dir", wmDir}
+	argv := []string{"msg", "hook-check", "--harness", "agy", "--timeout", "10s", "--debug-stderr"}
 	if exit := runWithInput(argv, &out, &errBuf, nonTTYReader{strings.NewReader(string(raw))}); exit != 0 || errBuf.Len() != 0 {
 		t.Fatalf("hook-check exit=%d stderr=%q", exit, errBuf.String())
 	}
@@ -90,12 +90,11 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 	posted := mustMsgFrom(t, outside, "post", "fleet spend fix ready", "--as", "sender", "--project", "clops", "--channel", "handoff")
 	id := decodeRespData[domain.PostResult](t, posted).Message.ID
 
-	wm := t.TempDir()
 	for name, payload := range map[string]map[string]any{
 		"c-cwd":       {"cwd": clops},
 		"c-workspace": {"cwd": outside, "workspacePaths": []string{other, clops}},
 	} {
-		if out := agyStop(t, wm, name, payload); !strings.Contains(out, `"decision":"continue"`) || !strings.Contains(out, "session: 1 (direct 0, subscribed 1, receipts 0)") {
+		if out := agyStop(t, name, payload); !strings.Contains(out, `"decision":"continue"`) || !strings.Contains(out, "session: 1 (direct 0, subscribed 1, receipts 0)") {
 			t.Errorf("%s: hook output = %q, want a nudge for one broadcast", name, out)
 		}
 		// The nudge names this command. The agent may run it from anywhere.
@@ -104,7 +103,7 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 		}
 	}
 
-	if out := agyStop(t, wm, "c-other", map[string]any{"cwd": other}); out != "{}" {
+	if out := agyStop(t, "c-other", map[string]any{"cwd": other}); out != "{}" {
 		t.Errorf("a session in another project was nudged: %q", out)
 	}
 	if got := inboxIDs(t, mustMsgFrom(t, other, "poll", "--as", "agy-c-other")); got != "" {
@@ -115,82 +114,68 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "no-hook")); got != id {
 		t.Errorf("poll without a hook returned %q", got)
 	}
-	if got := inboxIDs(t, mustMsgFrom(t, clops, "wait", "--as", "waiter", "--timeout", "5s")); got != id {
+	if got := inboxIDs(t, mustMsgFrom(t, clops, "wait", "--as", "waiter", "--since", "0", "--timeout", "5s")); got != id {
 		t.Errorf("wait returned %q", got)
 	}
 }
 
 // verifies: AIRA-425
 //
-// A session that already has a watermark enters another project. Poll returns
-// that project's recent broadcasts, so the hook must announce them, once, and
-// without counting again what it announced before.
+// A session that was told everything enters another project. Poll returns that
+// project's recent broadcasts, so the hook must announce them, once. Every notice
+// counts exactly what the poll it asks for would return.
 func TestBoardE2E_NudgeCoversTheBacklogOfANewProject(t *testing.T) {
 	setupRealBoardDaemon(t)
 	first, second, quiet, early := audienceRepo(t, "first"), audienceRepo(t, "second"), audienceRepo(t, "quiet"), audienceRepo(t, "early")
 	post := func(project string) string {
 		return decodeRespData[domain.PostResult](t, mustMsgFrom(t, "/", "post", "hi", "--as", "sender", "--project", project)).Message.ID
 	}
+	notice := func(agent, dir, why string) {
+		t.Helper()
+		out := agyStop(t, agent, map[string]any{"cwd": dir})
+		next := decodeRespData[domain.PollResult](t, mustMsgFrom(t, "/", "poll", "--as", "agy-"+agent, "--peek"))
+		want := fmt.Sprintf("session: %d (direct 0, subscribed %[1]d,", len(next.Inbox))
+		if next.HasMore {
+			want = strings.Replace(want, "session: ", "session: at least ", 1)
+		}
+		if !strings.Contains(out, want) {
+			t.Errorf("%s: %q, want %q", why, out, want)
+		}
+	}
+	quietFrom := func(agent string, dirs ...string) {
+		t.Helper()
+		for _, dir := range dirs {
+			if out := agyStop(t, agent, map[string]any{"cwd": dir}); out != "{}" {
+				t.Errorf("announced again from %s: %q", filepath.Base(dir), out)
+			}
+		}
+	}
+
 	post("early")
-	// More than one page of announced messages lies before the backlog.
-	for range hookCheckPollPageLimit + 5 {
+	post("first")
+	post("second")
+	post("first")
+	notice("c", first, "two broadcasts")
+	quietFrom("c", first)
+	notice("c", second, "first check in a new project")
+	quietFrom("c", second, first, quiet, second)
+	post("quiet")
+	notice("c", first, "broadcast to a checked project")
+	quietFrom("c", quiet)
+	notice("c", early, "backlog before everything announced")
+	quietFrom("c", first)
+	for range domain.DefaultMsgPollLimit {
 		post("first")
 	}
-	backlog := post("second")
-	post("first")
-
-	wm := t.TempDir()
-	stop := func(dir string) string { return agyStop(t, wm, "c", map[string]any{"cwd": dir}) }
-	for i := 0; stop(first) != "{}"; i++ {
-		if i == 5 {
-			t.Fatal("the hook keeps announcing the same messages")
-		}
-	}
-	if out := stop(second); !strings.Contains(out, "(direct 0, subscribed 1, receipts 0)") {
-		t.Errorf("first check in a new project: %q, want a nudge for its one broadcast", out)
-	}
-	if got := inboxIDs(t, mustMsgFrom(t, "/", "poll", "--as", "agy-c", "--peek", "--limit", "100")); !strings.Contains(got+" ", backlog+" ") {
-		t.Errorf("poll does not return the announced message %s: %q", backlog, got)
-	}
-	for _, dir := range []string{second, first, quiet, second} {
-		if out := stop(dir); out != "{}" {
-			t.Errorf("announced again from %s: %q", filepath.Base(dir), out)
-		}
-	}
-	post("quiet")
-	if out := stop(first); !strings.Contains(out, "session: 1 ") {
-		t.Errorf("broadcast to a checked project: %q, want a nudge for one", out)
-	}
-	if out := stop(quiet); out != "{}" {
-		t.Errorf("announced twice: %q", out)
-	}
-	// This backlog is on the first of several pages: the watermark must not go
-	// back to the end of that page.
-	if out := stop(early); !strings.Contains(out, "session: at least 1 ") {
-		t.Errorf("backlog before the announced messages: %q, want a nudge for one", out)
-	}
-	if out := stop(first); out != "{}" {
-		t.Errorf("announced twice after an early backlog: %q", out)
-	}
-	// The watermark still advances.
-	post("first")
-	if out := stop(second); !strings.Contains(out, "session: 1 (direct 0, subscribed 1, receipts 0)") {
-		t.Errorf("a later broadcast: %q, want a nudge for one", out)
-	}
+	notice("c", second, "more than one page")
+	quietFrom("c", first)
 
 	// A first check that finds nothing counts as the first check too.
-	other := func(dir string) string { return agyStop(t, wm, "d", map[string]any{"cwd": dir}) }
 	empty := audienceRepo(t, "empty")
-	if out := other(empty); out != "{}" {
-		t.Errorf("empty project: %q", out)
-	}
+	quietFrom("d", empty)
 	post("empty")
-	if out := other("/"); !strings.Contains(out, "session: 1 ") {
-		t.Errorf("broadcast to a project left behind: %q, want a nudge for one", out)
-	}
-	if out := other(empty); out != "{}" {
-		t.Errorf("announced twice: %q", out)
-	}
+	notice("d", "/", "broadcast to a project left behind")
+	quietFrom("d", empty)
 }
 
 // verifies: AIRA-425
@@ -229,10 +214,10 @@ func TestBoardE2E_ExplicitChoiceBeatsTheDefault(t *testing.T) {
 	direct := post("to one", "--to", "off")
 	elsewhere := post("away", "--project", "elsewhere")
 
-	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "narrow", "--auto-commit")); got != elsewhere {
+	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "narrow")); got != elsewhere {
 		t.Errorf("explicit subscription delivered %q, want %q", got, elsewhere)
 	}
-	if out := agyStop(t, t.TempDir(), "x", map[string]any{"cwd": clops}); !strings.Contains(out, "subscribed 1") {
+	if out := agyStop(t, "x", map[string]any{"cwd": clops}); !strings.Contains(out, "subscribed 1") {
 		t.Errorf("control: a default session was not nudged: %q", out)
 	}
 	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "off", "--peek")); got != direct {
@@ -279,7 +264,7 @@ func TestBoardE2E_PostTellsTheSenderWhoIsReached(t *testing.T) {
 	if n, warning := post("--channel", "handoff"); n != 0 || !strings.Contains(warning, "--project") {
 		t.Errorf("channel only: n=%d warning=%q", n, warning)
 	}
-	if n, warning := post("--to", "reader"); n != 1 || warning != "" {
+	if n, warning := post("--to", "reader"); n != 1 || !strings.HasPrefix(warning, "reader is not woken: assigned name. ") {
 		t.Errorf("known recipient: n=%d warning=%q", n, warning)
 	}
 	if n, warning := post("--to", "raeder"); n != 0 || !strings.Contains(warning, `"raeder"`) || !strings.Contains(warning, "never") {

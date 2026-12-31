@@ -25,7 +25,6 @@ const (
 	CodeMsgClosed              = "E_MSG_CLOSED"
 	CodeMsgExpired             = "E_MSG_EXPIRED"
 	CodeMsgRedacted            = "E_MSG_REDACTED"
-	CodeMsgCursorRegression    = "E_MSG_CURSOR_REGRESSION"
 	CodeMsgRateLimited         = "E_MSG_RATE_LIMITED"
 
 	// Exit 2 — bad request / invalid target / malformed input.
@@ -65,7 +64,7 @@ const (
 	DefaultBoardRetentionDays   = 14
 	DefaultBoardCompactBatch    = 200
 
-	MaxMsgWaitSlots = 64
+	MaxMsgWaitSlots = 256
 	MaxMCPMsgWaitMS = 25000
 )
 
@@ -213,45 +212,25 @@ func ValidateMessageState(s MessageState) error {
 }
 
 // ReceiptState is the per-(msg_id, by_agent) state owned by ReceiptSM.
-// Persisted/wire values are "seen", "ack", "nack", "done"; "none" represents
+// Persisted/wire values are "ack", "nack", "done"; "none" represents
 // the initial unreceipted state before any row exists.
 type ReceiptState string
 
 const (
 	ReceiptStateNone   ReceiptState = "none"
-	ReceiptStateSeen   ReceiptState = "seen"
 	ReceiptStateAcked  ReceiptState = "ack"
 	ReceiptStateNacked ReceiptState = "nack"
 	ReceiptStateDone   ReceiptState = "done"
 )
 
 // ValidateReceiptState checks whether s is a valid persisted receipt state
-// ("seen", "ack", "nack", "done").
+// ("ack", "nack", "done").
 func ValidateReceiptState(s ReceiptState) error {
 	switch s {
-	case ReceiptStateSeen, ReceiptStateAcked, ReceiptStateNacked, ReceiptStateDone:
+	case ReceiptStateAcked, ReceiptStateNacked, ReceiptStateDone:
 		return nil
 	default:
-		return newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: seen, ack, nack, done", s)
-	}
-}
-
-// CursorState is the durable two-phase state owned by CursorSM.
-type CursorState string
-
-const (
-	CursorStateUninitialized CursorState = "uninitialized"
-	CursorStateClean         CursorState = "clean"
-	CursorStatePending       CursorState = "pending"
-)
-
-// ValidateCursorState checks whether s is a valid CursorState.
-func ValidateCursorState(s CursorState) error {
-	switch s {
-	case CursorStateUninitialized, CursorStateClean, CursorStatePending:
-		return nil
-	default:
-		return newBoardError(CodeMsgInvalid, "cursor state %q is invalid; allowed: uninitialized, clean, pending", s)
+		return newBoardError(CodeMsgInvalid, "receipt state %q is invalid; allowed: ack, nack, done", s)
 	}
 }
 
@@ -385,12 +364,22 @@ func NormaliseMessageRefs(refs []string) ([]string, error) {
 
 // Canonical domain structs.
 
-// ReceiptSummary is a read-only projection of child ReceiptSM counts for a Message.
+// ReceiptSummary counts the agents that were given a message and those that
+// answered it.
 type ReceiptSummary struct {
-	Seen   int `json:"seen"`
-	Acked  int `json:"acked"`
-	Nacked int `json:"nacked"`
-	Done   int `json:"done"`
+	Received int `json:"received"`
+	Acked    int `json:"acked"`
+	Nacked   int `json:"nacked"`
+	Done     int `json:"done"`
+}
+
+// Delivery records that a command run under Agent's name was given a message
+// that is addressed to it. It does not say that anyone read the message.
+//
+// covers: AIRA-435
+type Delivery struct {
+	Agent      string `json:"agent"`
+	ReceivedAt string `json:"received_at"`
 }
 
 // SummarizeReceipts computes a ReceiptSummary from a slice of receipts.
@@ -398,8 +387,6 @@ func SummarizeReceipts(receipts []Receipt) ReceiptSummary {
 	var sum ReceiptSummary
 	for _, r := range receipts {
 		switch r.State {
-		case ReceiptStateSeen:
-			sum.Seen++
 		case ReceiptStateAcked:
 			sum.Acked++
 		case ReceiptStateNacked:
@@ -442,6 +429,13 @@ type Message struct {
 	ClosedBy      string          `json:"closed_by,omitempty"`
 	Receipts      *ReceiptSummary `json:"receipts,omitempty"`
 	ReceiptItems  []Receipt       `json:"receipt_items,omitempty"`
+	// Deliveries and Audience are filled by show. Audience names the agents that
+	// receive this broadcast and used the board within BoardActiveWindow.
+	Deliveries []Delivery `json:"deliveries,omitempty"`
+	Audience   []string   `json:"audience,omitempty"`
+	// Wake is the target's last wake if it followed this direct message, else
+	// what the board would do now. Filled by show.
+	Wake *Wake `json:"wake,omitempty"`
 }
 
 // Preview returns a copy of m with Body capped at <= maxBytes on a valid UTF-8
@@ -740,6 +734,8 @@ type PostResult struct {
 	// Audience counts the agents active within BoardActiveWindow that receive
 	// the message. It is nil when the count could not be made.
 	Audience *int `json:"audience,omitempty"`
+	// Wake says whether the target of a direct message is woken.
+	Wake *Wake `json:"wake,omitempty"`
 	// Recipients names the audience, most recently seen first, up to
 	// DefaultMsgListLimit names.
 	Recipients []string `json:"recipients,omitempty"`
@@ -780,8 +776,6 @@ type ReceiptResult struct {
 type PollInput struct {
 	Agent       string               `json:"agent"`
 	Since       *int64               `json:"since,omitempty"`
-	CommitSeq   *int64               `json:"commit_seq,omitempty"`
-	AutoCommit  bool                 `json:"auto_commit,omitempty"`
 	Peek        bool                 `json:"peek,omitempty"`
 	Filters     *SubscriptionFilters `json:"filters,omitempty"`
 	ReceiptsFor string               `json:"receipts_for,omitempty"`
@@ -792,25 +786,20 @@ type PollInput struct {
 	Workspaces []string `json:"workspaces,omitempty"`
 }
 
-// Validate checks PollInput bounds and mutually incompatible flags.
+// Scoped reports a view of the caller's own choosing (--since, --receipts-for or
+// filters). It never moves the caller's read position, so it cannot skip an
+// unread message it did not show.
+func (in PollInput) Scoped() bool {
+	return in.Since != nil || in.Filters != nil || strings.TrimSpace(in.ReceiptsFor) != ""
+}
+
+// Validate checks PollInput bounds.
 func (in PollInput) Validate() error {
 	if err := RequireBoardAgent(in.Agent); err != nil {
 		return err
 	}
 	if in.Since != nil && *in.Since < 0 {
 		return newBoardError(CodeMsgInvalid, "poll --since %d must be non-negative", *in.Since)
-	}
-	if in.CommitSeq != nil && *in.CommitSeq < 0 {
-		return newBoardError(CodeMsgInvalid, "poll --commit %d must be non-negative", *in.CommitSeq)
-	}
-	if in.Peek && in.AutoCommit {
-		return newBoardError(CodeMsgInvalid, "poll --peek and --auto-commit are mutually exclusive")
-	}
-	if in.Peek && in.CommitSeq != nil {
-		return newBoardError(CodeMsgInvalid, "poll --peek and --commit are mutually exclusive")
-	}
-	if in.AutoCommit && (in.Filters != nil || strings.TrimSpace(in.ReceiptsFor) != "" || in.Since != nil) {
-		return newBoardError(CodeMsgInvalid, "poll --auto-commit cannot be combined with ad-hoc filters, --receipts-for, or explicit --since")
 	}
 	if in.Limit < 0 || in.Limit > MaxMsgPollLimit {
 		return newBoardError(CodeMsgInvalid, "poll --limit %d is out of range; allowed: 1..%d", in.Limit, MaxMsgPollLimit)
@@ -831,42 +820,13 @@ func (in PollInput) Validate() error {
 
 // PollResult is the compact wire response for poll and wait.
 type PollResult struct {
-	Cursor       int64       `json:"cursor"`
-	CommittedSeq int64       `json:"committed_seq,omitempty"`
-	DeliveredSeq int64       `json:"delivered_seq,omitempty"`
-	CursorState  CursorState `json:"cursor_state,omitempty"`
-	NextSeq      int64       `json:"next_seq,omitempty"`
-	Gap          bool        `json:"gap,omitempty"`
-	FloorSeq     int64       `json:"floor_seq,omitempty"`
-	Inbox        []Message   `json:"inbox"`
-	Receipts     []Receipt   `json:"receipts"`
-	HasMore      bool        `json:"has_more,omitempty"`
-}
-
-// CommitCursorInput advances (or resets) an agent's CursorSM.
-type CommitCursorInput struct {
-	Agent string `json:"agent"`
-	Seq   int64  `json:"seq"`
-	Reset bool   `json:"reset,omitempty"`
-}
-
-// Validate checks CommitCursorInput bounds.
-func (in CommitCursorInput) Validate() error {
-	if err := RequireBoardAgent(in.Agent); err != nil {
-		return err
-	}
-	if in.Seq < 0 {
-		return newBoardError(CodeMsgInvalid, "cursor seq %d must be non-negative", in.Seq)
-	}
-	return nil
-}
-
-// CommitCursorResult reports the persisted CursorSM state after commit/reset.
-type CommitCursorResult struct {
-	Agent        string      `json:"agent"`
-	State        CursorState `json:"state"`
-	CommittedSeq int64       `json:"committed_seq"`
-	DeliveredSeq int64       `json:"delivered_seq"`
+	Cursor   int64     `json:"cursor"`
+	NextSeq  int64     `json:"next_seq,omitempty"`
+	Gap      bool      `json:"gap,omitempty"`
+	FloorSeq int64     `json:"floor_seq,omitempty"`
+	Inbox    []Message `json:"inbox"`
+	Receipts []Receipt `json:"receipts"`
+	HasMore  bool      `json:"has_more,omitempty"`
 }
 
 // SubscribeInput replaces an agent's declarative SubscriptionSM filters.
@@ -996,14 +956,21 @@ type BoardStore interface {
 	RecordReceipt(ctx context.Context, input ReceiptInput) (ReceiptResult, error)
 	RecordReceiptBatch(ctx context.Context, items []ReceiptInput) ([]ReceiptResult, error)
 	PollBoard(ctx context.Context, input PollInput) (PollResult, error)
-	CommitCursor(ctx context.Context, input CommitCursorInput) (CommitCursorResult, error)
 	Subscribe(ctx context.Context, input SubscribeInput) (SubscriptionRecord, error)
 	Unsubscribe(ctx context.Context, agent string) (SubscriptionRecord, error)
 	GetSubscription(ctx context.Context, agent string) (SubscriptionRecord, error)
 	ListMessages(ctx context.Context, input ListMessagesInput) ([]Message, error)
-	GetMessage(ctx context.Context, msgID string, full bool) (Message, error)
+	GetMessage(ctx context.Context, msgID, reader string, full bool) (Message, error)
 	CloseMessage(ctx context.Context, input CloseInput) (CloseResult, error)
 	RedactMessage(ctx context.Context, input RedactInput) (RedactResult, error)
 	TicketThreadSummary(ctx context.Context, ticketID string) (TicketThreadSummary, error)
 	ListAgents(ctx context.Context, project, harness string) (ListAgentsResult, error)
+	TakeNotice(ctx context.Context, input HookCheckInput) (GivenNotice, error)
+	WithdrawNotice(ctx context.Context, notice GivenNotice) error
+	TouchBoardContact(ctx context.Context, agent string, projects []string) error
+	DecideWake(ctx context.Context, agent string, act bool, route func(harness string) WakeRoute) (WakeDecision, error)
+	FinishWake(ctx context.Context, notice GivenNotice, outcome WakeOutcome) error
+	AskForWatcher(ctx context.Context, agent string, ask WatcherAsk) (bool, error)
+	WakeTargets(ctx context.Context) ([]string, error)
+	SetWakeOff(ctx context.Context, off bool) error
 }
