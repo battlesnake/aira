@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -11,6 +14,7 @@ import (
 
 	"aira/internal/core"
 	"aira/internal/daemon"
+	"aira/internal/domain"
 	"aira/internal/runner"
 )
 
@@ -74,6 +78,7 @@ func TestListingOutput(t *testing.T) {
 		{"an omitted list is empty, not an error", `{"verdict":"pass","scopes":[]}`, "confine --list --rows queued --tsv name", "name\n"},
 		{"an omitted optional field is not a typo", `{"verdict":"pass","scopes":[],"queued":[{"name":"q1"}]}`, "confine --list --rows queued --tsv name --filter priority=high", "name\n"},
 		{"a null list is empty", `{"subjects":null}`, "confine --budget --tsv subject", "subject\n"},
+		{"a reply that is a null list is empty", `null`, "link ls T-1 --tsv", ""},
 		{"no rows and no named columns print nothing", `{"subjects":[]}`, "confine --budget --tsv", ""},
 		{"stats has one of two lists", `{"by":"command","groups":[{"key":"make","runs":2}],"truncated":false}`, "confine --stats --tsv", "key\truns\nmake\t2\n"},
 		{"stats with nothing recorded", `{"by":"oom","totals":{},"truncated":false}`, "confine --stats --tsv key", "key\n"},
@@ -129,6 +134,9 @@ func TestListingRefusals(t *testing.T) {
 		{"unknown filter field", agentsReply, "msg agents --filter agnt=a1 --tsv agent", []string{"E_SELECTOR_INVALID", `"agnt"`, "agent, projects, last_seen"}},
 		{"unknown field of a known type with no rows", `{"scopes":[]}`, "confine --list --rows queued --filter nam=x --tsv name", []string{"E_SELECTOR_INVALID", `"nam"`, "scope_id"}},
 		{"a field of another reply of the verb", `{"groups":[{"key":"make","session":"s"}]}`, "confine --stats --tsv oom", []string{"E_SELECTOR_INVALID", `"oom"`, "key, session"}},
+		{"typo inside a nested object", `{"subjects":[{"x":{"a":1,"b":{"c":2}}}]}`, "confine --budget --tsv x.b.d", []string{"E_SELECTOR_INVALID", `"x.b.d"`, "x.b.c"}},
+		{"typo inside a list of objects", `{"subjects":[{"x":[{"a":1},{"b":2}]}]}`, "confine --budget --filter x.d=1 --tsv", []string{"E_SELECTOR_INVALID", "x.a, x.b"}},
+		{"no data in the reply", ``, "confine --list --rows queued --filter name=x", []string{"E_SELECTOR_INVALID", "no list"}},
 		{"nested object as a column", `{"subjects":[{"x":{"a":1}}]}`, "confine --budget --tsv x", []string{"E_SELECTOR_INVALID", "x.a"}},
 		{"nested object as a filter", `{"subjects":[{"x":{"a":1}}]}`, "confine --budget --filter x=1 --tsv", []string{"E_SELECTOR_INVALID", "x.a"}},
 		{"an unevaluated list is not an empty one", jobsReply, "confine --list --rows session_tiers --tsv owner", []string{"UNEVALUATED", "session_tiers"}},
@@ -228,17 +236,144 @@ func TestListingFilteredEnvelope(t *testing.T) {
 	if stdout != want || stderr != "" || exit != 0 {
 		t.Fatalf("exit=%d stderr=%q\n got %s\nwant %s", exit, stderr, stdout, want)
 	}
-	stdout, _, _ = runReply(dataReply(`{"agents":[{"agent":"a"}],"total":80}`), "msg", "agents", "--filter", "agent=b")
-	var envelope struct {
-		Data     struct{ Agents []any }
-		Warnings []string
-		Filter   struct{ Before, After int }
-	}
-	if err := json.Unmarshal([]byte(stdout), &envelope); err != nil {
+	// Every member that the filter does not touch is kept, known here or not.
+	response := core.Response{OK: true, Code: "OK", Notice: "n", Warnings: []string{"W_X: careful"}, Exit: 3, RawData: json.RawMessage(`{"agents":[{"agent":"a"}],"total":1}`)}
+	full, err := core.MarshalNoEscape(response)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if envelope.Data.Agents == nil || len(envelope.Data.Agents) != 0 || envelope.Filter.Before != 1 || len(envelope.Warnings) != 1 {
-		t.Fatalf("filtered to nothing over a truncated reply: %s", stdout)
+	stdout, _, exit = runReply(response, "msg", "agents", "--filter", "agent=a")
+	if want := strings.TrimSuffix(string(full), "}") + `,"filter":{"rows":"agents","before":1,"after":1}}` + "\n"; stdout != want || exit != 3 {
+		t.Fatalf("exit=%d\n got %s\nwant %s", exit, stdout, want)
+	}
+}
+
+// A filter over a reply that does not hold every row has not established its
+// result: exit 3, with the rows it did find and the warning.
+func TestListingFilterOverAPartialReply(t *testing.T) {
+	page := func(rows int) string {
+		return `{"messages":[` + strings.TrimSuffix(strings.Repeat(`{"id":"M","from":"a"},`, rows), ",") + `]}`
+	}
+	cases := []struct {
+		name, reply, argv, field string
+		partial                  bool
+	}{
+		{"truncated tickets", `{"rows":[{"id":"T-1","status":"done"}],"total":419,"truncated":true}`, "list", "id", true},
+		{"truncated ready queue", `{"rows":[{"id":"T-1","ready":true}],"total":60,"truncated":true}`, "ready", "id", true},
+		{"agents beyond the page", `{"agents":[{"agent":"a"}],"total":80}`, "msg agents", "agent", true},
+		{"queue beyond its rows", `{"scopes":[],"queued":[{"name":"q"}],"slice_reserve":{"queued":70}}`, "confine --list --rows queued", "name", true},
+		{"more messages to poll", `{"cursor":1,"inbox":[{"id":"M"}],"receipts":[],"has_more":true}`, "msg poll --as me --peek --rows inbox", "id", true},
+		{"omitted findings", `{"findings":[{"code":"c"}],"finding_counts":{"findings":9}}`, "check --rows findings", "code", true},
+		{"a full default page of messages", page(domain.DefaultMsgListLimit), "msg ls", "id", true},
+		{"a full page of messages", page(2), "msg ls --limit 2", "id", true},
+		{"a full page of messages, = form", page(2), "msg ls --limit=2", "id", true},
+		{"a short page of messages", page(1), "msg ls --limit 2", "id", false},
+		{"every row is there", `{"rows":[{"id":"T-1"}],"total":1}`, "list", "id", false},
+	}
+	for _, tc := range cases {
+		for _, operator := range []string{"=", "!="} { // no row matches, every row matches
+			t.Run(tc.name+" "+operator, func(t *testing.T) {
+				wantExit, wantCode, filter := 0, "OK", tc.field+operator+"nobody"
+				if tc.partial {
+					wantExit, wantCode = 3, "UNEVALUATED"
+				}
+				argv := append(strings.Fields(tc.argv), "--filter", filter)
+				stdout, stderr, exit := runReply(dataReply(tc.reply), append(argv, "--tsv", tc.field, "--no-header")...)
+				if exit != wantExit || (stdout != "") != (operator == "!=") || strings.Contains(stderr, "W_TRUNCATED") != tc.partial {
+					t.Errorf("--tsv: exit=%d stdout=%q stderr=%q, want exit %d", exit, stdout, stderr, wantExit)
+				}
+				stdout, _, exit = runReply(dataReply(tc.reply), argv...)
+				var envelope struct {
+					OK       bool
+					Code     string
+					Exit     int
+					Warnings []string
+					Filter   struct{ Before, After int }
+				}
+				if err := json.Unmarshal([]byte(stdout), &envelope); err != nil {
+					t.Fatal(err)
+				}
+				if exit != wantExit || !envelope.OK || envelope.Code != wantCode || envelope.Exit != wantExit || (len(envelope.Warnings) == 1) != tc.partial || (envelope.Filter.After > 0) != (operator == "!=") {
+					t.Errorf("JSON: exit=%d %s, want exit %d", exit, stdout, wantExit)
+				}
+			})
+		}
+	}
+	// The verb's own failure exit wins, and without a filter it stays the verb's.
+	failed := core.Response{OK: true, Code: "FAIL", Exit: 1, RawData: json.RawMessage(`{"findings":[{"code":"c"}],"finding_counts":{"findings":9}}`)}
+	if _, _, exit := runReply(failed, "check", "--rows", "findings", "--filter", "code=x", "--tsv"); exit != 1 {
+		t.Errorf("exit=%d, want the verb's 1", exit)
+	}
+	if _, stderr, exit := runReply(dataReply(page(2)), "msg", "ls", "--limit", "2", "--tsv", "id"); exit != 0 || !strings.Contains(stderr, "W_TRUNCATED") {
+		t.Errorf("unfiltered full page: exit=%d stderr=%q, want 0 and the warning", exit, stderr)
+	}
+}
+
+// Filters see the value itself, not its escaped TSV form.
+func TestListingFilterSeesTheUnescapedValue(t *testing.T) {
+	const reply = `{"agents":[{"agent":"tab\there"},{"agent":"back\\slash"},{"agent":"line\nend"}],"total":3}`
+	for filter, want := range map[string]string{
+		"agent=tab\there":     `tab\there`,
+		`agent=back\slash`:    `back\\slash`,
+		"agent=line\nend":     `line\nend`,
+		`agent~^back\\slash$`: `back\\slash`,
+		`agent=tab\there`:     "",
+	} {
+		stdout, stderr, exit := runReply(dataReply(reply), "msg", "agents", "--filter", filter, "--tsv", "agent", "--no-header")
+		if strings.TrimSuffix(stdout, "\n") != want || stderr != "" || exit != 0 {
+			t.Errorf("%q: exit=%d stdout=%q stderr=%q, want %q", filter, exit, stdout, stderr, want)
+		}
+	}
+}
+
+// Each short name that a confine record can put in unevaluated_fields marks
+// exactly one field of the record.
+func TestListingUnevaluatedMarkers(t *testing.T) {
+	fields := map[string]string{
+		"age": "age_seconds", "cap": "cap", "command": "command", "cpu": "cpu_usage_usec", "cwd": "cwd", "pane": "pane",
+		"peak": "peak_rss", "populated": "populated", "rss": "rss_bytes", "subtree_populated": "subtree_populated", "supervisor_live": "supervisor_live",
+		runner.ConfineReserveFacet: "reserve_bytes", runner.ConfineVRAMFacet: "vram_bytes",
+	}
+	record := reflect.TypeFor[runner.ConfineRecord]()
+	for marker, want := range fields {
+		row := listRow{fields: map[string]any{"unevaluated_fields": []any{marker}}}
+		var marked []string
+		for _, field := range reflect.VisibleFields(record) {
+			if name, _, _ := strings.Cut(field.Tag.Get("json"), ","); row.marksUnevaluated(name) {
+				marked = append(marked, name)
+			}
+		}
+		if !slices.Equal(marked, []string{want}) {
+			t.Errorf("marker %q marks %q, want %q", marker, marked, want)
+		}
+	}
+	// The table above has every marker that the runner writes.
+	sources, err := filepath.Glob("../../internal/runner/confine_*.go")
+	if err != nil || len(sources) == 0 {
+		t.Fatalf("runner sources: %v (%v)", sources, err)
+	}
+	writes := regexp.MustCompile(`UnevaluatedFields(?: = append\(record\.UnevaluatedFields,|: \[\]string\{)([^)}]*)`)
+	quoted := regexp.MustCompile(`"([a-z_]+)"`)
+	found := 0
+	for _, source := range sources {
+		if strings.HasSuffix(source, "_test.go") {
+			continue
+		}
+		text, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, write := range writes.FindAllStringSubmatch(string(text), -1) {
+			for _, marker := range quoted.FindAllStringSubmatch(write[1], -1) {
+				found++
+				if fields[marker[1]] == "" {
+					t.Errorf("%s writes the marker %q, which is not in this test's table", source, marker[1])
+				}
+			}
+		}
+	}
+	if found < 20 {
+		t.Fatalf("found only %d markers in the runner sources; the pattern no longer fits them", found)
 	}
 }
 
@@ -246,20 +381,36 @@ func TestListingFilteredEnvelope(t *testing.T) {
 func TestListingBareArray(t *testing.T) {
 	previous := confineDetachStatusList
 	t.Cleanup(func() { confineDetachStatusList = previous })
-	confineDetachStatusList = func(string, string) ([]runner.ConfineDetachStatus, error) {
+	list := func(string, string) ([]runner.ConfineDetachStatus, error) {
 		return []runner.ConfineDetachStatus{
 			{State: "running", Record: runner.ConfineDetachRecord{Name: "gate"}},
 			{State: "finished", Record: runner.ConfineDetachRecord{Name: "build"}},
 		}, nil
 	}
+	confineDetachStatusList = list
 	stdout, stderr, exit := runReply(core.Response{}, "confine", "--status", "--owner", "me", "--filter", "state=running", "--tsv", "record.name,state")
 	if stdout != "record.name\tstate\ngate\trunning\n" || stderr != "" || exit != 0 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
+	confineDetachStatusList = func(string, string) ([]runner.ConfineDetachStatus, error) { return nil, nil }
+	if stdout, stderr, exit := runReply(core.Response{}, "confine", "--status", "--owner", "me", "--filter", "state=running"); stdout != "[]\n" || stderr != "" || exit != 0 {
+		t.Fatalf("no jobs: exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
+	}
+	confineDetachStatusList = list
 	stdout, _, _ = runReply(core.Response{}, "confine", "--status", "--owner", "me", "--filter", "state=running")
 	var rows []map[string]any
 	if err := json.Unmarshal([]byte(stdout), &rows); err != nil || len(rows) != 1 {
 		t.Fatalf("filtered status = %q (%v)", stdout, err)
+	}
+	// One job's status is an object, not a list.
+	previousFor := confineDetachStatusFor
+	t.Cleanup(func() { confineDetachStatusFor = previousFor })
+	confineDetachStatusFor = func(string, string, string) (runner.ConfineDetachStatus, error) {
+		return runner.ConfineDetachStatus{State: "running"}, nil
+	}
+	stdout, stderr, exit = runReply(core.Response{}, "confine", "--status", "gate", "--owner", "me", "--tsv", "state")
+	if stdout != "" || exit != 2 || !strings.Contains(stderr, "no list of rows") {
+		t.Fatalf("one status: exit=%d stdout=%q stderr=%q, want a refusal", exit, stdout, stderr)
 	}
 }
 
@@ -432,17 +583,15 @@ func TestEveryListingVerbPrintsTSV(t *testing.T) {
 	}
 }
 
-// On a terminal a filtered reply is indented JSON, not the verb's own table.
-func TestListingFilterOnATerminal(t *testing.T) {
-	var out, errOut terminalBuffer
-	exit := RunWithDispatcher([]string{"msg", "agents", "--filter", "agent=a2"}, &out, &errOut, replyDispatcher{response: dataReply(agentsReply)})
-	if exit != 0 || !strings.Contains(out.String(), "\n      \"agent\": \"a2\"") || strings.Contains(out.String(), "a1") {
-		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, out.String(), errOut.String())
-	}
-	out.Reset()
-	RunWithDispatcher([]string{"msg", "agents", "--tsv", "agent"}, &out, &errOut, replyDispatcher{response: dataReply(agentsReply)})
-	if out.String() != "agent\na1\na2\na3\n" {
-		t.Fatalf("--tsv on a terminal printed %q", out.String())
+// A terminal gets the same bytes as a pipe.
+func TestListingOnATerminal(t *testing.T) {
+	for _, argv := range [][]string{{"msg", "agents", "--filter", "agent=a2"}, {"msg", "agents", "--tsv", "agent"}} {
+		var out, errOut terminalBuffer
+		exit := RunWithDispatcher(argv, &out, &errOut, replyDispatcher{response: dataReply(agentsReply)})
+		piped, _, _ := runReply(dataReply(agentsReply), argv...)
+		if exit != 0 || out.String() != piped || piped == "" {
+			t.Fatalf("%q: exit=%d stderr=%q\nterminal %q\n    pipe %q", argv, exit, errOut.String(), out.String(), piped)
+		}
 	}
 }
 

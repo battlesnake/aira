@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"aira/internal/codes"
@@ -42,6 +43,9 @@ type listing struct {
 	// total is the path of the true row count, by list, where a reply can be
 	// shorter than that without carrying `truncated`.
 	total map[string]string
+	// page is the default --limit of a reply that does not say whether there are
+	// more rows: when it is full, there may be.
+	page int
 }
 
 type rowsReply[T any] struct {
@@ -53,7 +57,7 @@ type anyRows = rowsReply[map[string]any]
 // listings has one line per verb that prints a list, keyed as cliVerb names it,
 // with the operation after a grouped verb.
 var listings = map[string]listing{
-	"check":             {reply: store.CheckReport{}},
+	"check":             {reply: store.CheckReport{}, total: map[string]string{"findings": "finding_counts.findings", "warnings": "finding_counts.warnings", "unevaluated_findings": "finding_counts.unevaluated_findings"}},
 	"confine-budget":    {reply: runner.ConfineBudgetResult{}},
 	"confine-list":      {reply: runner.ConfineListResult{}, total: map[string]string{"queued": "slice_reserve.queued"}},
 	"confine-stats":     {reply: runner.ConfineStatsResult{}, oneOf: true},
@@ -68,7 +72,7 @@ var listings = map[string]listing{
 	"link ls":           {reply: []domain.Relation{}},
 	"list":              {reply: anyRows{}},
 	"msg-agents":        {reply: domain.ListAgentsResult{}, total: map[string]string{"agents": "total"}},
-	"msg-ls":            {reply: daemon.MsgListResponse{}},
+	"msg-ls":            {reply: daemon.MsgListResponse{}, page: domain.DefaultMsgListLimit},
 	"msg-poll":          {reply: domain.PollResult{}},
 	"quota ls":          {reply: rowsReply[domain.QuotaSnapshot]{}},
 	"rant ls":           {reply: rowsReply[domain.RantSummary]{}},
@@ -211,6 +215,17 @@ func listingRequest(argv []string) (rest []string, options listingOptions, claim
 	if options.listing, claimed = listings[listingName(rest)]; !claimed {
 		return argv, listingOptions{}, false, nil
 	}
+	if options.listing.page > 0 {
+		for i, arg := range rest {
+			name, value, inline := strings.Cut(arg, "=")
+			if !inline && i+1 < len(rest) {
+				value = rest[i+1]
+			}
+			if limit, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && strings.EqualFold(name, "--limit") {
+				options.listing.page = limit
+			}
+		}
+	}
 	scoped, _, _ := removeScopeDir(rest)
 	_, jsonOutput := removeJSON(scoped)
 	switch {
@@ -283,12 +298,22 @@ func runListing(argv []string, stdout, stderr io.Writer, stdin io.Reader, inject
 	if len(raw) == 0 { // refused on stderr, or `msg poll --quiet-empty`
 		return exit, true
 	}
-	envelope := replyEnvelope{OK: true, Data: raw}
-	if raw[0] != '[' { // `confine --status` prints its list with no envelope
-		envelope = replyEnvelope{}
-		if err := json.Unmarshal(raw, &envelope); err != nil {
-			return refuse(fmt.Errorf("E_INTERNAL: the reply is not one JSON object: %v", err)), true
-		}
+	if !json.Valid(raw) {
+		return refuse(errors.New("E_INTERNAL: the reply is not one JSON value")), true
+	}
+	var envelope struct {
+		Notice   string          `json:"notice"`
+		OK       bool            `json:"ok"`
+		Data     json.RawMessage `json:"data"`
+		Error    string          `json:"error"`
+		Warnings []string        `json:"warnings"`
+	}
+	_, members, _ := objectMembers(raw)
+	bare := members["ok"] == nil // `confine --status` prints its data with no envelope
+	if bare {
+		envelope.OK, envelope.Data = true, raw
+	} else if err := json.Unmarshal(raw, &envelope); err != nil {
+		return refuse(fmt.Errorf("E_INTERNAL: the reply: %v", err)), true
 	}
 	if !envelope.OK {
 		if !options.tsv {
@@ -298,41 +323,48 @@ func runListing(argv []string, stdout, stderr io.Writer, stdin io.Reader, inject
 		}
 		return exit, true
 	}
-	var out bytes.Buffer
-	if err := options.apply(&envelope, &out, !options.tsv && raw[0] == '['); err != nil {
+	result, err := options.apply(envelope.Data)
+	if err != nil {
 		return refuse(err), true
 	}
+	if result.truncated != "" {
+		envelope.Warnings = append(envelope.Warnings, result.truncated)
+	}
+	// A filter that saw only some of the rows has not established its result.
+	partial := result.truncated != "" && len(options.filters) > 0 && exit == 0
+	if partial {
+		exit = 3
+	}
+	output := result.output
 	if options.tsv {
 		if envelope.Notice != "" {
 			_, _ = fmt.Fprintln(stderr, envelope.Notice)
 		}
+		if note := unevaluatedReply(envelope.Data); note != "" {
+			envelope.Warnings = append(envelope.Warnings, note)
+		}
 		for _, warning := range envelope.Warnings {
 			_, _ = fmt.Fprintf(stderr, "warning: %s\n", warning)
 		}
-	} else if raw[0] != '[' {
-		if stdoutIsTerminal(stdout) {
-			response := core.Response{Notice: envelope.Notice, OK: true, Code: envelope.Code, RawData: envelope.Data, Warnings: envelope.Warnings, Exit: exit}
-			return render(response, false, stdout, stderr), true
+	} else {
+		if !bare {
+			// Only the named members change, so one added to core.Response later
+			// is kept without a change here.
+			output = replaceMember(raw, "data", output)
+			if result.truncated != "" {
+				output = replaceMember(output, "warnings", envelope.Warnings)
+			}
+			if partial {
+				output = replaceMember(replaceMember(output, "code", "UNEVALUATED"), "exit", exit)
+			}
+			output = replaceMember(output, "filter", result.counts)
 		}
-		data, _ := core.MarshalNoEscape(envelope)
-		out.Write(append(data, '\n'))
+		output = append(output, '\n')
 	}
-	if _, err := stdout.Write(out.Bytes()); err != nil {
+	if _, err := stdout.Write(output); err != nil {
 		return codes.ExitForCode("E_INTERNAL"), true
 	}
 	return exit, true
-}
-
-// replyEnvelope is core.Response's JSON form plus the filter's row counts.
-type replyEnvelope struct {
-	Notice   string          `json:"notice,omitempty"`
-	OK       bool            `json:"ok"`
-	Code     string          `json:"code"`
-	Data     json.RawMessage `json:"data,omitempty"`
-	Error    string          `json:"error,omitempty"`
-	Warnings []string        `json:"warnings,omitempty"`
-	Exit     int             `json:"exit,omitempty"`
-	Filter   *filterCounts   `json:"filter,omitempty"`
 }
 
 type filterCounts struct {
@@ -341,25 +373,32 @@ type filterCounts struct {
 	After  int    `json:"after"`
 }
 
-// apply filters the reply's list and either writes it to out as TSV (or, for a
-// bare array, as JSON) or puts it back into the envelope.
-func (options listingOptions) apply(envelope *replyEnvelope, out io.Writer, bareJSON bool) error {
-	data := envelope.Data
+// listingResult is the filtered list: as TSV lines, or as the reply's data with
+// the list replaced.
+type listingResult struct {
+	output    json.RawMessage
+	counts    filterCounts
+	truncated string // the warning when the reply does not hold every row
+}
+
+// apply finds the list in a reply's data, filters it and formats it.
+func (options listingOptions) apply(data json.RawMessage) (listingResult, error) {
+	var result listingResult
 	list, rawRows, err := options.selectRows(data)
 	if err != nil {
-		return err
+		return result, err
 	}
 	rows := make([]listRow, len(rawRows))
 	for i, raw := range rawRows {
 		if rows[i], err = decodeRow(raw); err != nil {
-			return err
+			return result, err
 		}
 	}
 	known := knownFields(list.row, rows)
 	kept := rows[:0:0]
 	for _, filter := range options.filters {
 		if err := checkField(filter.path, list.row, rows, known); err != nil {
-			return err
+			return result, err
 		}
 	}
 	for _, row := range rows {
@@ -367,7 +406,7 @@ func (options listingOptions) apply(envelope *replyEnvelope, out io.Writer, bare
 		for _, filter := range options.filters {
 			texts, err := row.texts(filter.path)
 			if err != nil {
-				return err
+				return result, err
 			}
 			keep = keep && filter.matches(texts)
 		}
@@ -375,46 +414,40 @@ func (options listingOptions) apply(envelope *replyEnvelope, out io.Writer, bare
 			kept = append(kept, row)
 		}
 	}
-	envelope.Warnings = append(envelope.Warnings, options.truncation(list.name, data, len(rows))...)
+	result.counts = filterCounts{Rows: list.name, Before: len(rows), After: len(kept)}
+	result.truncated = options.truncation(list.name, data, len(rows))
 	if options.tsv {
-		if note := unevaluatedReply(data); note != "" {
-			envelope.Warnings = append(envelope.Warnings, note)
-		}
-		return options.writeTSV(out, list, rows, kept, known)
+		var out bytes.Buffer
+		err = options.writeTSV(&out, list, rows, kept, known)
+		result.output = out.Bytes()
+		return result, err
 	}
 	keptRaw := make([]json.RawMessage, len(kept))
 	for i, row := range kept {
 		keptRaw[i] = row.raw
 	}
-	encoded, err := core.MarshalNoEscape(keptRaw)
-	if err != nil {
-		return err
+	if list.name != "" {
+		result.output = replaceMember(data, list.name, keptRaw)
+		return result, nil
 	}
-	if list.name == "" {
-		envelope.Data = encoded
-	} else {
-		envelope.Data = replaceMember(data, list.name, encoded)
-	}
-	envelope.Filter = &filterCounts{Rows: list.name, Before: len(rows), After: len(kept)}
-	if bareJSON {
-		_, err = fmt.Fprintf(out, "%s\n", encoded)
-	}
-	return err
+	result.output, err = core.MarshalNoEscape(keptRaw)
+	return result, err
 }
 
 // selectRows finds the list the command is about.
 func (options listingOptions) selectRows(data json.RawMessage) (listField, []json.RawMessage, error) {
 	lists := options.listing.lists()
 	names, members, _ := objectMembers(data)
-	if bare := bytes.HasPrefix(data, []byte("[")); bare != (lists[0].name == "") || !bare && len(data) > 0 && members == nil {
+	unnamed := lists[0].name == ""
+	if unnamed && !bytes.HasPrefix(data, []byte("[")) && string(data) != "null" || !unnamed && members == nil {
 		return listField{}, nil, listingError("the reply has no list of rows")
 	}
-	if lists[0].name == "" {
+	if unnamed {
 		if options.rows != "" {
 			return listField{}, nil, listingError("--rows %q: the reply is one list, without a name; leave --rows out", options.rows)
 		}
 		var rows []json.RawMessage
-		_ = json.Unmarshal(data, &rows) // valid JSON that starts with [
+		_ = json.Unmarshal(data, &rows) // valid JSON: a list or null
 		return lists[0], rows, nil
 	}
 	// A list the type does not know: `check --store` answers with its own shape.
@@ -464,12 +497,15 @@ func (options listingOptions) selectRows(data json.RawMessage) (listField, []jso
 	return list, rows, nil
 }
 
-// truncation warns when the reply carries fewer rows than there are: a filter
-// that finds nothing among those has not shown that nothing matches.
-func (options listingOptions) truncation(list string, data json.RawMessage, rows int) []string {
+// truncation is the warning for a reply that does not, or may not, hold every
+// row; empty when it does.
+func (options listingOptions) truncation(list string, data json.RawMessage, rows int) string {
 	var reply map[string]any
 	if decodeNumbers(data, &reply) != nil {
-		return nil
+		return ""
+	}
+	if page := options.listing.page; page > 0 && rows >= page {
+		return fmt.Sprintf("W_TRUNCATED: the reply holds %d row(s), as many as its --limit, and does not say whether there are more; the output and the filters cover only those (narrow the command itself, or raise its --limit)", rows)
 	}
 	total := ""
 	if path := options.listing.total[list]; path != "" {
@@ -480,13 +516,13 @@ func (options listingOptions) truncation(list string, data json.RawMessage, rows
 		total = fmt.Sprint(value)
 	}
 	if reply["truncated"] != true && reply["has_more"] != true && (options.listing.total[list] == "" || total == "" || total == fmt.Sprint(rows)) {
-		return nil
+		return ""
 	}
 	of := ""
 	if total != "" {
 		of = " of " + total
 	}
-	return []string{fmt.Sprintf("W_TRUNCATED: the reply holds %d row(s)%s; the output and the filters cover only those (narrow the command itself, or raise its --limit if it has one)", rows, of)}
+	return fmt.Sprintf("W_TRUNCATED: the reply holds %d row(s)%s; the output and the filters cover only those (narrow the command itself, or raise its --limit if it has one)", rows, of)
 }
 
 // unevaluatedReply is the note for a reply that says it could not be evaluated.
@@ -541,7 +577,9 @@ func (row listRow) texts(path string) ([]string, error) {
 }
 
 // marksUnevaluated reports whether the row itself says path was not evaluated:
-// it is named in `unevaluated_fields` (by the short name: `rss` for rss_bytes),
+// it is named in `unevaluated_fields` (by the short name: `rss` for rss_bytes;
+// only runner.ConfineRecord has that member, and TestListingUnevaluatedMarkers
+// checks that each of its markers names one field),
 // or the whole row is `unevaluated: true` and has no value there.
 func (row listRow) marksUnevaluated(path string) bool {
 	if marked, _ := row.fields["unevaluated_fields"].([]any); slices.ContainsFunc(marked, func(name any) bool {
@@ -681,7 +719,40 @@ func checkField(path string, t reflect.Type, rows []listRow, known []string) err
 	if slices.Contains(known, head) && typeHasField(t, path) {
 		return nil
 	}
+	// Inside a field that exists, the names wanted are the ones in there.
+	for outer := path; strings.Contains(outer, "."); {
+		outer = outer[:strings.LastIndex(outer, ".")]
+		var inside []string
+		for _, row := range rows {
+			value, _ := lookup(row.fields, outer)
+			for _, name := range memberNames(value) {
+				if name = outer + "." + name; !slices.Contains(inside, name) {
+					inside = append(inside, name)
+				}
+			}
+		}
+		if len(inside) > 0 {
+			slices.Sort(inside)
+			known = inside
+			break
+		}
+	}
 	return listingError("no row has a field %q; the fields are %s", path, strings.Join(known, ", "))
+}
+
+// memberNames returns the member names of an object, or of the objects in a list.
+func memberNames(value any) []string {
+	switch value := value.(type) {
+	case map[string]any:
+		return sortedKeys(value)
+	case []any:
+		var names []string
+		for _, element := range value {
+			names = append(names, memberNames(element)...)
+		}
+		return names
+	}
+	return nil
 }
 
 var tsvEscapes = strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\n", `\n`, "\r", `\r`)
@@ -782,12 +853,12 @@ func objectMembers(data []byte) ([]string, map[string]json.RawMessage, error) {
 
 // replaceMember returns the object with one member replaced, or added when the
 // reply had omitted it; the other members keep their place and their bytes.
-func replaceMember(data []byte, name string, value json.RawMessage) json.RawMessage {
+func replaceMember(data []byte, name string, value any) json.RawMessage {
 	names, members, _ := objectMembers(data)
 	if _, present := members[name]; !present {
 		names = append(names, name)
 	}
-	members[name] = value
+	members[name], _ = core.MarshalNoEscape(value)
 	var out bytes.Buffer
 	for i, member := range names {
 		separator := byte(',')
