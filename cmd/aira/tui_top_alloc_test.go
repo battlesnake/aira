@@ -90,6 +90,20 @@ func TestAllocSumsAreTheLedgers(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-438 I10 — the footer's slot total says how many of its slots are extra
+// ones, and says nothing when none is. Mutation: the clause dropped.
+func TestAllocFooterNamesTheExtraSlots(t *testing.T) {
+	list := allocTestList()
+	const clause = "4 of the CPU slots are extra ones beyond the ceiling, held by short jobs"
+	if footer := allocViewModel(list, topTick{}, nil, allocState{}).Footer; strings.Contains(footer, "extra") {
+		t.Errorf("no job is overbooked: %q", footer)
+	}
+	list.SliceReserve.CPUOverbookedCores = 4
+	if footer := allocViewModel(list, topTick{}, nil, allocState{}).Footer; !strings.Contains(footer, clause) {
+		t.Errorf("footer %q does not say %q", footer, clause)
+	}
+}
+
 // verifies: AIRA-442 — a reservation below 0 is not known, as in the Jobs view, and
 // a reservation of 0 is. Mutation: the negative one counted as 0.
 func TestAllocNegativeReservationIsNotKnown(t *testing.T) {

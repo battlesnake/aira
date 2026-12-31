@@ -2,17 +2,18 @@
 # (not charged to the 32 slots). A waiting small job leaves the queue at its overbook grant or its recorded start.
 from lib import *
 import heapq,sys,time
-rs=runs(); rc=[r for r in rs if r.cpu is not None]; HE,HK=Hist(rc,'ex'),Hist(rc,'key')
+rs=runs(); rc=[r for r in rs if r.cpu is not None]; HE,HK,HR=Hist(rc,'ex'),Hist(rc,'key'),Hist([r for r in rc if recorded(r)],'ex')
 A=[r for r in rc if r.en>T0-86400000 and r.book<=G and r.ncpu==1]           # small one-slot jobs
 info={}
 for r in A:
     own=HE.before(r.ex,r.enq); b=[x for x in own if not x.oom]                 # the rule reads a command's own runs only
     fam=[x.wall/1e3 for x in (own or HK.before(r.key,r.enq)) if not x.oom]     # the lane's class: own, else command key
     w=[x.wall/1e3 for x in b]; cp=[x.cpu for x in b]
-    info[id(r)]=dict(prov=not b,p80=bool(b) and p80(w)<=60,fam=not fam,fam80=bool(fam) and p80(fam)<=60, a30=len(b)>=3 and max(w)<=30, a60=len(b)>=3 and max(w)<=60, c10=len(b)>=3 and max(cp)<=10, c30=len(b)>=3 and max(cp)<=30,
+    rec=[x.wall/1e3 for x in HR.before(r.ex,r.enq)]                            # its own runs that the daemon records
+    info[id(r)]=dict(rec80=bool(rec) and p80(rec)<=60,prov=not b,p80=bool(b) and p80(w)<=60,fam=not fam,fam80=bool(fam) and p80(fam)<=60, a30=len(b)>=3 and max(w)<=30, a60=len(b)>=3 and max(w)<=60, c10=len(b)>=3 and max(cp)<=10, c30=len(b)>=3 and max(cp)<=30,
       cores=p80([x.cpu/max(.001,x.wall/1e3) for x in b]) if b else None)
 P='own runs P80 wall<=60s (the rule)'
-EL={P:lambda r:info[id(r)]['p80'],'own runs, else command key (review round 3)':lambda r:info[id(r)]['fam80'],'the rule or no runs of its own':lambda r:info[id(r)]['p80'] or info[id(r)]['prov'],
+EL={P:lambda r:info[id(r)]['p80'],'the rule over recorded runs only (the daemon)':lambda r:info[id(r)]['rec80'],'own runs, else command key (review round 3)':lambda r:info[id(r)]['fam80'],'the rule or no runs of its own':lambda r:info[id(r)]['p80'] or info[id(r)]['prov'],
  '>=3 runs all wall<=30s':lambda r:info[id(r)]['a30'],'>=3 runs all wall<=60s':lambda r:info[id(r)]['a60'],'>=3 runs all cpu<=10s':lambda r:info[id(r)]['c10'],'>=3 runs all cpu<=30s':lambda r:info[id(r)]['c30'],
  'any small job':lambda r:True,'ORACLE wall<=60s':lambda r:r.wall<=60000}
 def sim(elig,N=None,X=None,age=None):

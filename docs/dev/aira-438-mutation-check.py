@@ -18,6 +18,7 @@ spec.loader.exec_module(base)
 LANE, ADMIT, RESIZE = "internal/daemon/small_lane.go", "internal/daemon/admit.go", "internal/daemon/auto_resize.go"
 WORKER, MANAGE, DUMP = "internal/daemon/worker_admit.go", "internal/daemon/confine_manage.go", "internal/daemon/ci_dump.go"
 SERVER = "internal/daemon/server.go"
+KEY = "internal/runner/command_key.go"
 RCONF, QPOS, CONFLINUX = "internal/runner/confine.go", "internal/runner/confine_queue_position_linux.go", "internal/runner/confine_linux.go"
 
 FIT = "	cpuFits := waiter.cpu == 0 || waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOrdinary())\n"
@@ -35,6 +36,7 @@ def d(*names):
 
 POOL, STARVE = "TestLaneOverbookPoolIsBoundedInSlots", "TestLaneOverbookDoesNotStarveOrdinaryWaiters"
 GATES, ELIGIBLE = "TestLaneOverbookPassesNoGate", "TestLaneOverbookEligibilityIsMeasured"
+SHARED = "TestLaneOverbookIgnoresAHistoryOthersShare"
 SERVE = ("TestServeAppliesParsedEnvSettings", "TestServeEnvSettingCoverageIsComplete")
 REPORT, WALK = "TestLaneOverbookIsReported", "TestLaneOverbookDerivedProperty"
 
@@ -48,7 +50,9 @@ base.MUTATIONS = [
     ("gate-counts-jobs", [(LANE, "		waiter.cpu <= " + ROOM, "		1 <= " + ROOM)], d(POOL, WALK)),
     ("eligible-without-history", [(LANE, MEASURED, "	return (waiter.shortMeasured || waiter.fastClass == fastProvisional) &&\n")], d(ELIGIBLE)),
     ("eligible-by-a-declared-timeout", [(LANE, MEASURED, "	return waiter.fastClass == fastProven &&\n")], d(ELIGIBLE)),
-    ("eligible-by-the-command-key", [(ADMIT, "measuredShort(request.stats)", "measuredShort(fastStats)")], d(ELIGIBLE, "TestLaneOverbookReadsItsOwnRunsOnly")),
+    ("eligible-by-the-command-key", [(ADMIT, "measuredShort(request.stats) &&", "measuredShort(fastStats) &&")], d(ELIGIBLE, "TestLaneOverbookReadsItsOwnRunsOnly")),
+    ("eligible-by-a-redacted-history", [(ADMIT, " && !runner.SignatureHidesAValue(request.signature)", "")], d(SHARED)),
+    ("url-login-mark-not-looked-for", [(KEY, " || strings.Contains(signature, redactedUserinfo)", "")], d(SHARED)),
     ("overbook-without-ram", [(LANE, TRY, TRY.replace("fit.ramFits && ", ""))], d(GATES)),
     ("mark-after-the-grant", [(LANE, MARK + GRANT, GRANT + MARK)], d(POOL)),
     ("mark-every-lane-grant", [(LANE, MARK, "		waiter.cpuOverbooked = true\n")], d("TestLaneOverbookUsesAnOrdinarySlotFirst")),
@@ -61,6 +65,8 @@ base.MUTATIONS = [
     ("re-declare-lifts-the-pool", [(ADMIT, "if !existing.cpuOverbooked {", "if true {")], d("TestLaneOverbookedLeaseReDeclare")),
     ("list-mark-dropped", [(MANAGE, "		runner.ApplyConfineScopeCPUOverbooked(result.Scopes, snapshot.scopeCPUOverbooked)\n", "")], d(REPORT)),
     ("top-mark-dropped", [("cmd/aira/tui_top.go", '		cell += " overbook"\n', "")], ("./cmd/aira/", ("TestTopReservationCellMarksASmallLease",))),
+    ("alloc-footer-clause-dropped", [("cmd/aira/tui_top_alloc.go", "reserve.CPUOverbookedCores > 0", "false")], ("./cmd/aira/", ("TestAllocFooterNamesTheExtraSlots",))),
+    ("guidance-drops-the-own-runs-rule", [("internal/core/skill.go", " Only recorded runs of this exact command line in this repository count, not its command family's, and a run that fails is normally not recorded; every", " Every")], ("./cmd/aira/", ("TestConfineSmallLaneGuidanceIsOnEveryFace",))),
     ("dump-pool-dropped", [(DUMP, "row.CPUOverbookedCores = queue.cpuOutstanding, queue.cpuOverbooked", "row.CPUOverbookedCores = queue.cpuOutstanding, 0")], d(REPORT)),
     ("grant-flag-dropped", [(ADMIT, "		CPUOverbooked:             waiter.cpuOverbooked,\n", "")], d("TestLaneOverbookConcurrentAdmits")),
     ("trailer-facet-dropped", [(RCONF, '		line += " slot=overbooked"\n', "")], ("./internal/runner/", ("TestConfineTrailerNamesAnOverbookedSlot",))),

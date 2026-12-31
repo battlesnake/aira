@@ -8,6 +8,8 @@ for r in I:
     k=('own runs short' if info[id(r)]['p80'] else 'command key short, no own runs' if info[id(r)]['fam80'] else 'no history' if info[id(r)]['fam'] else 'history long','ran<=60s' if r.wall<=60000 else 'ran>60s'); X[k]+=r.wait; N_[k]+=1
 for k in X: print(k,'jobs',N_[k],'wait_h',round(X[k]/3.6e6),f'{X[k]/tot:.0%}')
 E_=[r for r in I if info[id(r)]['p80']]; print('own runs short: command line longer than the 240 characters kept, so runs of others may count as its own',round(sum(r.trunc for r in E_)/len(E_),3))
+for name,k in (('every earlier run','p80'),('recorded runs only','rec80')):
+    s=[r for r in I if info[id(r)][k]]; l=[r for r in s if r.wall>60000]; print('short by',name,': jobs',len(s),'ran past 60 s',len(l),f'{len(l)/len(s):.1%}','of those left no recorded time',sum(not recorded(r) for r in l))
 def elig_wait(done,e): 
     s=[r for r in A if T0<=r.enq<T1 and e(r) and r.wait>=1000 and 'ram' not in r.reason and 'exclusive' not in r.reason]
     return pct([r.wait/1e3 for r in s],(50,80,90,95,99)),pct([done.get(id(r),r.wait)/1e3 for r in s],(50,80,90,95,99))

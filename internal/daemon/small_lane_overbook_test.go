@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"aira/internal/runner"
+	"aira/internal/store"
 	"aira/internal/testdeadline"
 )
 
@@ -419,30 +420,14 @@ func TestLaneOverbookReadsItsOwnRunsOnly(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Unix(438360, 0)
 			history, _ := estimateServer(t, &now)
-			signatureOf := func(argv []string) string {
-				signature, err := runner.ResourceSignature(nil, nil, argv)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return signature
-			}
+			signatureOf := func(argv []string) string { return overbookSignature(t, argv) }
 			key := runner.NormalizedResourceCommandKey(test.argv, test.label, false)
 			seedRuns(t, history, signatureOf(seeded), runner.NormalizedResourceCommandKey(seeded, test.seedLabel, false), 1000, 1000, 1000)
 			admit := func() *admitWaiter {
-				server := overbookServer(t, &now)
-				server.db = history.db
-				server.admitManualEvaluation = true
-				registerAdmitQueue(server, queueOf(server, slotLeases(32)...))
-				request := asHolder(estimateRequest("fresh", 4243, signatureOf(test.argv), key))
-				server.populateAdmitPeakStats(&request)
-				if !request.statsAttempted || request.statsErr != nil || request.familyStats.WallSampleCount != 3 {
-					t.Fatalf("the family's 3 runs were not read: %+v (%v)", request.familyStats, request.statsErr)
+				job, request := admitFromHistory(t, history, &now, signatureOf(test.argv), key)
+				if request.familyStats.WallSampleCount != 3 {
+					t.Fatalf("the family's 3 runs were not read: %+v", request.familyStats)
 				}
-				queue, job, _, err := server.enqueueResolvedConfineAdmit("/slice", 256*mib, "pinned:client", laneE, request)
-				if err != nil {
-					t.Fatal(err)
-				}
-				server.evaluateAdmitQueue(queue)
 				return job
 			}
 			if job := admit(); job.cpuOverbooked || job.state != admitQueued {
@@ -451,6 +436,84 @@ func TestLaneOverbookReadsItsOwnRunsOnly(t *testing.T) {
 			seedRuns(t, history, signatureOf(test.argv), "own", 1000)
 			if job := admit(); !job.cpuOverbooked || job.state != admitGranted {
 				t.Fatalf("a command line with a short run of its own: overbooked=%v state=%v, want it granted on an extra slot", job.cpuOverbooked, job.state)
+			}
+		})
+	}
+}
+
+func overbookSignature(t *testing.T, argv []string) string {
+	t.Helper()
+	signature, err := runner.ResourceSignature(nil, nil, argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signature
+}
+
+// admitFromHistory sends one job through the real history read and the real enqueue, with
+// every ordinary slot booked, and runs one pass.
+func admitFromHistory(t *testing.T, history *Server, now *time.Time, signature, key string) (*admitWaiter, admitRequest) {
+	t.Helper()
+	server := overbookServer(t, now)
+	server.db = history.db
+	server.admitManualEvaluation = true
+	registerAdmitQueue(server, queueOf(server, slotLeases(32)...))
+	request := asHolder(estimateRequest("fresh", 4243, signature, key))
+	server.populateAdmitPeakStats(&request)
+	if !request.statsAttempted || request.statsErr != nil {
+		t.Fatalf("the history was not read: %v", request.statsErr)
+	}
+	queue, job, _, err := server.enqueueResolvedConfineAdmit("/slice", 256*mib, "pinned:client", laneE, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.evaluateAdmitQueue(queue)
+	return job, request
+}
+
+// verifies: AIRA-438 I4 — through the real history store, one short run counts only for the
+// command line that made it. A signature with a redacted value stands for every command
+// line that differs only there, so it never qualifies, not even for the same value: which
+// one ran is not recorded. Nor does a run in another repository, or one that ended in OOM.
+// Each redacted row checks that the two command lines do share the history, so it cannot
+// pass for want of one. Mutation: drop the redaction condition, or either mark.
+func TestLaneOverbookIgnoresAHistoryOthersShare(t *testing.T) {
+	const here = "aaaaaaaaaaaaaaaa" // estimateRequest's
+	check := []string{"./check", "--all"}
+	for _, test := range []struct {
+		name        string
+		ran, argv   []string
+		repo        string
+		oom         bool
+		wallSamples int64
+		want        bool
+	}{
+		{name: "its own short run", ran: check, argv: check, repo: here, wallSamples: 1, want: true},
+		{name: "option value", ran: []string{"git", "log", "--author", "a"}, argv: []string{"git", "log", "--author", "b"}, repo: here, wallSamples: 1},
+		{name: "assignment", ran: []string{"make", "test", "TEST_KEYS=fast"}, argv: []string{"make", "test", "TEST_KEYS=slow"}, repo: here, wallSamples: 1},
+		{name: "a command as the value", ran: []string{"sh", "-c", `eval "$1"`, "--token", "true"}, argv: []string{"sh", "-c", `eval "$1"`, "--token", "make all"}, repo: here, wallSamples: 1},
+		{name: "inside a shell string", ran: []string{"sh", "-c", "run --key a"}, argv: []string{"sh", "-c", "run --key b"}, repo: here, wallSamples: 1},
+		{name: "login in a URL", ran: []string{"get", "https://a@host/x"}, argv: []string{"get", "https://b@host/x"}, repo: here, wallSamples: 1},
+		{name: "the same redacted value again", ran: []string{"git", "log", "--author", "a"}, argv: []string{"git", "log", "--author", "a"}, repo: here, wallSamples: 1},
+		{name: "another repository", ran: check, argv: check, repo: "bbbbbbbbbbbbbbbb"},
+		{name: "ended in OOM", ran: check, argv: check, repo: here, oom: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Unix(438370, 0)
+			history, _ := estimateServer(t, &now)
+			peak, wall := int64(100*mib), int64(1000)
+			if err := history.db.RecordConfinePeak(context.Background(), store.ResourcePeakObservation{
+				Kind: store.ResourcePeakKindConfine, Signature: overbookSignature(t, test.ran), CommandKey: "other", Peak: &peak, WallMS: &wall,
+				Repo: test.repo, OOM: test.oom, At: time.Unix(1000, 0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			job, request := admitFromHistory(t, history, &now, overbookSignature(t, test.argv), "key")
+			if int64(request.stats.WallSampleCount) != test.wallSamples {
+				t.Fatalf("read %d timed runs, want %d", request.stats.WallSampleCount, test.wallSamples)
+			}
+			if job.cpuOverbooked != test.want || (job.state == admitGranted) != test.want {
+				t.Fatalf("overbooked=%v state=%v, want overbooked %v", job.cpuOverbooked, job.state, test.want)
 			}
 		})
 	}

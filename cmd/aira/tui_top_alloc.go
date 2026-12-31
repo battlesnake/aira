@@ -308,6 +308,9 @@ func allocViewModel(list runner.ConfineListResult, tick topTick, sessions []tier
 	}
 	model.Shown = len(model.Rows)
 	model.Footer = fmt.Sprintf("in all: RAM %s reserved, %s used; CPU %s slots; VRAM %s", all.ram.text(allocBytes), all.ramUsed.text(allocBytes), all.cpu.text(allocCores), all.vram.text(allocBytes))
+	if reserve := list.SliceReserve; reserve != nil && reserve.CPUOverbookedCores > 0 {
+		model.Footer += fmt.Sprintf("; %d of the CPU slots are extra ones beyond the ceiling, held by short jobs", reserve.CPUOverbookedCores)
+	}
 	if all.ram.unknown > 0 {
 		model.Footer += fmt.Sprintf("; %d %s with no admission record, not in the sums (≥)", all.ram.unknown, confinePlural(all.ram.unknown, "scope", "scopes"))
 	}
