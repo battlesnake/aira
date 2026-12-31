@@ -4101,6 +4101,24 @@ fn a_worktree_state_is_read_once_and_a_change_reads_only_what_changed() {
     std::thread::sleep(std::time::Duration::from_millis(2_100));
     let first = read();
     assert_eq!(cache.len(), 600);
+    // A request without time takes what is known, and does not lose it.
+    write_rel(&repo, "late.py", "def late(): pass\n");
+    let late = {
+        let _deadline = intel_store::DeadlineScope::enter(std::time::Instant::now());
+        compute_overlay(&scope, &base, &Default::default(), [0; 32], &cache)
+    };
+    assert!(
+        matches!(late, Err(StoreError::DeadlineExceeded)),
+        "{late:?}"
+    );
+    let then = read();
+    assert_eq!(then.code_files["late.py"].symbols[0].name, "late");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.code_files["m8.py"],
+        &then.code_files["m8.py"]
+    ));
+    fs::remove_file(repo.join("late.py")).unwrap();
+    let first = read();
     let again = read();
     assert!(std::sync::Arc::ptr_eq(&first, &again));
 

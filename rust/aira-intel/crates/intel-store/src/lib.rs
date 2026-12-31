@@ -20,7 +20,7 @@ pub use intel_parse::trailing_ident_segment;
 pub use schema::{
     cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,
 };
-pub use sqlite::{resolve_uses, RpcOverlayGuard, SqliteIndexStore};
+pub use sqlite::{RpcOverlayGuard, SqliteIndexStore};
 pub use traits::{
     EmbedChunk, EmbeddingMatch, EmbeddingRecord, EmbeddingStore, VectorEncoding,
     VerifiedCacheEntry, VerifiedCacheStore,

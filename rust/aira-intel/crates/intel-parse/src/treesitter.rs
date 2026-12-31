@@ -115,15 +115,8 @@ impl LanguageExtractor for TreeSitterExtractor {
     ) -> Result<(ParsedFile, Vec<NameUse>), ParseError> {
         let tree = self.tree(path, source)?;
         let root = tree.root_node();
-        let mut ctx = self.extract(path, source, None, root);
-        let mut uses = find_uses(self.lang, path, source, root, &ctx.imports, name);
-        // What an import binds is found for them as for the edges of the index.
-        let own = std::mem::take(&mut ctx.edges);
-        ctx.edges = uses.iter().map(|name_use| name_use.edge.clone()).collect();
-        ctx.annotate_edges_with_imports();
-        for (name_use, edge) in uses.iter_mut().zip(std::mem::replace(&mut ctx.edges, own)) {
-            name_use.edge = edge;
-        }
+        let ctx = self.extract(path, source, None, root);
+        let uses = find_uses(self.lang, source, root, &ctx.imports, name);
         Ok((self.parsed(path, source, None, ctx), uses))
     }
 }

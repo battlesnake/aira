@@ -71,16 +71,16 @@ The CLI prints text. `--json` gives the same as lists, and MCP carries the text 
 
 **`explain`** is what `inspect` does without `--op`.
 
-- For a symbol: its doc comment word for word; the definition (a type with its fields or variants, or its required methods in full and its others as `... N lines`; a function of up to 30 lines whole); the types that implement or extend it; where it is constructed or selected; the matches on an enum; its callers, or for a type its users; and the tests. Each list is short: `and N more` leads to `refs`.
+- For a symbol: its doc comment word for word; the definition (a type with its fields or variants, or its required methods in full and its others as `... N lines`; a function of up to 30 lines whole); the types that implement or extend it, those in tests apart; where it is constructed or selected; the matches on an enum; its callers, or for a type its users; and the tests. Each list is short: `and N more` leads to `refs`.
 - For a file: its doc, then its symbols, each with the first paragraph of its doc. For a directory: its outline.
 
 **`refs`** lists every use of a function, type, variant, field, constant or macro as `path:line kind in function | source line`. The kinds are `implements`, `construct`, `match`, `call`, `type`, `field`, `value` and `import`; uses in tests are a list of their own. For an enum there is one line for each `match`, with its number of arms and the line of the wildcard arm. The files are searched when you ask, so nothing depends on the age of the index.
 
-- A place that has the name, but not a known type or module, is under `unresolved`. `?` after the kind means that the type is not known and that nothing else in the project has this name.
-- Places where the name means something else, and those in comments, strings and files that are not indexed as code, are lists of their own. So is a file that there was no time to read.
-- Not followed: a name that another file exports under a second name, and in Go a method that is reached through an embedded type.
+- A use is listed without a mark only if the text leads to the definition: by an import, by a path, by a name that the file (in Go the package) defines, or by `self` in the type itself. The type of a variable is not worked out, so `queue.push()` is `call?` if nothing else in the project is called `push`, and under `unresolved` if something is.
+- Other definitions of the name, places where it means something else, and those in comments, strings and files that are not indexed as code, are lists of their own. So is a file that there was no time to read.
+- Not followed: a name that another file exports under a second name or that a different package exports again, and in Go a method that is reached through an embedded type.
 
-**`tests`** lists the tests that use a symbol themselves, or through one helper or fixture in the test code (`via helper`), and the command that runs them. Tests in which only the name matches are a second list.
+**`tests`** lists the tests that use a symbol themselves, or through one helper or fixture in the test code (`via helper`), and the command that runs them. Tests that name it without such a path, for example by a method of a variable, are a second list: only the name says so.
 
 ```sh
 aira intel inspect --op find '^Poll' --kind method --path internal/store

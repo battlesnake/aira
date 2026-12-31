@@ -1,17 +1,18 @@
 //! Every use of a symbol, resolved when it is asked for: git finds the files with the name, the
-//! parser says what each place is, and the rules of the index edges say whether it means this
-//! symbol. What they cannot decide is kept as such. covers: AIRA-433
+//! parser says what each place is, and the scopes of the language say whether it means this
+//! symbol. What they do not establish is kept as such. covers: AIRA-433
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use intel_parse::{ImportAlias, MatchSite, NameUse, ParserRegistry, UseKind};
-use intel_proto::{is_denied_secret_path, EdgeConfidence, EdgeRecord, SymbolKind, SymbolRecord};
-use intel_store::{check_deadline, resolve_uses, within_deadline_ms, StoreError};
+use intel_parse::{MatchSite, NameUse, ParserRegistry, UseKind};
+use intel_proto::{is_denied_secret_path, SymbolKind, SymbolRecord};
+use intel_store::{check_deadline, within_deadline_ms, StoreError};
 
 use crate::resolve::{is_test_symbol, name_in_file, Names};
+use crate::scope::{lang, module_at, words, Definition, Lang, Lead, Scopes, Space};
 use crate::util::{
     compact_one_line_preview, is_test_path, read_redacted_slice, resolve_worktree_path,
     run_command_with_timeout,
@@ -56,10 +57,8 @@ const OTHER_FILES: [&str; 25] = [
 
 /// A file with the name in it.
 struct File {
-    path: String,
+    space: Space,
     text: String,
-    symbols: Vec<SymbolRecord>,
-    imports: Vec<ImportAlias>,
     uses: Vec<NameUse>,
 }
 
@@ -167,10 +166,12 @@ impl Scan {
             let extractor = registry.extractor_for_path(path)?;
             let (parsed, uses) = extractor.parse_uses(path, &text, name).ok()?;
             Some(Some(File {
-                path: path.to_string(),
+                space: Space {
+                    path: path.to_string(),
+                    symbols: parsed.symbols,
+                    imports: parsed.imports,
+                },
                 text,
-                symbols: parsed.symbols,
-                imports: parsed.imports,
                 uses,
             }))
         };
@@ -215,16 +216,16 @@ impl Scan {
                 let Some(owner) = &name_use.owner else {
                     continue;
                 };
-                let name = trailing_name(&name_use.edge.dst);
+                let name = trailing_name(&name_use.path);
                 let line = name_use.line;
-                let around = innermost(&file.symbols, line, |sym| sym.start_line < line);
+                let around = innermost(&file.space.symbols, line, |sym| sym.start_line < line);
                 found.push(SymbolRecord {
-                    id: format!("{}::{owner}::{name}", file.path),
+                    id: format!("{}::{owner}::{name}", file.space.path),
                     name: name.to_string(),
                     qualified_name: format!("{owner}::{name}"),
                     kind: SymbolKind::Other,
                     language: String::new(),
-                    file: file.path.clone(),
+                    file: file.space.path.clone(),
                     start_line: line,
                     end_line: line,
                     signature: file.line(line).map(|l| l.trim().to_string()),
@@ -252,8 +253,8 @@ impl File {
                 SymbolKind::Const | SymbolKind::Var | SymbolKind::Module
             )
         };
-        innermost(&self.symbols, line, is_function)
-            .or_else(|| innermost(&self.symbols, line, is_named))
+        innermost(&self.space.symbols, line, is_function)
+            .or_else(|| innermost(&self.space.symbols, line, is_named))
     }
 
     fn lines_of(&self, sym: &SymbolRecord) -> impl Iterator<Item = &str> {
@@ -328,9 +329,10 @@ fn has_word(text: &str, word: &str) -> bool {
 /// How sure it is that a use means the symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sure {
+    /// The text leads to the definition: by an import, by a path, or by `self`.
     Resolved,
-    /// It is the only definition of this name here, but the type that is asked is not known.
-    OnlyOne,
+    /// A member of a value of unknown type. Nothing else in the project has the name.
+    ByName,
     Unresolved,
 }
 
@@ -350,6 +352,8 @@ pub struct Use {
 
 pub struct Uses {
     pub all: Vec<Use>,
+    /// Other definitions of the name.
+    pub definitions: BTreeSet<(String, u32)>,
     /// Places where the name means something else.
     pub others: BTreeSet<(String, u32)>,
     /// Places in comments, strings and files that are not code.
@@ -370,10 +374,16 @@ pub struct Test {
 
 struct Judge<'a> {
     target: &'a SymbolRecord,
+    /// The type that it is a member of, and what that is.
     owner: Option<&'a str>,
-    owner_is_open: bool,
+    owner_kind: Option<SymbolKind>,
+    scopes: Scopes<'a>,
+    /// The [`Definition::home`] of the target.
+    home: String,
+    /// The homes of the types with the name of the owner that do not define the member.
+    inheriting: HashSet<String>,
     /// All definitions of the name, also the target.
-    same_name: &'a [SymbolRecord],
+    same_name: Vec<SymbolRecord>,
     is_only_one: bool,
 }
 
@@ -383,211 +393,269 @@ fn owner_of(sym: &SymbolRecord) -> Option<&str> {
     Some(trailing_name(parent)).filter(|name| !name.is_empty())
 }
 
-impl Judge<'_> {
-    /// `None` if the place means something else.
-    fn judge(&self, name_use: &NameUse, sure: Option<EdgeConfidence>, file: &File) -> Option<Sure> {
-        if sure? != EdgeConfidence::Name {
-            return Some(Sure::Resolved);
+/// Whether two files see each other's definitions without an import.
+fn is_beside(a: &str, b: &str) -> bool {
+    let dir = |path: &'_ str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+    a == b || (lang(a) == Lang::Go && lang(b) == Lang::Go && dir(a) == dir(b))
+}
+
+impl<'a> Judge<'a> {
+    fn new(names: &'a Names, target: &'a SymbolRecord, scan: &Scan) -> Result<Self, ToolError> {
+        let mut same_name = names.store.symbols_named(names.scope, &target.name)?;
+        same_name.retain(|sym| {
+            // In Rust a module can have the name of a function in it.
+            let is_module = |sym: &SymbolRecord| sym.kind == SymbolKind::Module;
+            let can_be = sym.name == target.name && is_module(sym) == is_module(target);
+            can_be && !names.is_excluded(&sym.file)
+        });
+        for member in scan.members() {
+            let is_known = |sym: &SymbolRecord| {
+                sym.file == member.file
+                    && (sym.start_line..=sym.end_line).contains(&member.start_line)
+            };
+            if !same_name.iter().any(is_known) {
+                same_name.push(member);
+            }
         }
-        let by_name = match self.is_only_one {
-            true => Some(Sure::Unresolved),
-            false => None,
+        let symbols_in = |path: &str| match scan.files.iter().find(|file| file.space.path == path) {
+            Some(file) => Ok(file.space.symbols.clone()),
+            None => names.store.symbols_in_file(names.scope, path),
         };
-        let path = name_use.edge.dst.as_str();
-        let head = path.strip_suffix(trailing_name(path)).unwrap_or_default();
-        let is_member = head.ends_with('.');
-        let head = trailing_name(head.trim_end_matches(['.', ':']));
-        let import = name_use.edge.meta.as_ref();
-        let import = import.and_then(|meta| meta.get("import_target")?.as_str());
-        let import = import.or((name_use.kind == UseKind::Import).then_some(path));
+        // A member is found by its type, which can be defined in another file.
+        let owner = owner_of(target);
+        let parent = match owner {
+            Some(owner) => names.store.symbols_named(names.scope, owner)?,
+            None => same_name.clone(),
+        };
+        let mut defs = Vec::new();
+        let mut kinds = Vec::new();
+        let mut inheriting = HashSet::new();
+        for sym in &parent {
+            let is_type = owner.is_none_or(|owner| {
+                let is_member = matches!(sym.kind, SymbolKind::Other | SymbolKind::Module);
+                sym.name == owner && !is_member && !is_function(sym)
+            });
+            let is_free = owner.is_some() || owner_of(sym).is_none() || sym.id == target.id;
+            if !is_type || !is_free || names.is_excluded(&sym.file) {
+                continue;
+            }
+            let mut own = vec![sym.name.clone()];
+            own.extend(owner.map(|_| target.name.clone()));
+            let def = Definition::new(sym, own, &symbols_in(&sym.file)?);
+            let defines = |member: &SymbolRecord| {
+                owner_of(member) == owner && is_beside(&member.file, &sym.file)
+            };
+            if !same_name.iter().any(defines) {
+                inheriting.insert(def.home());
+            }
+            kinds.push((def.home(), sym.kind));
+            defs.push(def);
+        }
+        let symbols = symbols_in(&target.file)?;
+        let mut own = vec![target.name.clone()];
+        own.splice(0..0, owner.map(String::from));
+        let itself = Definition::new(target, own, &symbols);
+        let mut home = itself.home();
+        let mut scopes = Scopes::new(Path::new(&names.scope.worktree_dir), defs);
+        if owner.is_some() {
+            let mut files = scan.files.iter().map(|file| &file.space);
+            let space = files.find(|space| space.path == target.file);
+            let parent = target.parent_symbol.as_deref().unwrap_or_default();
+            let path = [words(parent), vec![target.name.as_str()]].concat();
+            let own = space.map(|space| scopes.find(&path, space, target.start_line));
+            match own {
+                Some(Lead::To(own)) => home = own,
+                // The text does not define the type, as a macro does.
+                _ => scopes.add(itself),
+            }
+        }
+        let production = same_name.iter().filter(|sym| !is_test_symbol(sym));
+        let mut homes = HashSet::new();
+        for sym in production {
+            let module = module_at(&sym.file, &symbols_in(&sym.file)?, sym.start_line);
+            homes.insert((module, owner_of(sym)));
+        }
+        let is_only_one = homes.len() <= 1;
+        let kind = kinds.iter().find(|(own, _)| *own == home);
+        let owner_kind = kind.map(|(_, kind)| *kind).filter(|_| owner.is_some());
+        Ok(Self {
+            target,
+            owner,
+            owner_kind,
+            scopes,
+            home,
+            inheriting,
+            is_only_one,
+            same_name,
+        })
+    }
+
+    /// `None` if the place means something else.
+    fn judge(&self, name_use: &NameUse, file: &File) -> Option<Sure> {
+        let (space, line) = (&file.space, name_use.line);
+        let language = lang(&space.path);
+        if language != lang(&self.target.file) {
+            return None;
+        }
+        let itself = name_use.on_self.as_deref().map(words);
+        let mut path = words(&name_use.path);
+        let is_dotted = name_use.path.contains('.');
+        // `Tool::Docs::page`: the field is one of the enum.
+        if self
+            .owner
+            .is_some_and(|owner| path.iter().rev().nth(2) == Some(&owner))
+        {
+            path.remove(path.len() - 2);
+        }
+        let import = space
+            .imports
+            .iter()
+            .find(|import| name_use.kind == UseKind::Import && import.target == name_use.path);
+        // Only a value has a dot behind it in these languages.
+        let is_value = is_dotted && matches!(language, Lang::Rust | Lang::C);
+        let lead = match (&itself, import) {
+            (Some(own), _) => {
+                let path = [&own[..], &[self.target.name.as_str()]].concat();
+                self.scopes.find(&path, space, line)
+            }
+            (_, Some(import)) => self.scopes.follow(import, &[], space, import.line),
+            _ if is_value || name_use.on_variable => Lead::Unknown,
+            _ => self.scopes.find(&path, space, line),
+        };
+        let head = path.iter().rev().nth(1).copied().unwrap_or_default();
+        let is_type = head.starts_with(char::is_uppercase);
+        let unsure = self.is_only_one.then_some(Sure::Unresolved);
+        match lead {
+            Lead::To(home) if home == self.home => return Some(Sure::Resolved),
+            Lead::Outside => return None,
+            // A type of the same name can inherit this member.
+            Lead::To(home) => return self.inheriting.contains(&home).then_some(Sure::Unresolved),
+            // A function of a type is not one of a module.
+            Lead::Unclear if self.owner.is_none() && is_type => return None,
+            Lead::Unclear => return Some(Sure::Unresolved),
+            Lead::Unknown => {}
+        }
 
         let Some(owner) = self.owner else {
-            if is_member && name_use.on_self.is_some() {
-                return None;
-            }
-            // A method of an object that has no name.
-            if is_member && self.target.kind == SymbolKind::Method {
-                return Some(Sure::Unresolved);
-            }
-            if let Some(import) = import {
-                let from_here =
-                    |sym: &&SymbolRecord| is_from(import, &self.target.name, &file.path, sym);
-                let functions = self.same_name.iter().filter(|sym| owner_of(sym).is_none());
-                let known: Vec<_> = functions.filter(from_here).collect();
-                return match known.iter().any(|sym| sym.id == self.target.id) {
-                    true if known.len() == 1 => Some(Sure::Resolved),
-                    true => Some(Sure::Unresolved),
-                    false if known.is_empty() => by_name,
-                    false => None,
-                };
-            }
-            if !head.is_empty() {
-                // Only a module has functions and types that are asked for like this.
-                let is_module = is_from(path, &self.target.name, &file.path, self.target);
-                let is_type = head.starts_with(char::is_uppercase) || head == "?";
-                let can_be = !is_member || self.is_scripted();
-                return match is_module && can_be {
-                    true if self.is_only_one => Some(Sure::Resolved),
-                    true => Some(Sure::Unresolved),
-                    false if is_type || is_member => None,
-                    false => by_name,
-                };
-            }
-            let globs = file.imports.iter().filter(|import| import.alias == "*");
-            let mut globs = globs.map(|import| import.target.as_str());
-            let from_glob = globs.any(|glob| is_from(glob, "*", &file.path, self.target));
-            let is_visible = from_glob
-                || self.target.file.ends_with(".c")
-                || self.target.file.ends_with(".h")
-                || self.target.kind == SymbolKind::Macro;
-            return match is_visible && self.is_only_one {
-                true => Some(Sure::Resolved),
-                false if is_visible => Some(Sure::Unresolved),
-                false => by_name,
+            return match (is_dotted, itself.is_some()) {
+                (true, true) => None,
+                // A method of an object that has no name.
+                (true, _) if self.target.kind == SymbolKind::Method => Some(Sure::Unresolved),
+                (true, _) => None,
+                _ if is_type => None,
+                _ => unsure,
             };
         };
-
-        // `Tool::Docs { page }`: the field is one of the enum.
-        let mut before = path.rsplit(['.', ':']).filter(|part| !part.is_empty());
-        let is_in_variant = before.nth(2) == Some(owner);
-        let head = if is_in_variant { owner } else { head };
+        // A member is not imported but by its type.
+        if name_use.kind == UseKind::Import {
+            return None;
+        }
         let owned_by = |name: &str| self.same_name.iter().any(|sym| owner_of(sym) == Some(name));
-        if let Some(own) = name_use.on_self.as_deref() {
-            return match own == owner {
-                true => Some(Sure::Resolved),
-                false if owned_by(own) => None,
+        if let Some(own) = itself {
+            return match own.last().is_some_and(|own| owned_by(own)) {
+                true => None,
                 // It can be inherited.
-                false if self.is_only_one => Some(Sure::Resolved),
+                false if self.is_only_one => Some(Sure::ByName),
                 false => Some(Sure::Unresolved),
             };
         }
-        let is_renamed = file
-            .imports
-            .iter()
-            .any(|import| import.alias == head && trailing_name(&import.target) == owner);
-        if head == owner || is_renamed {
-            let rivals = self
-                .same_name
-                .iter()
-                .filter(|sym| owner_of(sym) == Some(owner) && sym.file != self.target.file);
-            let import = file.imports.iter().find(|import| import.alias == head);
-            let is_ours = |sym: &SymbolRecord| match import {
-                Some(import) => is_from(&import.target, owner, &file.path, sym),
-                None => sym.file == file.path,
-            };
-            return match (rivals.clone().next().is_none(), is_ours(self.target)) {
-                (true, _) | (_, true) => Some(Sure::Resolved),
-                _ if rivals.clone().any(is_ours) => None,
-                _ => Some(Sure::Unresolved),
-            };
+        if path.len() == 1 {
+            // Only variants and constants stand alone.
+            let has_globs = space.imports.iter().any(|import| import.alias == "*");
+            let can_be = self.target.kind == SymbolKind::Other
+                && (has_globs
+                    || (language == Lang::C && self.owner_kind == Some(SymbolKind::Enum)));
+            return can_be.then_some(Sure::Unresolved);
         }
-        // A member is not imported but by its type.
-        if owned_by(head) || name_use.kind == UseKind::Import {
+        if head != owner && owned_by(head) {
             return None;
         }
-        if head.is_empty() {
-            let is_c = self.target.file.ends_with(".c") || self.target.file.ends_with(".h");
-            // Only variants and constants stand alone.
-            let is_bare = self.target.kind == SymbolKind::Other;
-            let can_be = is_bare && (is_c || file.imports.iter().any(|i| i.alias == "*"));
-            return match can_be && self.is_only_one {
-                true => Some(Sure::Resolved),
-                false if can_be => Some(Sure::Unresolved),
-                false => None,
-            };
-        }
-        if !is_member {
+        if !is_dotted {
             // `T::name()` of a parameter, or `<X as Trait>::name()`.
-            let is_open = head == "?"
+            let is_open = matches!(self.owner_kind, Some(SymbolKind::Trait | SymbolKind::Interface))
+                || head == "?"
+                || head == owner
                 || head.len() == 1
-                || self.owner_is_open
                 // A literal of a type that has this one under another name.
                 || name_use.kind == UseKind::Field;
             return is_open.then_some(Sure::Unresolved);
         }
-        let around = file.around(name_use.line);
-        let names_it = |name: &str| {
-            around.is_some_and(|sym| file.lines_of(sym).any(|line| has_word(line, name)))
-        };
-        let others = self.same_name.iter().filter_map(owner_of);
-        let mut others = others.filter(|other| *other != owner);
-        if names_it(owner) && !others.any(names_it) {
-            return Some(Sure::Resolved);
-        }
         match self.is_only_one && has_word(&file.text, owner) {
-            true => Some(Sure::OnlyOne),
+            true => Some(Sure::ByName),
             false => Some(Sure::Unresolved),
         }
     }
 
-    /// Python and JavaScript have modules as values.
-    fn is_scripted(&self) -> bool {
-        !self.target.file.ends_with(".rs") && !self.target.file.ends_with(".go")
-    }
-}
-
-/// Whether the module path `import` can lead to the file of `sym`: a part of it is a part of
-/// that path, or it stays in the crate or directory. A module can hand on what another defines.
-fn is_from(import: &str, name: &str, user: &str, sym: &SymbolRecord) -> bool {
-    let mut parts: Vec<&str> = import
-        .split(['.', ':', '/'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.last() == Some(&name) {
-        parts.pop();
-    }
-    let is_local =
-        import.starts_with('.') || matches!(parts.first(), Some(&"crate" | &"super" | &"self"));
-    parts.retain(|part| !matches!(*part, "crate" | "super" | "self" | "src"));
-    let stem = sym
-        .file
-        .rsplit_once('.')
-        .map_or(&*sym.file, |(stem, _)| stem);
-    let own: Vec<String> = stem.split('/').map(|part| part.replace('-', "_")).collect();
-    if parts.is_empty() {
-        let root = |path: &str| match path.split_once("/src/") {
-            Some((root, _)) => root.to_string(),
-            None => path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string(),
+    /// What each place of the name has to do with the target.
+    fn all(&self, scan: &Scan) -> Vec<Vec<Option<Sure>>> {
+        let own_file = |file: &&File| file.space.path == self.target.file;
+        let own_file = scan.files.iter().find(own_file);
+        let is_fixture = own_file.is_some_and(|file| file.is_fixture(self.target));
+        let judge = |file: &File, name_use: &NameUse| match name_use.kind {
+            // pytest gives a fixture to the parameter with its name.
+            UseKind::Local if is_fixture && is_test_path(&file.space.path) => self
+                .is_fixture_of(&file.space.path)
+                .then_some(Sure::Resolved),
+            UseKind::Local | UseKind::Definition => None,
+            _ => self.judge(name_use, file),
         };
-        return is_local && root(user) == root(&sym.file);
+        let of_file = |file: &File| file.uses.iter().map(|own| judge(file, own)).collect();
+        scan.files.iter().map(of_file).collect()
     }
-    parts
-        .iter()
-        .any(|part| own.contains(&part.replace('-', "_")))
+
+    /// Whether the target is the nearest fixture of its name for the tests in the file at `path`:
+    /// one of the file, or of a `conftest.py` above it.
+    fn is_fixture_of(&self, path: &str) -> bool {
+        let depth = |sym: &SymbolRecord| match sym.file.strip_suffix("conftest.py") {
+            _ if sym.file == path => Some(usize::MAX),
+            Some(dir) => path.starts_with(dir).then_some(dir.len()),
+            None => None,
+        };
+        let nearest = self.same_name.iter().filter_map(depth).max();
+        nearest.is_some() && depth(self.target) == nearest
+    }
 }
 
 /// The uses of `target`, and with `by_helper` also the tests that reach it by a helper.
 pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<Uses, ToolError> {
     let scan = Scan::of(names, &target.name, |_| true)?;
-    let judged = judge_all(names, target, &scan)?;
+    let judge = Judge::new(names, target, &scan)?;
+    let judged = judge.all(&scan);
     let mut uses = Uses {
         all: Vec::new(),
+        definitions: BTreeSet::new(),
         others: BTreeSet::new(),
         mentions: scan.elsewhere,
         unread: scan.unread,
         tests: Vec::new(),
     };
     let mut helpers: BTreeMap<String, SymbolRecord> = BTreeMap::new();
-    let is_enum = parent_kind(&scan.files, target) == Some(SymbolKind::Enum);
+    let is_enum = judge.owner_kind == Some(SymbolKind::Enum);
     for (file, own) in scan.files.iter().zip(judged) {
         for (name_use, sure) in file.uses.iter().zip(own) {
             let is_own = name_use.kind == UseKind::Definition
-                && file.path == target.file
+                && file.space.path == target.file
                 && (target.start_line..=target.end_line).contains(&name_use.line)
                 && name_use.owner.as_deref().map(trailing_name) == owner_of(target);
             if is_own {
                 continue;
             }
             if name_use.kind == UseKind::Text {
-                uses.mentions.insert((file.path.clone(), name_use.line));
+                uses.mentions
+                    .insert((file.space.path.clone(), name_use.line));
+                continue;
+            }
+            if name_use.kind == UseKind::Definition {
+                uses.definitions
+                    .insert((file.space.path.clone(), name_use.line));
                 continue;
             }
             let Some(sure) = sure else {
-                uses.others.insert((file.path.clone(), name_use.line));
+                uses.others.insert((file.space.path.clone(), name_use.line));
                 continue;
             };
             let around = file.around(name_use.line);
-            let is_test = is_test_path(&file.path) || around.is_some_and(is_test_symbol);
+            let is_test = is_test_path(&file.space.path) || around.is_some_and(is_test_symbol);
             // A variant is chosen where it stands as a value.
             let kind = match name_use.kind {
                 UseKind::Value | UseKind::Local if is_enum => UseKind::Construct,
@@ -603,7 +671,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     }
                     None => uses.tests.push(Test {
                         sure,
-                        path: file.path.clone(),
+                        path: file.space.path.clone(),
                         line: name_use.line,
                         name: around.map(|sym| name_in_file(sym).to_string()),
                         via: None,
@@ -614,7 +682,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                 is_test,
                 kind,
                 sure,
-                path: file.path.clone(),
+                path: file.space.path.clone(),
                 line: name_use.line,
                 inside: around.map(|sym| name_in_file(sym).to_string()),
                 implementor: name_use
@@ -655,7 +723,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     uses.unread.dedup();
     for helper in &helpers {
         let scan = &scans[wanted.partition_point(|name| *name < helper.name.as_str())];
-        let judged = judge_all(names, helper, scan)?;
+        let judged = Judge::new(names, helper, scan)?.all(scan);
         for (file, own) in scan.files.iter().zip(judged) {
             for (name_use, sure) in file.uses.iter().zip(own) {
                 let around = file.around(name_use.line).filter(|sym| file.is_test(sym));
@@ -667,10 +735,10 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     continue;
                 };
                 let name = Some(name_in_file(test).to_string());
-                if !direct.contains(&(file.path.clone(), name.clone())) {
+                if !direct.contains(&(file.space.path.clone(), name.clone())) {
                     uses.tests.push(Test {
                         sure: Sure::Resolved,
-                        path: file.path.clone(),
+                        path: file.space.path.clone(),
                         line: name_use.line,
                         name,
                         via: Some(helper.name.clone()),
@@ -706,70 +774,6 @@ fn can_reach(helper: &SymbolRecord, path: &str, text: &str) -> bool {
         _ => path == helper.file,
     };
     is_near || (!module.is_empty() && has_word(text, &module))
-}
-
-fn parent_kind(files: &[File], target: &SymbolRecord) -> Option<SymbolKind> {
-    let owner = owner_of(target)?;
-    let file = files.iter().find(|file| file.path == target.file)?;
-    let named = |sym: &&SymbolRecord| {
-        sym.name == owner && !matches!(sym.kind, SymbolKind::Other | SymbolKind::Module)
-    };
-    file.symbols.iter().find(named).map(|sym| sym.kind)
-}
-
-type Judged = Vec<Vec<Option<Sure>>>;
-
-/// The places of the name of `target`, and for each what it has to do with `target`.
-fn judge_all(names: &Names, target: &SymbolRecord, scan: &Scan) -> Result<Judged, ToolError> {
-    let mut same_name = names.store.symbols_named(names.scope, &target.name)?;
-    same_name.retain(|sym| sym.name == target.name && !names.is_excluded(&sym.file));
-    for member in scan.members() {
-        let is_known = |sym: &SymbolRecord| {
-            sym.file == member.file && (sym.start_line..=sym.end_line).contains(&member.start_line)
-        };
-        if !same_name.iter().any(is_known) {
-            same_name.push(member);
-        }
-    }
-    let production = same_name.iter().filter(|sym| !is_test_symbol(sym));
-    let distinct: HashSet<_> = production
-        .map(|sym| match sym.file.ends_with(".go") {
-            true => (
-                sym.file.rsplit_once('/').map_or("", |(dir, _)| dir),
-                owner_of(sym),
-            ),
-            false => (sym.file.as_str(), owner_of(sym)),
-        })
-        .collect();
-    let judge = Judge {
-        target,
-        owner: owner_of(target),
-        owner_is_open: matches!(
-            parent_kind(&scan.files, target),
-            Some(SymbolKind::Trait | SymbolKind::Interface)
-        ),
-        same_name: &same_name,
-        is_only_one: distinct.len() <= 1,
-    };
-    let own_file = scan.files.iter().find(|file| file.path == target.file);
-    let is_fixture = own_file.is_some_and(|file| file.is_fixture(target));
-    let mut judged = Vec::with_capacity(scan.files.len());
-    for file in &scan.files {
-        let edges: Vec<&EdgeRecord> = file.uses.iter().map(|u| &u.edge).collect();
-        let sure = resolve_uses(target, &same_name, edges.into_iter());
-        let own = file
-            .uses
-            .iter()
-            .zip(sure)
-            .map(|(name_use, sure)| match name_use.kind {
-                // pytest gives a fixture to the parameter with its name.
-                UseKind::Local if is_fixture && is_test_path(&file.path) => Some(Sure::Resolved),
-                UseKind::Local | UseKind::Definition => None,
-                _ => judge.judge(name_use, sure, file),
-            });
-        judged.push(own.collect());
-    }
-    Ok(judged)
 }
 
 /// One line of the source, masked.

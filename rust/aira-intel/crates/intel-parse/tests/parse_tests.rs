@@ -995,7 +995,7 @@ fn uses(path: &str, source: &str, name: &str) -> Vec<String> {
     let extractor = registry.extractor_for_path(path).unwrap();
     let (_, uses) = extractor.parse_uses(path, source, name).unwrap();
     let show = |u: &intel_parse::NameUse| {
-        let mut text = format!("{} {:?} {}", u.line, u.kind, u.edge.dst);
+        let mut text = format!("{} {:?} {}", u.line, u.kind, u.path);
         if let Some(owner) = &u.owner {
             text.push_str(&format!(" <{owner}>"));
         }
@@ -1450,4 +1450,64 @@ fn a_name_in_a_long_text_has_the_line_that_it_stands_on() {
     let rust = "/* One.\n   See load. */\nfn load() {}\n";
     let expected = ["2 Text load", "3 Definition load"];
     assert_uses("a.rs", rust, "load", &expected);
+}
+
+// verifies: AIRA-433
+#[test]
+fn an_arm_that_takes_everything_is_a_wildcard_in_each_form() {
+    let rust = |arm: &str| {
+        format!("fn f(k: Kind) {{\n    match k {{\n        Kind::A => {{}}\n        {arm} => {{}}\n    }}\n}}\n")
+    };
+    for (arm, is_open) in [
+        ("_", true),
+        ("other", true),
+        ("Kind::B | _", true),
+        ("rest @ _", true),
+        ("(_, x)", true),
+        ("(_, _)", true),
+        ("(..)", true),
+        ("_ if k.is_a()", false),
+        ("x @ Kind::B", false),
+        ("(_, Kind::B)", false),
+        ("Kind::B(_)", false),
+        ("Kind::B | Kind::C", false),
+        ("true", false),
+        ("LIMIT", false),
+    ] {
+        let found = &uses("a.rs", &rust(arm), "Kind")[1];
+        let rest = if is_open { " rest 4" } else { "" };
+        assert_eq!(*found, format!("3 Match Kind of 2 at 2{rest}"), "{arm}");
+    }
+}
+
+// verifies: AIRA-433
+#[test]
+fn self_and_variables_are_not_the_modules_of_their_name() {
+    assert_uses(
+        "a.rs",
+        "struct Q;\nimpl Q {\n    fn f(&self) {\n        self::push();\n        self.push();\n        Self::push();\n    }\n}\n",
+        "push",
+        &["4 Call self::push", "5 Call self.push [Q]", "6 Call Self::push [Q]"],
+    );
+    assert_uses(
+        "a.js",
+        "class Q {\n  f() {\n    this.push();\n    [].map(() => this.push());\n    [].map(function () { this.push(); });\n    return { g() { this.push(); } };\n  }\n}\n",
+        "push",
+        &["3 Call this.push [Q]", "4 Call this.push [Q]", "5 Call this.push", "6 Call this.push"],
+    );
+    assert_uses(
+        "a.rs",
+        "fn f() {\n    // A small box.\n    push(1);\n    q.\n        push(2);\n}\n",
+        "push",
+        &["3 Call push", "5 Call q.push"],
+    );
+    let registry = ParserRegistry::new();
+    let go = "package a\n\nfunc f(store Store) {\n\tstore.Open()\n}\n\nfunc g() {\n\tstore.Open()\n\tstore := New()\n\tstore.Open()\n}\n";
+    let (_, uses) = registry
+        .extractor_for_path("a.go")
+        .unwrap()
+        .parse_uses("a.go", go, "Open")
+        .unwrap();
+    let on_variable: Vec<bool> = uses.iter().map(|own| own.on_variable).collect();
+    assert_eq!(on_variable, [true, false, true]);
 }

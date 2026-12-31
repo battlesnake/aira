@@ -1,7 +1,8 @@
 //! Every place in a file where a name stands, and what the name does there. Nothing of this is
 //! in the index: a request parses the files that contain the name. covers: AIRA-433
 
-use intel_proto::{edge_kind, EdgeConfidence, EdgeRecord};
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use crate::treesitter::{clean_rust_type, extract_go_receiver_type, SupportedLanguage};
@@ -40,13 +41,15 @@ pub struct MatchSite {
 pub struct NameUse {
     pub line: u32,
     pub kind: UseKind,
-    /// `dst` is the name with what stands before it (`queue::push`, `s.queue.push`), `?` for an
-    /// expression; `meta` says what the file imports under it.
-    pub edge: EdgeRecord,
+    /// The name with what stands before it (`queue::push`, `s.queue.push`), `?` for an
+    /// expression. In an import it is what the import says.
+    pub path: String,
     /// The type of a member that is defined here, or the type that implements the name.
     pub owner: Option<String>,
     /// The type of `self` (or the receiver), if the name is asked of that.
     pub on_self: Option<String>,
+    /// The path begins at a local variable, whatever else has its name.
+    pub on_variable: bool,
     pub site: Option<MatchSite>,
 }
 
@@ -283,18 +286,18 @@ impl Found {
 struct Source<'a> {
     lang: SupportedLanguage,
     text: &'a str,
+    root: Node<'a>,
 }
 
 /// The uses of `name` in `text`, also under the names that the file imports it as.
 pub(crate) fn find_uses(
     lang: SupportedLanguage,
-    path: &str,
     text: &str,
     root: Node,
     imports: &[ImportAlias],
     name: &str,
 ) -> Vec<NameUse> {
-    let source = Source { lang, text };
+    let source = Source { lang, text, root };
     let is_named = |import: &&ImportAlias| import.target.rsplit(['.', ':']).next() == Some(name);
     let own: Vec<&ImportAlias> = imports.iter().filter(is_named).collect();
     let mut names = vec![name];
@@ -341,40 +344,32 @@ pub(crate) fn find_uses(
         }
         let head = found.path.rsplit_once(['.', ':']).map(|(head, _)| head);
         let on_self = head
-            .map(|head| head.trim_end_matches(':'))
+            // `self::name` is a path to a module.
+            .map(|head| {
+                head.strip_suffix(':')
+                    .filter(|h| *h != "self")
+                    .unwrap_or(head)
+            })
             .filter(|head| source.is_receiver(leaf, head))
             .and_then(|_| source.type_around(leaf));
         let imported = own.iter().filter(|_| found.kind == UseKind::Import);
         let imported = imported.min_by_key(|import| import.line.abs_diff(line));
-        let kind = match found.kind {
-            UseKind::Call | UseKind::Construct => edge_kind::CALLS,
-            UseKind::Import => edge_kind::IMPORTS,
-            UseKind::Implements => edge_kind::IMPLEMENTS,
-            _ => edge_kind::REFERENCES,
-        };
         uses.push((
             at,
             word,
             NameUse {
                 line,
                 kind: found.kind,
-                edge: EdgeRecord {
-                    src: path.to_string(),
-                    dst: imported.map_or(found.path, |import| import.target.clone()),
-                    kind: kind.to_string(),
-                    file: path.to_string(),
-                    line,
-                    confidence: EdgeConfidence::Ast,
-                    meta: None,
-                },
+                path: imported.map_or(found.path, |import| import.target.clone()),
                 owner: found.owner,
                 on_self,
+                on_variable: false,
                 site: found.site,
             },
         ));
     }
     for (at, word, name_use) in &mut uses {
-        let is_bare = name_use.edge.dst == *word
+        let is_bare = name_use.path == *word
             && matches!(
                 name_use.kind,
                 UseKind::Call | UseKind::Construct | UseKind::Value
@@ -384,6 +379,16 @@ pub(crate) fn find_uses(
         if is_bare && hidden.iter().any(is_hidden) {
             name_use.kind = UseKind::Local;
         }
+    }
+    let mut variables: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (at, _, name_use) in &mut uses {
+        let head = match name_use.path.split_once('.') {
+            Some((head, _)) if name_use.kind != UseKind::Import && !head.is_empty() => head,
+            _ => continue,
+        };
+        let known = variables.entry(head.to_string());
+        let known = known.or_insert_with(|| source.variables(root, head));
+        name_use.on_variable = known.iter().any(|(from, to)| (*from..*to).contains(at));
     }
     uses.into_iter().map(|(_, _, name_use)| name_use).collect()
 }
@@ -410,6 +415,13 @@ impl Source<'_> {
                 return path;
             };
             let head = before[..before.len() - separator.len()].trim_end();
+            // The line above can be a comment that ends in a dot.
+            let is_comment = |node: Node| node.kind().contains("comment");
+            let dot = before.len() - 1;
+            let dot = self.root.descendant_for_byte_range(dot, dot + 1);
+            if before.len() < at && dot.is_some_and(is_comment) {
+                return path;
+            }
             // `..` is a range or a spread.
             if *separator == "." && head.ends_with('.') {
                 return path;
@@ -728,6 +740,24 @@ impl Source<'_> {
         ))
     }
 
+    /// Where `name` is a local variable.
+    fn variables(&self, root: Node, name: &str) -> Vec<(usize, usize)> {
+        let is_whole = |at: usize| {
+            !self.text[..at].ends_with(is_word)
+                && !self.text[at + name.len()..].starts_with(is_word)
+        };
+        let places = self
+            .text
+            .match_indices(name)
+            .filter(|(at, _)| is_whole(*at));
+        let bound = places.filter_map(|(at, _)| {
+            let leaf = root.descendant_for_byte_range(at, at + name.len())?;
+            let is_name = leaf.kind().contains("identifier") && self.text(leaf) == name;
+            is_name.then(|| self.bound_in(leaf))??.1
+        });
+        bound.collect()
+    }
+
     /// `int name(void)`, as a prototype too.
     fn is_c_function(&self, leaf: Node) -> bool {
         self.lang == SupportedLanguage::C
@@ -793,7 +823,16 @@ impl Source<'_> {
 
     fn is_receiver(&self, leaf: Node, head: &str) -> bool {
         if self.lang != SupportedLanguage::Go {
-            return matches!(head, "self" | "Self" | "cls" | "this");
+            // An object or a function in a method has its own `this`.
+            let own = |a: &Node| {
+                matches!(
+                    a.kind(),
+                    "object" | "function_expression" | "function_declaration"
+                )
+            };
+            let mut inside = ancestors(leaf).take_while(|a| self.type_of(*a).is_none());
+            return matches!(head, "self" | "Self" | "cls")
+                || (head == "this" && !inside.any(|a| own(&a)));
         }
         let method = ancestors(leaf).find(|a| a.kind() == "method_declaration");
         let receiver = method.and_then(|method| method.child_by_field_name("receiver"));
@@ -924,14 +963,30 @@ impl Source<'_> {
             "case_clause" if arm.child_by_field_name("guard").is_none() => arm.named_child(0),
             _ => None,
         };
-        pattern.is_some_and(|pattern| {
-            let text = self.text(pattern).trim();
-            let is_variable = text.starts_with(|c: char| c.is_lowercase() || c == '_')
-                && text.chars().all(is_word)
-                && !matches!(text, "true" | "false");
-            let is_open = text.contains('_') && text.chars().all(|c| "(_,. )".contains(c));
-            is_variable || is_open
-        })
+        pattern.is_some_and(|pattern| self.is_open(pattern))
+    }
+
+    /// Whether a pattern fits every value.
+    fn is_open(&self, pattern: Node) -> bool {
+        let text = self.text(pattern).trim();
+        let is_variable = text.starts_with(|c: char| c.is_lowercase() || c == '_')
+            && text.chars().all(is_word)
+            && !matches!(text, "true" | "false");
+        if is_variable || text == ".." {
+            return true;
+        }
+        let mut cursor = pattern.walk();
+        let parts = pattern.children(&mut cursor);
+        let parts = parts.filter(|part| !matches!(part.kind(), "|" | "@" | "," | "(" | ")"));
+        let parts: Vec<Node> = parts.collect();
+        match pattern.kind() {
+            "or_pattern" | "union_pattern" => parts.iter().any(|part| self.is_open(*part)),
+            "captured_pattern" => parts.last().is_some_and(|part| self.is_open(*part)),
+            "tuple_pattern" => parts.iter().all(|part| self.is_open(*part)),
+            // With a guard there are more parts.
+            "match_pattern" | "case_pattern" => parts.len() == 1 && self.is_open(parts[0]),
+            _ => false,
+        }
     }
 
     /// The type that implements or extends `outer` by `parent`.

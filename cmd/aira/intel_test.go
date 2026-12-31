@@ -804,7 +804,12 @@ func TestIntelInspectPrintsTextWithoutAnEnvelope(t *testing.T) {
 	}
 	defer func() { newIntelClient = origClient }()
 
+	const short = "a.go:\nnote: the doc of the file is cut to 1200 characters; `explain` gives all of it\n"
 	data, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut, err := json.Marshal(map[string]string{"text": short})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -814,7 +819,9 @@ func TestIntelInspectPrintsTextWithoutAnEnvelope(t *testing.T) {
 		exit           int
 		stdout, stderr string
 	}{
-		{intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: data, Truncated: true}, 0, text, ""},
+		{intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: data}, 0, text, ""},
+		// The text says itself what is cut (see a_cut_doc_is_said_in_the_text in intel-tools).
+		{intelclient.Response{OK: true, Status: intelclient.StatusOK, Data: cut, Truncated: true}, 0, short, ""},
 		{
 			intelclient.Response{OK: true, Status: intelclient.StatusPartialFactsOnly, Code: partial, Message: "late", Data: data},
 			0, partial + ": late\n" + text, "",

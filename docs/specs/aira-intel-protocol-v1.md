@@ -227,7 +227,7 @@ Explains a symbol or file, lists every use of a name and the tests that reach it
   - `target`, `operation`, `resolved_path?`
   - `warnings: string[]`
   - `text?: string` (with `as_text`: all of the following as lines; the other fields are then empty. In a batch, a target that failed is `CODE: target: message`)
-  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small)
+  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small; `?` after the kind means that only the name says so)
   - `doc?: string` (`outline` or `explain` of a file: its own leading doc)
   - `entries?: {path: string, files?: usize, doc?: string, symbols?: string}[]` (`outline` of a directory; `files` is the number of files in a subdirectory that is not entered)
   - `matches?: string[]` (`find`: `path:line kind name | source line`, or `path:line string in name | source line`)

@@ -115,6 +115,11 @@ pub fn outline_file(
     };
     let doc = own.as_deref().map(|doc| shorten(doc, max_chars));
     let mut cut = doc != own;
+    if cut {
+        warnings.push(format!(
+            "the doc of the file is cut to {MAX_FILE_DOC_CHARS} characters; `explain` gives all of it"
+        ));
+    }
     let compact: Vec<SymbolRecord> = symbols
         .iter()
         .map(|sym| {

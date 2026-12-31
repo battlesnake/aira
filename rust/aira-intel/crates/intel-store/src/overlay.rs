@@ -33,6 +33,8 @@ const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const SETTLED_AGE: Duration = Duration::from_secs(2);
 /// How many parsed files the live states keep in memory. The state in use is always kept.
 const MAX_LIVE_FILES: usize = 4096;
+/// The time to read the changed files if the request has no deadline.
+const MAX_READ_MS: u64 = 600_000;
 const MAX_PLUGIN_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// What tells one state of a file from another without reading it. The time is that of the last
@@ -499,13 +501,18 @@ pub fn compute_overlay(
     let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
     let registry = ParserRegistry::from_config(&intel_cfg)?;
     let last = state.take().filter(|last| last.config_hash == config_hash);
-    let read = |(path, stamp): (&String, &Option<Stamp>)| -> LivePath {
+    // The threads that read do not know the deadline of the request.
+    let end = Instant::now() + Duration::from_millis(within_deadline_ms(MAX_READ_MS));
+    let read = |(path, stamp): (&String, &Option<Stamp>)| -> Option<LivePath> {
         let known = last.as_ref().and_then(|last| last.paths.get(path));
         if let Some(known) = known.filter(|known| known.is_settled && known.stamp == *stamp) {
-            return known.clone();
+            return Some(known.clone());
+        }
+        if Instant::now() >= end {
+            return None;
         }
         let found = resolve_overlay_file(wt, &wt_canon, &excludes, path);
-        LivePath {
+        Some(LivePath {
             stamp: *stamp,
             is_settled: stamp.is_none_or(|stamp| stamp.is_settled(now)),
             file: found.map(|(file, meta)| {
@@ -516,9 +523,9 @@ pub fn compute_overlay(
                 let parse = |b: Vec<u8>| parse_live_file(path, &b, cfg, &intel_cfg, &registry);
                 Arc::new(bytes.map(parse).unwrap_or_default())
             }),
-        }
+        })
     };
-    let read_all = || -> Vec<LivePath> {
+    let read_all = || -> Vec<Option<LivePath>> {
         let changed = changes.modified.par_iter().zip(&stamps);
         changed.map(read).collect()
     };
@@ -530,6 +537,25 @@ pub fn compute_overlay(
         Ok(pool) => pool.install(read_all),
         Err(_) => read_all(),
     };
+
+    let mut state_then = LiveState {
+        base_sha: base_sha.to_string(),
+        config_hash,
+        paths: HashMap::new(),
+        snapshot: Arc::default(),
+        changes,
+    };
+    if live.iter().any(Option::is_none) {
+        // The next request goes on from here: it finds that paths are missing.
+        let read = state_then.changes.modified.iter().cloned().zip(live);
+        state_then.paths = read
+            .filter_map(|(path, live)| Some((path, live?)))
+            .collect();
+        *state = Some(state_then);
+        return Err(StoreError::DeadlineExceeded);
+    }
+    let live: Vec<LivePath> = live.into_iter().flatten().collect();
+    let changes = &state_then.changes;
 
     let mut snap = OverlaySnapshot::default();
     // Every path of the base that changed hides its base rows, also when it is not indexed.
@@ -572,14 +598,9 @@ pub fn compute_overlay(
 
     let snapshot = Arc::new(snap);
     let parsed = snapshot.code_files.len() + snapshot.doc_files.len();
-    let paths = changes.modified.iter().cloned().zip(live).collect();
-    *state = Some(LiveState {
-        base_sha: base_sha.to_string(),
-        config_hash,
-        changes,
-        paths,
-        snapshot: Arc::clone(&snapshot),
-    });
+    state_then.paths = changes.modified.iter().cloned().zip(live).collect();
+    state_then.snapshot = Arc::clone(&snapshot);
+    *state = Some(state_then);
     drop(state);
     cache.note_size(&scope.worktree_dir, parsed);
     Ok(snapshot)
@@ -628,6 +649,36 @@ pub fn is_markdown_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // verifies: AIRA-431
+    #[test]
+    fn a_file_is_settled_when_its_last_change_is_long_enough_ago() {
+        let stamp = Stamp {
+            changed: (1_000, 0),
+            inode: 1,
+            size: 1,
+        };
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        assert!(!stamp.is_settled(at(1_001_999)));
+        assert!(stamp.is_settled(at(1_002_000)));
+        // A clock that was set back proves nothing.
+        assert!(!stamp.is_settled(at(999_000)));
+    }
+
+    // verifies: AIRA-431
+    #[test]
+    fn the_worktrees_used_last_stay_within_the_limit() {
+        let cache = OverlayCache::new();
+        for (dir, files) in [("a", 3_000), ("b", 1_000), ("c", 1_000)] {
+            cache.state_of(dir);
+            cache.note_size(dir, files);
+        }
+        assert_eq!(cache.len(), 2_000);
+        // The one in use is kept, whatever its size.
+        cache.state_of("b");
+        cache.note_size("b", 2 * MAX_LIVE_FILES);
+        assert_eq!(cache.len(), 2 * MAX_LIVE_FILES);
+    }
 
     #[test]
     fn edges_plugin_sets_safe_child_env_defaults() {

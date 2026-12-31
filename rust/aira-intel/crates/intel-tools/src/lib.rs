@@ -11,6 +11,7 @@ mod outline;
 pub mod plugin_runner;
 mod refs;
 mod resolve;
+mod scope;
 mod util;
 
 use intel_proto::{

@@ -12,6 +12,7 @@ use crate::doc_comments::{header_len, whole_symbol_doc};
 use crate::outline::first_fitting;
 use crate::refs::{source_line, uses_of, Sure, Test, Use, Uses};
 use crate::resolve::{is_test_symbol, name_in_file, place, Names};
+use crate::scope::sees;
 use crate::util::read_redacted_slice;
 use crate::ToolError;
 
@@ -85,7 +86,7 @@ impl List {
 
 fn use_line(own: &Use) -> Line {
     // The mark says that only the name decides.
-    let mark = if own.sure == Sure::OnlyOne { "?" } else { "" };
+    let mark = if own.sure == Sure::ByName { "?" } else { "" };
     let mut label = format!("{}{mark}", word(own.kind));
     if let Some(implementor) = &own.implementor {
         label.push_str(&format!(" {implementor}"));
@@ -280,6 +281,7 @@ pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Sec
     let left = tokens.saturating_sub(120);
     sections.extend(render(names, lists, left));
     for (title, places) in [
+        ("other definitions of the name", &uses.definitions),
         ("the name means something else", &uses.others),
         ("in comments, strings and other files", &uses.mentions),
     ] {
@@ -373,7 +375,7 @@ fn test_sections(
     }];
     if !by_name.is_empty() {
         lists.push(List {
-            title: format!("tests with only the name, not resolved ({})", by_name.len()),
+            title: format!("tests where only the name says so ({})", by_name.len()),
             lines: by_name.iter().map(|test| line(test)).collect(),
             ..List::default()
         });
@@ -484,6 +486,17 @@ pub fn explain(
         .collect();
     if !own.is_empty() {
         lists.push(List::of_uses("implemented or extended by", own.into_iter()).cut_to(2 * cap));
+    }
+    let own = uses
+        .all
+        .iter()
+        .filter(|u| u.is_test && u.kind == UseKind::Implements && u.sure == Sure::Resolved);
+    let own = List::of_uses("implemented or extended in tests by", own);
+    if !own.lines.is_empty() {
+        lists.push(List {
+            is_test: true,
+            ..own.cut_to(cap)
+        });
     }
     let own: Vec<&Use> = production()
         .filter(|u| u.kind == UseKind::Construct)
@@ -624,6 +637,8 @@ fn definition(
         let outside = |sym: &&SymbolRecord| {
             is_function(sym)
                 && sym.parent_symbol.as_deref() == Some(&*target.name)
+                // Another module in the file can have a type of this name.
+                && sees(children, target.start_line, sym.start_line).is_some()
                 && !(from..to).contains(&(sym.start_line as usize - 1))
         };
         let methods: Vec<String> = children

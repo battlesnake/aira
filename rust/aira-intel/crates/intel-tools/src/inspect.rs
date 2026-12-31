@@ -518,13 +518,18 @@ impl Reply {
                 )
             });
         }
+        // The text has no other sign of it. covers: AIRA-433
+        let is_short = cut || self.is_cut || !self.missing.is_empty();
+        debug_assert!(
+            !is_short || !out.warnings.is_empty(),
+            "a cut without a warning"
+        );
         if self.as_text {
             out.text = text_of(&out.sections, &out.warnings);
             out.sections.clear();
             out.warnings.clear();
             out.resolved_path = None;
         }
-        let is_short = cut || self.is_cut || !self.missing.is_empty();
         (out, is_short, budget.used())
     }
 }

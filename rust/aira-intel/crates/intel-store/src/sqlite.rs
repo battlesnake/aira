@@ -4049,44 +4049,6 @@ fn classify_import_resolved_edge(
     Some(EdgeConfidence::Name)
 }
 
-/// How sure it is that each of `uses` is a use of `target`, judged as [`IndexStore::edges_to`]
-/// judges the edges of the index: `None` for another symbol of the same name, `Name` if nothing
-/// but the name says so. `same_name` are the definitions of the name. covers: AIRA-433
-pub fn resolve_uses<'a>(
-    target: &SymbolRecord,
-    same_name: &[SymbolRecord],
-    uses: impl Iterator<Item = &'a EdgeRecord>,
-) -> Vec<Option<EdgeConfidence>> {
-    let definition = |sym: &SymbolRecord| {
-        let own = sym.qualified_name.strip_prefix(sym.file.as_str());
-        let own = own.and_then(|name| name.strip_prefix("::"));
-        TargetSymDef {
-            file: sym.file.clone(),
-            qualified_name: own.unwrap_or(&sym.qualified_name).to_string(),
-            parent_symbol: sym.parent_symbol.clone(),
-        }
-    };
-    let all: Vec<TargetSymDef> = same_name.iter().map(definition).collect();
-    let own = [definition(target)];
-    let ctx = EdgeMatchContext {
-        query_dst: &target.id,
-        explicit_target_file: Some(&target.file),
-        target_qual: &own[0].qualified_name,
-        short_name: &target.name,
-        target_defs: &own,
-        effective_target_defs: &own,
-        all_same_name_defs: &all,
-        ambiguous_unqualified_query: false,
-    };
-    uses.map(
-        |edge| match edge.dst == target.id || edge.dst == own[0].qualified_name {
-            true => classify_exact_edge_match(edge, &ctx),
-            false => classify_dst_name_edge_match(edge, &ctx),
-        },
-    )
-    .collect()
-}
-
 fn classify_exact_edge_match(e: &EdgeRecord, ctx: &EdgeMatchContext<'_>) -> Option<EdgeConfidence> {
     if matches!(e.confidence, EdgeConfidence::Scip | EdgeConfidence::Plugin) {
         return Some(e.confidence);

@@ -5047,7 +5047,7 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
             "app/src/serve.rs:24 call in twice",
         ]
     );
-    assert_eq!(lines_in(&refs, "the name means"), ["app/src/serve.rs:6"]);
+    assert_eq!(lines_in(&refs, "other definitions"), ["app/src/serve.rs:6"]);
 
     let refused = handle_inspect(
         &store,
@@ -5101,14 +5101,12 @@ fn refs_tell_what_only_has_the_same_name() {
     let refs = run("Store.load");
     assert_eq!(
         places(&refs, "call"),
-        [
-            "app/a.py:11 call in two",
-            "app/store.py:8 call in Store.again"
-        ]
+        ["app/store.py:8 call in Store.again"]
     );
+    // `json.load` is not of this project; what `s` and `x` are is not known.
     assert_eq!(
         places(&refs, "unresolved"),
-        ["app/a.py:6 call in one", "app/b.py:7 call in three",]
+        ["app/a.py:11 call in two", "app/b.py:7 call in three"]
     );
     // A method of an object without a name: a call can mean it.
     assert_eq!(
@@ -5131,6 +5129,10 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
     let files = [
         ("la/src/lib.rs", backend),
         ("gpu/src/lib.rs", gpu),
+        (
+            "gpu/Cargo.toml",
+            "[package]\nname = \"gpu\"\n[dependencies]\nla = { path = \"../la\" }\n",
+        ),
         ("a/run.go", go),
         ("lib/canonical.py", python),
     ];
@@ -5154,6 +5156,7 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
             "doc",
             "definition",
             "implemented or extended by (2)",
+            "implemented or extended in tests by (1)",
             "used by (1)",
             "tests that use it, directly or by one helper (0)",
         ]
@@ -5253,7 +5256,7 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
     let data = run("Box.open");
     assert!(lines_in(&data, "tests that").is_empty());
     assert_eq!(
-        lines_in(&data, "tests with only the name"),
+        lines_in(&data, "tests where only the name"),
         ["tests/test_b.py:6 test_open"]
     );
     let data = run("Run");
@@ -5474,4 +5477,387 @@ fn refs_have_the_edges_of_the_plugin() {
     let out = handle_inspect(&store, &wt.scope(), &params).unwrap().data;
     let plugin = lines_in(&out, "from the edges plugin (1)");
     assert_eq!(plugin, ["svc/b.py:1 mesh_calls from svc/b.py::g"]);
+}
+
+// ===========================================================================
+// 12. What a name means at a place
+// ===========================================================================
+
+/// What `operation` lists for `target`, each list by the beginning of its title.
+fn listed(
+    index: &(TempGitWorktree, WorktreeScope, SqliteIndexStore),
+    operation: InspectOperation,
+    target: &str,
+) -> intel_proto::InspectResult {
+    let out = handle_inspect(&index.2, &index.1, &inspect_op(operation, target)).unwrap();
+    assert!(!out.truncated, "{:?}", out.data.warnings);
+    out.data
+}
+
+const QUEUE_A: &str = "pub struct Queue;
+
+impl Queue {
+    pub fn new() -> Self {
+        Queue
+    }
+    pub fn push(&mut self, x: u32) {}
+    pub fn twice(&mut self) {
+        self.push(1);
+        Self::push(self, 2);
+    }
+}
+
+pub fn fill(v: &mut Vec<u32>) {
+    let q = Queue::new();
+    v.push(7);
+    q.push(8);
+    Queue::push(q, 9);
+}
+";
+const QUEUE_B: &str = "pub struct Queue;
+
+impl Queue {
+    pub fn push(&mut self, x: u32) {
+        self.push(3);
+    }
+}
+
+pub fn fill(q: Queue) {
+    q.push(4);
+    Queue::push(q, 5);
+}
+";
+
+/// Review round 1, blockers 1 to 3: a hint is not a resolved use.
+// verifies: AIRA-433
+#[test]
+fn only_a_path_or_self_resolves_a_member() {
+    let index = indexed(
+        "member-paths",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+            ("src/a.rs", QUEUE_A),
+            ("src/b.rs", QUEUE_B),
+            ("src/c.rs", "use crate::{a::Queue, b};\n\npub fn both(q: Queue) {\n    Queue::push(q, 1);\n    b::Queue::push(q, 2);\n}\n\npub struct Seen;\nimpl Seen {\n    pub fn is_empty(&self) -> bool {\n        true\n    }\n}\npub fn seen(s: &Seen, names: Vec<String>) {\n    if !names.is_empty() {}\n}\n"),
+            ("tests/queue.rs", "use fx::a::Queue;\n\n#[test]\nfn real_push() {\n    Queue::push(Queue::new(), 1);\n}\n\n#[test]\nfn vec_push_only() {\n    let _ = Queue::new();\n    let mut v = vec![1];\n    v.push(2);\n}\n\n#[test]\nfn b_push() {\n    fx::b::Queue::push(fx::b::Queue, 1);\n}\n"),
+            ("alpha.py", "class Loader:\n    def load(self, x):\n        return x\n\n    def again(self):\n        return self.load(1)\n\n\ndef use(cache: dict):\n    Loader()\n    return cache.load(5)\n"),
+            ("beta.py", "import alpha\n\n\nclass Loader:\n    def load(self, x, y):\n        return self.load(1, 2)\n\n\ndef use():\n    return Loader.load(None, 1, 2)\n\n\ndef other():\n    return alpha.Loader.load(None, 1)\n"),
+            ("gamma.py", "import alpha\n\n\nclass Loader(alpha.Loader):\n    def run(self):\n        return self.load(3)\n"),
+        ],
+    );
+    let refs = |target: &str| listed(&index, InspectOperation::Refs, target);
+    let data = refs("src/a.rs::Queue.push");
+    assert_eq!(
+        places(&data, "call"),
+        [
+            "src/a.rs:9 call in Queue::twice",
+            "src/a.rs:10 call in Queue::twice",
+            "src/a.rs:18 call in fill",
+            "src/c.rs:4 call in both",
+        ]
+    );
+    assert_eq!(
+        places(&data, "unresolved"),
+        [
+            "src/a.rs:16 call in fill",
+            "src/a.rs:17 call in fill",
+            "src/b.rs:10 call in fill",
+        ]
+    );
+    assert_eq!(
+        lines_in(&data, "the name means"),
+        ["src/b.rs:5,11", "src/c.rs:5", "tests/queue.rs:17"]
+    );
+    assert_eq!(
+        places(&refs("src/b.rs::Queue.push"), "call"),
+        [
+            "src/b.rs:5 call in Queue::push",
+            "src/b.rs:11 call in fill",
+            "src/c.rs:5 call in both",
+        ]
+    );
+    // It is the only one of its name, but that does not say what `names` is.
+    let data = refs("Seen.is_empty");
+    assert_eq!(places(&data, "call"), ["src/c.rs:15 call? in seen"]);
+    let data = refs("alpha.py::Loader.load");
+    assert_eq!(
+        places(&data, "call"),
+        [
+            "alpha.py:6 call in Loader.again",
+            "beta.py:14 call in other"
+        ]
+    );
+    // `gamma.Loader` has no `load`, so it can inherit this one.
+    assert_eq!(
+        places(&data, "unresolved"),
+        ["alpha.py:11 call in use", "gamma.py:6 call in Loader.run"]
+    );
+    assert_eq!(lines_in(&data, "the name means"), ["beta.py:6,10"]);
+
+    let data = listed(&index, InspectOperation::Tests, "src/a.rs::Queue.push");
+    assert_eq!(
+        lines_in(&data, "tests that use it"),
+        ["tests/queue.rs:5 real_push"]
+    );
+    assert_eq!(
+        lines_in(&data, "tests where only the name"),
+        ["tests/queue.rs:12 vec_push_only"]
+    );
+    let data = listed(&index, InspectOperation::Explain, "Seen.is_empty");
+    assert_eq!(places(&data, "callers"), ["src/c.rs:15 call? in seen"]);
+}
+
+/// Review round 1, blocker 4: a module in a file has its own names.
+// verifies: AIRA-433
+#[test]
+fn explain_keeps_types_of_one_name_in_one_file_apart() {
+    let source = "//! Backends.
+
+/// The one outside.
+pub trait Backend {
+    fn solve(&self) {}
+}
+pub struct Cpu;
+impl Backend for Cpu {
+    fn solve(&self) {}
+}
+pub fn run(b: &dyn Backend) {}
+
+pub mod other {
+    /// The one inside.
+    pub trait Backend {
+        fn name(&self) {}
+    }
+    pub struct Disk;
+    impl Backend for Disk {
+        fn name(&self) {}
+    }
+    impl super::Backend for Disk {
+        fn solve(&self) {}
+    }
+    impl dyn Backend {
+        fn extra(&self) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Mock;
+    impl Backend for Mock {
+        fn solve(&self) {}
+    }
+    impl other::Backend for Mock {
+        fn name(&self) {}
+    }
+}
+";
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+        ("src/lib.rs", source),
+    ];
+    let index = indexed("one-file", &files);
+    let explain = |target| listed(&index, InspectOperation::Explain, target);
+    let data = explain("src/lib.rs:4");
+    assert_eq!(
+        places(&data, "implemented or extended by"),
+        [
+            "src/lib.rs:8 implements Cpu",
+            "src/lib.rs:22 implements Disk"
+        ]
+    );
+    assert_eq!(
+        places(&data, "implemented or extended in tests by"),
+        ["src/lib.rs:34 implements Mock"]
+    );
+    assert_eq!(places(&data, "used by"), ["src/lib.rs:11 type in run"]);
+    let methods = |data: &intel_proto::InspectResult| {
+        let own = lines_in(data, "definition").into_iter();
+        own.filter(|l| l.starts_with("methods:")).count()
+    };
+    assert_eq!(methods(&data), 0, "{:?}", data.sections);
+    let data = explain("src/lib.rs:15");
+    assert_eq!(
+        places(&data, "implemented or extended by"),
+        ["src/lib.rs:19 implements Disk"]
+    );
+    assert_eq!(
+        places(&data, "implemented or extended in tests by"),
+        ["src/lib.rs:37 implements Mock"]
+    );
+    assert_eq!(
+        places(&data, "used by"),
+        ["src/lib.rs:25 type in impl dyn Backend"]
+    );
+    assert_eq!(methods(&data), 0, "{:?}", data.sections);
+}
+
+// verifies: AIRA-433
+#[test]
+fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
+    let index = indexed(
+        "imports",
+        &[
+            ("core/Cargo.toml", "[package]\nname = \"fx-core\"\n[dependencies]\nserde = \"1\"\n"),
+            ("core/src/lib.rs", "mod load;\npub mod mem;\npub use load::load;\n"),
+            ("core/src/load.rs", "pub fn load() {}\n"),
+            ("core/src/mem.rs", "pub fn take() {}\n"),
+            ("core/src/std_user.rs", "use std::mem;\n\nfn a() {\n    mem::take();\n    serde::take();\n    crate::mem::take();\n}\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nfx-core = { workspace = true }\n"),
+            ("Cargo.toml", "[workspace]\n[workspace.dependencies]\nfx-core = { path = \"core\" }\n"),
+            ("app/src/main.rs", "use fx_core::load as read;\n\nfn main() {\n    read();\n    fx_core::mem::take();\n    fn take() {}\n    take();\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn reads() {\n        read();\n    }\n}\n"),
+            ("go/go.mod", "module example.org/fx // the module\n\ngo 1.22\n"),
+            ("go/a/a.go", "package a\n\ntype Store struct{}\n\nfunc Open() {}\n"),
+            ("go/b/b.go", "package b\n\nimport \"example.org/fx/a\"\n\nfunc Run(s a.Store) {\n\ta.Open()\n}\n\nfunc Not(a Opener) {\n\ta.Open()\n}\n"),
+            ("go/c/c.go", "package c\n\nimport \"example.net/a\"\n\nfunc Run() {\n\ta.Open()\n}\n"),
+            ("py/json.py", "def dumps(x):\n    return x\n"),
+            ("py/__init__.py", ""),
+            ("py/app.py", "import json\nfrom . import json as own\nfrom .json import dumps\n\n\ndef a(x):\n    json.dumps(x)\n    own.dumps(x)\n    dumps(x)\n"),
+            ("c/a.c", "static int tick(void) { return 1; }\nint used_a(void) { return tick(); }\nint shared(void) { return 1; }\nstatic int lone(void) { return 1; }\n"),
+            ("c/b.c", "static int tick(void) { return 2; }\nint used_b(void) { return tick() + shared(); }\nint used_c(void) { return lone(); }\n"),
+            ("web/api.ts", "export function poll() {}\nexport default function start() {}\n"),
+            ("web/view/a.ts", "import start, { poll as p } from '../api';\nimport * as api from '../api.js';\nimport { poll } from 'other';\n\nexport function a() {\n  p();\n  api.poll();\n  poll();\n  start();\n}\n"),
+        ],
+    );
+    let refs = |target: &str| listed(&index, InspectOperation::Refs, target);
+    let calls = |target: &str, expected: &[&str], others: &[&str]| {
+        let data = refs(target);
+        assert_eq!(places(&data, "call"), expected, "{:?}", data.sections);
+        assert_eq!(lines_in(&data, "the name means"), others, "{target}");
+        assert!(
+            places(&data, "unresolved").is_empty(),
+            "{:?}",
+            data.sections
+        );
+    };
+    calls(
+        "core/src/mem.rs::take",
+        &[
+            "app/src/main.rs:5 call in main",
+            "core/src/std_user.rs:6 call in a",
+        ],
+        &["app/src/main.rs:7", "core/src/std_user.rs:4,5"],
+    );
+    calls(
+        "core/src/load.rs::load",
+        &["app/src/main.rs:4 call in main"],
+        &[],
+    );
+    calls(
+        "go/a/a.go::Open",
+        &["go/b/b.go:6 call in Run"],
+        &["go/b/b.go:10", "go/c/c.go:6"],
+    );
+    assert_eq!(
+        places(&refs("go/a/a.go::Store"), "type"),
+        ["go/b/b.go:5 type in Run"]
+    );
+    calls(
+        "py/json.py::dumps",
+        &["py/app.py:8 call in a", "py/app.py:9 call in a"],
+        &["py/app.py:7"],
+    );
+    calls(
+        "web/api.ts::poll",
+        &["web/view/a.ts:6 call in a", "web/view/a.ts:7 call in a"],
+        &["web/view/a.ts:3,8"],
+    );
+    calls("c/a.c::tick", &["c/a.c:2 call in used_a"], &["c/b.c:2"]);
+    calls("c/a.c::shared", &["c/b.c:2 call in used_b"], &[]);
+    let lone = refs("c/a.c::lone");
+    assert!(places(&lone, "call").is_empty(), "{:?}", lone.sections);
+    assert_eq!(places(&lone, "unresolved"), ["c/b.c:3 call in used_c"]);
+    calls("web/api.ts::start", &["web/view/a.ts:9 call in a"], &[]);
+    // A module in a file knows by `super::*` what the file imports.
+    let data = listed(&index, InspectOperation::Tests, "core/src/load.rs::load");
+    assert_eq!(
+        lines_in(&data, "tests that use it"),
+        ["app/src/main.rs:16 reads"]
+    );
+}
+
+/// Review round 1, blocker 6: a source line can have a secret beside the name.
+// verifies: AIRA-433
+#[test]
+fn source_lines_of_uses_are_masked() {
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let caller = format!("from lib import send\n\n\ndef go():\n    send(\"{secret}\")\n");
+    let test = format!("from lib import send\n\n\ndef test_go():\n    send(\"{secret}\")\n");
+    let files = [
+        ("lib.py", "def send(key):\n    return key\n"),
+        ("caller.py", caller.as_str()),
+        ("tests/test_lib.py", test.as_str()),
+    ];
+    let index = indexed("masked-uses", &files);
+    for (operation, title) in [
+        (InspectOperation::Refs, "call"),
+        (InspectOperation::Refs, "in tests"),
+        (InspectOperation::Explain, "callers"),
+    ] {
+        let data = listed(&index, operation, "lib.py::send");
+        let lines = lines_in(&data, title);
+        let line = lines.iter().find(|line| line.contains(":5 ")).unwrap();
+        assert!(
+            line.contains("| send(") && line.contains("REDACTED"),
+            "{line}"
+        );
+        assert!(
+            !serde_json::to_string(&data).unwrap().contains(&secret),
+            "{data:?}"
+        );
+    }
+}
+
+/// Review round 1, blocker 7: what `truncated` says is also in the text.
+// verifies: AIRA-433
+#[test]
+fn a_cut_doc_is_said_in_the_text() {
+    let source = format!(
+        "\"\"\"Long.\n\n{}\"\"\"\n\n\ndef f():\n    pass\n",
+        "Many words here.\n".repeat(120)
+    );
+    let index = indexed("cut-doc", &[("src/a.py", source.as_str())]);
+    let run = |operation| {
+        let mut params = inspect_op(operation, "src/a.py");
+        params.as_text = true;
+        handle_inspect(&index.2, &index.1, &params).unwrap()
+    };
+    let out = run(InspectOperation::Outline);
+    assert!(out.truncated);
+    let note = "note: the doc of the file is cut to 1200 characters; `explain` gives all of it\n";
+    assert!(out.data.text.ends_with(note), "{}", out.data.text);
+    let out = run(InspectOperation::Explain);
+    assert!(
+        !out.truncated && !out.data.text.contains("note:"),
+        "{}",
+        out.data.text
+    );
+}
+
+/// pytest gives a test the nearest fixture of the name.
+// verifies: AIRA-433
+#[test]
+fn a_fixture_is_used_by_the_tests_that_can_see_it() {
+    let fixture = "import pytest\n\n\n@pytest.fixture\ndef ready():\n    return 1\n";
+    let test = "def test_it(ready):\n    assert ready\n";
+    let index = indexed(
+        "fixtures",
+        &[
+            ("tests/conftest.py", fixture),
+            ("tests/test_top.py", test),
+            ("tests/low/conftest.py", fixture),
+            ("tests/low/test_low.py", test),
+        ],
+    );
+    for (target, expected) in [
+        ("tests/conftest.py::ready", "tests/test_top.py:1 test_it"),
+        (
+            "tests/low/conftest.py::ready",
+            "tests/low/test_low.py:1 test_it",
+        ),
+    ] {
+        let data = listed(&index, InspectOperation::Tests, target);
+        assert_eq!(lines_in(&data, "tests that use it"), [expected]);
+    }
 }
