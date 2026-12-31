@@ -27,7 +27,7 @@ deleted or reworded.
 |---|---|
 | MCP text carries only critical, commonly needed rules and names `--help-<topic>`-style commands for the rest. Reverses the "same text on every face" MCP rows of AIRA-249, AIRA-340 and AIRA-348 for the MCP face only. | Owner 2026-12-12, fastest-ee `review/OWNER.md` item 6 |
 | Command form `aira skill guide <topic>`, raw Markdown; no second spelling. | Owner answer 3, 2026-12-12 |
-| Hard budget 1,536 bytes; a raise needs a written reason in this spec or the PR. | Owner answer 4 |
+| Hard budget 1,536 bytes; a raise needs a written reason in this spec or the PR. Raised to 1,700 by AIRA-439: sessions avoided `aira intel` for fear of the admission queue, and many agents read only this text, so rule 1 now says what queues. | Owner answer 4 |
 | Rule 4 (tickets) stays in every session, with the owner exception for clearing a hold. | Owner answer 2 |
 | D-C11 (cutting the 39 MCP tool names) deferred. | Owner answer 1 |
 | Do NOT disable the aira MCP server per project in fastest-ee: it is the only standing channel reaching sub-agents without a brief. Revisit after the after-measurement. | Owner answer 6 |

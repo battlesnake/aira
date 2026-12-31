@@ -1095,7 +1095,7 @@ func TestSkillStatesScopeAndNonGoals(t *testing.T) {
 			"What AIRA is, and is not",
 			"NOT a cloud or remote executor",
 			"there is no `aira cloud` verb",
-			"there is NO MCP tool that launches a confined job",
+			"there is NO MCP tool that launches your command as a confined job",
 			"`E_NOT_PROJECT`",
 			"`aira list` rows carry no readiness",
 			"`@pytest.mark.aira_failfast`",
