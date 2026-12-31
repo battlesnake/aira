@@ -16,6 +16,7 @@ import (
 	"aira/internal/daemon"
 	"aira/internal/domain"
 	"aira/internal/runner"
+	"aira/internal/store"
 )
 
 // verifies: AIRA-437
@@ -326,6 +327,65 @@ func TestListingFilterSeesTheUnescapedValue(t *testing.T) {
 	}
 }
 
+// A marker holds for everything below the object that carries it, wherever on
+// the path that object is: its placeholder zero must not print or match as 0.
+func TestListingUnevaluatedAtAnyDepth(t *testing.T) {
+	gauges, err := core.MarshalNoEscape([]store.GaugeResult{
+		{Name: "rate", Unevaluated: true, UnevaluatedReason: "no cells", Breakdown: map[string]store.GaugeCell{
+			"clean": {Value: 0, Count: 3},
+			"open":  {Value: 0, Unevaluated: true, UnevaluatedReason: "too few"},
+		}},
+		{Name: "count", Value: 0, Breakdown: map[string]store.GaugeCell{
+			"clean": {Value: 0, Count: 3},
+			"open":  {Value: 0, Unevaluated: true, UnevaluatedReason: "too few", Fields: map[string]store.GaugeCell{"cost": {Value: 0}}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cells = `{"subjects":[
+		{"id":"T-1","cell":{"value":0,"unevaluated":true}},
+		{"id":"T-2","cell":{"value":0,"unevaluated":false}},
+		{"id":"T-3","cell":{"rss_bytes":0,"value":4,"unevaluated_fields":["rss"]}},
+		{"id":"T-4","cell":[{"value":0,"unevaluated":true},{"value":0},{"unevaluated":true}]},
+		{"id":"T-5","cell":{"value":0,"status":"unevaluated","reason":"why"}},
+		{"id":"","flag":false,"cell":{"value":0},"unevaluated":true}]}`
+	for _, tc := range []struct{ name, reply, argv, want string }{
+		{"a marked cell", cells, "confine --budget --tsv id,cell.value", "T-1\tunevaluated\nT-2\t0\nT-3\t4\nT-4\tunevaluated,0,unevaluated\nT-5\tunevaluated\nunevaluated\tunevaluated\n"},
+		{"it does not match zero", cells, "confine --budget --filter cell.value=0 --tsv id", "T-2\nT-4\n"},
+		{"it matches unevaluated", cells, "confine --budget --filter cell.value=unevaluated --tsv id", "T-1\nT-4\nT-5\nunevaluated\n"},
+		{"unevaluated_fields of a nested object", cells, "confine --budget --filter id=T-3 --tsv cell.rss_bytes,cell.value", "unevaluated\t4\n"},
+		{"false is no more a value than zero", cells, "confine --budget --filter cell.value=unevaluated --tsv flag", "\n\n\nunevaluated\n"},
+		{"the marker and the reason still print", cells, "confine --budget --filter id~T-[15] --tsv cell.unevaluated,cell.reason", "true\tunevaluated\n\twhy\n"},
+		{"gauges", string(gauges), "insights --tsv name,value,breakdown.clean.value,breakdown.open.value,breakdown.open.unevaluated_reason",
+			"rate\tunevaluated\tunevaluated\tunevaluated\tunevaluated\ncount\t0\t0\tunevaluated\ttoo few\n"},
+		{"below a marked cell", string(gauges), "insights --filter name=count --tsv breakdown.open.fields.cost.value", "unevaluated\n"},
+		{"gauges by value", string(gauges), "insights --filter breakdown.open.value=0 --tsv name", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, exit := runReply(dataReply(tc.reply), append(strings.Fields(tc.argv), "--no-header")...)
+			if stdout != tc.want || stderr != "" || exit != 0 {
+				t.Fatalf("exit=%d stderr=%q\n got %q\nwant %q", exit, stderr, stdout, tc.want)
+			}
+		})
+	}
+	// The JSON form filters by the same rule.
+	stdout, _, exit := runReply(dataReply(cells), "confine", "--budget", "--filter", "cell.value=0")
+	if exit != 0 || strings.Contains(stdout, `"T-1"`) || !strings.Contains(stdout, `"before":6,"after":2`) {
+		t.Fatalf("exit=%d %s", exit, stdout)
+	}
+	// A marked object does not hide a typo, nor the names to choose from.
+	_, stderr, exit := runReply(dataReply(`{"subjects":[{"unevaluated":true,"x":{"value":0}}]}`), "confine", "--budget", "--tsv", "x.valu")
+	if exit != 2 || !strings.Contains(stderr, "the fields are x.value") {
+		t.Fatalf("typo: exit=%d stderr=%q", exit, stderr)
+	}
+	// A reply that is itself unevaluated still says how many rows it left out.
+	response := core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, RawData: json.RawMessage(`{"unevaluated":true,"findings":[{"code":"c"}],"finding_counts":{"findings":1}}`)}
+	if _, stderr, _ := runReply(response, "check", "--rows", "findings", "--tsv", "code"); strings.Contains(stderr, "W_TRUNCATED") {
+		t.Fatalf("a complete list is reported as truncated: %q", stderr)
+	}
+}
+
 // Each short name that a confine record can put in unevaluated_fields marks
 // exactly one field of the record.
 func TestListingUnevaluatedMarkers(t *testing.T) {
@@ -336,11 +396,13 @@ func TestListingUnevaluatedMarkers(t *testing.T) {
 	}
 	record := reflect.TypeFor[runner.ConfineRecord]()
 	for marker, want := range fields {
-		row := listRow{fields: map[string]any{"unevaluated_fields": []any{marker}}}
+		row := map[string]any{"unevaluated_fields": []any{marker}}
 		var marked []string
 		for _, field := range reflect.VisibleFields(record) {
-			if name, _, _ := strings.Cut(field.Tag.Get("json"), ","); row.marksUnevaluated(name) {
-				marked = append(marked, name)
+			if name, _, _ := strings.Cut(field.Tag.Get("json"), ","); name != "" {
+				if _, unevaluated, _ := lookup(row, name); unevaluated {
+					marked = append(marked, name)
+				}
 			}
 		}
 		if !slices.Equal(marked, []string{want}) {

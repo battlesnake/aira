@@ -16,6 +16,7 @@ import (
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/domain"
+	"aira/internal/entry"
 	"aira/internal/runner"
 	"aira/internal/store"
 	"aira/internal/worktree"
@@ -505,11 +506,11 @@ func (options listingOptions) truncation(list string, data json.RawMessage, rows
 		return ""
 	}
 	if page := options.listing.page; page > 0 && rows >= page {
-		return fmt.Sprintf("W_TRUNCATED: the reply holds %d row(s), as many as its --limit, and does not say whether there are more; the output and the filters cover only those (narrow the command itself, or raise its --limit)", rows)
+		return fmt.Sprintf("%s: the reply holds %d row(s), as many as its --limit, and does not say whether there are more; the output and the filters cover only those (narrow the command itself, or raise its --limit)", entry.CodeTruncated, rows)
 	}
 	total := ""
 	if path := options.listing.total[list]; path != "" {
-		if value, ok := lookup(reply, path); ok {
+		if value, _, ok := lookup(reply, path); ok {
 			total = fmt.Sprint(value)
 		}
 	} else if value, ok := reply["total"]; ok {
@@ -522,7 +523,7 @@ func (options listingOptions) truncation(list string, data json.RawMessage, rows
 	if total != "" {
 		of = " of " + total
 	}
-	return fmt.Sprintf("W_TRUNCATED: the reply holds %d row(s)%s; the output and the filters cover only those (narrow the command itself, or raise its --limit if it has one)", rows, of)
+	return fmt.Sprintf("%s: the reply holds %d row(s)%s; the output and the filters cover only those (narrow the command itself, or raise its --limit if it has one)", entry.CodeTruncated, rows, of)
 }
 
 // unevaluatedReply is the note for a reply that says it could not be evaluated.
@@ -565,10 +566,10 @@ const unevaluatedText = "unevaluated"
 // texts returns the field at path as text: one string for a scalar, one per
 // element for a list, one empty string for a value the row does not have.
 func (row listRow) texts(path string) ([]string, error) {
-	if row.marksUnevaluated(path) {
+	value, unevaluated, _ := lookup(row.fields, path)
+	if unevaluated {
 		return []string{unevaluatedText}, nil
 	}
-	value, _ := lookup(row.fields, path)
 	texts, err := flatten(value, path)
 	if len(texts) == 0 {
 		texts = []string{""}
@@ -576,19 +577,23 @@ func (row listRow) texts(path string) ([]string, error) {
 	return texts, err
 }
 
-// marksUnevaluated reports whether the row itself says path was not evaluated:
-// it is named in `unevaluated_fields` (by the short name: `rss` for rss_bytes;
-// only runner.ConfineRecord has that member, and TestListingUnevaluatedMarkers
-// checks that each of its markers names one field),
-// or the whole row is `unevaluated: true` and has no value there.
-func (row listRow) marksUnevaluated(path string) bool {
-	if marked, _ := row.fields["unevaluated_fields"].([]any); slices.ContainsFunc(marked, func(name any) bool {
-		return path == name || strings.HasPrefix(path, fmt.Sprint(name)+"_")
+// marksUnevaluated reports whether an object says that its member name was not
+// evaluated. `unevaluated_fields` names the member, by a short name: `rss` for
+// rss_bytes (only runner.ConfineRecord has that marker, and
+// TestListingUnevaluatedMarkers checks that each name marks one field).
+// `unevaluated: true`, or a value/status pair with the status unevaluated, is
+// about the whole object: only its text (names, the reason) and the marker still
+// hold. A number, a boolean, an absent value or anything nested does not: it can
+// be a placeholder, and nothing in the reply tells the two apart.
+func marksUnevaluated(object map[string]any, name string, member any) bool {
+	if marked, _ := object["unevaluated_fields"].([]any); slices.ContainsFunc(marked, func(short any) bool {
+		return name == short || strings.HasPrefix(name, fmt.Sprint(short)+"_")
 	}) {
 		return true
 	}
-	value, _ := lookup(row.fields, path)
-	return value == nil && row.fields["unevaluated"] == true
+	whole := object["unevaluated"] == true || object["status"] == unevaluatedText && statusPair(object)
+	text, _ := member.(string)
+	return whole && name != "unevaluated" && text == ""
 }
 
 func flatten(value any, path string) ([]string, error) {
@@ -639,28 +644,37 @@ func statusPair(value map[string]any) bool {
 	return true
 }
 
-// lookup follows a dotted path. Over a list it collects the value of every
-// element that has one.
-func lookup(value any, path string) (any, bool) {
+// lookup follows a dotted path. ok reports whether the reply has the field;
+// unevaluated, whether any object on the way marks it so. Over a list it
+// collects the value of every element that has one.
+func lookup(value any, path string) (found any, unevaluated, ok bool) {
 	switch value := value.(type) {
 	case map[string]any:
-		if found, ok := value[path]; ok {
-			return found, true
+		name, rest, dotted := path, "", false
+		if found, ok = value[path]; !ok {
+			name, rest, dotted = strings.Cut(path, ".")
+			found, ok = value[name]
 		}
-		head, tail, dotted := strings.Cut(path, ".")
-		if inner, ok := value[head]; dotted && ok {
-			return lookup(inner, tail)
+		marked := marksUnevaluated(value, name, found)
+		if dotted {
+			found, unevaluated, ok = lookup(found, rest)
 		}
+		return found, marked || unevaluated, ok
 	case []any:
-		var found []any
+		var all []any
 		for _, element := range value {
-			if inner, ok := lookup(element, path); ok {
-				found = append(found, inner)
+			inner, marked, here := lookup(element, path)
+			if marked {
+				inner = unevaluatedText
 			}
+			if marked || here {
+				all = append(all, inner)
+			}
+			ok = ok || here
 		}
-		return found, len(found) > 0
+		return all, false, ok
 	}
-	return nil, false
+	return nil, false, false
 }
 
 // typeHasField reports whether a row type has a field at a dotted path.
@@ -711,7 +725,7 @@ func checkField(path string, t reflect.Type, rows []listRow, known []string) err
 		return nil
 	}
 	for _, row := range rows {
-		if _, ok := lookup(row.fields, path); ok {
+		if _, _, ok := lookup(row.fields, path); ok {
 			return nil
 		}
 	}
@@ -724,7 +738,7 @@ func checkField(path string, t reflect.Type, rows []listRow, known []string) err
 		outer = outer[:strings.LastIndex(outer, ".")]
 		var inside []string
 		for _, row := range rows {
-			value, _ := lookup(row.fields, outer)
+			value, _, _ := lookup(row.fields, outer)
 			for _, name := range memberNames(value) {
 				if name = outer + "." + name; !slices.Contains(inside, name) {
 					inside = append(inside, name)
