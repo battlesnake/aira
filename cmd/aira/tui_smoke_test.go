@@ -774,8 +774,9 @@ func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *t
 	}, "top rows never populated")
 	waitForSimulationText(t, runtime, screen, "alpha")
 	// Top key-legend footer is visible on screen.
-	if screenText := simulationTextOnUI(t, runtime, screen); !strings.Contains(screenText, topPanelKeyLegend) {
-		t.Fatalf("screen lacks top key-legend footer %q:\n%s", topPanelKeyLegend, screenText)
+	const legend = "w pools · s sort · l logs · S sessions · / filter · Space pause · i inspect"
+	if screenText := simulationTextOnUI(t, runtime, screen); !strings.Contains(screenText, legend) {
+		t.Fatalf("screen lacks top key-legend footer %q:\n%s", legend, screenText)
 	}
 
 	// 1. WasteHighlight colors ONLY RESERVATION cell yellow; non-waste keeps slot color.

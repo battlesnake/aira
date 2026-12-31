@@ -150,8 +150,10 @@ type Server struct {
 	// published by pointer, nil = unevaluated (ci-shim, a failed load, a Server
 	// built without Serve). tiersMu serialises the setter end to end; no admission
 	// lock is ever taken under it, and it is never taken under one.
-	tiers   atomic.Pointer[map[string]sessionTier]
-	tiersMu sync.Mutex
+	tiers atomic.Pointer[map[string]runner.SessionTier]
+	// repoNames resolves the listing's directories to repositories (AIRA-434).
+	repoNames repoNameCache
+	tiersMu   sync.Mutex
 	// replaceSessionTiersFn is a TEST seam (nil in production, which writes
 	// through s.db): a set's store write, so a test can fail or pause it.
 	replaceSessionTiersFn func(context.Context, map[string]string) error
@@ -1059,6 +1061,13 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 			s.OnRequest(request.Scope, request.Request)
 		}
 		wrote = s.reply(conn, responseFrame(s.confineStats(request.Request.Args)))
+		return
+	}
+	if verb == "confine-sessions" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		wrote = s.reply(conn, responseFrame(s.confineSessions(request.Request.Args)))
 		return
 	}
 	if verb == "confine-wait" {

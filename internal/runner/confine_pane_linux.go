@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -200,6 +201,31 @@ func confinePaneLabel(name, paneID string) string {
 		label = string(runes[:confinePaneLabelMax-1]) + "…"
 	}
 	return label
+}
+
+// startConfineSessionName asks tmux, in the background, for the name of the window
+// this supervisor was launched from (AIRA-434: the run report keeps it, so a
+// session with no job can still be named). The reader it returns never waits: ""
+// means not in tmux, or no answer yet.
+func startConfineSessionName() func() string {
+	ref, lookup := parseConfineTmuxRef([]byte("TMUX=" + os.Getenv("TMUX") + "\x00TMUX_PANE=" + os.Getenv("TMUX_PANE")))
+	if lookup != paneInTmux {
+		return func() string { return "" }
+	}
+	var label atomic.Pointer[string]
+	go func() {
+		names, err := tmuxWindowNames(context.Background(), ref.socket)
+		if name, ok := names[ref.key()]; err == nil && ok {
+			resolved := confinePaneLabel(name, ref.pane)
+			label.Store(&resolved)
+		}
+	}()
+	return func() string {
+		if resolved := label.Load(); resolved != nil {
+			return *resolved
+		}
+		return ""
+	}
 }
 
 // resolveConfinePanes sets Pane (or names "pane" unevaluated) on every record in

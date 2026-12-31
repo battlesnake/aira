@@ -52,7 +52,7 @@ Every confined scope runs with:
 | `--timeout D` | Wall-clock deadline starting once admitted (excludes queue wait) |
 | `--cpu-timeout D` | Cumulative subtree CPU-time deadline (`user+sys`), ideal on contended boxes |
 | `--retry-on-oom` | Auto-retry once if attempt 1 is OOM-killed under an auto-estimated cap (`cap-source=auto:daemon-reserve`) |
-| `--priority high\|normal` | Queue order within your session tier (for short automated hooks/Makefiles; never for long builds/suites) |
+| `--priority high\|normal` | Queue order within your session's tier (`highest` to `lowest`, set by the owner; a waiting job moves up one tier every 20 minutes). For short automated hooks/Makefiles; never for long builds/suites |
 | `--delegate-ram` | Reserve only the parent scope's footprint and wire `aitest` per-worker sibling scopes |
 | `--exclusive` | Drain the slice and run alone (fail-closed; ideal for benchmarks) |
 | `--service` | Long-lived background service (0 CPU slots unless `--cpus` is set; opt into coexistence via `--exclusive --allow-services`) |
@@ -121,7 +121,10 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
 
 ## Monitoring, Stopping, and Tuning Live Jobs
 
-- **Live TUI:** `aira top` shows slice RAM/CPU bars, running scopes, greyed queued jobs with the exact blocking gate (`ram`, `cpu slots`, `vram`, `behind head`, `exclusive`, `lane full`, `kept back`), and interactive hotkeys (`K` twice to kill, `f` to push to front, `e` to lower reserve, `t` to set session tier).
+- **Live TUI:** `aira top` shows slice RAM/CPU bars, running scopes, greyed queued jobs with the exact blocking gate (`ram`, `cpu slots`, `vram`, `behind head`, `exclusive`, `lane full`, `kept back`), and interactive hotkeys (`K` twice to kill, `f` to push to front, `e` to lower reserve, `t` to set session tier). Queued jobs are numbered `q1`, `q2`, ... in queue order.
+  - **EST** (next to AGE) is the job's typical total, on the same clock as AGE: the time it queued plus what past runs of this command in this repository took. `~8m` when those agree within a factor of 2, else a range such as `3-16m`; `>25m` when the job has outlasted nine past runs in ten; `?` with fewer than 5 runs to go by, or outside a git repository. On a queued job, `+~8m` is the run time once it starts. It says nothing about a run that fails early or is killed. `i` shows what it is based on.
+  - **`2` opens the Tiers view:** every session with a tier, a job now, or a job in the last 24 hours, with its name, harness and repositories. `+` / `-` move the highlighted session one tier, `m` puts it back to medium, `u` undoes the last move, Enter shows only its jobs.
+  - **Mouse:** click a row, a key hint, a view name or a column header; double-click is Enter; drag a session to another tier (releasing elsewhere, Esc or 3 seconds without moving cancels). `M` switches the mouse off; while it is on, Shift-drag selects text. In tmux it needs `set -g mouse on`.
 - **Inspect running & queued jobs:**
   ```sh
   aira confine --list
@@ -137,7 +140,7 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
   ```sh
   aira confine --front <selector>                            # operator tool: push queued job to front
   aira confine --resize <selector> --memory-reserve 2G       # lower running job's ledger reserve (never below live RSS)
-  aira confine-session-tier <session-owner> high|medium|low  # owner-set session queue tier
+  aira confine-session-tier <session-owner> highest|high|medium|low|lowest   # owner-set session queue tier (medium = no mark)
   ```
 - **Small-job lane:** Enabled by default (`aira install --small-lane SIZE|off`, `--small-lane-job-max SIZE`). Jobs booking `<= 1G` bypass larger queued jobs while the lane holds `< 4G`, keeping short checks snappy.
 - **Right-sizing & history:**
@@ -145,6 +148,7 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
   aira confine --budget                                      # worst 50 under/over-provisioned subjects (never auto-applies)
   aira confine --budget --direction all --grep "pytest"
   aira confine --stats --by command --since 7d               # machine-wide execution history summary
+  aira confine --sessions --since 7d                         # sessions that ran a job, with repository and last job
   aira confine --dump confine-records.jsonl                  # archival dump for CI
   ```
 

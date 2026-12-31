@@ -50,6 +50,8 @@ type ConfineQueuedEntry struct {
 	// not granted (AIRA-370), ConfineBlocked* tokens in precedence order; nil
 	// when the last pass did not evaluate it.
 	BlockedBy []string
+	// Run is the job's run-time estimate (AIRA-434).
+	Run ConfineRunInfo
 }
 
 // queuedConfineRecord builds the facets of a queued row that need no live read,
@@ -83,6 +85,7 @@ func queuedConfineRecord(entry ConfineQueuedEntry, now time.Time) (ConfineRecord
 		Priority:          ConfinePriorityNormal,
 		UnevaluatedFields: []string{"populated", "rss", "cap", "cpu", "supervisor_live"},
 	}
+	entry.Run.stamp(&record)
 	if entry.High {
 		record.Priority = ConfinePriorityHigh
 	}

@@ -70,6 +70,15 @@ func fetchConfineList(ctx context.Context, dispatcher Dispatcher) (*runner.Confi
 	return &confine, ""
 }
 
+func fetchConfineSessions(ctx context.Context, dispatcher Dispatcher) (*runner.ConfineSessionsResult, string) {
+	var sessions runner.ConfineSessionsResult
+	req := core.Request{Verb: "confine-sessions", Args: map[string]any{"owner": runner.ConfineUnknownOwner}}
+	if code := dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, req, &sessions); code != "" {
+		return nil, code
+	}
+	return &sessions, ""
+}
+
 func fetchHeldLeases(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope) ([]store.HeldLeaseRow, string) {
 	var leases struct {
 		Total int                  `json:"total"`
@@ -132,6 +141,8 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 		result.Model, result.Code = fetchInsights(ctx, dispatcher, scope)
 	case viewEvents:
 		result.Model = eventViewModel(nil)
+	case viewTiers:
+		result.Sessions, result.Code = fetchConfineSessions(ctx, dispatcher)
 	case viewTop, viewOverviewJobs:
 		result.Top, result.Code = fetchConfineList(ctx, dispatcher)
 	case viewOverview:

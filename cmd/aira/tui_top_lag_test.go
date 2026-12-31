@@ -58,6 +58,18 @@ func TestTopLastColumnIsBoundedForADrawPerKeypress(t *testing.T) {
 			utf8.RuneCountInString(got), got[max(0, len(got)-20):], topCellMaxRunes)
 	}
 
+	// The EST cell of every kind of estimate stays within 12 characters.
+	for _, p90 := range []int64{0, 999, 99_999, 100_000, 5_999_999, 6_000_000, 359_999_999, 360_000_000, 900 * 86_400_000} {
+		for _, p10 := range []int64{0, p90 / 5, p90 / 3, p90} {
+			record := estimateRecord(0, 0, &runner.RunEstimate{P10MS: p10, P50MS: (p10 + p90) / 2, P90MS: p90})
+			for _, queued := range []bool{false, true} {
+				if text, _ := topEstimate(record, queued); utf8.RuneCountInString(text) > 12 {
+					t.Fatalf("EST cell %q for %d to %d ms is over 12 characters", text, p10, p90)
+				}
+			}
+		}
+	}
+
 	live := topTestRecord("CONFINE-live-1-a@s", "live", 1<<30, 1<<29)
 	live.Command, live.Cwd = &long, &long
 	queued := topTestRecord("CONFINE-queued-2-b@s", "queued", 1<<30, 0)

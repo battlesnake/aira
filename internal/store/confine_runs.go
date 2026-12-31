@@ -48,8 +48,8 @@ func (db *DB) RecordConfineRun(ctx context.Context, row runner.ConfineRunReport)
 		wait_ms, wall_ms, admit_outcome, wait_reason, containment, scope_integrity,
 		exit_code, oom_killed, timed_out, terminated_by, booked_bytes, cap_bytes,
 		cpu_reserved, reserve_basis, anon_peak_bytes, cgroup_peak_bytes,
-		cpu_user_us, cpu_sys_us, rusage_maxrss_bytes
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		cpu_user_us, cpu_sys_us, rusage_maxrss_bytes, repo_name, session_name
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		row.ScopeID, row.ParentScopeID, row.Owner, repo, row.WorktreeID, row.TicketID,
 		row.Phase, row.Label, row.CommandKey, row.ArgvPreview, row.EnqueuedAtMS,
 		row.StartedAtMS, row.EndedAtMS, row.WaitMS, row.WallMS, row.AdmitOutcome,
@@ -61,8 +61,17 @@ func (db *DB) RecordConfineRun(ctx context.Context, row runner.ConfineRunReport)
 		nullableNonNegInt64(row.CPUUserUS),
 		nullableNonNegInt64(row.CPUSysUS),
 		nullablePositiveInt64(row.RusageMaxRSSBytes),
+		nullableText(row.RepoName), nullableText(row.SessionName),
 	)
 	return translateDBError(err)
+}
+
+// nullableText stores an unknown name as NULL.
+func nullableText(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
 }
 
 func nullablePositiveInt64(v *int64) any {

@@ -24,7 +24,7 @@ import (
 // AIRA-381. The setter verb, `confine --list` and `aira top` faces of session
 // tiers. T-numbers are the spec's §5.
 
-const topSessionColumn = 9
+const topSessionColumn = 10
 
 // tierDaemon serves a real daemon on a temp state dir whose slice resolves to
 // sliceDir, from outside any project, and returns its paths.
@@ -135,12 +135,13 @@ func TestSessionTierCLISetsAgainstARealDaemon(t *testing.T) {
 
 // verifies: AIRA-381 T17b (--list half), T17 render — a reply without
 // session_tiers prints `session tiers: unevaluated`, never "none set"; an empty
-// list prints `none set`; marks print with FULL owners, high first. On both
+// list prints `none set`; marks print with FULL owners, every stored tier best first. On both
 // paths of renderConfineListResponse. Mutations: nil rendered "none set"; the
 // line dropped on the unevaluated early return; owners shortened.
 func TestSessionTierListLineRendersEveryState(t *testing.T) {
 	const claude = "cc-1a2b3c4d-0000-4000-8000-000000000001"
-	marks := []runner.ConfineSessionTier{{Owner: claude, Tier: "low"}, {Owner: "field", Tier: "high"}, {Owner: "alpha", Tier: "low"}}
+	marks := []runner.ConfineSessionTier{{Owner: claude, Tier: "low"}, {Owner: "field", Tier: "high"}, {Owner: "alpha", Tier: "low"},
+		{Owner: "vip", Tier: "highest"}, {Owner: "bulk", Tier: "lowest"}}
 	empty := []runner.ConfineSessionTier{}
 	for _, verdict := range []string{"pass", "unevaluated"} {
 		for _, test := range []struct {
@@ -149,7 +150,7 @@ func TestSessionTierListLineRendersEveryState(t *testing.T) {
 		}{
 			{nil, "session tiers: unevaluated (old daemon, ci-shim, or stored marks did not load: see the daemon journal)"},
 			{&empty, "session tiers: none set"},
-			{&marks, "session tiers: high field; low alpha, " + claude},
+			{&marks, "session tiers: highest vip; high field; low alpha, " + claude + "; lowest bulk"},
 		} {
 			listing := runner.ConfineListResult{Verdict: verdict, Scopes: []runner.ConfineRecord{}, SessionTiers: test.tiers}
 			if verdict == "unevaluated" {
@@ -344,8 +345,8 @@ func pickTier(t *testing.T, state tuiState, row int, tier string) (tuiState, *co
 	if state.InlineAction == nil || state.InlineAction.Stage != inlineStagePicker {
 		return state, nil
 	}
-	if got := strings.Join(state.InlineAction.Options, ","); got != "high,medium,low" {
-		t.Fatalf("picker offers %s, want high,medium,low", got)
+	if got, want := strings.Join(state.InlineAction.Options, ","), strings.Join(runner.SessionTierNames(), ","); got != want {
+		t.Fatalf("picker offers %s, want %s", got, want)
 	}
 	state, commands = onInlineActionPick(state, tier, descriptors)
 	if state.PaletteConfirm != nil || state.PaletteOpen || state.InlineAction != nil {
@@ -435,7 +436,7 @@ func TestTopTierRuntimeDispatchesDirectlyAndSurfacesErrors(t *testing.T) {
 	runtime, screen, keys := startTopDialogRuntime(t, dispatcher, 100, 30)
 	keys.press(t, runeKey('t'))
 	waitForSimulationText(t, runtime, screen, "set session tier")
-	keys.press(t, specialKey(tcell.KeyEnter))
+	keys.press(t, specialKey(tcell.KeyDown), specialKey(tcell.KeyEnter)) // highest, then high
 	testdeadline.Eventually(t, time.Second, func() bool { return len(dispatcher.writes()) == 1 }, "Enter in tier picker did not dispatch confine-session-tier")
 	eventuallyOnUI(t, runtime, time.Second, func() bool { return !runtime.state.PaletteDispatching }, "direct tier dispatch did not settle")
 	if page := frontPage(t, runtime); page != dashboardPage {
@@ -557,5 +558,78 @@ func TestTopFooterShowsTiersUnevaluatedOnScreen(t *testing.T) {
 				t.Fatal("quit timed out")
 			}
 		})
+	}
+}
+
+// verifies: AIRA-434 — a reply with a LOADED empty table gives an empty mark map,
+// so an unmarked session reads as the default tier; only an absent table is nil.
+// Mutation: nil for an empty table (the inspector says unevaluated).
+func TestTopTierMarksTellEmptyFromUnevaluated(t *testing.T) {
+	if topSessionTierMarks(nil) != nil {
+		t.Fatal("an absent table gave marks")
+	}
+	marks := topSessionTierMarks(&[]runner.ConfineSessionTier{})
+	if marks == nil {
+		t.Fatal("a loaded empty table reads as unevaluated")
+	}
+	record := topTestRecord("CONFINE-alpha-101-aa@field", "alpha", gib, gib)
+	if text := topInspectorText(record, topReserve{}, marks, 0, false); !strings.Contains(text, runner.SessionTierMedium.String()) || strings.Contains(text, "tier: unevaluated") {
+		t.Fatalf("inspector %q", text)
+	}
+}
+
+// verifies: AIRA-434 — the CLI's usage, help and refusal name all five tiers in
+// order. Mutation: a hand-written list left behind.
+func TestSessionTierHelpNamesEveryTier(t *testing.T) {
+	want := strings.Join(runner.SessionTierNames(), "|")
+	response, ok := verbHelpResponse("confine-session-tier")
+	if !ok || !strings.Contains(string(tierJSON(t, response)), want) {
+		t.Fatalf("help ok=%v does not carry %s", ok, want)
+	}
+	if exit, stdout, stderr := runCLI(t, "confine-session-tier", "field"); exit != 2 || !strings.Contains(stdout+stderr, want) {
+		t.Fatalf("exit %d %q %q does not name %s", exit, stdout, stderr, want)
+	}
+	artifacts, err := core.GenerateSkillArtifacts(core.New(nil).DispatchDescriptors())
+	if err != nil || !strings.Contains(string(artifacts.Guide), "`"+strings.Join(runner.SessionTierNames(), "`, `")+"`") {
+		t.Fatalf("guide does not list the tiers in order (err %v)", err)
+	}
+}
+
+// verifies: AIRA-434 — a tier name is written once, in internal/runner. Scans
+// the non-test sources of every package that handles tiers for a quoted default
+// or outer name, and for a hand-joined list. ("high" alone is not scanned: it is
+// also a `--priority` value.) Mutation: any literal tier name at a use site.
+func TestSessionTierNamesAreWrittenOnce(t *testing.T) {
+	var needles []string
+	for _, name := range runner.SessionTierNames() {
+		if name != runner.SessionTierHigh.String() {
+			needles = append(needles, `"`+name+`"`, "'"+name+"'")
+		}
+	}
+	needles = append(needles, "high|medium", "high, medium", "high or low", "`high` or `low`")
+	scanned := 0
+	for _, dir := range []string{"../../internal/runner", "../../internal/daemon", "../../internal/core", "../../internal/store", "."} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if strings.HasSuffix(file, "_test.go") || filepath.Base(file) == "session_tier.go" {
+				continue
+			}
+			source, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scanned++
+			for _, needle := range needles {
+				if strings.Contains(string(source), needle) {
+					t.Errorf("%s writes a tier name by hand: %s", file, needle)
+				}
+			}
+		}
+	}
+	if scanned < 50 {
+		t.Fatalf("scanned %d files; the paths are wrong", scanned)
 	}
 }

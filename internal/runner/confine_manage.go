@@ -236,6 +236,12 @@ type ConfineRecord struct {
 	// no decision. The kernel appends " (deleted)" to a removed directory and
 	// that is kept: it is true.
 	Cwd *string `json:"cwd"`
+	// Repo and RepoName are RepoIdentityAndName of Cwd (AIRA-434), filled in by the
+	// daemon from a cache: Repo nil (named "repo" in UnevaluatedFields) is not
+	// resolved yet or not resolvable; RepoIdentityNone is established, no
+	// repository, and has no name.
+	Repo     *string `json:"repo"`
+	RepoName *string `json:"repo_name"`
 	// Pane is the label of the tmux window the job's supervisor was launched from
 	// (AIRA-277), read live like Cwd: the TMUX / TMUX_PANE variables from
 	// /proc/<SupervisorPID>/environ, resolved against that tmux server.
@@ -345,10 +351,17 @@ type ConfineRecord struct {
 	// evaluate the job (it arrived since, or the pass could not read the slice)
 	// or the daemon predates the field: unevaluated, never "not blocked".
 	// Diagnosis only, lane on or off.
-	BlockedBy         []string `json:"blocked_by,omitempty"`
-	Service           bool     `json:"service,omitempty"`
-	AutoResized       bool     `json:"auto_resized,omitempty"`
-	UnevaluatedFields []string `json:"unevaluated_fields,omitempty"`
+	BlockedBy   []string `json:"blocked_by,omitempty"`
+	Service     bool     `json:"service,omitempty"`
+	AutoResized bool     `json:"auto_resized,omitempty"`
+	// RunEstimate (AIRA-434) is how long past runs of this command took. When it
+	// is null RunEstimateUnknown says why (RunEstimate* reasons); both are empty
+	// for a job the daemon holds no admission record of. RunStartedMS is when a
+	// live job was admitted, absent when the daemon did not see it.
+	RunEstimate        *RunEstimate `json:"run_estimate"`
+	RunEstimateUnknown string       `json:"run_estimate_unknown,omitempty"`
+	RunStartedMS       *int64       `json:"run_started_ms,omitempty"`
+	UnevaluatedFields  []string     `json:"unevaluated_fields,omitempty"`
 }
 
 // The `aira confine --priority` vocabulary (AIRA-340), spelled once: the CLI
@@ -647,8 +660,12 @@ type ConfineListResult struct {
 	// ConfineSliceReserve.Queued remains the true total waiting, so Queued shorter
 	// than that is a truncation (or a scope-less per-test reservation, which has no
 	// row) and a renderer must say so rather than present the list as complete.
-	Queued       []ConfineRecord      `json:"queued,omitempty"`
-	SliceReserve *ConfineSliceReserve `json:"slice_reserve,omitempty"`
+	Queued []ConfineRecord `json:"queued,omitempty"`
+	// QueuedByOwner counts every queued job, those beyond Queued's row limit
+	// included, by session and repository (AIRA-434). A suite's workers are not jobs
+	// and are not counted.
+	QueuedByOwner []ConfineOwnerQueue  `json:"queued_by_owner,omitempty"`
+	SliceReserve  *ConfineSliceReserve `json:"slice_reserve,omitempty"`
 	// SessionTiers is the daemon's table of session priority marks (AIRA-381),
 	// sorted by owner, from the daemon's own table, never the queue: a mark with
 	// no waiting or running job is listed. ABSENT (nil) means unevaluated: an old
@@ -657,22 +674,26 @@ type ConfineListResult struct {
 	SessionTiers *[]ConfineSessionTier `json:"session_tiers,omitempty"`
 }
 
+// ConfineOwnerQueue is how many of one session's jobs from one repository are
+// queued. Repo is the identity received at admission; "" when the launcher sent
+// none.
+type ConfineOwnerQueue struct {
+	Owner  string `json:"owner"`
+	Repo   string `json:"repo,omitempty"`
+	Queued int    `json:"queued"`
+}
+
 // ConfineSessionTier is one session priority mark (AIRA-381): the FULL owner
-// string a job's scope id carries, and "high" or "low" (medium is no mark).
+// string a job's scope id carries, and a tier name other than the default (medium
+// is no mark; session_tier.go).
 type ConfineSessionTier struct {
 	Owner string `json:"owner"`
 	Tier  string `json:"tier"`
 }
 
-// Session priority tiers (AIRA-381). Medium is the default and is never stored.
-const (
-	ConfineSessionTierHigh   = "high"
-	ConfineSessionTierMedium = "medium"
-	ConfineSessionTierLow    = "low"
-	// ConfineSessionTierCap bounds the stored marks: a set that would add a 65th
-	// mark is refused E_CONFINE_SESSION_TIERS_FULL (re-set and remove pass).
-	ConfineSessionTierCap = 64
-)
+// ConfineSessionTierCap bounds the stored marks: a set that would add a 65th
+// mark is refused E_CONFINE_SESSION_TIERS_FULL (re-set and remove pass).
+const ConfineSessionTierCap = 64
 
 // ConfineSessionTierResult is the reply to `aira confine-session-tier`: the
 // session (owner string) set, its new tier and the tier it had before.
@@ -687,7 +708,7 @@ type ConfineSessionTierResult struct {
 // The session is an owner string as a scope id carries it (an attested name, a
 // cc-<id>, a worktree id or an inferred "@cwd-<dir>"), matched exactly; empty
 // and "unknown" are refused, since neither names a session. The tier is one of
-// high, medium, low.
+// SessionTierNames.
 func ValidateConfineSessionTierArgs(session, tier string) error {
 	if session == "" || session == ConfineUnknownOwner {
 		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: session %q names no session; give the owner string a job's scope id carries (see `aira confine --list`)", session)
@@ -695,11 +716,10 @@ func ValidateConfineSessionTierArgs(session, tier string) error {
 	if err := ValidateConfineOwner(session); err != nil {
 		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: session: %w", err)
 	}
-	switch tier {
-	case ConfineSessionTierHigh, ConfineSessionTierMedium, ConfineSessionTierLow:
-		return nil
+	if _, ok := ParseSessionTier(tier); !ok {
+		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: tier %q must be one of %s", tier, strings.Join(SessionTierNames(), ", "))
 	}
-	return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: tier %q must be high, medium or low", tier)
+	return nil
 }
 
 type ConfineSliceReserve struct {

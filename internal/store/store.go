@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
+	"aira/internal/runner"
 
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
@@ -904,7 +906,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 
 const (
 	stateSchemaVersion   = 4
-	confineSchemaVersion = 3
+	confineSchemaVersion = 5
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -1300,6 +1302,16 @@ func initConfineDB(ctx context.Context, db *sql.DB) error {
 		if version == confineSchemaVersion {
 			return nil
 		}
+		if version < 4 {
+			if err := rebuildConfineSessionTiers(ctx, conn); err != nil {
+				return fmt.Errorf("rebuild confine_session_tiers for schema version 4: %w", err)
+			}
+		}
+		if version < 5 {
+			if err := addConfineRunNames(ctx, conn); err != nil {
+				return fmt.Errorf("add the confine_runs name columns for schema version 5: %w", err)
+			}
+		}
 		for _, statement := range confineSchemaDDL() {
 			if _, err := conn.ExecContext(ctx, statement); err != nil {
 				return err
@@ -1308,6 +1320,55 @@ func initConfineDB(ctx context.Context, db *sql.DB) error {
 		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, confineSchemaVersion))
 		return err
 	})
+}
+
+// rebuildConfineSessionTiers gives an existing tier table the CHECK of the
+// current tier list (AIRA-434: SQLite cannot alter a CHECK), every row copied as
+// stored: a mark keeps its name and so its meaning. It runs again after an older
+// binary has set the version back, and does nothing on a new database, whose
+// table the create list makes. A row the CHECK refuses fails the whole step and
+// leaves the database as it was.
+func rebuildConfineSessionTiers(ctx context.Context, conn *sql.Conn) error {
+	exists, err := sqliteTableExists(ctx, conn, "confine_session_tiers")
+	if err != nil || !exists {
+		return err
+	}
+	for _, statement := range []string{
+		`ALTER TABLE confine_session_tiers RENAME TO confine_session_tiers_old`,
+		confineSessionTiersDDL(),
+		`INSERT INTO confine_session_tiers(owner, tier) SELECT owner, tier FROM confine_session_tiers_old`,
+		`DROP TABLE confine_session_tiers_old`,
+	} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addConfineRunNames gives an existing confine_runs the two display-name columns
+// (AIRA-434). It adds only what is absent, so it can run again after an older
+// binary has set the version back.
+func addConfineRunNames(ctx context.Context, conn *sql.Conn) error {
+	columns, err := sqliteTableColumns(ctx, conn, "confine_runs")
+	if err != nil || len(columns) == 0 {
+		return err
+	}
+	for _, name := range []string{"repo_name", "session_name"} {
+		if slices.Contains(columns, name) {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE confine_runs ADD COLUMN `+name+` TEXT`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func confineSessionTiersDDL() string {
+	return `CREATE TABLE IF NOT EXISTS confine_session_tiers (
+            owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('` + strings.Join(runner.MarkedSessionTierNames(), "','") + `'))
+        )`
 }
 
 func stateSchemaDDL() []string {
@@ -1589,7 +1650,9 @@ func confineSchemaDDL() []string {
             cgroup_peak_bytes INTEGER,
             cpu_user_us INTEGER,
             cpu_sys_us INTEGER,
-            rusage_maxrss_bytes INTEGER
+            rusage_maxrss_bytes INTEGER,
+            repo_name TEXT,
+            session_name TEXT
         )`,
 		`CREATE INDEX IF NOT EXISTS idx_confine_runs_ended
             ON confine_runs(ended_at_ms DESC, scope_id DESC)`,
@@ -1597,9 +1660,11 @@ func confineSchemaDDL() []string {
             ON confine_runs(repo, command_key, ended_at_ms DESC)`,
 		`CREATE INDEX IF NOT EXISTS confine_runs_owner_ended
             ON confine_runs(owner, ended_at_ms DESC)`,
-		`CREATE TABLE IF NOT EXISTS confine_session_tiers (
-            owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('high','low'))
-        )`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_session_name
+            ON confine_runs(owner, ended_at_ms DESC) WHERE session_name IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_repo_name
+            ON confine_runs(repo, ended_at_ms DESC) WHERE repo_name IS NOT NULL`,
+		confineSessionTiersDDL(),
 		// AIRA-413. A NULL measurement is unevaluated, never zero.
 		`CREATE TABLE IF NOT EXISTS confine_admit_observations (
             id INTEGER PRIMARY KEY,

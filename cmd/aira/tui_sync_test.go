@@ -142,6 +142,21 @@ func (k *keyTracker) barrier(tb testing.TB) {
 	}
 }
 
+// mouse injects one mouse report (the buttons are those held after it, 0 for a
+// release) and returns once it was handled.
+func (k *keyTracker) mouse(tb testing.TB, x, y int, buttons tcell.ButtonMask) {
+	tb.Helper()
+	k.screen.InjectMouse(x, y, buttons, tcell.ModNone)
+	k.barrier(tb)
+}
+
+// click is a press and a release in one place.
+func (k *keyTracker) click(tb testing.TB, x, y int) {
+	tb.Helper()
+	k.mouse(tb, x, y, tcell.ButtonPrimary)
+	k.mouse(tb, x, y, tcell.ButtonNone)
+}
+
 // typeText injects the runes raw. The next press or barrier covers them.
 func (k *keyTracker) typeText(text string) {
 	for _, ch := range text {

@@ -385,6 +385,28 @@ func TestRepoIdentityOnRealRepositories(t *testing.T) {
 			t.Fatalf("submodule=%s, want the hash of its git directory %s", modID, want)
 		}
 	})
+	// verifies: AIRA-434 — the name beside the identity: the checkout's directory,
+	// for a linked worktree the main checkout's; a bare repository's or submodule's
+	// own git directory; nothing outside a repository.
+	t.Run("the display name", func(t *testing.T) {
+		linked := filepath.Join(base, "some-branch-checkout")
+		repoIdentityGit(t, main, "worktree", "add", "-q", "--detach", linked)
+		bare := filepath.Join(base, "mirror.git")
+		repoIdentityGit(t, base, "init", "-q", "--bare", bare)
+		outside := filepath.Join(base, "no-repo")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for dir, want := range map[string]string{
+			filepath.Join(main, "sub"): filepath.Base(main), linked: filepath.Base(main),
+			filepath.Join(main, "mod", "sub"): "mod", bare: "mirror.git", outside: "",
+		} {
+			id, name, ok := RepoIdentityAndName(dir)
+			if alone, _ := RepoIdentity(dir); !ok || name != want || id != alone || (id == RepoIdentityNone) != (dir == outside) {
+				t.Errorf("%s: (%q, %q, %v), want name %q", dir, id, name, ok, want)
+			}
+		}
+	})
 	t.Run("outside any repository is the established none", func(t *testing.T) {
 		outside := filepath.Join(base, "plain", "deeper")
 		if err := os.MkdirAll(outside, 0o755); err != nil {
