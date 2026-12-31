@@ -173,6 +173,13 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	hookCtx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 
+	if opts.due {
+		if err := fetchDueWakes(hookCtx, stdin, stdout, deps); err != nil {
+			debugLog("due wakes: %v", err)
+		}
+		return 0
+	}
+
 	// Read optional stdin JSON (bounded in size, and by hookCtx when not a tty).
 	var payload hookCheckStdin
 	var hasStdinPayload bool
@@ -309,6 +316,34 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	return 0
 }
 
+// fetchDueWakes passes an OpenCode plugin's tick to the daemon and prints the
+// notices to give. Without an answer it prints nothing.
+//
+// covers: AIRA-435
+func fetchDueWakes(ctx context.Context, stdin io.Reader, stdout io.Writer, deps hookCheckDeps) error {
+	raw, err := readBoundedWithContext(ctx, stdin, hookCheckMaxStdinBytes)
+	if err != nil {
+		return err
+	}
+	var args map[string]any
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return err
+	}
+	socket, err := deps.socketPath()
+	if err != nil {
+		return err
+	}
+	frame, err := deps.exchange(ctx, socket, daemon.RequestFrame{Proto: daemon.ProtocolVersion, Request: core.Request{Verb: core.VerbMsgWakeDue, Args: args}})
+	if err != nil {
+		return err
+	}
+	if !frame.OK {
+		return errors.New(frame.Error)
+	}
+	_, err = stdout.Write(append(frame.Data, '\n'))
+	return err
+}
+
 // claudeWakeExit makes Claude Code start a turn with the hook's stderr, when the
 // hook is one that runs beside the session (asyncRewake).
 const claudeWakeExit = 2
@@ -437,12 +472,14 @@ type hookCheckOpts struct {
 	debugStderr bool
 	wait        bool // Claude Code: block until the session is woken
 	end         bool // Claude Code: the session is over
+	due         bool // OpenCode: print the notices due for the plugin's sessions
 }
 
 func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 	opts := hookCheckOpts{
 		harness: "plain",
 	}
+	mode := ""
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		name, inline, hasInline := strings.Cut(arg, "=")
@@ -491,11 +528,11 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 				return opts, fmt.Errorf("invalid --timeout %q", v)
 			}
 			opts.timeout = d
-		case "--wait", "--end":
-			if hasInline {
-				return opts, fmt.Errorf("option %s takes no value", name)
+		case "--wait", "--end", "--due":
+			if hasInline || mode != "" {
+				return opts, fmt.Errorf("option %s takes no value and stands without another mode", name)
 			}
-			opts.wait, opts.end = opts.wait || name == "--wait", opts.end || name == "--end"
+			mode = name
 		case "--debug-stderr":
 			if hasInline {
 				b, bErr := strconv.ParseBool(strings.TrimSpace(inline))
@@ -510,13 +547,13 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 			return opts, fmt.Errorf("unknown hook-check option %q", arg)
 		}
 	}
-	if (opts.wait || opts.end) && (opts.harness != "claude" || opts.wait == opts.end) {
-		return opts, errors.New("--wait and --end exclude each other and need --harness claude")
+	opts.wait, opts.end, opts.due = mode == "--wait", mode == "--end", mode == "--due"
+	if need := map[string]string{"--wait": "claude", "--end": "claude", "--due": "opencode"}[mode]; mode != "" && opts.harness != need {
+		return opts, fmt.Errorf("option %s needs --harness %s", mode, need)
 	}
 	if opts.timeout == 0 {
-		// Nothing waits for these two.
-		if opts.timeout = hookCheckDefaultTimeout; opts.wait || opts.end {
-			opts.timeout = 5 * time.Second
+		if opts.timeout = hookCheckDefaultTimeout; mode != "" {
+			opts.timeout = 5 * time.Second // no turn waits for these
 		}
 	}
 	return opts, nil

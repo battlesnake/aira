@@ -833,7 +833,14 @@ func TestOpenCodePluginRuntimeBehaviorWithNode(t *testing.T) {
 	checksLog := filepath.Join(tmp, "checks.log")
 	fakeAira := filepath.Join(tmp, "fake-aira.sh")
 	script := `#!/bin/sh
-printf '%s %s %s\n' "$*" "$OPENCODE_SESSION_ID" "$(cat)" >> ` + checksLog + `
+input=$(cat)
+printf '%s %s %s\n' "$*" "$OPENCODE_SESSION_ID" "$input" >> ` + checksLog + `
+case "$*" in *--due)
+	n=$(grep -c -e --due ` + checksLog + `)
+	[ "$n" = 2 ] && exit 0 # the daemon does not answer
+	[ "$n" = 1 ] && echo '{"notices":[{"session_id":"ses_quiet","text":"wake"},{"session_id":"ses_gone","text":"wake"}]}' || echo '{"notices":[]}'
+	exit ;;
+esac
 case "$OPENCODE_SESSION_ID" in
 ses_quiet) ;;
 ses_broken) echo 'not json'; exit 3 ;;
@@ -860,12 +867,13 @@ const sessions = {
   [session.id]: session,
   ses_quiet: { ...session, id: "ses_quiet" },
   ses_broken: { ...session, id: "ses_broken" },
+  ses_running: { ...session, id: "ses_running" },
   ses_child: { ...session, id: "ses_child", parentID: session.id },
   ses_elsewhere: { ...session, id: "ses_elsewhere", location: { directory: "/workspace/other" } },
 };
 const ended = (id) => ({ ...event, data: { sessionID: id } });
 const sent = [
-  { ...event, type: "session.execution.started" },
+  { ...event, type: "session.execution.started", data: { sessionID: "ses_running" } },
   ended("ses_unknown"), // session.get rejects
   ended("ses_child"),
   ended("ses_elsewhere"),
@@ -875,6 +883,12 @@ const sent = [
 ];
 
 const synthetic = [];
+const timers = [];
+globalThis.setInterval = (run, ms) => {
+  timers.push({ run, ms, cleared: false });
+  return timers.length - 1;
+};
+globalThis.clearInterval = (id) => (timers[id].cleared = true);
 let signal;
 const checks = () => {
   try {
@@ -898,6 +912,7 @@ const cleanup = plugin.setup({
       return sessions[sessionID];
     },
     async synthetic(input) {
+      if (input.sessionID === "ses_gone") throw new Error("no such session");
       synthetic.push(input);
     },
   },
@@ -905,8 +920,17 @@ const cleanup = plugin.setup({
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 while (synthetic.length < 1 || checks().length < 3) await sleep(10);
 await sleep(200); // anything that should not have been sent
+for (let ticks = 1; ticks <= 4; ticks++) {
+  timers[0].run();
+  while (checks().filter((c) => c.includes("--due")).length < ticks) await sleep(10);
+  await sleep(100);
+}
+const due = checks().filter((c) => c.includes("--due"));
 cleanup();
-console.log(JSON.stringify({ id: plugin.id, synthetic, checks: checks().sort(), aborted: signal.aborted }));
+console.log(JSON.stringify({
+  id: plugin.id, synthetic, checks: checks().filter((c) => !c.includes("--due")).sort(), aborted: signal.aborted,
+  timers: timers.map(({ ms, cleared }) => ({ ms, cleared })), due: due.map((c) => JSON.parse(c.slice(c.indexOf("{")))),
+}));
 `
 	if err := os.WriteFile(filepath.Join(tmp, "run.mjs"), []byte(harness), 0o644); err != nil {
 		t.Fatal(err)
@@ -921,9 +945,16 @@ console.log(JSON.stringify({ id: plugin.id, synthetic, checks: checks().sort(), 
 	check := func(session string) string {
 		return `msg hook-check --harness opencode ` + session + ` {\"sessionID\":\"` + session + `\",\"cwd\":\"/workspace/project\"}`
 	}
+	// A tick names this directory's top-level sessions that ran a turn, and reports
+	// each notice of the tick before until a tick is answered.
+	tick := func(outcomes string) string {
+		return `{"sessions":["ses_running","ses_quiet","ses_broken","` + id + `"],"outcomes":[` + outcomes + `]}`
+	}
+	reported := `{"session_id":"ses_quiet"},{"session_id":"ses_gone","error":"Error: no such session"}`
 	want := `{"id":"aira-board",` +
-		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"}],` +
-		`"checks":["` + check("ses_broken") + `","` + check(id) + `","` + check("ses_quiet") + `"],"aborted":true}`
+		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"},{"sessionID":"ses_quiet","text":"wake","description":"AIRA board"}],` +
+		`"checks":["` + check("ses_broken") + `","` + check(id) + `","` + check("ses_quiet") + `"],"aborted":true,` +
+		`"timers":[{"ms":30000,"cleared":true}],"due":[` + strings.Join([]string{tick(""), tick(reported), tick(reported), tick("")}, ",") + `]}`
 	if got := strings.TrimSpace(string(out)); got != want {
 		t.Fatalf("plugin run:\n got %s\nwant %s", got, want)
 	}

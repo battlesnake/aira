@@ -135,7 +135,7 @@ Documentation: <https://learn.chatgpt.com/docs/developer-commands>.
 | A plugin reload runs cleanup and then setup again | tested |
 | After a server restart no plugin instance exists until the directory is used | tested |
 | An instance may call `synthetic` for a session of another directory | **not tested** |
-| Behaviour with a permission prompt open, during compaction, or after a failed turn | **not tested** |
+| Behaviour with a permission prompt open, during compaction, or after a failed turn | tested, section F.6 |
 
 Documentation: <https://opencode.ai/v2/docs/build/plugins/server/> (the page calls the plugin API beta).
 
@@ -348,7 +348,7 @@ permission settings; in the second, `sleep 25` did ask. Under settings that ask 
 | Esc, `/compact` | waiters stay |
 | `/clear` | `SessionEnd` (reason `clear`) with the old id, then `SessionStart` with the new one; the old waiter stays, so `--end` is needed. With it, one waiter is left and a post to the old name answers `no wake channel` |
 | `/resume` | `SessionEnd` (reason `resume`) with the old id |
-| `/exit`, terminal closed | the waiter gets `TERM` |
+| `/exit`, terminal closed | the waiter ends (`TERM` seen at `/exit`) |
 | Claude Code killed with `KILL` | the waiter stays. It now looks once a minute whether its session is there, and ends |
 | The turn that a waiter starts | its `Stop` has `stop_hook_active: true`, so the `--wait` entry ignores that field |
 | Memory of 30 waiters | 80 MB together (proportional set size), 88 MB in their cgroup, daemon not counted |
@@ -358,3 +358,21 @@ permission settings; in the second, `sleep 25` did ask. Under settings that ask 
 
 A daemon restart does not end a waiter. An update that changes the daemon's protocol version does: the session then has
 no waiter until its next turn ends.
+
+### F.6 OpenCode 2.6.7: passes, built
+
+Measured in the builder's own server with a mock model that only answers "ok", so that a session polls after the notice
+is not shown here.
+
+| Measured | Result |
+|---|---|
+| Can an instance tell its own sessions? | yes: an event names the session, `ctx.session.get` its directory and parent |
+| `synthetic` after a failed turn | starts a turn |
+| `synthetic` with a permission prompt open | queued; the prompt stays, the notice follows the tool result after the answer |
+| `synthetic` during compaction | queued; a turn starts when compaction has ended |
+| Whole loop, idle session | `pending`; a turn started within 18 s; `handed` one tick later |
+| Whole loop, busy in a tool call | the notice followed the tool result in the same turn |
+| Two directories | each session got only its own notice |
+| `opencode run --standalone` with the plugin | exits as before (6 s) |
+
+The ticks use standard input, not `--session` arguments, because they also carry the outcomes.

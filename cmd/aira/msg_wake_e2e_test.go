@@ -183,3 +183,22 @@ func TestBoardE2E_ClaudeIsWokenByItsWaiter(t *testing.T) {
 	t.Setenv("AIRA_AGENT", "backend")
 	waiterEnds(t, "an assigned name", claudeWaiter(t, payload("Stop"), session), silent)
 }
+
+// verifies: AIRA-435
+func TestBoardE2E_OpenCodePluginFetchesItsWakes(t *testing.T) {
+	setupRealBoardDaemon(t)
+	const id = "ses_d41356f42ffelt6sSEuXwRpVsN"
+	postTo(t, "agent-a", "oc-"+id, "for you")
+	want := fmt.Sprintf(`{"notices":[{"session_id":%q,"text":%q}]}`, id, domain.BoardNotice("oc-"+id, domain.UnreadCounts{Direct: 1})) + "\n"
+	if out, errOut, exit := runHook(t, "opencode", fmt.Sprintf(`{"sessions":[%q],"outcomes":[]}`, id), "--due"); out != want || errOut != "" || exit != 0 {
+		t.Errorf("due: exit %d stderr %q\n got %s\nwant %s", exit, errOut, out, want)
+	}
+	if out, _, exit := runHook(t, "opencode", "no json", "--due"); out != "" || exit != 0 {
+		t.Errorf("unreadable tick: exit %d %q", exit, out)
+	}
+	for _, argv := range [][]string{{"--harness", "agy", "--wait"}, {"--harness", "claude", "--due"}, {"--harness", "claude", "--wait", "--end"}, {"--harness", "claude", "--end=1"}} {
+		if _, err := parseHookCheckArgs(argv); err == nil {
+			t.Errorf("%q is accepted", argv)
+		}
+	}
+}

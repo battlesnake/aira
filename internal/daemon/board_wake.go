@@ -225,6 +225,8 @@ func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) 
 		switch {
 		case s.boardWaiterConnected(agent):
 			return domain.WakeRoute{Via: domain.WakeViaWaiter}
+		case s.pluginListed(agent):
+			return domain.WakeRoute{Via: domain.WakeViaOpenCode, Fetched: true}
 		case harness == "codex" && !codexKnown:
 			return domain.WakeRoute{Reason: "no codex program is recorded (aira install --board-hooks=codex records it)"}
 		case harness == "codex":

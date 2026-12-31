@@ -67,6 +67,8 @@ func (s *Server) serveBoard(ctx context.Context, verb string, args map[string]an
 	switch {
 	case verb == core.VerbMsgHookCheck:
 		return s.boardHookCheck(ctx, args)
+	case verb == core.VerbMsgWakeDue:
+		return s.boardWakeDue(ctx, args)
 	case verb == core.VerbMsgWait && !scopedWait(args):
 		return s.boardWait(ctx, args)
 	}

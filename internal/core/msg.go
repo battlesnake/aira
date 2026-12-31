@@ -27,6 +27,8 @@ const (
 	VerbMsgAgents        = "msg-agents"
 	// VerbMsgHookCheck asks what a session is to be told at a turn start or end.
 	VerbMsgHookCheck = "msg-hook-check"
+	// VerbMsgWakeDue asks which of an OpenCode plugin's sessions to wake now.
+	VerbMsgWakeDue = "msg-wake-due"
 	// VerbMsgWakeSwitch turns all wakes off or on.
 	VerbMsgWakeSwitch = "msg-wake-switch"
 )
@@ -48,6 +50,7 @@ var msgDaemonVerbs = map[string]bool{
 	VerbMsgTicketSummary: true,
 	VerbMsgAgents:        true,
 	VerbMsgHookCheck:     true,
+	VerbMsgWakeDue:       true,
 	VerbMsgWakeSwitch:    true,
 }
 

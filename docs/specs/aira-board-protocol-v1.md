@@ -277,6 +277,7 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 - `msg-poll` -> `PollInput` -> `PollResult`
 - `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`; `eof: true` on daemon shutdown; `U_MSG_WAIT_TIMEOUT` on timeout). With a scope (`since`, `receipts_for`, filters) -> `PollResult`; without one -> `notice` when the agent is woken, or `closed: true` when it must end silently (see "The wake")
 - `msg-hook-check` -> `HookCheckInput` -> `notice`, empty when the session has been told everything
+- `msg-wake-due` -> `PluginTickInput` (the sessions of one OpenCode plugin instance, and what became of the notices it was handed) -> `PluginTickResult` (the notices to give now)
 - `msg-wake-switch` -> `off` -> the stored switch
 - `msg-subscribe` -> `SubscribeInput` -> `SubscriptionRecord`
 - `msg-unsubscribe` -> `{agent}` -> `SubscriptionRecord`
@@ -399,11 +400,11 @@ One row per agent in `board_cursors` holds what it has read (`read_seq`), what i
 | `wakes_unread >= 3` | `not-woken: 3 wakes unanswered, last <time>` |
 | woken less than 10 minutes ago | `waiting: woken <time>, next attempt <time>` |
 | told of all of it less than 10 minutes ago | `waiting: told <time>, next attempt <time>` |
-| otherwise | one attempt: `handed`, `pending`, `unknown` or `not-woken: <error>` |
+| otherwise | one attempt: `handed`, `pending`, `unknown` or `not-woken: <error>`. For the OpenCode plugin a post answers `pending` and the attempt is made when the plugin comes for it |
 
 - **Asked** when a direct message, `nack` or `done` is stored (before the poster is answered), when a waiter connects, and every 60 s for each agent the daemon can reach. Nothing is decided once, so a lost wake is made again 10 minutes later.
 - **An attempt is recorded, with its notice, before it is made.** One that may have told nobody takes the notice back (`notified_*` returns to what it was); `woken_at` and `wakes_unread` stay. A read sets `wakes_unread` to 0.
-- **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin. The last two go to the harness session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`).
+- **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin, for a session that an instance named in the last 90 s. Codex gets the session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`); the plugin names its sessions by id, and the name is derived from that.
 - **The watcher request (`agy`):** a `msg-hook-check` with `watcher` set is answered `watcher: true` while no waiter is connected and wakes are on. At a turn end each such answer adds one to `watcher_asks`, up to 3; a connecting waiter sets it to 0.
 - **A notice** is `domain.BoardNotice` by every route: counts of what the next poll returns, the reader's own name, the read command.
 

@@ -593,3 +593,84 @@ func TestBoardHookCheckAsksForAWatcher(t *testing.T) {
 	asked("wakes are off, turn start", agent, domain.WatcherAskTurnStart, false)
 	asked("wakes are off, turn end", agent, domain.WatcherAskTurnEnd, false)
 }
+
+// pluginTick is one tick of an OpenCode plugin instance: it returns the sessions that
+// got a notice.
+func (r *wakeRig) pluginTick(read bool, sessions []string, outcomes ...map[string]any) string {
+	r.t.Helper()
+	resp := boardCall(r.t, r.Server, core.VerbMsgWakeDue, map[string]any{"sessions": sessions, "outcomes": outcomes}, read)
+	if !read {
+		return ""
+	}
+	var res domain.PluginTickResult
+	if err := decodeBoardArgs(resp.Data.(map[string]any), &res); !resp.OK || err != nil {
+		r.t.Fatalf("tick: %+v, %v", resp, err)
+	}
+	var ids []string
+	for _, n := range res.Notices {
+		if name := "oc-" + n.SessionID; !strings.HasSuffix(n.Text, "aira msg poll --as "+name) {
+			r.t.Errorf("notice for %s: %q", name, n.Text)
+		}
+		ids = append(ids, n.SessionID)
+	}
+	return strings.Join(ids, " ")
+}
+
+// verifies: AIRA-435
+//
+// The OpenCode plugin comes for its notices. Each instance gets those of the
+// sessions it names; only its report says whether the session has it.
+func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
+	r := newWakeRig(t)
+	r.admitNow = func() time.Time { return time.Unix(0, r.now.Load()) }
+	const a, b = "ses_d41356f42ffelt6sSEuXwRpVsN", "ses_d41356f42ffelt6sSEuXwRpVsO"
+	here, there := []string{a}, []string{b}
+	want := func(why, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: notices for %q, want %q", why, got, want)
+		}
+	}
+	last := func(why string, result domain.WakeResult, reason string) {
+		t.Helper()
+		d, err := r.bs.DecideWake(context.Background(), "oc-"+a, false, func(string, string) domain.WakeRoute { return domain.WakeRoute{} })
+		if err != nil || d.Last == nil {
+			t.Fatalf("%s: %+v, %v", why, d, err)
+		}
+		r.wantWake(why, *d.Last, result, reason)
+	}
+
+	r.wantWake("no instance names it", r.post("peer", "oc-"+a), domain.WakeNotWoken, "no wake channel")
+	want("another directory's instance", r.pluginTick(true, there), "")
+	want("its own instance", r.pluginTick(true, here), a)
+	last("not reported yet", domain.WakePending, "")
+	want("the next tick", r.pluginTick(true, here, map[string]any{"session_id": a}), "")
+	last("reported", domain.WakeHanded, "")
+	if got := hookNotice(t, r.Server, "oc-"+a, true); got != "" {
+		t.Errorf("told again at the turn end: %q", got)
+	}
+
+	r.read("oc-"+a, 0)
+	r.advance(domain.BoardNoticeRepeat)
+	r.pluginTick(true, here)
+	r.wantWake("while the instance ticks", r.post("peer", "oc-"+a), domain.WakePending, "")
+	r.advance(pluginListedFor)
+	r.wantWake("the instance is gone", r.post("peer", "oc-"+a), domain.WakeNotWoken, "no wake channel")
+	r.pluginTick(false, here)
+	last("the instance died before it read the answer", domain.WakeNotWoken, "did not take it")
+	r.advance(domain.BoardNoticeRepeat)
+	want("again", r.pluginTick(true, here), a)
+	want("the session refused it", r.pluginTick(true, here, map[string]any{"session_id": a, "error": "Error: gone"}), "")
+	last("the session refused it", domain.WakeNotWoken, "opencode: Error: gone")
+	if got := hookNotice(t, r.Server, "oc-"+a, true); got == "" {
+		t.Error("a refused notice silences the turn notice")
+	}
+
+	r.read("oc-"+a, 0)
+	r.advance(domain.BoardNoticeRepeat)
+	r.post("peer", "oc-"+a)
+	if err := r.bs.SetWakeOff(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	want("wakes are off", r.pluginTick(true, here), "")
+}

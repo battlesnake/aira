@@ -165,11 +165,16 @@ func ShortConfineSessionOwner(owner string) (string, bool) {
 //
 // covers: AIRA-435
 func IsSessionName(harness, id, name string) bool {
+	derived, ok := SessionName(harness, id)
+	return ok && derived == name && (harness != "codex" || isCanonicalLowerUUID(id))
+}
+
+// SessionName returns the name that a harness session id gives.
+func SessionName(harness, id string) (string, bool) {
 	for _, h := range sessionHarnesses {
 		if h.Name == harness {
-			derived, ok := FormatSessionIdentity(h.Prefix, id)
-			return ok && derived == name && (harness != "codex" || isCanonicalLowerUUID(id))
+			return FormatSessionIdentity(h.Prefix, id)
 		}
 	}
-	return false
+	return "", false
 }

@@ -136,6 +136,32 @@ type WakeRoute struct {
 	Via    string
 	Reason string
 	Busy   string
+	// Fetched means that the route comes for its notice: no attempt is made now.
+	Fetched bool
+}
+
+// PluginTickInput is what an OpenCode plugin instance sends at each tick: the
+// sessions of its own directory, and what became of the notices it was handed.
+type PluginTickInput struct {
+	Sessions []string        `json:"sessions"`
+	Outcomes []PluginOutcome `json:"outcomes,omitempty"`
+}
+
+// PluginOutcome reports one handed notice. Error is empty when the session has it.
+type PluginOutcome struct {
+	SessionID string `json:"session_id"`
+	Error     string `json:"error,omitempty"`
+}
+
+// PluginTickResult holds the notices to give now.
+type PluginTickResult struct {
+	Notices []PluginNotice `json:"notices"`
+}
+
+// PluginNotice is one notice for one session.
+type PluginNotice struct {
+	SessionID string `json:"session_id"`
+	Text      string `json:"text"`
 }
 
 // WakeState is what the decision depends on, all of it stored.
@@ -174,6 +200,9 @@ func DecideWake(s WakeState, route WakeRoute, now time.Time) (wake Wake, attempt
 		return waiting("told", s.NotifiedAt), false
 	case route.Busy != "":
 		return Wake{Result: WakeWaiting, Reason: route.Busy}, false
+	}
+	if route.Fetched {
+		return Wake{Result: WakePending, Via: route.Via}, false
 	}
 	return Wake{Result: WakePending, Via: route.Via, At: wakeTime(now)}, true
 }

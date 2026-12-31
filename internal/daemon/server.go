@@ -122,9 +122,10 @@ type Server struct {
 	boardNotifier      boardNotifier
 	msgWaitSlots       chan struct{}
 	boardWaitersMu     sync.Mutex
-	boardWaiters       map[string]*boardWaiter // by agent
-	boardWakes         sync.WaitGroup          // decisions that no connection waits for
-	codexRunning       sync.Mutex              // held during a codex queue run: one at a time
+	boardWaiters       map[string]*boardWaiter   // by agent
+	pluginSessions     map[string]*pluginSession // by agent, under boardWaitersMu
+	boardWakes         sync.WaitGroup            // decisions that no connection waits for
+	codexRunning       sync.Mutex                // held during a codex queue run: one at a time
 	codexQueueLimit    time.Duration
 	admitSlots         chan struct{}
 	admitPollInterval  time.Duration
@@ -347,7 +348,7 @@ func NewServer(paths Paths) *Server {
 		projectUses: map[string]int{},
 		watchSlots:  make(chan struct{}, watchMaxConcurrent), watchPollInterval: defaultWatchPollInterval,
 		msgWaitSlots: make(chan struct{}, domain.MaxMsgWaitSlots),
-		boardWaiters: make(map[string]*boardWaiter), codexQueueLimit: codexQueueLimit,
+		boardWaiters: make(map[string]*boardWaiter), pluginSessions: make(map[string]*pluginSession), codexQueueLimit: codexQueueLimit,
 		admitSlots: make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
 		admitFreezeMaxHold:           defaultAdmitFreezeMaxHold,
 		restartFreeze:                defaultRestartFreeze,
