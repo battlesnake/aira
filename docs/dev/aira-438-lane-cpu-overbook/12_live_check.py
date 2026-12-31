@@ -2,6 +2,9 @@
 # Reads the daemon journal (or the file $AIRA_438_JOURNAL) and the run history; prints aggregates only.
 # confine_memory_samples.cpu_booked is T, every granted slot; ordinary slots are full when T - P >= C, so P, the
 # overbooked slots, is rebuilt here from the grant lines and each run's end. A daemon restart drops the mark, so it ends P.
+# A --delegate-ram suite parent only waits for its workers, which need ordinary slots. The run history does not mark
+# one; the peak history's signature does, matched on (start, wall time), or by the same command's other runs where that
+# row is pruned (20 kept per signature). Pool time of a run neither settles is printed as not established.
 import lib, os, re, subprocess, sys, time, bisect, collections
 from lib import G, c, pct, p80, Hist, h
 T1 = int(time.time()*1000); T0 = T1-int(float(sys.argv[1] if len(sys.argv) > 1 else 7)*86400000); lib.T1 = T1
@@ -42,6 +45,15 @@ for t, T, total, queued in c.execute("select at_ms,cpu_booked,cpu_total,queued f
 q = max(1, C['queued']); print('share of queued minutes:', {k: round(v/q, 3) for k, v in C.items() if k != 'queued'}, 'of', C['queued'])
 held = sum((b-a)*n for a, b, n, _ in I); old = sum(max(0, b-a-60000)*n for a, b, n, _ in I)
 print('pool time held by leases older than 60 s:', round(old/max(1, held), 3), ' mean pool', round(held/max(1, T1-grants[0][0]), 2), 'of', N)
+SP, EX = {}, collections.defaultdict(set)
+for s, w, suite in c.execute("select started_at_ms,wall_ms,substr(signature,1,13)='aitest-parent' from confine_peak_history where kind='confine' and started_at_ms>0"):
+    SP.setdefault((s, w), set()).add(suite)
+for r in rs: EX[r.ex] |= SP.get((r.st, r.wall), set())
+parent = collections.Counter()
+for a, b, n, r in I:
+    known = SP.get((r.st, r.wall)) or EX[r.ex]
+    parent[('ordinary jobs', 'suite parents')[min(known)] if len(known) == 1 else 'not established'] += (b-a)*n
+print('pool time held by:', {k: round(v/max(1, held), 3) for k, v in sorted(parent.items())})
 since = grants[0][0]; live = [r for r in rs if r.enq >= since]
 cpu = lambda L: sum(r.cpu for r in L if r.cpu is not None)
 print('CPU-seconds of overbooked runs / all runs:', round(cpu([i[3] for i in I])/max(1, cpu([r for r in rs if r.en >= since])), 4))

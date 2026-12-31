@@ -3,9 +3,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,8 +34,8 @@ func TestConfineWaitLineExplainsSlotsOverTheCeiling(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-438 — the grant's cpu_overbooked reaches the admission result, and the
-// trailer names it for such a job only.
+// verifies: AIRA-438 — the grant's cpu_overbooked goes from the wire through a whole
+// confine launch to the status it returns, and the trailer names it for such a job only.
 func TestConfineTrailerNamesAnOverbookedSlot(t *testing.T) {
 	for _, overbooked := range []bool{true, false} {
 		socket := filepath.Join(t.TempDir(), "d.sock")
@@ -57,16 +59,23 @@ func TestConfineTrailerNamesAnOverbookedSlot(t *testing.T) {
 			_, _ = conn.Read(drain[:])
 		}()
 		r := &Runner{memorySlice: "/sys/fs/cgroup/aira.slice", memoryReserve: 64 << 20, admitSocketPath: socket, clock: systemClock{}}
-		result, err := r.admit(context.Background(), Request{Argv: []string{"true"}})
-		if err != nil {
-			t.Fatal(err)
+		deps := confineUnitDeps(&confineFakeScope{})
+		deps.admit = func(ctx context.Context, _ string, request ConfineRequest, _ int64) (admissionResult, error) {
+			return r.admit(ctx, Request{Argv: request.Argv})
 		}
-		result.releaseAdmission()
+		deps.writeScopeMemoryCap = func(Scope, int64, int64, bool) error { return nil }
+		var diagnostics bytes.Buffer
+		result, err := confineWithDeps(context.Background(), ConfineRequest{
+			Slice: "finite.slice", Argv: []string{"/bin/true"}, SelfPath: os.Args[0], Stderr: &diagnostics,
+		}, deps)
 		_ = listener.Close()
-		if result.cpuOverbooked != overbooked {
-			t.Errorf("cpuOverbooked=%v, want %v", result.cpuOverbooked, overbooked)
+		if err != nil {
+			t.Fatalf("confine: %v (%s)", err, diagnostics.String())
 		}
-		line := formatConfineTrailerLine(ConfineStatus{Slice: "aira.slice", AdmissionState: result.state, CPUOverbooked: result.cpuOverbooked})
+		if result.Status.CPUOverbooked != overbooked {
+			t.Errorf("status cpu_overbooked=%v, want %v", result.Status.CPUOverbooked, overbooked)
+		}
+		line := formatConfineTrailerLine(result.Status)
 		if strings.Contains(line, " admission=immediate slot=overbooked scope=") != overbooked {
 			t.Errorf("overbooked=%v: trailer %q", overbooked, line)
 		}

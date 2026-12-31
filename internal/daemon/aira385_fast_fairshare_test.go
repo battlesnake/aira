@@ -197,21 +197,21 @@ func TestAIRA385DurationBoundedFastClassificationAndAitestParent(t *testing.T) {
 			sig:       "sig-slow-capped",
 			cpu:       2,
 			timeoutMS: 45_000,
-			stats:     runner.PeakRSSStats{TotalCount: 5, SampleCount: 5, P80WallMS: 180_000},
+			stats:     runner.PeakRSSStats{TotalCount: 5, SampleCount: 5, WallSampleCount: 5, P80WallMS: 180_000},
 			want:      fastProven,
 		},
 		{
 			name:  "short_p80_history_is_proven",
 			sig:   "aitest-parent:short-suite",
 			cpu:   1,
-			stats: runner.PeakRSSStats{TotalCount: 4, SampleCount: 4, P80WallMS: 12_000},
+			stats: runner.PeakRSSStats{TotalCount: 4, SampleCount: 4, WallSampleCount: 4, P80WallMS: 12_000},
 			want:  fastProven,
 		},
 		{
 			name:  "slow_p80_without_short_timeout_is_none",
 			sig:   "sig-slow",
 			cpu:   1,
-			stats: runner.PeakRSSStats{TotalCount: 4, SampleCount: 4, P80WallMS: 90_000},
+			stats: runner.PeakRSSStats{TotalCount: 4, SampleCount: 4, WallSampleCount: 4, P80WallMS: 90_000},
 			want:  fastNone,
 		},
 		{
@@ -227,7 +227,7 @@ func TestAIRA385DurationBoundedFastClassificationAndAitestParent(t *testing.T) {
 			sig:       "sig-wide-cpu",
 			cpu:       3,
 			timeoutMS: 10_000,
-			stats:     runner.PeakRSSStats{TotalCount: 4, SampleCount: 4, P80WallMS: 5_000},
+			stats:     runner.PeakRSSStats{TotalCount: 4, SampleCount: 4, WallSampleCount: 4, P80WallMS: 5_000},
 			want:      fastNone,
 		},
 	}

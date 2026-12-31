@@ -353,7 +353,7 @@ type admitWaiter struct {
 	// so no lane decision ever reads it there.
 	laneKind  bool
 	fastClass admitFastClass
-	// AIRA-438. shortMeasured is set once at enqueue: the job's own run history
+	// AIRA-438. shortMeasured is set once at enqueue: its command's run history
 	// says it is short (measuredShort). cpuOverbooked is set by the lane pass just
 	// before the grant and never cleared: this lease's cpu is not charged to the
 	// CPU slot ceiling. It is not in the re-declare frame, so a lease that survives
@@ -2775,7 +2775,9 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 				// Preserve grant-time history-derived bookings across ARDR re-anchor to
 				// a live daemon; discountable operator pins re-derive via pinChargeFor.
 				existing.charge = s.reAnchorBooking(existing, reserve)
-				existing.cpu = request.cpu
+				if !existing.cpuOverbooked { // no gate checks this SET, and the pool is bounded (AIRA-438)
+					existing.cpu = request.cpu
+				}
 				existing.vram = request.vram // AIRA-268
 				anchorLeaseLocked(existing, request.conn, request.clientPID, request.processStartTick)
 				queue.outstanding, queue.cpuOutstanding, queue.vramOutstanding, queue.outstandingJobs = rederiveLedgerLocked(queue)

@@ -1,6 +1,6 @@
 # Small-job lane: proven-short jobs may overbook CPU slots
 
-Status: BUILT, 2026-12-31, awaiting build review. Ticket: AIRA-438. Read against `origin/master` at `a36787e5`. The
+Status: BUILT, 2026-12-31; build review round 1 folded in, awaiting round 2. Ticket: AIRA-438. Read against `origin/master` at `a36787e5`. The
 plan review's points are folded in: E9, E12 and E15, sections 4.2 to 4.4, 6, 7, 9 and 10. Owner decision (2026-12-31, verbatim): "Ok, small jobs should be able to overbook CPU too."
 
 ## 1. Problem
@@ -64,8 +64,8 @@ therefore takes the 51% of small jobs whose history is short (E5). Counting ever
 ## 4. The rule
 
 **A queued small-job-lane job whose measured history says it is short may be granted when the CPU slot ceiling is the
-only thing refusing it, on a slot that is not charged to the ceiling, as long as the slots booked beyond the ceiling
-stay at most N (4 on this box). It keeps that overbooked slot until it ends. Every other admission decision sees the
+only thing refusing it, on a slot that is not charged to the ceiling, as long as that grant leaves at most N slots
+booked beyond the ceiling (4 on this box). It keeps that overbooked slot until it ends. Every other admission decision sees the
 ceiling exactly as today.**
 
 Terms, all in slots: C = the ceiling (`cpuCeiling()`), T = the sum of `cpu` over granted leases
@@ -74,7 +74,8 @@ Terms, all in slots: C = the ceiling (`cpuCeiling()`), T = the sum of `cpu` over
 - **Ordinary fit** (every waiter, suite workers and the lane's normal path included):
   `cpu == 0 || cpu <= C - (T - P)`. Overbooked leases are invisible to it, so a released ordinary slot is offered to
   the queue as today and a released overbooked slot frees nothing ordinary.
-- **Overbook fit** (tried only inside the lane pass, only for a waiter the lane would grant but for CPU):
+- **Overbook fit** (tried only inside the lane pass, only for a waiter the lane would grant but for CPU, and only at the
+  grant: a lease that comes back later is accepted on top, section 5):
   `cpu <= N - max(P, T - C)`. The first term bounds the pool. The second stops the pool stacking on any other excess:
   after a daemon restart the flag is lost and formerly overbooked leases count as ordinary, so T - C already holds them.
 
@@ -111,7 +112,7 @@ saving with a lower peak (130 against 180 core-seconds a minute) but needs a sec
 It is never killed and never moved. It keeps its overbooked slot until it ends and so blocks one place of further
 overbooking. This is the fail-safe choice: a misclassified job can only switch the feature off for a while, which is
 today's behaviour. It takes no ordinary slot while the daemon runs; after a daemon restart it holds one until it ends
-(section 5), and the excess stays at most N in all. E10 prices it: 36% instead of 38% over
+(section 5). E10 prices it: 36% instead of 38% over
 the week, and a bad hour when several long ones coincide. History corrects itself: P80 over the newest 20 runs stops
 calling a command short once 5 of them ran long (2 of 5, or 1 of 1, for a command with less history). Moving a long job onto the ordinary ledger at 60 s is deferred (D2),
 because it needs a time-dependent ledger and lets a long job consume an ordinary slot ahead of the queue.
@@ -143,12 +144,13 @@ reason for a ledger over its ceiling (section 6).
 | Lane memory limits | Unchanged and still required: capacity x, job maximum, 60 s lease age, Guard G. Overbooking relaxes no RAM or VRAM rule; the two-horizon ceiling holds |
 | Aged reference | The lane still shuts when a 10-minute-old reference is RAM-blocked or fits. No lane pass means no overbooking |
 | aitest workers | Never overbooked (a sub-reservation is not a lane job). They see the ordinary fit, so they neither gain nor lose slots. A fitting worker still makes the lane yield the whole pass, judged against the ordinary ceiling |
-| Suite parent | An ordinary job: a measured-short `--delegate-ram` parent may be overbooked; its workers still need ordinary slots |
+| Suite parent | An ordinary job: a measured-short `--delegate-ram` parent may be overbooked; its workers still need ordinary slots. So the pool can fill with parents that only wait for their workers. At most N, and section 10 measures it |
 | Exclusive drain or hold, restart freeze | Gate overbooked grants as they gate every lane grant |
-| CI (ci-shim) mode | Off, because the lane is off there. Nothing changes |
+| CI (ci-shim) mode | Off, because the lane is off there. Only the two corrections of section 4.4 reach it |
 | Up-front refusal | A request above C is still refused with `E_ADMIT_TOO_LARGE`. N never widens it |
 | Fair share | Owner weights count an overbooked job's `cpu` like any granted job's. Unchanged |
-| Daemon restart | Clients re-declare the same frame. The lease returns as an ordinary lease with its `cpu`; the flag is not in the frame and is lost. T may then sit up to N over C until those jobs end (93% within 60 s), new overbooking is held back by the same amount (section 4), and ordinary admissions wait, which is today's rule for a ledger over its ceiling. The bound never doubles |
+| Daemon restart | Clients re-declare the same frame. The lease returns as an ordinary lease with its `cpu`; the flag is not in the frame and is lost. T may then sit up to N over C until those jobs end (93% within 60 s), new overbooking is held back by the same amount (section 4), and ordinary admissions wait, which is today's rule for a ledger over its ceiling. The bound holds against the ledger as the new daemon knows it. Survivors re-dial every 500 ms and new admissions are frozen for 2 s, so they are normally counted before the first grant. One that returns later is accepted unconditionally, as today: N new grants plus N late, formerly overbooked leases make an excess of up to 2N, and late ordinary survivors add to it as they did before this change. Nothing more is overbooked until the excess is back under N |
+| Live re-declare (connection lost, daemon still up) | The lease keeps its mark and its granted `cpu`, whatever `cpu` the frame carries: nothing checks the frame, and a larger value would lift P over N |
 
 ## 6. Truthfulness
 
@@ -195,7 +197,7 @@ All in `internal/daemon` unless stated; identifiers must avoid the strings `cpus
 5. Not built: `populateAdmitPeakStats` keeps skipping its lane history read for a `--timeout` of 60 s or less. The
    history is read anyway for every job that leaves `--cpus` out and is not a service, so the skip reaches only a job
    that pins `--cpus` and its reserve and declares a short timeout. It stays unmeasured, so it is not overbooked.
-6. `applyAutoResizeCPULocked`: return early for an overbooked lease.
+6. `applyAutoResizeCPULocked`: return early for an overbooked lease. The live re-declare leaves its `cpu` alone.
 7. Config parse beside `smallLaneConfigFromEnv`.
 8. Reporting per section 6 (`internal/runner` reply and trailer, `cmd/aira/main.go`, guidance in `internal/core`).
 
@@ -218,7 +220,8 @@ connections with 40 concurrent arrivals, and a pool place is shown to come back 
 | # | Invariant | Test (new unless named) | Catches |
 |---|---|---|---|
 | I1 | P <= N, and an overbook grant never leaves T above C + N | O2: N=4, six eligible waiters at 32 of 32: four granted, then one more per overbooked release; with `cpu` 2 jobs, two | a count of jobs instead of slots; off-by-one |
-| I1 | The bound survives a restart | O6: a fresh server with established leases at 34 of 32 grants at most 2 overbooked; at 36, none; a re-declared overbooked lease is accepted, unflagged, and counted in T | a gate on P alone (the bound doubling) |
+| I1 | After a restart the leases that are back count against the bound, and late ones hold further grants back (section 5) | O6: a fresh server with established leases at 34 of 32 grants at most 2 overbooked; at 36, none; a re-declared overbooked lease is accepted, unflagged, and counted in T; four that return after the pool refilled give 40 of 32, and the next grant waits for 35 | a gate on P alone (N more on top of an excess already known) |
+| I1 | No client can lift P over N | a live re-declare of an overbooked lease with `cpu` 9 leaves P as it was | the unchecked frame value |
 | I1 | The bound survives auto-resize | O7: an idle overbooked lease keeps its `cpu` through the downgrade pass; an ordinary lease's rebound that lifts T - C shrinks the overbook room | downgrade, refill, rebound giving N + 1 |
 | I2 | Ordinary waiters and workers see only the ordinary ledger | O4: pool full (36 of 32); one ordinary lease ends; the queued head and a queued suite worker are granted in that pass; probe `AvailableCPU` reads 0, not -4 | the fit using T: small arrivals refill the excess and long jobs starve |
 | I2 | An overbooked release frees no ordinary slot | O5: pool full; an overbooked lease ends; the ordinary head stays blocked on `cpu` | P counted on one side only |
@@ -227,14 +230,16 @@ connections with 40 concurrent arrivals, and a pool place is shown to come back 
 | I5 | Order, `--front`, gates | O9: pushed reference, exclusive drain, hold, restart freeze, a fitting sub-reservation, an aged RAM-blocked reference: no overbook grant in each. O10: one place left, two eligible waiters: it goes to the first in the ordering function's own output (expected order taken from that function, not a tier list) | the lane walking its own order; a gate bypassed |
 | I6 | No RAM or VRAM relaxation | O8: eligible job at 32 of 32 whose RAM does not fit: not granted, named `ram`; lane capacity full: `full`; Guard G refuses: `kept`. T19: the two-horizon ceiling at every grant | overbooking past a memory rule |
 | I7 | A sub-reservation is never overbooked | O9: a worker at 32 of 32 with pool room waits. T26 unchanged | workers gaining the extra slots |
-| I8 | Off is today (but for I3); CI mode is unchanged | O12: with `off`, with the lane off and in ci-shim nothing is granted at O1's state and P stays 0; the existing lane tests pass with it off; parse table (unset at four ceilings, `off`, 1, 64, 0, 65, -1, `4G`, padded) | a leak when off; a silent clamp |
+| I8 | The switch reaches the daemon: Serve applies the parsed value to the field the lane reads | the AIRA-116 table row, and its guard, which now also sees a field assigned straight from a two-result call | a rollback switch that does nothing |
+| I8 | Off is today, and so is CI mode (both but for section 4.4's two corrections) | O12: with `off`, with the lane off and in ci-shim nothing is granted at O1's state and P stays 0; the existing lane tests pass with it off; parse table (unset at four ceilings, `off`, 1, 64, 0, 65, -1, `4G`, padded) | a leak when off; a silent clamp |
 | I9 | Hard ceiling keeps its meaning | `TestS5CPUOverCeilingRefusedNeverEnqueues` and worker_admit_test.go unchanged: a request for C + 1 is refused with pool room | N widening the refusal |
-| I10 | Every face tells the truth | O13: flag on exactly the overbooked rows; `cpu_overbooked_cores` equals P; wait line text for both cases in section 6; trailer facet only when granted so; journal line. Guidance keyword test updated on every face | a job overbooked without saying so; T above C with no reason |
+| I10 | Every face tells the truth | O13: flag on exactly the overbooked rows; `cpu_overbooked_cores` equals P; wait line text for both cases in section 6; trailer facet only when granted so, read from the status a whole launch returns; journal line. Guidance keyword test updated on every face | a job overbooked without saying so; T above C with no reason |
 | I11 | Single writer, signed ledger | the random walk: after every step T and P equal an independent walk | a second writer of the sums |
 
 A committed mutation check (`docs/dev/aira-438-mutation-check.py`, on the AIRA-350 model) applies at least: fit uses
 T; gate drops `T - C`; gate drops P; eligibility accepts provisional; eligibility accepts a bare timeout; auto-resize
-exemption removed; flag set after the grant's re-derive; overbook when RAM does not fit. Each must fail a named test.
+exemption removed; flag set after the grant's re-derive; overbook when RAM does not fit; the switch parsed and dropped,
+or replaced by the default; the trailer's status field dropped; a re-declare that sets `cpu`. Each must fail a named test.
 
 ## 9. Risks
 
@@ -244,7 +249,7 @@ exemption removed; flag set after the grant's re-derive; overbook when RAM does 
 | Worst case in cores | N bounds slots, not cores: no `cpu.max` is set. Four misclassified jobs use about 2 cores typically and about 3.6 at p99 each (E16). Four at the worst ever seen (6.06) would want 24 of the box's 16, held back only by `cpu.weight` ageing from 100 to 10 over 30 minutes. The replay's worst minute is 3.0 cores |
 | Oscillation | None by construction: no timer, and a lease's flag never changes after its grant. The pool is a counter |
 | A misclassified long job | Holds one of N places until it ends; four at once suspend overbooking, which is today's behaviour (E10: 6% of grants, 64% of pool time, already inside the 36%). It takes an ordinary slot only if the daemon restarts under it (section 5). History corrects within 5 long runs |
-| After a restart | The ordinary ledger is up to N over C until formerly overbooked jobs end; ordinary admissions wait. Bounded, self-clearing, and reported (section 6) |
+| After a restart | The ordinary ledger is up to N over C until formerly overbooked jobs end (the total up to 2N with late survivors, section 5); ordinary admissions wait. Bounded, self-clearing, and reported (section 6) |
 | Splitting work into short commands to ride the pool | Bounded by N and by the lane's memory capacity; each piece still needs a short measured history |
 | Earlier starts raise memory pressure | No memory rule is relaxed (I6) |
 | The saving is smaller live | E15 already takes E7's 36% to 32.5%. The replay also ignores slowdown (E13: still 26% at 3 times) and the lane's memory capacity. Section 10 decides |
@@ -262,6 +267,7 @@ last day before the build. A high wait there is not N's doing.
 |---|---|---|
 | Eligible waiters' p80 wait | about 20 s (E15: 17 s); more as the lane is shut more | above 300 s: find what refuses them (lane shut, pool full, lane capacity, Guard G) before touching N |
 | Share of queued minutes with the pool full, and share of pool time held by leases older than 60 s | under 25% full | above 25% and long leases hold over half: build D2; do not raise N |
+| Share of pool time held by `--delegate-ram` suite parents | not known; no threshold alone | pool full above 25% and parents hold over half: exclude them (their signature marks them); do not raise N |
 | CPU-seconds used by overbooked runs against the slice total | about 5% | above 10% over the week: set N to 2 |
 | Wait of jobs booking over 1G | reported with its daily trend; no threshold (section 2: the trend confounds it) | owner judgement |
 

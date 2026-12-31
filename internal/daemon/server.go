@@ -504,9 +504,11 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		return err
 	}
 	s.smallLaneCap, s.smallLaneJobMax = laneCap, laneJobMax
-	if s.smallLaneCPUOverbook, err = laneCPUOverbookFromEnv(s.cpuCeiling()); err != nil {
+	laneCPUOverbook, err := laneCPUOverbookFromEnv(s.cpuCeiling())
+	if err != nil {
 		return err
 	}
+	s.smallLaneCPUOverbook = laneCPUOverbook
 	log.Print(s.smallLaneStartupLine())
 	measuredMode, err := measuredAdmitModeFromEnv()
 	if err != nil {

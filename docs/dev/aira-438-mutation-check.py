@@ -17,14 +17,16 @@ spec.loader.exec_module(base)
 
 LANE, ADMIT, RESIZE = "internal/daemon/small_lane.go", "internal/daemon/admit.go", "internal/daemon/auto_resize.go"
 WORKER, MANAGE, DUMP = "internal/daemon/worker_admit.go", "internal/daemon/confine_manage.go", "internal/daemon/ci_dump.go"
+SERVER = "internal/daemon/server.go"
 RCONF, QPOS, CONFLINUX = "internal/runner/confine.go", "internal/runner/confine_queue_position_linux.go", "internal/runner/confine_linux.go"
 
 FIT = "	cpuFits := waiter.cpu == 0 || waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOrdinary())\n"
 ROOM = "s.laneCPUOverbookLimit()-max(queue.cpuOverbooked, queue.cpuOutstanding-cpuCeiling)"
-TRY = "overbook := fit.ramFits && fit.vramFits && !fit.cpuFits && s.laneCPUOverbookFitsLocked(queue, waiter, cpuCeiling)"
+TRY = "overbook := fit.ramFits && !fit.cpuFits && s.laneCPUOverbookFitsLocked(queue, waiter, cpuCeiling)"
 MARK = "		waiter.cpuOverbooked = overbook // before the grant, whose re-derive counts it\n"
 GRANT = "		s.grantWaiterLocked(queue, waiter, liveAnon)\n"
 MEASURED = "	return waiter.shortMeasured &&\n"
+APPLY = "	s.smallLaneCPUOverbook = laneCPUOverbook\n"
 
 
 def d(*names):
@@ -33,6 +35,7 @@ def d(*names):
 
 POOL, STARVE = "TestLaneOverbookPoolIsBoundedInSlots", "TestLaneOverbookDoesNotStarveOrdinaryWaiters"
 GATES, ELIGIBLE = "TestLaneOverbookPassesNoGate", "TestLaneOverbookEligibilityIsMeasured"
+SERVE = ("TestServeAppliesParsedEnvSettings", "TestServeEnvSettingCoverageIsComplete")
 REPORT, WALK = "TestLaneOverbookIsReported", "TestLaneOverbookDerivedProperty"
 
 base.MUTATIONS = [
@@ -52,10 +55,14 @@ base.MUTATIONS = [
     ("auto-resize-not-exempt", [(RESIZE, "waiter.exclusive || waiter.cpuOverbooked", "waiter.exclusive")], d("TestLaneOverbookAndAutoResize")),
     ("limit-ignores-ci-and-the-lane-switch", [(LANE, "	if !s.smallLaneOn() {\n		return 0\n	}\n", "")], d("TestLaneOverbookOff")),
     ("default-ignores-the-ceiling", [(LANE, "max(1, cpuCeiling/8)", "4")], d("TestLaneCPUOverbookFromEnv")),
+    ("switch-parsed-and-dropped", [(SERVER, APPLY, "	_ = laneCPUOverbook\n")], d(*SERVE)),
+    ("switch-replaced-by-the-default", [(SERVER, APPLY, "	_ = laneCPUOverbook\n	s.smallLaneCPUOverbook = max(1, s.cpuCeiling()/8)\n")], d(*SERVE)),
+    ("re-declare-lifts-the-pool", [(ADMIT, "if !existing.cpuOverbooked {", "if true {")], d("TestLaneOverbookedLeaseReDeclare")),
     ("list-mark-dropped", [(MANAGE, "		runner.ApplyConfineScopeCPUOverbooked(result.Scopes, snapshot.scopeCPUOverbooked)\n", "")], d(REPORT)),
     ("dump-pool-dropped", [(DUMP, "row.CPUOverbookedCores = queue.cpuOutstanding, queue.cpuOverbooked", "row.CPUOverbookedCores = queue.cpuOutstanding, 0")], d(REPORT)),
     ("grant-flag-dropped", [(ADMIT, "		CPUOverbooked:             waiter.cpuOverbooked,\n", "")], d("TestLaneOverbookConcurrentAdmits")),
     ("trailer-facet-dropped", [(RCONF, '		line += " slot=overbooked"\n', "")], ("./internal/runner/", ("TestConfineTrailerNamesAnOverbookedSlot",))),
+    ("status-mark-dropped", [(CONFLINUX, "	result.Status.CPUOverbooked = admission.cpuOverbooked\n", "")], ("./internal/runner/", ("TestConfineTrailerNamesAnOverbookedSlot",))),
     ("wait-line-excess-dropped", [(QPOS, " + confineCPUExcessNote(position)", "")], ("./internal/runner/", ("TestConfineWaitLineExplainsSlotsOverTheCeiling",))),
 ]
 

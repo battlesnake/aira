@@ -103,10 +103,11 @@ func (q *sliceQueue) cpuOrdinary() int64 {
 }
 
 // laneCPUOverbookFitsLocked reports whether a lane waiter that only the CPU slot
-// ceiling refuses may start beyond it. The slots booked beyond the ceiling stay at most
-// N: P bounds the pool, and T − C counts an excess the pool does not own (leases that
-// outlived a daemon restart, which come back unmarked, or that resumed from idle), so
-// neither can stack on the other. Only a measured-short job qualifies: a declared
+// ceiling refuses may start beyond it. Such a grant never leaves more than N slots booked
+// beyond the ceiling: P bounds the pool, and T − C counts an excess the pool does not own
+// (leases that outlived a daemon restart, which come back unmarked, or that resumed from
+// idle). A lease that comes back after the grant is accepted on top of it, as any
+// re-declare is. Only a measured-short job qualifies: a declared
 // --timeout does not. queue.mu must be held.
 func (s *Server) laneCPUOverbookFitsLocked(queue *sliceQueue, waiter *admitWaiter, cpuCeiling int64) bool {
 	return waiter.shortMeasured &&
@@ -119,8 +120,7 @@ func laneKindOf(signature string) bool {
 
 // measuredShort is whether the command's recent runs were short: P80 wall at most 60 s.
 func measuredShort(stats runner.PeakRSSStats) bool {
-	return (stats.WallSampleCount >= 1 && stats.P80WallMS >= 0 && stats.P80WallMS <= fastDurationBoundMS) ||
-		(stats.SampleCount >= 1 && stats.P80WallMS > 0 && stats.P80WallMS <= fastDurationBoundMS)
+	return stats.WallSampleCount >= 1 && stats.P80WallMS <= fastDurationBoundMS
 }
 
 func classifyFastWaiter(waiter *admitWaiter, jobMax, timeoutMS int64, stats runner.PeakRSSStats) admitFastClass {
@@ -242,7 +242,7 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 			continue
 		}
 		fit := s.admitFitWithRampLocked(queue, waiter, current, effectiveMaximum, reclaimable, unallocatedRAM, uncertainRAM, fixtureRAM, vramRamp, inPassRAM, inPassVRAM, cpuCeiling)
-		overbook := fit.ramFits && fit.vramFits && !fit.cpuFits && s.laneCPUOverbookFitsLocked(queue, waiter, cpuCeiling)
+		overbook := fit.ramFits && !fit.cpuFits && s.laneCPUOverbookFitsLocked(queue, waiter, cpuCeiling)
 		if !fit.all() && !overbook {
 			continue
 		}

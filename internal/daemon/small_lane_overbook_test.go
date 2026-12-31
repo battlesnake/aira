@@ -170,7 +170,8 @@ func TestLaneOverbookUsesAnOrdinarySlotFirst(t *testing.T) {
 }
 
 // verifies: AIRA-438 I1 — after a daemon restart the formerly overbooked leases are
-// ordinary ones, so T − C already holds the excess and the bound does not double.
+// ordinary ones, so T − C holds the excess of every lease that is back when a grant is
+// decided. For one that comes back later see the next test.
 func TestLaneOverbookBoundSurvivesARestart(t *testing.T) {
 	for _, test := range []struct{ held, granted int }{{32, 4}, {34, 2}, {36, 0}, {38, 0}} {
 		t.Run(fmt.Sprintf("%d of 32", test.held), func(t *testing.T) {
@@ -193,6 +194,42 @@ func TestLaneOverbookBoundSurvivesARestart(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-438 I1 — formerly overbooked leases that re-declare only after the pool
+// has refilled are accepted on top of it (40 of 32, an excess of 2N: spec section 5), and
+// nothing more is overbooked until the excess is back under N.
+func TestLaneOverbookWaitsOutLateSurvivors(t *testing.T) {
+	now := time.Unix(438125, 0)
+	server := overbookServer(t, &now)
+	server.admitManualEvaluation = true
+	queue := queueOf(server, slotLeases(32)...)
+	registerAdmitQueue(server, queue)
+	jobs := shortJobs(60, 4, now)
+	addWaiters(queue, jobs...)
+	server.evaluateAdmitQueue(queue)
+	requireSlots(t, queue, 36, 4)
+	var late []*admitWaiter
+	for n := 0; n < 4; n++ {
+		request := asHolder(admitRequest{scopeID: reserveScopeID(t, "late", 4300+n), name: "late", owner: "session-a", cpu: 1, peerSameUID: true, reDeclare: true})
+		_, lease, _, err := server.enqueueResolvedConfineAdmit("/slice", 256*mib, "redeclared", laneE, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		late = append(late, lease)
+	}
+	requireSlots(t, queue, 40, 4)
+
+	next := shortJob(90, now)
+	addWaiters(queue, next)
+	for _, lease := range append(append([]*admitWaiter(nil), jobs...), late[0]) {
+		server.evaluateAdmitQueue(queue)
+		requireLaneGranted(t, next, false)
+		endLease(queue, lease)
+	}
+	server.evaluateAdmitQueue(queue) // 35 of 32 and an empty pool
+	requireLaneGranted(t, next, true)
+	requireSlots(t, queue, 36, 1)
+}
+
 // verifies: AIRA-438 — a re-declare over a live daemon keeps the mark (the lease is still
 // here); over a restarted one it is accepted past the ceiling as an ordinary lease.
 func TestLaneOverbookedLeaseReDeclare(t *testing.T) {
@@ -210,12 +247,14 @@ func TestLaneOverbookedLeaseReDeclare(t *testing.T) {
 	requireLaneGranted(t, job, true)
 	requireSlots(t, queue, 33, 1)
 
-	request.reDeclare = true
+	// The frame's cpu is a client's word and nothing checks it: 9 must not lift P over N.
+	request.reDeclare, request.cpu = true, 9
 	_, again, _, err := server.enqueueResolvedConfineAdmit("/slice", 256*mib, "redeclared", laneE, request)
 	if err != nil || again != job || !job.cpuOverbooked {
 		t.Fatalf("live re-declare: err=%v same=%v overbooked=%v", err, again == job, job.cpuOverbooked)
 	}
 	requireSlots(t, queue, 33, 1)
+	request.cpu = 1
 
 	restarted := overbookServer(t, &now)
 	restarted.admitManualEvaluation = true
