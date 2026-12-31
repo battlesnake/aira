@@ -387,12 +387,13 @@ func TestListingUnevaluatedAtAnyDepth(t *testing.T) {
 }
 
 // Each short name that a confine record can put in unevaluated_fields marks
-// exactly one field of the record.
+// exactly its own fields of the record, and no other that starts the same way.
 func TestListingUnevaluatedMarkers(t *testing.T) {
-	fields := map[string]string{
-		"age": "age_seconds", "cap": "cap", "command": "command", "cpu": "cpu_usage_usec", "cwd": "cwd", "pane": "pane",
-		"peak": "peak_rss", "populated": "populated", "rss": "rss_bytes", "subtree_populated": "subtree_populated", "supervisor_live": "supervisor_live",
-		runner.ConfineReserveFacet: "reserve_bytes", runner.ConfineVRAMFacet: "vram_bytes",
+	fields := map[string][]string{
+		"age": {"age_seconds"}, "cap": {"cap"}, "command": {"command"}, "cpu": {"cpu_usage_usec"}, "cwd": {"cwd"}, "pane": {"pane"},
+		"peak": {"peak_rss"}, "populated": {"populated"}, "repo": {"repo", "repo_name"}, "rss": {"rss_bytes"},
+		"subtree_populated": {"subtree_populated"}, "supervisor_live": {"supervisor_live"},
+		runner.ConfineReserveFacet: {"reserve_bytes"}, runner.ConfineVRAMFacet: {"vram_bytes"},
 	}
 	record := reflect.TypeFor[runner.ConfineRecord]()
 	for marker, want := range fields {
@@ -405,14 +406,18 @@ func TestListingUnevaluatedMarkers(t *testing.T) {
 				}
 			}
 		}
-		if !slices.Equal(marked, []string{want}) {
+		if !slices.Equal(marked, want) {
 			t.Errorf("marker %q marks %q, want %q", marker, marked, want)
 		}
 	}
-	// The table above has every marker that the runner writes.
-	sources, err := filepath.Glob("../../internal/runner/confine_*.go")
-	if err != nil || len(sources) == 0 {
-		t.Fatalf("runner sources: %v (%v)", sources, err)
+	// The table above has every marker that the runner or the daemon writes.
+	var sources []string
+	for _, pattern := range []string{"../../internal/runner/*.go", "../../internal/daemon/*.go"} {
+		matches, err := filepath.Glob(pattern)
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("sources %s: %v (%v)", pattern, matches, err)
+		}
+		sources = append(sources, matches...)
 	}
 	writes := regexp.MustCompile(`UnevaluatedFields(?: = append\(record\.UnevaluatedFields,|: \[\]string\{)([^)}]*)`)
 	quoted := regexp.MustCompile(`"([a-z_]+)"`)
@@ -428,14 +433,38 @@ func TestListingUnevaluatedMarkers(t *testing.T) {
 		for _, write := range writes.FindAllStringSubmatch(string(text), -1) {
 			for _, marker := range quoted.FindAllStringSubmatch(write[1], -1) {
 				found++
-				if fields[marker[1]] == "" {
+				if fields[marker[1]] == nil {
 					t.Errorf("%s writes the marker %q, which is not in this test's table", source, marker[1])
 				}
 			}
 		}
 	}
 	if found < 20 {
-		t.Fatalf("found only %d markers in the runner sources; the pattern no longer fits them", found)
+		t.Fatalf("found only %d markers in the sources; the pattern no longer fits them", found)
+	}
+}
+
+// A row whose CPU time could not be read still has its overbook mark, which the
+// daemon established, to print and to filter on.
+//
+// verifies: AIRA-438
+func TestListingUnreadableCPUKeepsTheOverbookMark(t *testing.T) {
+	data, err := core.MarshalNoEscape(runner.ConfineListResult{Scopes: []runner.ConfineRecord{
+		{Name: "over", CPUOverbooked: true, UnevaluatedFields: []string{"cpu"}},
+		{Name: "ordinary", UnevaluatedFields: []string{"cpu"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for argv, want := range map[string]string{
+		"--tsv name,cpu_overbooked,cpu_usage_usec":       "over\ttrue\tunevaluated\nordinary\t\tunevaluated\n",
+		"--filter cpu_overbooked=true --tsv name":        "over\n",
+		"--filter cpu_overbooked=unevaluated --tsv name": "",
+	} {
+		stdout, stderr, exit := runReply(dataReply(string(data)), strings.Fields("confine --list --rows scopes --no-header "+argv)...)
+		if stdout != want || stderr != "" || exit != 0 {
+			t.Errorf("%s: exit=%d stderr=%q\n got %q\nwant %q", argv, exit, stderr, stdout, want)
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
 # Small-job lane: proven-short jobs may overbook CPU slots
 
-Status: BUILT, 2026-12-31; build review round 1 folded in, awaiting round 2. Ticket: AIRA-438. Read against `origin/master` at `a36787e5`. The
+Status: BUILT, 2026-12-31; build review rounds 1 and 2 folded in. Ticket: AIRA-438. Read against `origin/master` at `a36787e5`. The
 plan review's points are folded in: E9, E12 and E15, sections 4.2 to 4.4, 6, 7, 9 and 10. Owner decision (2026-12-31, verbatim): "Ok, small jobs should be able to overbook CPU too."
 
 ## 1. Problem
@@ -172,6 +172,9 @@ A job on an overbooked slot says so on every face, and a slot total above the ce
   for it. The re-declare frame does not change.
 - `aira top`: `overbook` beside `lane` in the reservation cell. `cmd/aira/tui*.go` is being changed by
   `feat/top-eta-tiers-mouse`, which had not merged when this was built: this one line is NOT built and follows it.
+- `--tsv` and `--filter` (AIRA-437) read `cpu_overbooked` like any other field. A row whose CPU time is unreadable
+  carries the marker `cpu`, which names `cpu_usage_usec` only: `unevaluatedAlias` in `cmd/aira/listing.go` lists each
+  marker's field, so a marker never reaches a field that only starts with the same word.
 - Blocked token: a proven-short waiter refused because the pool is full is named `cpu` by the main walk, which is
   true: the ceiling and the pool both refused it. No new token.
 - Daemon journal: the lane grant line gains `overbook=<0|1> pool=<P>/<N> cpu=<T>/<C> scope=<id>`. The startup line
@@ -190,7 +193,7 @@ All in `internal/daemon` unless stated; identifiers must avoid the strings `cpus
    expression, used by both); `cpuOverbooked bool`, set in the lane pass before `grantWaiterLocked`, never cleared.
 2. `rederiveLedgerLocked` also sets `queue.cpuOverbooked` (as it sets `queue.supervisorJobs`): no call site changes,
    the single writer stays single.
-3. The one fit (`admitFitWithRampLocked`, admit.go:3290) and the probe (worker_admit.go:267) use T - P; the fit gains
+3. The one fit (`admitFitWithRampLocked`) and the probe (`AvailableCPU` in worker_admit.go) use T - P; the fit gains
    `cpu == 0 ||`.
 4. `smallLanePassLocked`: where `!fit.all()` continues today, try the overbook fit when RAM and VRAM fit; Guard G
    and the grant bookkeeping below it are shared. The sub-reservation yield and reference checks above are untouched.

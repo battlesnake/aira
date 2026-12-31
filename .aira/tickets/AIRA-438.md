@@ -1,5 +1,5 @@
 ---
-{"schema":1,"id":"AIRA-438","project":"aira","title":"Small-job lane: proven-short jobs may overbook CPU slots","status":"planned","kind":"feature","severity":"P2","assignee":null,"milestone":null,"labels":["confine"],"hold":false,"relations":[]}
+{"schema":1,"id":"AIRA-438","project":"aira","title":"Small-job lane: proven-short jobs may overbook CPU slots","status":"in-review","kind":"feature","severity":"P2","assignee":null,"milestone":null,"labels":["confine"],"hold":false,"relations":[]}
 ---
 Owner decision (2026-12-31): "small jobs should be able to overbook CPU too."
 

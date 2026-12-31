@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"aira/internal/testdeadline"
 )
 
 // AIRA-116. Every env-derived daemon setting was tested AT ITS PARSER and
@@ -17,11 +20,13 @@ import (
 // worst of all for an operational knob whose one use is an operator adjusting
 // daemon behaviour on a loaded shared machine.
 //
-// The two tests below close that as a CLASS, not one variable at a time:
+// The tests below close that as a CLASS, not one variable at a time:
 //
 //   - TestServeAppliesParsedEnvSettings starts a real Server with every one of
 //     these variables set to a distinctive non-default value and asserts each
 //     Server field carries that exact value.
+//   - TestServeRefusesAnInvalidEnvSetting gives each of them an invalid value and
+//     asserts Serve refuses to start.
 //   - TestServeEnvSettingCoverageIsComplete reads Serve's own source and fails
 //     if it applies an env-derived setting this table does not cover (or covers
 //     one Serve no longer applies), so the next such setting cannot land
@@ -157,6 +162,41 @@ func TestServeAppliesParsedEnvSettings(t *testing.T) {
 			t.Errorf("Serve did not apply %s=%q: s.%s = %v, want %v",
 				row.env, row.value, row.field, got, row.want)
 		}
+	}
+}
+
+// TestServeRefusesAnInvalidEnvSetting: for every row, a value the parser refuses
+// stops Serve with E_CONFIG_INVALID. A Serve that swallowed the error would run
+// with the setting silently at its zero value.
+//
+// verifies: AIRA-116, AIRA-438
+func TestServeRefusesAnInvalidEnvSetting(t *testing.T) {
+	for _, bad := range serveEnvSettingRows() {
+		t.Run(bad.field, func(t *testing.T) {
+			server := NewServer(testPaths(t))
+			for _, row := range serveEnvSettingRows() {
+				t.Setenv(row.env, row.value) // some rows are read only with another one on
+			}
+			t.Setenv(bad.env, "bogus")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ready := make(chan struct{}, 1)
+			server.Ready = ready
+			done := make(chan error, 1)
+			go func() { done <- server.Serve(ctx) }()
+			select {
+			case err := <-done:
+				if err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID: "+bad.env+" ") {
+					t.Fatalf("Serve with %s=bogus ended with %v, want E_CONFIG_INVALID naming it", bad.env, err)
+				}
+			case <-ready:
+				cancel()
+				<-done
+				t.Fatalf("the daemon started with %s=bogus", bad.env)
+			case <-testdeadline.After(5 * time.Second):
+				t.Fatal("Serve neither started nor refused")
+			}
+		})
 	}
 }
 
