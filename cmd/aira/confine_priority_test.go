@@ -395,7 +395,7 @@ func TestConfinePriorityEnvironmentIsDocumented(t *testing.T) {
 		// AIRA-387: the MCP face keeps only the shell-only launch statement; the
 		// environment-variable phrases were deleted from it by owner decision
 		// (2026-12-12) and stay pinned on the help and skill faces.
-		{"mcp initialize", mcpWireInstructions(t), []string{"no tool that launches a confined job"}},
+		{"mcp initialize", mcpWireInstructions(t), []string{"no tool that confines your command"}},
 		{"skill", string(artifacts.SkillMD), []string{
 			"`" + runner.ConfinePriorityEnv + "` environment variable",
 			"the flag wins",

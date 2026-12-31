@@ -103,7 +103,7 @@ aira intel impact --op query_structured --path Cargo.toml --selector dependencie
 
 `diff_diagnostics` runs each checker under `aira confine` with a 15 s limit on its run time; the wait for admission is not counted. The checkers of one request are bounded at 4 minutes in total, and the call at 5. A checker that was still queued then, or was refused, is reported as `unevaluated`: it never ran, so it neither passed nor failed. A checker that exits non-zero without at least one finding (a failed build script, a crash, a configuration error) is `failed`, not `ran`. If it reported a finding and then crashed, it is still `ran`. Findings are compared for the changed files only; errors that the checker reports in other files are counted in `warnings`.
 
-No other `aira intel` call waits for admission: see [What Waits in the Queue](confine-and-aitest.md#what-waits-in-the-queue).
+The checkers run directly, without the queue, when the intel server finds no `aira` on its `PATH`, is itself in a confined job, cannot use `aira.slice`, or has `AIRA_INTEL_NO_CONFINE=1`. No other `aira intel` call waits for admission: see [What Waits in the Queue](confine-and-aitest.md#what-waits-in-the-queue).
 
 The base is `--base`, or else the default branch: the one `origin/HEAD` names, or `main` or `master`. The answer names it in `base_ref`. If there is none, `diff_diagnostics` and `preflight` without `--targets` are `unevaluated`, and `pr_snapshot` leaves out `ahead` and `behind`: pass `--base <ref>`.
 

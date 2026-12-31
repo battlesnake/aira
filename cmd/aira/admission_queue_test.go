@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -135,41 +136,95 @@ func spreadToCallers(decls []ast.Decl, names map[string]bool) {
 	}
 }
 
+// guardVerbs returns the verbs that a dispatch condition lets through. ok is false
+// when it cannot name them all: only comparisons of the verb with a string or with
+// ConfineSupervisorVerb, joined by || or &&, are understood.
+func guardVerbs(cond ast.Expr) (verbs []string, ok bool) {
+	compare := func(subject, value ast.Expr) ([]string, bool) {
+		switch types.ExprString(subject) {
+		case "verb", "argv[0]", "strings.ToLower(argv[0])":
+		default:
+			return nil, false
+		}
+		if types.ExprString(value) == "runner.ConfineSupervisorVerb" {
+			return []string{runner.ConfineSupervisorVerb}, true
+		}
+		literal, ok := value.(*ast.BasicLit)
+		if !ok || literal.Kind != token.STRING {
+			return nil, false
+		}
+		verb, err := strconv.Unquote(literal.Value)
+		return []string{verb}, err == nil
+	}
+	switch c := cond.(type) {
+	case *ast.ParenExpr:
+		return guardVerbs(c.X)
+	case *ast.CallExpr:
+		if types.ExprString(c.Fun) == "strings.EqualFold" && len(c.Args) == 2 {
+			return compare(c.Args[0], c.Args[1])
+		}
+	case *ast.BinaryExpr:
+		switch c.Op {
+		case token.EQL:
+			return compare(c.X, c.Y)
+		case token.LOR, token.LAND:
+			left, leftOK := guardVerbs(c.X)
+			right, rightOK := guardVerbs(c.Y)
+			// One named side bounds an &&; an || needs both.
+			return append(left, right...), leftOK && rightOK || c.Op == token.LAND && (leftOK || rightOK)
+		}
+	}
+	return nil, false
+}
+
 // guardedVerbs returns the verbs whose `if` statement in the dispatch function
-// fn mentions one of names. A mention outside such an `if` is reported as
-// "every verb", because each command can then reach it.
-func guardedVerbs(t *testing.T, fn *ast.FuncDecl, names map[string]bool) []string {
-	t.Helper()
+// fn mentions one of names. A mention anywhere else, or behind a condition that
+// does not name its verbs, is reported as "every verb".
+func guardedVerbs(fn *ast.FuncDecl, names map[string]bool) []string {
 	var verbs []string
 	for _, statement := range fn.Body.List {
 		if !mentions(statement, names) {
 			continue
 		}
 		guard, ok := statement.(*ast.IfStmt)
-		if !ok || !mentions(guard.Cond, map[string]bool{"verb": true, "argv": true}) || guard.Else != nil {
+		if !ok {
 			verbs = append(verbs, "every verb")
 			continue
 		}
-		ast.Inspect(guard.Cond, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.BasicLit:
-				if node.Kind == token.STRING {
-					verb, err := strconv.Unquote(node.Value)
-					if err != nil {
-						t.Fatal(err)
-					}
-					verbs = append(verbs, verb)
-				}
-			case *ast.Ident:
-				if node.Name == "ConfineSupervisorVerb" {
-					verbs = append(verbs, runner.ConfineSupervisorVerb)
-				}
-			}
-			return true
-		})
+		named, ok := guardVerbs(guard.Cond)
+		if !ok || guard.Else != nil || mentions(guard.Cond, names) || guard.Init != nil && mentions(guard.Init, names) {
+			verbs = append(verbs, "every verb (if "+types.ExprString(guard.Cond)+")")
+			continue
+		}
+		verbs = append(verbs, named...)
 	}
 	slices.Sort(verbs)
 	return slices.Compact(verbs)
+}
+
+// verifies: AIRA-439 — a path into admission behind a condition that does not name
+// its verbs is reported, not dropped. Mutation: ignore guardVerbs' ok -> red.
+func TestGuardedVerbsReportsUnnamedGuards(t *testing.T) {
+	for source, want := range map[string]string{
+		`if verb == "a" { queue() }`:                                      "a",
+		`if verb == "a" || verb == "b" { queue() }`:                       "a,b",
+		`if len(argv) > 0 && strings.EqualFold(argv[0], "a") { queue() }`: "a",
+		`if verb == "a" { other() }`:                                      "",
+		`queue()`:                                                         "every verb",
+		`if entry.HasVerb(verb, args[1:]) { queue() }`:                    "every verb (if entry.HasVerb(verb, args[1:]))",
+		`if verb == "a" || isTicket(verb) { queue() }`:                    `every verb (if verb == "a" || isTicket(verb))`,
+		`if verb != "a" { queue() }`:                                      `every verb (if verb != "a")`,
+		`if verb == "a" { other() } else { queue() }`:                     `every verb (if verb == "a")`,
+		`if x := queue(); verb == "a" { other(x) }`:                       `every verb (if verb == "a")`,
+	} {
+		file, err := parser.ParseFile(token.NewFileSet(), "x.go", "package x\nfunc f() {\n"+source+"\n}", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(guardedVerbs(findFunc(t, file.Decls, "f"), map[string]bool{"queue": true}), ","); got != want {
+			t.Errorf("%s: got %q, want %q", source, got, want)
+		}
+	}
 }
 
 func findFunc(t *testing.T, decls []ast.Decl, name string) *ast.FuncDecl {
@@ -189,11 +244,13 @@ func findFunc(t *testing.T, decls []ast.Decl, name string) *ast.FuncDecl {
 // handler that reaches admission shows up as the verb `mcp`, a TUI action as its
 // screen's verb. No other package may use those runner functions, because a verb
 // could reach them there unseen. Mutation: call runConfined from an MCP handler or
-// from another verb, or runner.Confine from internal/core or internal/install -> red.
+// from another verb (the schema-2 ticket branch `if entry.HasVerb(...)` included), or
+// runner.Confine from internal/core or internal/install -> red.
 //
 // Limits: a verb that reaches admission through another process (`aira git push`
-// and the repository's hooks, a new exec of `aira confine`) or through a value
-// that carries the function without its name is not seen.
+// and the repository's hooks, a new exec of `aira confine`), through a value that
+// carries the function without its name (a handler that an init() registers in a
+// map), or by writing its own admit frame to the daemon socket is not seen.
 func TestOnlyDocumentedVerbsReachAdmission(t *testing.T) {
 	senders := map[string]bool{"admitExchangeOnce": true, "RequestWorkerAdmit": true}
 	runnerDecls := parseNonTestGo(t, "../../internal/runner")
@@ -235,7 +292,7 @@ func TestOnlyDocumentedVerbsReachAdmission(t *testing.T) {
 	callers := slices.DeleteFunc(decls, func(decl ast.Decl) bool { return decl == ast.Decl(dispatch) })
 	spreadToCallers(callers, reach)
 
-	got := guardedVerbs(t, dispatch, reach)
+	got := guardedVerbs(dispatch, reach)
 	want := []string{runner.ConfineSupervisorVerb, "confine", "confine-reserve", "drain", "worker-admit", "worker-admit-broker"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("verbs that can wait for admission: %q, documented: %q\nCorrect core.AdmissionRule and docs/guide/confine-and-aitest.md (What Waits in the Queue), or remove the path.", got, want)
@@ -253,7 +310,7 @@ func TestOnlyDocumentedVerbsReachAdmission(t *testing.T) {
 }
 
 var (
-	rustFuncLine = regexp.MustCompile(`^\s*(?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)`)
+	rustFuncLine = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))? )?(?:(?:const|async|unsafe) )*fn (\w+)`)
 	rustTestMod  = regexp.MustCompile(`(?m)^#\[cfg\(test\)\]\nmod `)
 )
 

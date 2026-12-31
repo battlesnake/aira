@@ -71,7 +71,7 @@ Admission (a wait for RAM, CPU slots or VRAM) applies to jobs, not to aira's own
 | `aira drain wait` | yes | until the slice is empty, then for as long as it holds it |
 | `aira confine-reserve`, `aira worker-admit`, `aira worker-admit-broker` | yes | helpers that test runners such as `aitest` call for each test or worker |
 | `aira intel impact --op diff_diagnostics` | yes, its checkers do | up to 5 minutes; a checker not admitted in time is `unevaluated: queued` |
-| other `aira intel` calls and MCP tools | no | reads up to 15 s; `sync`, `index` and `embed` up to 5 minutes |
+| other `aira intel` calls, and the same calls through MCP | no | reads up to 15 s; `sync` and `embed` up to 5 minutes |
 | `aira confine --wait`, `aira confine-log --follow`, `aira msg wait`, `aira watch` | no | yes, on purpose: until what they watch for happens (MCP `aira_msg` `poll` with `wait_ms`: at most 25 s) |
 | `aira git push` | no | while it runs, bounded by `git.op_timeout_seconds` (default 120 s). It runs the repository's pre-push hook, and a hook that calls `aira confine` waits for admission |
 | tickets, message board, `aira confine --list`, `--status`, `--kill` | no | no; while the daemon restarts, a call can take a few seconds longer |
