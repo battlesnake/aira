@@ -2,6 +2,11 @@ package core
 
 import "strings"
 
+// AdmissionRule says which commands wait for admission. The MCP instructions and
+// the guide topics about and waiting print it; cmd/aira's
+// TestOnlyDocumentedVerbsReachAdmission checks it against the code. covers: AIRA-439
+const AdmissionRule = "Only `aira confine -- <cmd>`, `aira drain wait` and intel `diff_diagnostics` wait for admission; ticket, board and other intel calls never do."
+
 // GuideTopic names one `## ` section of the generated agent guide. A topic's
 // text is the rendered guide cut at its heading, so paragraphs formatted at run
 // time (from the response contract or runner constants) appear exactly as the

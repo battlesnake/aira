@@ -103,6 +103,8 @@ aira intel impact --op query_structured --path Cargo.toml --selector dependencie
 
 `diff_diagnostics` runs each checker under `aira confine` with a 15 s limit on its run time; the wait for admission is not counted. One request is bounded at 4 minutes in total. A checker that was still queued then, or was refused, is reported as `unevaluated`: it never ran, so it neither passed nor failed. A checker that exits non-zero without at least one finding (a failed build script, a crash, a configuration error) is `failed`, not `ran`. If it reported a finding and then crashed, it is still `ran`. Findings are compared for the changed files only; errors that the checker reports in other files are counted in `warnings`.
 
+No other `aira intel` call waits for admission: see [What Waits in the Queue](confine-and-aitest.md#what-waits-in-the-queue).
+
 The base is `--base`, or else the default branch: the one `origin/HEAD` names, or `main` or `master`. The answer names it in `base_ref`. If there is none, `diff_diagnostics` and `preflight` without `--targets` are `unevaluated`, and `pr_snapshot` leaves out `ahead` and `behind`: pass `--base <ref>`.
 
 `preflight` lists test files in two places. Those in `test_paths` reach the change by a resolved call. Those in `name_matched_test_paths` only call something of the same name (a Go method call `s.Charge()` is always such a match), so they can be about another symbol. Run both lists when you need every test that may cover the change.

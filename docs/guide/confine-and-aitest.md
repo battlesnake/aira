@@ -7,6 +7,7 @@
 ## Contents
 
 - [Basic Usage and Resource Flags](#basic-usage-and-resource-flags)
+- [What Waits in the Queue](#what-waits-in-the-queue)
 - [Detached Jobs, Logs, and Event-Driven Waits](#detached-jobs-logs-and-event-driven-waits)
 - [Monitoring, Stopping, and Tuning Live Jobs](#monitoring-stopping-and-tuning-live-jobs)
 - [Running `pytest` Suites with `aitest`](#running-pytest-suites-with-aitest)
@@ -57,6 +58,24 @@ Every confined scope runs with:
 | `--service` | Long-lived background service (0 CPU slots unless `--cpus` is set; opt into coexistence via `--exclusive --allow-services`) |
 | `--require-admission` | Refuse launch (`E_CONFINE_UNAVAILABLE`) if admission is `unevaluated` rather than running ungoverned |
 | `--summary-file PATH` | Append one schema-1 JSON outcome line per job for CI consumers (optional `--summary-tree-hash H`) |
+
+---
+
+## What Waits in the Queue
+
+Admission (a wait for RAM, CPU slots or VRAM) applies to jobs, not to aira's own commands.
+
+| Command | Waits for admission? | Can it block? |
+|---|---|---|
+| `aira confine -- <cmd>` | yes | until admitted, then until the job ends. With `--detach` the job waits, not your command |
+| `aira drain wait` | yes | until the slice is empty, then for as long as it holds it |
+| `aira confine-reserve`, `aira worker-admit`, `aira worker-admit-broker` | yes | helpers that test runners such as `aitest` call for each test or worker |
+| `aira intel impact --op diff_diagnostics` | yes, its checkers do | up to 4 minutes; a checker still queued then is `unevaluated: queued` |
+| other `aira intel` calls and MCP tools | no | reads up to 15 s; `sync` and `embed` up to 5 minutes |
+| `aira confine --wait`, `aira confine-log --follow`, `aira msg wait`, `aira watch` | no | yes, on purpose: until what they watch for happens (MCP `aira_msg` `poll` with `wait_ms`: at most 25 s) |
+| `aira git push` | no | while it runs, bounded by `git.op_timeout_seconds` (default 120 s). It runs the repository's pre-push hook, and a hook that calls `aira confine` waits for admission |
+| tickets, message board, `aira confine --list`, `--status`, `--kill` | no | no; while the daemon restarts, a call can take a few seconds longer |
+| every other aira command | no | only for its own work, such as the network in `aira git fetch` |
 
 ---
 

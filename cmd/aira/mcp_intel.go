@@ -121,11 +121,19 @@ func registerIntelMCPTools(server *mcpServer) {
 
 type intelMCPHandler func(ctx context.Context, values map[string]json.RawMessage, scopeDir string) (intelclient.Response, error)
 
+// intelAdmissionNote says whether a tool's calls wait for admission. covers: AIRA-439
+func intelAdmissionNote(name string) string {
+	if name == intelclient.ToolImpact {
+		return " Only diff_diagnostics queues: it runs checkers under `aira confine` and can block for up to 4 minutes."
+	}
+	return " Never waits for `aira confine` admission."
+}
+
 func makeIntelToolBinding(name, description string, schema mcpInputSchema, handler intelMCPHandler) mcpToolBinding {
 	return mcpToolBinding{
 		tool: mcpTool{
 			Name:        name,
-			Description: description,
+			Description: description + intelAdmissionNote(name),
 			InputSchema: schema,
 			Annotations: mcpToolAnnotations{
 				ReadOnlyHint:    true,
