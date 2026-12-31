@@ -430,7 +430,11 @@ impl Reply {
             budget.charge(json_tokens(&section.title));
             let is_part = budget.fit(&mut section.lines);
             if is_part {
-                let (shown, title) = (section.lines.len(), &section.title);
+                let shown = section.lines.len();
+                let title = match section.title.as_str() {
+                    "" => "symbol",
+                    title => title,
+                };
                 out.warnings.push(format!(
                     "cut in `{title}`: {shown} of {all} lines are shown"
                 ));

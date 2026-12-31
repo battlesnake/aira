@@ -33,8 +33,18 @@ pub enum UseKind {
 pub struct MatchSite {
     pub line: u32,
     pub arms: usize,
-    /// The line of the arm that takes everything else.
-    pub wildcard: Option<u32>,
+    pub wildcard: Wildcard,
+}
+
+/// Whether an arm takes the values that no other arm names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Wildcard {
+    No,
+    /// The arm at this line does.
+    At(u32),
+    /// The name stands inside another pattern (`Some(Name::A)`), and an arm has a part that takes
+    /// any value (`Some(_)`): whether it is one in the place of the name is not worked out.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +270,41 @@ fn ancestors(node: Node) -> impl Iterator<Item = Node> {
 
 fn line_of(node: Node) -> u32 {
     node.start_position().row as u32 + 1
+}
+
+fn pattern_of(arm: Node) -> Option<Node> {
+    match arm.kind() {
+        "match_arm" => arm.child_by_field_name("pattern"),
+        "case_clause" => arm.named_child(0),
+        _ => None,
+    }
+}
+
+/// Whether the pattern `around` stands for the same value as its part `part`: `A | B` and
+/// `x @ A`, or `A(..)` of its own name `A`. In every other one the part is of something inside.
+fn takes_the_place_of(around: Node, part: Node) -> bool {
+    let kind = around.kind();
+    let is_path = kind.contains("identifier") || kind.starts_with("generic_");
+    let is_same = matches!(
+        kind,
+        "as_pattern"
+            | "attribute"
+            | "captured_pattern"
+            | "case_pattern"
+            | "dotted_name"
+            | "mut_pattern"
+            | "or_pattern"
+            | "ref_pattern"
+            | "reference_pattern"
+            | "union_pattern"
+    );
+    let is_name = kind == "class_pattern" && around.named_child(0) == Some(part);
+    let mut cursor = around.walk();
+    let has_comma = around
+        .children(&mut cursor)
+        .any(|child| child.kind() == ",");
+    let is_bracket = kind == "tuple_pattern" && !has_comma;
+    is_bracket || is_path || is_same || is_name || has_field(around, "type", part)
 }
 
 struct Found {
@@ -897,28 +942,29 @@ impl Source<'_> {
     /// Whether `node` is in a pattern or a case, and of which `match`.
     fn pattern(&self, node: Node) -> Option<Option<MatchSite>> {
         let mut child = node;
+        let mut is_nested = false;
         for around in ancestors(node) {
             match around.kind() {
                 "match_pattern" if !has_field(around, "condition", child) => {
-                    return Some(self.site(around.parent()?, "match_arm"));
+                    return Some(self.site(around.parent()?, "match_arm", is_nested));
                 }
                 "case_pattern" if around.parent()?.kind() == "case_clause" => {
-                    return Some(self.site(around.parent()?, "case_clause"));
+                    return Some(self.site(around.parent()?, "case_clause", is_nested));
                 }
                 "let_condition" | "let_declaration" if has_field(around, "pattern", child) => {
                     return Some(None);
                 }
                 "expression_case" if has_field(around, "value", child) => {
-                    return Some(self.site(around, "_case"));
+                    return Some(self.site(around, "_case", false));
                 }
                 "type_case" if has_field(around, "type", child) => {
-                    return Some(self.site(around, "_case"));
+                    return Some(self.site(around, "_case", false));
                 }
                 "switch_case" if has_field(around, "value", child) => {
-                    return Some(self.site(around, "switch_"));
+                    return Some(self.site(around, "switch_", false));
                 }
                 "case_statement" if has_field(around, "value", child) => {
-                    return Some(self.site(around, "case_statement"));
+                    return Some(self.site(around, "case_statement", false));
                 }
                 "match_pattern" => return None,
                 kind if kind.contains("block")
@@ -927,14 +973,14 @@ impl Source<'_> {
                 {
                     return None;
                 }
-                _ => {}
+                _ => is_nested |= !takes_the_place_of(around, child),
             }
             child = around;
         }
         None
     }
 
-    fn site(&self, arm: Node, arms: &str) -> Option<MatchSite> {
+    fn site(&self, arm: Node, arms: &str, is_nested: bool) -> Option<MatchSite> {
         let list = arm.parent()?;
         let mut cursor = list.walk();
         let all: Vec<Node> = list
@@ -945,25 +991,35 @@ impl Source<'_> {
             kind if kind.ends_with("_statement") && kind != "compound_statement" => list,
             _ => list.parent()?,
         };
+        let wildcard = match all.iter().find(|arm| self.takes_all(**arm)) {
+            Some(arm) => Wildcard::At(line_of(*arm)),
+            None if is_nested && all.iter().any(|arm| self.has_open_part(*arm)) => {
+                Wildcard::Unknown
+            }
+            None => Wildcard::No,
+        };
         Some(MatchSite {
             line: line_of(site),
             arms: all.len(),
-            wildcard: all
-                .iter()
-                .find(|arm| self.takes_all(**arm))
-                .map(|arm| line_of(*arm)),
+            wildcard,
         })
     }
 
     fn takes_all(&self, arm: Node) -> bool {
-        let pattern = match arm.kind() {
-            "default_case" | "switch_default" => return true,
-            "case_statement" => return arm.child_by_field_name("value").is_none(),
-            "match_arm" => arm.child_by_field_name("pattern"),
-            "case_clause" if arm.child_by_field_name("guard").is_none() => arm.named_child(0),
-            _ => None,
-        };
-        pattern.is_some_and(|pattern| self.is_open(pattern))
+        match arm.kind() {
+            "default_case" | "switch_default" => true,
+            "case_statement" => arm.child_by_field_name("value").is_none(),
+            "case_clause" if arm.child_by_field_name("guard").is_some() => false,
+            _ => pattern_of(arm).is_some_and(|pattern| self.is_open(pattern)),
+        }
+    }
+
+    /// Whether something in the pattern can be `_`, `..` or a variable. A field or a guard counts
+    /// too, for only the answer "no" is used as proof.
+    fn has_open_part(&self, arm: Node) -> bool {
+        let text = pattern_of(arm).map_or("", |pattern| self.text(pattern));
+        let is_low = |word: &str| word.starts_with(|c: char| c.is_lowercase() || c == '_');
+        text.contains("..") || text.split(|c| !is_word(c)).any(is_low)
     }
 
     /// Whether a pattern fits every value.
@@ -981,7 +1037,9 @@ impl Source<'_> {
         let parts: Vec<Node> = parts.collect();
         match pattern.kind() {
             "or_pattern" | "union_pattern" => parts.iter().any(|part| self.is_open(*part)),
-            "captured_pattern" => parts.last().is_some_and(|part| self.is_open(*part)),
+            "captured_pattern" | "reference_pattern" | "ref_pattern" | "mut_pattern" => {
+                parts.last().is_some_and(|part| self.is_open(*part))
+            }
             "tuple_pattern" => parts.iter().all(|part| self.is_open(*part)),
             // With a guard there are more parts.
             "match_pattern" | "case_pattern" => parts.len() == 1 && self.is_open(parts[0]),

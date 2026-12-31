@@ -12,7 +12,7 @@ use intel_proto::{is_denied_secret_path, SymbolKind, SymbolRecord};
 use intel_store::{check_deadline, within_deadline_ms, StoreError};
 
 use crate::resolve::{is_test_symbol, name_in_file, Names};
-use crate::scope::{lang, module_at, words, Definition, Lang, Lead, Scopes, Space};
+use crate::scope::{lang, words, Definition, Lang, Lead, Scopes, Space};
 use crate::util::{
     compact_one_line_preview, is_test_path, read_redacted_slice, resolve_worktree_path,
     run_command_with_timeout,
@@ -326,13 +326,13 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// How sure it is that a use means the symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Sure {
+/// How sure it is that a use means the symbol. It is not a part of a use, for a reader could
+/// forget to ask: what is not resolved goes into another list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sure {
     /// The text leads to the definition: by an import, by a path, or by `self`.
     Resolved,
-    /// A member of a value of unknown type. Nothing else in the project has the name.
-    ByName,
+    /// Only the name is the same: a member of a value of unknown type, or one of several.
     Unresolved,
 }
 
@@ -340,7 +340,6 @@ pub enum Sure {
 pub struct Use {
     pub is_test: bool,
     pub kind: UseKind,
-    pub sure: Sure,
     pub path: String,
     pub line: u32,
     /// The function around it.
@@ -350,8 +349,36 @@ pub struct Use {
     pub site: Option<MatchSite>,
 }
 
+/// What is known to mean the symbol, and what only has its name.
+#[derive(Debug)]
+pub struct Split<T> {
+    pub resolved: Vec<T>,
+    pub unresolved: Vec<T>,
+}
+
+impl<T: Ord> Split<T> {
+    fn new() -> Self {
+        Self {
+            resolved: Vec::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, sure: Sure, own: T) {
+        match sure {
+            Sure::Resolved => self.resolved.push(own),
+            Sure::Unresolved => self.unresolved.push(own),
+        }
+    }
+
+    fn sort(&mut self) {
+        self.resolved.sort();
+        self.unresolved.sort();
+    }
+}
+
 pub struct Uses {
-    pub all: Vec<Use>,
+    pub all: Split<Use>,
     /// Other definitions of the name.
     pub definitions: BTreeSet<(String, u32)>,
     /// Places where the name means something else.
@@ -359,13 +386,12 @@ pub struct Uses {
     /// Places in comments, strings and files that are not code.
     pub mentions: BTreeSet<(String, u32)>,
     pub unread: Vec<String>,
-    pub tests: Vec<Test>,
+    pub tests: Split<Test>,
 }
 
 /// A call from a test, or from a function that a test calls.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Test {
-    pub sure: Sure,
     pub path: String,
     pub line: u32,
     pub name: Option<String>,
@@ -384,7 +410,6 @@ struct Judge<'a> {
     inheriting: HashSet<String>,
     /// All definitions of the name, also the target.
     same_name: Vec<SymbolRecord>,
-    is_only_one: bool,
 }
 
 fn owner_of(sym: &SymbolRecord) -> Option<&str> {
@@ -469,13 +494,6 @@ impl<'a> Judge<'a> {
                 _ => scopes.add(itself),
             }
         }
-        let production = same_name.iter().filter(|sym| !is_test_symbol(sym));
-        let mut homes = HashSet::new();
-        for sym in production {
-            let module = module_at(&sym.file, &symbols_in(&sym.file)?, sym.start_line);
-            homes.insert((module, owner_of(sym)));
-        }
-        let is_only_one = homes.len() <= 1;
         let kind = kinds.iter().find(|(own, _)| *own == home);
         let owner_kind = kind.map(|(_, kind)| *kind).filter(|_| owner.is_some());
         Ok(Self {
@@ -485,7 +503,6 @@ impl<'a> Judge<'a> {
             scopes,
             home,
             inheriting,
-            is_only_one,
             same_name,
         })
     }
@@ -524,7 +541,6 @@ impl<'a> Judge<'a> {
         };
         let head = path.iter().rev().nth(1).copied().unwrap_or_default();
         let is_type = head.starts_with(char::is_uppercase);
-        let unsure = self.is_only_one.then_some(Sure::Unresolved);
         match lead {
             Lead::To(home) if home == self.home => return Some(Sure::Resolved),
             Lead::Outside => return None,
@@ -543,7 +559,7 @@ impl<'a> Judge<'a> {
                 (true, _) if self.target.kind == SymbolKind::Method => Some(Sure::Unresolved),
                 (true, _) => None,
                 _ if is_type => None,
-                _ => unsure,
+                _ => Some(Sure::Unresolved),
             };
         };
         // A member is not imported but by its type.
@@ -552,12 +568,9 @@ impl<'a> Judge<'a> {
         }
         let owned_by = |name: &str| self.same_name.iter().any(|sym| owner_of(sym) == Some(name));
         if let Some(own) = itself {
-            return match own.last().is_some_and(|own| owned_by(own)) {
-                true => None,
-                // It can be inherited.
-                false if self.is_only_one => Some(Sure::ByName),
-                false => Some(Sure::Unresolved),
-            };
+            // Or else it can be inherited.
+            let is_other = own.last().is_some_and(|own| owned_by(own));
+            return (!is_other).then_some(Sure::Unresolved);
         }
         if path.len() == 1 {
             // Only variants and constants stand alone.
@@ -580,10 +593,7 @@ impl<'a> Judge<'a> {
                 || name_use.kind == UseKind::Field;
             return is_open.then_some(Sure::Unresolved);
         }
-        match self.is_only_one && has_word(&file.text, owner) {
-            true => Some(Sure::ByName),
-            false => Some(Sure::Unresolved),
-        }
+        Some(Sure::Unresolved)
     }
 
     /// What each place of the name has to do with the target.
@@ -622,12 +632,12 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     let judge = Judge::new(names, target, &scan)?;
     let judged = judge.all(&scan);
     let mut uses = Uses {
-        all: Vec::new(),
+        all: Split::new(),
         definitions: BTreeSet::new(),
         others: BTreeSet::new(),
         mentions: scan.elsewhere,
         unread: scan.unread,
-        tests: Vec::new(),
+        tests: Split::new(),
     };
     let mut helpers: BTreeMap<String, SymbolRecord> = BTreeMap::new();
     let is_enum = judge.owner_kind == Some(SymbolKind::Enum);
@@ -669,19 +679,20 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                             helpers.insert(helper.id.clone(), helper.clone());
                         }
                     }
-                    None => uses.tests.push(Test {
-                        sure,
-                        path: file.space.path.clone(),
-                        line: name_use.line,
-                        name: around.map(|sym| name_in_file(sym).to_string()),
-                        via: None,
-                    }),
+                    None => {
+                        let test = Test {
+                            path: file.space.path.clone(),
+                            line: name_use.line,
+                            name: around.map(|sym| name_in_file(sym).to_string()),
+                            via: None,
+                        };
+                        uses.tests.push(sure, test);
+                    }
                 }
             }
-            uses.all.push(Use {
+            let own = Use {
                 is_test,
                 kind,
-                sure,
                 path: file.space.path.clone(),
                 line: name_use.line,
                 inside: around.map(|sym| name_in_file(sym).to_string()),
@@ -690,15 +701,17 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     .clone()
                     .filter(|_| kind == UseKind::Implements),
                 site: name_use.site,
-            });
+            };
+            uses.all.push(sure, own);
         }
     }
     uses.all.sort();
-    uses.all.dedup();
+    uses.all.resolved.dedup();
+    uses.all.unresolved.dedup();
     let direct: HashSet<(String, Option<String>)> = uses
         .tests
+        .resolved
         .iter()
-        .filter(|test| test.sure == Sure::Resolved)
         .map(|test| (test.path.clone(), test.name.clone()))
         .collect();
     let max = if by_helper { MAX_HELPERS } else { 0 };
@@ -736,8 +749,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                 };
                 let name = Some(name_in_file(test).to_string());
                 if !direct.contains(&(file.space.path.clone(), name.clone())) {
-                    uses.tests.push(Test {
-                        sure: Sure::Resolved,
+                    uses.tests.resolved.push(Test {
                         path: file.space.path.clone(),
                         line: name_use.line,
                         name,
@@ -749,9 +761,10 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     }
     uses.tests.sort();
     // One line for each test.
-    uses.tests.dedup_by(|b, a| {
-        a.name.is_some() && (a.sure, &a.path, &a.name) == (b.sure, &b.path, &b.name)
-    });
+    let is_same =
+        |b: &mut Test, a: &mut Test| a.name.is_some() && (&a.path, &a.name) == (&b.path, &b.name);
+    uses.tests.resolved.dedup_by(is_same);
+    uses.tests.unresolved.dedup_by(is_same);
     Ok(uses)
 }
 

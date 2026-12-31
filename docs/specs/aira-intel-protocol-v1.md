@@ -119,7 +119,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
   "repo_common_dir": "/home/user/repo/.git",
   "worktree_dir": "/home/user/repo-wt",
   "tool": "aira_inspect",
-  "params": {"target": "src/app.py", "operation": "target"},
+  "params": {"target": "src/app.py", "operation": "explain"},
   "budget_tokens": 2000,
   "timeout_ms": 15000
 }
@@ -227,7 +227,7 @@ Explains a symbol or file, lists every use of a name and the tests that reach it
   - `target`, `operation`, `resolved_path?`
   - `warnings: string[]`
   - `text?: string` (with `as_text`: all of the following as lines; the other fields are then empty. In a batch, a target that failed is `CODE: target: message`)
-  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small; `?` after the kind means that only the name says so)
+  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small)
   - `doc?: string` (`outline` or `explain` of a file: its own leading doc)
   - `entries?: {path: string, files?: usize, doc?: string, symbols?: string}[]` (`outline` of a directory; `files` is the number of files in a subdirectory that is not entered)
   - `matches?: string[]` (`find`: `path:line kind name | source line`, or `path:line string in name | source line`)

@@ -53,6 +53,11 @@ pub fn within_deadline_ms(limit_ms: u64) -> u64 {
     })
 }
 
+/// The deadline of this thread, for the threads that work for it: they do not know it.
+pub fn current_deadline() -> Option<Instant> {
+    CURRENT.get().map(|c| c.at)
+}
+
 /// Refuses the lookup if the deadline of this thread has passed.
 pub fn check_deadline() -> Result<(), StoreError> {
     match CURRENT.get() {

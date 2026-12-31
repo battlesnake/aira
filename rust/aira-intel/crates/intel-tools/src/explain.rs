@@ -1,16 +1,16 @@
 //! `inspect --op explain`, `refs` and `tests`: what a symbol is, and every place that uses it, as
 //! titled lists that a small budget cuts from the end. covers: AIRA-433
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use intel_parse::{MatchSite, UseKind};
+use intel_parse::{UseKind, Wildcard};
 use intel_proto::{json_tokens, EdgeConfidence, Section, SymbolKind, SymbolRecord, TokenBudget};
 use intel_store::StoreError;
 
 use crate::doc_comments::{header_len, whole_symbol_doc};
 use crate::outline::first_fitting;
-use crate::refs::{source_line, uses_of, Sure, Test, Use, Uses};
+use crate::refs::{source_line, uses_of, Split, Test, Use, Uses};
 use crate::resolve::{is_test_symbol, name_in_file, place, Names};
 use crate::scope::sees;
 use crate::util::read_redacted_slice;
@@ -23,6 +23,7 @@ const MAX_SOURCE_CHARS: usize = 110;
 /// The least that a listed place costs. No source is read for more than can be listed.
 const PLACE_TOKENS: u32 = 10;
 const MAX_TEST_FILES: usize = 5;
+const UNRESOLVED: &str = "unresolved: the name, but not known of which type or module";
 
 fn section(title: impl Into<String>, lines: Vec<String>) -> Section {
     Section {
@@ -85,9 +86,7 @@ impl List {
 }
 
 fn use_line(own: &Use) -> Line {
-    // The mark says that only the name decides.
-    let mark = if own.sure == Sure::ByName { "?" } else { "" };
-    let mut label = format!("{}{mark}", word(own.kind));
+    let mut label = word(own.kind).to_string();
     if let Some(implementor) = &own.implementor {
         label.push_str(&format!(" {implementor}"));
     } else if let Some(inside) = &own.inside {
@@ -191,31 +190,38 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
     if is_value {
         return List::of_uses(word(UseKind::Match), uses.iter().copied());
     }
-    let mut sites: BTreeMap<(&str, MatchSite), Vec<&Use>> = BTreeMap::new();
+    // By place and number of arms, each with what is least known about a wildcard.
+    let mut sites: BTreeMap<(&str, u32, usize), (Wildcard, Vec<&Use>)> = BTreeMap::new();
     let mut lines = Vec::new();
     for own in uses {
         match own.site {
             Some(site) => {
-                sites.entry((&own.path, site)).or_default().push(own);
+                let key = (own.path.as_str(), site.line, site.arms);
+                let known = sites.entry(key).or_insert((site.wildcard, Vec::new()));
+                known.0 = known.0.max(site.wildcard);
+                known.1.push(own);
             }
             None => lines.push(use_line(own)),
         }
     }
-    let one = |((path, site), own): ((&str, MatchSite), Vec<&Use>)| {
-        let mut note = match site.wildcard {
-            Some(line) => format!("{} arms, wildcard arm at line {line}", site.arms),
-            None => format!("{} arms, no wildcard arm", site.arms),
+    let one = |((path, line, arms), (wildcard, own)): (_, (Wildcard, Vec<&Use>))| {
+        let mut note = match wildcard {
+            Wildcard::At(line) => format!("{arms} arms, wildcard arm at line {line}"),
+            Wildcard::No => format!("{arms} arms, no wildcard arm"),
+            Wildcard::Unknown => {
+                format!("{arms} arms, inside another pattern: wildcard not established")
+            }
         };
         let mut named: Vec<u32> = own.iter().map(|u| u.line).collect();
         named.dedup();
         // Then the match is not on this type alone, or some arms take several of its variants.
-        if named.len() + usize::from(site.wildcard.is_some()) < site.arms {
+        if named.len() + usize::from(matches!(wildcard, Wildcard::At(_))) < arms {
             let named: Vec<String> = named.iter().map(u32::to_string).collect();
             note += &format!(", named at line {}", named.join(","));
         }
         Line {
-            path: path.to_string(),
-            line: site.line,
+            path: str::to_string(path),
+            line,
             label: use_line(own[0]).label,
             note: Some(note),
         }
@@ -232,8 +238,8 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
 /// `inspect --op refs`.
 pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Section>, ToolError> {
     let uses = uses_of(names, target, false)?;
-    let is_sure = |own: &&Use| own.sure != Sure::Unresolved;
-    let production: Vec<&Use> = uses.all.iter().filter(|u| !u.is_test).collect();
+    let in_tests = |own: &&Use| own.is_test;
+    let production = |own: &&Use| !own.is_test;
     let mut lists = Vec::new();
     for kind in [
         UseKind::Implements,
@@ -245,8 +251,8 @@ pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Sec
         UseKind::Value,
         UseKind::Import,
     ] {
-        let own = production.iter().filter(|u| u.kind == kind);
-        let own: Vec<&Use> = own.copied().filter(is_sure).collect();
+        let own = uses.all.resolved.iter().filter(production);
+        let own: Vec<&Use> = own.filter(|u| u.kind == kind).collect();
         if own.is_empty() {
             continue;
         }
@@ -258,23 +264,28 @@ pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Sec
     if lists.is_empty() {
         lists.push(List::of_uses("uses outside of tests", std::iter::empty()));
     }
-    let unresolved: Vec<&Use> = production.iter().copied().filter(|u| !is_sure(u)).collect();
-    if !unresolved.is_empty() {
-        let title = "unresolved: the name, but not known of which type or module";
-        lists.push(List::of_uses(title, unresolved.into_iter()));
+    let own = uses.all.unresolved.iter().filter(production);
+    let unresolved = List::of_uses(UNRESOLVED, own);
+    if !unresolved.lines.is_empty() {
+        lists.push(unresolved);
     }
     let plugin = plugin_edges(names, target)?;
     if !plugin.is_empty() {
         lists.push(from_plugin(plugin));
     }
-    let mut tests: Vec<&Use> = uses.all.iter().filter(|u| u.is_test).collect();
-    // By file, as the first thing that they lose is all but the lines.
-    tests.sort_by_key(|own| (&own.path, own.line));
-    if !tests.is_empty() {
-        lists.push(List {
-            is_test: true,
-            ..List::of_uses("in tests", tests.into_iter())
-        });
+    for (title, own) in [
+        ("in tests", &uses.all.resolved),
+        ("unresolved in tests", &uses.all.unresolved),
+    ] {
+        let mut own: Vec<&Use> = own.iter().filter(in_tests).collect();
+        // By file, as the first thing that they lose is all but the lines.
+        own.sort_by_key(|own| (&own.path, own.line));
+        if !own.is_empty() {
+            lists.push(List {
+                is_test: true,
+                ..List::of_uses(title, own.into_iter())
+            });
+        }
     }
     let mut sections = vec![section("", vec![place(target)])];
     sections.extend(unread(&uses));
@@ -349,7 +360,7 @@ pub fn tests(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Se
 fn test_sections(
     names: &Names,
     target: &SymbolRecord,
-    tests: &[Test],
+    tests: &Split<Test>,
     tokens: u32,
     cap: usize,
 ) -> Vec<Section> {
@@ -365,31 +376,30 @@ fn test_sections(
             note: Some(String::new()),
         }
     };
-    let (sure, by_name): (Vec<&Test>, Vec<&Test>) =
-        tests.iter().partition(|test| test.sure == Sure::Resolved);
+    let (sure, by_name) = (&tests.resolved, &tests.unresolved);
     let title = "tests that use it, directly or by one helper";
     let mut lists = vec![List {
         title: format!("{title} ({})", sure.len()),
-        lines: sure.iter().map(|test| line(test)).collect(),
+        lines: sure.iter().map(line).collect(),
         ..List::default()
     }];
     if !by_name.is_empty() {
         lists.push(List {
             title: format!("tests where only the name says so ({})", by_name.len()),
-            lines: by_name.iter().map(|test| line(test)).collect(),
+            lines: by_name.iter().map(line).collect(),
             ..List::default()
         });
     }
     let lists = lists.into_iter().map(|list| list.cut_to(cap)).collect();
     let mut sections = render(names, lists, tokens);
-    if let Some(command) = test_command(target, &sure) {
+    if let Some(command) = test_command(target, sure) {
         sections.insert(1, section("run them", vec![command]));
     }
     sections
 }
 
 /// The command that runs these tests.
-fn test_command(target: &SymbolRecord, tests: &[&Test]) -> Option<String> {
+fn test_command(target: &SymbolRecord, tests: &[Test]) -> Option<String> {
     let all: BTreeSet<&str> = tests.iter().map(|test| test.path.as_str()).collect();
     let mut files: Vec<&str> = all.iter().take(MAX_TEST_FILES).copied().collect();
     let extension = Path::new(files.first()?).extension()?.to_str()?;
@@ -463,23 +473,26 @@ pub fn explain(
     sections.extend(unread(&uses));
     // What a section can take, so that one with many entries leaves room for the next.
     let cap = (tokens / 170).clamp(6, 40) as usize;
-    let production = || {
-        let all = uses.all.iter().filter(|u| !u.is_test);
-        all.filter(|u| u.sure != Sure::Unresolved)
-    };
+    let production = || uses.all.resolved.iter().filter(|u| !u.is_test);
     let mut lists = Vec::new();
-    let implementors = go_implementors(names, target, &lines)?;
-    if !implementors.is_empty() {
-        let title = format!(
-            "implemented by, as they have all its methods ({})",
-            implementors.len()
-        );
-        let list = List {
-            title,
-            lines: implementors,
-            ..List::default()
-        };
-        lists.push(list.cut_to(cap));
+    let implementors = go_implementors(names, target, &lines, false)?;
+    let mut with_tests = go_implementors(names, target, &lines, true)?;
+    let is_known = |own: &Line| {
+        let mut known = implementors.iter();
+        known.any(|known| (&known.path, known.line) == (&own.path, own.line))
+    };
+    with_tests.retain(|own| !is_known(own));
+    for (is_test, place, lines) in [(false, "", implementors), (true, "in tests ", with_tests)] {
+        if !lines.is_empty() {
+            let count = lines.len();
+            let list = List {
+                title: format!("implemented {place}by, as they have all its methods ({count})"),
+                is_test,
+                lines,
+                ..List::default()
+            };
+            lists.push(list.cut_to(cap));
+        }
     }
     let own: Vec<&Use> = production()
         .filter(|u| u.kind == UseKind::Implements)
@@ -487,10 +500,8 @@ pub fn explain(
     if !own.is_empty() {
         lists.push(List::of_uses("implemented or extended by", own.into_iter()).cut_to(2 * cap));
     }
-    let own = uses
-        .all
-        .iter()
-        .filter(|u| u.is_test && u.kind == UseKind::Implements && u.sure == Sure::Resolved);
+    let own = uses.all.resolved.iter();
+    let own = own.filter(|u| u.is_test && u.kind == UseKind::Implements);
     let own = List::of_uses("implemented or extended in tests by", own);
     if !own.lines.is_empty() {
         lists.push(List {
@@ -530,16 +541,10 @@ pub fn explain(
     if !plugin.is_empty() {
         lists.push(from_plugin(plugin).cut_to(cap));
     }
-    let unresolved = uses
-        .all
-        .iter()
-        .filter(|u| !u.is_test && u.sure == Sure::Unresolved);
-    let unresolved = unresolved.count();
-    if unresolved > 0 {
-        lists.push(List {
-            title: format!("{unresolved} more places have the name, but it is not known of what: operation `refs`"),
-            ..List::default()
-        });
+    let own = uses.all.unresolved.iter().filter(|u| !u.is_test);
+    let own: Vec<&Use> = own.collect();
+    if !own.is_empty() {
+        lists.push(by_function(UNRESOLVED, &own).cut_to(cap));
     }
     let used: u32 = sections.iter().map(json_tokens).sum();
     let left = tokens.saturating_sub(used);
@@ -550,20 +555,26 @@ pub fn explain(
 
 /// One line for each function that uses the symbol, with the number of its uses.
 fn by_function(title: &str, uses: &[&Use]) -> List {
-    let mut seen: HashSet<(&str, &Option<String>)> = HashSet::new();
-    let mut lines = Vec::new();
+    let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut firsts = Vec::new();
     for own in uses {
-        if own.inside.is_some() && !seen.insert((&own.path, &own.inside)) {
-            continue;
+        let key = own.inside.as_deref().map(|inside| (&*own.path, inside));
+        let count = key.map(|key| counts.entry(key).or_default());
+        if count.is_none_or(|count| {
+            *count += 1;
+            *count == 1
+        }) {
+            firsts.push((key, own));
         }
-        let same = |u: &&&Use| u.inside.is_some() && u.path == own.path && u.inside == own.inside;
-        let count = uses.iter().filter(same).count();
+    }
+    let line = |(key, own): (Option<(&str, &str)>, &&Use)| {
         let mut line = use_line(own);
-        if count > 1 {
+        if let Some(count) = key.map(|key| counts[&key]).filter(|count| *count > 1) {
             line.label.push_str(&format!(" ({count}x)"));
         }
-        lines.push(line);
-    }
+        line
+    };
+    let lines: Vec<Line> = firsts.into_iter().map(line).collect();
     List {
         title: format!("{title} ({})", lines.len()),
         lines,
@@ -653,11 +664,13 @@ fn definition(
     own
 }
 
-/// The types that have every method of a Go interface. Nothing else says that they implement it.
+/// The types that have every method of a Go interface, `with_tests` also those of tests. Nothing
+/// else says that they implement it.
 fn go_implementors(
     names: &Names,
     target: &SymbolRecord,
     lines: &[&str],
+    with_tests: bool,
 ) -> Result<Vec<Line>, ToolError> {
     if target.kind != SymbolKind::Interface || !target.file.ends_with(".go") {
         return Ok(Vec::new());
@@ -674,7 +687,7 @@ fn go_implementors(
         let own = names.store.symbols_named(names.scope, &method)?;
         let own = own
             .iter()
-            .filter(|sym| sym.name == method && !is_test_symbol(sym));
+            .filter(|sym| sym.name == method && (with_tests || !is_test_symbol(sym)));
         let own = own.filter_map(|sym| {
             let dir = sym.file.rsplit_once('/').map_or("", |(dir, _)| dir);
             let parent = sym.parent_symbol.as_deref()?;

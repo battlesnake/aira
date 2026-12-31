@@ -15,7 +15,7 @@ use intel_proto::{
 };
 use thiserror::Error;
 
-pub use deadline::{check_deadline, within_deadline_ms, DeadlineScope};
+pub use deadline::{check_deadline, current_deadline, within_deadline_ms, DeadlineScope};
 pub use intel_parse::trailing_ident_segment;
 pub use schema::{
     cosine_similarity, decode_vector, encode_vector, resolve_db_path, SCHEMA_VERSION,

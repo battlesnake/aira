@@ -17,7 +17,7 @@ pub use markdown::{
 pub use registry::ParserRegistry;
 pub use scip::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role, DefaultScipIngester};
 pub use treesitter::{trailing_ident_segment, SupportedLanguage, TreeSitterExtractor};
-pub use uses::{MatchSite, NameUse, UseKind};
+pub use uses::{MatchSite, NameUse, UseKind, Wildcard};
 
 #[derive(Debug, Error)]
 pub enum ParseError {

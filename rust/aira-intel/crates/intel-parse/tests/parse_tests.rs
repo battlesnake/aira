@@ -1003,8 +1003,11 @@ fn uses(path: &str, source: &str, name: &str) -> Vec<String> {
             text.push_str(&format!(" [{on_self}]"));
         }
         if let Some(site) = u.site {
-            let rest = site.wildcard.map(|line| format!(" rest {line}"));
-            let rest = rest.unwrap_or_default();
+            let rest = match site.wildcard {
+                intel_parse::Wildcard::No => String::new(),
+                intel_parse::Wildcard::At(line) => format!(" rest {line}"),
+                intel_parse::Wildcard::Unknown => " rest unknown".to_string(),
+            };
             text.push_str(&format!(" of {} at {}{rest}", site.arms, site.line));
         }
         text
@@ -1466,6 +1469,11 @@ fn an_arm_that_takes_everything_is_a_wildcard_in_each_form() {
         ("(_, x)", true),
         ("(_, _)", true),
         ("(..)", true),
+        ("&_", true),
+        ("ref other", true),
+        ("mut other", true),
+        ("ref mut other", true),
+        ("&Kind::B(_)", false),
         ("_ if k.is_a()", false),
         ("x @ Kind::B", false),
         ("(_, Kind::B)", false),
@@ -1477,6 +1485,50 @@ fn an_arm_that_takes_everything_is_a_wildcard_in_each_form() {
         let found = &uses("a.rs", &rust(arm), "Kind")[1];
         let rest = if is_open { " rest 4" } else { "" };
         assert_eq!(*found, format!("3 Match Kind of 2 at 2{rest}"), "{arm}");
+    }
+}
+
+/// Review round 2, blocker 3: `Some(_)` takes every other variant, but not every value.
+// verifies: AIRA-433
+#[test]
+fn a_wildcard_beside_a_nested_name_is_not_denied() {
+    let rust = |first: &str, arm: &str| {
+        let text = format!("fn f(k: K) {{\n    match k {{\n        {first} => {{}}\n        {arm} => {{}}\n        None => {{}}\n    }}\n}}\n");
+        uses("a.rs", &text, "Kind")[0].clone()
+    };
+    for (first, arm, rest) in [
+        ("Some(Kind::A)", "Some(_)", " rest unknown"),
+        ("Some(Kind::A)", "Some(other)", " rest unknown"),
+        ("Some(Kind::A)", "Some(Kind::B(_))", " rest unknown"),
+        ("Some(Kind::A)", "(..)", " rest 4"),
+        ("Some(Kind::A)", "_", " rest 4"),
+        ("Some(Kind::A)", "Some(Kind::B)", ""),
+        ("(Kind::A, 1)", "(_, 2)", " rest unknown"),
+        ("(Kind::A,)", "(x,) if x.is_b()", " rest unknown"),
+        ("(1, Kind::A)", "(x, _) if x > 1", " rest unknown"),
+        ("[Kind::A, 1]", "[_, ..]", " rest unknown"),
+        ("Way { kind: Kind::A }", "Way { .. }", " rest unknown"),
+        ("&Some(Kind::A)", "&Some(_)", " rest unknown"),
+        // The name of the outer pattern itself is not nested.
+        ("Kind::A(Some(1))", "Kind::B(_)", ""),
+        ("Kind::A { x: 1 }", "Kind::B { .. }", ""),
+        ("k @ (Kind::A | Kind::C)", "Kind::B", ""),
+        ("&Kind::A", "&Kind::B(_)", ""),
+    ] {
+        let expected = format!("3 Match Kind of 3 at 2{rest}");
+        assert_eq!(rust(first, arm), expected, "{first} / {arm}");
+    }
+    for (first, arm, rest) in [
+        ("(Kind.A, 1)", "(_, 1)", " rest unknown"),
+        ("[Kind.A]", "[Kind.B]", ""),
+        ("Way(kind=Kind.A)", "Way()", " rest unknown"),
+        ("Kind.A | Kind.B", "Kind.C", ""),
+        ("Kind(x=1)", "Kind(x=y)", ""),
+    ] {
+        let text = format!("def f(k):\n    match k:\n        case {first}:\n            pass\n        case {arm}:\n            pass\n");
+        let found = &uses("a.py", &text, "Kind")[0];
+        let expected = format!("3 Match Kind of 2 at 2{rest}");
+        assert_eq!(*found, expected, "{first} / {arm}");
     }
 }
 

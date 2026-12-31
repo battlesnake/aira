@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use crate::git;
 use crate::ledger::{is_ledger_path, parse_ledger_file};
 use crate::sqlite::{edge_record_dst_name, resolve_sync_threads};
-use crate::{check_deadline, within_deadline_ms, StoreError, WorktreeScope};
+use crate::{check_deadline, current_deadline, within_deadline_ms, StoreError, WorktreeScope};
 
 const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// A file that changed this shortly before it was read can change again within one tick of the
@@ -33,8 +33,6 @@ const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const SETTLED_AGE: Duration = Duration::from_secs(2);
 /// How many parsed files the live states keep in memory. The state in use is always kept.
 const MAX_LIVE_FILES: usize = 4096;
-/// The time to read the changed files if the request has no deadline.
-const MAX_READ_MS: u64 = 600_000;
 const MAX_PLUGIN_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// What tells one state of a file from another without reading it. The time is that of the last
@@ -501,14 +499,13 @@ pub fn compute_overlay(
     let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
     let registry = ParserRegistry::from_config(&intel_cfg)?;
     let last = state.take().filter(|last| last.config_hash == config_hash);
-    // The threads that read do not know the deadline of the request.
-    let end = Instant::now() + Duration::from_millis(within_deadline_ms(MAX_READ_MS));
+    let deadline = current_deadline();
     let read = |(path, stamp): (&String, &Option<Stamp>)| -> Option<LivePath> {
         let known = last.as_ref().and_then(|last| last.paths.get(path));
         if let Some(known) = known.filter(|known| known.is_settled && known.stamp == *stamp) {
             return Some(known.clone());
         }
-        if Instant::now() >= end {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             return None;
         }
         let found = resolve_overlay_file(wt, &wt_canon, &excludes, path);
@@ -663,6 +660,37 @@ mod tests {
         assert!(stamp.is_settled(at(1_002_000)));
         // A clock that was set back proves nothing.
         assert!(!stamp.is_settled(at(999_000)));
+    }
+
+    /// Two edits within one tick of the clock give one stamp.
+    // verifies: AIRA-431
+    #[test]
+    fn a_state_with_a_file_that_was_not_settled_is_not_current() {
+        let stamp = Some(Stamp {
+            changed: (1_000, 0),
+            inode: 1,
+            size: 1,
+        });
+        let changes = git::WorktreeDiff {
+            modified: vec!["a.py".to_string()],
+            ..Default::default()
+        };
+        for is_settled in [true, false] {
+            let known = LivePath {
+                stamp,
+                is_settled,
+                file: None,
+            };
+            let state = LiveState {
+                base_sha: "base".to_string(),
+                config_hash: [0; 32],
+                changes: changes.clone(),
+                paths: HashMap::from([("a.py".to_string(), known)]),
+                snapshot: Arc::default(),
+            };
+            let is_current = state.is_current("base", [0; 32], &changes, &[stamp]);
+            assert_eq!(is_current, is_settled);
+        }
     }
 
     // verifies: AIRA-431

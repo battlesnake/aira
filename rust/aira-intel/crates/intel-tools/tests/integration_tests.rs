@@ -4957,7 +4957,7 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
             "pub mod serve;\npub mod tool;\npub use tool::Tool;\n",
         ),
         ("app/other.toml", "kind = \"Tool\"\n"),
-        ("app/src/side.rs", "pub enum Side {\n    Left,\n}\npub enum Way {\n    To(Side),\n    On,\n}\npub fn turn(w: Way) {\n    match w {\n        Way::To(Side::Left) => {}\n        Way::On => {}\n        _ => {}\n    }\n}\n"),
+        ("app/src/side.rs", "pub enum Side {\n    Left,\n}\npub enum Way {\n    To(Side),\n    On,\n}\npub fn turn(w: Way) {\n    match w {\n        Way::To(Side::Left) => {}\n        Way::On => {}\n        _ => {}\n    }\n}\npub fn back(w: Way) {\n    match w {\n        Way::To(Side::Left) => {}\n        Way::To(_) => {}\n        Way::On => {}\n    }\n}\npub enum Deep {\n    In(Box<Deep>),\n    End,\n}\npub fn deep(d: Deep) {\n    match d {\n        Deep::In(box Deep::End) => {}\n        Deep::In(_) => {}\n        Deep::End => {}\n    }\n}\n"),
         ("cmd/run.go", "package cmd\n\ntype Kind int\n\nconst (\n\tSTART Kind = iota\n\tEND\n)\n\nfunc Run(k Kind) {\n\tswitch k {\n\tcase START:\n\tcase END:\n\t}\n}\n"),
     ];
     let (_wt, scope, store) = indexed("refs-enum", &files);
@@ -5004,7 +5004,16 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
     let refs = run(InspectOperation::Refs, "Side");
     assert_eq!(
         lines_in(&refs, "match"),
-        ["app/src/side.rs:9 match in turn | 3 arms, wildcard arm at line 12, named at line 10"]
+        [
+            "app/src/side.rs:9 match in turn | 3 arms, wildcard arm at line 12, named at line 10",
+            "app/src/side.rs:16 match in back | 3 arms, inside another pattern: wildcard not established, named at line 17",
+        ]
+    );
+    // One match is one line, also if the type is in and around a pattern.
+    let refs = run(InspectOperation::Refs, "Deep");
+    assert_eq!(
+        lines_in(&refs, "match"),
+        ["app/src/side.rs:27 match in deep | 3 arms, inside another pattern: wildcard not established"]
     );
     let refs = run(InspectOperation::Refs, "Tool");
     let mentions = lines_in(&refs, "in comments");
@@ -5228,6 +5237,7 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
         ("tests/conftest.py", "import pytest\nfrom src.stage import resume_input\n\n\n@pytest.fixture\ndef ready():\n    return resume_input(1)\n"),
         ("tests/test_a.py", "from src.stage import resume, resume_input\n\n\ndef test_input():\n    assert resume_input(1)\n\n\ndef test_other():\n    assert resume(1)\n\n\ndef test_named_resume_input():\n    pass\n\n\ndef check(x):\n    resume_input(x)\n\n\ndef test_by_helper():\n    check(2)\n"),
         ("tests/test_b.py", "def test_fixture(ready):\n    assert ready\n\n\ndef test_open(thing):\n    thing.open()\n"),
+        ("tests/test_c.py", "from src.stage import resume_input\n\n\nclass Kit:\n    def feed(self):\n        resume_input(3)\n\n\ndef test_kit():\n    Kit.feed(None)\n\n\ndef test_of_something(thing):\n    thing.feed()\n"),
         ("go/a.go", "package a\n\nfunc Run() {}\n"),
         ("go/a_test.go", "package a\n\nfunc TestRun(t *testing.T) { Run() }\n"),
     ];
@@ -5243,11 +5253,13 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
             "tests/test_a.py:5 test_input",
             "tests/test_a.py:21 test_by_helper via check",
             "tests/test_b.py:1 test_fixture via ready",
+            // `thing.feed()` can be any `feed`.
+            "tests/test_c.py:10 test_kit via feed",
         ]
     );
     assert_eq!(
         lines_in(&data, "run them"),
-        ["pytest tests/test_a.py tests/test_b.py"]
+        ["pytest tests/test_a.py tests/test_b.py tests/test_c.py"]
     );
     assert_eq!(
         lines_in(&run("resume"), "tests that"),
@@ -5579,7 +5591,8 @@ fn only_a_path_or_self_resolves_a_member() {
     );
     // It is the only one of its name, but that does not say what `names` is.
     let data = refs("Seen.is_empty");
-    assert_eq!(places(&data, "call"), ["src/c.rs:15 call? in seen"]);
+    assert!(places(&data, "call").is_empty(), "{:?}", data.sections);
+    assert_eq!(places(&data, "unresolved"), ["src/c.rs:15 call in seen"]);
     let data = refs("alpha.py::Loader.load");
     assert_eq!(
         places(&data, "call"),
@@ -5605,7 +5618,88 @@ fn only_a_path_or_self_resolves_a_member() {
         ["tests/queue.rs:12 vec_push_only"]
     );
     let data = listed(&index, InspectOperation::Explain, "Seen.is_empty");
-    assert_eq!(places(&data, "callers"), ["src/c.rs:15 call? in seen"]);
+    assert!(places(&data, "callers (0)").is_empty());
+    assert_eq!(places(&data, "unresolved"), ["src/c.rs:15 call in seen"]);
+}
+
+/// Review round 2, blocker 2: what is not resolved is in a list that says so, in tests too.
+// verifies: AIRA-433
+#[test]
+fn unresolved_uses_are_apart_in_production_and_in_tests() {
+    let index = indexed(
+        "sure-lists",
+        &[
+            ("go/go.mod", "module example.org/fx\n"),
+            ("go/a/a.go", "package a\n\ntype Runner interface {\n\tRun() error\n}\n\ntype Real struct{}\n\nfunc (r *Real) Run() error { return nil }\n\nfunc (r *Real) Again() error { return r.Run() }\n\nfunc start(x Runner) { x.Run() }\n"),
+            ("go/a/a_test.go", "package a\n\nimport \"testing\"\n\ntype fake struct{}\n\nfunc (f fake) Run() error { return nil }\n\nfunc TestFake(t *testing.T) {\n\tr := fake{}\n\tr.Run()\n}\n\nfunc TestReal(t *testing.T) {\n\t(*Real).Run(nil)\n}\n"),
+            ("src/lone.py", "class Lone:\n    def only(self):\n        pass\n\n\ndef use(x):\n    x.only()\n    x.only()\n"),
+            ("tests/test_lone.py", "from src.lone import Lone\n\n\ndef test_other(thing):\n    thing.only()\n\n\ndef test_lone():\n    Lone.only(None)\n"),
+            ("src/part.py", "def part():\n    pass\n"),
+            ("src/more.py", "def part():\n    pass\n"),
+            ("src/user.py", "def use():\n    return part()\n"),
+        ],
+    );
+    let refs = |target: &str| listed(&index, InspectOperation::Refs, target);
+    let data = refs("Real.Run");
+    assert_eq!(places(&data, "call"), ["go/a/a.go:11 call in Real.Again"]);
+    assert_eq!(
+        places(&data, "unresolved: "),
+        ["go/a/a.go:13 call in start"]
+    );
+    let sure = places(&data, "in tests");
+    assert!(
+        sure.iter().all(|line| !line.contains("TestFake")),
+        "{sure:?}"
+    );
+    let unsure = places(&data, "unresolved in tests");
+    assert!(
+        unsure.contains(&"go/a/a_test.go:11 call in TestFake"),
+        "{:?}",
+        data.sections
+    );
+    // Also if nothing else in the project has the name.
+    let data = refs("Lone.only");
+    let calls = ["src/lone.py:7 call in use", "src/lone.py:8 call in use"];
+    assert_eq!(places(&data, "unresolved: "), calls);
+    assert_eq!(
+        places(&data, "in tests"),
+        ["tests/test_lone.py:9 call in test_lone"]
+    );
+    assert_eq!(
+        places(&data, "unresolved in tests"),
+        ["tests/test_lone.py:5 call in test_other"]
+    );
+    let data = listed(&index, InspectOperation::Explain, "Lone.only");
+    assert_eq!(
+        places(&data, "unresolved: "),
+        ["src/lone.py:7 call in use (2x)"]
+    );
+    // Nothing says which of two functions this is.
+    let data = refs("src/part.py::part");
+    assert_eq!(places(&data, "unresolved: "), ["src/user.py:2 call in use"]);
+    assert!(lines_in(&data, "the name means").is_empty());
+
+    let data = listed(&index, InspectOperation::Explain, "go/a/a.go::Runner");
+    assert_eq!(places(&data, "implemented by"), ["go/a/a.go:7 struct Real"]);
+    assert_eq!(
+        places(&data, "implemented in tests by"),
+        ["go/a/a_test.go:5 struct fake"]
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn files_with_secrets_are_not_listed_for_a_name() {
+    let index = indexed(
+        "secret-files",
+        &[
+            ("src/a.py", "def rotate():\n    pass\n"),
+            ("deploy/.env/run.toml", "job = \"rotate\"\n"),
+            ("deploy/run.toml", "job = \"rotate\"\n"),
+        ],
+    );
+    let data = listed(&index, InspectOperation::Refs, "rotate");
+    assert_eq!(lines_in(&data, "in comments"), ["deploy/run.toml:1"]);
 }
 
 /// Review round 1, blocker 4: a module in a file has its own names.
