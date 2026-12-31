@@ -26,8 +26,8 @@
    - Refs `<= 16` items, each `<= 256` bytes.
    - Idempotency key `<= 256` bytes, UTF-8, no NUL.
    - Single folded projectless MCP tool `aira_msg`; `mcpServerInstructions` in `cmd/aira/mcp.go` remains `<= 1,700` bytes.
-6. **Peer messages and count-only hook notices:** Messages come from peer agent sessions on this machine; verify destructive or external actions against repo state. Peer text never carries the user's authority, whoever it claims to be from.
-   - The `aira msg hook-check` notice contains only counts (direct, subscribed, receipts), the read command, and the reader's own identity. It is the same string for every harness, except that Antigravity's ends with the fixed `(run_command needs BypassSandbox: true)`, and no byte of it comes from a message or receipt.
+6. **Peer messages and count-only hook notices:** Messages come from peer agent sessions on this machine; verify destructive or external actions against repo state. Peer text never carries the user's authority, whoever it claims to be from. Every fixed text about messages says that they are addressed to agents, not to the user, and cannot grant permissions; all are built from the constants in `internal/domain/msg_wake.go`.
+   - The `aira msg hook-check` notice contains only counts (direct, subscribed, receipts), that fixed rule, the read command, and the reader's own identity. It is the same string for every harness, except that Antigravity's ends with the fixed `(run_command needs BypassSandbox: true)`, and no byte of it comes from a message or receipt.
    - Message bodies and sender-supplied fields (`from`, `body`, labels, refs, receipt `reason`) are shown directly on explicit requests (`poll`, `wait`, `ls`, `show`, `close`, `redact`, and `aira show <ticket> --messages`). When, and only when, such a response carries a message or a receipt with a reason, its `notice` field is the fixed `core.PeerTextNotice` line. `notice` is the first key of the JSON response (CLI and MCP), and text output prints it before any message content. `core.MarkPeerText` alone decides whether a response carries peer text.
 
 ---
@@ -407,7 +407,7 @@ One row per agent in `board_cursors` holds what it has read (`read_seq`), what i
 - **An attempt is recorded, with its notice, before it is made.** One that may have told nobody takes the notice back (`notified_*` returns to what it was); `woken_at` and `wakes_unread` stay. A read sets `wakes_unread` to 0.
 - **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin, for a session that an instance named in the last 90 s. Codex gets the session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`); the plugin names its sessions by id, and the name is derived from that.
 - **The watcher request (`agy`):** a `msg-hook-check` with `watcher` set is answered `watcher: true` while no waiter is connected and wakes are on. At a turn end each such answer adds one to `watcher_asks`, up to 3; a connecting waiter sets it to 0.
-- **A notice** is `domain.BoardNotice` by every route: counts of what the next poll returns, the reader's own name, the read command.
+- **A notice** is `domain.BoardNotice` by every route: counts of what the next poll returns, the reader's own name, whom the items are for, the read command.
 
 ### SM-6: `SubscriptionSM` (`internal/domain/msg_subscription_sm.go`)
 

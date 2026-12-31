@@ -115,8 +115,8 @@ type BoardAgent struct {
 	Harness  string   `json:"harness"`
 	Projects []string `json:"projects"`
 	LastSeen string   `json:"last_seen"`
-	// Unread counts the messages posted after the agent's committed cursor that
-	// its next poll returns. Receipts are not counted.
+	// Unread counts the messages for the agent posted since its last read, which
+	// is an unscoped poll without --peek. Receipts are not counted.
 	Unread int `json:"unread"`
 	// UnreadDirect counts those that are addressed to it.
 	UnreadDirect int `json:"unread_direct"`

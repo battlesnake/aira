@@ -298,7 +298,7 @@ func TestMarkPeerText(t *testing.T) {
 			t.Errorf("%s: a failed response is marked: %q", tc.name, got)
 		}
 	}
-	if n := len(PeerTextNotice); n > 64 {
-		t.Errorf("notice is %d bytes, want about 60", n)
+	if n := len(PeerTextNotice); n > 480 {
+		t.Errorf("notice is %d bytes, and every reply with peer text carries it", n)
 	}
 }

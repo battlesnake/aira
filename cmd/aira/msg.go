@@ -339,6 +339,9 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
 	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
+	if parsed.bools["dry-run"] {
+		resp = requireDryRun(resp)
+	}
 	if renderJSON || !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -356,7 +359,10 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if result.Wake != nil {
 		suffix += " wake=" + wakeText(*result.Wake)
 	}
-	if result.Message.ID == "" {
+	if result.DryRun {
+		if result.Idempotent {
+			suffix = " (idempotent: already stored as " + result.Message.ID + ")" + strings.TrimPrefix(suffix, " (idempotent)")
+		}
 		_, _ = fmt.Fprintf(stdout, "dry run: nothing posted%s\n", suffix)
 	} else {
 		_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
@@ -373,6 +379,29 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		_, _ = fmt.Fprintln(stderr, "warning: "+warning)
 	}
 	return 0
+}
+
+// requireDryRun refuses the reply to a dry run that does not say it was one: a
+// daemon that does not know the option has posted the message.
+//
+// covers: AIRA-444
+func requireDryRun(resp core.Response) core.Response {
+	if !resp.OK {
+		return resp
+	}
+	result, err := decodeResponseData[domain.PostResult](resp)
+	if err == nil && result.DryRun {
+		return resp
+	}
+	stored := "it may have posted the message"
+	if err == nil && result.Message.ID != "" {
+		stored = "it answered with " + result.Message.ID + ", so the message was probably posted"
+	}
+	return core.Response{
+		Code:  daemon.CodeProtocol,
+		Error: daemon.CodeProtocol + ": the daemon did not confirm the dry run; " + stored + ". Is the running daemon older than this aira?",
+		Exit:  codes.ExitForCode(daemon.CodeProtocol),
+	}
 }
 
 // wakeText says in one line whether a session is woken.

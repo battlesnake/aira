@@ -737,6 +737,7 @@ func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
 	r.advance(domain.BoardNoticeRepeat)
 	r.pluginTick(true, here)
 	r.wantWake("while the instance ticks", r.post("peer", "oc-"+a), domain.WakePending, "")
+	want("the other directory's instance, while a notice for a is due", r.pluginTick(true, there), "")
 	r.advance(pluginListedFor)
 	if got := r.connectedSessions(); len(got) != 0 {
 		t.Errorf("connected after the instance is gone: %v", got)
@@ -764,6 +765,7 @@ func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
 // verifies: AIRA-435
 //
 // Only a stored direct message wakes: a dry run and a post to every session do not.
+// A dry run does not even make the connected waits look again.
 func TestBoardWakeNotForADryRunOrABroadcast(t *testing.T) {
 	r := newWakeRig(t)
 	r.wantWake("a stored message", r.post("peer", "cc-x"), domain.WakeNotWoken, "assigned name")
@@ -772,9 +774,19 @@ func TestBoardWakeNotForADryRunOrABroadcast(t *testing.T) {
 		"every session": {"all": true},
 	} {
 		args["from"], args["body"] = "peer", "y"
+		looked := r.boardNotifier.Current()
 		resp := r.handleBoardRequest(context.Background(), "msg-post", args)
 		if !resp.OK || resp.Data.(domain.PostResult).Wake != nil {
 			t.Errorf("%s: %+v", name, resp)
+		}
+		notified := false
+		select {
+		case <-looked:
+			notified = true
+		default:
+		}
+		if stored := args["dry_run"] == nil; notified != stored {
+			t.Errorf("%s: waits notified = %v, want %v", name, notified, stored)
 		}
 	}
 }
