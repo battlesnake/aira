@@ -178,12 +178,10 @@ A job on an overbooked slot says so on every face, and a slot total above the ce
   restart or resumed from idle is never refused its slots`. That case prints no reason today.
 - Trailer: `slot=overbooked` after `admission=`, only for such a job. The grant payload gains one `omitempty` boolean
   for it. The re-declare frame does not change.
-- `aira top`: `overbook` beside `lane` in the reservation cell. `cmd/aira/tui*.go` is being changed by
-  `feat/top-sort-alloc-stats` (AIRA-442), which had not merged when this was built: this one line is NOT built and
-  follows it.
+- `aira top`: `overbook` in the reservation cell, after `lane`. It stays when `lane` goes after 60 s.
 - `--tsv` and `--filter` (AIRA-437) read `cpu_overbooked` like any other field. A row whose CPU time is unreadable
-  carries the marker `cpu`, which names `cpu_usage_usec` only: `unevaluatedAlias` in `cmd/aira/listing.go` lists each
-  marker's field, so a marker never reaches a field that only starts with the same word.
+  carries the marker `cpu`, which names `cpu_usage_usec` only: `runner.ConfineMarkerFields` (AIRA-442) lists each
+  marker's fields, so a marker never reaches a field that only starts with the same word.
 - Blocked token: a proven-short waiter refused because the pool is full is named `cpu` by the main walk, which is
   true: the ceiling and the pool both refused it. No new token.
 - Daemon journal: the lane grant line gains `overbook=<0|1> pool=<P>/<N> cpu=<T>/<C> scope=<id>`. The startup line

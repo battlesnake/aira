@@ -162,7 +162,7 @@ func onTopKillKey(state tuiState) (tuiState, []tuiCmd) {
 	}
 	panel := state.Panels[viewTop]
 	row, ok := inlineSelectedRow(panel, panel.SelectedID)
-	if panel.SelectedID == "" || !ok || state.Top.SessionRollup || strings.HasPrefix(row.ID, "session:") {
+	if panel.SelectedID == "" || !ok {
 		state.TopKill = topKillArm{}
 		return state, nil
 	}
@@ -294,11 +294,6 @@ func onInlineActionStart(state tuiState, action inlineAction, descriptors []core
 	}
 	switch action.Verb {
 	case "confine-front":
-		if state.Top.SessionRollup || strings.HasPrefix(row.ID, "session:") {
-			state.InlineError = fmt.Sprintf("E_TUI_INLINE_ROW_KIND: %s applies to individual jobs, not session rollup rows", action.Label)
-			state.InlineAction = nil
-			return state, nil
-		}
 		return topFrontDispatch(state, row)
 	case topTierVerb:
 		owner := row.SessionOwner
@@ -311,11 +306,6 @@ func onInlineActionStart(state tuiState, action inlineAction, descriptors []core
 		}
 		pending.Values["session"] = owner
 	case "confine-resize":
-		if state.Top.SessionRollup || strings.HasPrefix(row.ID, "session:") {
-			state.InlineError = fmt.Sprintf("E_TUI_INLINE_ROW_KIND: %s applies to individual jobs, not session rollup rows", action.Label)
-			state.InlineAction = nil
-			return state, nil
-		}
 		state.InlineError, state.PaletteOpen = "", true
 		pending.Values[topResizeMemoryArg] = row.SuggestedResize
 		pending.Summary, pending.Stage, pending.FormArgs = row.ConfirmText, inlineStageMiniForm, []string{topResizeMemoryArg}

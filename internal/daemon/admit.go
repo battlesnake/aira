@@ -351,7 +351,10 @@ type admitWaiter struct {
 	// enqueue literal and never written again. A re-established lease (ARDR, whose
 	// record carries no signature) gets false; it is granted and never re-queued,
 	// so no lane decision ever reads it there.
-	laneKind  bool
+	laneKind bool
+	// viaLane: the small-job lane granted this waiter. Read by the recorder only
+	// (AIRA-442).
+	viaLane   bool
 	fastClass admitFastClass
 	// AIRA-438. shortMeasured is set once at enqueue: the command line's own run
 	// history says it is short (measuredShort). cpuOverbooked is set by the lane pass just
@@ -1411,6 +1414,7 @@ type admitSnapshot struct {
 	// Σ(scope-less vram) == vramOutstanding, under the same admitGranted && accounted guard.
 	vramOutstanding int64
 	scopeVRAM       map[string]int64
+	scopeCPU        map[string]int64
 
 	// AIRA-101. The slice's exclusive state, derived in the SAME locked walk as
 	// everything above so `confine --list` and a blocked launcher's progress line
@@ -1639,6 +1643,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		scopePins:        map[string]int64{},
 		vramOutstanding:  queue.vramOutstanding,
 		scopeVRAM:        make(map[string]int64, len(queue.waiters)),
+		scopeCPU:         make(map[string]int64, len(queue.waiters)),
 		scopeSmall:       map[string]bool{},
 		scopeService:     map[string]bool{},
 		scopeAutoResized: map[string]bool{},
@@ -1772,6 +1777,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// not a GPU job"), so every scope row gets an established VRAMBytes rather
 		// than an unevaluated one. Same match, same guard as scopeReserves.
 		snapshot.scopeVRAM[waiter.scopeID] = waiter.vram
+		snapshot.scopeCPU[waiter.scopeID] = waiter.cpu
 		if snapshot.laneOn && smallLease(waiter, s.smallLaneJobMax, now) {
 			snapshot.scopeSmall[waiter.scopeID] = true
 		}
@@ -3023,7 +3029,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	}
 	if !memOK {
 		if s.admitObserver != nil {
-			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), now)
+			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), tiers, now)
 		}
 		return
 	}
@@ -3158,7 +3164,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	if head == nil {
 		queue.freezeHolderSeq = 0
 	}
-	s.observeAdmitPassLocked(queue, order, now)
+	s.observeAdmitPassLocked(queue, order, tiers, now)
 }
 
 // admitFreezePhasePushed is the reported phase while a PUSHED head (AIRA-309) is

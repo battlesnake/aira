@@ -93,6 +93,7 @@ type Server struct {
 
 	mu     sync.Mutex
 	db     *store.DB
+	trends trendsCache // AIRA-442
 	scopes map[string]*scopeEntry
 	// ejecting is the in-memory guard spanning eject preconditions through the
 	// committed tombstone. Scope construction and discovery fail closed while a
@@ -1091,6 +1092,13 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 			s.OnRequest(request.Scope, request.Request)
 		}
 		wrote = s.reply(conn, responseFrame(s.confineSessions(request.Request.Args)))
+		return
+	}
+	if verb == "confine-trends" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		wrote = s.reply(conn, responseFrame(s.confineTrends(request.Request.Args)))
 		return
 	}
 	if verb == "confine-wait" {

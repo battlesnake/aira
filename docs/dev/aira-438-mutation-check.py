@@ -60,6 +60,7 @@ base.MUTATIONS = [
     ("switch-replaced-by-the-default", [(SERVER, APPLY, "	_ = laneCPUOverbook\n	s.smallLaneCPUOverbook = max(1, s.cpuCeiling()/8)\n")], d(*SERVE)),
     ("re-declare-lifts-the-pool", [(ADMIT, "if !existing.cpuOverbooked {", "if true {")], d("TestLaneOverbookedLeaseReDeclare")),
     ("list-mark-dropped", [(MANAGE, "		runner.ApplyConfineScopeCPUOverbooked(result.Scopes, snapshot.scopeCPUOverbooked)\n", "")], d(REPORT)),
+    ("top-mark-dropped", [("cmd/aira/tui_top.go", '		cell += " overbook"\n', "")], ("./cmd/aira/", ("TestTopReservationCellMarksASmallLease",))),
     ("dump-pool-dropped", [(DUMP, "row.CPUOverbookedCores = queue.cpuOutstanding, queue.cpuOverbooked", "row.CPUOverbookedCores = queue.cpuOutstanding, 0")], d(REPORT)),
     ("grant-flag-dropped", [(ADMIT, "		CPUOverbooked:             waiter.cpuOverbooked,\n", "")], d("TestLaneOverbookConcurrentAdmits")),
     ("trailer-facet-dropped", [(RCONF, '		line += " slot=overbooked"\n', "")], ("./internal/runner/", ("TestConfineTrailerNamesAnOverbookedSlot",))),

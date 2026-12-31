@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -386,61 +391,73 @@ func TestListingUnevaluatedAtAnyDepth(t *testing.T) {
 	}
 }
 
-// Each short name that a confine record can put in unevaluated_fields marks
-// exactly its own fields of the record, and no other that starts the same way.
+// runner.ConfineMarkerFields is the whole relation between a marker and the
+// fields it marks: its names are exactly the ones the code writes, every field in
+// it is a nullable field of the record that no other marker speaks for, and a
+// listing marks those fields and no other. Mutations: a prefix rule in
+// marksUnevaluated; a marker written without a row; a row nothing writes.
 func TestListingUnevaluatedMarkers(t *testing.T) {
-	fields := map[string][]string{
-		"age": {"age_seconds"}, "cap": {"cap"}, "command": {"command"}, "cpu": {"cpu_usage_usec"}, "cwd": {"cwd"}, "pane": {"pane"},
-		"peak": {"peak_rss"}, "populated": {"populated"}, "repo": {"repo", "repo_name"}, "rss": {"rss_bytes"},
-		"subtree_populated": {"subtree_populated"}, "supervisor_live": {"supervisor_live"},
-		runner.ConfineReserveFacet: {"reserve_bytes"}, runner.ConfineVRAMFacet: {"vram_bytes"},
+	written := confineMarkersWritten(t)
+	if want := sortedKeys(runner.ConfineMarkerFields); !slices.Equal(sortedKeys(written), want) {
+		t.Errorf("the code writes the markers %q (at %v), the table has %q", sortedKeys(written), written, want)
 	}
-	record := reflect.TypeFor[runner.ConfineRecord]()
-	for marker, want := range fields {
-		row := map[string]any{"unevaluated_fields": []any{marker}}
-		var marked []string
-		for _, field := range reflect.VisibleFields(record) {
-			if name, _, _ := strings.Cut(field.Tag.Get("json"), ","); name != "" {
-				if _, unevaluated, _ := lookup(row, name); unevaluated {
-					marked = append(marked, name)
-				}
-			}
-		}
-		if !slices.Equal(marked, want) {
-			t.Errorf("marker %q marks %q, want %q", marker, marked, want)
+	// Null here means something else than not evaluated, or is said otherwise.
+	unmarked := []string{"supervisor_pid", "run_estimate"}
+	marks := map[string][]string{} // field: the markers that speak for it
+	for marker, fields := range runner.ConfineMarkerFields {
+		for _, field := range fields {
+			marks[field] = append(marks[field], marker)
 		}
 	}
-	// The table above has every marker that the runner or the daemon writes.
-	var sources []string
-	for _, pattern := range []string{"../../internal/runner/*.go", "../../internal/daemon/*.go"} {
-		matches, err := filepath.Glob(pattern)
-		if err != nil || len(matches) == 0 {
-			t.Fatalf("sources %s: %v (%v)", pattern, matches, err)
+	var names []string
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[runner.ConfineRecord]()) {
+		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
+		names = append(names, name)
+		want := 0
+		if field.Type.Kind() == reflect.Pointer && options == "" && !slices.Contains(unmarked, name) {
+			want = 1
 		}
-		sources = append(sources, matches...)
+		if len(marks[name]) != want {
+			t.Errorf("the field %s has the markers %q, want %d", name, marks[name], want)
+		}
+		delete(marks, name)
 	}
-	writes := regexp.MustCompile(`UnevaluatedFields(?: = append\(record\.UnevaluatedFields,|: \[\]string\{)([^)}]*)`)
-	quoted := regexp.MustCompile(`"([a-z_]+)"`)
-	found := 0
-	for _, source := range sources {
-		if strings.HasSuffix(source, "_test.go") {
-			continue
-		}
-		text, err := os.ReadFile(source)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, write := range writes.FindAllStringSubmatch(string(text), -1) {
-			for _, marker := range quoted.FindAllStringSubmatch(write[1], -1) {
-				found++
-				if fields[marker[1]] == nil {
-					t.Errorf("%s writes the marker %q, which is not in this test's table", source, marker[1])
-				}
-			}
+	if len(marks) != 0 {
+		t.Errorf("not fields of the record: %v", marks)
+	}
+	markedBy := func(marker string) []string {
+		return slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+			_, unevaluated, _ := lookup(map[string]any{"unevaluated_fields": []any{marker}}, name)
+			return !unevaluated
+		})
+	}
+	for marker, fields := range runner.ConfineMarkerFields {
+		if got := markedBy(marker); !slices.Equal(got, fields) {
+			t.Errorf("marker %q marks %q, want %q", marker, got, fields)
 		}
 	}
-	if found < 20 {
-		t.Fatalf("found only %d markers in the sources; the pattern no longer fits them", found)
+	for _, unknown := range []string{"", "no-such-marker", "run", "peak_rss"} {
+		if got := markedBy(unknown); len(got) != 0 {
+			t.Errorf("the unknown marker %q marks %q", unknown, got)
+		}
+	}
+}
+
+// A figure is not hidden by the marker of another one whose name it begins with.
+func TestListingKeepsTheReadableNeighbours(t *testing.T) {
+	const reply = `{"scopes":[
+		{"name":"a","cpu_usage_usec":null,"cpu_reserved":4,"pane":null,"pane_error":"tmux is not installed","unevaluated_fields":["cpu","pane"]},
+		{"name":"b","cpu_usage_usec":9,"cpu_reserved":null,"pane":"w","unevaluated_fields":["cpu_reserved"]}]}`
+	for argv, want := range map[string]string{
+		"--tsv name,cpu_usage_usec,cpu_reserved,pane,pane_error": "a\tunevaluated\t4\tunevaluated\ttmux is not installed\nb\t9\tunevaluated\tw\t\n",
+		"--filter cpu_reserved=4 --tsv name":                     "a\n",
+		"--filter pane_error~tmux --tsv name":                    "a\n",
+		"--filter cpu_reserved=unevaluated --tsv name":           "b\n",
+	} {
+		stdout, stderr, exit := runReply(dataReply(reply), append([]string{"confine", "--list", "--rows", "scopes", "--no-header"}, strings.Fields(argv)...)...)
+		if stdout != want || stderr != "" || exit != 0 {
+			t.Errorf("%s: exit=%d stderr=%q\n got %q\nwant %q", argv, exit, stderr, stdout, want)
+		}
 	}
 }
 
@@ -466,6 +483,121 @@ func TestListingUnreadableCPUKeepsTheOverbookMark(t *testing.T) {
 			t.Errorf("%s: exit=%d stderr=%q\n got %q\nwant %q", argv, exit, stderr, stdout, want)
 		}
 	}
+}
+
+// verifies: AIRA-442 — with the daemon down nothing knows the slots a job holds, and
+// the list says so. Mutation: the null left without its marker.
+func TestListingDaemonDownMarksTheCPUReserved(t *testing.T) {
+	d := &daemonDispatcher{paths: daemon.Paths{SocketPath: t.TempDir() + "/missing.sock"},
+		resolveConfineSlice: func(string) (string, string, error) { return "aira.slice", "/unused", nil },
+		listConfines: func(context.Context, string, []runner.ConfineRegistryEntry) (runner.ConfineListResult, error) {
+			return runner.ConfineListResult{Verdict: "pass", Scopes: []runner.ConfineRecord{{Name: "a"}}}, nil
+		}}
+	response := d.dispatchConfineManagementOnce(context.Background(), core.Request{Verb: "confine-list", Args: map[string]any{"owner": "me"}})
+	stdout, stderr, exit := runReply(response, "confine", "--list", "--rows", "scopes", "--no-header", "--tsv", "name,cpu_reserved")
+	if stdout != "a\tunevaluated\n" || stderr != "" || exit != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
+	}
+}
+
+// confineMarkersWritten reads from the source of the whole module every marker
+// put into a ConfineRecord's UnevaluatedFields, with the places. A write in a form
+// it cannot follow fails the test.
+func confineMarkersWritten(t *testing.T) map[string][]string {
+	t.Helper()
+	fset, constants, written := token.NewFileSet(), map[string]string{}, map[string][]string{}
+	var files []*ast.File
+	for _, root := range []string{"../../internal", "../../cmd"} {
+		if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+			files = append(files, file)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nameOf := func(node ast.Expr) string {
+		switch node := node.(type) {
+		case *ast.Ident:
+			return node.Name
+		case *ast.SelectorExpr:
+			return node.Sel.Name
+		}
+		return ""
+	}
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			if spec, ok := node.(*ast.ValueSpec); ok && len(spec.Names) == len(spec.Values) {
+				for i, value := range spec.Values {
+					if literal, ok := value.(*ast.BasicLit); ok && literal.Kind == token.STRING {
+						constants[spec.Names[i].Name], _ = strconv.Unquote(literal.Value)
+					}
+				}
+			}
+			return true
+		})
+	}
+	marker := func(value ast.Expr) {
+		place := fset.Position(value.Pos())
+		text := constants[nameOf(value)]
+		if literal, ok := value.(*ast.BasicLit); ok {
+			text, _ = strconv.Unquote(literal.Value)
+		}
+		if text == "" {
+			t.Errorf("%s: cannot tell which marker this writes", place)
+			return
+		}
+		written[text] = append(written[text], fmt.Sprintf("%s:%d", filepath.Base(place.Filename), place.Line))
+	}
+	write := func(value ast.Expr) {
+		var added []ast.Expr
+		switch value := value.(type) {
+		case *ast.CompositeLit:
+			added = value.Elts
+		case *ast.CallExpr:
+			switch nameOf(value.Fun) {
+			case "append", "appendUnique":
+				if len(value.Args) > 0 && nameOf(value.Args[0]) == "UnevaluatedFields" && !value.Ellipsis.IsValid() {
+					added = value.Args[1:]
+				}
+			case "withoutConfineFacet": // only takes one away
+				return
+			}
+		}
+		if len(added) == 0 {
+			t.Errorf("%s: cannot follow this write of UnevaluatedFields", fset.Position(value.Pos()))
+		}
+		for _, one := range added {
+			if nameOf(one) != "facet" { // applyConfineScopeCharge's parameter: read at its calls
+				marker(one)
+			}
+		}
+	}
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.KeyValueExpr:
+				if nameOf(node.Key) == "UnevaluatedFields" {
+					write(node.Value)
+				}
+			case *ast.AssignStmt:
+				for i, target := range node.Lhs {
+					if nameOf(target) == "UnevaluatedFields" {
+						write(node.Rhs[min(i, len(node.Rhs)-1)])
+					}
+				}
+			case *ast.CallExpr:
+				if nameOf(node.Fun) == "applyConfineScopeCharge" {
+					marker(node.Args[2])
+				}
+			}
+			return true
+		})
+	}
+	return written
 }
 
 // `confine --status` prints a bare array, with no envelope around it.

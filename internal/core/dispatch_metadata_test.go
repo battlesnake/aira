@@ -396,7 +396,7 @@ func TestCanonicalDispatchNamesAndAliases(t *testing.T) {
 		got = append(got, descriptor.Name)
 	}
 	sort.Strings(got)
-	want := []string{"check", "claim", "confine", "confine-budget", "confine-dump", "confine-front", "confine-input", "confine-kill", "confine-list", "confine-log", "confine-reserve", "confine-resize", "confine-session-tier", "confine-sessions", "confine-stats", "confine-status", "count", "create", "drain", "eject", "find", "git", "grep", "heartbeat", "help", "id", "import", "init", "insights", "install", "intent-retire", "lease", "link", "list", "mv", "quota", "rant", "ready", "reconcile", "release", "req", "review", "set", "show", "spend", "test-report", "touch", "unlink", "worktree-audit", "worktree-register"}
+	want := []string{"check", "claim", "confine", "confine-budget", "confine-dump", "confine-front", "confine-input", "confine-kill", "confine-list", "confine-log", "confine-reserve", "confine-resize", "confine-session-tier", "confine-sessions", "confine-stats", "confine-status", "confine-trends", "count", "create", "drain", "eject", "find", "git", "grep", "heartbeat", "help", "id", "import", "init", "insights", "install", "intent-retire", "lease", "link", "list", "mv", "quota", "rant", "ready", "reconcile", "release", "req", "review", "set", "show", "spend", "test-report", "touch", "unlink", "worktree-audit", "worktree-register"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("dispatch names=%v, want=%v", got, want)
 	}

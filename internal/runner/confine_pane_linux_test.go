@@ -140,6 +140,11 @@ func TestConfineScanResolvesTheLaunchingTmuxWindow(t *testing.T) {
 		case w != nil && (r.Pane == nil || *r.Pane != *w || named):
 			t.Errorf("%s: pane=%v unevaluated=%v, want %q", name, r.Pane, r.UnevaluatedFields, *w)
 		}
+		// verifies: AIRA-442 — the server answered, so a pane that is not in its
+		// table ("gone-pane") is no tmux error.
+		if r.PaneError != "" {
+			t.Errorf("%s: pane_error=%q from a server that answered", name, r.PaneError)
+		}
 	}
 	if calls["/tmp/tmux-a"] != 1 || calls["/tmp/tmux-b"] != 1 {
 		t.Errorf("tmux calls=%v, want exactly one per server", calls)
@@ -156,6 +161,14 @@ func TestConfineScanResolvesTheLaunchingTmuxWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, r := range failed.Scopes {
+		// verifies: AIRA-442 — why there is no name, on exactly the jobs it concerns.
+		if want := map[string]string{ids["plain"]: "", ids["unreadable"]: "", ids["half-env"]: ""}; r.PaneError != "no server" {
+			if _, ok := want[r.ScopeID]; !ok || r.PaneError != "" {
+				t.Errorf("%s: pane_error=%q", r.ScopeID, r.PaneError)
+			}
+		} else if _, ok := want[r.ScopeID]; ok {
+			t.Errorf("%s is not in tmux and carries its error", r.ScopeID)
+		}
 		if r.ScopeID == ids["in-tmux-a"] && (r.Pane != nil || !confineContainsString(r.UnevaluatedFields, "pane")) {
 			t.Errorf("tmux failure: %+v, want a nil pane named unevaluated", r)
 		}
@@ -224,8 +237,17 @@ func TestTmuxWindowNamesAgainstARealServer(t *testing.T) {
 	if got := startConfineSessionName()(); got != "" {
 		t.Fatalf("outside tmux: session name %q", got)
 	}
-	if _, err := tmuxWindowNames(context.Background(), filepath.Join(dir, "nonexistent")); err == nil {
-		t.Fatal("a socket with no server answered without error")
+	// verifies: AIRA-442 — the two ways a server cannot be asked read differently.
+	// Mutation: the client's bare "exit status 1".
+	missing, dead := filepath.Join(dir, "nonexistent"), filepath.Join(dir, "dead")
+	if err := os.WriteFile(dead, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmuxWindowNames(context.Background(), missing); err == nil || err.Error() != "the tmux socket "+missing+" is missing" {
+		t.Fatalf("no socket: %v", err)
+	}
+	if _, err := tmuxWindowNames(context.Background(), dead); err == nil || !strings.HasPrefix(err.Error(), "tmux list-panes failed: ") || strings.Contains(err.Error(), "exit status") {
+		t.Fatalf("no server on the socket: %v", err)
 	}
 }
 
@@ -275,9 +297,9 @@ func TestTmuxWindowNamesTimesOutOnAWedgedServer(t *testing.T) {
 		}
 		t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 		start := time.Now()
-		_, err := tmuxWindowNames(context.Background(), "/tmp/does-not-matter")
-		if err == nil {
-			t.Fatalf("%s: a wedged tmux returned no error", name)
+		_, err := tmuxWindowNames(context.Background(), dir)
+		if err == nil || !strings.Contains(err.Error(), "no answer within 500ms") {
+			t.Fatalf("%s: a wedged tmux returned %v", name, err)
 		}
 		if elapsed := time.Since(start); elapsed > confineTmuxTimeout+2*time.Second {
 			t.Fatalf("%s: took %v, want about %v", name, elapsed, confineTmuxTimeout)
@@ -331,7 +353,7 @@ func TestTmuxWindowNamesCapsTheOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	if _, err := tmuxWindowNames(context.Background(), "/tmp/x"); err == nil {
+	if _, err := tmuxWindowNames(context.Background(), t.TempDir()); err == nil {
 		t.Fatal("output beyond the cap was accepted")
 	}
 }

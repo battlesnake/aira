@@ -50,6 +50,7 @@ type tierUndo struct{ Owner, Tier string }
 // tierSession is one row of the Tiers view.
 type tierSession struct {
 	Owner, Name     string
+	StoredName      bool   // Name is a recorded one: tmux does not name the session now
 	Tier            string // "" while the daemon's tiers are unevaluated
 	Repos           []runner.ConfineSessionRepo
 	Running, Queued int
@@ -145,7 +146,9 @@ func tierSessions(list runner.ConfineListResult, recent map[string]tierSession, 
 	}
 	past := func(owner, name string, repos []runner.ConfineSessionRepo, lastMS int64) {
 		entry := session(owner)
-		entry.Name = cmp.Or(entry.Name, name)
+		if entry.Name == "" && name != "" {
+			entry.Name, entry.StoredName = name, true
+		}
 		if !entry.working() {
 			entry.LastMS, entry.Repos = max(entry.LastMS, lastMS), repos
 		}
@@ -263,11 +266,12 @@ func (s tierSession) lastJobCell(nowMS int64, historyRead bool) string {
 }
 
 func (s tierSession) matches(needle string, labels map[string]string) bool {
-	fields := []string{s.Name, s.Owner, sessionHarnessName(s.Owner)}
+	fields := []string{s.Name, topSessionOwnerDisplay(s.Owner), sessionHarnessName(s.Owner)}
 	for _, repo := range s.Repos {
 		fields = append(fields, labels[repo.Repo])
 	}
-	return slices.ContainsFunc(fields, func(field string) bool { return strings.Contains(strings.ToLower(field), needle) })
+	return strings.HasPrefix(strings.ToLower(s.Owner), needle) ||
+		slices.ContainsFunc(fields, func(field string) bool { return strings.Contains(strings.ToLower(field), needle) })
 }
 
 // tiersViewModel is the view's table: a header row and the sessions of each
@@ -290,12 +294,14 @@ func tiersViewModel(list runner.ConfineListResult, sessions []tierSession, tiers
 				continue
 			}
 			total++
+			model.Total++
 			if session.working() {
 				working++
 			}
 			if needle != "" && !session.matches(needle, labels) {
 				continue
 			}
+			model.Shown++
 			row := tableRow{ID: session.Owner, SessionOwner: session.Owner, Band: band, Label: session.label(),
 				InspectorText: session.inspect(labels, nowMS, historyRead),
 				Cells: []string{
@@ -305,6 +311,9 @@ func tiersViewModel(list runner.ConfineListResult, sessions []tierSession, tiers
 				}}
 			if !session.working() && session.LastMS < nowMS-tiersWindow.Milliseconds() {
 				row.Style = rowStyleDim
+			}
+			if session.working() && session.StoredName {
+				row.Styles = []string{cellDim}
 			}
 			model.Rows = append(model.Rows, row)
 		}
@@ -331,12 +340,16 @@ func (s tierSession) inspect(labels map[string]string, nowMS int64, historyRead 
 	if !s.working() && s.LastMS > 0 {
 		last += " (" + time.UnixMilli(s.LastMS).Format("2006-01-02 15:04") + ")"
 	}
+	name := topPrintable(cmp.Or(s.Name, "- (no window name known)"))
+	if s.StoredName {
+		name += " (last recorded name)"
+	}
 	repos := make([]string, 0, len(s.Repos))
 	for _, repo := range s.Repos {
 		repos = append(repos, labels[repo.Repo]+" ["+repo.Repo+"]")
 	}
 	return strings.Join([]string{
-		"session: " + topPrintable(cmp.Or(s.Name, "- (no window name known)")) + "  harness: " + sessionHarnessName(s.Owner),
+		"session: " + name + "  harness: " + sessionHarnessName(s.Owner),
 		"owner: " + topPrintable(s.Owner),
 		"tier: " + cmp.Or(s.Tier, "unevaluated"),
 		fmt.Sprintf("jobs: %d running, %d queued  last job: %s", s.Running, s.Queued, last),
@@ -350,6 +363,14 @@ func topSnapshot(state tuiState) *runner.ConfineListResult {
 		return state.Top.PausedSnapshot
 	}
 	return state.Top.lastSnapshot
+}
+
+// showJobsOf opens the Jobs view limited to some of the jobs.
+func showJobsOf(state tuiState, limit topLimit) (tuiState, []tuiCmd) {
+	state.Top.Only = limit
+	state, first := refreshOrRebuildTop(state)
+	state, commands := onTUIActivate(state, viewTop)
+	return state, append(first, commands...)
 }
 
 // rebuildTiers rebuilds the Tiers view when it is the active one.
@@ -406,14 +427,15 @@ func followTierSelection(before, now []tableRow, selected string) string {
 	return ""
 }
 
-// onTiersHighlight is the operator's own move of the highlight.
+// onTiersHighlight is the operator's own move of the highlight in the Tiers or the
+// Alloc view. A band's header is no session and keeps it.
 func onTiersHighlight(state tuiState, tableRow int) tuiState {
 	state = cloneTUIState(state)
-	panel := state.Panels[viewTiers]
+	panel := state.Panels[state.Active]
 	if tableRow >= 1 && tableRow <= len(panel.Model.Rows) && panel.Model.Rows[tableRow-1].ID != "" {
 		panel.SelectedID, state.Top.Notice = panel.Model.Rows[tableRow-1].ID, ""
 	}
-	state.Panels[viewTiers] = panel
+	state.Panels[state.Active] = panel
 	return state
 }
 
@@ -443,14 +465,9 @@ func tierKeys() []topKey {
 			}
 			return sendTier(state, state.Tiers.Undo.Owner, state.Tiers.Undo.Tier)
 		}},
-		{Key: keyEscape, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
-			return dropDrag(state, "Esc was pressed"), nil
-		}},
+		{Key: keyEscape, Do: escapeKey(func(state tuiState) (tuiState, []tuiCmd) { return dropDrag(state, "Esc was pressed"), nil })},
 		{Key: keyEnter, Hint: "Enter jobs", Drop: 1, Do: onSelectedSession(func(state tuiState, row tableRow) (tuiState, []tuiCmd) {
-			state.Top.SessionOnly, state.Top.SessionOnlyName = row.ID, row.Label
-			state, first := refreshOrRebuildTop(state)
-			state, commands := onTUIActivate(state, viewTop)
-			return state, append(first, commands...)
+			return showJobsOf(state, topLimit{Label: row.Label, Owner: row.ID, ByOwner: true})
 		})},
 	}
 }
@@ -541,6 +558,27 @@ func onTierSet(state tuiState, reply json.RawMessage) tuiState {
 	return rebuildTiers(state)
 }
 
+// namesUnread is why tmux gave no window name for some listed job, "" when it did
+// for all.
+func namesUnread(state tuiState) string {
+	list := topSnapshot(state)
+	if list == nil {
+		return ""
+	}
+	for _, record := range slices.Concat(list.Scopes, list.Queued) {
+		if record.PaneError != "" {
+			return record.PaneError
+		}
+	}
+	return ""
+}
+
+// historyWanted reports whether the active view needs the run history: the Tiers
+// view for its rows, any top view for the names tmux did not give.
+func historyWanted(state tuiState) bool {
+	return state.Active == viewTiers || isTopView(state.Active) && namesUnread(state) != ""
+}
+
 func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty bool) (tuiState, []tuiCmd) {
 	panel.Status, panel.ErrorCode = panelReady, ""
 	switch {
@@ -550,9 +588,16 @@ func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty 
 		panel.Status, panel.ErrorCode = panelError, result.Sessions.Reason
 	default:
 		state.Tiers.History = result.Sessions
+		state.Top.StoredNames = map[string]string{}
+		for _, session := range result.Sessions.Sessions {
+			state.Top.StoredNames[session.Owner] = session.SessionName
+		}
+		if list := topSnapshot(state); list != nil {
+			state = rebuildTopFromSnapshot(state, *list)
+		}
 	}
 	state.Panels[viewTiers] = panel
-	state = rebuildTiers(state)
+	state = rebuildShown(state)
 	if dirty {
 		return requestPanelRefresh(state, viewTiers)
 	}
@@ -560,7 +605,7 @@ func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty 
 }
 
 func scheduleTiersHistory(state tuiState) (tuiState, []tuiCmd) {
-	if state.Active != viewTiers || state.PendingRefresh[viewTiers] {
+	if !historyWanted(state) || state.PendingRefresh[viewTiers] {
 		return state, nil
 	}
 	state.PendingRefresh[viewTiers] = true
@@ -593,14 +638,10 @@ func tiersFooter(state tuiState) string {
 }
 
 func tiersTitle(state tuiState) string {
-	badges := ""
 	if state.Top.Paused {
-		badges += " [PAUSED · Space to resume]"
+		return tview.Escape(" Session tiers [PAUSED · Space to resume] ")
 	}
-	if state.Tiers.FilterText != "" {
-		badges += " [filter:" + topPrintable(state.Tiers.FilterText) + "]"
-	}
-	return " Session tiers" + tview.Escape(badges) + " "
+	return " Session tiers "
 }
 
 // bandTable is a table whose band rows are drawn as one line across it: a tview

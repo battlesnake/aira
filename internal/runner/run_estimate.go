@@ -26,6 +26,7 @@ const (
 	RunEstimateRedeclared = "redeclared"
 
 	runEstimateMinRuns     = 5
+	runEstimateOwnRuns     = 3
 	runEstimateTightSpread = 2
 	runEstimateLooseSpread = 4
 )
@@ -37,12 +38,14 @@ func (e RunEstimate) Loose() bool { return e.P90MS > runEstimateLooseSpread*e.P1
 
 // EstimateRun picks the run-time figure from the two histories admission read:
 // the exact command's, however wide, else the command family's when that one is
-// not loose. It returns nil and the reason when neither has enough runs.
+// not loose. A command with three or four runs of its own has shown that it is not
+// new, so its family does not speak for it. It returns nil and the reason when
+// there is no figure.
 func EstimateRun(exact, family PeakRSSStats) (*RunEstimate, string) {
-	if exact.WallSampleCount >= runEstimateMinRuns {
+	if exact.TimedRuns >= runEstimateMinRuns {
 		return runEstimateFrom(RunEstimateExact, exact), ""
 	}
-	if family.WallSampleCount >= runEstimateMinRuns {
+	if exact.TimedRuns < runEstimateOwnRuns && family.TimedRuns >= runEstimateMinRuns {
 		if estimate := runEstimateFrom(RunEstimateFamily, family); !estimate.Loose() {
 			return estimate, ""
 		}
@@ -51,7 +54,7 @@ func EstimateRun(exact, family PeakRSSStats) (*RunEstimate, string) {
 }
 
 func runEstimateFrom(basis string, stats PeakRSSStats) *RunEstimate {
-	return &RunEstimate{Basis: basis, Runs: stats.WallSampleCount, P10MS: stats.P10WallMS, P50MS: stats.P50WallMS, P90MS: stats.P90WallMS}
+	return &RunEstimate{Basis: basis, Runs: stats.TimedRuns, P10MS: stats.P10RunMS, P50MS: stats.P50RunMS, P90MS: stats.P90RunMS}
 }
 
 // ConfineRunInfo is what the daemon knows about one job's run time.

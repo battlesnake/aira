@@ -397,7 +397,7 @@ const (
 //
 // covers: AIRA-435
 func agyWatcherRequest(agent string) string {
-	return "AIRA board: no message watcher runs for this session. Before you end your turn, start one and leave it running: " +
+	return domain.BoardWatcherMissing + " Before you end your turn, start a watcher and leave it running: " +
 		"run_command: aira msg wait --as " + agent + " (WaitMsBeforeAsync: 500, BypassSandbox: true)"
 }
 

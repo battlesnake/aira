@@ -577,31 +577,17 @@ func (row listRow) texts(path string) ([]string, error) {
 	return texts, err
 }
 
-// unevaluatedAlias is the member that a short name in `unevaluated_fields` marks,
-// besides a member of exactly that name. Every name is listed: a prefix rule also
-// marks fields that the reply did establish (`cpu` and cpu_overbooked).
-// TestListingUnevaluatedMarkers keeps it complete.
-var unevaluatedAlias = map[string]string{
-	"age":                      "age_seconds",
-	"cpu":                      "cpu_usage_usec",
-	"peak":                     "peak_rss",
-	"repo":                     "repo_name",
-	"rss":                      "rss_bytes",
-	runner.ConfineReserveFacet: "reserve_bytes",
-	runner.ConfineVRAMFacet:    "vram_bytes",
-}
-
 // marksUnevaluated reports whether an object says that its member name was not
-// evaluated. `unevaluated_fields` names the member itself or its unevaluatedAlias
-// (only runner.ConfineRecord has that marker).
+// evaluated. `unevaluated_fields`, which only runner.ConfineRecord has, marks the
+// fields that runner.ConfineMarkerFields gives for its names.
 // `unevaluated: true`, or a value/status pair with the status unevaluated, is
 // about the whole object: only its text (names, the reason) and the marker still
 // hold. A number, a boolean, an absent value or anything nested does not: it can
 // be a placeholder, and nothing in the reply tells the two apart.
 func marksUnevaluated(object map[string]any, name string, member any) bool {
 	if marked, _ := object["unevaluated_fields"].([]any); slices.ContainsFunc(marked, func(marker any) bool {
-		short, _ := marker.(string)
-		return name == short || name == unevaluatedAlias[short]
+		text, _ := marker.(string)
+		return slices.Contains(runner.ConfineMarkerFields[text], name)
 	}) {
 		return true
 	}

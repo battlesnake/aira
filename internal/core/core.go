@@ -1829,6 +1829,15 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			_ = stringArg(args, "owner")
 			return nil, errors.New("E_CONFINE_UNAVAILABLE: confine-sessions requires the project-less daemon transport")
 		}},
+		// AIRA-442. Read by the Stats view of `aira top`; CLI too, no MCP tool.
+		"confine-trends": {Name: "confine-trends", Usage: "confine --trends [--since 1h|24h|7d] [--owner ID] [--json]", Args: []ArgSpec{
+			stringSpec("since", false, false, "The window: 1h, 24h (default) or 7d"),
+			stringSpec("owner", false, false, "Caller owner identity"),
+		}, Safety: SafetyRead, Example: []string{"--since", "1h"}, Run: func(_ context.Context, args *argAccessor) (any, error) {
+			_ = stringArg(args, "since")
+			_ = stringArg(args, "owner")
+			return nil, errors.New("E_CONFINE_UNAVAILABLE: confine-trends requires the project-less daemon transport")
+		}},
 		// AIRA (admission-counter rebuild) S18. A NEW verb, on the SAME
 		// project-less-history reasoning as confine-budget above: `aira confine
 		// --dump <file>` writes the daemon's admission/utilisation records as
@@ -2057,6 +2066,7 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 		"confine-budget":   {summary: "Report observed peak RSS against the budget actually granted, and recommend (never apply) a change; the worst 50 actionable subjects by default", safety: SafetyRead, example: []string{}},
 		"confine-stats":    {summary: "Summarise machine-wide confine execution history by command, session, outcome, slowest, wasted reservation, OOM, or failure", safety: SafetyRead, example: []string{"--by", "command", "--limit", "10"}},
 		"confine-sessions": {summary: "List the sessions that ran a confined job lately, and the last job of each session with a tier: names, repositories, last job. `aira top`'s Tiers view is the live form", safety: SafetyRead, example: []string{"--since", "7d"}},
+		"confine-trends":   {summary: "Summarise the recorded utilisation, queue depth, admission waits and job ends over the last hour, day or week; no command text. `aira top`'s Stats view is the live form", safety: SafetyRead, example: []string{"--since", "1h"}},
 		// AIRA (admission-counter rebuild) S18. CLI-only (see the Include
 		// exclusion list below): the target file belongs to the invoking
 		// process's own filesystem.
@@ -2145,7 +2155,7 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 			name != "confine" && name != "confine-reserve" && name != "confine-status" && name != "confine-dump" && name != "drain" && name != "install" &&
 				// AIRA-381: the owner sets session tiers from `aira top` or the CLI;
 				// no MCP tool or Skill action reaches it (L6).
-				name != "confine-session-tier" && name != "confine-sessions"
+				name != "confine-session-tier" && name != "confine-sessions" && name != "confine-trends"
 		spec.Example = copyExample(entry.example)
 		spec.Operations = append([]OperationSpec(nil), entry.operations...)
 		verbs[name] = spec

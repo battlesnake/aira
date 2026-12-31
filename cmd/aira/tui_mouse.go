@@ -45,13 +45,8 @@ type mouseTarget struct {
 	Row   int  // a table row, 1 for the first
 	RowID string
 	Band  string
-	Sort  topSortMode // a sortable column's header
-}
-
-// topSortColumns are the Jobs headers that sort. `s` also has "waste", which has
-// no column of its own.
-var topSortColumns = map[string]topSortMode{
-	"SLOT": topSortSlot, "AGE": topSortAge, "RESERVATION": topSortBooked, "RAM": topSortRAM, "CPU CORES": topSortCPU,
+	// Header is a column of the Jobs view whose header this is, 1 for the first.
+	Header int
 }
 
 // onTUIMouse is one left-button action or, during a drag, one motion with the
@@ -72,6 +67,8 @@ func onTUIMouse(state tuiState, target mouseTarget, action tview.MouseAction) (n
 		switch state.Active {
 		case viewTop:
 			state = onTopHighlight(state, target.Row)
+		case viewAlloc:
+			state = onTiersHighlight(state, target.Row)
 		case viewTiers:
 			state = onTiersHighlight(state, target.Row)
 			if row, ok := inlineSelectedRow(state.Panels[viewTiers], target.RowID); ok && target.RowID != "" {
@@ -99,8 +96,8 @@ func onTUIMouse(state tuiState, target mouseTarget, action tview.MouseAction) (n
 			return state, nil, target.Key
 		case again:
 			return state, nil, keyEnter
-		case target.Sort != "":
-			state.Top.SortMode, state.Top.Notice = target.Sort, ""
+		case target.Header > 0:
+			state.Top.Sort, state.Top.Notice = state.Top.Sort.to(target.Header-1), ""
 			state, commands = refreshOrRebuildTop(state)
 		}
 	}
@@ -116,9 +113,11 @@ func dropDrag(state tuiState, why string) tuiState {
 	return state
 }
 
-// dropSilentDrag ends a drag that has had no report for dragSilence.
+// dropSilentDrag ends a drag that has had no report for dragSilence, and says so
+// even when the pointer had not left the pressed line.
 func dropSilentDrag(state tuiState) tuiState {
 	if drag := state.Mouse.Drag; drag.Owner != "" && time.Since(drag.Seen) > dragSilence {
+		state.Mouse.Drag.Moving = true
 		return dropDrag(state, "the pointer was still for too long")
 	}
 	return state
@@ -240,7 +239,7 @@ func (r *tuiRuntime) mouseTargetAt(x, y int) mouseTarget {
 	rows := r.state.Panels[r.state.Active].Model.Rows
 	switch {
 	case row == 0 && r.state.Active == viewTop && column >= 0:
-		target.Sort = topSortColumns[table.GetCell(0, column).Text]
+		target.Header = column + 1
 	case row > 0:
 		target.Row = row
 		if isTopView(r.state.Active) && row <= len(rows) {

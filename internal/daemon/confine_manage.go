@@ -253,6 +253,7 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 		// scope's declared --vram (0 = "not a GPU job") onto its row, a scope the
 		// ledger holds no record for left unevaluated.
 		runner.ApplyConfineScopeVRAM(result.Scopes, snapshot.scopeVRAM)
+		runner.ApplyConfineScopeCPU(result.Scopes, snapshot.scopeCPU)
 		// Stamp service class and AIRA-356 auto-resize state from the same snapshot.
 		runner.ApplyConfineScopeService(result.Scopes, snapshot.scopeService)
 		runner.ApplyConfineScopeAutoResized(result.Scopes, snapshot.scopeAutoResized)

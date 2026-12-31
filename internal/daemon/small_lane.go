@@ -255,6 +255,7 @@ func (s *Server) smallLanePassLocked(queue *sliceQueue, order []*admitWaiter, ga
 		occ = nextOcc
 		waiter.cpuOverbooked = overbook // before the grant, whose re-derive counts it
 		s.grantWaiterLocked(queue, waiter, liveAnon)
+		waiter.viaLane = true
 		inPassRAM = addClamp(inPassRAM, waiter.ledgerCharge())
 		if waiter.vram > 0 {
 			inPassVRAM = addClamp(inPassVRAM, waiter.vram)

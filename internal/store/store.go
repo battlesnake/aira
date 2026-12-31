@@ -906,7 +906,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 
 const (
 	stateSchemaVersion   = 5
-	confineSchemaVersion = 5
+	confineSchemaVersion = 6
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -1318,8 +1318,16 @@ func initConfineDB(ctx context.Context, db *sql.DB) error {
 			}
 		}
 		if version < 5 {
-			if err := addConfineRunNames(ctx, conn); err != nil {
+			if err := addConfineColumns(ctx, conn, "confine_runs", "repo_name TEXT", "session_name TEXT"); err != nil {
 				return fmt.Errorf("add the confine_runs name columns for schema version 5: %w", err)
+			}
+		}
+		if version < 6 {
+			if err := addConfineColumns(ctx, conn, "confine_admit_observations", grantColumns...); err != nil {
+				return fmt.Errorf("add the grant columns for schema version 6: %w", err)
+			}
+			if err := addConfineColumns(ctx, conn, "confine_memory_samples", sampleColumns...); err != nil {
+				return fmt.Errorf("add the sample columns for schema version 6: %w", err)
 			}
 		}
 		for _, statement := range confineSchemaDDL() {
@@ -1356,19 +1364,26 @@ func rebuildConfineSessionTiers(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-// addConfineRunNames gives an existing confine_runs the two display-name columns
-// (AIRA-434). It adds only what is absent, so it can run again after an older
-// binary has set the version back.
-func addConfineRunNames(ctx context.Context, conn *sql.Conn) error {
-	columns, err := sqliteTableColumns(ctx, conn, "confine_runs")
+// What the Statistics view needs recorded (AIRA-442). NULL is not recorded.
+var (
+	grantColumns  = []string{"tier TEXT", "job_priority TEXT", "pushed INTEGER", "lane INTEGER"}
+	sampleColumns = []string{"slice_cap_bytes INTEGER", "slice_cpu_usage_usec INTEGER", "cpu_pressure_some_avg10 REAL", "vram_reserved_bytes INTEGER", "vram_free_bytes INTEGER"}
+)
+
+// addConfineColumns gives an existing table the nullable columns ("name TYPE") it
+// lacks, so it can run again after an older binary has set the version back. A
+// table that does not exist is left to the create list.
+func addConfineColumns(ctx context.Context, conn *sql.Conn, table string, definitions ...string) error {
+	columns, err := sqliteTableColumns(ctx, conn, table)
 	if err != nil || len(columns) == 0 {
 		return err
 	}
-	for _, name := range []string{"repo_name", "session_name"} {
+	for _, definition := range definitions {
+		name, _, _ := strings.Cut(definition, " ")
 		if slices.Contains(columns, name) {
 			continue
 		}
-		if _, err := conn.ExecContext(ctx, `ALTER TABLE confine_runs ADD COLUMN `+name+` TEXT`); err != nil {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+definition); err != nil {
 			return err
 		}
 	}
@@ -1703,7 +1718,8 @@ func confineSchemaDDL() []string {
             worker_booked_cpu INTEGER NOT NULL,
             all_leases INTEGER NOT NULL,
             all_booked_bytes INTEGER NOT NULL,
-            all_booked_cpu INTEGER NOT NULL
+            all_booked_cpu INTEGER NOT NULL,
+            ` + strings.Join(grantColumns, ", ") + `
         )`,
 		`CREATE INDEX IF NOT EXISTS confine_admit_observations_at
             ON confine_admit_observations(decided_at_ms)`,
@@ -1720,7 +1736,8 @@ func confineSchemaDDL() []string {
             cpu_booked INTEGER NOT NULL,
             cpu_total INTEGER NOT NULL,
             queued INTEGER NOT NULL,
-            lost_observations INTEGER NOT NULL
+            lost_observations INTEGER NOT NULL,
+            ` + strings.Join(sampleColumns, ", ") + `
         )`,
 		// AIRA-418. Counts only: no argument, path, ticket text or session id.
 		`CREATE TABLE IF NOT EXISTS verb_use (
