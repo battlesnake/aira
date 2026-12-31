@@ -223,13 +223,12 @@ func TestBoardValidationHelpers(t *testing.T) {
 
 		// SummarizeReceipts.
 		sum := SummarizeReceipts([]Receipt{
-			{State: ReceiptStateSeen},
 			{State: ReceiptStateAcked},
 			{State: ReceiptStateAcked},
 			{State: ReceiptStateNacked},
 			{State: ReceiptStateDone},
 		})
-		if sum != (ReceiptSummary{Seen: 1, Acked: 2, Nacked: 1, Done: 1}) {
+		if sum != (ReceiptSummary{Acked: 2, Nacked: 1, Done: 1}) {
 			t.Fatalf("SummarizeReceipts = %+v", sum)
 		}
 	})
@@ -736,33 +735,23 @@ func TestReceiptSM_Matrix(t *testing.T) {
 
 	matrix := []testCase{
 		// From None
-		{"None + Seen -> Seen", ReceiptStateNone, "", ReceiptEventMarkSeen, "", ReceiptStateSeen, "", true, "", nil},
 		{"None + Ack -> Acked", ReceiptStateNone, "", ReceiptEventAck, "on it", ReceiptStateAcked, "on it", true, "", nil},
 		{"None + Nack -> Nacked", ReceiptStateNone, "", ReceiptEventNack, "blocked", ReceiptStateNacked, "blocked", true, "", nil},
 		{"None + Done -> Done", ReceiptStateNone, "", ReceiptEventDone, "PR #9", ReceiptStateDone, "PR #9", true, "", nil},
 
-		// From Seen
-		{"Seen + Seen -> no-op", ReceiptStateSeen, "", ReceiptEventMarkSeen, "", ReceiptStateSeen, "", false, "", nil},
-		{"Seen + Ack -> Acked", ReceiptStateSeen, "", ReceiptEventAck, "", ReceiptStateAcked, "", true, "", nil},
-		{"Seen + Nack -> Nacked", ReceiptStateSeen, "", ReceiptEventNack, "rate limited", ReceiptStateNacked, "rate limited", true, "", nil},
-		{"Seen + Done -> Done", ReceiptStateSeen, "", ReceiptEventDone, "", ReceiptStateDone, "", true, "", nil},
-
 		// From Acked
-		{"Acked + Seen -> E_MSG_TRANSITION_INVALID", ReceiptStateAcked, "ok", ReceiptEventMarkSeen, "", ReceiptStateAcked, "ok", false, CodeMsgTransitionInvalid, []string{"nack", "done"}},
 		{"Acked + Ack(same reason) -> no-op", ReceiptStateAcked, "ok", ReceiptEventAck, "ok", ReceiptStateAcked, "ok", false, "", nil},
 		{"Acked + Ack(different reason) -> E_MSG_RECEIPT_CONFLICT", ReceiptStateAcked, "ok", ReceiptEventAck, "different", ReceiptStateAcked, "ok", false, CodeMsgReceiptConflict, nil},
 		{"Acked + Nack -> Nacked (mid-flight block)", ReceiptStateAcked, "ok", ReceiptEventNack, "hit blocker", ReceiptStateNacked, "hit blocker", true, "", nil},
 		{"Acked + Done -> Done (work finished)", ReceiptStateAcked, "ok", ReceiptEventDone, "merged", ReceiptStateDone, "merged", true, "", nil},
 
 		// From Nacked (terminal)
-		{"Nacked + Seen -> E_MSG_TRANSITION_INVALID", ReceiptStateNacked, "nope", ReceiptEventMarkSeen, "", ReceiptStateNacked, "nope", false, CodeMsgTransitionInvalid, nil},
 		{"Nacked + Ack -> E_MSG_TRANSITION_INVALID", ReceiptStateNacked, "nope", ReceiptEventAck, "", ReceiptStateNacked, "nope", false, CodeMsgTransitionInvalid, nil},
 		{"Nacked + Nack(same reason) -> no-op", ReceiptStateNacked, "nope", ReceiptEventNack, "nope", ReceiptStateNacked, "nope", false, "", nil},
 		{"Nacked + Nack(different reason) -> E_MSG_RECEIPT_CONFLICT", ReceiptStateNacked, "nope", ReceiptEventNack, "other", ReceiptStateNacked, "nope", false, CodeMsgReceiptConflict, nil},
 		{"Nacked + Done -> E_MSG_TRANSITION_INVALID", ReceiptStateNacked, "nope", ReceiptEventDone, "", ReceiptStateNacked, "nope", false, CodeMsgTransitionInvalid, nil},
 
 		// From Done (terminal)
-		{"Done + Seen -> E_MSG_TRANSITION_INVALID", ReceiptStateDone, "shipped", ReceiptEventMarkSeen, "", ReceiptStateDone, "shipped", false, CodeMsgTransitionInvalid, nil},
 		{"Done + Ack -> E_MSG_TRANSITION_INVALID", ReceiptStateDone, "shipped", ReceiptEventAck, "", ReceiptStateDone, "shipped", false, CodeMsgTransitionInvalid, nil},
 		{"Done + Nack -> E_MSG_TRANSITION_INVALID", ReceiptStateDone, "shipped", ReceiptEventNack, "oops", ReceiptStateDone, "shipped", false, CodeMsgTransitionInvalid, nil},
 		{"Done + Done(same reason) -> no-op", ReceiptStateDone, "shipped", ReceiptEventDone, "shipped", ReceiptStateDone, "shipped", false, "", nil},
@@ -867,8 +856,6 @@ func TestReceiptSM_GuardsAndWireProjection(t *testing.T) {
 
 	// Guard 4: Reason rules.
 	rReason, _ := NewReceiptSM("MSG-21", "recip-b")
-	_, err = rReason.Transition(&parentDirect, ReceiptEvent{Kind: ReceiptEventMarkSeen, By: "recip-b", Reason: "nope", Now: t0})
-	assertBoardErrCode(t, err, CodeMsgInvalid)
 	_, err = rReason.Transition(&parentDirect, ReceiptEvent{Kind: ReceiptEventNack, By: "recip-b", Reason: "   ", Now: t0})
 	assertBoardErrCode(t, err, CodeMsgReasonRequired)
 	_, err = rReason.Transition(&parentDirect, ReceiptEvent{Kind: ReceiptEventAck, By: "recip-b", Reason: strings.Repeat("x", MaxMsgReasonBytes+1), Now: t0})
@@ -880,134 +867,6 @@ func TestReceiptSM_GuardsAndWireProjection(t *testing.T) {
 	rExp, _ := NewReceiptSM("MSG-23", "recip-b")
 	_, err = rExp.Transition(&parentExp, ReceiptEvent{Kind: ReceiptEventAck, By: "recip-b"})
 	assertBoardErrCode(t, err, CodeMsgInvalid)
-}
-
-// --- SM-5: CursorSM Exhaustive Matrix & Crash-Recovery Tests ---
-
-func TestCursorSM_Matrix(t *testing.T) {
-	log, err := RestoreBoardLogSM(20, 0)
-	if err != nil {
-		t.Fatalf("RestoreBoardLogSM: %v", err)
-	}
-
-	makeCursor := func(t *testing.T, state CursorState, c, d int64) CursorSM {
-		t.Helper()
-		sm, err := RestoreCursorSM("agent-a", state, c, d)
-		if err != nil {
-			t.Fatalf("RestoreCursorSM(%s,%d,%d): %v", state, c, d, err)
-		}
-		return sm
-	}
-
-	type opKind string
-	const (
-		opDeliver          opKind = "deliver"
-		opCommit           opKind = "commit"
-		opDeliverAndCommit opKind = "deliver_and_commit"
-		opReset            opKind = "reset"
-	)
-
-	cases := []struct {
-		name        string
-		startState  CursorState
-		startC      int64
-		startD      int64
-		op          opKind
-		seq         int64
-		wantState   CursorState
-		wantC       int64
-		wantD       int64
-		wantChanged bool
-		wantErr     string
-	}{
-		// From Uninitialized
-		{"Uninit + Deliver(0) -> Clean(0)", CursorStateUninitialized, 0, 0, opDeliver, 0, CursorStateClean, 0, 0, true, ""},
-		{"Uninit + Deliver(5) -> Pending(0,5)", CursorStateUninitialized, 0, 0, opDeliver, 5, CursorStatePending, 0, 5, true, ""},
-		{"Uninit + Commit(5) -> Clean(5)", CursorStateUninitialized, 0, 0, opCommit, 5, CursorStateClean, 5, 5, true, ""},
-		{"Uninit + DeliverAndCommit(5) -> Clean(5)", CursorStateUninitialized, 0, 0, opDeliverAndCommit, 5, CursorStateClean, 5, 5, true, ""},
-		{"Uninit + Reset(5) -> Clean(5)", CursorStateUninitialized, 0, 0, opReset, 5, CursorStateClean, 5, 5, true, ""},
-		{"Uninit + Deliver(21) -> E_MSG_CURSOR_AHEAD", CursorStateUninitialized, 0, 0, opDeliver, 21, CursorStateUninitialized, 0, 0, false, CodeMsgCursorAhead},
-		{"Uninit + Commit(-1) -> E_MSG_INVALID", CursorStateUninitialized, 0, 0, opCommit, -1, CursorStateUninitialized, 0, 0, false, CodeMsgInvalid},
-
-		// From Clean(5)
-		{"Clean(5) + Deliver(3) -> Clean(5) no-op", CursorStateClean, 5, 5, opDeliver, 3, CursorStateClean, 5, 5, false, ""},
-		{"Clean(5) + Deliver(5) -> Clean(5) no-op", CursorStateClean, 5, 5, opDeliver, 5, CursorStateClean, 5, 5, false, ""},
-		{"Clean(5) + Deliver(10) -> Pending(5,10)", CursorStateClean, 5, 5, opDeliver, 10, CursorStatePending, 5, 10, true, ""},
-		{"Clean(5) + Commit(4) -> E_MSG_CURSOR_REGRESSION", CursorStateClean, 5, 5, opCommit, 4, CursorStateClean, 5, 5, false, CodeMsgCursorRegression},
-		{"Clean(5) + Commit(5) -> Clean(5) no-op", CursorStateClean, 5, 5, opCommit, 5, CursorStateClean, 5, 5, false, ""},
-		{"Clean(5) + Commit(12) -> Clean(12)", CursorStateClean, 5, 5, opCommit, 12, CursorStateClean, 12, 12, true, ""},
-		{"Clean(5) + Commit(21) -> E_MSG_CURSOR_AHEAD", CursorStateClean, 5, 5, opCommit, 21, CursorStateClean, 5, 5, false, CodeMsgCursorAhead},
-		{"Clean(5) + DeliverAndCommit(4) -> E_MSG_CURSOR_REGRESSION", CursorStateClean, 5, 5, opDeliverAndCommit, 4, CursorStateClean, 5, 5, false, CodeMsgCursorRegression},
-		{"Clean(5) + DeliverAndCommit(5) -> Clean(5) no-op", CursorStateClean, 5, 5, opDeliverAndCommit, 5, CursorStateClean, 5, 5, false, ""},
-		{"Clean(5) + DeliverAndCommit(12) -> Clean(12)", CursorStateClean, 5, 5, opDeliverAndCommit, 12, CursorStateClean, 12, 12, true, ""},
-		{"Clean(5) + Reset(2) -> Clean(2) (allowed rewind)", CursorStateClean, 5, 5, opReset, 2, CursorStateClean, 2, 2, true, ""},
-		{"Clean(5) + Reset(5) -> Clean(5) no-op", CursorStateClean, 5, 5, opReset, 5, CursorStateClean, 5, 5, false, ""},
-		{"Clean(5) + Reset(21) -> E_MSG_CURSOR_AHEAD", CursorStateClean, 5, 5, opReset, 21, CursorStateClean, 5, 5, false, CodeMsgCursorAhead},
-
-		// From Pending(5, 10)
-		{"Pending(5,10) + Deliver(8) -> Pending(5,10) no-op", CursorStatePending, 5, 10, opDeliver, 8, CursorStatePending, 5, 10, false, ""},
-		{"Pending(5,10) + Deliver(10) -> Pending(5,10) no-op", CursorStatePending, 5, 10, opDeliver, 10, CursorStatePending, 5, 10, false, ""},
-		{"Pending(5,10) + Deliver(15) -> Pending(5,15)", CursorStatePending, 5, 10, opDeliver, 15, CursorStatePending, 5, 15, true, ""},
-		{"Pending(5,10) + Commit(4) -> E_MSG_CURSOR_REGRESSION", CursorStatePending, 5, 10, opCommit, 4, CursorStatePending, 5, 10, false, CodeMsgCursorRegression},
-		{"Pending(5,10) + Commit(5) -> Pending(5,10) no-op", CursorStatePending, 5, 10, opCommit, 5, CursorStatePending, 5, 10, false, ""},
-		{"Pending(5,10) + Commit(8) -> Pending(8,10) partial commit", CursorStatePending, 5, 10, opCommit, 8, CursorStatePending, 8, 10, true, ""},
-		{"Pending(5,10) + Commit(10) -> Clean(10)", CursorStatePending, 5, 10, opCommit, 10, CursorStateClean, 10, 10, true, ""},
-		{"Pending(5,10) + Commit(14) -> Clean(14)", CursorStatePending, 5, 10, opCommit, 14, CursorStateClean, 14, 14, true, ""},
-		{"Pending(5,10) + Commit(21) -> E_MSG_CURSOR_AHEAD", CursorStatePending, 5, 10, opCommit, 21, CursorStatePending, 5, 10, false, CodeMsgCursorAhead},
-		{"Pending(5,10) + DeliverAndCommit(4) -> E_MSG_CURSOR_REGRESSION", CursorStatePending, 5, 10, opDeliverAndCommit, 4, CursorStatePending, 5, 10, false, CodeMsgCursorRegression},
-		{"Pending(5,10) + DeliverAndCommit(7) -> Clean(10) max(d0,d)", CursorStatePending, 5, 10, opDeliverAndCommit, 7, CursorStateClean, 10, 10, true, ""},
-		{"Pending(5,10) + DeliverAndCommit(14) -> Clean(14) max(d0,d)", CursorStatePending, 5, 10, opDeliverAndCommit, 14, CursorStateClean, 14, 14, true, ""},
-		{"Pending(5,10) + Reset(0) -> Clean(0)", CursorStatePending, 5, 10, opReset, 0, CursorStateClean, 0, 0, true, ""},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			sm := makeCursor(t, tc.startState, tc.startC, tc.startD)
-			var (
-				res CursorTransitionResult
-				err error
-			)
-			switch tc.op {
-			case opDeliver:
-				res, err = sm.Deliver(tc.seq, &log)
-			case opCommit:
-				res, err = sm.Commit(tc.seq, &log)
-			case opDeliverAndCommit:
-				res, err = sm.DeliverAndCommit(tc.seq, &log)
-			case opReset:
-				res, err = sm.Reset(tc.seq, &log)
-			}
-			if tc.wantErr != "" {
-				assertBoardErrCode(t, err, tc.wantErr)
-				if sm.State() != tc.wantState || sm.CommittedSeq() != tc.wantC || sm.DeliveredSeq() != tc.wantD {
-					t.Fatalf("failed op mutated cursor: (%q,%d,%d)", sm.State(), sm.CommittedSeq(), sm.DeliveredSeq())
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if res.Current != tc.wantState || sm.State() != tc.wantState ||
-				sm.CommittedSeq() != tc.wantC || sm.DeliveredSeq() != tc.wantD ||
-				res.Changed != tc.wantChanged {
-				t.Fatalf("got (%q,%d,%d,changed=%v), want (%q,%d,%d,changed=%v)",
-					sm.State(), sm.CommittedSeq(), sm.DeliveredSeq(), res.Changed,
-					tc.wantState, tc.wantC, tc.wantD, tc.wantChanged)
-			}
-		})
-	}
-
-	// Crash-redelivery invariant: Pending(5, 10) restarts polling from 5.
-	pending := makeCursor(t, CursorStatePending, 5, 10)
-	if pending.EffectiveSince() != 5 {
-		t.Fatalf("Pending(5,10).EffectiveSince() = %d, want 5", pending.EffectiveSince())
-	}
-
-	// RestoreCursorSM enforces strict invariants.
-	assertBoardErrCode(t, func() error { _, e := RestoreCursorSM("agent-a", CursorStateUninitialized, 1, 1); return e }(), CodeMsgInvalid)
-	assertBoardErrCode(t, func() error { _, e := RestoreCursorSM("agent-a", CursorStateClean, 5, 6); return e }(), CodeMsgInvalid)
-	assertBoardErrCode(t, func() error { _, e := RestoreCursorSM("agent-a", CursorStatePending, 5, 5); return e }(), CodeMsgInvalid)
-	assertBoardErrCode(t, func() error { _, e := RestoreCursorSM("agent-a", CursorStatePending, 6, 5); return e }(), CodeMsgInvalid)
 }
 
 // --- SM-6: SubscriptionSM Lifecycle & Declarative Match Tests ---
@@ -1143,14 +1002,6 @@ func TestSubscriptionSM(t *testing.T) {
 }
 
 func TestBoardRound2Regressions(t *testing.T) {
-	// P2-4 & P1-1: PollInput refuses --peek --commit and --auto-commit with scoped views.
-	seq := int64(3)
-	filters := DefaultSubscriptionFilters()
-	assertBoardErrCode(t, (PollInput{Agent: "a", Peek: true, CommitSeq: &seq}).Validate(), CodeMsgInvalid)
-	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, Filters: &filters}).Validate(), CodeMsgInvalid)
-	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, ReceiptsFor: "MSG-1"}).Validate(), CodeMsgInvalid)
-	assertBoardErrCode(t, (PollInput{Agent: "a", AutoCommit: true, Since: &seq}).Validate(), CodeMsgInvalid)
-
 	// P3: TTLSeconds duration overflow refused.
 	_, err := (PostInput{From: "a", To: "b", Body: "hi", TTLSeconds: (1 << 62)}).Normalised()
 	assertBoardErrCode(t, err, CodeMsgInvalid)

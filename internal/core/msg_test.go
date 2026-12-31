@@ -15,7 +15,6 @@ func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
 		VerbMsgReceipt,
 		VerbMsgPoll,
 		VerbMsgWait,
-		VerbMsgCommit,
 		VerbMsgSubscribe,
 		VerbMsgUnsubscribe,
 		VerbMsgLs,
@@ -24,6 +23,8 @@ func TestMsgDaemonVerbsClassifyAsRouteDaemon(t *testing.T) {
 		VerbMsgRedact,
 		VerbMsgTicketSummary,
 		VerbMsgAgents,
+		VerbMsgHookCheck,
+		VerbMsgWakeSwitch,
 	}
 	for _, verb := range verbs {
 		if !IsMsgDaemonVerb(verb) {
@@ -181,16 +182,12 @@ func TestBuildMsgRequestsValidation(t *testing.T) {
 		t.Fatalf("unexpected post request: %+v", req)
 	}
 
-	// Semantic receipt guards (nack reason required, seen reason forbidden) are
+	// Semantic receipt guards (nack reason required) are
 	// owned exclusively by domain.ReceiptSM.Transition so guard precedence
 	// (closed/expired/redacted -> self -> recipient -> reason) is never inverted.
 	nackReq, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateNacked})
 	if err != nil || nackReq.Verb != VerbMsgReceipt || nackReq.Args["state"] != "nack" {
 		t.Fatalf("nack without reason builder: req=%+v err=%v", nackReq, err)
-	}
-	seenReq, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "MSG-1", By: "agent-b", State: domain.ReceiptStateSeen, Reason: "hi"})
-	if err != nil || seenReq.Verb != VerbMsgReceipt || seenReq.Args["reason"] != "hi" {
-		t.Fatalf("seen with reason builder: req=%+v err=%v", seenReq, err)
 	}
 	// Structural shape errors are still refused by the builder.
 	if _, err := BuildMsgReceiptRequest(domain.ReceiptInput{MsgID: "BAD-1", By: "agent-b", State: domain.ReceiptStateAcked}); domain.BoardErrorCode(err) != domain.CodeMsgInvalid {
@@ -258,7 +255,7 @@ func TestMarkPeerText(t *testing.T) {
 	const (
 		message  = `{"id":"MSG-1","from":"peer","body":"text"}`
 		reason   = `{"msg_id":"MSG-1","by":"peer","state":"nack","reason":"no"}`
-		noReason = `{"msg_id":"MSG-1","by":"peer","state":"seen"}`
+		noReason = `{"msg_id":"MSG-1","by":"peer","state":"ack"}`
 	)
 	for _, tc := range []struct {
 		name, verb, data string

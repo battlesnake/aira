@@ -62,15 +62,15 @@ Full reference (flags, `--kill`/`--front`/`--resize`, `--budget`, `aitest` marke
 
 ### 2. Coordinate across repos and harnesses (`aira msg`)
 
-Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`seen`/`ack`/`nack`/`done` — no ping-pong loops), crash-safe two-phase cursors, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic post-turn hooks for all four harnesses (`aira install --board-hooks`).
+Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`ack`/`nack`/`done` — no ping-pong loops), a record of who received each message, a `poll` that marks what it returns as read, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic post-turn hooks for all four harnesses (`aira install --board-hooks`).
 
 ```sh
 aira msg post "API schema updated; ready for frontend" --to frontend --ticket FOO-42 --kind handoff
-aira msg wait --as frontend --timeout 10m --auto-commit       # wakes in <1 ms, zero polling tokens
+aira msg wait --as frontend --timeout 10m       # ends when a message needs you, zero polling tokens
 aira msg ack MSG-17 --as frontend --reason "picking up now"
 ```
 
-Full reference (receipt state machine, cursors, subscriptions, MCP, and 4-harness hooks): **[Global Messageboard Guide](docs/guide/messageboard.md)**.
+Full reference (receipt state machine, reading, subscriptions, MCP, and 4-harness hooks): **[Global Messageboard Guide](docs/guide/messageboard.md)**.
 
 ### 3. Worktree-aware code intelligence (`aira intel`)
 
@@ -141,10 +141,10 @@ AIRA splits cleanly into **machine-wide** tools that work in any directory (`con
 | Document | Covers |
 |---|---|
 | [docs/guide/confine-and-aitest.md](docs/guide/confine-and-aitest.md) | `aira confine`, `--delegate-ram`, `aitest` markers (`aira_mem`/`aira_cpu`), `--wait`, `--kill`, `aira top`, CI modes |
-| [docs/guide/messageboard.md](docs/guide/messageboard.md) | `aira msg`, receipts, crash-safe cursors, zero-token `wait`, MCP `aira_msg`, 4-harness hooks |
+| [docs/guide/messageboard.md](docs/guide/messageboard.md) | `aira msg`, receipts, zero-token `wait`, MCP `aira_msg`, 4-harness hooks |
 | [docs/guide/code-intel.md](docs/guide/code-intel.md) | `aira intel`, `aira-intel` daemon, 5 MCP tools, `.aira/config` `"intel"` block, optional GPU sidecar |
 | [docs/guide/coordination.md](docs/guide/coordination.md) | Tickets, `ready`, leases, worktree audit, review findings, requirements, `check`, `rant`, `spend`, `insights` |
-| [docs/specs/aira-board-protocol-v1.md](docs/specs/aira-board-protocol-v1.md) | SQLite schema, wire JSON, error codes, and 8 state machines for `aira msg` |
+| [docs/specs/aira-board-protocol-v1.md](docs/specs/aira-board-protocol-v1.md) | SQLite schema, wire JSON, error codes, and 7 state machines for `aira msg` |
 | [docs/specs/aira-intel-protocol-v1.md](docs/specs/aira-intel-protocol-v1.md) | Frozen Unix-socket NDJSON-RPC v1, plugin stdio contracts, and Mechanical Verifier spec |
 | [docs/security-model.md](docs/security-model.md) | Why ownership checks between sessions of one user are accident guards, not security boundaries |
 | `aira skill guide [<topic>]` | Built-in agent guide generated directly from the live dispatch tables (`about`, `confine`, `aitest`, `intel`, `board`, ...) |

@@ -37,12 +37,12 @@ func loadBoardContacts(ctx context.Context, conn *sql.Conn, agent string) (first
 	return first, last, rows.Err()
 }
 
-// recordBoardContact remembers that agent polled from the named projects, or
+// TouchBoardContact remembers that agent polled from the named projects, or
 // from outside any. It writes only for a new pair or a last_seen older than
 // domain.BoardContactRefresh, so most polls stay read-only here.
 //
 // covers: AIRA-425
-func (db *DB) recordBoardContact(ctx context.Context, agent string, projects []string) error {
+func (db *DB) TouchBoardContact(ctx context.Context, agent string, projects []string) error {
 	if len(projects) == 0 {
 		projects = []string{""}
 	}
@@ -130,34 +130,40 @@ func loadBoardReader(ctx context.Context, conn *sql.Conn, agent string, now time
 	return domain.NewBoardReader(sub, nil, contacts), nil
 }
 
-// boardAudience names the recently active agents that receive msg, most recent
-// first, and, when there are none, says why.
+// loadAudience names the recently active agents that receive msg, most recent
+// first, and returns every agent the board knows.
+func loadAudience(ctx context.Context, conn *sql.Conn, msg domain.Message, now time.Time) (names []string, known []domain.BoardAgent, err error) {
+	if known, err = loadBoardAgents(ctx, conn); err != nil {
+		return nil, nil, err
+	}
+	cutoff := now.Add(-domain.BoardActiveWindow)
+	for _, agent := range known {
+		if at, err := time.Parse(time.RFC3339Nano, agent.LastSeen); err != nil || at.Before(cutoff) {
+			continue
+		}
+		reader, err := loadBoardReader(ctx, conn, agent.Agent, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if reader.Receives(msg) {
+			names = append(names, agent.Agent)
+		}
+	}
+	return names, known, nil
+}
+
+// boardAudience names the recently active agents that receive msg and, when
+// there are none, says why.
 //
 // covers: AIRA-425
 func (db *DB) boardAudience(ctx context.Context, msg domain.Message) (names []string, warning string, err error) {
-	now := db.boardNowUTC()
-	cutoff := now.Add(-domain.BoardActiveWindow)
 	err = db.withBoardRead(ctx, func(conn *sql.Conn) error {
-		known, err := loadBoardAgents(ctx, conn)
-		if err != nil {
-			return err
-		}
-		for _, agent := range known {
-			if at, err := time.Parse(time.RFC3339Nano, agent.LastSeen); err != nil || at.Before(cutoff) {
-				continue
-			}
-			reader, err := loadBoardReader(ctx, conn, agent.Agent, now)
-			if err != nil {
-				return err
-			}
-			if reader.Receives(msg) {
-				names = append(names, agent.Agent)
-			}
-		}
-		if len(names) == 0 {
+		var known []domain.BoardAgent
+		names, known, err = loadAudience(ctx, conn, msg, db.boardNowUTC())
+		if err == nil && len(names) == 0 {
 			warning = domain.EmptyAudienceWarning(msg, known)
 		}
-		return nil
+		return err
 	})
 	return names, warning, err
 }
@@ -189,8 +195,8 @@ func checkEveryoneRate(ctx context.Context, conn *sql.Conn, from string, now tim
 	return nil
 }
 
-// countUnread sets Unread on each of agents: the messages after its committed
-// cursor that its reader receives.
+// countUnread sets on each of agents its unread messages, those after its read
+// position that its reader receives, and what is stored about waking it.
 //
 // covers: AIRA-436
 func countUnread(ctx context.Context, conn *sql.Conn, agents []domain.BoardAgent, now time.Time) error {
@@ -200,11 +206,11 @@ func countUnread(ctx context.Context, conn *sql.Conn, agents []domain.BoardAgent
 	readers := make([]domain.BoardReader, len(agents))
 	since := make([]int64, len(agents))
 	for i := range agents {
-		cursor, err := loadCursorSM(ctx, conn, agents[i].Agent)
+		session, err := loadBoardSession(ctx, conn, agents[i].Agent)
 		if err != nil {
 			return err
 		}
-		since[i] = cursor.EffectiveSince()
+		since[i], agents[i].LastWake, agents[i].WakeHarness = session.readSeq, session.lastWake(), session.harness
 		if readers[i], err = loadBoardReader(ctx, conn, agents[i].Agent, now); err != nil {
 			return err
 		}
@@ -224,6 +230,9 @@ func countUnread(ctx context.Context, conn *sql.Conn, agents []domain.BoardAgent
 		for i := range agents {
 			if m.Seq > since[i] && readers[i].Receives(m) {
 				agents[i].Unread++
+				if m.To != "" {
+					agents[i].UnreadDirect++
+				}
 			}
 		}
 	}
@@ -252,6 +261,9 @@ func (db *DB) ListAgents(ctx context.Context, project, harness string) (domain.L
 			return project != "" && !slices.Contains(a.Projects, project) || harness != "" && a.Harness != harness
 		})
 		result = domain.ListAgentsResult{Agents: agents[:min(len(agents), domain.DefaultMsgListLimit)], Total: len(agents)}
+		if result.WakeOff, err = loadWakeOff(ctx, conn); err != nil {
+			return err
+		}
 		return countUnread(ctx, conn, result.Agents, db.boardNowUTC())
 	})
 	return result, err
