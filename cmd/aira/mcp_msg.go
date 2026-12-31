@@ -336,7 +336,11 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
-		return dispatch(ctx, req), nil
+		resp := dispatch(ctx, req)
+		if dryRun != nil && *dryRun {
+			resp = requireDryRun(resp)
+		}
+		return resp, nil
 
 	case "ack", "nack", "done":
 		agent, idErr := resolveMCPBoardAgent(values)
