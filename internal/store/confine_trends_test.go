@@ -49,7 +49,7 @@ func TestConfineTrendsBucketsTheSamples(t *testing.T) {
 	now := time.UnixMilli(1_800_000_000_000)
 	window := runner.ConfineTrendsWindow{Name: "test", Span: 50 * time.Minute, Bucket: 10 * time.Minute}
 	empty, err := db.ConfineTrends(t.Context(), window, now)
-	if err != nil || empty.Samples != 0 || empty.FirstSampleMS != 0 || empty.Runs.Ended != 0 || empty.Grants.Jobs != 0 {
+	if err != nil || empty.Samples != 0 || empty.FirstSampleMS != 0 || empty.FirstRunMS != 0 || empty.Runs.Ended != 0 || empty.Grants.Jobs != 0 {
 		t.Fatalf("empty: %+v %v", empty, err)
 	}
 	for _, trend := range empty.Series {
@@ -95,7 +95,8 @@ func TestConfineTrendsBucketsTheSamples(t *testing.T) {
 
 // verifies: AIRA-442 — jobs only: what started at once, waited and never ran, the
 // nearest-rank waits, each thing a job waited for, and one end for each job that
-// ran; a worker's run and one older than the window are left out. No command text
+// ran; an outcome that is neither at once nor after a wait is counted as not
+// recorded, so the parts add up; the oldest job kept is told, in the window or not; a worker's run and one older than the window are left out. No command text
 // is in the reply. Mutations: workers counted; a job that never ran given a wait;
 // an out-of-memory kill counted as a signal.
 func TestConfineTrendsCountsRuns(t *testing.T) {
@@ -130,6 +131,7 @@ func TestConfineTrendsCountsRuns(t *testing.T) {
 	run(func(r *runner.ConfineRunReport) {
 		r.AdmitOutcome, r.StartedAtMS, r.WaitMS, r.TerminatedBy = "cancelled", 0, 999_000, "never-ran"
 	})
+	run(func(r *runner.ConfineRunReport) { r.AdmitOutcome, r.WaitReason = "unevaluated", "" })
 	run(func(r *runner.ConfineRunReport) { r.ParentScopeID = "run-1" })
 	run(func(r *runner.ConfineRunReport) { r.EndedAtMS = now.Add(-2 * time.Hour).UnixMilli() })
 	window, err := runner.ParseConfineTrendsWindow("1h")
@@ -140,14 +142,20 @@ func TestConfineTrendsCountsRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := runner.ConfineTrendRuns{Ended: 16, NeverRan: 1, AtOnce: 4, Waited: 11,
-		Waits:   runner.ConfineWaits{Jobs: 15, P50MS: 4000, P90MS: 10_000, MaxMS: 60_000},
+	want := runner.ConfineTrendRuns{Ended: 17, NeverRan: 1, AtOnce: 4, Waited: 11, Unrecorded: 1,
+		Waits:   runner.ConfineWaits{Jobs: 16, P50MS: 3000, P90MS: 10_000, MaxMS: 60_000},
 		Reasons: []runner.ConfineWaits{{Name: "cpu", Jobs: 11, P50MS: 6000, P90MS: 10_000, MaxMS: 60_000}, {Name: "ram", Jobs: 1, P50MS: 60_000, P90MS: 60_000, MaxMS: 60_000}},
-		Ends:    map[string]int{"normal": 11, "failed": 1, "signalled": 1, "out of memory": 1, "wall timeout": 1}}
+		Ends:    map[string]int{"normal": 12, "failed": 1, "signalled": 1, "out of memory": 1, "wall timeout": 1}}
 	gotText, _ := json.Marshal(got.Runs)
 	wantText, _ := json.Marshal(want)
 	if string(gotText) != string(wantText) {
 		t.Errorf("runs\n%s\nwant\n%s", gotText, wantText)
+	}
+	if parts := got.Runs.AtOnce + got.Runs.Waited + got.Runs.Unrecorded + got.Runs.NeverRan; parts != got.Runs.Ended {
+		t.Errorf("the parts are %d jobs of %d", parts, got.Runs.Ended)
+	}
+	if want := now.Add(-2 * time.Hour).UnixMilli(); got.FirstRunMS != want {
+		t.Errorf("first job at %d, want %d", got.FirstRunMS, want)
 	}
 	if all, _ := json.Marshal(got); strings.Contains(string(all), canary) {
 		t.Errorf("command text in the reply: %s", all)

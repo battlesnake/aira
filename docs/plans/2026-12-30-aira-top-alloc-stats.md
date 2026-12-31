@@ -117,7 +117,9 @@ aggregates below from `confine_runs`, over jobs only: a suite's workers and a jo
 Revision 1's "Over-reservation" and "Top 10 commands" panels are dropped: `aira confine --budget` and `aira confine
 --stats --by slowest|wasted` already answer both, and the screen's footer names those commands. With them gone the
 reply carries no command text of any kind: no key, no label, no `argv_preview`. A bucket with no sample is a gap in
-the sparkline, not a low bar; a window reaching back before the first sample says `recorded since 2026-12-25`.
+the sparkline, not a low bar; a window reaching back before the first sample says `recorded since 2026-12-25`, and one
+reaching back before the first job kept says `jobs recorded since ...`. A job whose admission outcome is neither "at
+once" nor "after a wait" is counted as `not recorded`, so the parts add up to the jobs that ended.
 
 Invariants: (I-G1) every number on the screen is a recorded value or a plain aggregate of recorded values; (I-G2) no
 command text appears; (I-G3) the tick does no history read. Deferrals: per-repository utilisation over time; R3.

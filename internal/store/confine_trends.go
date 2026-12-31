@@ -35,22 +35,17 @@ var confineTrendColumns = []struct{ name, unit, column string }{
 type trendSeries struct {
 	sums   []float64
 	counts []int
+	n      int // the sum of counts
 	max    float64
 }
 
 func (s *trendSeries) add(bucket int, value float64) {
-	if s.total() == 0 || value > s.max {
+	if s.n == 0 || value > s.max {
 		s.max = value
 	}
 	s.sums[bucket] += value
 	s.counts[bucket]++
-}
-
-func (s *trendSeries) total() (n int) {
-	for _, count := range s.counts {
-		n += count
-	}
-	return n
+	s.n++
 }
 
 func (s *trendSeries) trend(name, unit string) runner.ConfineTrend {
@@ -63,8 +58,8 @@ func (s *trendSeries) trend(name, unit string) runner.ConfineTrend {
 			sum += s.sums[bucket]
 		}
 	}
-	if n := s.total(); n > 0 {
-		mean, highest := sum/float64(n), s.max
+	if s.n > 0 {
+		mean, highest := sum/float64(s.n), s.max
 		trend.Mean, trend.Max = &mean, &highest
 	}
 	return trend
@@ -138,6 +133,9 @@ func readTrendSamples(ctx context.Context, conn *sql.DB, result *runner.ConfineT
 }
 
 func readTrendRuns(ctx context.Context, conn *sql.DB, result *runner.ConfineTrendsResult) error {
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MIN(ended_at_ms), 0) FROM confine_runs`).Scan(&result.FirstRunMS); err != nil {
+		return err
+	}
 	rows, err := conn.QueryContext(ctx, `SELECT started_at_ms > 0, wait_ms, admit_outcome, wait_reason, terminated_by, exit_code, oom_killed, timed_out
 		FROM confine_runs WHERE ended_at_ms > ? AND parent_scope_id = ''`, result.SinceMS)
 	if err != nil {
@@ -169,6 +167,8 @@ func readTrendRuns(ctx context.Context, conn *sql.DB, result *runner.ConfineTren
 			for _, token := range strings.Split(cmp.Or(reason, "not recorded"), ",") {
 				reasons[token] = append(reasons[token], wait)
 			}
+		default:
+			runs.Unrecorded++
 		}
 		runs.Ends[confineEnd(ended, exit, oom, timedOut)]++
 	}

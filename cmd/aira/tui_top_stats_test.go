@@ -40,7 +40,7 @@ func syntheticTrends(window string) runner.ConfineTrendsResult {
 			series("CPU pressure", runner.ConfineTrendPercent, 1, 48, nil),
 			series("jobs queued", runner.ConfineTrendCount, 1, 8, func(x float64) float64 { return max(0, 60*(x-0.5)) }),
 		},
-		Runs: runner.ConfineTrendRuns{Ended: 412, NeverRan: 7, AtOnce: 201, Waited: 204, Waits: runner.ConfineWaits{Jobs: 405, P50MS: 1200, P90MS: 312_000, MaxMS: 5_400_000},
+		Runs: runner.ConfineTrendRuns{Ended: 412, NeverRan: 7, AtOnce: 200, Waited: 204, Unrecorded: 1, Waits: runner.ConfineWaits{Jobs: 405, P50MS: 1200, P90MS: 312_000, MaxMS: 5_400_000},
 			Reasons: []runner.ConfineWaits{{Name: "cpu", Jobs: 180, P50MS: 42_000, P90MS: 400_000, MaxMS: 5_400_000}, {Name: "ram", Jobs: 24, P50MS: 9000, P90MS: 61_000, MaxMS: 70_000}},
 			Ends:    map[string]int{"normal": 371, "failed": 29, "out of memory": 1, "signalled": 4}},
 		Grants: runner.ConfineTrendGrants{Jobs: 90, Unrecorded: 322, High: 3, Pushed: 2, Lane: 41, Tiers: []runner.ConfineWaits{{Name: "high", Jobs: 12, P50MS: 800, P90MS: 4000, MaxMS: 9000}, {Name: "medium", Jobs: 78, P50MS: 1500, P90MS: 330_000, MaxMS: 5_400_000}}},
@@ -59,7 +59,8 @@ func TestSparkline(t *testing.T) {
 
 // verifies: AIRA-442 — missing data in words: an empty window is "no data"; samples
 // and grants from before the columns were stored are "not recorded"; neither shows
-// a 0. Mutation: a nil mean printed as 0.
+// a 0. Jobs kept for less than the window say since when, and only then. Mutations:
+// a nil mean printed as 0; the line without its condition.
 func TestTrendsLinesSayWhatIsMissing(t *testing.T) {
 	text := func(result runner.ConfineTrendsResult) string {
 		var lines []string
@@ -81,6 +82,16 @@ func TestTrendsLinesSayWhatIsMissing(t *testing.T) {
 	empty.Samples, empty.Grants.Unrecorded = 5, 9
 	if got := text(empty); !strings.Contains(got, "VRAM free |  |  | not recorded") || !strings.Contains(got, "tier, priority, lane |  |  | not recorded") {
 		t.Errorf("rows from before the columns:\n%s", got)
+	}
+	since := time.Date(2026, 12, 25, 8, 30, 0, 0, time.Local).UnixMilli()
+	for first, want := range map[int64]bool{0: false, since - 1: false, since: false, since + 60_000: true} {
+		got := text(runner.ConfineTrendsResult{SinceMS: since, FirstRunMS: first, Runs: runner.ConfineTrendRuns{Ended: 2, AtOnce: 2}})
+		if strings.Contains(got, "jobs recorded since 2026-12-25 08:31") != want || strings.Contains(got, "jobs recorded since") != want {
+			t.Errorf("first job %d ms after the start of the window:\n%s", first-since, got)
+		}
+		if !strings.Contains(got, "2 ended: 2 started at once, 0 after a wait, 0 never ran") {
+			t.Errorf("every outcome is recorded:\n%s", got)
+		}
 	}
 }
 
@@ -106,7 +117,7 @@ func TestStatsViewOnScreen(t *testing.T) {
 	waitForSimulationText(t, runtime, screen, "waited for CPU slots")
 	text := simulationTextOnUI(t, runtime, screen)
 	t.Logf("the Stats view:\n%s", text)
-	for _, want := range []string{"last 24 hours", "recorded since ", "38.0G", "█", "412 ended: 201 started at once, 204 after a wait, 7 never ran", "session tier medium", "41 by the small-job lane", "322 earlier: not recorded", "aira confine --budget"} {
+	for _, want := range []string{"last 24 hours", "recorded since ", "38.0G", "█", "412 ended: 200 started at once, 204 after a wait, 1 not recorded, 7 never ran", "session tier medium", "41 by the small-job lane", "322 earlier: not recorded", "aira confine --budget"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("no %q", want)
 		}

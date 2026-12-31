@@ -140,6 +140,11 @@ func TestConfineScanResolvesTheLaunchingTmuxWindow(t *testing.T) {
 		case w != nil && (r.Pane == nil || *r.Pane != *w || named):
 			t.Errorf("%s: pane=%v unevaluated=%v, want %q", name, r.Pane, r.UnevaluatedFields, *w)
 		}
+		// verifies: AIRA-442 — the server answered, so a pane that is not in its
+		// table ("gone-pane") is no tmux error.
+		if r.PaneError != "" {
+			t.Errorf("%s: pane_error=%q from a server that answered", name, r.PaneError)
+		}
 	}
 	if calls["/tmp/tmux-a"] != 1 || calls["/tmp/tmux-b"] != 1 {
 		t.Errorf("tmux calls=%v, want exactly one per server", calls)

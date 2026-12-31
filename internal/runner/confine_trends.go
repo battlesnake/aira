@@ -62,16 +62,18 @@ type ConfineWaits struct {
 }
 
 // ConfineTrendRuns is the jobs that ended in the window; a suite's workers and a
-// job's own nested jobs are left out. Reasons counts a job once for each thing it
-// waited for.
+// job's own nested jobs are left out. AtOnce, Waited, Unrecorded (any other
+// admission outcome) and NeverRan add up to Ended. Reasons counts a job once for
+// each thing it waited for.
 type ConfineTrendRuns struct {
-	Ended    int            `json:"ended"`
-	NeverRan int            `json:"never_ran"`
-	AtOnce   int            `json:"at_once"`
-	Waited   int            `json:"waited"`
-	Waits    ConfineWaits   `json:"waits"`
-	Reasons  []ConfineWaits `json:"reasons"`
-	Ends     map[string]int `json:"ends"`
+	Ended      int            `json:"ended"`
+	NeverRan   int            `json:"never_ran"`
+	AtOnce     int            `json:"at_once"`
+	Waited     int            `json:"waited"`
+	Unrecorded int            `json:"unrecorded"`
+	Waits      ConfineWaits   `json:"waits"`
+	Reasons    []ConfineWaits `json:"reasons"`
+	Ends       map[string]int `json:"ends"`
 }
 
 // The keys of ConfineTrendRuns.Ends.
@@ -105,8 +107,10 @@ type ConfineTrendsResult struct {
 	Window  string `json:"window"`
 	SinceMS int64  `json:"since_ms"`
 	UntilMS int64  `json:"until_ms"`
-	// FirstSampleMS is the oldest sample kept, 0 when there is none.
+	// FirstSampleMS is the oldest sample kept and FirstRunMS the end of the oldest
+	// job kept, 0 when there is none.
 	FirstSampleMS int64              `json:"first_sample_ms"`
+	FirstRunMS    int64              `json:"first_run_ms"`
 	Samples       int                `json:"samples"`
 	BucketMS      int64              `json:"bucket_ms"`
 	Series        []ConfineTrend     `json:"series"`

@@ -90,6 +90,21 @@ func TestAllocSumsAreTheLedgers(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-442 — a reservation below 0 is not known, as in the Jobs view, and
+// a reservation of 0 is. Mutation: the negative one counted as 0.
+func TestAllocNegativeReservationIsNotKnown(t *testing.T) {
+	var figure allocFigure
+	for _, value := range []int64{-1, 0, 2 << 30} {
+		figure.add(&value)
+		if known := topReserveFor(runner.ConfineRecord{ReserveBytes: &value}).State == topReserveSet; known != (value >= 0) {
+			t.Errorf("the Jobs view: %d is known: %v", value, known)
+		}
+	}
+	if want := (allocFigure{sum: 2 << 30, known: 2, unknown: 1}); figure != want {
+		t.Errorf("%+v, want %+v", figure, want)
+	}
+}
+
 // verifies: AIRA-442 — a bar's length: any value above 0 is seen, a larger one is
 // never shorter, none is longer than the column; linear is linear within a cell and
 // in both scales the solid part is the used share of the bar within a cell.

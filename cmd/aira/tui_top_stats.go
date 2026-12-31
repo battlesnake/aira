@@ -133,11 +133,13 @@ func trendsLines(result runner.ConfineTrendsResult) [][]string {
 	lines := [][]string{{"FIGURE", "MEAN", "MAX", "LAST " + strings.ToUpper(result.Window)}}
 	say := func(name, text string) { lines = append(lines, []string{name, "", "", text}) }
 	section := func(name, text string) { say("", ""); say(strings.ToUpper(name), text) }
-	since := ""
-	if result.FirstSampleMS > result.SinceMS {
-		since = "recorded since " + time.UnixMilli(result.FirstSampleMS).Format("2006-01-02 15:04")
+	since := func(what string, firstMS int64) string {
+		if firstMS <= result.SinceMS {
+			return ""
+		}
+		return what + "recorded since " + time.UnixMilli(firstMS).Format("2006-01-02 15:04")
 	}
-	section("utilisation and queue", since)
+	section("utilisation and queue", since("", result.FirstSampleMS))
 	for _, series := range result.Series {
 		switch {
 		case series.Mean != nil && series.Max != nil:
@@ -150,11 +152,15 @@ func trendsLines(result runner.ConfineTrendsResult) [][]string {
 	}
 
 	runs := result.Runs
-	section("admission", "")
+	section("admission", since("jobs ", result.FirstRunMS))
 	if runs.Ended == 0 {
 		say("jobs", "no data")
 	} else {
-		say("jobs", fmt.Sprintf("%d ended: %d started at once, %d after a wait, %d never ran", runs.Ended, runs.AtOnce, runs.Waited, runs.NeverRan))
+		unrecorded := ""
+		if runs.Unrecorded > 0 {
+			unrecorded = fmt.Sprintf(", %d not recorded", runs.Unrecorded)
+		}
+		say("jobs", fmt.Sprintf("%d ended: %d started at once, %d after a wait%s, %d never ran", runs.Ended, runs.AtOnce, runs.Waited, unrecorded, runs.NeverRan))
 		if runs.Waits.Jobs > 0 {
 			say("wait, all that ran", waitText(runs.Waits))
 		}

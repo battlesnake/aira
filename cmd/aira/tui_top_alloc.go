@@ -35,13 +35,14 @@ type allocFigure struct {
 	known, unknown int
 }
 
+// add takes a value below 0 as unknown, like the Jobs view (topReserveFor).
 func (f *allocFigure) add(value *int64) {
-	if value == nil {
+	if value == nil || *value < 0 {
 		f.unknown++
 		return
 	}
 	f.known++
-	f.sum += max(*value, 0)
+	f.sum += *value
 }
 
 // text says "at least" when a job's value is missing from the sum.
