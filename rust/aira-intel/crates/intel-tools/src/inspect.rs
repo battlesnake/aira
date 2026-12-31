@@ -6,8 +6,8 @@ use std::path::Path;
 
 use intel_proto::{
     edge_kind, json_tokens, redact_as, InspectBatchItem, InspectOperation, InspectParams,
-    InspectResult, OutlineEntry, Section, SymbolRecord, TextKind, TokenBudget,
-    DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, REPLY_OVERHEAD_TOKENS,
+    InspectResult, Section, SymbolRecord, TextKind, TokenBudget, DEFAULT_BUDGET_TOKENS,
+    MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, REPLY_OVERHEAD_TOKENS,
 };
 use intel_store::{IndexStore, StoreError, WorktreeScope};
 
@@ -419,6 +419,26 @@ impl Reply {
         let mut cut = budget.fit(&mut warnings);
         out.warnings.append(&mut warnings);
 
+        // The files in the subdirectories that are entries themselves. As text, the entries are
+        // lines of a section.
+        let files: Vec<Option<usize>> = out.entries.iter().map(|entry| entry.files).collect();
+        let closed = |files: &[Option<usize>]| {
+            let (dirs, count) = files
+                .iter()
+                .flatten()
+                .fold((0, 0), |(dirs, count), n| (dirs + 1, count + n));
+            (dirs > 0).then(|| {
+                format!("{count} files in {dirs} subdirectories are not listed; outline one of them, or raise budget_tokens")
+            })
+        };
+        budget.charge(closed(&files).map_or(0, |warning| json_tokens(&warning)));
+        let untitled = match (files.is_empty(), self.all_matches) {
+            (false, _) => "entries",
+            (_, 1..) => "matches",
+            _ => "symbol",
+        };
+        let mut listed = 0;
+
         // The lists that a reader sees only a part of.
         let mut sections = std::mem::take(&mut out.sections);
         if self.as_text {
@@ -429,10 +449,13 @@ impl Reply {
             let all = section.lines.len();
             budget.charge(json_tokens(&section.title));
             let is_part = budget.fit(&mut section.lines);
+            let shown = section.lines.len();
+            if section.title.is_empty() {
+                listed = shown;
+            }
             if is_part {
-                let shown = section.lines.len();
                 let title = match section.title.as_str() {
-                    "" => "symbol",
+                    "" => untitled,
                     title => title,
                 };
                 out.warnings.push(format!(
@@ -456,11 +479,11 @@ impl Reply {
             cut |= was_cut;
         }
         budget.fit(&mut out.matches);
-        // As text, the matches are lines of a section.
-        let listed = match self.as_text {
-            true => out.sections.last().map_or(0, |section| section.lines.len()),
-            false => out.matches.len(),
-        };
+        if !self.as_text {
+            let entries = budget.fit_count(&out.entries);
+            out.entries.truncate(entries);
+            listed = entries + out.matches.len();
+        }
         if listed < self.all_matches {
             cut = true;
             out.warnings.push(format!(
@@ -469,26 +492,14 @@ impl Reply {
                 self.all_matches - listed
             ));
         }
-        let listed = std::mem::take(&mut out.entries);
-        // The files in the subdirectories that are entries themselves.
-        let closed = |entries: &[OutlineEntry]| {
-            let counts = entries.iter().filter_map(|entry| entry.files);
-            let (dirs, files) = counts.fold((0, 0), |(dirs, files), n| (dirs + 1, files + n));
-            (dirs > 0).then(|| {
-                format!("{files} files in {dirs} subdirectories are not listed; outline one of them, or raise budget_tokens")
-            })
-        };
-        budget.charge(closed(&listed).map_or(0, |warning| json_tokens(&warning)));
-        let shown = budget.fit_count(&listed);
-        out.warnings.extend(closed(&listed[..shown]));
-        if shown < listed.len() {
+        let (shown, left) = files.split_at(listed.min(files.len()));
+        out.warnings.extend(closed(shown));
+        if !left.is_empty() {
             cut = true;
-            let files: usize = listed[shown..].iter().map(|e| e.files.unwrap_or(1)).sum();
+            let files: usize = left.iter().map(|files| files.unwrap_or(1)).sum();
             out.warnings
                 .push(format!("{files} more files are left out"));
         }
-        out.entries = listed;
-        out.entries.truncate(shown);
 
         // The symbol records of a large file must leave room for what was asked about them.
         let symbols_only =
@@ -524,10 +535,9 @@ impl Reply {
         }
         // The text has no other sign of it. covers: AIRA-433
         let is_short = cut || self.is_cut || !self.missing.is_empty();
-        debug_assert!(
-            !is_short || !out.warnings.is_empty(),
-            "a cut without a warning"
-        );
+        if is_short && out.warnings.is_empty() {
+            out.warnings.push("a part of the answer is left out".into());
+        }
         if self.as_text {
             out.text = text_of(&out.sections, &out.warnings);
             out.sections.clear();

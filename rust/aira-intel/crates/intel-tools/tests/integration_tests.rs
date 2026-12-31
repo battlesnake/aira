@@ -4725,6 +4725,31 @@ fn a_directory_outline_lists_its_files_or_says_how_many_it_left_out() {
         );
     }
 
+    // As text, the entries are lines, and the notes say the same.
+    let mut params = inspect_op(InspectOperation::Outline, "top");
+    params.budget_tokens = Some(300);
+    params.as_text = true;
+    let few = handle_inspect(&store, &scope, &params).unwrap();
+    assert!(few.truncated);
+    let text = few.data.text.as_str();
+    let shown = text.lines().filter(|line| line.starts_with("top/")).count();
+    assert!((1..40).contains(&shown), "{text}");
+    for said in [
+        format!("note: cut in `entries`: {shown} of 40 lines are shown"),
+        format!("note: {shown} files in {shown} subdirectories are not listed"),
+        format!("note: {} more files are left out", 40 - shown),
+    ] {
+        assert!(text.contains(&said), "{said}: {text}");
+    }
+    params.budget_tokens = Some(500);
+    let all = handle_inspect(&store, &scope, &params).unwrap();
+    let text = all.data.text.as_str();
+    assert!(!text.contains("more files are left out"), "{text}");
+    assert!(
+        text.contains("note: 40 files in 40 subdirectories"),
+        "{text}"
+    );
+
     // A bare name that is also a directory is refused, with the symbols of that name.
     wt.write_file("other.go", "package other\n\nfunc pkg() {}\n");
     let refused = || {
@@ -4899,6 +4924,13 @@ fn find_lists_symbols_and_strings() {
         "{:?}",
         out.data.warnings
     );
+    params.as_text = true;
+    let out = handle_inspect(&store, &scope, &params).unwrap();
+    let text = out.data.text.as_str();
+    assert!(
+        out.truncated && text.contains("note: cut in `matches`: "),
+        "{text}"
+    );
 }
 
 // verifies: AIRA-430
@@ -4972,7 +5004,7 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
         lines_in(&refs, "match (2)"),
         [
             "app/src/serve.rs:10 match in serve | 2 arms, wildcard arm at line 12",
-            "app/src/tool.rs:14 match in Tool::label | 2 arms, no wildcard arm",
+            "app/src/tool.rs:14 match in Tool::label | 2 arms, wildcard not established",
         ]
     );
     assert_eq!(
@@ -5006,14 +5038,14 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
         lines_in(&refs, "match"),
         [
             "app/src/side.rs:9 match in turn | 3 arms, wildcard arm at line 12, named at line 10",
-            "app/src/side.rs:16 match in back | 3 arms, inside another pattern: wildcard not established, named at line 17",
+            "app/src/side.rs:16 match in back | 3 arms, wildcard not established, named at line 17",
         ]
     );
     // One match is one line, also if the type is in and around a pattern.
     let refs = run(InspectOperation::Refs, "Deep");
     assert_eq!(
         lines_in(&refs, "match"),
-        ["app/src/side.rs:27 match in deep | 3 arms, inside another pattern: wildcard not established"]
+        ["app/src/side.rs:27 match in deep | 3 arms, wildcard not established"]
     );
     let refs = run(InspectOperation::Refs, "Tool");
     let mentions = lines_in(&refs, "in comments");
@@ -5102,20 +5134,26 @@ fn refs_tell_what_only_has_the_same_name() {
             "app/b.py:1 import"
         ]
     );
-    assert!(
-        places(&refs, "unresolved").is_empty(),
-        "{:?}",
-        refs.sections
+    // What `s` and `x` are is not known, so that neither is said to mean something else.
+    assert_eq!(
+        places(&refs, "unresolved"),
+        ["app/a.py:11 call in two", "app/b.py:7 call in three"]
     );
     let refs = run("Store.load");
     assert_eq!(
         places(&refs, "call"),
         ["app/store.py:8 call in Store.again"]
     );
-    // `json.load` is not of this project; what `s` and `x` are is not known.
+    // `json.load` is not of this project; what `s` and `x` are is not known, nor what the package
+    // `app` hands on.
     assert_eq!(
         places(&refs, "unresolved"),
-        ["app/a.py:11 call in two", "app/b.py:7 call in three"]
+        [
+            "app/a.py:11 call in two",
+            "app/b.py:7 call in three",
+            "app/b.py:8 call in three",
+            "app/b.py:1 import"
+        ]
     );
     // A method of an object without a name: a call can mean it.
     assert_eq!(
@@ -5268,7 +5306,7 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
     let data = run("Box.open");
     assert!(lines_in(&data, "tests that").is_empty());
     assert_eq!(
-        lines_in(&data, "tests where only the name"),
+        lines_in(&data, "in tests, but only the name"),
         ["tests/test_b.py:6 test_open"]
     );
     let data = run("Run");
@@ -5552,7 +5590,7 @@ fn only_a_path_or_self_resolves_a_member() {
             ("src/a.rs", QUEUE_A),
             ("src/b.rs", QUEUE_B),
             ("src/c.rs", "use crate::{a::Queue, b};\n\npub fn both(q: Queue) {\n    Queue::push(q, 1);\n    b::Queue::push(q, 2);\n}\n\npub struct Seen;\nimpl Seen {\n    pub fn is_empty(&self) -> bool {\n        true\n    }\n}\npub fn seen(s: &Seen, names: Vec<String>) {\n    if !names.is_empty() {}\n}\n"),
-            ("tests/queue.rs", "use fx::a::Queue;\n\n#[test]\nfn real_push() {\n    Queue::push(Queue::new(), 1);\n}\n\n#[test]\nfn vec_push_only() {\n    let _ = Queue::new();\n    let mut v = vec![1];\n    v.push(2);\n}\n\n#[test]\nfn b_push() {\n    fx::b::Queue::push(fx::b::Queue, 1);\n}\n"),
+            ("tests/queue.rs", "use fx::a::Queue;\n\n#[test]\nfn real_push() {\n    Queue::push(Queue::new(), 1);\n}\n\n#[test]\nfn vec_push_only() {\n    let _ = Queue::new();\n    let mut v = vec![1];\n    v.push(2);\n}\n\n#[test]\nfn b_push() {\n    fx::b::Queue::push(fx::b::Queue, 1);\n}\n\nfn helper(own: &mut Queue) {\n    own.push(3);\n}\n"),
             ("alpha.py", "class Loader:\n    def load(self, x):\n        return x\n\n    def again(self):\n        return self.load(1)\n\n\ndef use(cache: dict):\n    Loader()\n    return cache.load(5)\n"),
             ("beta.py", "import alpha\n\n\nclass Loader:\n    def load(self, x, y):\n        return self.load(1, 2)\n\n\ndef use():\n    return Loader.load(None, 1, 2)\n\n\ndef other():\n    return alpha.Loader.load(None, 1)\n"),
             ("gamma.py", "import alpha\n\n\nclass Loader(alpha.Loader):\n    def run(self):\n        return self.load(3)\n"),
@@ -5614,8 +5652,19 @@ fn only_a_path_or_self_resolves_a_member() {
         ["tests/queue.rs:5 real_push"]
     );
     assert_eq!(
-        lines_in(&data, "tests where only the name"),
-        ["tests/queue.rs:12 vec_push_only"]
+        lines_in(&data, "in tests, but only the name"),
+        [
+            "tests/queue.rs:12 vec_push_only",
+            "tests/queue.rs:21 helper"
+        ]
+    );
+    // `refs` says the same of a helper that is no test.
+    assert_eq!(
+        places(&refs("src/a.rs::Queue.push"), "unresolved in tests"),
+        [
+            "tests/queue.rs:12 call in vec_push_only",
+            "tests/queue.rs:21 call in helper"
+        ]
     );
     let data = listed(&index, InspectOperation::Explain, "Seen.is_empty");
     assert!(places(&data, "callers (0)").is_empty());
@@ -5819,11 +5868,12 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
         let data = refs(target);
         assert_eq!(places(&data, "call"), expected, "{:?}", data.sections);
         assert_eq!(lines_in(&data, "the name means"), others, "{target}");
-        assert!(
-            places(&data, "unresolved").is_empty(),
-            "{:?}",
-            data.sections
-        );
+        // Only `a` in `go/b/b.go:10` is a variable of an unknown type.
+        let unresolved: &[&str] = match target {
+            "go/a/a.go::Open" => &["go/b/b.go:10 call in Not"],
+            _ => &[],
+        };
+        assert_eq!(places(&data, "unresolved"), unresolved, "{target}");
     };
     calls(
         "core/src/mem.rs::take",
@@ -5841,7 +5891,7 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "go/a/a.go::Open",
         &["go/b/b.go:6 call in Run"],
-        &["go/b/b.go:10", "go/c/c.go:6"],
+        &["go/c/c.go:6"],
     );
     assert_eq!(
         places(&refs("go/a/a.go::Store"), "type"),
@@ -5954,4 +6004,465 @@ fn a_fixture_is_used_by_the_tests_that_can_see_it() {
         let data = listed(&index, InspectOperation::Tests, target);
         assert_eq!(lines_in(&data, "tests that use it"), [expected]);
     }
+}
+
+/// Checks each line of the sources that ends in a mark: `R` if the use there is resolved to the
+/// target, `U` if it is unresolved, `O` if the name means something else, `D` if it is another
+/// definition. No other line may be listed.
+fn check_marks(tag: &str, target: &str, files: &[(&str, &str)]) {
+    let index = indexed(tag, files);
+    let mut params = inspect_op(InspectOperation::Refs, target);
+    params.budget_tokens = Some(24_000);
+    let data = handle_inspect(&index.2, &index.1, &params).unwrap().data;
+    let mut found = std::collections::BTreeSet::new();
+    for section in data.sections.iter().filter(|own| !own.title.is_empty()) {
+        let mark = match section.title.as_str() {
+            title if title.starts_with("unresolved") => 'U',
+            title if title.starts_with("other definitions") => 'D',
+            title if title.starts_with("the name means") => 'O',
+            title if title.starts_with("in comments") => continue,
+            _ => 'R',
+        };
+        for line in &section.lines {
+            let (path, lines) = line.split(' ').next().unwrap().split_once(':').unwrap();
+            for line in lines.split(',') {
+                found.insert((path.to_string(), line.parse::<usize>().unwrap(), mark));
+            }
+        }
+    }
+    let mut expected = std::collections::BTreeSet::new();
+    for (path, source) in files {
+        for (i, line) in source.lines().enumerate() {
+            let mark = line.rsplit_once("//").or(line.rsplit_once('#'));
+            if let Some((_, mark @ (" R" | " U" | " O" | " D"))) = mark {
+                expected.insert((path.to_string(), i + 1, mark.chars().last().unwrap()));
+            }
+        }
+    }
+    let show = |own: &std::collections::BTreeSet<(String, usize, char)>| -> Vec<String> {
+        let line = |(path, line, mark): &(String, usize, char)| {
+            let source = files.iter().find(|own| own.0 == path).unwrap().1;
+            format!(
+                "{path}:{line} {mark} {}",
+                source.lines().nth(line - 1).unwrap().trim()
+            )
+        };
+        own.iter().map(line).collect()
+    };
+    let (wrong, missing) = (&found - &expected, &expected - &found);
+    assert!(
+        wrong.is_empty() && missing.is_empty(),
+        "{tag}: found {:#?} in place of {:#?}",
+        show(&wrong),
+        show(&missing)
+    );
+}
+
+/// Review round 3, blocker 3, and all other ways in which a path can lead somewhere: `O` only if
+/// it leads to another definition or out of the project, or if the name is bound there.
+// verifies: AIRA-433
+#[test]
+fn a_rust_use_means_something_else_only_if_the_text_leads_there() {
+    let kinds = "\
+pub enum Kind { A, B }
+impl Kind {
+    pub fn run(&self) {}
+    fn again(&self) {
+        self.run(); // R
+        Self::run(self); // R
+    }
+}
+pub struct Other;
+impl Other {
+    pub fn run(&self) {} // D
+    fn again(&self) {
+        self.run(); // O
+    }
+}
+pub trait Go {
+    fn run(&self); // D
+}
+pub fn run() {} // D
+";
+    let shapes = "\
+pub type Shape = crate::kinds::Kind;
+pub use crate::kinds::Kind as K2;
+pub use crate::kinds::Kind;
+pub struct Wide;
+";
+    let user = "\
+use crate::kinds::{Go, Kind, Other};
+use crate::kinds::Kind as Own;
+use crate::shapes::{Kind as Handed, Shape, Wide, K2};
+use serde::Thing;
+use std::collections::HashMap;
+impl Wide {
+    fn run(&self) {} // D
+    fn again(&self) {
+        self.run(); // O
+        Wide::run(self); // O
+    }
+}
+fn f<T: Go>(k: Kind, v: T) {
+    Kind::run(&k); // R
+    Own::run(&k); // R
+    crate::kinds::Kind::run(&k); // R
+    m!(Kind::run(&k)); // R
+    [k].map(Kind::run); // R
+    Shape::run(&k); // U
+    K2::run(&k); // U
+    Handed::run(&k); // U
+    crate::shapes::Shape::run(&k); // U
+    T::run(&v); // U
+    <Kind as Go>::run(&k); // U
+    k.run(); // U
+    k.inner.run(); // U
+    make().run(); // U
+    Vec::run(); // U
+    unknown::run(); // U
+    run(); // U
+    Queue { run: 1 }; // U
+    Other::run(&Other); // O
+    crate::kinds::run(); // O
+    Go::run(&v); // O
+    Thing::run(); // O
+    HashMap::run(); // O
+    std::mem::run(); // O
+}
+fn g(run: u32) { // O
+    run; // O
+    let x = |run| 1; // O
+}
+#[run] // U
+fn h() {}
+";
+    let lib = "\
+mod core;
+pub mod kinds;
+pub mod shapes;
+pub mod user;
+fn f() {
+    core::Kind::run(); // U
+    alloc::Kind::run(); // O
+}
+";
+    check_marks(
+        "leads-rust",
+        "src/kinds.rs::Kind.run",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fx\"\n[dependencies]\nserde = \"1\"\n",
+            ),
+            ("src/lib.rs", lib),
+            ("src/core.rs", "pub use crate::kinds::Kind;\n"),
+            ("src/kinds.rs", kinds),
+            ("src/shapes.rs", shapes),
+            ("src/user.rs", user),
+        ],
+    );
+    let user = "\
+use crate::kinds::Kind::{self, *};
+use crate::shapes::{Shape, K2};
+fn f(k: Kind) {
+    let _ = Kind::First; // R
+    let _ = First; // R
+    let _ = K2::First; // U
+    let _ = Shape::First; // U
+    let _ = Side::First; // O
+    let _ = k.First; // U
+}
+enum Side { First } // D
+";
+    check_marks(
+        "leads-variant",
+        "src/kinds.rs::Kind.First",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            (
+                "src/lib.rs",
+                "pub mod kinds;\npub mod shapes;\npub mod user;\n",
+            ),
+            ("src/kinds.rs", "pub enum Kind {\n    First,\n}\n"),
+            ("src/shapes.rs", shapes),
+            ("src/user.rs", user),
+        ],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn a_go_use_means_something_else_only_if_the_text_leads_there() {
+    let deps = "\
+package install
+
+type installDeps struct{}
+
+func newDeps() (installDeps, map[string][]byte, map[string]error) { // R
+	return installDeps{}, nil, nil // R
+}
+
+func two(installDeps, map[string]error) { // R
+	var d installDeps // R
+	_ = d
+}
+
+func named(installDeps int) { // O
+	_ = installDeps // O
+}
+
+func call(f func(installDeps int)) { // O
+	_ = installDeps{} // R
+}
+";
+    check_marks(
+        "leads-go-type",
+        "installDeps",
+        &[
+            ("go.mod", "module example.org/fx\n"),
+            ("install/install.go", deps),
+        ],
+    );
+    let a = "\
+package a
+
+type Kind struct{}
+
+func (k Kind) Run() {}
+
+func (k Kind) Again() {
+	k.Run() // R
+	k.next.Run() // U
+}
+
+type Other struct{}
+
+func (o Other) Run() {} // D
+
+func (o Other) Again() {
+	o.Run() // O
+}
+
+type Wrap struct{ Kind }
+
+func (w Wrap) Go() {
+	w.Run() // U
+	w.Kind.Run() // U
+}
+
+type Alias = Kind
+
+type Runner interface {
+	Run() // D
+}
+
+func use(k Kind, r Runner) {
+	Kind.Run(k) // R
+	Alias.Run(k) // U
+	Kind{}.Run() // U
+	k.Run() // U
+	r.Run() // U
+	make().Run() // U
+	Other.Run(Other{}) // O
+	Runner.Run(r) // O
+}
+";
+    let b = "\
+package b
+
+import (
+	\"example.net/z\"
+	\"example.org/fx/a\"
+	q \"example.org/fx/a\"
+)
+
+func use(k a.Kind) {
+	a.Kind.Run(k) // R
+	q.Kind.Run(k) // R
+	a.Alias.Run(k) // U
+	a.Wrap.Run(k) // U
+	z.Kind.Run(k) // U
+	Run() // U
+	a.Other.Run(k) // O
+	z.Run() // O
+	Run := 1 // O
+	_ = Run // O
+}
+";
+    check_marks(
+        "leads-go",
+        "a/a.go::Kind.Run",
+        &[
+            ("go.mod", "module example.org/fx\n"),
+            ("a/a.go", a),
+            ("b/b.go", b),
+        ],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn a_python_use_means_something_else_only_if_the_text_leads_there() {
+    let kinds = "\
+class Kind:
+    def run(self):
+        pass
+
+    def again(self):
+        self.run()  # R
+        self.next.run()  # U
+        run()  # O
+
+
+class Other:
+    def run(self):  # D
+        self.run()  # O
+
+
+class Sub(Kind):
+    def go(self):
+        self.run()  # U
+        super().run()  # U
+
+
+def run():  # D
+    pass
+";
+    let user = "\
+import json
+import yaml
+import helpers
+import app.kinds as kinds
+from app.kinds import Kind, Other, Sub
+from app.shapes import K2, Shape
+try:
+    from yaml import Maybe
+except ImportError:
+    from app.kinds import Kind as Maybe
+
+
+def use(k):
+    Kind.run(k)  # R
+    kinds.Kind.run(k)  # R
+    K2.run(k)  # U
+    Shape.run(k)  # U
+    Sub.run(k)  # U
+    Maybe.run(k)  # U
+    helpers.run(k)  # U
+    helpers.Kind.run(k)  # U
+    k.run()  # U
+    k().run()  # U
+    k[0].run()  # U
+    f(run=1)  # U
+    run()  # U
+    Other.run(k)  # O
+    kinds.run()  # O
+    json.run()  # O
+    yaml.run()  # O
+
+
+def bound(run):  # O
+    run()  # O
+
+
+def inner(x=run):  # U
+    [run for run in x]  # O
+
+    def run():  # D
+        pass
+
+    run()  # O
+";
+    check_marks(
+        "leads-python",
+        "app/kinds.py::Kind.run",
+        &[
+            ("app/__init__.py", ""),
+            ("app/kinds.py", kinds),
+            (
+                "app/shapes.py",
+                "from app.kinds import Kind as K2\n\nShape = K2\n",
+            ),
+            ("app/user.py", user),
+            // A directory that only `sys.path` names.
+            ("tools/lib/helpers.py", "from app.kinds import *\n"),
+        ],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn a_script_or_c_use_means_something_else_only_if_the_text_leads_there() {
+    let kinds = "\
+export class Kind {
+  run() {}
+  again() {
+    this.run(); // R
+    this.next.run(); // U
+  }
+}
+export class Other {
+  run() {} // D
+  again() {
+    this.run(); // O
+  }
+}
+class Sub extends Kind {
+  go() {
+    this.run(); // U
+    super.run(); // U
+  }
+}
+export function run() {} // D
+";
+    let user = "\
+import { Kind, Other } from './kinds';
+import { K2 } from './shapes';
+import * as kinds from './kinds';
+import { z } from 'zod';
+
+function use(k) {
+  Kind.run(k); // R
+  kinds.Kind.run(k); // R
+  K2.run(k); // U
+  k.run(); // U
+  k?.run(); // U
+  k().run(); // U
+  f({ run: 1 }); // U
+  run(); // U
+  Other.run(k); // O
+  kinds.run(); // O
+  z.run(); // O
+}
+function bound(k) {
+  const { run } = k; // O
+  run(); // O
+}
+function label(k: [run: number]) { // O
+  run(); // U
+}
+";
+    check_marks(
+        "leads-script",
+        "web/kinds.ts::Kind.run",
+        &[
+            ("web/kinds.ts", kinds),
+            ("web/shapes.ts", "export { Kind as K2 } from './kinds';\n"),
+            ("web/user.ts", user),
+        ],
+    );
+    let c = "\
+struct node {
+  int size;
+};
+int f(struct node *n) {
+  struct node own = { .size = 1 }; // U
+  n->size = own.size; // U
+  size(); // U
+  int size = 1; // O
+  return size; // O
+}
+int g(int size); // O
+";
+    check_marks("leads-c", "a.c::node.size", &[("a.c", c)]);
 }

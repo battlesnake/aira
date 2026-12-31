@@ -2,14 +2,15 @@
 //! or imports there, followed by module path. It only says what the text establishes; a path that
 //! cannot be followed is unclear. covers: AIRA-433
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
 use intel_parse::ImportAlias;
 use intel_proto::{SymbolKind, SymbolRecord};
 
+use crate::resolve::Names;
 use crate::util::resolve_worktree_path;
 
 /// An import can lead back to itself.
@@ -96,7 +97,8 @@ pub fn sees(symbols: &[SymbolRecord], from: u32, line: u32) -> Option<u32> {
     let Some(function) = around(symbols, from, &FUNCTIONS) else {
         return Some(0);
     };
-    let is_in = (function.start_line..=function.end_line).contains(&line);
+    // Its first line, with the defaults of its parameters, does not know what the body defines.
+    let is_in = function.start_line < line && line <= function.end_line;
     is_in.then_some(function.start_line)
 }
 
@@ -162,7 +164,10 @@ impl Definition {
 pub enum Lead {
     /// To the definition with this [`Definition::home`].
     To(String),
-    /// Out of the project.
+    /// To a module that does not define it. This is the only definition in the modules below, and
+    /// nothing here has read how it is handed on.
+    Near(String),
+    /// Out of the project. It is stated only if nothing in the project has the name of the module.
     Outside,
     /// To one of several, or on from a module that cannot be followed.
     Unclear,
@@ -180,15 +185,27 @@ impl Lead {
         }
     }
 
+    fn home(&self) -> Option<&String> {
+        match self {
+            Self::To(home) | Self::Near(home) => Some(home),
+            _ => None,
+        }
+    }
+
     /// Where several bindings of one name lead.
     fn all(leads: impl Iterator<Item = Self>) -> Self {
-        let same = |a, b| if a == b { a } else { Self::Unclear };
+        let same = |a: Self, b: Self| match (a.home(), b.home()) {
+            _ if a == b => a,
+            (Some(own), Some(other)) if own == other => Self::To(own.clone()),
+            _ => Self::Unclear,
+        };
         leads.reduce(same).unwrap_or(Self::Unknown)
     }
 }
 
 /// The definitions of a name, and the project that names them.
 pub struct Scopes<'a> {
+    names: &'a Names<'a>,
     worktree: &'a Path,
     defs: Vec<Definition>,
     /// The directories in which absolute imports can begin.
@@ -196,10 +213,13 @@ pub struct Scopes<'a> {
     steps: Cell<usize>,
     reached: RefCell<HashMap<String, Lead>>,
     manifests: RefCell<HashMap<String, Option<Rc<toml::Table>>>>,
+    /// The first words of all absolute imports that can lead into the project.
+    modules: OnceCell<Option<HashSet<String>>>,
 }
 
 impl<'a> Scopes<'a> {
-    pub fn new(worktree: &'a Path, defs: Vec<Definition>) -> Self {
+    pub fn new(names: &'a Names<'a>, defs: Vec<Definition>) -> Self {
+        let worktree = Path::new(&names.scope.worktree_dir);
         let modules = defs.iter().map(|def| def.module.as_str());
         let mut roots: BTreeSet<&str> = modules
             .flat_map(|module| module.match_indices('/').map(|(at, _)| &module[..at]))
@@ -208,12 +228,14 @@ impl<'a> Scopes<'a> {
         // A directory in a Python package is no root.
         roots.retain(|root| !worktree.join(root).join("__init__.py").exists());
         Self {
+            names,
             worktree,
             roots: roots.into_iter().map(String::from).collect(),
             defs,
             steps: Cell::new(0),
             reached: RefCell::default(),
             manifests: RefCell::default(),
+            modules: OnceCell::new(),
         }
     }
 
@@ -280,11 +302,16 @@ impl<'a> Scopes<'a> {
                 // `mod queue;` is beside `use queue::queue;`, for it names no function.
                 named.retain(|import| import.target != import.alias);
             }
+            let both = here.iter().filter(|(scope, _)| *scope == nearest);
+            let mut both = both.map(|(_, home)| home.clone()).peekable();
+            // An `impl` here of an imported type: no second type can have its name in a scope.
+            if lang == Lang::Rust && both.peek().is_some() {
+                return Lead::of(both);
+            }
             let leads = named
                 .iter()
                 .map(|import| self.follow(import, &own[n..], space, line));
-            let both = here.iter().filter(|(scope, _)| *scope == nearest);
-            return Lead::all(leads.chain(both.map(|(_, home)| Lead::To(home.clone()))));
+            return Lead::all(leads.chain(both.map(Lead::To)));
         }
         if defined.is_some() {
             let own = here
@@ -306,13 +333,13 @@ impl<'a> Scopes<'a> {
             true => self.rust_path(own, space, line),
             false => Lead::Unknown,
         };
-        if matches!(found, Lead::To(_) | Lead::Outside) {
+        if found.home().is_some() || found == Lead::Outside {
             return found;
         }
         // An import of all names says nothing if it does not have this one.
         let globs = seen.iter().filter(|(_, alias, _)| *alias == ["*"]);
         let globs = globs.map(|(.., import)| self.follow(import, own, space, line));
-        match Lead::all(globs.filter(|lead| matches!(lead, Lead::To(_)))) {
+        match Lead::all(globs.filter(|lead| lead.home().is_some())) {
             Lead::Unknown => found,
             from_glob => from_glob,
         }
@@ -354,7 +381,7 @@ impl<'a> Scopes<'a> {
             Lang::Python => {
                 let path = with_rest(&words(target).join("/"));
                 match target.len() - target.trim_start_matches('.').len() {
-                    0 => self.below_a_root(&path, dir),
+                    0 => self.below_a_root(&path),
                     dots => {
                         let up = "../".repeat(dots - 1);
                         self.reach(&relative(dir, &format!("{up}{path}")))
@@ -378,8 +405,8 @@ impl<'a> Scopes<'a> {
                 let root = module.strip_prefix("@/").or(module.strip_prefix("~/"));
                 match root {
                     _ if module.starts_with('.') => self.reach(&relative(dir, &path)),
-                    Some(_) => self.below_a_root(&path[2..], dir),
-                    None => self.below_a_root(&path, dir),
+                    Some(_) => self.below_a_root(&path[2..]),
+                    None => self.below_a_root(&path),
                 }
             }
             Lang::C => Lead::Unknown,
@@ -406,8 +433,15 @@ impl<'a> Scopes<'a> {
             };
             joined(module, &rest.join("/"))
         };
+        // `mod core;` in this file is nearer than the crate.
+        let is_module = |name: &str| {
+            let mut declared = space.imports.iter();
+            let mut inside = space.symbols.iter();
+            declared.any(|import| import.alias == name && import.target == name)
+                || inside.any(|sym| sym.kind == SymbolKind::Module && sym.name == name)
+        };
         match own[0] {
-            "std" | "core" | "alloc" => Lead::Outside,
+            "std" | "core" | "alloc" if !is_module(own[0]) => Lead::Outside,
             "crate" => self.reach(&within(if is_crate { &file } else { root }, &own[1..])),
             "self" | "super" => {
                 let mut rest = own;
@@ -431,7 +465,7 @@ impl<'a> Scopes<'a> {
             }
             first => {
                 let beside = self.reach(&within(&here, own));
-                if let Lead::To(_) = beside {
+                if beside.home().is_some() || is_module(first) {
                     return beside;
                 }
                 match self.crate_dir(first, split_path(path).0) {
@@ -454,33 +488,44 @@ impl<'a> Scopes<'a> {
     }
 
     /// A path from a directory where imports begin, which the importing file does not name.
-    fn below_a_root(&self, path: &str, dir: &str) -> Lead {
+    fn below_a_root(&self, path: &str) -> Lead {
         let leads = self
             .roots
             .iter()
             .map(|root| self.reach(&joined(root, path)));
-        match Lead::all(leads.filter(|lead| matches!(lead, Lead::To(_)))) {
+        match Lead::all(leads.filter(|lead| lead.home().is_some())) {
             Lead::Unknown => {}
             found => return found,
         }
         let first = path.split('/').next().unwrap_or_default();
-        let ends = dir.match_indices('/').map(|(at, _)| &dir[..at]);
-        let mut near = ends.chain(["", "src", dir]);
-        let is_there = near.any(|root| {
-            let root = self.worktree.join(root);
-            if root.join("__init__.py").exists() {
-                return false;
-            }
-            let own = root.join(first);
-            let files = ["py", "pyi", "js", "ts", "tsx"].iter();
-            own.exists() || files.into_iter().any(|e| own.with_extension(e).exists())
-        });
+        let modules = self.modules.get_or_init(|| self.importable());
+        let is_ours = modules.as_ref().is_none_or(|all| all.contains(first));
         // A scoped package can be one of this project.
-        match is_there || path.starts_with('@') {
-            false => Lead::Outside,
-            true if self.is_wanted(path) => Lead::Unclear,
+        match is_ours || path.starts_with('@') {
             true => Lead::Unknown,
+            false => Lead::Outside,
         }
+    }
+
+    /// The files and directories of the project, without those in a Python package, whose
+    /// directory is no root. `None` if they cannot be listed.
+    fn importable(&self) -> Option<HashSet<String>> {
+        let files = self.names.store.files_under(self.names.scope, "").ok()?;
+        let package = |path: &'_ String| path.strip_suffix("/__init__.py").map(String::from);
+        let packages: HashSet<String> = files.iter().filter_map(package).collect();
+        let mut found = HashSet::new();
+        for path in &files {
+            let mut dir = path.as_str();
+            while !dir.is_empty() {
+                let (above, name) = split_path(dir);
+                if !packages.contains(above) {
+                    let stem = name.split('.').next().unwrap_or_default();
+                    found.insert(stem.to_string());
+                }
+                dir = above;
+            }
+        }
+        Some(found)
     }
 
     /// Whether `path` ends in the name of a definition, with its type.
@@ -492,8 +537,7 @@ impl<'a> Scopes<'a> {
         })
     }
 
-    /// The definition with the full path `path`. A module can hand on what one below it defines:
-    /// if there is one such thing, it is meant.
+    /// The definition with the full path `path`. A module can hand on what one below it defines.
     fn reach(&self, path: &str) -> Lead {
         if !self.is_wanted(path) {
             return Lead::Unknown;
@@ -519,8 +563,8 @@ impl<'a> Scopes<'a> {
             module.is_some_and(|module| def.module.starts_with(module) && !module.is_empty())
         });
         match Lead::of(below.map(Definition::home)) {
-            Lead::Unknown => Lead::Unclear,
-            found => found,
+            Lead::To(home) => Lead::Near(home),
+            _ => Lead::Unclear,
         }
     }
 

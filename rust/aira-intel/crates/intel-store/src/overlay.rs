@@ -84,7 +84,6 @@ struct LivePath {
 /// The snapshot of one worktree and all that it was computed from.
 #[derive(Debug)]
 struct LiveState {
-    base_sha: String,
     config_hash: [u8; 32],
     changes: git::WorktreeDiff,
     paths: HashMap<String, LivePath>,
@@ -94,13 +93,11 @@ struct LiveState {
 impl LiveState {
     fn is_current(
         &self,
-        base_sha: &str,
         config_hash: [u8; 32],
         changes: &git::WorktreeDiff,
         stamps: &[Option<Stamp>],
     ) -> bool {
-        self.base_sha == base_sha
-            && self.config_hash == config_hash
+        self.config_hash == config_hash
             && self.changes == *changes
             && self.snapshot.plugin_error.is_none()
             && changes.modified.iter().zip(stamps).all(|(path, stamp)| {
@@ -490,7 +487,7 @@ pub fn compute_overlay(
         .lock()
         .map_err(|_| StoreError::Backend("overlay state mutex poisoned".to_string()))?;
     if let Some(last) = state.as_ref() {
-        if last.is_current(base_sha, config_hash, &changes, &stamps) {
+        if last.is_current(config_hash, &changes, &stamps) {
             return Ok(Arc::clone(&last.snapshot));
         }
     }
@@ -536,7 +533,6 @@ pub fn compute_overlay(
     };
 
     let mut state_then = LiveState {
-        base_sha: base_sha.to_string(),
         config_hash,
         paths: HashMap::new(),
         snapshot: Arc::default(),
@@ -682,13 +678,12 @@ mod tests {
                 file: None,
             };
             let state = LiveState {
-                base_sha: "base".to_string(),
                 config_hash: [0; 32],
                 changes: changes.clone(),
                 paths: HashMap::from([("a.py".to_string(), known)]),
                 snapshot: Arc::default(),
             };
-            let is_current = state.is_current("base", [0; 32], &changes, &[stamp]);
+            let is_current = state.is_current([0; 32], &changes, &[stamp]);
             assert_eq!(is_current, is_settled);
         }
     }

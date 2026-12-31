@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use intel_parse::{UseKind, Wildcard};
+use intel_parse::{MatchSite, UseKind, Wildcard};
 use intel_proto::{json_tokens, EdgeConfidence, Section, SymbolKind, SymbolRecord, TokenBudget};
 use intel_store::StoreError;
 
@@ -190,38 +190,31 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
     if is_value {
         return List::of_uses(word(UseKind::Match), uses.iter().copied());
     }
-    // By place and number of arms, each with what is least known about a wildcard.
-    let mut sites: BTreeMap<(&str, u32, usize), (Wildcard, Vec<&Use>)> = BTreeMap::new();
+    let mut sites: BTreeMap<(&str, MatchSite), Vec<&Use>> = BTreeMap::new();
     let mut lines = Vec::new();
     for own in uses {
         match own.site {
-            Some(site) => {
-                let key = (own.path.as_str(), site.line, site.arms);
-                let known = sites.entry(key).or_insert((site.wildcard, Vec::new()));
-                known.0 = known.0.max(site.wildcard);
-                known.1.push(own);
-            }
+            Some(site) => sites.entry((&own.path, site)).or_default().push(own),
             None => lines.push(use_line(own)),
         }
     }
-    let one = |((path, line, arms), (wildcard, own)): (_, (Wildcard, Vec<&Use>))| {
-        let mut note = match wildcard {
+    let one = |((path, site), own): ((&str, MatchSite), Vec<&Use>)| {
+        let arms = site.arms;
+        let mut note = match site.wildcard {
             Wildcard::At(line) => format!("{arms} arms, wildcard arm at line {line}"),
             Wildcard::No => format!("{arms} arms, no wildcard arm"),
-            Wildcard::Unknown => {
-                format!("{arms} arms, inside another pattern: wildcard not established")
-            }
+            Wildcard::Unknown => format!("{arms} arms, wildcard not established"),
         };
         let mut named: Vec<u32> = own.iter().map(|u| u.line).collect();
         named.dedup();
         // Then the match is not on this type alone, or some arms take several of its variants.
-        if named.len() + usize::from(matches!(wildcard, Wildcard::At(_))) < arms {
+        if named.len() + usize::from(matches!(site.wildcard, Wildcard::At(_))) < arms {
             let named: Vec<String> = named.iter().map(u32::to_string).collect();
             note += &format!(", named at line {}", named.join(","));
         }
         Line {
-            path: str::to_string(path),
-            line,
+            path: path.to_string(),
+            line: site.line,
             label: use_line(own[0]).label,
             note: Some(note),
         }
@@ -385,7 +378,7 @@ fn test_sections(
     }];
     if !by_name.is_empty() {
         lists.push(List {
-            title: format!("tests where only the name says so ({})", by_name.len()),
+            title: format!("in tests, but only the name says so ({})", by_name.len()),
             lines: by_name.iter().map(line).collect(),
             ..List::default()
         });

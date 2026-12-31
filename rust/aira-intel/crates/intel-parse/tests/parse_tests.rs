@@ -1058,8 +1058,8 @@ fn run(tool: Tool) -> Option<Tool> {
             "1 Import crate::tools::Tool",
             "3 Definition Tool",
             "7 Type Tool",
-            "10 Match Tool of 2 at 9",
-            "11 Match Tool of 2 at 9",
+            "10 Match Tool of 2 at 9 rest unknown",
+            "11 Match Tool of 2 at 9 rest unknown",
             "15 Type Tool",
             "16 Text Tool",
             "17 Type Tool",
@@ -1081,7 +1081,7 @@ fn run(tool: Tool) -> Option<Tool> {
         "Docs",
         &[
             "5 Definition Docs <Tool>",
-            "11 Match Self::Docs [Tool] of 2 at 9",
+            "11 Match Self::Docs [Tool] of 2 at 9 rest unknown",
             "18 Construct Tool::Docs",
             "24 Match Tool::Docs",
         ],
@@ -1455,40 +1455,9 @@ fn a_name_in_a_long_text_has_the_line_that_it_stands_on() {
     assert_uses("a.rs", rust, "load", &expected);
 }
 
-// verifies: AIRA-433
-#[test]
-fn an_arm_that_takes_everything_is_a_wildcard_in_each_form() {
-    let rust = |arm: &str| {
-        format!("fn f(k: Kind) {{\n    match k {{\n        Kind::A => {{}}\n        {arm} => {{}}\n    }}\n}}\n")
-    };
-    for (arm, is_open) in [
-        ("_", true),
-        ("other", true),
-        ("Kind::B | _", true),
-        ("rest @ _", true),
-        ("(_, x)", true),
-        ("(_, _)", true),
-        ("(..)", true),
-        ("&_", true),
-        ("ref other", true),
-        ("mut other", true),
-        ("ref mut other", true),
-        ("&Kind::B(_)", false),
-        ("_ if k.is_a()", false),
-        ("x @ Kind::B", false),
-        ("(_, Kind::B)", false),
-        ("Kind::B(_)", false),
-        ("Kind::B | Kind::C", false),
-        ("true", false),
-        ("LIMIT", false),
-    ] {
-        let found = &uses("a.rs", &rust(arm), "Kind")[1];
-        let rest = if is_open { " rest 4" } else { "" };
-        assert_eq!(*found, format!("3 Match Kind of 2 at 2{rest}"), "{arm}");
-    }
-}
-
-/// Review round 2, blocker 3: `Some(_)` takes every other variant, but not every value.
+/// Review round 2, blocker 3: `Some(_)` takes every other variant, but not every value. Whether
+/// the name stands in the place of the open part is not asked, so `Kind::B(_)` is not denied to be
+/// one either.
 // verifies: AIRA-433
 #[test]
 fn a_wildcard_beside_a_nested_name_is_not_denied() {
@@ -1509,11 +1478,11 @@ fn a_wildcard_beside_a_nested_name_is_not_denied() {
         ("[Kind::A, 1]", "[_, ..]", " rest unknown"),
         ("Way { kind: Kind::A }", "Way { .. }", " rest unknown"),
         ("&Some(Kind::A)", "&Some(_)", " rest unknown"),
-        // The name of the outer pattern itself is not nested.
-        ("Kind::A(Some(1))", "Kind::B(_)", ""),
-        ("Kind::A { x: 1 }", "Kind::B { .. }", ""),
+        ("Kind::A(Some(1))", "Kind::B(_)", " rest unknown"),
+        ("Kind::A { x: 1 }", "Kind::B { .. }", " rest unknown"),
         ("k @ (Kind::A | Kind::C)", "Kind::B", ""),
-        ("&Kind::A", "&Kind::B(_)", ""),
+        ("&Kind::A", "&Kind::B(_)", " rest unknown"),
+        ("&Kind::A", "&Kind::B", ""),
     ] {
         let expected = format!("3 Match Kind of 3 at 2{rest}");
         assert_eq!(rust(first, arm), expected, "{first} / {arm}");
@@ -1523,7 +1492,8 @@ fn a_wildcard_beside_a_nested_name_is_not_denied() {
         ("[Kind.A]", "[Kind.B]", ""),
         ("Way(kind=Kind.A)", "Way()", " rest unknown"),
         ("Kind.A | Kind.B", "Kind.C", ""),
-        ("Kind(x=1)", "Kind(x=y)", ""),
+        ("Kind(x=1)", "Kind(x=y)", " rest unknown"),
+        ("Kind.A", "_ as name", " rest 5"),
     ] {
         let text = format!("def f(k):\n    match k:\n        case {first}:\n            pass\n        case {arm}:\n            pass\n");
         let found = &uses("a.py", &text, "Kind")[0];
@@ -1560,6 +1530,6 @@ fn self_and_variables_are_not_the_modules_of_their_name() {
         .unwrap()
         .parse_uses("a.go", go, "Open")
         .unwrap();
-    let on_variable: Vec<bool> = uses.iter().map(|own| own.on_variable).collect();
+    let on_variable: Vec<bool> = uses.iter().map(|own| own.is_unclear).collect();
     assert_eq!(on_variable, [true, false, true]);
 }

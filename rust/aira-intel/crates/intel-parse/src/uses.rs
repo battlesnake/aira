@@ -42,8 +42,8 @@ pub enum Wildcard {
     No,
     /// The arm at this line does.
     At(u32),
-    /// The name stands inside another pattern (`Some(Name::A)`), and an arm has a part that takes
-    /// any value (`Some(_)`): whether it is one in the place of the name is not worked out.
+    /// Not established: an arm has a part that takes any value (`Some(_)`), or a form that is
+    /// not known here.
     Unknown,
 }
 
@@ -58,25 +58,132 @@ pub struct NameUse {
     pub owner: Option<String>,
     /// The type of `self` (or the receiver), if the name is asked of that.
     pub on_self: Option<String>,
-    /// The path begins at a local variable, whatever else has its name.
-    pub on_variable: bool,
+    /// The text does not say what the path begins with: a local variable, or a place in the
+    /// syntax that is not known here.
+    pub is_unclear: bool,
     pub site: Option<MatchSite>,
 }
 
-/// A list of patterns up to the node that binds them, and the fields of it that bind nothing.
-const PATTERNS: [&str; 31] = [
+/// What a form of a pattern, or of the value of a case, says about the values that it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `_` and `..`.
+    Any,
+    /// A literal, a path, or a type that is no interface.
+    One,
+    /// In Rust a variable, or by its upper case letter a constant.
+    Name,
+    /// In Python a variable, if it has no dot.
+    Dotted,
+    /// In Go a type that can be an interface, or `nil`.
+    TypeName,
+    /// What the first, or the last, of its parts takes.
+    First,
+    Last,
+    /// What one of its parts takes.
+    Either,
+    /// What its parts take together.
+    Tuple,
+    /// The same, but not all values if they do: a list has a length, and a variant has others.
+    Each,
+    /// `Each`, after the type.
+    OfType,
+    /// Every other form. It says nothing.
+    Unlisted,
+}
+
+fn form_of(lang: SupportedLanguage, kind: &str) -> Form {
+    match (lang, kind) {
+        (SupportedLanguage::Rust, _) => match kind {
+            "_" | "remaining_field_pattern" => Form::Any,
+            "identifier" => Form::Name,
+            "scoped_identifier" | "boolean_literal" | "char_literal" | "float_literal"
+            | "integer_literal" | "negative_literal" | "raw_string_literal" | "string_literal" => {
+                Form::One
+            }
+            "captured_pattern" | "field_pattern" | "mut_pattern" | "ref_pattern"
+            | "reference_pattern" => Form::Last,
+            "or_pattern" => Form::Either,
+            "tuple_pattern" => Form::Tuple,
+            "slice_pattern" => Form::Each,
+            "struct_pattern" | "tuple_struct_pattern" => Form::OfType,
+            _ => Form::Unlisted,
+        },
+        (SupportedLanguage::Python, _) => match kind {
+            "_" => Form::Any,
+            "dotted_name" => Form::Dotted,
+            "complex_pattern"
+            | "concatenated_string"
+            | "false"
+            | "float"
+            | "integer"
+            | "none"
+            | "string"
+            | "true" => Form::One,
+            "as_pattern" => Form::First,
+            "case_pattern" => Form::Last,
+            "union_pattern" => Form::Either,
+            "list_pattern" | "tuple_pattern" => Form::Each,
+            _ => Form::Unlisted,
+        },
+        (SupportedLanguage::Go, _) => match kind {
+            "identifier"
+            | "selector_expression"
+            | "float_literal"
+            | "imaginary_literal"
+            | "int_literal"
+            | "interpreted_string_literal"
+            | "nil"
+            | "raw_string_literal"
+            | "rune_literal"
+            | "array_type"
+            | "channel_type"
+            | "function_type"
+            | "map_type"
+            | "pointer_type"
+            | "slice_type"
+            | "struct_type" => Form::One,
+            "type_identifier" => Form::TypeName,
+            _ => Form::Unlisted,
+        },
+        (SupportedLanguage::C, "identifier" | "char_literal" | "number_literal") => Form::One,
+        (SupportedLanguage::C, _) => Form::Unlisted,
+        (_, "identifier" | "member_expression" | "null" | "number" | "string" | "undefined") => {
+            Form::One
+        }
+        _ => Form::Unlisted,
+    }
+}
+
+/// The values that an arm takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    All,
+    /// Only those that it names.
+    Named,
+    Unknown,
+}
+
+/// The nodes between a name and the node that binds it, and the fields in which none is bound.
+const PATTERNS: [&str; 38] = [
     "array_declarator",
     "array_pattern",
+    "as_pattern",
     "as_pattern_target",
     "assignment_pattern",
+    "attributed_declarator",
     "captured_pattern",
     "case_pattern",
+    "class_pattern",
     "default_parameter",
+    "dict_pattern",
     "dictionary_splat_pattern",
     "dotted_name",
     "expression_list",
     "field_pattern",
+    "function_declarator",
     "init_declarator",
+    "keyword_pattern",
     "list_pattern",
     "list_splat_pattern",
     "match_pattern",
@@ -85,17 +192,18 @@ const PATTERNS: [&str; 31] = [
     "object_pattern",
     "or_pattern",
     "pair_pattern",
+    "parenthesized_declarator",
     "pattern_list",
     "pointer_declarator",
     "ref_pattern",
     "reference_pattern",
     "rest_pattern",
     "slice_pattern",
+    "splat_pattern",
     "struct_pattern",
     "tuple_pattern",
     "tuple_struct_pattern",
-    "typed_default_parameter",
-    "typed_parameter",
+    "union_pattern",
 ];
 const NOT_BOUND: [&str; 7] = [
     "type",
@@ -107,12 +215,14 @@ const NOT_BOUND: [&str; 7] = [
     "module_name",
 ];
 /// The nodes that bind the pattern in this field. An empty field stands for any child.
-const BINDERS: [(&str, &str); 31] = [
+const BINDERS: [(&str, &str); 43] = [
     ("arrow_function", "parameter"),
     ("as_pattern", "alias"),
     ("assignment", "left"),
+    ("augmented_assignment", "left"),
     ("case_clause", ""),
     ("catch_clause", "parameter"),
+    ("class", "name"),
     ("closure_parameters", ""),
     ("const_spec", "name"),
     ("declaration", "declarator"),
@@ -121,43 +231,63 @@ const BINDERS: [(&str, &str); 31] = [
     ("for_in_statement", "left"),
     ("for_statement", "left"),
     ("formal_parameters", ""),
+    ("function_expression", "name"),
+    ("generator_function", "name"),
+    ("index_signature", "name"),
     ("lambda_parameters", ""),
     ("let_condition", "pattern"),
     ("let_declaration", "pattern"),
     ("match_arm", "pattern"),
     ("named_expression", "name"),
+    ("optional_parameter", "name"),
     ("optional_parameter", "pattern"),
     ("parameter", "pattern"),
     ("parameter_declaration", "declarator"),
     ("parameter_declaration", "name"),
+    ("parameter_list", ""),
     ("parameters", ""),
+    ("preproc_params", ""),
     ("range_clause", "left"),
     ("receive_statement", "left"),
+    ("required_parameter", "name"),
     ("required_parameter", "pattern"),
     ("short_var_declaration", "left"),
     ("type_switch_statement", "alias"),
+    ("typed_default_parameter", "name"),
+    ("typed_parameter", ""),
     ("var_spec", "name"),
     ("variable_declarator", "name"),
+    ("variadic_parameter", "pattern"),
     ("variadic_parameter_declaration", "name"),
 ];
-/// A name bound in one of these is known from the end of it to the end of its block.
-const STATEMENTS: [&str; 7] = [
-    "const_declaration",
-    "declaration",
-    "let_declaration",
-    "lexical_declaration",
-    "short_var_declaration",
-    "var_declaration",
-    "variable_declaration",
+const PARAMETERS: [&str; 6] = [
+    "closure_parameters",
+    "formal_parameters",
+    "lambda_parameters",
+    "parameter_list",
+    "parameters",
+    "preproc_params",
 ];
-const BLOCKS: [&str; 5] = [
+/// A name that a statement binds is known up to the end of the nearest of these.
+const BLOCKS: [&str; 16] = [
     "block",
+    "communication_case",
     "compound_statement",
-    "statement_block",
+    "default_case",
+    "expression_case",
+    "expression_switch_statement",
+    "for_in_statement",
+    "for_statement",
+    "if_statement",
     "program",
     "source_file",
+    "statement_block",
+    "switch_body",
+    "translation_unit",
+    "type_case",
+    "type_switch_statement",
 ];
-const FUNCTIONS: [&str; 13] = [
+const FUNCTIONS: [&str; 14] = [
     "arrow_function",
     "closure_expression",
     "func_literal",
@@ -166,30 +296,297 @@ const FUNCTIONS: [&str; 13] = [
     "function_expression",
     "function_item",
     "function_signature_item",
+    "generator_function",
     "generator_function_declaration",
     "lambda",
     "method_declaration",
     "method_definition",
     "method_elem",
 ];
-/// What else knows a name only in itself.
-const SCOPES: [&str; 13] = [
-    "case_clause",
-    "catch_clause",
+/// In Rust these do not know the variables around them.
+const ITEMS: [&str; 4] = ["const_item", "function_item", "mod_item", "static_item"];
+/// The nodes in which a name that nothing binds is a use of what it names.
+const REFERENCES: [&str; 276] = [
+    "abstract_array_declarator",
+    "abstract_type",
+    "adding_type_annotation",
+    "alignas_qualifier",
+    "alignof_expression",
+    "argument_list",
+    "arguments",
+    "array",
+    "array_declarator",
+    "array_expression",
+    "array_type",
+    "arrow_function",
+    "as_expression",
+    "as_pattern",
+    "assert_statement",
+    "asserts",
+    "asserts_annotation",
+    "assignment",
+    "assignment_expression",
+    "assignment_pattern",
+    "assignment_statement",
+    "associated_type",
+    "augmented_assignment",
+    "augmented_assignment_expression",
+    "await",
+    "await_expression",
+    "base_field_initializer",
+    "binary_expression",
+    "binary_operator",
+    "bitfield_clause",
+    "block",
+    "boolean_operator",
+    "bounded_type",
+    "bracketed_type",
+    "break_expression",
+    "break_statement",
+    "call",
+    "call_expression",
+    "case_statement",
+    "cast_expression",
+    "channel_type",
+    "closure_expression",
+    "comma_expression",
+    "comparison_operator",
+    "composite_literal",
+    "compound_assignment_expr",
+    "compound_literal_expression",
+    "computed_property_name",
+    "concatenated_string",
+    "conditional_expression",
+    "conditional_type",
+    "const_item",
+    "const_parameter",
+    "const_spec",
+    "constrained_type",
+    "constraint",
+    "constructor_type",
+    "continue_expression",
+    "continue_statement",
+    "dec_statement",
+    "declaration",
+    "declaration_list",
+    "decorator",
+    "default_parameter",
+    "default_type",
+    "defer_statement",
+    "delete_statement",
     "dictionary_comprehension",
+    "dictionary_splat",
+    "do_statement",
+    "dynamic_type",
+    "elif_clause",
+    "enum_assignment",
+    "enum_specifier",
+    "enum_variant",
+    "enumerator",
+    "except_clause",
+    "except_group_clause",
+    "exec_statement",
+    "export_statement",
+    "expression_list",
+    "expression_statement",
+    "expression_switch_statement",
+    "extension_expression",
+    "field_declaration",
+    "field_definition",
+    "field_expression",
+    "field_initializer",
+    "flow_maybe_type",
+    "for_clause",
     "for_expression",
+    "for_in_clause",
     "for_in_statement",
     "for_statement",
+    "format_expression",
+    "func_literal",
+    "function_declaration",
+    "function_definition",
+    "function_expression",
+    "function_item",
+    "function_signature_item",
+    "function_type",
+    "future_import_statement",
     "generator_expression",
+    "generic_expression",
+    "generic_function",
+    "generic_type",
+    "generic_type_with_turbofish",
+    "global_statement",
+    "gnu_asm_expression",
+    "go_statement",
+    "goto_statement",
+    "higher_ranked_trait_bound",
+    "if_clause",
     "if_expression",
+    "if_statement",
+    "impl_item",
+    "implicit_length_array_type",
+    "import_from_statement",
+    "inc_statement",
+    "index_expression",
+    "index_signature",
+    "index_type_query",
+    "infer_type",
+    "init_declarator",
+    "initializer_list",
+    "initializer_pair",
+    "instantiation_expression",
+    "interface_type",
+    "interpolation",
+    "intersection_type",
+    "jsx_closing_element",
+    "jsx_expression",
+    "jsx_namespace_name",
+    "jsx_opening_element",
+    "jsx_self_closing_element",
+    "keyword_argument",
+    "labeled_statement",
+    "lambda",
+    "let_chain",
+    "let_condition",
+    "let_declaration",
+    "list",
     "list_comprehension",
+    "list_splat",
+    "literal_element",
+    "literal_type",
+    "lookup_type",
+    "loop_expression",
+    "macro_invocation",
+    "map_type",
+    "mapped_type_clause",
     "match_arm",
+    "match_expression",
+    "match_pattern",
+    "match_statement",
+    "member_expression",
+    "member_type",
+    "method_declaration",
+    "method_elem",
+    "named_expression",
+    "negated_type",
+    "nested_identifier",
+    "nested_type_identifier",
+    "new_expression",
+    "non_null_expression",
+    "nonlocal_statement",
+    "not_operator",
+    "object",
+    "object_assignment_pattern",
+    "object_type",
+    "offsetof_expression",
+    "omitting_type_annotation",
+    "opting_type_annotation",
+    "optional_parameter",
+    "optional_type",
+    "ordered_field_declaration_list",
+    "pair",
+    "parameter",
+    "parameter_declaration",
+    "parameters",
+    "parenthesized_expression",
+    "parenthesized_type",
+    "pointer_expression",
+    "pointer_type",
+    "print_statement",
+    "public_field_definition",
+    "qualified_type",
+    "raise_statement",
+    "range_clause",
+    "range_expression",
+    "readonly_type",
+    "receive_statement",
+    "reference_expression",
+    "reference_type",
+    "removed_trait_bound",
+    "required_parameter",
+    "rest_type",
+    "return_expression",
+    "return_statement",
+    "satisfies_expression",
+    "scoped_identifier",
+    "scoped_type_identifier",
+    "selector_expression",
+    "send_statement",
+    "sequence_expression",
+    "set",
     "set_comprehension",
+    "shorthand_field_initializer",
+    "sized_type_specifier",
+    "sizeof_expression",
+    "slice",
+    "slice_expression",
+    "slice_type",
+    "splat_type",
+    "spread_element",
+    "static_item",
+    "struct_expression",
+    "struct_specifier",
+    "struct_type",
+    "subscript",
+    "subscript_designator",
+    "subscript_expression",
+    "subscript_range_designator",
+    "switch_statement",
+    "template_literal_type",
+    "template_substitution",
+    "template_type",
+    "ternary_expression",
+    "throw_statement",
+    "trait_bounds",
+    "trait_item",
+    "try_expression",
+    "tuple",
+    "tuple_expression",
+    "tuple_type",
+    "type",
+    "type_alias",
+    "type_alias_declaration",
+    "type_alias_statement",
+    "type_annotation",
+    "type_arguments",
+    "type_assertion_expression",
+    "type_cast_expression",
+    "type_constraint",
+    "type_conversion_expression",
+    "type_definition",
+    "type_descriptor",
+    "type_elem",
+    "type_instantiation_expression",
+    "type_item",
+    "type_parameter",
+    "type_parameter_declaration",
+    "type_predicate",
+    "type_predicate_annotation",
+    "type_query",
+    "type_spec",
     "type_switch_statement",
+    "typed_default_parameter",
+    "typed_parameter",
+    "unary_expression",
+    "unary_operator",
+    "union_specifier",
+    "union_type",
+    "update_expression",
+    "use_bounds",
+    "var_spec",
+    "variable_declarator",
+    "variadic_argument",
+    "variadic_parameter_declaration",
+    "where_predicate",
     "while_expression",
+    "while_statement",
+    "with_item",
+    "yield",
+    "yield_expression",
 ];
-const DEFINITIONS: [&str; 38] = [
+const DEFINITIONS: [&str; 41] = [
     "abstract_class_declaration",
+    "abstract_method_signature",
     "associated_type",
     "class_declaration",
     "class_definition",
@@ -209,6 +606,7 @@ const DEFINITIONS: [&str; 38] = [
     "function_signature_item",
     "generator_function_declaration",
     "interface_declaration",
+    "internal_module",
     "macro_definition",
     "method_declaration",
     "method_definition",
@@ -227,15 +625,17 @@ const DEFINITIONS: [&str; 38] = [
     "type_alias_declaration",
     "type_item",
     "type_spec",
+    "union_item",
 ];
-const IMPORTS: [&str; 9] = [
+const IMPORTS: [&str; 10] = [
     "export_clause",
     "extern_crate_declaration",
     "future_import_statement",
+    "import_alias",
     "import_declaration",
     "import_from_statement",
     "import_statement",
-    "package_clause",
+    "namespace_export",
     "preproc_include",
     "use_declaration",
 ];
@@ -258,6 +658,19 @@ fn is_constructor(name: &str) -> bool {
         })
 }
 
+/// Whether a name in a node of this kind is a use of what it names.
+fn refers(lang: SupportedLanguage, kind: &str) -> bool {
+    // In Rust it is that of a macro.
+    let is_member = kind == "attribute" && lang == SupportedLanguage::Python;
+    is_member || REFERENCES.contains(&kind)
+}
+
+fn has_child(parent: Node, kind: &str) -> bool {
+    let mut cursor = parent.walk();
+    let mut children = parent.children(&mut cursor);
+    children.any(|child| child.kind() == kind)
+}
+
 fn has_field(parent: Node, field: &str, node: Node) -> bool {
     let mut cursor = parent.walk();
     let mut own = parent.children_by_field_name(field, &mut cursor);
@@ -268,43 +681,20 @@ fn ancestors(node: Node) -> impl Iterator<Item = Node> {
     std::iter::successors(node.parent(), |node| node.parent())
 }
 
+/// The block that a statement is in, `None` if that is a file or a namespace.
+fn block_around(statement: Node) -> Option<Node> {
+    let block = ancestors(statement).find(|a| BLOCKS.contains(&a.kind()))?;
+    let is_file = matches!(block.kind(), "program" | "source_file" | "translation_unit");
+    let around = block.parent().map_or("", |around| around.kind());
+    (!is_file && !matches!(around, "internal_module" | "module")).then_some(block)
+}
+
+fn function_around(node: Node) -> Option<Node> {
+    ancestors(node).find(|a| FUNCTIONS.contains(&a.kind()))
+}
+
 fn line_of(node: Node) -> u32 {
     node.start_position().row as u32 + 1
-}
-
-fn pattern_of(arm: Node) -> Option<Node> {
-    match arm.kind() {
-        "match_arm" => arm.child_by_field_name("pattern"),
-        "case_clause" => arm.named_child(0),
-        _ => None,
-    }
-}
-
-/// Whether the pattern `around` stands for the same value as its part `part`: `A | B` and
-/// `x @ A`, or `A(..)` of its own name `A`. In every other one the part is of something inside.
-fn takes_the_place_of(around: Node, part: Node) -> bool {
-    let kind = around.kind();
-    let is_path = kind.contains("identifier") || kind.starts_with("generic_");
-    let is_same = matches!(
-        kind,
-        "as_pattern"
-            | "attribute"
-            | "captured_pattern"
-            | "case_pattern"
-            | "dotted_name"
-            | "mut_pattern"
-            | "or_pattern"
-            | "ref_pattern"
-            | "reference_pattern"
-            | "union_pattern"
-    );
-    let is_name = kind == "class_pattern" && around.named_child(0) == Some(part);
-    let mut cursor = around.walk();
-    let has_comma = around
-        .children(&mut cursor)
-        .any(|child| child.kind() == ",");
-    let is_bracket = kind == "tuple_pattern" && !has_comma;
-    is_bracket || is_path || is_same || is_name || has_field(around, "type", part)
 }
 
 struct Found {
@@ -312,8 +702,10 @@ struct Found {
     path: String,
     owner: Option<String>,
     site: Option<MatchSite>,
-    /// Where the name is that of a variable.
-    hides: Option<(usize, usize)>,
+    /// Where the name is that of a variable, or of a type parameter.
+    hides: Vec<(usize, usize)>,
+    is_type_parameter: bool,
+    is_unclear: bool,
 }
 
 impl Found {
@@ -323,9 +715,21 @@ impl Found {
             path,
             owner: None,
             site: None,
-            hides: None,
+            hides: Vec::new(),
+            is_type_parameter: false,
+            is_unclear: false,
         }
     }
+}
+
+/// A name that means a variable or a type parameter from one place to another.
+struct Hidden<'a> {
+    word: &'a str,
+    from: usize,
+    to: usize,
+    is_type_parameter: bool,
+    /// The [`ITEMS`] around the variable.
+    item: Option<usize>,
 }
 
 struct Source<'a> {
@@ -365,7 +769,7 @@ pub(crate) fn find_uses(
 
     let ends: Vec<usize> = text.match_indices('\n').map(|(at, _)| at).collect();
     let mut uses = Vec::new();
-    let mut hidden: Vec<(&str, usize, usize)> = Vec::new();
+    let mut hidden: Vec<Hidden> = Vec::new();
     for (at, word) in places {
         let Some(leaf) = root.descendant_for_byte_range(at, at + word.len()) else {
             continue;
@@ -384,9 +788,14 @@ pub(crate) fn find_uses(
             }
             found.path = name.to_string();
         }
-        if let Some((from, to)) = found.hides {
-            hidden.push((word, from, to));
-        }
+        let item = source.item_of(leaf);
+        hidden.extend(found.hides.iter().map(|(from, to)| Hidden {
+            word,
+            from: *from,
+            to: *to,
+            is_type_parameter: found.is_type_parameter,
+            item,
+        }));
         let head = found.path.rsplit_once(['.', ':']).map(|(head, _)| head);
         let on_self = head
             // `self::name` is a path to a module.
@@ -399,48 +808,69 @@ pub(crate) fn find_uses(
             .and_then(|_| source.type_around(leaf));
         let imported = own.iter().filter(|_| found.kind == UseKind::Import);
         let imported = imported.min_by_key(|import| import.line.abs_diff(line));
+        // The name of a macro is never that of a variable.
+        let is_macro = source.is_macro(at + word.len());
         uses.push((
             at,
             word,
+            if is_macro { Some(usize::MAX) } else { item },
             NameUse {
                 line,
                 kind: found.kind,
                 path: imported.map_or(found.path, |import| import.target.clone()),
                 owner: found.owner,
                 on_self,
-                on_variable: false,
+                is_unclear: found.is_unclear,
                 site: found.site,
             },
         ));
     }
-    for (at, word, name_use) in &mut uses {
-        let is_bare = name_use.path == *word
-            && matches!(
-                name_use.kind,
-                UseKind::Call | UseKind::Construct | UseKind::Value
-            );
-        let is_hidden =
-            |(own, from, to): &(&str, usize, usize)| own == word && (*from..*to).contains(at);
-        if is_bare && hidden.iter().any(is_hidden) {
+    for (at, word, item, name_use) in &mut uses {
+        let is_value = matches!(
+            name_use.kind,
+            UseKind::Call | UseKind::Construct | UseKind::Value
+        );
+        let is_type = matches!(name_use.kind, UseKind::Type | UseKind::Implements);
+        let is_hidden = |own: &Hidden| {
+            let is_seen = match own.is_type_parameter {
+                true => is_value || is_type,
+                false => is_value && own.item == *item,
+            };
+            is_seen && own.word == *word && (own.from..own.to).contains(at)
+        };
+        if name_use.path == *word && hidden.iter().any(is_hidden) {
             name_use.kind = UseKind::Local;
         }
     }
     let mut variables: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    for (at, _, name_use) in &mut uses {
+    for (at, _, _, name_use) in &mut uses {
         let head = match name_use.path.split_once('.') {
             Some((head, _)) if name_use.kind != UseKind::Import && !head.is_empty() => head,
             _ => continue,
         };
         let known = variables.entry(head.to_string());
         let known = known.or_insert_with(|| source.variables(root, head));
-        name_use.on_variable = known.iter().any(|(from, to)| (*from..*to).contains(at));
+        name_use.is_unclear |= known.iter().any(|(from, to)| (*from..*to).contains(at));
     }
-    uses.into_iter().map(|(_, _, name_use)| name_use).collect()
+    uses.into_iter().map(|(.., name_use)| name_use).collect()
 }
 
 impl Source<'_> {
     fn text(&self, node: Node) -> &str {
         &self.text[node.byte_range()]
+    }
+
+    fn item_of(&self, leaf: Node) -> Option<usize> {
+        let mut around = ancestors(leaf).filter(|_| self.lang == SupportedLanguage::Rust);
+        around
+            .find(|a| ITEMS.contains(&a.kind()))
+            .map(|a| a.start_byte())
+    }
+
+    /// Whether the word that ends at `end` is the name of a macro: `name!(..)`.
+    fn is_macro(&self, end: usize) -> bool {
+        let rest = &self.text[end..];
+        self.lang == SupportedLanguage::Rust && rest.starts_with('!') && !rest.starts_with("!=")
     }
 
     /// The word that ends at `end` and what it is asked of, `?` for an expression.
@@ -537,6 +967,9 @@ impl Source<'_> {
         {
             return self.in_tokens(leaf, start, end, path);
         }
+        if is_whole && kind == "label_name" {
+            return Found::new(UseKind::Local, path);
+        }
         if !is_whole || !(kind.contains("identifier") || kind == "self") {
             // `def f(x: "Name")` is a type too.
             let mut around = ancestors(leaf).take_while(|a| !a.kind().ends_with("statement"));
@@ -550,6 +983,12 @@ impl Source<'_> {
             };
             return Found::new(kind, path);
         }
+        let around = leaf.parent().map_or("", |parent| parent.kind());
+        if kind == "statement_identifier"
+            || matches!(around, "label" | "lifetime" | "package_clause")
+        {
+            return Found::new(UseKind::Local, path);
+        }
         if ancestors(leaf).any(|a| IMPORTS.contains(&a.kind())) {
             return Found::new(UseKind::Import, path);
         }
@@ -560,7 +999,7 @@ impl Source<'_> {
             let mut found = Found::new(UseKind::Field, path);
             // `let T { name } = t` also names a variable.
             if kind.starts_with("shorthand") {
-                found.hides = self.bound_in(leaf).and_then(|(_, range)| range);
+                found.hides = self.bound_in(leaf).flatten().unwrap_or_default();
             }
             return found;
         }
@@ -636,7 +1075,9 @@ impl Source<'_> {
                 None => UseKind::Value,
             },
         };
-        Found::new(kind, path)
+        let mut found = Found::new(kind, path);
+        found.is_unclear = !refers(self.lang, parent.kind());
+        found
     }
 
     /// In the arguments of a macro there are only words and brackets.
@@ -690,7 +1131,7 @@ impl Source<'_> {
         let is_definition = (is_named && DEFINITIONS.contains(&kind))
             // `struct name x;` only uses it.
             || (kind.ends_with("_specifier") && parent.child_by_field_name("body").is_some())
-            || (kind == "type_definition" && has_field(parent, "declarator", leaf))
+            || self.is_type_name(leaf, parent)
             || self.is_c_function(leaf)
             || (leaf.kind() == "field_identifier" && self.is_c_member(leaf));
         let define = || {
@@ -701,88 +1142,277 @@ impl Source<'_> {
         if is_definition {
             return define();
         }
-        if is_named && matches!(kind, "type_parameter" | "const_parameter") {
-            let item =
-                ancestors(leaf).find(|a| a.child_by_field_name("type_parameters").is_some())?;
+        if let Some(item) = self.type_parameter_of(leaf, parent) {
             let mut found = Found::new(UseKind::Local, path.to_string());
-            found.hides = Some((item.start_byte(), item.end_byte()));
+            found.hides = vec![(item.start_byte(), item.end_byte())];
+            found.is_type_parameter = true;
             return Some(found);
         }
         if leaf.kind().starts_with("shorthand_field") {
             return None;
         }
-        let (binder, range) = self.bound_in(leaf)?;
-        // An upper case name in a Rust pattern is a constant or a variant.
-        let is_constant = self.lang == SupportedLanguage::Rust && is_upper(self.text(leaf));
-        if is_constant || (binder.kind() == "case_clause" && is_upper(self.text(leaf))) {
-            return None;
-        }
-        let Some(range) = range else {
+        let Some(ranges) = self.bound_in(leaf)? else {
             return define();
         };
         let mut found = Found::new(UseKind::Local, path.to_string());
-        found.hides = Some(range);
+        found.hides = ranges;
         Some(found)
     }
 
-    /// The node that binds a variable called like this, and where that is known; `None` if
-    /// everywhere, so that it is not a local variable.
-    fn bound_in<'t>(&self, leaf: Node<'t>) -> Option<(Node<'t>, Option<(usize, usize)>)> {
+    /// `type name = ..` in Python and `typedef .. name` in C, which can be in brackets.
+    fn is_type_name(&self, leaf: Node, parent: Node) -> bool {
+        let mut own = leaf;
+        while let Some(around) = own.parent().filter(|a| a.kind().ends_with("_declarator")) {
+            own = around;
+        }
+        let is_typedef = |a: Node| a.kind() == "type_definition" && has_field(a, "declarator", own);
+        let is_alias = |a: Node| a.kind() == "type_alias_statement" && has_field(a, "left", parent);
+        own.parent().is_some_and(is_typedef) || parent.parent().is_some_and(is_alias)
+    }
+
+    /// What knows the type parameter that is defined at `leaf`.
+    fn type_parameter_of<'t>(&self, leaf: Node<'t>, parent: Node<'t>) -> Option<Node<'t>> {
+        let with_list = |a: &Node| a.child_by_field_name("type_parameters").is_some();
+        match parent.kind() {
+            "type_parameter" | "const_parameter" | "type_parameter_declaration"
+                if has_field(parent, "name", leaf) =>
+            {
+                ancestors(leaf).find(with_list)
+            }
+            "type" if self.lang == SupportedLanguage::Python => {
+                let around = parent.parent()?;
+                let is_bound = around.kind() == "constrained_type";
+                let is_first = around.named_child(0) == Some(parent);
+                let list = match is_bound {
+                    true => around.parent()?.parent()?,
+                    false => around,
+                };
+                // `list[name]` has such a list too.
+                let own = list
+                    .parent()
+                    .filter(|own| has_field(*own, "type_parameters", list));
+                own.filter(|_| is_first || !is_bound)
+            }
+            "mapped_type_clause" if has_field(parent, "name", leaf) => parent.parent()?.parent(),
+            "infer_type" => ancestors(parent).find(|a| a.kind() == "conditional_type"),
+            _ => None,
+        }
+    }
+
+    /// Where a name that is bound at `leaf` is known besides there: `Some(None)` if everywhere, so
+    /// that it is not a local variable, and `None` if the text does not say that it is bound.
+    #[allow(clippy::option_option)]
+    fn bound_in(&self, leaf: Node) -> Option<Option<Vec<(usize, usize)>>> {
         let mut top = leaf;
         let binder = loop {
             let parent = top.parent()?;
-            if NOT_BOUND.iter().any(|field| has_field(parent, field, top)) {
+            let is_value = NOT_BOUND.iter().any(|field| has_field(parent, field, top));
+            if is_value && (parent.kind() != "pair_pattern" || has_field(parent, "key", top)) {
                 return None;
             }
-            // `a.b` is not bound, and `T` of `case T(a)` is the class.
-            if top.kind() == "dotted_name"
-                && (top.named_child_count() > 1 || parent.kind() == "class_pattern")
-            {
+            let is_name_of_class = parent.kind() == "class_pattern" && top.kind() == "dotted_name";
+            // `T { name: x }` and `T(name=x)` bind `x`.
+            let is_name_of_member = match parent.kind() {
+                "keyword_pattern" => top == leaf,
+                "field_pattern" => {
+                    has_field(parent, "name", top)
+                        && parent.child_by_field_name("pattern").is_some()
+                }
+                _ => false,
+            };
+            // `a.b` is not bound.
+            let is_path = top.kind() == "dotted_name" && top.named_child_count() > 1;
+            // `int f(int x) NAME;` ends in a macro.
+            let is_macro =
+                parent.kind() == "function_declarator" && !has_field(parent, "declarator", top);
+            if is_name_of_class || is_name_of_member || is_path || is_macro {
                 return None;
             }
+            // `case A as name` has no field for the name.
+            let is_alias = parent.kind() == "as_pattern"
+                && top == leaf
+                && parent.child_count() > 1
+                && parent.child(parent.child_count() - 1) == Some(top);
             let is_binder = |(kind, field): &(&str, &str)| {
                 parent.kind() == *kind && (field.is_empty() || has_field(parent, field, top))
             };
-            if BINDERS.iter().any(is_binder) {
+            if is_alias || BINDERS.iter().any(is_binder) {
                 break parent;
             }
-            if !PATTERNS.contains(&parent.kind()) && parent.kind() != "class_pattern" {
+            if !PATTERNS.contains(&parent.kind()) {
                 return None;
             }
             top = parent;
         };
-        let is_scope = |a: &Node| {
-            FUNCTIONS.contains(&a.kind())
-                || SCOPES.contains(&a.kind())
-                || a.kind() == "class_definition"
+        let is_bound = match binder.kind() {
+            // An upper case name in a Rust pattern is a constant or a variant.
+            _ if self.lang == SupportedLanguage::Rust => !is_upper(self.text(leaf)),
+            "range_clause" | "receive_statement" => has_child(binder, ":="),
+            "for_in_statement" => binder.child_by_field_name("kind").is_some(),
+            "parameter_declaration" => !self.is_type_list(binder),
+            _ => true,
         };
+        is_bound.then(|| self.extent(binder, leaf))
+    }
+
+    /// `(name, map[K]V)` in Go is a list of types, which the grammar takes for one of names.
+    fn is_type_list(&self, parameter: Node) -> bool {
+        let mut cursor = parameter.walk();
+        let mut names = parameter.children_by_field_name("name", &mut cursor);
+        self.lang == SupportedLanguage::Go
+            && names.any(|name| matches!(self.text(name), "map" | "chan"))
+    }
+
+    /// Where the name that `binder` binds at `leaf` is known. A binder that is not known here says
+    /// nothing about any other place.
+    fn extent(&self, binder: Node, leaf: Node) -> Option<Vec<(usize, usize)>> {
+        let range = |own: Node| vec![(own.start_byte(), own.end_byte())];
+        let field = |own: Option<Node>, name: &str| {
+            let own = own.and_then(|own| own.child_by_field_name(name));
+            own.map_or(Vec::new(), range)
+        };
+        let parent = binder.parent();
         if self.lang == SupportedLanguage::Python && binder.kind() != "for_in_clause" {
-            let around = ancestors(binder).find(|a| {
-                matches!(
-                    a.kind(),
-                    "function_definition" | "lambda" | "class_definition"
-                )
-            });
-            let local = around.filter(|a| a.kind() != "class_definition");
-            return Some((binder, local.map(|a| (a.start_byte(), a.end_byte()))));
+            let function = self.python_function(binder, self.text(leaf))?;
+            return Some(field(Some(function), "body"));
         }
-        let itself = std::iter::once(binder).chain(ancestors(binder));
-        let statement = itself
-            .take_while(|a| !is_scope(a))
-            .find(|a| STATEMENTS.contains(&a.kind()));
-        let Some(statement) = statement else {
-            let around = std::iter::once(binder)
-                .chain(ancestors(binder))
-                .find(is_scope);
-            return Some((binder, around.map(|a| (a.start_byte(), a.end_byte()))));
+        let own = match binder.kind() {
+            // The first list is evaluated outside.
+            "for_in_clause" => parent.map_or(Vec::new(), |around| {
+                let mut cursor = around.walk();
+                let mut clauses = around.named_children(&mut cursor);
+                let first = clauses.find(|clause| clause.kind() == "for_in_clause");
+                let list = first.and_then(|first| first.child_by_field_name("right"));
+                list.map_or(Vec::new(), |list| {
+                    vec![
+                        (around.start_byte(), list.start_byte()),
+                        (list.end_byte(), around.end_byte()),
+                    ]
+                })
+            }),
+            "catch_clause"
+            | "class"
+            | "function_expression"
+            | "generator_function"
+            | "match_arm" => range(binder),
+            "let_condition" => {
+                let kinds = ["if_expression", "while_expression", "match_arm"];
+                let around = ancestors(binder)
+                    .take_while(|a| !a.kind().contains("block"))
+                    .find(|a| kinds.contains(&a.kind()));
+                around.map_or(Vec::new(), |around| {
+                    let to = around.child_by_field_name("consequence").unwrap_or(around);
+                    vec![(binder.end_byte(), to.end_byte())]
+                })
+            }
+            "for_expression" => field(Some(binder), "body"),
+            "range_clause" => field(parent, "body"),
+            "receive_statement" => parent.map_or(Vec::new(), |case| {
+                vec![(binder.end_byte(), case.end_byte())]
+            }),
+            "type_switch_statement" => {
+                let value = binder.child_by_field_name("value");
+                value.map_or(Vec::new(), |value| {
+                    vec![(value.end_byte(), binder.end_byte())]
+                })
+            }
+            "for_in_statement" => match binder.child_by_field_name("kind") {
+                Some(kind) if self.text(kind) == "var" => range(function_around(binder)?),
+                _ => field(Some(binder), "body"),
+            },
+            "variable_declarator"
+                if parent.is_some_and(|own| own.kind() == "variable_declaration") =>
+            {
+                range(function_around(binder)?)
+            }
+            "variable_declarator" => range(block_around(binder)?),
+            "let_declaration" | "short_var_declaration" | "var_spec" | "const_spec" => {
+                vec![(binder.end_byte(), block_around(binder)?.end_byte())]
+            }
+            "declaration" if self.text(binder).starts_with("extern") => return None,
+            "declaration" if parent.is_none_or(|own| own.kind() != "function_definition") => {
+                vec![(leaf.end_byte(), block_around(binder)?.end_byte())]
+            }
+            "arrow_function" | "declaration" => self.parameter_extent(binder),
+            kind if kind.contains("parameter") || kind == "preproc_params" => {
+                self.parameter_extent(binder)
+            }
+            _ => Vec::new(),
         };
-        let is_local = ancestors(statement).any(|a| FUNCTIONS.contains(&a.kind()));
-        let block = ancestors(statement).find(|a| BLOCKS.contains(&a.kind()) || is_scope(a));
-        let block = block.filter(|_| is_local);
-        Some((
-            binder,
-            block.map(|block| (statement.end_byte(), block.end_byte())),
-        ))
+        Some(own)
+    }
+
+    fn parameter_extent(&self, binder: Node) -> Vec<(usize, usize)> {
+        let is_list = |a: &Node| PARAMETERS.contains(&a.kind());
+        let own = match binder.kind() {
+            "arrow_function" => Some(binder),
+            // `int f(a) int a; {}`
+            "declaration" => binder.parent(),
+            _ if is_list(&binder) => binder.parent(),
+            // The label in the type `[name: T]` has no list.
+            _ => binder
+                .parent()
+                .filter(is_list)
+                .and_then(|list| list.parent()),
+        };
+        let Some(mut own) = own else {
+            return Vec::new();
+        };
+        while own.kind().ends_with("declarator") {
+            match own.parent() {
+                Some(parent) => own = parent,
+                None => return Vec::new(),
+            }
+        }
+        let is_script = !matches!(
+            self.lang,
+            SupportedLanguage::Rust | SupportedLanguage::Go | SupportedLanguage::C
+        );
+        let known = match own.kind() {
+            "preproc_function_def" => Some(own),
+            // A default can name another parameter.
+            _ if is_script => Some(own),
+            _ => own.child_by_field_name("body"),
+        };
+        known.map_or(Vec::new(), |own| vec![(own.start_byte(), own.end_byte())])
+    }
+
+    /// The function whose variable `name` is, if `binder` binds it. `None` if that is a module or
+    /// a class.
+    fn python_function<'t>(&self, binder: Node<'t>, name: &str) -> Option<Node<'t>> {
+        let is_scope = |a: &Node| {
+            matches!(
+                a.kind(),
+                "function_definition" | "lambda" | "class_definition"
+            )
+        };
+        for scope in ancestors(binder).filter(is_scope) {
+            if scope.kind() == "class_definition" {
+                return None;
+            }
+            let declared = |kind: &str| {
+                let word = kind.split('_').next().unwrap_or(kind);
+                let places = self.text(scope).match_indices(word);
+                places.into_iter().any(|(at, _)| {
+                    let at = scope.start_byte() + at;
+                    let leaf = self.root.descendant_for_byte_range(at, at + word.len());
+                    let own = leaf.and_then(|leaf| leaf.parent());
+                    own.filter(|own| own.kind() == kind).is_some_and(|own| {
+                        let mut cursor = own.walk();
+                        let mut names = own.named_children(&mut cursor);
+                        ancestors(own).find(is_scope) == Some(scope)
+                            && names.any(|own| self.text(own) == name)
+                    })
+                })
+            };
+            if declared("global_statement") {
+                return None;
+            }
+            if !declared("nonlocal_statement") {
+                return Some(scope);
+            }
+        }
+        None
     }
 
     /// Where `name` is a local variable.
@@ -798,16 +1428,26 @@ impl Source<'_> {
         let bound = places.filter_map(|(at, _)| {
             let leaf = root.descendant_for_byte_range(at, at + name.len())?;
             let is_name = leaf.kind().contains("identifier") && self.text(leaf) == name;
-            is_name.then(|| self.bound_in(leaf))??.1
+            is_name.then(|| self.bound_in(leaf))??
         });
-        bound.collect()
+        bound.flatten().collect()
     }
 
-    /// `int name(void)`, as a prototype too.
+    /// `int name(void)`, as a prototype and in brackets too.
     fn is_c_function(&self, leaf: Node) -> bool {
+        let mut own = leaf;
+        let is_bracket = |a: &Node| {
+            matches!(
+                a.kind(),
+                "attributed_declarator" | "parenthesized_declarator"
+            )
+        };
+        while let Some(around) = own.parent().filter(is_bracket) {
+            own = around;
+        }
         self.lang == SupportedLanguage::C
-            && leaf.parent().is_some_and(|parent| {
-                parent.kind() == "function_declarator" && has_field(parent, "declarator", leaf)
+            && own.parent().is_some_and(|parent| {
+                parent.kind() == "function_declarator" && has_field(parent, "declarator", own)
             })
     }
 
@@ -916,7 +1556,7 @@ impl Source<'_> {
                 own.filter(|own| !own.kind().ends_with("_type") || own.kind() == "qualified_type")
             }
             "field_designator" | "initializer_pair" | "jsx_attribute" => None,
-            "pair" if has_field(parent, "key", leaf) => None,
+            "pair" | "pair_pattern" if has_field(parent, "key", leaf) => None,
             _ => return None,
         };
         let owner = owner.map_or("?", |owner| self.text(owner));
@@ -942,29 +1582,28 @@ impl Source<'_> {
     /// Whether `node` is in a pattern or a case, and of which `match`.
     fn pattern(&self, node: Node) -> Option<Option<MatchSite>> {
         let mut child = node;
-        let mut is_nested = false;
         for around in ancestors(node) {
             match around.kind() {
                 "match_pattern" if !has_field(around, "condition", child) => {
-                    return Some(self.site(around.parent()?, "match_arm", is_nested));
+                    return Some(self.site(around.parent()?, "match_arm"));
                 }
                 "case_pattern" if around.parent()?.kind() == "case_clause" => {
-                    return Some(self.site(around.parent()?, "case_clause", is_nested));
+                    return Some(self.site(around.parent()?, "case_clause"));
                 }
                 "let_condition" | "let_declaration" if has_field(around, "pattern", child) => {
                     return Some(None);
                 }
                 "expression_case" if has_field(around, "value", child) => {
-                    return Some(self.site(around, "_case", false));
+                    return Some(self.site(around, "_case"));
                 }
                 "type_case" if has_field(around, "type", child) => {
-                    return Some(self.site(around, "_case", false));
+                    return Some(self.site(around, "_case"));
                 }
                 "switch_case" if has_field(around, "value", child) => {
-                    return Some(self.site(around, "switch_", false));
+                    return Some(self.site(around, "switch_"));
                 }
                 "case_statement" if has_field(around, "value", child) => {
-                    return Some(self.site(around, "case_statement", false));
+                    return Some(self.site(around, "case_statement"));
                 }
                 "match_pattern" => return None,
                 kind if kind.contains("block")
@@ -973,30 +1612,42 @@ impl Source<'_> {
                 {
                     return None;
                 }
-                _ => is_nested |= !takes_the_place_of(around, child),
+                _ => child = around,
             }
-            child = around;
         }
         None
     }
 
-    fn site(&self, arm: Node, arms: &str, is_nested: bool) -> Option<MatchSite> {
+    fn site(&self, arm: Node, arms: &str) -> Option<MatchSite> {
         let list = arm.parent()?;
+        let mut all = Vec::new();
+        // Something else between the arms can have more of them, as `#ifdef` in C.
+        let mut is_known = !list.has_error();
         let mut cursor = list.walk();
-        let all: Vec<Node> = list
-            .named_children(&mut cursor)
-            .filter(|child| child.kind().contains(arms))
-            .collect();
+        let mut is_left = cursor.goto_first_child();
+        while is_left {
+            let child = cursor.node();
+            if child.is_named() && child.kind().contains(arms) {
+                all.push(child);
+            } else if child.is_named() && !child.is_extra() {
+                is_known &= cursor.field_name().is_some();
+            }
+            is_left = cursor.goto_next_sibling();
+        }
         let site = match list.kind() {
             kind if kind.ends_with("_statement") && kind != "compound_statement" => list,
             _ => list.parent()?,
         };
-        let wildcard = match all.iter().find(|arm| self.takes_all(**arm)) {
-            Some(arm) => Wildcard::At(line_of(*arm)),
-            None if is_nested && all.iter().any(|arm| self.has_open_part(*arm)) => {
-                Wildcard::Unknown
+        let is_test = matches!(arms, "_case" | "switch_") && self.is_test_of_truth(site);
+        let takes: Vec<Takes> = all.iter().map(|arm| self.arm_takes(*arm)).collect();
+        let wildcard = match takes.iter().position(|takes| *takes == Takes::All) {
+            Some(at) => Wildcard::At(line_of(
+                all[at].child_by_field_name("pattern").unwrap_or(all[at]),
+            )),
+            None if is_known && !is_test && takes.iter().all(|takes| *takes == Takes::Named) => {
+                Wildcard::No
             }
-            None => Wildcard::No,
+            None => Wildcard::Unknown,
         };
         Some(MatchSite {
             line: line_of(site),
@@ -1005,45 +1656,117 @@ impl Source<'_> {
         })
     }
 
-    fn takes_all(&self, arm: Node) -> bool {
+    /// `switch { case a > b: }` and `switch (true)`: every case is a condition.
+    fn is_test_of_truth(&self, switch: Node) -> bool {
+        let value = switch.child_by_field_name("value");
+        value.is_none_or(|value| self.text(value).trim_matches(['(', ')', ' ']) == "true")
+    }
+
+    fn arm_takes(&self, arm: Node) -> Takes {
+        let mut cursor = arm.walk();
+        let children: Vec<Node> = arm.children(&mut cursor).collect();
+        let part = |field: &str| -> Vec<Node> {
+            let own = children.iter().copied();
+            own.filter(|child| child.is_named() && has_field(arm, field, *child))
+                .collect()
+        };
         match arm.kind() {
-            "default_case" | "switch_default" => true,
-            "case_statement" => arm.child_by_field_name("value").is_none(),
-            "case_clause" if arm.child_by_field_name("guard").is_some() => false,
-            _ => pattern_of(arm).is_some_and(|pattern| self.is_open(pattern)),
+            "default_case" | "switch_default" => Takes::All,
+            "case_statement" if part("value").is_empty() => Takes::All,
+            "match_arm" => {
+                let pattern = part("pattern");
+                let Some(pattern) = pattern.first() else {
+                    return Takes::Unknown;
+                };
+                let is_cfg = |child: &Node| {
+                    child.kind() == "attribute_item" && self.text(*child).contains("cfg")
+                };
+                let is_sometimes = pattern.child_by_field_name("condition").is_some()
+                    || children.iter().any(is_cfg);
+                self.unless(is_sometimes, self.takes_first(*pattern))
+            }
+            "case_clause" => {
+                let is_pattern = |child: &&Node| child.kind() == "case_pattern";
+                let patterns: Vec<Node> = children.iter().filter(is_pattern).copied().collect();
+                let has_comma = children.iter().any(|child| child.kind() == ",");
+                let takes = match patterns[..] {
+                    [one] if !has_comma => self.takes(one),
+                    _ => self.each(&patterns),
+                };
+                self.unless(arm.child_by_field_name("guard").is_some(), takes)
+            }
+            "type_case" => self.each(&part("type")),
+            "expression_case" => match part("value").first() {
+                Some(list) => {
+                    let mut cursor = list.walk();
+                    let values: Vec<Node> = list.named_children(&mut cursor).collect();
+                    self.each(&values)
+                }
+                None => Takes::Unknown,
+            },
+            "case_statement" | "switch_case" => self.each(&part("value")),
+            _ => Takes::Unknown,
         }
     }
 
-    /// Whether something in the pattern can be `_`, `..` or a variable. A field or a guard counts
-    /// too, for only the answer "no" is used as proof.
-    fn has_open_part(&self, arm: Node) -> bool {
-        let text = pattern_of(arm).map_or("", |pattern| self.text(pattern));
-        let is_low = |word: &str| word.starts_with(|c: char| c.is_lowercase() || c == '_');
-        text.contains("..") || text.split(|c| !is_word(c)).any(is_low)
+    /// An arm that is not always there, or has a condition, does not take all values.
+    fn unless(&self, is_sometimes: bool, takes: Takes) -> Takes {
+        match takes {
+            Takes::All if is_sometimes => Takes::Unknown,
+            takes => takes,
+        }
     }
 
-    /// Whether a pattern fits every value.
-    fn is_open(&self, pattern: Node) -> bool {
-        let text = self.text(pattern).trim();
-        let is_variable = text.starts_with(|c: char| c.is_lowercase() || c == '_')
-            && text.chars().all(is_word)
-            && !matches!(text, "true" | "false");
-        if is_variable || text == ".." {
-            return true;
+    fn each(&self, parts: &[Node]) -> Takes {
+        let is_named = |part: &Node| self.takes(*part) == Takes::Named;
+        match !parts.is_empty() && parts.iter().all(is_named) {
+            true => Takes::Named,
+            false => Takes::Unknown,
+        }
+    }
+
+    /// What the pattern of a Rust arm takes; behind it can be a condition.
+    fn takes_first(&self, pattern: Node) -> Takes {
+        let first = pattern.child(0).filter(|_| !pattern.has_error());
+        first.map_or(Takes::Unknown, |first| self.takes(first))
+    }
+
+    /// The values that a pattern takes. Only what is recognised is stated.
+    fn takes(&self, pattern: Node) -> Takes {
+        if pattern.has_error() {
+            return Takes::Unknown;
         }
         let mut cursor = pattern.walk();
-        let parts = pattern.children(&mut cursor);
-        let parts = parts.filter(|part| !matches!(part.kind(), "|" | "@" | "," | "(" | ")"));
-        let parts: Vec<Node> = parts.collect();
-        match pattern.kind() {
-            "or_pattern" | "union_pattern" => parts.iter().any(|part| self.is_open(*part)),
-            "captured_pattern" | "reference_pattern" | "ref_pattern" | "mut_pattern" => {
-                parts.last().is_some_and(|part| self.is_open(*part))
+        let children: Vec<Node> = pattern.children(&mut cursor).collect();
+        let is_part =
+            |child: &&Node| (child.is_named() && !child.is_extra()) || child.kind() == "_";
+        let parts: Vec<Node> = children.iter().filter(is_part).copied().collect();
+        let of = |part: Option<&Node>| part.map_or(Takes::Unknown, |part| self.takes(*part));
+        let is_all = |part: &Node| self.takes(*part) == Takes::All;
+        let text = self.text(pattern);
+        match form_of(self.lang, pattern.kind()) {
+            Form::Any => Takes::All,
+            Form::One => Takes::Named,
+            Form::Name if is_upper(text) => Takes::Named,
+            Form::Name => Takes::All,
+            Form::Dotted if parts.len() == 1 => Takes::All,
+            Form::Dotted => Takes::Named,
+            Form::TypeName if text == "nil" => Takes::Named,
+            Form::First => of(parts.first()),
+            Form::Last => of(parts.last()),
+            Form::Either if parts.iter().any(is_all) => Takes::All,
+            Form::Tuple if !parts.is_empty() && parts.iter().all(is_all) => Takes::All,
+            // Brackets around one pattern.
+            Form::Each
+                if pattern.kind() == "tuple_pattern"
+                    && parts.len() == 1
+                    && !children.iter().any(|child| child.kind() == ",") =>
+            {
+                of(parts.first())
             }
-            "tuple_pattern" => parts.iter().all(|part| self.is_open(*part)),
-            // With a guard there are more parts.
-            "match_pattern" | "case_pattern" => parts.len() == 1 && self.is_open(parts[0]),
-            _ => false,
+            Form::Either | Form::Tuple | Form::Each => self.each(&parts),
+            Form::OfType => self.each(parts.get(1..).unwrap_or_default()),
+            Form::TypeName | Form::Unlisted => Takes::Unknown,
         }
     }
 
@@ -1086,8 +1809,45 @@ impl Source<'_> {
 
     fn is_type(&self, leaf: Node) -> bool {
         leaf.kind() == "type_identifier"
+            || ancestors(leaf).any(|a| a.kind() == "parameter_declaration" && self.is_type_list(a))
             || ancestors(leaf)
                 .take_while(|a| !a.kind().ends_with("statement") && a.kind() != "call")
                 .any(|a| matches!(a.kind(), "type" | "type_annotation"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [SupportedLanguage; 7] = [
+        SupportedLanguage::Python,
+        SupportedLanguage::JavaScript,
+        SupportedLanguage::TypeScript,
+        SupportedLanguage::Tsx,
+        SupportedLanguage::Rust,
+        SupportedLanguage::Go,
+        SupportedLanguage::C,
+    ];
+
+    /// A form that the tables do not have says nothing of the values that it takes, binds no name
+    /// and is no use that is known. The forms that a grammar has are in `tests/form_tables.rs`.
+    // verifies: AIRA-433
+    #[test]
+    fn an_unlisted_node_kind_establishes_nothing() {
+        for lang in ALL {
+            for kind in [
+                "frobnicated",
+                "frobnicated_expression",
+                "frobnicated_pattern",
+                "frobnicated_type",
+                "ERROR",
+                "",
+            ] {
+                assert_eq!(form_of(lang, kind), Form::Unlisted, "{lang:?} {kind}");
+                assert!(!refers(lang, kind), "{lang:?} {kind}");
+                assert!(!PATTERNS.contains(&kind) && !BINDERS.iter().any(|own| own.0 == kind));
+            }
+        }
     }
 }

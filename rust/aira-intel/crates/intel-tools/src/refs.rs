@@ -2,6 +2,7 @@
 //! parser says what each place is, and the scopes of the language say whether it means this
 //! symbol. What they do not establish is kept as such. covers: AIRA-433
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -443,8 +444,11 @@ impl<'a> Judge<'a> {
             }
         }
         let symbols_in = |path: &str| match scan.files.iter().find(|file| file.space.path == path) {
-            Some(file) => Ok(file.space.symbols.clone()),
-            None => names.store.symbols_in_file(names.scope, path),
+            Some(file) => Ok(Cow::Borrowed(&file.space.symbols[..])),
+            None => names
+                .store
+                .symbols_in_file(names.scope, path)
+                .map(Cow::Owned),
         };
         // A member is found by its type, which can be defined in another file.
         let owner = owner_of(target);
@@ -476,12 +480,22 @@ impl<'a> Judge<'a> {
             kinds.push((def.home(), sym.kind));
             defs.push(def);
         }
+        // The other definitions of the name, for a use of one of them is no use of the target.
+        for sym in &same_name {
+            let own = owner_of(sym);
+            if own == owner || lang(&sym.file) != lang(&target.file) {
+                continue;
+            }
+            let mut words = vec![sym.name.clone()];
+            words.splice(0..0, own.map(String::from));
+            defs.push(Definition::new(sym, words, &symbols_in(&sym.file)?));
+        }
         let symbols = symbols_in(&target.file)?;
         let mut own = vec![target.name.clone()];
         own.splice(0..0, owner.map(String::from));
         let itself = Definition::new(target, own, &symbols);
         let mut home = itself.home();
-        let mut scopes = Scopes::new(Path::new(&names.scope.worktree_dir), defs);
+        let mut scopes = Scopes::new(names, defs);
         if owner.is_some() {
             let mut files = scan.files.iter().map(|file| &file.space);
             let space = files.find(|space| space.path == target.file);
@@ -507,16 +521,15 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// `None` if the place means something else.
+    /// `None` if the place means something else. That is stated only if the text leads to another
+    /// definition or out of the project; all that is not established is unresolved.
     fn judge(&self, name_use: &NameUse, file: &File) -> Option<Sure> {
         let (space, line) = (&file.space, name_use.line);
         let language = lang(&space.path);
         if language != lang(&self.target.file) {
             return None;
         }
-        let itself = name_use.on_self.as_deref().map(words);
         let mut path = words(&name_use.path);
-        let is_dotted = name_use.path.contains('.');
         // `Tool::Docs::page`: the field is one of the enum.
         if self
             .owner
@@ -524,76 +537,29 @@ impl<'a> Judge<'a> {
         {
             path.remove(path.len() - 2);
         }
-        let import = space
-            .imports
-            .iter()
-            .find(|import| name_use.kind == UseKind::Import && import.target == name_use.path);
+        let is_import = name_use.kind == UseKind::Import;
+        let mut imports = space.imports.iter();
+        let import = imports.find(|import| is_import && import.target == name_use.path);
         // Only a value has a dot behind it in these languages.
-        let is_value = is_dotted && matches!(language, Lang::Rust | Lang::C);
-        let lead = match (&itself, import) {
+        let is_member = name_use.path.contains('.') && matches!(language, Lang::Rust | Lang::C);
+        // The module in `from name import other`; a script exports what it defines.
+        let is_module = is_import && language != Lang::Script;
+        let lead = match (&name_use.on_self, import) {
             (Some(own), _) => {
-                let path = [&own[..], &[self.target.name.as_str()]].concat();
+                let path = [&words(own)[..], &[self.target.name.as_str()]].concat();
                 self.scopes.find(&path, space, line)
             }
             (_, Some(import)) => self.scopes.follow(import, &[], space, import.line),
-            _ if is_value || name_use.on_variable => Lead::Unknown,
+            _ if is_member || is_module || name_use.is_unclear => Lead::Unknown,
             _ => self.scopes.find(&path, space, line),
         };
-        let head = path.iter().rev().nth(1).copied().unwrap_or_default();
-        let is_type = head.starts_with(char::is_uppercase);
         match lead {
-            Lead::To(home) if home == self.home => return Some(Sure::Resolved),
-            Lead::Outside => return None,
+            Lead::To(home) | Lead::Near(home) if home == self.home => Some(Sure::Resolved),
+            Lead::Outside => None,
             // A type of the same name can inherit this member.
-            Lead::To(home) => return self.inheriting.contains(&home).then_some(Sure::Unresolved),
-            // A function of a type is not one of a module.
-            Lead::Unclear if self.owner.is_none() && is_type => return None,
-            Lead::Unclear => return Some(Sure::Unresolved),
-            Lead::Unknown => {}
+            Lead::To(home) if !self.inheriting.contains(&home) => None,
+            _ => Some(Sure::Unresolved),
         }
-
-        let Some(owner) = self.owner else {
-            return match (is_dotted, itself.is_some()) {
-                (true, true) => None,
-                // A method of an object that has no name.
-                (true, _) if self.target.kind == SymbolKind::Method => Some(Sure::Unresolved),
-                (true, _) => None,
-                _ if is_type => None,
-                _ => Some(Sure::Unresolved),
-            };
-        };
-        // A member is not imported but by its type.
-        if name_use.kind == UseKind::Import {
-            return None;
-        }
-        let owned_by = |name: &str| self.same_name.iter().any(|sym| owner_of(sym) == Some(name));
-        if let Some(own) = itself {
-            // Or else it can be inherited.
-            let is_other = own.last().is_some_and(|own| owned_by(own));
-            return (!is_other).then_some(Sure::Unresolved);
-        }
-        if path.len() == 1 {
-            // Only variants and constants stand alone.
-            let has_globs = space.imports.iter().any(|import| import.alias == "*");
-            let can_be = self.target.kind == SymbolKind::Other
-                && (has_globs
-                    || (language == Lang::C && self.owner_kind == Some(SymbolKind::Enum)));
-            return can_be.then_some(Sure::Unresolved);
-        }
-        if head != owner && owned_by(head) {
-            return None;
-        }
-        if !is_dotted {
-            // `T::name()` of a parameter, or `<X as Trait>::name()`.
-            let is_open = matches!(self.owner_kind, Some(SymbolKind::Trait | SymbolKind::Interface))
-                || head == "?"
-                || head == owner
-                || head.len() == 1
-                // A literal of a type that has this one under another name.
-                || name_use.kind == UseKind::Field;
-            return is_open.then_some(Sure::Unresolved);
-        }
-        Some(Sure::Unresolved)
     }
 
     /// What each place of the name has to do with the target.
@@ -673,12 +639,15 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                 kind => kind,
             };
             if is_test && !matches!(kind, UseKind::Import | UseKind::Definition) {
-                match around.filter(|sym| !file.is_test(sym) && sym.kind != SymbolKind::Class) {
+                let helper = around.filter(|sym| !file.is_test(sym));
+                let helper = helper.filter(|sym| sym.kind != SymbolKind::Class);
+                match helper.filter(|_| sure == Sure::Resolved) {
                     Some(helper) => {
-                        if sure == Sure::Resolved && is_function(helper) && helper.id != target.id {
+                        if is_function(helper) && helper.id != target.id {
                             helpers.insert(helper.id.clone(), helper.clone());
                         }
                     }
+                    // What calls a helper that is not known to use it says nothing.
                     None => {
                         let test = Test {
                             path: file.space.path.clone(),
