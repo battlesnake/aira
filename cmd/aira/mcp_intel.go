@@ -124,7 +124,7 @@ type intelMCPHandler func(ctx context.Context, values map[string]json.RawMessage
 // intelAdmissionNote says whether a tool's calls wait for admission. covers: AIRA-439
 func intelAdmissionNote(name string) string {
 	if name == intelclient.ToolImpact {
-		return " Only diff_diagnostics queues: it runs checkers under `aira confine` and can block for up to 4 minutes."
+		return " Only diff_diagnostics queues: it runs checkers under `aira confine` and can block for up to 5 minutes."
 	}
 	return " Never waits for `aira confine` admission."
 }

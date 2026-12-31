@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,6 +39,60 @@ func parseNonTestGo(t *testing.T, dir string) []ast.Decl {
 		t.Fatalf("no Go declarations in %s", dir)
 	}
 	return decls
+}
+
+// sourceFiles returns the non-test source files under root with the extension ext,
+// nested directories included. Hidden, build output and test directories are skipped.
+func sourceFiles(t *testing.T, root, ext string) []string {
+	t.Helper()
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		switch name := entry.Name(); {
+		case err != nil:
+			return err
+		case entry.IsDir() && path != root && (strings.HasPrefix(name, ".") || slices.Contains([]string{"target", "testdata", "tests"}, name)):
+			return filepath.SkipDir
+		case !entry.IsDir() && strings.HasSuffix(name, ext) && !strings.HasSuffix(name, "_test.go"):
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("source files under %s: %d, %v", root, len(paths), err)
+	}
+	return paths
+}
+
+// runnerUses returns the names in names that a file takes from internal/runner,
+// whatever it calls the import.
+func runnerUses(t *testing.T, path string, names map[string]bool) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := ""
+	for _, spec := range file.Imports {
+		if spec.Path.Value == `"aira/internal/runner"` {
+			local = "runner"
+			if spec.Name != nil {
+				local = spec.Name.Name
+			}
+		}
+	}
+	if local == "." {
+		t.Errorf("%s dot-imports internal/runner, which this test cannot follow", path)
+	}
+	var uses []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		if selector, ok := n.(*ast.SelectorExpr); ok && names[selector.Sel.Name] {
+			if pkg, ok := selector.X.(*ast.Ident); ok && pkg.Name == local {
+				uses = append(uses, selector.Sel.Name)
+			}
+		}
+		return true
+	})
+	return uses
 }
 
 func mentions(node ast.Node, names map[string]bool) bool {
@@ -132,8 +187,9 @@ func findFunc(t *testing.T, decls []ast.Decl, name string) *ast.FuncDecl {
 // documented ones. It follows names from the two functions that send one
 // (internal/runner) up to the verb's `if` in runWithInputDispatcher; an MCP
 // handler that reaches admission shows up as the verb `mcp`, a TUI action as its
-// screen's verb. Mutation: call runConfined from an MCP handler or from another
-// verb -> red.
+// screen's verb. No other package may use those runner functions, because a verb
+// could reach them there unseen. Mutation: call runConfined from an MCP handler or
+// from another verb, or runner.Confine from internal/core or internal/install -> red.
 //
 // Limits: a verb that reaches admission through another process (`aira git push`
 // and the repository's hooks, a new exec of `aira confine`) or through a value
@@ -150,6 +206,16 @@ func TestOnlyDocumentedVerbsReachAdmission(t *testing.T) {
 	senders["LaunchConfineDetached"] = true
 	// Only defaultConfineDeps' table connects this lookup to admission.
 	delete(senders, "ResolveConfineManagementSlice")
+
+	for _, path := range sourceFiles(t, "../..", ".go") {
+		switch filepath.ToSlash(filepath.Dir(path)) {
+		case "../../internal/runner", "../../cmd/aira":
+			continue
+		}
+		for _, name := range runnerUses(t, path, senders) {
+			t.Errorf("%s uses runner.%s, which can wait for admission: call it from cmd/aira, where this test sees the verb", path, name)
+		}
+	}
 
 	decls := parseNonTestGo(t, ".")
 	reach := map[string]bool{}
@@ -208,11 +274,7 @@ func TestOnlyDiffDiagnosticsConfinesInIntel(t *testing.T) {
 		`"confine"`: {"default_confine_detach_dir", "diagnose_with_options", "wrap_checker_argv_with_confine"},
 	}
 	got := map[string][]string{}
-	paths, err := filepath.Glob("../../rust/aira-intel/crates/*/src/*.rs")
-	if err != nil || len(paths) == 0 {
-		t.Fatalf("no Rust sources: %v", err)
-	}
-	for _, path := range paths {
+	for _, path := range sourceFiles(t, "../../rust/aira-intel", ".rs") {
 		source, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

@@ -83,7 +83,7 @@ func renderIntelHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	for _, row := range usage {
 		_, _ = fmt.Fprintf(stdout, "  %-10s %s\n", row["subcommand"], row["usage"])
 	}
-	_, _ = fmt.Fprintln(stdout, "Only impact --op diff_diagnostics waits for aira confine admission (up to 4 minutes); no other subcommand does.")
+	_, _ = fmt.Fprintln(stdout, "Only impact --op diff_diagnostics waits for aira confine admission (up to 5 minutes); no other subcommand does.")
 	return 0
 }
 

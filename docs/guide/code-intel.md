@@ -101,7 +101,7 @@ aira intel impact --op pr_snapshot --base origin/main
 aira intel impact --op query_structured --path Cargo.toml --selector dependencies
 ```
 
-`diff_diagnostics` runs each checker under `aira confine` with a 15 s limit on its run time; the wait for admission is not counted. One request is bounded at 4 minutes in total. A checker that was still queued then, or was refused, is reported as `unevaluated`: it never ran, so it neither passed nor failed. A checker that exits non-zero without at least one finding (a failed build script, a crash, a configuration error) is `failed`, not `ran`. If it reported a finding and then crashed, it is still `ran`. Findings are compared for the changed files only; errors that the checker reports in other files are counted in `warnings`.
+`diff_diagnostics` runs each checker under `aira confine` with a 15 s limit on its run time; the wait for admission is not counted. The checkers of one request are bounded at 4 minutes in total, and the call at 5. A checker that was still queued then, or was refused, is reported as `unevaluated`: it never ran, so it neither passed nor failed. A checker that exits non-zero without at least one finding (a failed build script, a crash, a configuration error) is `failed`, not `ran`. If it reported a finding and then crashed, it is still `ran`. Findings are compared for the changed files only; errors that the checker reports in other files are counted in `warnings`.
 
 No other `aira intel` call waits for admission: see [What Waits in the Queue](confine-and-aitest.md#what-waits-in-the-queue).
 
