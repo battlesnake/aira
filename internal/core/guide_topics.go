@@ -77,3 +77,15 @@ func GuideTopicSection(guide []byte, name string) (string, bool) {
 	}
 	return "", false
 }
+
+// ListingHelp is the one paragraph about the CLI's list options, printed by
+// `aira help` and in the guide topic `about`.
+//
+// covers: AIRA-437
+const ListingHelp = "Every command that prints a list (except `aira intel`) takes `--tsv [col,...]`, `--filter name=value`, `--rows <list>` and `--no-header`, so a script needs no jq. " +
+	"`--tsv` prints a header, then one tab-separated line per row, with the given columns or else every field that is a single value. A name is a dotted path into the row (`record.name`); a list of values prints joined with commas. " +
+	"`--filter` can be repeated and every one has to match: `name=value`, `name!=value` or `name~regexp` (RE2), compared as text; on a list of values `=` means contains. Without `--tsv` it prints the filtered JSON reply, with the row counts in `filter`. " +
+	"A reply with several lists needs `--rows`, and the refusal names them. A field that no row has is refused, so a typo never looks like an empty result. " +
+	"`unevaluated` means that the value was not evaluated; an empty field means that the row has no value there. Tab, newline, carriage return and backslash in a value print as `\\t`, `\\n`, `\\r` and `\\\\`. " +
+	"Errors and warnings go to stderr. `W_TRUNCATED` there means that the reply did not hold every row: filters see only the rows in it. " +
+	"Queued jobs: `aira confine --list --rows queued --tsv name --no-header`. Sessions of one project: `aira msg agents --project web --tsv agent,last_seen`. Tickets that are ready: `aira ready --filter ready=true --tsv id,title`."
