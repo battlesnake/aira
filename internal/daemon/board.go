@@ -114,7 +114,7 @@ func (s *Server) handleBoardPost(ctx context.Context, bs domain.BoardStore, args
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	if !res.Idempotent {
+	if !res.Idempotent && !res.DryRun {
 		s.boardNotifier.Notify()
 	}
 	resp := core.Response{OK: true, Code: "OK", Data: res}
@@ -320,11 +320,12 @@ func (s *Server) handleBoardUnsubscribe(ctx context.Context, bs domain.BoardStor
 func (s *Server) handleBoardAgents(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
 	var req struct {
 		Project string `json:"project"`
+		Harness string `json:"harness"`
 	}
 	if err := decodeBoardArgs(args, &req); err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	res, err := bs.ListAgents(ctx, req.Project)
+	res, err := bs.ListAgents(ctx, req.Project, req.Harness)
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}

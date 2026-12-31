@@ -146,10 +146,11 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	}
 	admitWaitDone := make(chan struct{})
 	admitWaitStopped := make(chan struct{})
-	repoID, repoOK := deps.repoIdentity()
+	repoID, repoName, repoOK := deps.repoIdentity()
 	if !repoOK {
-		repoID = ""
+		repoID, repoName = "", ""
 	}
+	request.repoName, request.sessionName = repoName, deps.sessionName()
 	worktreeID := ""
 	if repoID != "" && repoID != RepoIdentityNone && request.Ticket == "" && (request.AdmitSocketPath != "" || deps.worktreeIDExplicit) {
 		if _, wtID, wtOK := deps.worktreeIdentity(request.Cwd); wtOK {

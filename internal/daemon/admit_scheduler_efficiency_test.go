@@ -279,7 +279,7 @@ func TestARDRFastNoneCommandKeyHasLiveLeaseAndKicks(t *testing.T) {
 		t.Fatal("vramSampleOnce did not kick queue on snapshot change")
 	}
 
-	empty := map[string]sessionTier{}
+	empty := map[string]runner.SessionTier{}
 	server.tiers.Store(&empty)
 	server.replaceSessionTiersFn = func(context.Context, map[string]string) error { return nil }
 	if _, err := server.setSessionTier(context.Background(), "owner-a", map[string]any{"session": "sess-1", "tier": "high"}); err != nil {

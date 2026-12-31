@@ -209,6 +209,13 @@ type topTick struct {
 	LogTailScopeID   string
 	LogTailText      string
 	SessionRollup    bool
+	// SelectionLost is set while the selected job has left the list and nothing
+	// else has been selected; Notice is the one-line answer to the last key.
+	SelectionLost bool
+	Notice        string
+	// SessionOnly limits the view to one session's jobs (AIRA-434): its full owner,
+	// and the name it is shown by.
+	SessionOnly, SessionOnlyName string
 }
 
 type topCPUSample struct {
@@ -341,7 +348,7 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		if previous.ShowCwd {
 			lastHeader = "DIRECTORY"
 		}
-		headers = []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}
+		headers = []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "EST", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}
 	}
 	model := panelModel{Headers: headers}
 	if result.Verdict == "unevaluated" {
@@ -627,6 +634,11 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		}
 	}
 
+	if previous.SessionOnly != "" {
+		model.Rows = slices.DeleteFunc(model.Rows, func(row tableRow) bool {
+			return row.SessionOwner != previous.SessionOnly && topRowSessionOwner(row.ID) != previous.SessionOnly
+		})
+	}
 	model.Footer = topFooterWithState(result, previous, len(model.Rows), totalBeforeFilter)
 	return model, next
 }
@@ -636,15 +648,17 @@ func topQueuedRow(record runner.ConfineRecord, showCwd bool, position int, marks
 	if showCwd {
 		lastText = record.Cwd
 	}
+	estimate, estimateStyle := topEstimate(record, true)
 	return tableRow{
-		ID: record.ScopeID, Queued: true, KillText: topKillText(record),
+		EstimateStyle: estimateStyle,
+		ID:            record.ScopeID, Queued: true, KillText: topKillText(record),
 		ConfirmText: fmt.Sprintf("push %s (owner %s, requested %s, listed queue position %d) to the front of the admission queue",
 			record.Name, record.Owner, topQueuedBytesCell(record.ReserveBytes, "0M req"), position),
-		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0),
+		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0, true),
 		Colour:        topColourQueued,
 		Cells: []string{
-			"-", record.Name, confineNum(record.SupervisorPID),
-			topQueuedState(record), topAgeCell(record.AgeSeconds), topQueuedBytesCell(record.ReserveBytes, "0M req"),
+			"q" + strconv.Itoa(position), record.Name, confineNum(record.SupervisorPID),
+			topQueuedState(record), topAgeCell(record.AgeSeconds), estimate, topQueuedBytesCell(record.ReserveBytes, "0M req"),
 			"-", "-", topQueuedBytesCell(record.VRAMBytes, topVRAMCell(new(int64))),
 			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
 		},
@@ -888,8 +902,10 @@ func topSessionCell(record runner.ConfineRecord) string {
 	}
 }
 
+// topSessionTierMarks is nil only for an unevaluated table: a loaded empty one
+// is an empty map, so an unmarked session reads as the default tier.
 func topSessionTierMarks(tiers *[]runner.ConfineSessionTier) map[string]string {
-	if tiers == nil || len(*tiers) == 0 {
+	if tiers == nil {
 		return nil
 	}
 	marks := make(map[string]string, len(*tiers))
@@ -1185,6 +1201,10 @@ func topFooter(result runner.ConfineListResult) string {
 	if tiersUnevaluated != "" {
 		parts = append(parts, "tiers unevaluated")
 	}
+	truncated := len(result.Queued) < reserve.Queued
+	if truncated {
+		parts = append(parts, fmt.Sprintf("showing %d of %d queued", len(result.Queued), reserve.Queued))
+	}
 	if pressure, busy := runner.ConfineBoxCPUBusy(reserve); busy {
 		parts = append(parts, fmt.Sprintf("box CPU busy %.0f%%", pressure))
 	}
@@ -1192,16 +1212,15 @@ func topFooter(result runner.ConfineListResult) string {
 	if reserve.FreezePhase != "" {
 		parts = append(parts, fmt.Sprintf("%d queued, freeze %s", reserve.Queued, reserve.FreezePhase))
 	}
-	if len(result.Queued) < reserve.Queued {
-		parts = append(parts, fmt.Sprintf("showing %d of %d queued (some queued jobs have no row, e.g. per-test reservations; at most %d are listed)",
-			len(result.Queued), reserve.Queued, runner.ConfineQueuedRowLimit))
-	}
 	if reserve.Exclusive != nil {
 		exclusive := "EXCLUSIVE " + reserve.Exclusive.State
 		if reason := strings.TrimSpace(reserve.Exclusive.Reason); reason != "" {
 			exclusive += " " + strconv.Quote(confineReasonForDisplay(reason))
 		}
 		parts = append(parts, exclusive)
+	}
+	if truncated {
+		parts = append(parts, fmt.Sprintf("some queued jobs have no row, e.g. per-test reservations; at most %d are listed", runner.ConfineQueuedRowLimit))
 	}
 	return strings.Join(parts, " | ")
 }
@@ -1259,20 +1278,22 @@ func topBuildLiveRow(slotCell, nameCell, poolParentID string, isPoolHeader bool,
 	inspRecord.PinBytes = pinBytes
 	inspRecord.RSSBytes = rssBytes
 	inspRecord.PeakRSS = peakBytes
+	estimate, estimateStyle := topEstimate(record, false)
 	return tableRow{
+		EstimateStyle:   estimateStyle,
 		ID:              record.ScopeID,
 		Colour:          colour,
 		PoolParentID:    poolParentID,
 		IsPoolHeader:    isPoolHeader,
 		WorkerCount:     workerCount,
 		SuggestedResize: topSuggestedResize(record.RSSBytes, record.ReserveBytes),
-		InspectorText:   topInspectorText(inspRecord, reserve, marks, workerCount),
+		InspectorText:   topInspectorText(inspRecord, reserve, marks, workerCount, false),
 		WasteHighlight:  topWasteHighlight(record, reserve, rssBytes),
 		ConfirmText:     fmt.Sprintf("%s (owner %s, current reserve %s, live usage %s)", record.Name, owner, confirmReserve.String(), topRAMCell(confirmRSS)),
 		KillText:        topKillText(record),
 		Cells: []string{
 			slotCell, nameCell, confineNum(record.SupervisorPID),
-			topLiveCell(record), topAgeCell(record.AgeSeconds), topReservationCell(resRecord, reserve),
+			topLiveCell(record), topAgeCell(record.AgeSeconds), estimate, topReservationCell(resRecord, reserve),
 			topRAMCell(rssBytes), topCPUCell(rate, rateKnown), topVRAMCell(vramBytes),
 			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
 		},
@@ -1390,14 +1411,14 @@ func topWasteHighlight(record runner.ConfineRecord, reserve topReserve, rss *int
 	return *rss < reserve.Bytes/4
 }
 
-func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map[string]string, workerCount int) string {
+func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map[string]string, workerCount int, queued bool) string {
 	owner := strings.TrimSpace(record.Owner)
 	if owner == "" {
 		owner = runner.ConfineUnknownOwner
 	}
 	tier := "unevaluated"
 	if marks != nil {
-		tier = "medium"
+		tier = runner.SessionTierMedium.String()
 		if _, _, _, parsedOwner, ok := runner.ParseConfineScopeID(record.ScopeID); ok && parsedOwner != "" {
 			if marked := marks[parsedOwner]; marked != "" {
 				tier = marked
@@ -1445,6 +1466,7 @@ func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map
 	return strings.Join([]string{
 		"scope_id: " + topPrintable(record.ScopeID),
 		fmt.Sprintf("owner: %s  tier: %s  pid: %s  age: %s", topPrintable(owner), tier, confineNum(record.SupervisorPID), topAgeCell(record.AgeSeconds)),
+		topEstimateText(record, queued),
 		fmt.Sprintf("booked: %s  pin: %s  cap: %s  rss: %s  peak: %s", reserve.String(), pinText, capText, topRAMCell(record.RSSBytes), topRAMCell(record.PeakRSS)),
 		"flags: " + flags,
 		"queue: " + queueLine,
@@ -1628,7 +1650,7 @@ func topSessionRollupRows(result runner.ConfineListResult, previous, current top
 			} else if t := marks[entry.owner]; t != "" {
 				tier = t
 			} else {
-				tier = "medium"
+				tier = runner.SessionTierMedium.String()
 			}
 		}
 		bookedCell := "unevaluated"
@@ -1682,6 +1704,9 @@ func topFooterWithState(result runner.ConfineListResult, tick topTick, shown, to
 		badges = append(badges, "sessions")
 	} else if tick.SortMode != "" && tick.SortMode != topSortSlot {
 		badges = append(badges, "sort:"+string(tick.SortMode))
+	}
+	if tick.SessionOnly != "" {
+		badges = append(badges, "only the jobs of "+tick.SessionOnlyName)
 	}
 	if tick.FilterText != "" {
 		badges = append(badges, fmt.Sprintf("filter:%q showing %d of %d", tick.FilterText, shown, total))

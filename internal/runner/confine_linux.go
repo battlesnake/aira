@@ -270,9 +270,12 @@ type confineDeps struct {
 	// wait_ms are differences of it). Two seams, so a test can step the wall
 	// clock without moving the monotonic one. repoIdentity is the launch
 	// directory's RepoIdentity, called once, before admission.
-	wallNow            func() time.Time
-	monoNow            func() time.Duration
-	repoIdentity       func() (string, bool)
+	wallNow      func() time.Time
+	monoNow      func() time.Duration
+	repoIdentity func() (id, name string, ok bool)
+	// sessionName starts resolving the tmux window name in the background and
+	// returns a reader that never waits ("" until it is known).
+	sessionName        func() func() string
 	worktreeIdentity   func(string) (string, string, bool)
 	worktreeIDExplicit bool
 }
@@ -285,14 +288,14 @@ func defaultWallNow() time.Time { return time.Now().Round(0) }
 
 func defaultMonoNow() time.Duration { return time.Since(processEpoch) }
 
-// defaultRepoIdentity is RepoIdentity of the process's working directory; a
-// Getwd error is unevaluated, never "none".
-func defaultRepoIdentity() (string, bool) {
+// defaultRepoIdentity is RepoIdentityAndName of the process's working directory;
+// a Getwd error is unevaluated, never "none".
+func defaultRepoIdentity() (id, name string, ok bool) {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	return RepoIdentity(cwd)
+	return RepoIdentityAndName(cwd)
 }
 
 // defaultAdmitWaitDiagInterval is how often a blocked admission prints a
@@ -346,6 +349,7 @@ func defaultConfineDeps() confineDeps {
 		wallNow:               defaultWallNow,
 		monoNow:               defaultMonoNow,
 		repoIdentity:          defaultRepoIdentity,
+		sessionName:           startConfineSessionName,
 		worktreeIdentity:      defaultWorktreeIdentity,
 	}
 }
@@ -420,6 +424,9 @@ func fillConfineDeps(deps confineDeps) confineDeps {
 	}
 	if deps.repoIdentity == nil {
 		deps.repoIdentity = defaults.repoIdentity
+	}
+	if deps.sessionName == nil {
+		deps.sessionName = defaults.sessionName
 	}
 	if deps.worktreeIdentity == nil {
 		deps.worktreeIdentity = defaults.worktreeIdentity
@@ -1007,10 +1014,11 @@ func confineAttemptWithDeps(
 	}
 	// AIRA-323/AIRA-383. Resolve repo identity via deps.repoIdentity (preserving
 	// all unit-test seams) and resolve worktreeID when ticket resolution may need it.
-	repoID, repoOK := deps.repoIdentity()
+	repoID, repoName, repoOK := deps.repoIdentity()
 	if !repoOK {
-		repoID = ""
+		repoID, repoName = "", ""
 	}
+	request.repoName, request.sessionName = repoName, deps.sessionName()
 	worktreeID := ""
 	if repoID != "" && repoID != RepoIdentityNone && request.Ticket == "" && (request.AdmitSocketPath != "" || deps.worktreeIDExplicit) {
 		if _, wtID, wtOK := deps.worktreeIdentity(request.Cwd); wtOK {
@@ -3650,6 +3658,10 @@ func startMemoryAnonSampler(scope Scope, fallbackRead func(string) *int64) func(
 func reportConfineRunBestEffort(deps confineDeps, request ConfineRequest, report ConfineRunReport) {
 	if deps.reportRun == nil || report.ScopeID == "" {
 		return
+	}
+	report.RepoName = request.repoName
+	if request.sessionName != nil {
+		report.SessionName = request.sessionName()
 	}
 	runCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()

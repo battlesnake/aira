@@ -104,7 +104,10 @@ type PeakRSSStats struct {
 	CleanCapClamped        bool
 	WallSampleCount        int
 	CPUSampleCount         int
+	P10WallMS              int64
+	P50WallMS              int64
 	P80WallMS              int64
+	P90WallMS              int64
 	P80AvgCores            float64
 }
 

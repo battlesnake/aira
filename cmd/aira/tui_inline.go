@@ -92,7 +92,7 @@ func inlineActionFor(view tuiView, key rune) (inlineAction, bool) {
 		case 's':
 			action = inlineAction{Key: key, Label: "start work", Verb: "mv", Safety: core.SafetyMutate, ValueSource: inlineValueFixed, ValueArg: "status", Fixed: "in-progress"}
 		}
-	case viewTop:
+	case viewTop, viewTiers:
 		switch key {
 		case 'f':
 			action = inlineAction{Key: key, Label: "push to front", Verb: "confine-front", Safety: core.SafetyExecute, ValueSource: inlineValueFixed, QueuedRow: true}
@@ -213,10 +213,7 @@ func topRowSessionOwner(scopeID string) string {
 //
 // covers: AIRA-402
 func topTierDispatch(state tuiState, tier string) (tuiState, []tuiCmd) {
-	session := state.InlineAction.Values["session"]
-	return dispatchTopAction(state, topTierVerb, map[string]any{
-		"session": session, "tier": tier, "owner": topConfineCaller(state),
-	})
+	return sendTier(state, state.InlineAction.Values["session"], tier)
 }
 
 // topResizeDispatch validates the typed reserve and dispatches confine-resize

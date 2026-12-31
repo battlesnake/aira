@@ -256,6 +256,7 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 		// Stamp service class and AIRA-356 auto-resize state from the same snapshot.
 		runner.ApplyConfineScopeService(result.Scopes, snapshot.scopeService)
 		runner.ApplyConfineScopeAutoResized(result.Scopes, snapshot.scopeAutoResized)
+		runner.ApplyConfineScopeRuns(result.Scopes, snapshot.scopeRuns)
 		// AIRA-308. The queued jobs as rows, from the same snapshot. A caller that
 		// names its own scope id is the blocked launcher's position probe, which
 		// reads SliceReserve and nothing else, so it is not made to pay for a
@@ -263,6 +264,9 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 		// confine_queue_position_linux.go sized without them).
 		if stringArg(request.Args, "scope_id") == "" {
 			result.Queued = s.queuedConfineRows(ctx, snapshot.queuedEntries, result.Scopes)
+			result.QueuedByOwner = snapshot.queuedByOwner
+			s.repoNames.apply(result.Scopes)
+			s.repoNames.apply(result.Queued)
 		}
 		readMemory := s.memoryReader()
 		sliceCurrent, maximum, sliceReclaimable, ok, _ := readMemory(path)

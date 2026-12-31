@@ -236,7 +236,7 @@ func TestAIRA386ConfineCPUEnvironmentCallerOverrideAndNesting(t *testing.T) {
 
 	realScope := &confineFakeScope{}
 	realDeps := confineUnitDeps(realScope)
-	realDeps.repoIdentity = func() (string, bool) { return "none", true }
+	realDeps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 	realDeps.reportPeak = func(context.Context, ConfineRequest, ConfinePeakReport) error { return nil }
 	realNestedDelDump := filepath.Join(dir, "real-nested-del.env")
 	if _, err := confineWithDeps(context.Background(), ConfineRequest{

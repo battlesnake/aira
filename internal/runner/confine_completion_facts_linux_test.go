@@ -45,7 +45,7 @@ func (clock *completionFakeClock) monoNow() time.Duration {
 type completionHarness struct {
 	clock        *completionFakeClock
 	admit        func() admissionResult
-	repoIdentity func() (string, bool)
+	repoIdentity func() (string, string, bool)
 	// Per-phase clock moves; each runs inside the named seam.
 	onRepo, onAdmit, onStart, onHandshake, onUsage func()
 }
@@ -58,7 +58,7 @@ func (harness completionHarness) run(t *testing.T) ([]ConfinePeakReport, int) {
 	repoCallsAtAdmit := -1
 	deps.wallNow = harness.clock.wallNow
 	deps.monoNow = harness.clock.monoNow
-	deps.repoIdentity = func() (string, bool) {
+	deps.repoIdentity = func() (string, string, bool) {
 		repoCalls++
 		if harness.onRepo != nil {
 			harness.onRepo()
@@ -140,7 +140,7 @@ func TestConfineCompletionTimingComposite(t *testing.T) {
 	reports, _ := completionHarness{
 		clock:        clock,
 		admit:        completionDaemonGrant,
-		repoIdentity: func() (string, bool) { return "0123456789abcdef", true },
+		repoIdentity: func() (string, string, bool) { return "0123456789abcdef", "", true },
 		onRepo:       func() { clock.advance(7*time.Millisecond, 11*time.Millisecond) },
 		onAdmit:      func() { clock.advance(30_000*time.Millisecond, 29_000*time.Millisecond) },
 		onStart:      func() { clock.advance(2_000*time.Millisecond, -time.Hour) },
@@ -189,7 +189,7 @@ func TestConfineCompletionWaitOnlyForADaemonGrant(t *testing.T) {
 			reports, _ := completionHarness{
 				clock:        clock,
 				admit:        func() admissionResult { return result },
-				repoIdentity: func() (string, bool) { return "none", true },
+				repoIdentity: func() (string, string, bool) { return "none", "", true },
 				onAdmit:      func() { clock.advance(250*time.Millisecond, 250*time.Millisecond) },
 			}.run(t)
 			if len(reports) != 1 {
@@ -231,7 +231,7 @@ func TestConfineCompletionRepoIdentity(t *testing.T) {
 			reports, callsAtAdmit := completionHarness{
 				clock:        clock,
 				admit:        completionDaemonGrant,
-				repoIdentity: func() (string, bool) { return tc.id, tc.ok },
+				repoIdentity: func() (string, string, bool) { return tc.id, "", tc.ok },
 			}.run(t)
 			if len(reports) != 1 || reports[0].Repo != tc.wantRepo {
 				t.Fatalf("reports=%+v, want Repo %q", reports, tc.wantRepo)
@@ -290,10 +290,10 @@ func TestConfineCompletionProductionSeams(t *testing.T) {
 		root := newRepoIdentityRepo(t, base, "repo")
 		dir := filepath.Join(root, "sub")
 		t.Chdir(dir)
-		id, ok := deps.repoIdentity()
+		id, name, ok := deps.repoIdentity()
 		want := mustRepoIdentity(t, dir)
-		if !ok || id != want {
-			t.Fatalf("repoIdentity()=(%q, %v), want (%q, true)", id, ok, want)
+		if !ok || id != want || name != "repo" {
+			t.Fatalf("repoIdentity()=(%q, %q, %v), want (%q, \"repo\", true)", id, name, ok, want)
 		}
 	})
 	t.Run("repoIdentity of a removed working directory is unevaluated, never none", func(t *testing.T) {
@@ -305,7 +305,7 @@ func TestConfineCompletionProductionSeams(t *testing.T) {
 		if err := os.Remove(dir); err != nil {
 			t.Fatal(err)
 		}
-		if id, ok := deps.repoIdentity(); id != "" || ok {
+		if id, _, ok := deps.repoIdentity(); id != "" || ok {
 			t.Fatalf("repoIdentity()=(%q, %v) in a removed directory, want (\"\", false)", id, ok)
 		}
 	})
@@ -345,7 +345,7 @@ func TestConfineCompletionFactsReachTheWire(t *testing.T) {
 	deps := confineUnitDeps(&confineFakeScope{})
 	deps.wallNow = clock.wallNow
 	deps.monoNow = clock.monoNow
-	deps.repoIdentity = func() (string, bool) { return "0123456789abcdef", true }
+	deps.repoIdentity = func() (string, string, bool) { return "0123456789abcdef", "", true }
 	deps.admit = func(context.Context, string, ConfineRequest, int64) (admissionResult, error) {
 		clock.advance(250*time.Millisecond, 250*time.Millisecond)
 		return completionDaemonGrant(), nil

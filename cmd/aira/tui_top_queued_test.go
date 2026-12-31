@@ -41,7 +41,7 @@ func topQueuedListing(queued ...runner.ConfineRecord) runner.ConfineListResult {
 }
 
 // (c) The headline. Queued rows come after every live row, in the order given;
-// each is SLOT "-", LIVE "queued", the request marked "req", the holds-nothing
+// each is SLOT its place ("q1"), LIVE "queued", the request marked "req", the holds-nothing
 // cells "-", and the one grey. Asserted cell by cell so a row that reused the live
 // row builder (slot number, "no"/"yes", drawn zeros) fails a named assertion.
 func TestTopViewModelListsQueuedJobsAfterTheLiveOnesGreyed(t *testing.T) {
@@ -65,14 +65,14 @@ func TestTopViewModelListsQueuedJobsAfterTheLiveOnesGreyed(t *testing.T) {
 		}
 	}
 	got := model.Rows[2]
-	want := []string{"-", "zulu", "7001", "queued", "1m35s", "4096M req", "-", "-", topVRAMCell(&zero), "session-q", "go test ./..."}
+	want := []string{"q1", "zulu", "7001", "queued", "1m35s", "?", "4096M req", "-", "-", topVRAMCell(&zero), "session-q", "go test ./..."}
 	if !reflect.DeepEqual(got.Cells, want) {
 		t.Fatalf("queued cells=%q\nwant         %q", got.Cells, want)
 	}
 	if got.Colour != topColourQueued {
 		t.Fatalf("colour=%q, want the queued grey %q", got.Colour, topColourQueued)
 	}
-	if model.Rows[3].Cells[0] != "-" || model.Rows[3].Cells[5] != "1024M req" || model.Rows[3].Cells[8] != "6144M req" {
+	if model.Rows[3].Cells[0] != "q2" || model.Rows[3].Cells[6] != "1024M req" || model.Rows[3].Cells[9] != "6144M req" {
 		t.Fatalf("second queued row cells=%q (reserve and requested VRAM must both read as requests)", model.Rows[3].Cells)
 	}
 	if model.Rows[3].Colour != topColourQueued {
@@ -176,13 +176,13 @@ func TestTopViewModelQueuedRowNeverFabricatesAReserve(t *testing.T) {
 	record.ReserveBytes, record.VRAMBytes = nil, nil
 	model, _ := topViewModel(topTick{}, topQueuedListing(record))
 	cells := model.Rows[2].Cells
-	if cells[5] != "unevaluated" || cells[8] != "unevaluated" {
-		t.Fatalf("reserve/vram cells=%q,%q, want unevaluated", cells[5], cells[8])
+	if cells[6] != "unevaluated" || cells[9] != "unevaluated" {
+		t.Fatalf("reserve/vram cells=%q,%q, want unevaluated", cells[6], cells[9])
 	}
 	zero := int64(0)
 	record.ReserveBytes = &zero
 	model, _ = topViewModel(topTick{}, topQueuedListing(record))
-	if got := model.Rows[2].Cells[5]; got != "0M req" {
+	if got := model.Rows[2].Cells[6]; got != "0M req" {
 		t.Fatalf("an ESTABLISHED zero request must render as one, got %q", got)
 	}
 }

@@ -379,6 +379,11 @@ type admitWaiter struct {
 	// the job's peak history up by, nil when nothing is recorded. No admission
 	// decision reads it.
 	historyKey *admitHistoryKey
+	// AIRA-434. run is the job's run-time estimate, taken once at enqueue from the
+	// history admission had already read. Published by the listing only.
+	run runner.ConfineRunInfo
+	// repo is the launcher's repository identity, for the queued-by-session count.
+	repo string
 
 	// S8 (restart/anchor state — design §3 compare-and-release, §4 restart).
 	//
@@ -560,14 +565,14 @@ func waiterAgedPast(waiter *admitWaiter, now time.Time, threshold time.Duration)
 
 // admitOrderLocked computes the admission evaluation order:
 //  1. pushed waiters (`--front`), latest push first;
-//  2. session tier (HIGH > MEDIUM > LOW) x job priority (`--priority high` > normal),
+//  2. session tier (runner.SessionTiers, best first) x job priority (`--priority high` > normal),
 //     with monotonic anti-starvation aging (1 tier promotion per 2*admitAgeStep,
 //     never above pushed jobs) and fair-share ordering by active owner weight
 //     decayed by ageSteps so older waiters cannot oscillate backwards behind
 //     newer arrivals.
-func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.Time) []*admitWaiter {
+func admitOrderLocked(queue *sliceQueue, tiers map[string]runner.SessionTier, now time.Time) []*admitWaiter {
 	var pushed []*admitWaiter
-	var buckets [6][]*admitWaiter
+	buckets := make([][]*admitWaiter, 2*len(runner.SessionTiers()))
 	activeWeight := map[string]int{}
 	for _, waiter := range queue.waiters {
 		if waiter == nil {
@@ -590,7 +595,7 @@ func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.
 			pushed = append(pushed, waiter)
 			continue
 		}
-		bucket := 2 * waiterTier(waiter, tiers).rank()
+		bucket := 2 * waiterTier(waiter, tiers).Rank()
 		if !waiter.high {
 			bucket++
 		}
@@ -1365,6 +1370,8 @@ type admitSnapshot struct {
 	// decode a name and supervisor from, so they are counted in `queued` and
 	// listed nowhere: len(queuedEntries) < queued is how a renderer sees that.
 	queuedEntries []runner.ConfineQueuedEntry
+	// queuedByOwner counts the whole queue, in evaluation order of first sight.
+	queuedByOwner []runner.ConfineOwnerQueue
 	// AIRA-186. That same waiter's OWN resolved reserve — `waiter.reserve`, the
 	// figure its admission is gated on (AIRA-324: the PIN, which head feasibility
 	// and the physical-fit rule test, even where its booking is discounted). Taken
@@ -1485,6 +1492,7 @@ type admitSnapshot struct {
 	scopeSmall            map[string]bool
 	scopeService          map[string]bool
 	scopeAutoResized      map[string]bool
+	scopeRuns             map[string]runner.ConfineRunInfo
 	queuedLaneWait        string
 	queuedHeldByHead      bool
 	// AIRA-370. The matched queued waiter's last-pass wait diagnosis (lane on or
@@ -1598,7 +1606,7 @@ func (s *Server) admitSliceSnapshot(path string) admitSnapshot {
 // malformed value simply matches nothing and leaves the position unestablished.
 // tiers is the session table the caller loaded (AIRA-381), so the rows,
 // position and queued-ahead total follow the order the evaluator runs.
-func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]sessionTier) admitSnapshot {
+func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]runner.SessionTier) admitSnapshot {
 	phase := admitFreezeIdle.String()
 	if s.admitFreezeMaxHold <= 0 {
 		phase = "disabled"
@@ -1634,6 +1642,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		scopeSmall:       map[string]bool{},
 		scopeService:     map[string]bool{},
 		scopeAutoResized: map[string]bool{},
+		scopeRuns:        make(map[string]runner.ConfineRunInfo, len(queue.waiters)),
 
 		scopeCPUOverbooked: map[string]bool{},
 	}
@@ -1645,6 +1654,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		snapshot.laneUsed, snapshot.laneJobs = occ.booked, occ.jobs
 	}
 	queuedBytes := int64(0)
+	queuedByOwner := map[runner.ConfineOwnerQueue]int{}
 	// AIRA-309. The QUEUED half is walked in EVALUATION order (admitOrderLocked),
 	// so the position, the queued-ahead total and the AIRA-308 rows describe the
 	// queue the evaluator actually runs — a pushed job is position 1.
@@ -1677,11 +1687,21 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// AIRA-324: what is AHEAD is counted in booking bytes, the quantity that
 		// will occupy the ledger when those waiters are granted.
 		queuedBytes = addClamp(queuedBytes, waiter.ledgerCharge())
+		if _, _, owner, ok := waiter.scopeMeta(); ok && !waiter.isSubReservation() {
+			key := runner.ConfineOwnerQueue{Owner: owner, Repo: waiter.repo}
+			index, seen := queuedByOwner[key]
+			if !seen {
+				index = len(snapshot.queuedByOwner)
+				queuedByOwner[key] = index
+				snapshot.queuedByOwner = append(snapshot.queuedByOwner, key)
+			}
+			snapshot.queuedByOwner[index].Queued++
+		}
 		if waiter.scopeID != "" && len(snapshot.queuedEntries) < runner.ConfineQueuedRowLimit {
 			// Values, never the waiter: the entry outlives queue.mu.
 			entry := runner.ConfineQueuedEntry{
 				ScopeID: waiter.scopeID, ReserveBytes: waiter.reserve, VRAMBytes: waiter.vram,
-				Pushed: waiter.pushSeq > 0, High: waiter.high,
+				Pushed: waiter.pushSeq > 0, High: waiter.high, Run: waiter.run,
 			}
 			if snapshot.laneOn {
 				entry.LaneWait, entry.HeldByHead = waiter.laneWait, waiter.heldByHead
@@ -1761,6 +1781,11 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		if waiter.service {
 			snapshot.scopeService[waiter.scopeID] = true
 		}
+		run := waiter.run
+		if run.Unknown != runner.RunEstimateRedeclared {
+			run.Started = waiter.grantedAt
+		}
+		snapshot.scopeRuns[waiter.scopeID] = run
 		if waiter.autoResized {
 			snapshot.scopeAutoResized[waiter.scopeID] = true
 		}
@@ -1872,6 +1897,22 @@ func (s *Server) populateAdmitPeakStats(request *admitRequest) {
 		return
 	}
 	request.stats, request.familyStats, request.statsAttempted, request.statsErr = s.readAdmitPeakStats(*request)
+}
+
+// estimateRunFor is the run-time estimate from the statistics the request
+// already carries. It never reads history itself.
+func estimateRunFor(request admitRequest) (*runner.RunEstimate, string) {
+	switch {
+	case request.signature == "":
+		return nil, runner.RunEstimateNoKey
+	case request.repo == "" || request.repo == runner.RepoIdentityNone:
+		// Every directory outside a repository, and every one git did not answer
+		// for, shares this value: its history mixes unrelated projects.
+		return nil, runner.RunEstimateNoRepo
+	case !request.statsAttempted || request.statsErr != nil:
+		return nil, runner.RunEstimateNotRead
+	}
+	return runner.EstimateRun(request.stats, request.familyStats)
 }
 
 func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
@@ -2538,6 +2579,7 @@ func newEstablishedWaiter(seq, reserve, cpu int64, basis string, request admitRe
 		parentScopeID: request.parentScopeID,
 		service:       request.service,
 		fastClass:     fastNone,
+		run:           runner.ConfineRunInfo{Unknown: runner.RunEstimateRedeclared},
 	}
 }
 
@@ -2863,11 +2905,12 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), historyKey: s.admitHistoryKeyOf(request)}
+	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), repo: request.repo, historyKey: s.admitHistoryKeyOf(request)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats
 	}
+	waiter.run.Estimate, waiter.run.Unknown = estimateRunFor(request)
 	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, fastStats)
 	waiter.shortMeasured = measuredShort(fastStats)
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)

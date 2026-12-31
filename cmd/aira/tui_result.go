@@ -25,7 +25,7 @@ func appliedResult(response core.Response, data json.RawMessage) paletteResult {
 		}
 		head = "VERDICT " + response.Code + ": " + meaning + "."
 	}
-	return paletteResult{Outcome: paletteApplied, Text: replyText(head, data, response.Warnings), Details: rawReply(response)}
+	return paletteResult{Outcome: paletteApplied, Data: data, Text: replyText(head, data, response.Warnings), Details: rawReply(response)}
 }
 
 func rejectedResult(response core.Response, data json.RawMessage) paletteResult {

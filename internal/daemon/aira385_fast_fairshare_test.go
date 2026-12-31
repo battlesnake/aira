@@ -78,7 +78,7 @@ func TestAIRA385FairShareMultiSessionRoundRobinWithinBuckets(t *testing.T) {
 	hiB1 := tierJob(8, "HB1", "vip2", 4*qGiB, false)
 
 	queue := queueOf(server, a1, a2, a3, b1, b2, hi1, hi2, hiB1)
-	tiers := map[string]sessionTier{"vip1": tierHigh, "vip2": tierHigh}
+	tiers := map[string]runner.SessionTier{"vip1": runner.SessionTierHigh, "vip2": runner.SessionTierHigh}
 	if got := namesOf(admitOrderLocked(queue, tiers, now)); got != "H1,HB1,H2,A1,B1,A2,B2,A3" {
 		t.Fatalf("order=%s, want H1,HB1,H2,A1,B1,A2,B2,A3", got)
 	}

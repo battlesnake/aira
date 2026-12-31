@@ -615,7 +615,7 @@ func (m *memBoardStore) GetSubscription(_ context.Context, agent string) (domain
 	}, nil
 }
 
-func (m *memBoardStore) ListAgents(context.Context, string) (domain.ListAgentsResult, error) {
+func (m *memBoardStore) ListAgents(context.Context, string, string) (domain.ListAgentsResult, error) {
 	return domain.ListAgentsResult{Agents: []domain.BoardAgent{}}, nil
 }
 

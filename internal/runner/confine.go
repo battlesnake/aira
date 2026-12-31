@@ -742,6 +742,9 @@ type ConfineRequest struct {
 	// id naming a foreign pid, owner, or delegate class.
 	presetScopeID      string
 	repoIdentityCached string
+	// repoName and sessionName are display names for the run report (AIRA-434).
+	repoName    string
+	sessionName func() string
 
 	// discountable (AIRA-324) is decided by the real-cgroup launch path only
 	// (confineReserveDiscountable) and transcribed by admitConfine onto the admit

@@ -41,7 +41,7 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 			preReleaseCalls = calls.Load()
 			return data, err
 		}
-		deps.repoIdentity = func() (string, bool) { return "0123456789abcdef", true }
+		deps.repoIdentity = func() (string, string, bool) { return "0123456789abcdef", "", true }
 		deps.readAnonBytes = func(string) *int64 {
 			switch calls.Add(1) {
 			case 1:
@@ -90,7 +90,7 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 	t.Run("sub-5ms single-process falls back to min(memory.peak, rusage_maxrss)", func(t *testing.T) {
 		scope := &confineFakeScope{}
 		deps := confineUnitDeps(scope)
-		deps.repoIdentity = func() (string, bool) { return "none", true }
+		deps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 		deps.readAnonBytes = func(string) *int64 { return int64ptr(0) }
 		deps.readUsage = func(string) cgroupUsage {
 			return cgroupUsage{
@@ -125,7 +125,7 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 		baseScope := &escapingTeardownFakeScope{path: current}
 		deps := confineUnitDeps(&baseScope.confineFakeScope)
 		deps.newBackend = func(string) ScopeBackend { return confineFakeBackend{scope: baseScope} }
-		deps.repoIdentity = func() (string, bool) { return "0123456789abcdef", true }
+		deps.repoIdentity = func() (string, string, bool) { return "0123456789abcdef", "", true }
 		origStart := deps.start
 		deps.start = func(command *confineCommand) error {
 			if err := origStart(command); err != nil {
@@ -229,7 +229,7 @@ func TestEscapedScopeNeverReportsPeakButRecordsConfineRun(t *testing.T) {
 	}
 	deps := confineUnitDeps(&baseScope.confineFakeScope)
 	deps.newBackend = func(string) ScopeBackend { return confineFakeBackend{scope: baseScope} }
-	deps.repoIdentity = func() (string, bool) { return "0123456789abcdef", true }
+	deps.repoIdentity = func() (string, string, bool) { return "0123456789abcdef", "", true }
 	origStart := deps.start
 	deps.start = func(command *confineCommand) error {
 		if err := origStart(command); err != nil {
@@ -282,7 +282,7 @@ func TestConfineQuietSuppressesCleanTrailerOnly(t *testing.T) {
 	t.Run("clean exit 0 suppresses trailer and over-reserve hint", func(t *testing.T) {
 		scope := &confineFakeScope{}
 		deps := confineUnitDeps(scope)
-		deps.repoIdentity = func() (string, bool) { return "none", true }
+		deps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 		deps.writeScopeMemoryCap = func(Scope, int64, int64, bool) error { return nil }
 		deps.admit = func(_ context.Context, _ string, _ ConfineRequest, reserve int64) (admissionResult, error) {
 			return admissionResult{state: "immediate", reserve: reserve, basis: "pinned:client"}, nil
@@ -308,7 +308,7 @@ func TestConfineQuietSuppressesCleanTrailerOnly(t *testing.T) {
 	t.Run("non-zero exit keeps trailer even with --quiet", func(t *testing.T) {
 		scope := &confineFakeScope{}
 		deps := confineUnitDeps(scope)
-		deps.repoIdentity = func() (string, bool) { return "none", true }
+		deps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 		deps.readUsage = func(string) cgroupUsage {
 			return cgroupUsage{PeakRSS: int64ptr(64 << 20), OOMKill: int64ptr(0), OOMKillLocal: int64ptr(0), OOMGroupKillLocal: int64ptr(0)}
 		}
@@ -329,7 +329,7 @@ func TestConfineQuietSuppressesCleanTrailerOnly(t *testing.T) {
 
 func TestShimAndNeverRanReportConfineRuns(t *testing.T) {
 	deps := shimUnitDeps()
-	deps.repoIdentity = func() (string, bool) { return "none", true }
+	deps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 	var gotAdvisory ConfineRunReport
 	deps.reportRun = func(_ context.Context, _ ConfineRequest, r ConfineRunReport) error {
 		gotAdvisory = r
@@ -348,7 +348,7 @@ func TestShimAndNeverRanReportConfineRuns(t *testing.T) {
 	}
 
 	rejectDeps := shimUnitDeps()
-	rejectDeps.repoIdentity = func() (string, bool) { return "none", true }
+	rejectDeps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 	rejectDeps.admit = func(context.Context, string, ConfineRequest, int64) (admissionResult, error) {
 		return admissionResult{state: "cancelled", basis: "reject:cancelled"}, errors.New("U_ADMIT_CANCELLED: cancelled")
 	}
