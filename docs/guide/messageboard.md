@@ -195,11 +195,23 @@ The counts are what the next `aira msg poll` returns, and read `at least N` when
 | Antigravity (`agy`) | when a turn starts, and when it ends | with the prompt, or the turn continues with it |
 | OpenCode 2 | when a turn ends successfully | as a new input that starts a turn |
 
-- **An idle session is not woken.** No hook runs while a session waits for its user, so a message that arrives then is announced at its next turn: at the start in `agy`, at the end in the others. A session that has had no turn since the hooks were installed is not registered either, unless it has polled. If you need an answer from a session that may be idle, tell its user.
+- **No hook runs while a session waits for its user.** A direct message that arrives then [wakes the session](#how-a-stopped-session-is-woken) where the harness has a way; everything else is announced at its next turn: at the start in `agy`, at the end in the others. A session that has had no turn since the hooks were installed is not known to the board, unless it has polled.
 - **A message that arrives during a long turn waits** for the end of that turn. An agent that expects one runs `aira msg wait` in the background.
 - **Subagents are not told and not registered** in `agy` (research subagents and swarm workers) and OpenCode. Write to the main session.
 - **No check at turn end** in `agy` after an error, a cancel or a limit, or when a notice already continued the turn.
 - **OpenCode 1 is not supported.** Its plugin API is different.
+
+### How a stopped session is woken
+
+No route types into a terminal. Each uses what the harness documents for the purpose:
+
+| Harness | Route |
+|---|---|
+| Codex | The daemon runs `codex queue --thread <id> --message <notice>`. An idle session starts a turn after about 10 seconds, a busy one takes it as its next turn. After `Esc` it is held until the user's next prompt has finished |
+| Any other | A connected `aira msg wait` whose end the harness notices |
+
+- **Not under an assigned name** (`AIRA_AGENT`, `--as backend`): only a session under its own name, such as `codex-<id>`, is woken this way, because a child process could have inherited the name.
+- **Codex:** `aira install --board-hooks` records where `codex` and `CODEX_HOME` are, because the daemon does not have your shell's `PATH`. Run it again if you move them.
 
 ### Is the session I write to woken?
 

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +15,7 @@ import (
 
 	"aira/internal/core"
 	"aira/internal/domain"
+	"aira/internal/runner"
 	"aira/internal/testdeadline"
 )
 
@@ -79,14 +83,13 @@ func TestBoardHookCheckCountsOnlyAnAnswerThatWasWritten(t *testing.T) {
 	}
 }
 
-// wakeRig is a daemon with a clock the test moves and a recorded codex runner.
+// wakeRig is a daemon with a clock the test moves and a fake codex program.
 type wakeRig struct {
 	t *testing.T
 	*Server
-	bs    *hookedBoardStore
-	now   atomic.Int64 // unix nanoseconds
-	runs  atomic.Int64
-	codex func() domain.WakeOutcome
+	bs  *hookedBoardStore
+	now atomic.Int64 // unix nanoseconds
+	dir string       // of the fake codex
 }
 
 const (
@@ -97,18 +100,38 @@ const (
 
 func newWakeRig(t *testing.T) *wakeRig {
 	s, bs := newBoardServer(t)
-	r := &wakeRig{t: t, Server: s, bs: bs, codex: func() domain.WakeOutcome { return domain.WakeOutcome{Result: domain.WakeHanded} }}
+	r := &wakeRig{t: t, Server: s, bs: bs, dir: t.TempDir()}
 	r.now.Store(time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC).UnixNano())
 	bs.SetBoardClock(func() time.Time { return time.Unix(0, r.now.Load()) })
-	s.codexQueue = func(_ context.Context, thread, notice string) domain.WakeOutcome {
-		r.runs.Add(1)
-		if thread != codexUUID || !strings.HasPrefix(notice, "AIRA board: unread items") {
-			t.Errorf("codex queue got %q, %q", thread, notice)
-		}
-		return r.codex()
+	rec, err := json.Marshal(runner.CodexWake{Binary: filepath.Join(r.dir, "codex"), Home: "/codex/home"})
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(runner.CodexWakePathFor(s.Paths.StateHome)), 0o700)
 	}
+	if err == nil {
+		err = os.WriteFile(runner.CodexWakePathFor(s.Paths.StateHome), rec, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.codexDoes("exit 0")
 	t.Cleanup(s.boardWakes.Wait)
 	return r
+}
+
+// codexDoes sets what the fake codex does after it has recorded its call.
+func (r *wakeRig) codexDoes(then string) {
+	r.t.Helper()
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s|' \"$PWD\" \"$CODEX_HOME\" \"$@\" >> %s/calls\necho >> %[1]s/calls\n%s\n", r.dir, then)
+	if err := os.WriteFile(filepath.Join(r.dir, "codex"), []byte(script), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// codexCalls returns one line per codex run.
+func (r *wakeRig) codexCalls() []string {
+	raw, _ := os.ReadFile(filepath.Join(r.dir, "calls"))
+	lines := strings.Split(string(raw), "\n")
+	return lines[:len(lines)-1]
 }
 
 func (r *wakeRig) advance(d time.Duration) { r.now.Add(int64(d)) }
@@ -393,27 +416,34 @@ func TestBoardWakePushesToCodexUnderItsOwnNameOnly(t *testing.T) {
 	hook("codex-main", "codex", "main")
 	r.wantWake("thread name instead of an id", r.post("peer", "codex-main"), domain.WakeNotWoken, "assigned name")
 	r.wantWake("no hook has run", r.post("peer", wakeCodex), domain.WakeNotWoken, "no wake channel")
-	if r.runs.Load() != 0 {
-		t.Fatal("codex queue ran")
+	if calls := r.codexCalls(); len(calls) != 0 {
+		t.Fatalf("codex ran: %q", calls)
 	}
 	hook(wakeCodex, "codex", codexUUID)
 	r.read(wakeCodex, 0)
 	got := r.post("peer", wakeCodex)
 	r.wantWake("own name", got, domain.WakeHanded, "")
-	if got.Via != domain.WakeViaCodex || r.runs.Load() != 1 {
-		t.Errorf("via %q, %d runs", got.Via, r.runs.Load())
+	want := []string{"/|/codex/home|queue|--thread|" + codexUUID + "|--message|" + domain.BoardNotice(wakeCodex, domain.UnreadCounts{Direct: 1}) + "|"}
+	if calls := r.codexCalls(); got.Via != domain.WakeViaCodex || !slices.Equal(calls, want) {
+		t.Errorf("via %q, codex runs:\n%q, want\n%q", got.Via, calls, want)
 	}
-	// The tick repeats it, a killed run is not "not woken", and both count.
-	r.codex = func() domain.WakeOutcome { return domain.WakeOutcome{Result: domain.WakeUnknown, Reason: "killed"} }
+	// The tick repeats it. A run that is stopped at the limit may have worked, and
+	// what it started ends with it.
+	r.codexQueueLimit = 300 * time.Millisecond
+	r.codexDoes("sleep 60 & wait")
 	for range 5 {
 		r.advance(domain.BoardNoticeRepeat)
 		r.tick()
 	}
-	if r.runs.Load() != domain.BoardWakeLimit {
-		t.Errorf("%d runs, want %d", r.runs.Load(), domain.BoardWakeLimit)
+	if n := len(r.codexCalls()); n != domain.BoardWakeLimit {
+		t.Errorf("%d runs, want %d", n, domain.BoardWakeLimit)
 	}
 	r.read(wakeCodex, 0)
-	r.wantWake("run killed", r.post("peer", wakeCodex), domain.WakeUnknown, "killed")
+	started := time.Now()
+	r.wantWake("run stopped", r.post("peer", wakeCodex), domain.WakeUnknown, "stopped after")
+	if took := time.Since(started); testdeadline.Exceeded(took, 1200*time.Millisecond) {
+		t.Errorf("the run lasted %v: what it started was not ended", took)
+	}
 	// An attempt that told nobody leaves the turn notice due.
 	if got := hookNotice(t, r.Server, wakeCodex, true); got == "" {
 		t.Error("an unknown push silences the turn notice")
@@ -430,9 +460,18 @@ func TestBoardWakeRunsOneCodexAtATime(t *testing.T) {
 	r.wantWake("while another run is in progress", r.post("peer", wakeCodex), domain.WakeWaiting, "another codex queue run")
 	r.codexRunning.Unlock()
 	r.tick()
-	if r.runs.Load() != 1 {
-		t.Errorf("%d runs after the tick, want 1", r.runs.Load())
+	if n := len(r.codexCalls()); n != 1 {
+		t.Errorf("%d runs after the tick, want 1", n)
 	}
+	// A run that fails is reported, and so is an installation without codex.
+	r.read(wakeCodex, 0)
+	r.advance(domain.BoardNoticeRepeat)
+	r.codexDoes("echo no such thread >&2; exit 1")
+	r.wantWake("failing", r.post("peer", wakeCodex), domain.WakeNotWoken, "codex queue: exit status 1")
+	if err := os.Remove(runner.CodexWakePathFor(r.Paths.StateHome)); err != nil {
+		t.Fatal(err)
+	}
+	r.wantWake("no codex recorded", r.post("peer", wakeCodex), domain.WakeNotWoken, "no codex program is recorded")
 }
 
 // verifies: AIRA-435

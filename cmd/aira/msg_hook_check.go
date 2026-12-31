@@ -242,7 +242,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	}
 
 	req, err := core.BuildMsgHookCheckRequest(domain.HookCheckInput{
-		Agent:      agent,
+		Agent: agent, Harness: opts.harness, SessionID: stdinSessionID,
 		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...),
 	})
 	if err != nil {

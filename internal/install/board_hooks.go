@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"aira/internal/daemon"
+	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -296,7 +297,7 @@ func installSingleBoardHook(d installDeps, home, harness, executable string, pre
 			return boardHookHarnessRecord{}, err
 		}
 		d.logf("codex: trust %s via /hooks in Codex CLI (and ensure [features] hooks = true if disabled)", rec.Path)
-		return rec, nil
+		return rec, recordCodexWake(d)
 	case HarnessAgy:
 		return installAgyBoardPlugin(d, home, executable)
 	case HarnessOpenCode:
@@ -304,6 +305,53 @@ func installSingleBoardHook(d installDeps, home, harness, executable string, pre
 	default:
 		return boardHookHarnessRecord{}, argumentInvalid(fmt.Sprintf("unknown board hook harness %q", harness))
 	}
+}
+
+// recordCodexWake tells the daemon where codex is, so that it can wake a Codex
+// session. Without codex on PATH there is nothing to record and nothing to fail.
+//
+// covers: AIRA-435
+func recordCodexWake(d installDeps) error {
+	paths, err := d.daemonPaths()
+	if err != nil {
+		return unavailable(err)
+	}
+	binary, err := d.lookPath("codex")
+	if err == nil {
+		binary, err = d.abs(binary)
+	}
+	if err != nil {
+		d.logf("warning: codex: not found on PATH (%v); a stopped Codex session is not woken until `aira install --board-hooks=codex` finds it", err)
+		return removeCodexWake(d)
+	}
+	rec := runner.CodexWake{Binary: binary}
+	if d.getenv != nil {
+		rec.Home = strings.TrimSpace(d.getenv("CODEX_HOME"))
+	}
+	encoded, err := marshalJSONNoEscape(rec)
+	if err != nil {
+		return unavailable(err)
+	}
+	path := runner.CodexWakePathFor(paths.StateHome)
+	if err := d.mkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return unavailable(err)
+	}
+	if err := atomicWriteFileMode(d, path, encoded, 0o600); err != nil {
+		return unavailable(err)
+	}
+	d.logf("codex: the daemon wakes a stopped session with %s queue", binary)
+	return nil
+}
+
+func removeCodexWake(d installDeps) error {
+	paths, err := d.daemonPaths()
+	if err == nil {
+		err = d.remove(runner.CodexWakePathFor(paths.StateHome))
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return unavailable(fmt.Errorf("remove the codex wake record: %w", err))
+	}
+	return nil
 }
 
 func removeBoardHooks(d installDeps, home string, dryRun bool) error {
@@ -326,6 +374,11 @@ func removeBoardHooks(d installDeps, home string, dryRun bool) error {
 		case HarnessCodex:
 			if err := removeJSONBoardHook(d, codexConfigRoot(d, home), codexHooksPath(d, home), HarnessCodex, prev.Command, !trustManifest, dryRun); err != nil {
 				return err
+			}
+			if !dryRun {
+				if err := removeCodexWake(d); err != nil {
+					return err
+				}
 			}
 		case HarnessAgy:
 			preserved, err := removeAgyBoardPlugin(d, home, dryRun)

@@ -119,7 +119,7 @@ source only. The researchers' scratch is under `~/tmp/aira-w14/` and is not part
 | A background terminal that exits does not start a turn | tested; open requests openai/codex issues 32188 and 29922 |
 | `codex exec resume <id>` on a session open in a terminal is refused | tested |
 | Hooks: 14 events, none for idle or a timer; async hook output waits for the next turn boundary | read: <https://learn.chatgpt.com/docs/hooks> |
-| The hook's `session_id` equals the thread id | **assumed**, and not always true by the source (section C.2); `CODEX_THREAD_ID` in an agent shell is the session UUID (tested) |
+| The hook's `session_id` equals the thread id | tested, section F |
 
 Documentation: <https://learn.chatgpt.com/docs/developer-commands>.
 
@@ -281,3 +281,27 @@ The binding row is not built (section E).
 - **For `agy`:** a recurring `schedule` tick (a model turn per tick); `agy -p --conversation` (a second process with a
   split history, tested); `agentapi send-message` from a long-lived background command (works, tested, but it is
   documented for sidecars: deferred until the watcher proves insufficient).
+
+## F. Build measurements and differences from the spec (2026-12-31)
+
+All in throwaway sessions of the builder's own, in its own tmux server and against its own daemon and state directory.
+
+### F.1 Codex CLI 0.180.0: passes, built
+
+| Measured | Result |
+|---|---|
+| Is the hook's `session_id` what `codex queue --thread` accepts? | yes, interactive session |
+| `codex queue` from a transient user unit without `PATH` or `TERM` | exit 0, 150 ms, peak 1.5 MB |
+| Whole loop: idle session, `aira msg post --to codex-<uuid>` | `handed`; turn started after about 6 s, message read after 11 s, `done` after 16 s |
+
+The loop used Codex's `workspace-write` sandbox with the AIRA state and runtime directories writable and network access
+on. In a `read-only` sandbox the session is woken but its `aira msg poll` fails: `E_DAEMON_UNAVAILABLE`. That is the
+state of any `aira` command in that sandbox, not of the wake.
+
+### F.2 Differences from the spec
+
+- **A notice counts as told when it is taken, and is taken back if it did not get out.** The spec records it after the
+  answer was written. Taking it in the transaction of the decision keeps a turn-end hook and a waiter that ask at the
+  same moment from both being given it. A failed or cut-off attempt returns `notified_*` to what it was.
+- `board_cursors` also stores the reason of the last wake (`woken_reason`), so `aira msg show` can repeat it.
+- An unscoped `aira msg wait` prints a JSON envelope when its output is not a terminal, like every other command.

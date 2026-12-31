@@ -2,10 +2,12 @@ package install
 
 import (
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"aira/internal/daemon"
+	"aira/internal/runner"
 )
 
 // verifies: AIRA-435
@@ -38,5 +40,46 @@ func TestBoardWakeSwitchStandsAlone(t *testing.T) {
 		if err := runBoardWake(d, opts.boardWake); err == nil || !strings.Contains(err.Error(), "no daemon") {
 			t.Errorf("%s: a daemon that does not answer gives %v", value, err)
 		}
+	}
+}
+
+// verifies: AIRA-435
+//
+// The daemon has neither PATH nor CODEX_HOME, so the installer records both, and
+// takes the record away with the hooks.
+func TestBoardHooksRecordCodexForTheWake(t *testing.T) {
+	home := t.TempDir()
+	d, state, _ := newBoardHooksTestDeps(t, map[string]string{"CODEX_HOME": home})
+	paths := daemon.Paths{StateHome: t.TempDir()}
+	d.daemonPaths = func() (daemon.Paths, error) { return paths, nil }
+	d.lookPath = func(name string) (string, error) { return "/opt/bin/" + name, nil }
+	record := func() (runner.CodexWake, bool) {
+		return runner.ReadCodexWake(runner.CodexWakePathFor(paths.StateHome))
+	}
+	install := func(spec string) {
+		t.Helper()
+		if err := installBoardHooks(d, installOpts{boardHooks: spec}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install("claude")
+	if rec, ok := record(); ok {
+		t.Errorf("recorded without the codex hook: %+v", rec)
+	}
+	install("codex")
+	if rec, ok := record(); !ok || rec != (runner.CodexWake{Binary: "/opt/bin/codex", Home: home}) {
+		t.Errorf("record = %+v, %v", rec, ok)
+	}
+	install("off")
+	if rec, ok := record(); ok {
+		t.Errorf("the record outlives the hooks: %+v", rec)
+	}
+
+	install("codex")
+	d.lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	state.logs = nil
+	install("codex")
+	if rec, ok := record(); ok || !strings.Contains(strings.Join(state.logs, "\n"), "codex: not found on PATH") {
+		t.Errorf("codex is gone: record %+v, %v, logs %q", rec, ok, state.logs)
 	}
 }

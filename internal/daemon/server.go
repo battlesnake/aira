@@ -116,18 +116,16 @@ type Server struct {
 	discoveryLastSummary [3]int
 	// stopping closes when Serve stops accepting. Watch handlers observe it
 	// directly so their terminal event drain remains distinct from peer-close.
-	stopping          chan struct{}
-	watchSlots        chan struct{}
-	watchPollInterval time.Duration
-	boardNotifier     boardNotifier
-	msgWaitSlots      chan struct{}
-	boardWaitersMu    sync.Mutex
-	boardWaiters      map[string]*boardWaiter // by agent
-	boardWakes        sync.WaitGroup          // decisions that no connection waits for
-	// codexQueue puts a notice into a Codex thread, one run at a time. nil when
-	// the installer recorded no codex.
-	codexQueue         func(ctx context.Context, thread, notice string) domain.WakeOutcome
-	codexRunning       sync.Mutex
+	stopping           chan struct{}
+	watchSlots         chan struct{}
+	watchPollInterval  time.Duration
+	boardNotifier      boardNotifier
+	msgWaitSlots       chan struct{}
+	boardWaitersMu     sync.Mutex
+	boardWaiters       map[string]*boardWaiter // by agent
+	boardWakes         sync.WaitGroup          // decisions that no connection waits for
+	codexRunning       sync.Mutex              // held during a codex queue run: one at a time
+	codexQueueLimit    time.Duration
 	admitSlots         chan struct{}
 	admitPollInterval  time.Duration
 	admitFreezeMaxHold time.Duration
@@ -349,8 +347,8 @@ func NewServer(paths Paths) *Server {
 		projectUses: map[string]int{},
 		watchSlots:  make(chan struct{}, watchMaxConcurrent), watchPollInterval: defaultWatchPollInterval,
 		msgWaitSlots: make(chan struct{}, domain.MaxMsgWaitSlots),
-		boardWaiters: make(map[string]*boardWaiter),
-		admitSlots:   make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
+		boardWaiters: make(map[string]*boardWaiter), codexQueueLimit: codexQueueLimit,
+		admitSlots: make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
 		admitFreezeMaxHold:           defaultAdmitFreezeMaxHold,
 		restartFreeze:                defaultRestartFreeze,
 		admitSliceHeadroomBase:       admitSliceHeadroomBaseDefault,

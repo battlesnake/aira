@@ -169,7 +169,7 @@ func (s *Server) boardWait(ctx context.Context, args map[string]any) (core.Respo
 //
 // covers: AIRA-435
 func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent string) domain.Wake {
-	route, release := s.wakeRoute(agent)
+	route, codex, release := s.wakeRoute(agent)
 	defer release()
 	d, err := bs.DecideWake(ctx, agent, true, route)
 	if err != nil {
@@ -186,7 +186,7 @@ func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent
 	case domain.WakeViaWaiter:
 		out = s.answerWaiter(agent, d.Notice.Text)
 	case domain.WakeViaCodex:
-		out = s.codexQueue(ctx, d.SessionID, d.Notice.Text)
+		out = runCodexQueue(ctx, codex, d.SessionID, d.Notice.Text, s.codexQueueLimit)
 	}
 	if err := bs.FinishWake(ctx, d.Notice, out); err != nil {
 		log.Printf("aira daemon: record board wake: %v", err)
@@ -198,7 +198,8 @@ func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent
 // wakeRoute returns how agent can be woken now; the store calls it with the
 // harness session it holds for the name. release must be called after the
 // attempt.
-func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) domain.WakeRoute, release func()) {
+func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) domain.WakeRoute, codex runner.CodexWake, release func()) {
+	codex, codexKnown := runner.ReadCodexWake(runner.CodexWakePathFor(s.Paths.StateHome))
 	var running bool
 	route = func(harness, sessionID string) domain.WakeRoute {
 		s.boardWaitersMu.Lock()
@@ -207,7 +208,9 @@ func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) 
 		switch {
 		case connected:
 			return domain.WakeRoute{Via: domain.WakeViaWaiter}
-		case harness == "codex" && s.codexQueue != nil:
+		case harness == "codex" && !codexKnown:
+			return domain.WakeRoute{Reason: "no codex program is recorded (aira install --board-hooks=codex records it)"}
+		case harness == "codex":
 			if running = running || s.codexRunning.TryLock(); !running {
 				return domain.WakeRoute{Via: domain.WakeViaCodex, Busy: "another codex queue run is in progress"}
 			}
@@ -218,7 +221,7 @@ func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) 
 		}
 		return domain.WakeRoute{Reason: "no wake channel"}
 	}
-	return route, func() {
+	return route, codex, func() {
 		if running {
 			s.codexRunning.Unlock()
 		}
@@ -321,7 +324,7 @@ func SetBoardWake(paths Paths, off bool) error {
 // showWake reports the wake that followed a direct message, or what the board
 // would do for its target now. It makes no attempt.
 func (s *Server) showWake(ctx context.Context, bs domain.BoardStore, msg domain.Message) *domain.Wake {
-	route, release := s.wakeRoute(msg.To)
+	route, _, release := s.wakeRoute(msg.To)
 	defer release()
 	d, err := bs.DecideWake(ctx, msg.To, false, route)
 	if err != nil {
