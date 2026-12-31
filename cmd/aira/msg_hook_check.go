@@ -39,6 +39,10 @@ const (
 )
 
 type hookCheckStdin struct {
+	// Event is the Claude Code and Codex hook event, and AgentID names the
+	// subagent that it is about, if any.
+	Event              string `json:"hook_event_name"`
+	AgentID            string `json:"agent_id"`
 	StopHookActive     bool   `json:"stop_hook_active"`
 	ContinuationActive bool   `json:"continuationActive"`
 	TerminationReason  string `json:"terminationReason"`
@@ -51,7 +55,9 @@ type hookCheckStdin struct {
 	// InvocationNum counts the model calls of an Antigravity turn from 0.
 	InvocationNum     int    `json:"invocationNum"`
 	OpenCodeSessionID string `json:"sessionID"`
-	CWD               string `json:"cwd"`
+	// TurnStart is set by the OpenCode plugin before a prompt.
+	TurnStart bool   `json:"turnStart"`
+	CWD       string `json:"cwd"`
 	// WorkspacePaths is every folder an Antigravity session has open.
 	WorkspacePaths []string `json:"workspacePaths"`
 }
@@ -210,6 +216,9 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		if payload.StopHookActive {
 			return silent(hookOutcomeSkipped, "skip: stop_hook_active=true")
 		}
+		if payload.AgentID != "" {
+			return silent(hookOutcomeSubagent, "skip: subagent %q", payload.AgentID)
+		}
 	case "agy":
 		if !hasStdinPayload {
 			return failOpen("agy hook without a payload")
@@ -270,12 +279,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	in := domain.HookCheckInput{
 		Agent: agent, Harness: opts.harness, SessionID: stdinSessionID,
 		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...), Ended: opts.end,
-	}
-	if opts.harness == "agy" && deps.interactive() {
-		in.Watcher = domain.WatcherAskTurnEnd
-		if payload.HookEventName == agyTurnStart {
-			in.Watcher = domain.WatcherAskTurnStart
-		}
+		TurnEnd: payload.endsTurn(opts.harness), Watcher: opts.harness == "agy" && deps.interactive(),
 	}
 	req, err := core.BuildMsgHookCheckRequest(in)
 	if err != nil {
@@ -307,11 +311,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 			notice += "\n" + agyWatcherRequest(agent)
 		}
 	}
-	if opts.harness == "agy" && payload.HookEventName == agyTurnStart {
-		writeAgyTurnStartNotice(notice, stdout)
-	} else {
-		writeHookCheckNudge(opts.harness, notice, stdout)
-	}
+	writeHookCheckNudge(opts.harness, in.TurnEnd, notice, stdout)
 	deps.count(opts.harness, outcome)
 	return 0
 }
@@ -385,12 +385,32 @@ func waitForClaudeWake(ctx context.Context, payload hookCheckStdin, cwd string, 
 }
 
 const (
+	// promptSubmitted is the Claude Code and Codex hook event before a prompt goes
+	// to the model.
+	promptSubmitted = "UserPromptSubmit"
 	// agyTurnStart is the Antigravity hook event before each model call.
 	agyTurnStart = "PreInvocation"
 	// Antigravity runs shell commands in a sandbox where ~/.local/state is
 	// read-only, so the aira client cannot use its state directory there.
 	agySandboxHint = " (run_command needs BypassSandbox: true)"
 )
+
+// endsTurn reports whether the harness makes a turn that has ended go on with what
+// the hook prints. Otherwise it is added to a turn that starts anyway; "plain"
+// only prints it.
+//
+// covers: AIRA-445
+func (p hookCheckStdin) endsTurn(harness string) bool {
+	switch harness {
+	case "claude", "codex":
+		return p.Event != promptSubmitted
+	case "agy":
+		return p.HookEventName != agyTurnStart
+	case "opencode":
+		return !p.TurnStart
+	}
+	return false
+}
 
 // agyWatcherRequest asks an Antigravity agent for the one thing that wakes its
 // conversation: the end of a background command that it started itself.
@@ -426,24 +446,6 @@ func agyCheckDue(p hookCheckStdin) (bool, string) {
 		return false, hookOutcomeSkipped
 	}
 	return true, ""
-}
-
-// writeAgyTurnStartNotice adds the notice to the turn that is starting. Unlike a
-// continued Stop it causes no extra model call, so it cannot loop.
-func writeAgyTurnStartNotice(notice string, stdout io.Writer) {
-	if stdout == nil {
-		return
-	}
-	type message struct {
-		SystemMessage string `json:"systemMessage"`
-	}
-	type step struct {
-		SystemMessage message `json:"systemMessage"`
-	}
-	raw, _ := core.MarshalNoEscape(struct {
-		InjectSteps []step `json:"injectSteps"`
-	}{[]step{{message{notice}}}})
-	_, _ = stdout.Write(append(raw, '\n'))
 }
 
 func readBoundedWithContext(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
@@ -568,33 +570,48 @@ func writeHookCheckEmpty(harness string, stdout io.Writer) {
 	}
 }
 
-func writeHookCheckNudge(harness, nudge string, stdout io.Writer) {
+// writeHookCheckNudge prints the notice in the form that the harness takes at a
+// turn's start or end. Codex refuses fields that it does not know.
+func writeHookCheckNudge(harness string, turnEnd bool, nudge string, stdout io.Writer) {
 	if stdout == nil {
 		return
 	}
-	switch harness {
-	case "claude", "codex":
-		// Codex uses #[serde(deny_unknown_fields)] — emit strictly decision + reason.
-		payload := struct {
-			Decision string `json:"decision"`
-			Reason   string `json:"reason"`
-		}{Decision: "block", Reason: nudge}
-		raw, _ := core.MarshalNoEscape(payload)
-		_, _ = stdout.Write(append(raw, '\n'))
-	case "agy":
-		payload := struct {
-			Decision string `json:"decision"`
-			Reason   string `json:"reason"`
-		}{Decision: "continue", Reason: nudge}
-		raw, _ := core.MarshalNoEscape(payload)
-		_, _ = stdout.Write(append(raw, '\n'))
-	case "opencode":
-		payload := struct {
-			Nudge string `json:"nudge"`
-		}{Nudge: nudge}
-		raw, _ := core.MarshalNoEscape(payload)
-		_, _ = stdout.Write(append(raw, '\n'))
-	default:
-		_, _ = fmt.Fprintln(stdout, nudge)
+	type decision struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
 	}
+	type added struct {
+		HookEventName     string `json:"hookEventName"`
+		AdditionalContext string `json:"additionalContext"`
+	}
+	type message struct {
+		SystemMessage string `json:"systemMessage"`
+	}
+	type step struct {
+		SystemMessage message `json:"systemMessage"`
+	}
+	var payload any
+	switch {
+	case harness == "opencode":
+		payload = struct {
+			Nudge string `json:"nudge"`
+		}{nudge}
+	case harness == "agy" && turnEnd:
+		payload = decision{"continue", nudge}
+	case harness == "agy":
+		payload = struct {
+			InjectSteps []step `json:"injectSteps"`
+		}{[]step{{message{nudge}}}}
+	case harness == "plain":
+		_, _ = fmt.Fprintln(stdout, nudge)
+		return
+	case turnEnd:
+		payload = decision{"block", nudge}
+	default:
+		payload = struct {
+			HookSpecificOutput added `json:"hookSpecificOutput"`
+		}{added{promptSubmitted, nudge}}
+	}
+	raw, _ := core.MarshalNoEscape(payload)
+	_, _ = stdout.Write(append(raw, '\n'))
 }

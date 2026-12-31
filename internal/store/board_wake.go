@@ -81,9 +81,15 @@ type unreadBoard struct {
 	// projects maps the agent's projects to its first contact with each.
 	projects map[string]time.Time
 	head     int64
-	// urgentSeq is the newest unread item worth a wake: an open direct message,
-	// or a nack or done on one of the agent's posts. 0 when there is none.
-	urgentSeq int64
+	// directSeq is domain.WakeState.DirectSeq.
+	directSeq int64
+}
+
+func (u unreadBoard) wakeState(off bool) domain.WakeState {
+	return domain.WakeState{
+		Off: off, DirectSeq: u.directSeq, NotifiedSeq: u.session.notifiedSeq, NotifiedAt: u.session.notifiedAt,
+		WokenAt: u.session.wokenAt, WakesUnread: u.session.wakesUnread,
+	}
 }
 
 func loadUnreadBoard(ctx context.Context, conn *sql.Conn, agent string, now time.Time) (unreadBoard, error) {
@@ -109,23 +115,9 @@ func loadUnreadBoard(ctx context.Context, conn *sql.Conn, agent string, now time
 		err = conn.QueryRowContext(ctx, `
 			SELECT COALESCE(MAX(seq), 0) FROM board_messages
 			WHERE to_agent = ?1 AND seq > ?2 AND from_agent <> ?1 AND state = 'open' AND (expires_at = '' OR julianday(expires_at) > julianday(?3))`,
-			agent, u.session.readSeq, formatBoardTime(now)).Scan(&u.urgentSeq)
-		if err != nil {
-			return u, err
-		}
+			agent, u.session.readSeq, formatBoardTime(now)).Scan(&u.directSeq)
 	}
-	if u.filters.IncludeReceipts {
-		var seq int64
-		err = conn.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(r.seq), 0) FROM board_receipts r JOIN board_messages m ON m.id = r.msg_id
-			WHERE r.seq > ? AND r.state IN ('nack', 'done') AND m.from_agent = ?`,
-			u.session.readSeq, agent).Scan(&seq)
-		if err != nil {
-			return u, err
-		}
-		u.urgentSeq = max(u.urgentSeq, seq)
-	}
-	return u, nil
+	return u, err
 }
 
 func (u unreadBoard) scan(ctx context.Context, conn *sql.Conn, since int64, limit int, now time.Time, message func(domain.Message) bool, receiptAfter int64) (boardPage, error) {
@@ -177,11 +169,11 @@ func (u unreadBoard) notice(ctx context.Context, conn *sql.Conn, now time.Time) 
 }
 
 // TakeNotice returns the notice a session is due at a turn start or end and
-// records it as given; Text is empty when none is due. One is due when
-// something unread is new since the last notice, or when a direct message, a
-// nack or a done is still unread domain.BoardNoticeRepeat after it.
+// records it as given; Text is empty when none is due. One is due under
+// domain.WakeState.StartsTurn and, unless it would make an ended turn go on, when
+// anything unread is new since the last notice.
 //
-// covers: AIRA-435
+// covers: AIRA-435, AIRA-445
 func (db *DB) TakeNotice(ctx context.Context, in domain.HookCheckInput) (domain.GivenNotice, error) {
 	agent := strings.TrimSpace(in.Agent)
 	if err := domain.RequireBoardAgent(agent); err != nil {
@@ -201,11 +193,12 @@ func (db *DB) TakeNotice(ctx context.Context, in domain.HookCheckInput) (domain.
 		if err != nil {
 			return err
 		}
-		due := u.urgentSeq > 0 && now.Sub(u.session.notifiedAt) >= domain.BoardNoticeRepeat
-		if !due {
-			if due, err = u.untold(ctx, conn, now); err != nil || !due {
-				return err
-			}
+		due := u.wakeState(false).StartsTurn(now)
+		if !due && !in.TurnEnd {
+			due, err = u.untold(ctx, conn, now)
+		}
+		if err != nil || !due {
+			return err
 		}
 		notice, err = u.notice(ctx, conn, now)
 		return err
@@ -280,10 +273,7 @@ func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func
 		if err != nil {
 			return err
 		}
-		d.Wake, d.Attempt = domain.DecideWake(domain.WakeState{
-			Off: off, UrgentSeq: u.urgentSeq, NotifiedSeq: s.notifiedSeq, NotifiedAt: s.notifiedAt,
-			WokenAt: s.wokenAt, WakesUnread: s.wakesUnread,
-		}, route(s.harness), now)
+		d.Wake, d.Attempt = domain.DecideWake(u.wakeState(off), route(s.harness), now)
 		if d.Attempt {
 			d.Notice, err = u.notice(ctx, conn, now)
 		}
@@ -326,16 +316,14 @@ func (db *DB) FinishWake(ctx context.Context, n domain.GivenNotice, outcome doma
 }
 
 // WakeTargets lists the agents that the daemon itself can push to, that may have
-// something unread worth a wake, and that have wakes left. The others are asked
-// about when they connect.
+// an unread direct message, and that have wakes left. The others are asked about
+// when they connect.
 func (db *DB) WakeTargets(ctx context.Context) ([]string, error) {
 	var agents []string
 	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
 		rows, err := conn.QueryContext(ctx, `
-			SELECT agent FROM board_cursors c WHERE harness = 'codex' AND wakes_unread < ? AND (
-				EXISTS (SELECT 1 FROM board_messages WHERE to_agent = c.agent AND seq > c.read_seq)
-				OR EXISTS (SELECT 1 FROM board_receipts r JOIN board_messages m ON m.id = r.msg_id
-					WHERE m.from_agent = c.agent AND r.seq > c.read_seq AND r.state IN ('nack', 'done')))`, domain.BoardWakeLimit)
+			SELECT agent FROM board_cursors c WHERE harness = 'codex' AND wakes_unread < ?
+				AND EXISTS (SELECT 1 FROM board_messages WHERE to_agent = c.agent AND seq > c.read_seq)`, domain.BoardWakeLimit)
 		if err != nil {
 			return err
 		}
@@ -357,13 +345,13 @@ func (db *DB) WakeTargets(ctx context.Context) ([]string, error) {
 // comes of them, and end at domain.BoardWatcherAskLimit.
 //
 // covers: AIRA-435
-func (db *DB) AskForWatcher(ctx context.Context, agent string, ask domain.WatcherAsk) (bool, error) {
+func (db *DB) AskForWatcher(ctx context.Context, agent string, turnEnd bool) (bool, error) {
 	var off bool
 	err := db.withBoardRead(ctx, func(conn *sql.Conn) (err error) {
 		off, err = loadWakeOff(ctx, conn)
 		return err
 	})
-	if err != nil || off || ask != domain.WatcherAskTurnEnd {
+	if err != nil || off || !turnEnd {
 		return err == nil && !off, err
 	}
 	var counted int64

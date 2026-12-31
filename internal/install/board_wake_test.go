@@ -3,6 +3,7 @@ package install
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -154,6 +155,8 @@ func TestClaudeBoardHooksIncludeTheWaiter(t *testing.T) {
 		"Stop":         {group(hook(command, 5)), mine("stop"), group(waiter)},
 		"SessionStart": {mine("start"), group(waiter)},
 		"SessionEnd":   {group(hook(command+" --end", 5))},
+		// A turn end tells only what may continue it; the next prompt gets the rest.
+		"UserPromptSubmit": {group(hook(command, 5))},
 	}
 	for _, when := range []string{"over the earlier entry", "again"} {
 		apply(HarnessClaude)
@@ -165,10 +168,15 @@ func TestClaudeBoardHooksIncludeTheWaiter(t *testing.T) {
 		t.Errorf("installed: %s", status)
 	}
 
-	double := events{"Stop": want["Stop"], "SessionStart": append(want["SessionStart"], group(waiter)), "SessionEnd": want["SessionEnd"]}
-	write(double)
-	if status := boardHookStatusOutput(t, d, state); !strings.Contains(status, "claude=modified") {
-		t.Errorf("with a second waiter: %s", status)
+	double := maps.Clone(want)
+	double["SessionStart"] = append(want["SessionStart"], group(waiter))
+	noPrompt := maps.Clone(want)
+	delete(noPrompt, "UserPromptSubmit")
+	for why, hooks := range map[string]events{"a second waiter": double, "no check at a prompt": noPrompt} {
+		write(hooks)
+		if status := boardHookStatusOutput(t, d, state); !strings.Contains(status, "claude=modified") {
+			t.Errorf("with %s: %s", why, status)
+		}
 	}
 	write(want)
 	apply(boardHooksOff)

@@ -244,8 +244,20 @@ func TestBoardHooksExplicitAllIdempotentAndOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(codexBytes), fakeBin+" msg hook-check --harness codex") {
-		t.Fatalf("codex hooks.json missing expected command: %s", codexBytes)
+	var codexDoc struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(codexBytes, &codexDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"Stop", "UserPromptSubmit"} {
+		if g := codexDoc.Hooks[event]; len(codexDoc.Hooks) != 2 || len(g) != 1 || len(g[0].Hooks) != 1 || g[0].Hooks[0].Command != fakeBin+" msg hook-check --harness codex" {
+			t.Fatalf("codex %s hook: %s", event, codexBytes)
+		}
 	}
 	if !strings.Contains(strings.Join(state.logs, "\n"), "/hooks") {
 		t.Fatalf("expected Codex /hooks trust reminder in logs:\n%s", strings.Join(state.logs, "\n"))
@@ -884,6 +896,7 @@ const sent = [
 ];
 
 const synthetic = [];
+let onPrompt, disposed = false;
 const timers = [];
 globalThis.setInterval = (run, ms) => {
   timers.push({ run, ms, cleared: false });
@@ -908,6 +921,10 @@ const cleanup = plugin.setup({
     },
   },
   session: {
+    async hook(name, run) {
+      if (name === "prompt") onPrompt = run;
+      return { dispose: async () => (disposed = true) };
+    },
     async get({ sessionID }) {
       if (!sessions[sessionID]) throw new Error("no such session");
       return sessions[sessionID];
@@ -926,10 +943,13 @@ for (let ticks = 1; ticks <= 4; ticks++) {
   while (checks().filter((c) => c.includes("--due")).length < ticks) await sleep(10);
   await sleep(100);
 }
+// A prompt waits for its check, and is not refused when that fails.
+for (const id of Object.keys(sessions).concat("ses_unknown")) if (id !== "ses_running") await onPrompt({ sessionID: id });
 const due = checks().filter((c) => c.includes("--due"));
 cleanup();
+await sleep(10);
 console.log(JSON.stringify({
-  id: plugin.id, synthetic, checks: checks().filter((c) => !c.includes("--due")).sort(), aborted: signal.aborted,
+  id: plugin.id, synthetic, checks: checks().filter((c) => !c.includes("--due")).sort(), aborted: signal.aborted, disposed,
   timers: timers.map(({ ms, cleared }) => ({ ms, cleared })), due: due.map((c) => JSON.parse(c.slice(c.indexOf("{")))),
 }));
 `
@@ -943,8 +963,8 @@ console.log(JSON.stringify({
 		t.Fatalf("node runtime test failed: %v\n%s", err, out)
 	}
 	const id = "ses_d41356f42ffelt6sSEuXwRpVsN"
-	check := func(session string) string {
-		return `msg hook-check --harness opencode ` + session + ` {\"sessionID\":\"` + session + `\",\"cwd\":\"/workspace/project\"}`
+	check := func(session string, start bool) string {
+		return fmt.Sprintf(`"msg hook-check --harness opencode %s {\"sessionID\":\"%[1]s\",\"cwd\":\"/workspace/project\",\"turnStart\":%v}"`, session, start)
 	}
 	// A tick names this directory's top-level sessions that ran a turn, and reports
 	// each notice of the tick before until a tick is answered.
@@ -953,8 +973,9 @@ console.log(JSON.stringify({
 	}
 	reported := `{"session_id":"ses_quiet"},{"session_id":"ses_gone","error":"Error: no such session"}`
 	want := `{"id":"aira-board",` +
-		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"},{"sessionID":"ses_quiet","text":"wake","description":"AIRA board"}],` +
-		`"checks":["` + check("ses_broken") + `","` + check(id) + `","` + check("ses_quiet") + `"],"aborted":true,` +
+		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"},{"sessionID":"ses_quiet","text":"wake","description":"AIRA board"},` +
+		`{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board","resume":false}],` +
+		`"checks":[` + strings.Join([]string{check("ses_broken", false), check("ses_broken", true), check(id, false), check(id, true), check("ses_quiet", false), check("ses_quiet", true)}, ",") + `],"aborted":true,"disposed":true,` +
 		`"timers":[{"ms":30000,"cleared":true}],"due":[` + strings.Join([]string{tick(""), tick(reported), tick(reported), tick("")}, ",") + `]}`
 	if got := strings.TrimSpace(string(out)); got != want {
 		t.Fatalf("plugin run:\n got %s\nwant %s", got, want)

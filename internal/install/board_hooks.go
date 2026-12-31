@@ -251,12 +251,12 @@ func planBoardHookInstall(d installDeps, home, harness, executable string) {
 	switch harness {
 	case HarnessClaude:
 		path := claudeSettingsPath(home)
-		d.logf("planned: board hooks (%s): merge Stop, SessionStart and SessionEnd hooks into %s (%s)", harness, path, boardHookCommand(executable, harness))
+		d.logf("planned: board hooks (%s): merge Stop, UserPromptSubmit, SessionStart and SessionEnd hooks into %s (%s)", harness, path, boardHookCommand(executable, harness))
 	case HarnessCodex:
 		codexRoot := codexConfigRoot(d, home)
 		path := codexHooksPath(d, home)
 		checkCodexConfigTOML(d, codexRoot)
-		d.logf("planned: board hooks (%s): merge Stop hook into %s (%s)", harness, path, boardHookCommand(executable, harness))
+		d.logf("planned: board hooks (%s): merge Stop and UserPromptSubmit hooks into %s (%s)", harness, path, boardHookCommand(executable, harness))
 		d.logf("codex: trust %s via /hooks in Codex CLI (and ensure [features] hooks = true if disabled)", path)
 	case HarnessAgy:
 		dir := agyPluginDir(home)

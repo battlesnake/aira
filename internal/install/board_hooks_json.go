@@ -211,20 +211,23 @@ type jsonBoardHook struct {
 // woken: 7 days. Each turn end starts a new waiter.
 const claudeWaiterTimeoutSeconds = 7 * 24 * 3600
 
-// jsonBoardHooks lists the entries of a harness.
+// jsonBoardHooks lists the entries of a harness. The end of a turn tells only
+// what may continue it; the prompt that starts the next one takes the rest.
 //
-// covers: AIRA-435
+// covers: AIRA-435, AIRA-445
 func jsonBoardHooks(harness string) []jsonBoardHook {
-	check := jsonBoardHook{event: "Stop", timeout: boardHookTimeoutSeconds}
-	if harness != HarnessClaude {
-		return []jsonBoardHook{check}
+	checks := []jsonBoardHook{
+		{event: "Stop", timeout: boardHookTimeoutSeconds},
+		{event: "UserPromptSubmit", timeout: boardHookTimeoutSeconds},
 	}
-	return []jsonBoardHook{
-		check,
+	if harness != HarnessClaude {
+		return checks
+	}
+	return append(checks, []jsonBoardHook{
 		{event: "Stop", option: " --wait", timeout: claudeWaiterTimeoutSeconds, asyncRewake: true},
 		{event: "SessionStart", option: " --wait", timeout: claudeWaiterTimeoutSeconds, asyncRewake: true},
 		{event: "SessionEnd", option: " --end", timeout: boardHookTimeoutSeconds},
-	}
+	}...)
 }
 
 // handler encodes the entry for a harness's hook command.
