@@ -74,15 +74,15 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 
 func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	usage := []map[string]string{
-		{"subverb": "post", "usage": "aira msg post <body> [--as A] [--to B] [--project P] [--channel C] [--ticket T] [--kind fyi|request|handoff|question|blocker] [--ref R]... [--ttl D] [--idempotency-key K]; without --to it goes to every session working in project P (default: your own project)"},
+		{"subverb": "post", "usage": "aira msg post <body> [--as A] [--to B | --project P | --all] [--channel C] [--ticket T] [--kind fyi|request|handoff|question|blocker] [--ref R]... [--ttl D] [--idempotency-key K] [--dry-run]; without --to it goes to every session working in project P (default: your own project), with --all to every session on the machine; --dry-run shows who would get it and posts nothing"},
 		{"subverb": "ack", "usage": "aira msg ack <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "nack", "usage": "aira msg nack <msg-id>... --reason R [--as A]"},
 		{"subverb": "done", "usage": "aira msg done <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "poll", "usage": "aira msg poll [--as A] [--peek] [--since N|auto] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]; returns what is unread and marks it read, except with --peek, --since, --receipts-for or a filter"},
 		{"subverb": "wait", "usage": "aira msg wait [--as A] [--timeout D]; ends with a notice when a direct message, nack or done needs you: then run aira msg poll. With [--since N] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full] it returns what matches instead"},
 		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]; replaces the broadcasts of your own projects, which you get by default; without a scope it brings them back"},
-		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no broadcasts, only direct messages and receipts"},
-		{"subverb": "agents", "usage": "aira msg agents [--project P]; the names to use with --to"},
+		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no project broadcasts, only direct messages, receipts and posts to every session"},
+		{"subverb": "agents", "usage": "aira msg agents [--project P] [--harness claude|agy|codex|opencode|unknown]; the names to use with --to, with their unread messages"},
 		{"subverb": "ls", "usage": "aira msg ls [--project P] [--channel C] [--ticket T] [--from A] [--to B] [--state open|closed|expired|redacted|all] [--since N] [--limit N] [--full]"},
 		{"subverb": "show", "usage": "aira msg show <msg-id> [--as A] [--full]; also who received it and who answered"},
 		{"subverb": "close", "usage": "aira msg close <msg-id> [--as A] [--force]"},
@@ -274,7 +274,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 			"kind": true, "ttl": true, "expires-at": true, "idempotency-key": true, "idem": true,
 		},
 		map[string]bool{"ref": true},
-		nil,
+		map[string]bool{"all": true, "dry-run": true},
 	)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -298,7 +298,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
 	project := parsed.values["project"]
-	if !parsed.present["project"] {
+	if !parsed.present["project"] && !parsed.bools["all"] {
 		project = app.BoardProject(scopeDir)
 	}
 	var ttlSeconds int64
@@ -328,6 +328,8 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		TTLSeconds:     ttlSeconds,
 		ExpiresAt:      parsed.values["expires-at"],
 		IdempotencyKey: idemKey,
+		All:            parsed.bools["all"],
+		DryRun:         parsed.bools["dry-run"],
 	})
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -354,8 +356,19 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if result.Wake != nil {
 		suffix += " wake=" + wakeText(*result.Wake)
 	}
-	_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
-		result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)
+	if result.Message.ID == "" {
+		_, _ = fmt.Fprintf(stdout, "dry run: nothing posted%s\n", suffix)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
+			result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)
+	}
+	if names := result.Recipients; len(names) > 0 {
+		more := ""
+		if n := *result.Audience - len(names); n > 0 {
+			more = fmt.Sprintf(" and %d more", n)
+		}
+		_, _ = fmt.Fprintf(stdout, "  recipients: %s%s\n", strings.Join(names, " "), more)
+	}
 	for _, warning := range resp.Warnings {
 		_, _ = fmt.Fprintln(stderr, "warning: "+warning)
 	}
@@ -707,14 +720,14 @@ func runMsgUnsubscribe(ctx context.Context, argv []string, scopeDir string, rend
 }
 
 func runMsgAgents(ctx context.Context, argv []string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	parsed, err := parseMsgFlags(argv, map[string]bool{"project": true}, nil, nil)
+	parsed, err := parseMsgFlags(argv, map[string]bool{"project": true, "harness": true}, nil, nil)
 	if err == nil && len(parsed.positional) != 0 {
 		err = &domain.BoardError{Code: domain.CodeMsgInvalid, Message: "msg agents accepts no positional arguments"}
 	}
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	req, err := core.BuildMsgAgentsRequest(parsed.values["project"])
+	req, err := core.BuildMsgAgentsRequest(parsed.values["project"], parsed.values["harness"])
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -733,15 +746,12 @@ func runMsgAgents(ctx context.Context, argv []string, renderJSON bool, stdin io.
 	}
 	_, _ = fmt.Fprintf(stdout, "agents=%d shown=%d wake=%s\n", result.Total, len(result.Agents), switched)
 	for _, a := range result.Agents {
-		more, lastWake := "", "never"
-		if a.UnreadMore {
-			more = "+"
-		}
+		lastWake := "never"
 		if a.LastWake != nil {
 			lastWake = wakeText(*a.LastWake)
 		}
-		_, _ = fmt.Fprintf(stdout, "  %s projects=%s last_seen=%s unread=%d%s (direct %d) harness=%s wake_via=%s last_wake=%s\n",
-			a.Agent, strings.Join(a.Projects, ","), a.LastSeen, a.Unread, more, a.UnreadDirect, cmp.Or(a.Harness, "-"), cmp.Or(a.WakeVia, "none"), lastWake)
+		_, _ = fmt.Fprintf(stdout, "  %s harness=%s unread=%d (direct %d) wake_via=%s last_wake=%s projects=%s last_seen=%s\n",
+			a.Agent, a.Harness, a.Unread, a.UnreadDirect, cmp.Or(a.WakeVia, "none"), lastWake, strings.Join(a.Projects, ","), a.LastSeen)
 	}
 	return 0
 }

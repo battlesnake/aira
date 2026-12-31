@@ -220,7 +220,7 @@ func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent
 // countBoardWake counts what a wake came to, for `aira install --status`.
 func (s *Server) countBoardWake(agent string, result domain.WakeResult) {
 	s.recordVerbUse(map[string]any{
-		"verb": VerbUseBoardWake + "-" + string(result), "face": VerbUseFaceHook, "harness": runner.SessionHarnessOfName(agent),
+		"verb": VerbUseBoardWake + "-" + string(result), "face": VerbUseFaceHook, "harness": runner.SessionHarnessOf(agent),
 	})
 }
 
@@ -230,11 +230,11 @@ func (s *Server) connectedSessions() map[string]int {
 	defer s.boardWaitersMu.Unlock()
 	counts := map[string]int{}
 	for agent := range s.boardWaiters {
-		counts[runner.SessionHarnessOfName(agent)]++
+		counts[runner.SessionHarnessOf(agent)]++
 	}
 	for agent, ses := range s.pluginSessions {
 		if s.boardWaiters[agent] == nil && s.admitNowTime().Sub(ses.listed) < pluginListedFor {
-			counts[runner.SessionHarnessOfName(agent)]++
+			counts[runner.SessionHarnessOf(agent)]++
 		}
 	}
 	return counts

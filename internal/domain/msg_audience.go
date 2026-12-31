@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -15,6 +16,15 @@ const (
 	BoardActiveWindow = 24 * time.Hour
 	// BoardContactRefresh limits how often a poll rewrites last_seen.
 	BoardContactRefresh = 10 * time.Minute
+
+	// BoardEveryProject is the stored project of a message to every session. No
+	// caller can write it: it is not a valid label.
+	BoardEveryProject = "*"
+	// A sender may post BoardEveryoneLimit messages to every session within
+	// BoardEveryoneWindow. It stops a looping agent; a sender names itself, so it
+	// is not a security limit.
+	BoardEveryoneLimit  = 3
+	BoardEveryoneWindow = time.Hour
 )
 
 // BoardReader decides which messages one agent receives. Poll, wait, the hook
@@ -24,17 +34,27 @@ const (
 type BoardReader struct {
 	agent   string
 	filters SubscriptionFilters
-	// projects maps each project the agent has worked in to its first contact
-	// there. It is nil when the agent chose its own scopes or unsubscribed.
+	// projects maps each project whose broadcasts the agent gets to its first
+	// contact there: the projects it has worked in, unless it chose its own
+	// scopes or unsubscribed, and always BoardEveryProject. It is nil for a call
+	// that names its own scopes.
 	projects map[string]time.Time
 }
 
 // NewBoardReader builds the reader for sub's agent. adhoc, when set, replaces
-// the saved filters for one call.
-func NewBoardReader(sub SubscriptionSM, adhoc *SubscriptionFilters, projects map[string]time.Time) BoardReader {
-	r := BoardReader{agent: sub.Agent(), filters: sub.Filters()}
+// the saved filters for one call. contacts holds the agent's first contact with
+// each project, and under "" its first contact from outside any.
+//
+// covers: AIRA-436
+func NewBoardReader(sub SubscriptionSM, adhoc *SubscriptionFilters, contacts map[string]time.Time) BoardReader {
+	r := BoardReader{agent: sub.Agent(), filters: sub.Filters(), projects: map[string]time.Time{}}
 	if sub.State() != SubscriptionStateOff && !r.filters.hasScope() {
-		r.projects = projects
+		maps.Copy(r.projects, contacts)
+	}
+	for _, at := range contacts {
+		if first, ok := r.projects[BoardEveryProject]; !ok || at.Before(first) {
+			r.projects[BoardEveryProject] = at
+		}
 	}
 	if adhoc != nil {
 		r.filters = *adhoc
@@ -46,7 +66,8 @@ func NewBoardReader(sub SubscriptionSM, adhoc *SubscriptionFilters, projects map
 }
 
 // Receives reports whether msg belongs in the agent's inbox: it is direct, it
-// matches the filters, or it is a broadcast to a project the agent works in.
+// matches the filters, or it is a broadcast to a project the agent works in or
+// to every session.
 func (r BoardReader) Receives(msg Message) bool {
 	if MatchMessageWithFilters(r.filters, msg, r.agent) {
 		return true
@@ -88,16 +109,17 @@ func openAtFirstContact(msg Message, first time.Time) bool {
 // BoardAgent is one identity the board has seen. LastSeen is its last contact
 // with the board and does not say that the session is alive.
 type BoardAgent struct {
-	Agent    string   `json:"agent"`
+	Agent string `json:"agent"`
+	// Harness is read from the session prefix of the name; a name that somebody
+	// chose has none and gives "unknown".
+	Harness  string   `json:"harness"`
 	Projects []string `json:"projects"`
 	LastSeen string   `json:"last_seen"`
-	// Unread and UnreadDirect count what its next unscoped poll returns;
-	// UnreadMore says that others follow.
-	Unread       int  `json:"unread"`
-	UnreadDirect int  `json:"unread_direct"`
-	UnreadMore   bool `json:"unread_more,omitempty"`
-	// Harness is set once a hook of that harness has checked the board.
-	Harness string `json:"harness,omitempty"`
+	// Unread counts the messages posted after the agent's committed cursor that
+	// its next poll returns. Receipts are not counted.
+	Unread int `json:"unread"`
+	// UnreadDirect counts those that are addressed to it.
+	UnreadDirect int `json:"unread_direct"`
 	// WakeVia is the route by which it can be woken now, empty when there is none.
 	WakeVia string `json:"wake_via,omitempty"`
 	// LastWake is its last wake attempt.
@@ -131,6 +153,9 @@ func EmptyAudienceWarning(msg Message, known []BoardAgent) string {
 		return fmt.Sprintf("%q has never used the board; check the name (%s).", msg.To, find)
 	}
 	text := fmt.Sprintf("no session active in the last %d hours receives this message.", int(BoardActiveWindow.Hours()))
+	if msg.Project == BoardEveryProject {
+		return text + fmt.Sprintf(" A session that first uses the board within %d hours gets it while it is open.", int(BoardBacklogWindow.Hours()))
+	}
 	if msg.Project == "" {
 		return text + " Only sessions subscribed to its channel or ticket get it; add --project <P> to reach everyone working in a project, or --to <agent> to reach one (" + find + ")."
 	}

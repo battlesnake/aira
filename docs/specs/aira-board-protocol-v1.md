@@ -272,7 +272,7 @@ Full fields when non-empty or after a gap:
 ### 4.2 Daemon Projectless Verbs (`internal/daemon/board.go`)
 
 All `msg-*` verbs are routed projectlessly (valid outside any repo; empty project allowed):
-- `msg-post` -> `PostInput` -> `PostResult`; `audience` counts the agents active in the last 24 hours that receive the message (absent when it could not be counted), and response `warnings` explains a 0
+- `msg-post` -> `PostInput` -> `PostResult`; `audience` counts the agents active in the last 24 hours that receive the message (absent when it could not be counted), `recipients` names up to 50 of them, and response `warnings` explains a 0. `all: true` addresses every session: it excludes `to` and `project` and is stored with project `*`, which no caller can write. `dry_run: true` runs the post, rolls it back, and answers with `dry_run: true` and a message without `id` and `seq`
 - `msg-receipt` -> single `ReceiptInput` -> `ReceiptResult`, OR atomic batch `{"items": []ReceiptInput}` / `{"msg_ids": []string, "by": ..., "state": ..., "reason": ...}` -> `{"results": []ReceiptResult}` (all-or-nothing in a single SQLite `IMMEDIATE` transaction)
 - `msg-poll` -> `PollInput` -> `PollResult`
 - `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`; `eof: true` on daemon shutdown; `U_MSG_WAIT_TIMEOUT` on timeout). With a scope (`since`, `receipts_for`, filters) -> `PollResult`; without one -> `notice` when the agent is woken, or `closed: true` when it must end silently (see "The wake")
@@ -281,7 +281,7 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 - `msg-wake-switch` -> `off` -> the stored switch
 - `msg-subscribe` -> `SubscribeInput` -> `SubscriptionRecord`
 - `msg-unsubscribe` -> `{agent}` -> `SubscriptionRecord`
-- `msg-agents` -> `{project}` -> `{agents: [{agent, projects, last_seen}], total}` (the 50 most recent)
+- `msg-agents` -> `{project, harness}` -> `{agents: [{agent, harness, projects, last_seen, unread, unread_direct, wake_via, last_wake}], total, wake_off, connected}` (the 50 most recent; `connected` counts the sessions with a waiter or plugin per harness, of all agents)
 - `msg-ls` -> `ListMessagesInput` -> `{messages: []Message}`
 - `msg-show` -> `{msg_id, full}` -> `Message`
 - `msg-close` -> `CloseInput` -> `CloseResult`
@@ -307,6 +307,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_CLOSED` | 1 | State conflict | Receipt attempted on a `closed` message |
 | `E_MSG_EXPIRED` | 1 | State conflict | Receipt attempted on an `expired` message |
 | `E_MSG_REDACTED` | 1 | State conflict | Receipt attempted on a `redacted` message |
+| `E_MSG_RATE_LIMITED` | 1 | State conflict | A fourth post to every session (`all`) by one sender within an hour |
 | `E_MSG_INVALID` | 2 | Bad request | Malformed ID, identity, kind, label, NUL/invalid UTF-8, negative seq |
 | `E_MSG_NOT_FOUND` | 2 | Bad request | Referenced `MSG-<n>` does not exist |
 | `E_MSG_TOO_LARGE` | 2 | Bad request | Body `> 8,192` B, reason `> 512` B, refs `> 16`, ref `> 256` B, idempotency key `> 256` B |
@@ -420,7 +421,7 @@ One row per agent in `board_cursors` holds what it has read (`read_seq`), what i
   - Broadcasts (`msg.To == ""`): match iff at least one scope slice (`Projects`, `Channels`, `Tickets`, `Kinds`) is non-empty AND every non-empty slice contains `msg`'s corresponding field.
   - Receipts: match iff `targetAgent == agent && effective.IncludeReceipts`.
   - Default when `absent`: `{IncludeDirect: true, IncludeReceipts: true}` (receives direct messages and own receipts).
-- **Project default (`domain.BoardReader`):** the only decision point for poll, wait, the hook nudge and the audience count. Unless the agent is `off` or the effective filters name a scope, it also receives broadcasts to each project in its `board_contacts`. A broadcast posted before `first_seen` is included only if it is at most 72 hours older and was still open and unexpired at `first_seen`.
+- **Project default (`domain.BoardReader`):** the only decision point for poll, wait, the hook nudge and the audience count. Unless the agent is `off` or the effective filters name a scope, it also receives broadcasts to each project in its `board_contacts`. A broadcast posted before `first_seen` is included only if it is at most 72 hours older and was still open and unexpired at `first_seen`. A post to every session (project `*`) reaches every agent but its sender, whatever its subscription, by the same rule applied to the agent's earliest `first_seen`; only a call with its own scope filters leaves it out.
 
 ### SM-7: `WaitExchangeSM` (`internal/daemon/msg_wait_sm.go`, Wave 1 `ws2`)
 

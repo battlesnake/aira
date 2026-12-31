@@ -65,7 +65,7 @@ func TestBoardE2E_CodexIsWokenAfterItsFirstTurn(t *testing.T) {
 	if exit := runWithInput([]string{"msg", "agents"}, &out, io.Discard, strings.NewReader("")); exit != 0 {
 		t.Fatalf("agents: exit %d", exit)
 	}
-	line := regexp.MustCompile(`(?m)^  ` + agent + ` .* unread=1 \(direct 1\) harness=codex wake_via=codex-queue last_wake=handed via codex-queue 20.*$`)
+	line := regexp.MustCompile(`(?m)^  ` + agent + ` harness=codex unread=1 \(direct 1\) wake_via=codex-queue last_wake=handed via codex-queue 20\S+ projects=.*$`)
 	if !strings.Contains(out.String(), " wake=on\n") || !line.MatchString(out.String()) {
 		t.Errorf("agents:\n%s", out.String())
 	}

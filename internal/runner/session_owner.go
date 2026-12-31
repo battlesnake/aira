@@ -66,6 +66,19 @@ func SessionHarnessKindFromEnv() string {
 	return UnknownHarness
 }
 
+// SessionHarnessOf names the harness whose prefix identity carries, else
+// UnknownHarness: a name that somebody chose says nothing about its harness.
+//
+// covers: AIRA-436
+func SessionHarnessOf(identity string) string {
+	for _, harness := range sessionHarnesses {
+		if strings.HasPrefix(identity, harness.Prefix) {
+			return harness.Name
+		}
+	}
+	return UnknownHarness
+}
+
 // FormatSessionIdentity formats a harness session id as `<prefix><sanitized>`,
 // truncated to the identity bound and valid under ValidateConfineIdentity. A
 // value with nothing usable in it returns ok=false. A canonical Claude session
@@ -167,19 +180,6 @@ func ShortConfineSessionOwner(owner string) (string, bool) {
 func IsSessionName(harness, id, name string) bool {
 	derived, ok := SessionName(harness, id)
 	return ok && derived == name && (harness != "codex" || isCanonicalLowerUUID(id))
-}
-
-// SessionHarnessOfName names the harness whose session prefix name has, else
-// UnknownHarness.
-func SessionHarnessOfName(name string) string {
-	if _, generated := ShortConfineSessionOwner(name); generated {
-		for _, h := range sessionHarnesses {
-			if strings.HasPrefix(name, h.Prefix) {
-				return h.Name
-			}
-		}
-	}
-	return UnknownHarness
 }
 
 // SessionName returns the name that a harness session id gives.

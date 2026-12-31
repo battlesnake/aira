@@ -12,6 +12,7 @@ import (
 	"aira/internal/codes"
 	"aira/internal/core"
 	"aira/internal/domain"
+	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -135,10 +136,10 @@ func (s *Server) handleBoardPost(ctx context.Context, bs domain.BoardStore, args
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	if !res.Idempotent {
+	if !res.Idempotent && !res.DryRun {
 		s.boardNotifier.Notify()
 	}
-	if to := res.Message.To; to != "" {
+	if to := res.Message.To; to != "" && !res.DryRun {
 		wake := s.wakeBoardAgent(ctx, bs, to)
 		res.Wake = &wake
 		if wake.Result == domain.WakeNotWoken && wake.At == "" {
@@ -352,18 +353,25 @@ func (s *Server) handleBoardUnsubscribe(ctx context.Context, bs domain.BoardStor
 func (s *Server) handleBoardAgents(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
 	var req struct {
 		Project string `json:"project"`
+		Harness string `json:"harness"`
 	}
 	if err := decodeBoardArgs(args, &req); err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	res, err := bs.ListAgents(ctx, req.Project)
+	res, err := bs.ListAgents(ctx, req.Project, req.Harness)
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
+	_, codexKnown := runner.ReadCodexWake(runner.CodexWakePathFor(s.Paths.StateHome))
 	for i := range res.Agents {
-		route, _, release := s.wakeRoute(res.Agents[i].Agent)
-		res.Agents[i].WakeVia = route(res.Agents[i].Harness, "").Via
-		release()
+		switch a := &res.Agents[i]; {
+		case s.boardWaiterConnected(a.Agent):
+			a.WakeVia = domain.WakeViaWaiter
+		case s.pluginListed(a.Agent):
+			a.WakeVia = domain.WakeViaOpenCode
+		case !codexKnown: // the store knows of no other route
+			a.WakeVia = ""
+		}
 	}
 	res.Connected = s.connectedSessions()
 	return core.Response{OK: true, Code: "OK", Data: res}

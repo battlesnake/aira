@@ -680,3 +680,21 @@ func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
 	}
 	want("wakes are off", r.pluginTick(true, here), "")
 }
+
+// verifies: AIRA-435
+//
+// Only a stored direct message wakes: a dry run and a post to every session do not.
+func TestBoardWakeNotForADryRunOrABroadcast(t *testing.T) {
+	r := newWakeRig(t)
+	r.wantWake("a stored message", r.post("peer", "cc-x"), domain.WakeNotWoken, "assigned name")
+	for name, args := range map[string]map[string]any{
+		"dry run":       {"to": "cc-x", "dry_run": true},
+		"every session": {"all": true},
+	} {
+		args["from"], args["body"] = "peer", "y"
+		resp := r.handleBoardRequest(context.Background(), "msg-post", args)
+		if !resp.OK || resp.Data.(domain.PostResult).Wake != nil {
+			t.Errorf("%s: %+v", name, resp)
+		}
+	}
+}

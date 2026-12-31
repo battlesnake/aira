@@ -428,6 +428,7 @@ var ExitCodes = map[string]int{
 	"E_MSG_CLOSED":               1,
 	"E_MSG_EXPIRED":              1,
 	"E_MSG_REDACTED":             1,
+	"E_MSG_RATE_LIMITED":         1,
 	"E_MSG_INVALID":              2,
 	"E_MSG_NOT_FOUND":            2,
 	"E_MSG_TOO_LARGE":            2,

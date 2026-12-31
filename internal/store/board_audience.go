@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"aira/internal/domain"
+	"aira/internal/runner"
 )
 
 // loadBoardContacts returns each project agent has polled from with the time of
@@ -98,7 +101,7 @@ func loadBoardAgents(ctx context.Context, conn *sql.Conn) ([]domain.BoardAgent, 
 		if !seen {
 			i = len(agents)
 			index[agent] = i
-			agents = append(agents, domain.BoardAgent{Agent: agent, Projects: []string{}, LastSeen: at})
+			agents = append(agents, domain.BoardAgent{Agent: agent, Harness: runner.SessionHarnessOf(agent), Projects: []string{}, LastSeen: at})
 		}
 		if project != "" {
 			agents[i].Projects = append(agents[i].Projects, project)
@@ -108,6 +111,23 @@ func loadBoardAgents(ctx context.Context, conn *sql.Conn) ([]domain.BoardAgent, 
 		slices.Sort(agents[i].Projects)
 	}
 	return agents, rows.Err()
+}
+
+// loadBoardReader builds agent's reader. An agent that has never polled is read
+// as if its first poll came now.
+func loadBoardReader(ctx context.Context, conn *sql.Conn, agent string, now time.Time) (domain.BoardReader, error) {
+	sub, _, err := loadSubscriptionSM(ctx, conn, agent)
+	if err != nil {
+		return domain.BoardReader{}, err
+	}
+	contacts, _, err := loadBoardContacts(ctx, conn, agent)
+	if err != nil {
+		return domain.BoardReader{}, err
+	}
+	if len(contacts) == 0 {
+		contacts[""] = now
+	}
+	return domain.NewBoardReader(sub, nil, contacts), nil
 }
 
 // loadAudience names the recently active agents that receive msg, most recent
@@ -121,7 +141,7 @@ func loadAudience(ctx context.Context, conn *sql.Conn, msg domain.Message, now t
 		if at, err := time.Parse(time.RFC3339Nano, agent.LastSeen); err != nil || at.Before(cutoff) {
 			continue
 		}
-		reader, err := loadBoardReader(ctx, conn, agent.Agent)
+		reader, err := loadBoardReader(ctx, conn, agent.Agent, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -132,56 +152,122 @@ func loadAudience(ctx context.Context, conn *sql.Conn, msg domain.Message, now t
 	return names, known, nil
 }
 
-// boardAudience counts the recently active agents that receive msg and, when
+// boardAudience names the recently active agents that receive msg and, when
 // there are none, says why.
 //
 // covers: AIRA-425
-func (db *DB) boardAudience(ctx context.Context, msg domain.Message) (count int, warning string, err error) {
+func (db *DB) boardAudience(ctx context.Context, msg domain.Message) (names []string, warning string, err error) {
 	err = db.withBoardRead(ctx, func(conn *sql.Conn) error {
-		names, known, err := loadAudience(ctx, conn, msg, db.boardNowUTC())
-		if count = len(names); err == nil && count == 0 {
+		var known []domain.BoardAgent
+		names, known, err = loadAudience(ctx, conn, msg, db.boardNowUTC())
+		if err == nil && len(names) == 0 {
 			warning = domain.EmptyAudienceWarning(msg, known)
 		}
 		return err
 	})
-	return count, warning, err
+	return names, warning, err
+}
+
+// checkEveryoneRate refuses a post to every session when from has already sent
+// domain.BoardEveryoneLimit of them within domain.BoardEveryoneWindow.
+//
+// covers: AIRA-436
+func checkEveryoneRate(ctx context.Context, conn *sql.Conn, from string, now time.Time) error {
+	var raw string
+	err := conn.QueryRowContext(ctx, `
+		SELECT created_at FROM board_messages WHERE from_agent = ? AND project = ?
+		ORDER BY seq DESC LIMIT 1 OFFSET ?`, from, domain.BoardEveryProject, domain.BoardEveryoneLimit-1).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	oldest, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return err
+	}
+	if next := oldest.Add(domain.BoardEveryoneWindow); now.Before(next) {
+		return &domain.BoardError{Code: domain.CodeMsgRateLimited, Message: fmt.Sprintf(
+			"%q has posted to every session %d times in the last hour; the next one is accepted at %s, and a post to one project or one session now",
+			from, domain.BoardEveryoneLimit, formatBoardTime(next))}
+	}
+	return nil
+}
+
+// countUnread sets on each of agents its unread messages, those after its read
+// position that its reader receives, and what is stored about waking it.
+//
+// covers: AIRA-436
+func countUnread(ctx context.Context, conn *sql.Conn, agents []domain.BoardAgent, now time.Time) error {
+	if len(agents) == 0 {
+		return nil
+	}
+	readers := make([]domain.BoardReader, len(agents))
+	since := make([]int64, len(agents))
+	for i := range agents {
+		session, err := loadBoardSession(ctx, conn, agents[i].Agent)
+		if err != nil {
+			return err
+		}
+		since[i], agents[i].LastWake = session.readSeq, session.lastWake()
+		if session.harness == "codex" {
+			agents[i].WakeVia = domain.WakeViaCodex
+		}
+		if readers[i], err = loadBoardReader(ctx, conn, agents[i].Agent, now); err != nil {
+			return err
+		}
+	}
+	rows, err := conn.QueryContext(ctx, `
+		SELECT seq, created_at, from_agent, to_agent, project, channel, ticket, kind, state, expires_at, closed_at
+		FROM board_messages WHERE seq > ?`, slices.Min(since))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m domain.Message
+		if err := rows.Scan(&m.Seq, &m.CreatedAt, &m.From, &m.To, &m.Project, &m.Channel, &m.Ticket, &m.Kind, &m.State, &m.ExpiresAt, &m.ClosedAt); err != nil {
+			return err
+		}
+		for i := range agents {
+			if m.Seq > since[i] && readers[i].Receives(m) {
+				agents[i].Unread++
+				if m.To != "" {
+					agents[i].UnreadDirect++
+				}
+			}
+		}
+	}
+	return rows.Err()
 }
 
 // ListAgents returns the most recently seen agents, optionally only those that
-// have worked in project.
+// have worked in project or whose name carries harness's session prefix.
 //
-// covers: AIRA-425
-func (db *DB) ListAgents(ctx context.Context, project string) (domain.ListAgentsResult, error) {
-	project = strings.TrimSpace(project)
+// covers: AIRA-425, AIRA-436
+func (db *DB) ListAgents(ctx context.Context, project, harness string) (domain.ListAgentsResult, error) {
+	project, harness = strings.TrimSpace(project), strings.TrimSpace(harness)
 	if err := domain.ValidateBoardLabel("project", project); err != nil {
 		return domain.ListAgentsResult{}, err
 	}
-	var res domain.ListAgentsResult
+	if harness != "" && harness != runner.UnknownHarness && !runner.IsSessionHarness(harness) {
+		return domain.ListAgentsResult{}, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("harness %q is not one that aira knows; `aira msg agents` shows each session's harness", harness)}
+	}
+	var result domain.ListAgentsResult
 	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
 		agents, err := loadBoardAgents(ctx, conn)
 		if err != nil {
 			return err
 		}
-		if project != "" {
-			agents = slices.DeleteFunc(agents, func(a domain.BoardAgent) bool { return !slices.Contains(a.Projects, project) })
+		agents = slices.DeleteFunc(agents, func(a domain.BoardAgent) bool {
+			return project != "" && !slices.Contains(a.Projects, project) || harness != "" && a.Harness != harness
+		})
+		result = domain.ListAgentsResult{Agents: agents[:min(len(agents), domain.DefaultMsgListLimit)], Total: len(agents)}
+		if result.WakeOff, err = loadWakeOff(ctx, conn); err != nil {
+			return err
 		}
-		res.Total, res.Agents = len(agents), agents[:min(len(agents), domain.DefaultMsgListLimit)]
-		now := db.boardNowUTC()
-		for i := range res.Agents {
-			a := &res.Agents[i]
-			u, err := loadUnreadBoard(ctx, conn, a.Agent, now)
-			if err != nil {
-				return err
-			}
-			counts, err := u.counts(ctx, conn, now)
-			if err != nil {
-				return err
-			}
-			a.Unread, a.UnreadDirect, a.UnreadMore = counts.Total(), counts.Direct, counts.AtLeast
-			a.Harness, a.LastWake = u.session.harness, u.session.lastWake()
-		}
-		res.WakeOff, err = loadWakeOff(ctx, conn)
-		return err
+		return countUnread(ctx, conn, result.Agents, db.boardNowUTC())
 	})
-	return res, err
+	return result, err
 }

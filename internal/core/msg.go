@@ -413,12 +413,12 @@ func BuildMsgUnsubscribeRequest(agent string) (Request, error) {
 }
 
 // BuildMsgAgentsRequest validates and builds a `msg-agents` daemon request.
-func BuildMsgAgentsRequest(project string) (Request, error) {
+func BuildMsgAgentsRequest(project, harness string) (Request, error) {
 	project = strings.TrimSpace(project)
 	if err := domain.ValidateBoardLabel("project", project); err != nil {
 		return Request{}, err
 	}
-	return Request{Verb: VerbMsgAgents, Args: map[string]any{"project": project}}, nil
+	return Request{Verb: VerbMsgAgents, Args: map[string]any{"project": project, "harness": harness}}, nil
 }
 
 // BuildMsgHookCheckRequest validates and builds a `msg-hook-check` daemon request.

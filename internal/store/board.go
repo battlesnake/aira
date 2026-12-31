@@ -468,16 +468,6 @@ func loadDeliveries(ctx context.Context, conn *sql.Conn, msgID string) ([]domain
 	return out, rows.Err()
 }
 
-// loadBoardReader builds the reader that agent's own unscoped poll uses.
-func loadBoardReader(ctx context.Context, conn *sql.Conn, agent string) (domain.BoardReader, error) {
-	sub, _, err := loadSubscriptionSM(ctx, conn, agent)
-	if err != nil {
-		return domain.BoardReader{}, err
-	}
-	projects, _, err := loadBoardContacts(ctx, conn, agent)
-	return domain.NewBoardReader(sub, nil, projects), err
-}
-
 // loadReadSeq returns the board event up to which an unscoped poll by agent has
 // returned everything; 0 for an agent that never polled.
 func loadReadSeq(ctx context.Context, conn *sql.Conn, agent string) (int64, error) {
@@ -771,6 +761,9 @@ func compactBoardInTx(ctx context.Context, conn *sql.Conn, logSM *domain.BoardLo
 
 // --- domain.BoardStore Implementation (12 methods) ---
 
+// errBoardDryRun rolls a dry-run post back.
+var errBoardDryRun = errors.New("dry run")
+
 // PostMessage validates, enforces IdempotencyGateSM, allocates seq via BoardLogSM,
 // constructs MessageSM, appends board_events, and runs one bounded retention pass.
 func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.PostResult, error) {
@@ -781,6 +774,9 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 	digest := ""
 	if norm.IdempotencyKey != "" {
 		digest = norm.CanonicalDigest()
+	}
+	if norm.All {
+		norm.Project = domain.BoardEveryProject
 	}
 	refsJSON, err := encodeRefsJSON(norm.Refs)
 	if err != nil {
@@ -822,6 +818,12 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 				msg.Receipts = &sum
 				result = domain.PostResult{Message: msg, Idempotent: true}
 				return nil
+			}
+		}
+
+		if norm.All {
+			if rateErr := checkEveryoneRate(ctx, conn, norm.From, now); rateErr != nil {
+				return rateErr
 			}
 		}
 
@@ -890,16 +892,24 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 		emptySum := domain.ReceiptSummary{}
 		msg.Receipts = &emptySum
 		result = domain.PostResult{Message: msg, Idempotent: false}
+		if norm.DryRun {
+			// Roll back, so a dry run is the real post up to here, refusals included.
+			result.Message.ID, result.Message.Seq = "", 0
+			return errBoardDryRun
+		}
 		return nil
 	})
-	if err != nil {
+	result.DryRun = norm.DryRun
+	if err != nil && !errors.Is(err, errBoardDryRun) {
 		return domain.PostResult{}, err
 	}
 	// The message is stored. A failed count must not turn that into an error.
-	if audience, warning, err := db.boardAudience(ctx, result.Message); err != nil {
+	if names, warning, err := db.boardAudience(ctx, result.Message); err != nil {
 		result.Warning = fmt.Sprintf("audience not evaluated: %v", err)
 	} else {
+		audience := len(names)
 		result.Audience, result.Warning = &audience, warning
+		result.Recipients = names[:min(audience, domain.DefaultMsgListLimit)]
 	}
 	return result, nil
 }
@@ -1511,7 +1521,7 @@ func (db *DB) GetMessage(ctx context.Context, msgID, reader string, full bool) (
 		}
 		msg = row.toDomainMessage(&msgSM, now)
 		if reader != "" && msg.State != domain.MessageStateRedacted {
-			own, err := loadBoardReader(ctx, conn, reader)
+			own, err := loadBoardReader(ctx, conn, reader, now)
 			if err != nil {
 				return err
 			}
