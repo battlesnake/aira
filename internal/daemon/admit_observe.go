@@ -425,6 +425,9 @@ func (s *Server) recordMemorySample(ctx context.Context) {
 	s.admitRegistryMu.Unlock()
 	if queue != nil {
 		queue.mu.Lock()
+		// BookedCPU is every granted slot, the lane's overbooked ones included (AIRA-438):
+		// at or above CPUTotal it does not mean the ordinary slots are full. The journal's
+		// `small-lane grant ... overbook=1` lines name the overbooked leases.
 		sample.Leases = store.LeaseTally{Count: int64(queue.outstandingJobs), BookedBytes: queue.outstanding, BookedCPU: queue.cpuOutstanding}
 		sample.Queued = int64(queuedCountLocked(queue))
 		queue.mu.Unlock()

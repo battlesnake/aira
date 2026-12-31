@@ -408,7 +408,9 @@ func applyAutoResizeRAMLocked(mode autoResizeMode, waiter *admitWaiter, liveAnon
 }
 
 func applyAutoResizeCPULocked(mode autoResizeMode, waiter *admitWaiter, cpuRate float64, idleFor, age time.Duration, state *autoResizeState, logf func(string, ...any)) bool {
-	if waiter.exclusive {
+	// An overbooked lease (AIRA-438) holds no ordinary slot to give back, and a rebound
+	// checks no ceiling: a downgrade would let the pool refill and then pass its bound.
+	if waiter.exclusive || waiter.cpuOverbooked {
 		return false
 	}
 	if waiter.baseCPU > 0 && waiter.cpu == 0 && cpuRate >= autoResizeCPUReboundCores {

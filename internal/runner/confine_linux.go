@@ -1130,6 +1130,7 @@ func confineAttemptWithDeps(
 	result.Status.ReserveBasis = admission.basis
 	result.Status.AdmissionState = admission.state
 	result.Status.AdmissionWaitedMS = admission.waitedMS
+	result.Status.CPUOverbooked = admission.cpuOverbooked
 	cpuReserved := DefaultConfineCPUCores
 	if request.Service && !request.CPUSet {
 		cpuReserved = 0

@@ -95,11 +95,14 @@ type confineQueuePosition struct {
 	// waiter), the CPU SLOT ledger the `cpu` token refers to (cpuCeiling 0 is
 	// an absence; cpuBooked is established with heldEstablished, the same
 	// snapshot bit), and the box's CPU pressure, context only.
-	blockedBy      []string
-	cpuBooked      int64
-	cpuCeiling     int64
-	cpuPressure    float64
-	cpuPressureSet bool
+	blockedBy  []string
+	cpuBooked  int64
+	cpuCeiling int64
+	// AIRA-438. The part of cpuBooked on the lane's extra slots, and their limit.
+	cpuOverbooked    int64
+	cpuOverbookLimit int64
+	cpuPressure      float64
+	cpuPressureSet   bool
 	// sliceInUse is the slice's real use less its reclaimable part (0 is an
 	// absence: shim mode, an older daemon): the RAM fit charges the larger of
 	// it and the bookings, so a RAM wait with room in the bookings is told by
@@ -415,7 +418,7 @@ func confineDiagnosisNote(position confineQueuePosition) (string, string, bool) 
 	if known[ConfineBlockedCPU] {
 		cpu := "CPU slots"
 		if position.heldEstablished && position.cpuCeiling > 0 {
-			cpu += fmt.Sprintf(": %d of %d booked", position.cpuBooked, position.cpuCeiling)
+			cpu += fmt.Sprintf(": %d of %d booked", position.cpuBooked, position.cpuCeiling) + confineCPUExcessNote(position)
 		}
 		parts = append(parts, cpu+" (an admission count, not CPU load)")
 	}
@@ -437,6 +440,20 @@ func confineDiagnosisNote(position confineQueuePosition) (string, string, bool) 
 		suffix = ", fast-lane floor withheld"
 	}
 	return ", waiting for " + strings.Join(parts, "; ") + suffix, gate, true
+}
+
+// confineCPUExcessNote says why more slots than the ceiling are booked (AIRA-438): short
+// jobs the small-job lane started beyond it, and ordinary leases that are never refused
+// the slot they already held. Nothing while neither is so.
+func confineCPUExcessNote(position confineQueuePosition) string {
+	note := ""
+	if position.cpuOverbooked > 0 {
+		note = fmt.Sprintf(", %d of them by short jobs on extra slots (limit %d)", position.cpuOverbooked, position.cpuOverbookLimit)
+	}
+	if position.cpuBooked-position.cpuOverbooked > position.cpuCeiling {
+		note += ", over the ceiling: a job kept across a daemon restart or resumed from idle is never refused its slots"
+	}
+	return note
 }
 
 // confineBoxCPUNote is the machine's CPU load as context (AIRA-370): printed
@@ -729,6 +746,7 @@ func confineQueuePositionFromDaemon(ctx context.Context, request ConfineRequest,
 	}
 	if reserve.CPUCeilingCores > 0 && reserve.CPUOutstandingCores >= 0 {
 		exclusive.cpuBooked, exclusive.cpuCeiling = reserve.CPUOutstandingCores, reserve.CPUCeilingCores
+		exclusive.cpuOverbooked, exclusive.cpuOverbookLimit = reserve.CPUOverbookedCores, reserve.LaneCPUOverbookLimit
 	}
 	if reserve.CPUPressureSomeAvg10 != nil {
 		exclusive.cpuPressure, exclusive.cpuPressureSet = *reserve.CPUPressureSomeAvg10, true

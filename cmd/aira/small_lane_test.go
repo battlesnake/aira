@@ -44,7 +44,7 @@ func TestConfineSmallLaneGuidanceIsOnEveryFace(t *testing.T) {
 		}
 	}
 	short := []string{"1G", "4G", "ahead of larger", "ordinary", "larger job at the front"}
-	long := append([]string{"small-job lane", "restart", "CI", "--front", "worker", "--delegate-ram"}, short...)
+	long := append([]string{"small-job lane", "restart", "CI", "--front", "worker", "--delegate-ram", "history shows it is short", "beyond the CPU slot ceiling", "no flag asks for it"}, short...)
 	for _, face := range []struct {
 		name, text string
 		want       []string
@@ -97,6 +97,17 @@ func TestConfineListSmallLaneLine(t *testing.T) {
 	}
 	if queue, lane := strings.Index(out, "slice queue:"), strings.Index(out, "small-job lane:"); queue < 0 || lane < queue {
 		t.Fatalf("the lane line must follow `slice queue:`:\n%s", out)
+	}
+	over := *on
+	over.CPUOverbookedCores, over.LaneCPUOverbookLimit = 2, 4
+	small.CPUOverbooked = true
+	if out := render(&over, []runner.ConfineRecord{small}); !strings.Contains(out, "(jobs booking at most 1G go first); 2 of 4 extra CPU slots in use by short jobs\n") ||
+		!strings.Contains(out, "536870912 small overbook") {
+		t.Fatalf("an overbooked job (AIRA-438) is not named:\n%s", out)
+	}
+	small.CPUOverbooked = false
+	if strings.Contains(out, "overbook") || strings.Contains(out, "extra CPU slots") {
+		t.Fatalf("overbooking off, but the listing names it:\n%s", out)
 	}
 	if !strings.Contains(out, "536870912 small") {
 		t.Fatalf("a small row's reserve is not marked:\n%s", out)

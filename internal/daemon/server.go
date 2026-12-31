@@ -141,6 +141,9 @@ type Server struct {
 	// does not set them) admits exactly as before.
 	smallLaneCap    int64
 	smallLaneJobMax int64
+	// AIRA-438. How many CPU slots beyond the ceiling the lane may hand to jobs
+	// measured short; 0 is off. Read it through laneCPUOverbookLimit.
+	smallLaneCPUOverbook int64
 	// smallLaneGrantObserver is a TEST seam (nil in production): called under
 	// queue.mu at every lane grant with the reference waiter (nil when none) and
 	// the small occupancy guard G was judged on, so a property test can check the
@@ -501,6 +504,9 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		return err
 	}
 	s.smallLaneCap, s.smallLaneJobMax = laneCap, laneJobMax
+	if s.smallLaneCPUOverbook, err = laneCPUOverbookFromEnv(s.cpuCeiling()); err != nil {
+		return err
+	}
 	log.Print(s.smallLaneStartupLine())
 	measuredMode, err := measuredAdmitModeFromEnv()
 	if err != nil {
