@@ -162,40 +162,12 @@ func topFormatCores(value int64) string {
 	return strconv.FormatFloat(float64(max(value, 0))/float64(topCPUMicroCores), 'f', 2, 64)
 }
 
-type topSortMode string
-
-const (
-	topSortSlot   topSortMode = "slot"
-	topSortRAM    topSortMode = "ram"
-	topSortBooked topSortMode = "booked"
-	topSortWaste  topSortMode = "waste"
-	topSortCPU    topSortMode = "cpu"
-	topSortAge    topSortMode = "age"
-)
-
-func nextTopSortMode(mode topSortMode) topSortMode {
-	switch mode {
-	case "", topSortSlot:
-		return topSortRAM
-	case topSortRAM:
-		return topSortBooked
-	case topSortBooked:
-		return topSortWaste
-	case topSortWaste:
-		return topSortCPU
-	case topSortCPU:
-		return topSortAge
-	default:
-		return topSortSlot
-	}
-}
-
 type topTick struct {
 	Slots            []string
 	CPU              topCPUSample
 	prevCPU          topCPUSample
 	ShowCwd          bool
-	SortMode         topSortMode
+	Sort             topSort
 	FilterText       string
 	FilterInputOpen  bool
 	Paused           bool
@@ -208,14 +180,27 @@ type topTick struct {
 	LogTailOpen      bool
 	LogTailScopeID   string
 	LogTailText      string
-	SessionRollup    bool
 	// SelectionLost is set while the selected job has left the list and nothing
 	// else has been selected; Notice is the one-line answer to the last key.
 	SelectionLost bool
 	Notice        string
-	// SessionOnly limits the view to one session's jobs (AIRA-434): its full owner,
-	// and the name it is shown by.
-	SessionOnly, SessionOnlyName string
+	// Only limits the view to some of the jobs (AIRA-434).
+	Only topLimit
+	// StoredNames is each session's last recorded name, from the run history: shown
+	// for one tmux does not name now.
+	StoredNames map[string]string
+}
+
+// topLimit is a session's jobs, a repository's, or a session's in one repository;
+// the zero value is every job. Label is what the title calls it.
+type topLimit struct {
+	Label           string
+	Owner, Repo     string // "" is the unknown one
+	ByOwner, ByRepo bool
+}
+
+func (limit topLimit) allows(row tableRow) bool {
+	return (!limit.ByOwner || topRowSessionOwner(row.ID) == limit.Owner) && (!limit.ByRepo || row.Repo == limit.Repo)
 }
 
 type topCPUSample struct {
@@ -340,17 +325,8 @@ func formatConfineAgeShort(seconds int64) string {
 }
 
 func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel, topTick) {
-	var headers []string
-	if previous.SessionRollup {
-		headers = []string{"SESSION", "TIER", "RUNNING", "QUEUED", "BOOKED", "RSS", "WASTE", "CPU CORES"}
-	} else {
-		lastHeader := "COMMAND"
-		if previous.ShowCwd {
-			lastHeader = "DIRECTORY"
-		}
-		headers = []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "EST", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", lastHeader}
-	}
-	model := panelModel{Headers: headers}
+	look := topLook{marks: topSessionTierMarks(result.SessionTiers), names: previous.StoredNames, cwd: previous.ShowCwd}
+	model := panelModel{Headers: topHeaders(look), SortColumn: previous.Sort.Column, SortMarker: previous.Sort.marker()}
 	if result.Verdict == "unevaluated" {
 		reason := strings.TrimSpace(result.Reason)
 		if reason == "" {
@@ -362,7 +338,6 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		model.Footer = "UNEVALUATED: " + reason
 		return model, previous
 	}
-	marks := topSessionTierMarks(result.SessionTiers)
 	byID := make(map[string]runner.ConfineRecord, len(result.Scopes))
 	parentByPID := make(map[int]string, len(result.Scopes))
 	for _, record := range result.Scopes {
@@ -412,24 +387,12 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 	var unevaluated, cpuUnevaluated int
 	var cpuClaimed, offset, vramOffset int64
 
-	type topPoolEntry struct {
-		slot            int
-		parent          runner.ConfineRecord
-		workers         []runner.ConfineRecord
-		expanded        bool
-		colour          string
-		reserve         topReserve
-		rss             *int64
-		rate            int64
-		rateKnown       bool
-		waste           int64
-		wasteKnown      bool
-		headerRow       tableRow
-		childRows       []tableRow
-		matchingWorkers []runner.ConfineRecord
+	type topEntry struct {
+		job      topJob
+		workers  []topJob
+		expanded bool
 	}
-
-	entries := make([]topPoolEntry, 0, len(next.Slots))
+	entries := make([]topEntry, 0, len(next.Slots)+len(result.Queued))
 	for slot, scopeID := range next.Slots {
 		record, ok := byID[scopeID]
 		if scopeID == topSlotFree || !ok {
@@ -440,7 +403,6 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		if len(workers) == 0 {
 			reserve := topReserveFor(record)
 			rate, rateKnown := topScopeCPURate(prevCPU, next.CPU, delta, scopeID)
-			row := topLiveRow(slot, colour, record, reserve, rate, rateKnown, previous.ShowCwd, marks)
 			if reserve.State == topReserveSet {
 				region := topBarRegion{Kind: topRegionScope, Slot: slot, Label: record.Name, Colour: colour, Start: offset, Size: reserve.Bytes}
 				region.Used, region.UsedKnown = topUsedWithin(record.RSSBytes, reserve.Bytes)
@@ -464,17 +426,8 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 				})
 				cpuClaimed += rate
 			}
-			var waste int64
-			var wasteKnown bool
-			if reserve.State == topReserveSet && record.RSSBytes != nil && *record.RSSBytes >= 0 {
-				waste = max(reserve.Bytes-*record.RSSBytes, 0)
-				wasteKnown = true
-			}
-			entries = append(entries, topPoolEntry{
-				slot: slot, parent: record, colour: colour, reserve: reserve,
-				rss: record.RSSBytes, rate: rate, rateKnown: rateKnown,
-				waste: waste, wasteKnown: wasteKnown, headerRow: row,
-			})
+			entries = append(entries, topEntry{job: topJob{record: record, name: record.Name, slot: slot, colour: colour, reserve: reserve,
+				pin: record.PinBytes, rss: record.RSSBytes, peak: record.PeakRSS, vram: record.VRAMBytes, rate: rate, rateKnown: rateKnown}})
 			continue
 		}
 
@@ -512,25 +465,20 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 		}
 
 		expanded := previous.ExpandAllWorkers || previous.ExpandedPools[record.ScopeID]
-		headerRow := topPoolHeaderRow(slot, colour, record, workers, expanded, poolReserve, poolPin, poolRSS, poolPeak, poolVRAM, poolRate, poolRateKnown, previous.ShowCwd, marks)
-		childRows := make([]tableRow, 0, len(workers))
+		prefix := "▸ "
 		if expanded {
-			for _, worker := range workers {
-				wRate, wRateKnown := topScopeCPURate(prevCPU, next.CPU, delta, worker.ScopeID)
-				childRows = append(childRows, topWorkerChildRow(record.ScopeID, colour, worker, wRate, wRateKnown, previous.ShowCwd, marks))
-			}
+			prefix = "▾ "
 		}
-		var waste int64
-		var wasteKnown bool
-		if poolReserve.State == topReserveSet && poolRSS != nil && *poolRSS >= 0 {
-			waste = max(poolReserve.Bytes-*poolRSS, 0)
-			wasteKnown = true
+		entry := topEntry{expanded: expanded, job: topJob{record: record, name: fmt.Sprintf("%s%s [%dw]", prefix, record.Name, len(workers)), slot: slot, colour: colour,
+			pool: record.ScopeID, workers: len(workers), reserve: poolReserve,
+			pin: poolPin, rss: poolRSS, peak: poolPeak, vram: poolVRAM, rate: poolRate, rateKnown: poolRateKnown}}
+		for _, worker := range workers {
+			rate, known := topScopeCPURate(prevCPU, next.CPU, delta, worker.ScopeID)
+			entry.workers = append(entry.workers, topJob{record: worker, name: "  └ " + worker.Name, slot: topScopelessSlot, colour: colour,
+				pool: record.ScopeID, reserve: topReserveFor(worker),
+				pin: worker.PinBytes, rss: worker.RSSBytes, peak: worker.PeakRSS, vram: worker.VRAMBytes, rate: rate, rateKnown: known})
 		}
-		entries = append(entries, topPoolEntry{
-			slot: slot, parent: record, workers: workers, expanded: expanded,
-			colour: colour, reserve: poolReserve, rss: poolRSS, rate: poolRate, rateKnown: poolRateKnown,
-			waste: waste, wasteKnown: wasteKnown, headerRow: headerRow, childRows: childRows,
-		})
+		entries = append(entries, entry)
 	}
 
 	if unevaluated > 0 {
@@ -542,127 +490,38 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 	model.CPUBar = topCPUBarFor(result.SliceReserve, prevCPU, next.CPU, delta, cpuDrawn, cpuClaimed, cpuUnevaluated)
 	model.VRAMBar = topVRAMBarFor(result.SliceReserve, vramDrawn, vramOffset)
 
+	for index, record := range result.Queued {
+		entries = append(entries, topEntry{job: topJob{record: record, name: record.Name, position: index + 1, colour: topColourQueued}})
+	}
+	sortTopJobs(entries, previous.Sort, look, func(entry topEntry) topJob { return entry.job })
 	needle := strings.ToLower(previous.FilterText)
-	var totalBeforeFilter int
-	if previous.SessionRollup {
-		allRollup := topSessionRollupRows(result, prevCPU, next.CPU, delta, marks)
-		totalBeforeFilter = len(allRollup)
-		if needle != "" {
-			for _, item := range allRollup {
-				if item.matches(needle) {
-					model.Rows = append(model.Rows, item.row)
-				}
-			}
-		} else {
-			for _, item := range allRollup {
-				model.Rows = append(model.Rows, item.row)
+	for _, entry := range entries {
+		header := topRow(entry.job, look)
+		if !previous.Only.allows(header) {
+			continue
+		}
+		model.Total++
+		if entry.expanded {
+			model.Total += len(entry.workers)
+		}
+		// A pool that matches is shown whole, else with the workers that do.
+		if needle != "" && !topRecordMatchesFilter(entry.job.record, look, needle) {
+			entry.workers = slices.DeleteFunc(entry.workers, func(worker topJob) bool { return !topRecordMatchesFilter(worker.record, look, needle) })
+			if len(entry.workers) == 0 {
+				continue
 			}
 		}
-	} else {
-		if previous.SortMode != "" && previous.SortMode != topSortSlot {
-			slices.SortStableFunc(entries, func(a, b topPoolEntry) int {
-				switch previous.SortMode {
-				case topSortRAM:
-					if cmp := topCompareOptionalInt64Desc(a.rss, b.rss); cmp != 0 {
-						return cmp
-					}
-				case topSortBooked:
-					if cmp := topCompareReserveDesc(a.reserve, b.reserve); cmp != 0 {
-						return cmp
-					}
-				case topSortWaste:
-					if cmp := topCompareFlagInt64Desc(a.wasteKnown, a.waste, b.wasteKnown, b.waste); cmp != 0 {
-						return cmp
-					}
-				case topSortCPU:
-					if cmp := topCompareFlagInt64Desc(a.rateKnown, a.rate, b.rateKnown, b.rate); cmp != 0 {
-						return cmp
-					}
-				case topSortAge:
-					if cmp := topCompareOptionalInt64Desc(a.parent.AgeSeconds, b.parent.AgeSeconds); cmp != 0 {
-						return cmp
-					}
-				}
-				return a.slot - b.slot
-			})
-		}
-		for _, entry := range entries {
-			totalBeforeFilter += 1 + len(entry.childRows)
-		}
-		totalBeforeFilter += len(result.Queued)
-
-		if needle == "" {
-			for _, entry := range entries {
-				model.Rows = append(model.Rows, entry.headerRow)
-				model.Rows = append(model.Rows, entry.childRows...)
-			}
-			for index, record := range result.Queued {
-				model.Rows = append(model.Rows, topQueuedRow(record, previous.ShowCwd, index+1, marks))
-			}
-		} else {
-			for _, entry := range entries {
-				parentMatches := topRecordMatchesFilter(entry.parent, needle)
-				if len(entry.workers) == 0 {
-					if parentMatches {
-						model.Rows = append(model.Rows, entry.headerRow)
-					}
-					continue
-				}
-				if parentMatches {
-					model.Rows = append(model.Rows, entry.headerRow)
-					model.Rows = append(model.Rows, entry.childRows...)
-					continue
-				}
-				anyWorkerMatches := false
-				for i, worker := range entry.workers {
-					if topRecordMatchesFilter(worker, needle) {
-						if !anyWorkerMatches {
-							model.Rows = append(model.Rows, entry.headerRow)
-							anyWorkerMatches = true
-						}
-						if entry.expanded && i < len(entry.childRows) {
-							model.Rows = append(model.Rows, entry.childRows[i])
-						}
-					}
-				}
-			}
-			for index, record := range result.Queued {
-				if topRecordMatchesFilter(record, needle) {
-					model.Rows = append(model.Rows, topQueuedRow(record, previous.ShowCwd, index+1, marks))
-				}
+		model.Rows = append(model.Rows, header)
+		if entry.expanded {
+			sortTopJobs(entry.workers, previous.Sort, look, func(worker topJob) topJob { return worker })
+			for _, worker := range entry.workers {
+				model.Rows = append(model.Rows, topRow(worker, look))
 			}
 		}
 	}
-
-	if previous.SessionOnly != "" {
-		model.Rows = slices.DeleteFunc(model.Rows, func(row tableRow) bool {
-			return row.SessionOwner != previous.SessionOnly && topRowSessionOwner(row.ID) != previous.SessionOnly
-		})
-	}
-	model.Footer = topFooterWithState(result, previous, len(model.Rows), totalBeforeFilter)
+	model.Shown = len(model.Rows)
+	model.Footer = topFooterWithState(result, previous)
 	return model, next
-}
-
-func topQueuedRow(record runner.ConfineRecord, showCwd bool, position int, marks map[string]string) tableRow {
-	lastText := record.Command
-	if showCwd {
-		lastText = record.Cwd
-	}
-	estimate, estimateStyle := topEstimate(record, true)
-	return tableRow{
-		EstimateStyle: estimateStyle,
-		ID:            record.ScopeID, Queued: true, KillText: topKillText(record),
-		ConfirmText: fmt.Sprintf("push %s (owner %s, requested %s, listed queue position %d) to the front of the admission queue",
-			record.Name, record.Owner, topQueuedBytesCell(record.ReserveBytes, "0M req"), position),
-		InspectorText: topInspectorText(record, topReserveFor(record), marks, 0, true),
-		Colour:        topColourQueued,
-		Cells: []string{
-			"q" + strconv.Itoa(position), record.Name, confineNum(record.SupervisorPID),
-			topQueuedState(record), topAgeCell(record.AgeSeconds), estimate, topQueuedBytesCell(record.ReserveBytes, "0M req"),
-			"-", "-", topQueuedBytesCell(record.VRAMBytes, topVRAMCell(new(int64))),
-			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
-		},
-	}
 }
 
 func topQueuedState(record runner.ConfineRecord) string {
@@ -880,26 +739,31 @@ func topKillText(record runner.ConfineRecord) string {
 	return fmt.Sprintf("%s (owner %s, command %s)", topPrintable(record.Name), topPrintable(owner), command)
 }
 
-func topSessionCell(record runner.ConfineRecord) string {
+// topSessionCell names a job's session: the name it was given, its tmux window,
+// its last recorded name when tmux does not name it now (stored), else its short
+// id.
+func topSessionCell(record runner.ConfineRecord, names map[string]string) (text string, stored bool) {
 	owner := strings.TrimSpace(record.Owner)
 	short, session := runner.ShortConfineSessionOwner(owner)
 	chosen := runner.ConfineOwnerIsAttested(owner) && !isWorktreeHash(owner) && !session
 	if !chosen && record.Pane != nil && *record.Pane != "" {
-		return topUntrustedCell(record.Pane)
+		return topUntrustedCell(record.Pane), false
+	}
+	if name := names[topSessionOwnerKey(record)]; !chosen && record.Pane == nil && name != "" {
+		return topUntrustedCell(&name), true
 	}
 	switch {
 	case isWorktreeHash(owner):
-		return owner[:8]
+		return owner[:8], false
 	case session:
-		return short
+		return short, false
 	case owner == "" || owner == runner.ConfineUnknownOwner:
 		if record.SupervisorPID != nil {
-			return "#" + strconv.Itoa(*record.SupervisorPID)
+			return "#" + strconv.Itoa(*record.SupervisorPID), false
 		}
-		return "unevaluated"
-	default:
-		return owner
+		return "unevaluated", false
 	}
+	return owner, false
 }
 
 // topSessionTierMarks is nil only for an unevaluated table: a loaded empty one
@@ -1225,81 +1089,6 @@ func topFooter(result runner.ConfineListResult) string {
 	return strings.Join(parts, " | ")
 }
 
-func topLiveRow(slot int, colour string, record runner.ConfineRecord, reserve topReserve, rate int64, rateKnown, showCwd bool, marks map[string]string) tableRow {
-	return topBuildLiveRow(
-		fmt.Sprint(slot), record.Name, "", false, 0, colour,
-		record, reserve, record.PinBytes, record.RSSBytes, record.PeakRSS, record.VRAMBytes,
-		rate, rateKnown, showCwd, marks,
-	)
-}
-
-func topPoolHeaderRow(slot int, colour string, parent runner.ConfineRecord, workers []runner.ConfineRecord, expanded bool,
-	poolReserve topReserve, poolPin, poolRSS, poolPeak, poolVRAM *int64, poolRate int64, poolRateKnown, showCwd bool, marks map[string]string) tableRow {
-	prefix := "▸ "
-	if expanded {
-		prefix = "▾ "
-	}
-	nameCell := fmt.Sprintf("%s%s [%dw]", prefix, parent.Name, len(workers))
-	return topBuildLiveRow(
-		fmt.Sprint(slot), nameCell, parent.ScopeID, true, len(workers), colour,
-		parent, poolReserve, poolPin, poolRSS, poolPeak, poolVRAM,
-		poolRate, poolRateKnown, showCwd, marks,
-	)
-}
-
-func topWorkerChildRow(parentScopeID, colour string, worker runner.ConfineRecord, rate int64, rateKnown, showCwd bool, marks map[string]string) tableRow {
-	return topBuildLiveRow(
-		"", "  └ "+worker.Name, parentScopeID, false, 0, colour,
-		worker, topReserveFor(worker), worker.PinBytes, worker.RSSBytes, worker.PeakRSS, worker.VRAMBytes,
-		rate, rateKnown, showCwd, marks,
-	)
-}
-
-func topBuildLiveRow(slotCell, nameCell, poolParentID string, isPoolHeader bool, workerCount int, colour string,
-	record runner.ConfineRecord, reserve topReserve, pinBytes, rssBytes, peakBytes, vramBytes *int64,
-	rate int64, rateKnown, showCwd bool, marks map[string]string) tableRow {
-	lastText := record.Command
-	if showCwd {
-		lastText = record.Cwd
-	}
-	owner := record.Owner
-	if owner == "" {
-		owner = runner.ConfineUnknownOwner
-	}
-	resRecord := record
-	resRecord.PinBytes = pinBytes
-	confirmReserve := reserve
-	confirmRSS := rssBytes
-	if isPoolHeader {
-		confirmReserve = topReserveFor(record)
-		confirmRSS = record.RSSBytes
-	}
-	inspRecord := record
-	inspRecord.PinBytes = pinBytes
-	inspRecord.RSSBytes = rssBytes
-	inspRecord.PeakRSS = peakBytes
-	estimate, estimateStyle := topEstimate(record, false)
-	return tableRow{
-		EstimateStyle:   estimateStyle,
-		ID:              record.ScopeID,
-		Colour:          colour,
-		PoolParentID:    poolParentID,
-		IsPoolHeader:    isPoolHeader,
-		WorkerCount:     workerCount,
-		SuggestedResize: topSuggestedResize(record.RSSBytes, record.ReserveBytes),
-		InspectorText:   topInspectorText(inspRecord, reserve, marks, workerCount, false),
-		WasteHighlight:  topWasteHighlight(record, reserve, rssBytes),
-		ConfirmText:     fmt.Sprintf("%s (owner %s, current reserve %s, live usage %s)", record.Name, owner, confirmReserve.String(), topRAMCell(confirmRSS)),
-		KillText:        topKillText(record),
-		Cells: []string{
-			slotCell, nameCell, confineNum(record.SupervisorPID),
-			topLiveCell(record), topAgeCell(record.AgeSeconds), estimate, topReservationCell(resRecord, reserve),
-			topRAMCell(rssBytes), topCPUCell(rate, rateKnown), topVRAMCell(vramBytes),
-			topSessionCell(record) + topTierSuffix(record.ScopeID, marks), topUntrustedCell(lastText),
-		},
-	}
-}
-
 func topSumPoolReserve(members []runner.ConfineRecord) (topReserve, *int64, int) {
 	parentReserve := topReserveFor(members[0])
 	if parentReserve.State != topReserveSet {
@@ -1475,78 +1264,6 @@ func topInspectorText(record runner.ConfineRecord, reserve topReserve, marks map
 	}, "\n")
 }
 
-func topRecordMatchesFilter(record runner.ConfineRecord, needleLower string) bool {
-	if needleLower == "" {
-		return true
-	}
-	for _, field := range []string{record.Name, record.Owner, record.ScopeID} {
-		if strings.Contains(strings.ToLower(field), needleLower) {
-			return true
-		}
-	}
-	if record.Command != nil && strings.Contains(strings.ToLower(*record.Command), needleLower) {
-		return true
-	}
-	if record.Cwd != nil && strings.Contains(strings.ToLower(*record.Cwd), needleLower) {
-		return true
-	}
-	return false
-}
-
-func topCompareOptionalInt64Desc(a, b *int64) int {
-	aOK := a != nil && *a >= 0
-	bOK := b != nil && *b >= 0
-	var av, bv int64
-	if aOK {
-		av = *a
-	}
-	if bOK {
-		bv = *b
-	}
-	return topCompareFlagInt64Desc(aOK, av, bOK, bv)
-}
-
-func topCompareReserveDesc(a, b topReserve) int {
-	return topCompareFlagInt64Desc(a.State == topReserveSet, a.Bytes, b.State == topReserveSet, b.Bytes)
-}
-
-func topCompareFlagInt64Desc(aOK bool, a int64, bOK bool, b int64) int {
-	if aOK != bOK {
-		if aOK {
-			return -1
-		}
-		return 1
-	}
-	if !aOK {
-		return 0
-	}
-	if a > b {
-		return -1
-	}
-	if a < b {
-		return 1
-	}
-	return 0
-}
-
-type topSessionRollupItem struct {
-	row     tableRow
-	records []runner.ConfineRecord
-}
-
-func (item topSessionRollupItem) matches(needleLower string) bool {
-	if strings.Contains(strings.ToLower(item.row.SessionOwner), needleLower) ||
-		strings.Contains(strings.ToLower(item.row.Cells[0]), needleLower) {
-		return true
-	}
-	for _, record := range item.records {
-		if topRecordMatchesFilter(record, needleLower) {
-			return true
-		}
-	}
-	return false
-}
-
 func topSessionOwnerKey(record runner.ConfineRecord) string {
 	if _, _, _, parsed, ok := runner.ParseConfineScopeID(record.ScopeID); ok && parsed != "" && parsed != runner.ConfineUnknownOwner {
 		return parsed
@@ -1572,144 +1289,13 @@ func topSessionOwnerDisplay(owner string) string {
 	}
 }
 
-func topSessionRollupRows(result runner.ConfineListResult, previous, current topCPUSample, delta topCPUDelta, marks map[string]string) []topSessionRollupItem {
-	type acc struct {
-		owner       string
-		running     int
-		queued      int
-		booked      int64
-		bookedKnown bool
-		rss         int64
-		rssKnown    bool
-		waste       int64
-		wasteKnown  bool
-		cpu         int64
-		cpuKnown    bool
-		records     []runner.ConfineRecord
-	}
-	byOwner := make(map[string]*acc)
-	ensure := func(owner string) *acc {
-		entry, ok := byOwner[owner]
-		if !ok {
-			entry = &acc{owner: owner}
-			byOwner[owner] = entry
-		}
-		return entry
-	}
-	for _, record := range result.Scopes {
-		entry := ensure(topSessionOwnerKey(record))
-		entry.running++
-		entry.records = append(entry.records, record)
-		if record.ReserveBytes != nil && *record.ReserveBytes >= 0 {
-			entry.booked += *record.ReserveBytes
-			entry.bookedKnown = true
-		}
-		if record.RSSBytes != nil && *record.RSSBytes >= 0 {
-			entry.rss += *record.RSSBytes
-			entry.rssKnown = true
-		}
-		if record.ReserveBytes != nil && *record.ReserveBytes >= 0 && record.RSSBytes != nil && *record.RSSBytes >= 0 {
-			entry.waste += max(*record.ReserveBytes-*record.RSSBytes, 0)
-			entry.wasteKnown = true
-		}
-		if rate, ok := topScopeCPURate(previous, current, delta, record.ScopeID); ok {
-			entry.cpu += rate
-			entry.cpuKnown = true
-		}
-	}
-	for _, record := range result.Queued {
-		entry := ensure(topSessionOwnerKey(record))
-		entry.queued++
-		entry.records = append(entry.records, record)
-	}
-
-	entries := make([]*acc, 0, len(byOwner))
-	for _, entry := range byOwner {
-		entries = append(entries, entry)
-	}
-	slices.SortFunc(entries, func(a, b *acc) int {
-		if cmp := topCompareFlagInt64Desc(a.bookedKnown || a.running == 0, a.booked, b.bookedKnown || b.running == 0, b.booked); cmp != 0 {
-			return cmp
-		}
-		if a.running != b.running {
-			return b.running - a.running
-		}
-		if a.queued != b.queued {
-			return b.queued - a.queued
-		}
-		return strings.Compare(topSessionOwnerDisplay(a.owner), topSessionOwnerDisplay(b.owner))
-	})
-
-	items := make([]topSessionRollupItem, 0, len(entries))
-	for _, entry := range entries {
-		display := topSessionOwnerDisplay(entry.owner)
-		tier := "unevaluated"
-		if result.SessionTiers != nil {
-			if entry.owner == "" {
-				tier = "—"
-			} else if t := marks[entry.owner]; t != "" {
-				tier = t
-			} else {
-				tier = runner.SessionTierMedium.String()
-			}
-		}
-		bookedCell := "unevaluated"
-		if entry.bookedKnown || entry.running == 0 {
-			bookedCell = runner.FormatConfineMegabytes(entry.booked)
-		}
-		rssCell := "unevaluated"
-		if entry.rssKnown || entry.running == 0 {
-			rssCell = runner.FormatConfineMegabytes(entry.rss)
-		}
-		wasteCell := "unevaluated"
-		if entry.wasteKnown || entry.running == 0 {
-			wasteCell = runner.FormatConfineMegabytes(entry.waste)
-		}
-		cpuCell := "unevaluated"
-		if delta.OK && (entry.cpuKnown || entry.running == 0) {
-			cpuCell = topFormatCores(entry.cpu)
-		}
-		id := "session:unknown"
-		if entry.owner != "" {
-			id = "session:" + entry.owner
-		}
-		inspector := strings.Join([]string{
-			"session: " + display,
-			"owner: " + entry.owner + "  tier: " + tier,
-			fmt.Sprintf("running: %d  queued: %d", entry.running, entry.queued),
-			fmt.Sprintf("booked: %s  rss: %s  waste: %s  cpu: %s", bookedCell, rssCell, wasteCell, cpuCell),
-		}, "\n")
-		items = append(items, topSessionRollupItem{
-			records: entry.records,
-			row: tableRow{
-				ID:            id,
-				SessionOwner:  entry.owner,
-				InspectorText: inspector,
-				Cells: []string{
-					display, tier, strconv.Itoa(entry.running), strconv.Itoa(entry.queued),
-					bookedCell, rssCell, wasteCell, cpuCell,
-				},
-			},
-		})
-	}
-	return items
-}
-
-func topFooterWithState(result runner.ConfineListResult, tick topTick, shown, total int) string {
+func topFooterWithState(result runner.ConfineListResult, tick topTick) string {
 	var badges []string
 	if tick.Paused {
 		badges = append(badges, "[PAUSED]")
 	}
-	if tick.SessionRollup {
-		badges = append(badges, "sessions")
-	} else if tick.SortMode != "" && tick.SortMode != topSortSlot {
-		badges = append(badges, "sort:"+string(tick.SortMode))
-	}
-	if tick.SessionOnly != "" {
-		badges = append(badges, "only the jobs of "+tick.SessionOnlyName)
-	}
-	if tick.FilterText != "" {
-		badges = append(badges, fmt.Sprintf("filter:%q showing %d of %d", tick.FilterText, shown, total))
+	if tick.Only != (topLimit{}) {
+		badges = append(badges, "only the jobs of "+tick.Only.Label)
 	}
 	base := topFooter(result)
 	if len(badges) == 0 {

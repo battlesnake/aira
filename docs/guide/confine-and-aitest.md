@@ -122,8 +122,13 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
 ## Monitoring, Stopping, and Tuning Live Jobs
 
 - **Live TUI:** `aira top` shows slice RAM/CPU bars, running scopes, greyed queued jobs with the exact blocking gate (`ram`, `cpu slots`, `vram`, `behind head`, `exclusive`, `lane full`, `kept back`), and interactive hotkeys (`K` twice to kill, `f` to push to front, `e` to lower reserve, `t` to set session tier). Queued jobs are numbered `q1`, `q2`, ... in queue order.
+  - **Sort:** `<` and `>` move the sort one column left or right; at the first or last column the same key reverses the direction. The marked header (`SLOT ▲`) is the current one. A click on a header sorts by it, a second click reverses. A job with no value in that column comes last either way.
+  - **Filter:** `/`, some text, Enter. It matches what the row shows: name, PID, session, tier, repository, command and directory. The footer counts `3 of 10 shown`; Esc clears it.
   - **EST** (next to AGE) is the job's typical total, on the same clock as AGE: the time it queued plus what past runs of this command in this repository took. `~8m` when those agree within a factor of 2, else a range such as `3-16m`; `>25m` when the job has outlasted nine past runs in ten; `?` with fewer than 5 runs to go by, or outside a git repository. On a queued job, `+~8m` is the run time once it starts. It says nothing about a run that fails early or is killed. `i` shows what it is based on.
   - **`2` opens the Tiers view:** every session with a tier, a job now, or a job in the last 24 hours, with its name, harness and repositories. `+` / `-` move the highlighted session one tier, `m` puts it back to medium, `u` undoes the last move, Enter shows only its jobs.
+  - **`3` (or `S`) opens the Alloc view:** RAM, CPU slots and VRAM held now by each repository and session. `g` swaps the grouping, `b` picks the resource the bar shows, `L` switches the bars to a log scale, Enter shows the group's jobs. The solid part of a bar is in use. VRAM is what jobs declared: nothing records use per job.
+  - **`4` opens the Stats view:** utilisation, queue depth, waits and how jobs ended, over the last hour (`h`), day (`d`) or week (`w`). A figure this machine never stored reads `not recorded`.
+  - **Session names** come from tmux. When tmux cannot be asked, a line at the top says why, and each session shows its last recorded name, dimmed.
   - **Mouse:** click a row, a key hint, a view name or a column header; double-click is Enter; drag a session to another tier (releasing elsewhere, Esc or 3 seconds without moving cancels). `M` switches the mouse off; while it is on, Shift-drag selects text. In tmux it needs `set -g mouse on`.
 - **Inspect running & queued jobs:**
   ```sh
@@ -149,6 +154,7 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
   aira confine --budget --direction all --grep "pytest"
   aira confine --stats --by command --since 7d               # machine-wide execution history summary
   aira confine --sessions --since 7d                         # sessions that ran a job, with repository and last job
+  aira confine --trends --since 24h                          # utilisation, queue depth, waits and job ends (1h, 24h or 7d)
   aira confine --dump confine-records.jsonl                  # archival dump for CI
   ```
 

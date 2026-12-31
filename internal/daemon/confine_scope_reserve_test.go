@@ -277,7 +277,7 @@ func TestConfineListVRAMFrameAndPerScopeReconcile(t *testing.T) {
 
 	queue := &sliceQueue{path: slice, server: server, outstanding: 6 << 30, vramOutstanding: 4 * G, outstandingJobs: 2}
 	queue.waiters = []*admitWaiter{
-		{seq: 1, reserve: 4 << 30, vram: 4 * G, state: admitGranted, accounted: true, grantedCh: make(chan struct{}),
+		{seq: 1, reserve: 4 << 30, vram: 4 * G, cpu: 8, state: admitGranted, accounted: true, grantedCh: make(chan struct{}),
 			scopeID: gpuID, name: "train", owner: "session-a"},
 		{seq: 2, reserve: 2 << 30, vram: 0, state: admitGranted, accounted: true, grantedCh: make(chan struct{}),
 			scopeID: plainID, name: "build", owner: "session-a"},
@@ -306,6 +306,13 @@ func TestConfineListVRAMFrameAndPerScopeReconcile(t *testing.T) {
 	}
 	if got := reserveScopeByID(t, result, orphanID).VRAMBytes; got != nil {
 		t.Fatalf("orphan scope VRAMBytes=%v, want nil (no admission record)", got)
+	}
+	// AIRA-442: the ledger's CPU slots on the same terms.
+	if got := reserveScopeByID(t, result, gpuID).CPUReserved; got == nil || *got != 8 {
+		t.Fatalf("GPU scope CPUReserved=%v, want 8", got)
+	}
+	if got := reserveScopeByID(t, result, orphanID).CPUReserved; got != nil {
+		t.Fatalf("orphan scope CPUReserved=%v, want nil", got)
 	}
 	// Reconciliation: Σ established per-scope VRAMBytes == the slice VRAMOutstanding.
 	var sum int64

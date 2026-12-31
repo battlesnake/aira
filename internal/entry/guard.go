@@ -85,6 +85,7 @@ var schema2MachineVerbs = map[string]struct{}{
 	"confine-front":        {},
 	"confine-session-tier": {},
 	"confine-sessions":     {},
+	"confine-trends":       {},
 	"confine-resize":       {},
 	"install":              {},
 	"reconcile":            {},

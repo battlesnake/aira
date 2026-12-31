@@ -254,6 +254,10 @@ type ConfineRecord struct {
 	// it inherits Command's known gap: SupervisorPID comes from the scope directory
 	// name, so a reused PID could carry another process's environment.
 	Pane *string `json:"pane"`
+	// PaneError is why this job's tmux server gave no window names (AIRA-442): the
+	// socket is missing, tmux is not installed, or the command failed. "" when Pane
+	// is nil for another reason.
+	PaneError string `json:"pane_error,omitempty"`
 	// CPUUsageUsec is the scope's CUMULATIVE cpu.stat `usage_usec` — total CPU
 	// time charged to this cgroup and its descendants since the cgroup was
 	// created, in microseconds — read live at listing time exactly as RSSBytes
@@ -270,6 +274,10 @@ type ConfineRecord struct {
 	// zero — a scope that has genuinely used no CPU publishes usage_usec 0, and
 	// collapsing the two would draw an unreadable scope as an idle one.
 	CPUUsageUsec *int64 `json:"cpu_usage_usec"`
+	// CPUReserved is the CPU slots the admission ledger holds for the scope
+	// (AIRA-442); nil when the daemon holds no admission record of it, and on a
+	// queued row, which holds none yet.
+	CPUReserved *int64 `json:"cpu_reserved"`
 	// ReserveBytes is what the daemon's admission ledger CHARGES this scope right
 	// now — its share of the `slice reserve: <granted>` total the same reply
 	// carries (AIRA-191, AIRA-192). It is established only by
@@ -361,7 +369,29 @@ type ConfineRecord struct {
 	RunEstimate        *RunEstimate `json:"run_estimate"`
 	RunEstimateUnknown string       `json:"run_estimate_unknown,omitempty"`
 	RunStartedMS       *int64       `json:"run_started_ms,omitempty"`
-	UnevaluatedFields  []string     `json:"unevaluated_fields,omitempty"`
+	// UnevaluatedFields is the ConfineMarkerFields names of what was not evaluated.
+	UnevaluatedFields []string `json:"unevaluated_fields,omitempty"`
+}
+
+// ConfineMarkerFields gives, for each name that can stand in
+// ConfineRecord.UnevaluatedFields, the JSON fields it says were not evaluated: all
+// of them, and no others. A name that is not here marks nothing.
+var ConfineMarkerFields = map[string][]string{
+	"populated":             {"populated"},
+	"rss":                   {"rss_bytes"},
+	"peak":                  {"peak_rss"},
+	"subtree_populated":     {"subtree_populated"},
+	"supervisor_live":       {"supervisor_live"},
+	"age":                   {"age_seconds"},
+	"cap":                   {"cap"},
+	"command":               {"command"},
+	"cwd":                   {"cwd"},
+	"repo":                  {"repo", "repo_name"},
+	"pane":                  {"pane"},
+	"cpu":                   {"cpu_usage_usec"},
+	ConfineCPUReservedFacet: {"cpu_reserved"},
+	ConfineReserveFacet:     {"reserve_bytes"},
+	ConfineVRAMFacet:        {"vram_bytes"},
 }
 
 // The `aira confine --priority` vocabulary (AIRA-340), spelled once: the CLI
@@ -529,6 +559,15 @@ const (
 // consumer must infer which of the two it holds.
 func ApplyConfineScopeVRAM(scopes []ConfineRecord, vram map[string]int64) {
 	applyConfineScopeCharge(scopes, vram, ConfineVRAMFacet, func(record *ConfineRecord) **int64 { return &record.VRAMBytes })
+}
+
+// ConfineCPUReservedFacet names an unestablished CPUReserved in UnevaluatedFields.
+const ConfineCPUReservedFacet = "cpu_reserved"
+
+// ApplyConfineScopeCPU stamps the CPU slots the ledger holds for each scope
+// (AIRA-442), matched by scope id, on the terms of ApplyConfineScopeVRAM.
+func ApplyConfineScopeCPU(scopes []ConfineRecord, cores map[string]int64) {
+	applyConfineScopeCharge(scopes, cores, ConfineCPUReservedFacet, func(record *ConfineRecord) **int64 { return &record.CPUReserved })
 }
 
 // withoutConfineFacet returns a NEW slice when it has to drop something, and the

@@ -302,7 +302,7 @@ func TestTiersSecondMoveWhileOneIsInFlight(t *testing.T) {
 	if sentTier(t, first) == "" {
 		t.Fatal("the first + sent nothing")
 	}
-	for _, view := range topOnlyViews {
+	for _, view := range []tuiView{viewTop, viewTiers} { // the views that send
 		state.Active = view
 		keys := "+-mtu"
 		if view == viewTop {
@@ -471,6 +471,8 @@ type tiersDispatcher struct {
 	marks   map[string]string
 	sent    []string
 	refuse  string
+	trends  func(window string) runner.ConfineTrendsResult
+	asked   []string      // the windows of the history asked for
 	hold    chan struct{} // when set, a tier change waits for it
 }
 
@@ -495,19 +497,30 @@ func (d *tiersDispatcher) Dispatch(_ context.Context, _ daemon.WorktreeScope, re
 	defer d.mu.Unlock()
 	switch request.Verb {
 	case "confine-list":
-		return reply(tierList(d.marks, d.list.Scopes, d.list.Queued, d.list.QueuedByOwner...))
+		list := tierList(d.marks, d.list.Scopes, d.list.Queued, d.list.QueuedByOwner...)
+		if d.list.SliceReserve != nil {
+			list.SliceReserve = d.list.SliceReserve
+		}
+		return reply(list)
 	case "confine-sessions":
 		return reply(d.history)
+	case "confine-trends":
+		window := request.Args["since"].(string)
+		d.asked = append(d.asked, window)
+		if d.trends == nil {
+			return core.Response{Code: "E_UNKNOWN_VERB", Error: "no history"}
+		}
+		return reply(d.trends(window))
 	case topTierVerb:
 		session, tier := request.Args["session"].(string), request.Args["tier"].(string)
 		d.sent = append(d.sent, session+" "+tier)
-		if d.refuse != "" {
-			return core.Response{Code: d.refuse, Error: d.refuse + ": refused", Exit: 2}
-		}
 		if hold := d.hold; hold != nil {
 			d.mu.Unlock()
 			<-hold
 			d.mu.Lock()
+		}
+		if d.refuse != "" {
+			return core.Response{Code: d.refuse, Error: d.refuse + ": refused", Exit: 2}
 		}
 		previous := d.marks[session]
 		if previous == "" {
@@ -629,7 +642,7 @@ func TestTiersViewOnScreen(t *testing.T) {
 	keys.press(t, runeKey('i'), runeKey('/'))
 	keys.typeText("clops")
 	keys.press(t, specialKey(tcell.KeyEnter))
-	if text := simulationTextOnUI(t, runtime, screen); strings.Contains(text, "repo cccccccc") || !strings.Contains(text, "field-notes") || !strings.Contains(text, "[filter:clops]") {
+	if text := simulationTextOnUI(t, runtime, screen); strings.Contains(text, "repo cccccccc") || !strings.Contains(text, "field-notes") || !strings.Contains(text, `filter "clops": 2 of 4 shown`) {
 		t.Fatalf("filtered:\n%s", text)
 	}
 	dispatcher.set(func(d *tiersDispatcher) { d.refuse = "E_CONFINE_SESSION_TIERS_FULL" })
@@ -678,7 +691,7 @@ func TestTiersBandLinesFollowTheScroll(t *testing.T) {
 
 // verifies: AIRA-434 — `aira tui`'s Top tab has no Tiers view beside it.
 func TestTiersIsAnAiraTopView(t *testing.T) {
-	if slices.Contains(allViews, viewTiers) || !slices.Equal(topOnlyViews, []tuiView{viewTop, viewTiers}) {
+	if slices.Contains(allViews, viewTiers) || !slices.Equal(topOnlyViews, []tuiView{viewTop, viewTiers, viewAlloc, viewStats}) {
 		t.Fatalf("views %v and %v", allViews, topOnlyViews)
 	}
 }

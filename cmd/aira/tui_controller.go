@@ -23,6 +23,8 @@ const (
 	viewEvents             tuiView = "events"
 	viewTop                tuiView = "top"
 	viewTiers              tuiView = "tiers"
+	viewAlloc              tuiView = "alloc"
+	viewStats              tuiView = "stats"
 	viewBoard              tuiView = "board"
 	viewOverview           tuiView = "overview"
 	viewOverviewJobs       tuiView = "overview-jobs"
@@ -40,7 +42,7 @@ func overviewCardViewRoot(view tuiView) (string, bool) {
 var (
 	allViews      = []tuiView{viewTickets, viewReady, viewLeases, viewFindings, viewInsights, viewEvents, viewTop}
 	dataViews     = []tuiView{viewTickets, viewReady, viewLeases, viewFindings, viewInsights}
-	topOnlyViews  = []tuiView{viewTop, viewTiers}
+	topOnlyViews  = []tuiView{viewTop, viewTiers, viewAlloc, viewStats}
 	boardViews    = []tuiView{viewBoard}
 	overviewViews = []tuiView{viewOverview, viewOverviewJobs}
 )
@@ -69,10 +71,12 @@ type tableRow struct {
 	WorkerCount     int
 	SuggestedResize string
 	InspectorText   string
-	WasteHighlight  bool
-	EstimateStyle   string
-	Band            string // the Tiers view: the band the row is in; its header has no ID
-	Label           string // the Tiers view: the session's name in messages
+	Styles          []string // cellDim, cellWarn or "" for each cell; may be shorter
+	Repo            string   // the job's repository hash, "" when not known
+	Band            string   // the Tiers view: the band the row is in; its header has no ID
+	Label           string   // the Tiers and Alloc views: the name in messages
+	Limit           topLimit // the Alloc view: the jobs the row adds up
+	Bar             *allocBar
 	Detached        bool
 	SessionOwner    string
 }
@@ -91,11 +95,16 @@ type panelModel struct {
 	Headers []string
 	Rows    []tableRow
 	Footer  string
-	Detail  string
-	Tiles   []gaugeTile
-	Bar     *topBar
-	CPUBar  *topBar
-	VRAMBar *topBar
+	// Shown of Total rows pass the filter; counted by the views that have one.
+	Shown, Total int
+	// SortMarker is drawn after the header of SortColumn, "" for none.
+	SortColumn int
+	SortMarker string
+	Detail     string
+	Tiles      []gaugeTile
+	Bar        *topBar
+	CPUBar     *topBar
+	VRAMBar    *topBar
 }
 
 type panelState struct {
@@ -115,6 +124,8 @@ type tuiState struct {
 	DataViews             []tuiView
 	Top                   topTick
 	Tiers                 tiersState
+	Alloc                 allocState
+	Stats                 statsState
 	Board                 *boardState
 	Overview              *overviewState
 	Panels                map[tuiView]panelState
@@ -209,6 +220,7 @@ type fetchResult struct {
 	Overview     *overviewListData
 	OverviewCard *overviewCardResult
 	Sessions     *runner.ConfineSessionsResult
+	Trends       *runner.ConfineTrendsResult
 }
 
 type detailResult struct {
@@ -541,14 +553,30 @@ func onTopTogglePool(state tuiState, parentScopeID string) tuiState {
 func onTopFilterSet(state tuiState, text string) tuiState {
 	state = cloneTUIState(state)
 	state.Top.FilterInputOpen = false
-	if state.Active == viewTiers {
-		state.Tiers.FilterText = text
-		return rebuildTiers(state)
+	*viewFilter(&state) = text
+	if state.Active != viewTop {
+		return rebuildShown(state)
 	}
-	state.Top.FilterText = text
 	state, _ = refreshOrRebuildTop(state)
 	return state
 }
+
+// viewFilter is the active view's filter text; the Stats view has none.
+func viewFilter(state *tuiState) *string {
+	switch state.Active {
+	case viewTiers:
+		return &state.Tiers.FilterText
+	case viewAlloc:
+		return &state.Alloc.FilterText
+	case viewStats:
+		return new(string)
+	}
+	return &state.Top.FilterText
+}
+
+// rebuildShown rebuilds the active view where it is one made from the job list
+// beside the Jobs view.
+func rebuildShown(state tuiState) tuiState { return rebuildAlloc(rebuildTiers(state)) }
 
 func onTopTogglePause(state tuiState) (tuiState, []tuiCmd) {
 	if !state.Top.Paused {
@@ -561,13 +589,13 @@ func onTopTogglePause(state tuiState) (tuiState, []tuiCmd) {
 		if state.Top.PausedSnapshot != nil {
 			state = rebuildTopFromSnapshot(state, *state.Top.PausedSnapshot)
 		}
-		return rebuildTiers(state), nil
+		return rebuildShown(state), nil
 	}
 	state.Top.Paused = false
 	state.Top.PausedSnapshot = nil
 	state.Top.manualRefresh = false
 	if state.Top.lastSnapshot != nil {
-		state = rebuildTiers(rebuildTopFromSnapshot(state, *state.Top.lastSnapshot))
+		state = rebuildShown(rebuildTopFromSnapshot(state, *state.Top.lastSnapshot))
 	}
 	if state.Panels[viewTop].InFlight || state.PendingRefresh[viewTop] {
 		return state, nil
@@ -582,8 +610,11 @@ func onTUIActivate(state tuiState, view tuiView) (tuiState, []tuiCmd) {
 		return state, nil
 	}
 	var commands []tuiCmd
+	state = rebuildShown(state)
+	if view == viewStats {
+		return requestTrends(rebuildStats(state))
+	}
 	if view == viewTiers {
-		state = rebuildTiers(state)
 		if !state.Panels[viewTiers].InFlight && !state.PendingRefresh[viewTiers] {
 			state, commands = requestPanelRefresh(state, viewTiers)
 		}
@@ -691,6 +722,9 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 	if result.View == viewTiers {
 		return onTiersHistory(state, panel, result, dirty)
 	}
+	if window, ok := strings.CutPrefix(string(result.View), trendsViewPrefix); ok {
+		return onTrends(state, panel, window, result)
+	}
 	if result.View == viewTop && state.Top.Paused && !state.Top.manualRefresh {
 		if panel.Status == panelLoading && (state.Top.PausedSnapshot != nil || panel.Model.Bar != nil) {
 			panel.Status = panelReady
@@ -738,18 +772,22 @@ func onTUIFetchResult(state tuiState, result fetchResult) (tuiState, []tuiCmd) {
 	state.Panels[result.View] = panel
 	if result.View == viewTop && panel.Status == panelReady {
 		state = followTopSelection(state)
-		if state.Active == viewTiers {
-			state = rebuildTiers(state)
-		}
+		state = rebuildShown(state)
 	}
 	if dirty {
 		return requestPanelRefresh(state, result.View)
 	}
+	var commands []tuiCmd
 	if result.View == viewTop && isTopView(state.Active) && !state.PendingRefresh[viewTop] && !state.Top.Paused {
 		state.PendingRefresh[viewTop] = true
-		return state, []tuiCmd{{Kind: cmdScheduleRefresh, View: viewTop, Backoff: topRefreshInterval}}
+		commands = append(commands, tuiCmd{Kind: cmdScheduleRefresh, View: viewTop, Backoff: topRefreshInterval})
 	}
-	return state, nil
+	if result.View == viewTop && historyWanted(state) && !state.Panels[viewTiers].InFlight && !state.PendingRefresh[viewTiers] {
+		var history []tuiCmd
+		state, history = requestPanelRefresh(state, viewTiers)
+		commands = append(commands, history...)
+	}
+	return state, commands
 }
 
 func onTopHighlight(state tuiState, tableRow int) tuiState {
@@ -838,11 +876,11 @@ func onTUIRefreshDue(state tuiState, view tuiView) (tuiState, []tuiCmd) {
 	if view == viewTop && state.Top.Paused {
 		return state, nil
 	}
-	if view == viewTiers && (state.Active != viewTiers || state.Top.Paused) {
-		if state.Active == viewTiers {
-			return scheduleTiersHistory(state)
-		}
-		return state, nil
+	if view == viewTiers && (state.Top.Paused || !historyWanted(state)) {
+		return scheduleTiersHistory(state)
+	}
+	if strings.HasPrefix(string(view), trendsViewPrefix) {
+		return onTrendsDue(state, view)
 	}
 	return requestPanelRefresh(state, view)
 }

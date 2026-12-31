@@ -578,16 +578,16 @@ func (row listRow) texts(path string) ([]string, error) {
 }
 
 // marksUnevaluated reports whether an object says that its member name was not
-// evaluated. `unevaluated_fields` names the member, by a short name: `rss` for
-// rss_bytes (only runner.ConfineRecord has that marker, and
-// TestListingUnevaluatedMarkers checks that each name marks one field).
+// evaluated. `unevaluated_fields`, which only runner.ConfineRecord has, marks the
+// fields that runner.ConfineMarkerFields gives for its names.
 // `unevaluated: true`, or a value/status pair with the status unevaluated, is
 // about the whole object: only its text (names, the reason) and the marker still
 // hold. A number, a boolean, an absent value or anything nested does not: it can
 // be a placeholder, and nothing in the reply tells the two apart.
 func marksUnevaluated(object map[string]any, name string, member any) bool {
-	if marked, _ := object["unevaluated_fields"].([]any); slices.ContainsFunc(marked, func(short any) bool {
-		return name == short || strings.HasPrefix(name, fmt.Sprint(short)+"_")
+	if marked, _ := object["unevaluated_fields"].([]any); slices.ContainsFunc(marked, func(marker any) bool {
+		text, _ := marker.(string)
+		return slices.Contains(runner.ConfineMarkerFields[text], name)
 	}) {
 		return true
 	}

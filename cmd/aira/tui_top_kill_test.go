@@ -417,7 +417,7 @@ func TestTopKillLegendFitsOrdinaryWidths(t *testing.T) {
 		columns int
 		want    []string
 	}{
-		{80, []string{"KK kill", "f to front", "e lower reserve", "2:Tiers", "q quit"}},
+		{80, []string{"KK kill", "f front", "e lower reserve", "2:Tiers", "q quit"}},
 		{60, []string{"KK kill"}},
 	} {
 		runtime, screen, _ := startTopDialogRuntime(t, &topDialogDispatcher{}, width.columns, 24)
@@ -441,7 +441,7 @@ func TestTopKillLegendFitsOrdinaryWidths(t *testing.T) {
 func TestTopLegendShowsTierWhenWide(t *testing.T) {
 	runtime, screen, _ := startTopDialogRuntime(t, &topDialogDispatcher{}, 100, 24)
 	text := simulationTextOnUI(t, runtime, screen)
-	for _, want := range []string{"KK kill", "f to front", "e lower reserve", "t tier", "c cmd/dir", "r refresh", "q quit"} {
+	for _, want := range []string{"KK kill", "f front", "e lower reserve", "t tier", "c cmd/dir", "q quit"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("at 100 columns the legend does not show %q:\n%s", want, text)
 		}

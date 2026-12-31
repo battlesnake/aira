@@ -54,12 +54,19 @@ func TestTUIMouseTable(t *testing.T) {
 			check: func(s tuiState) string { return want("selected", s.Panels[viewTop].SelectedID, jobB) }},
 		{name: "press off the rows keeps the selection", view: viewTop, steps: func(s tuiState) []step { return []step{{rowAt(s, jobB, 9), down}, {nothing, down}, {nothing, click}} },
 			check: func(s tuiState) string { return want("selected", s.Panels[viewTop].SelectedID, jobB) }},
-		{name: "header sorts", view: viewTop, steps: func(tuiState) []step { return []step{{mouseTarget{Sort: topSortAge}, click}} },
-			check: func(s tuiState) string { return want("sort", string(s.Top.SortMode), "age") }},
-		{name: "a hint is its key", view: viewTop, key: 's', steps: func(tuiState) []step {
-			return []step{{mouseTarget{Key: 's'}, down}, {mouseTarget{Key: 's'}, up}, {mouseTarget{Key: 's'}, click}}
+		{name: "header sorts", view: viewTop, steps: func(tuiState) []step { return []step{{mouseTarget{Header: 5}, click}} },
+			check: func(s tuiState) string {
+				return want("sort", topColumns[s.Top.Sort.Column].header+s.Top.Sort.marker(), "AGE ▼")
+			}},
+		{name: "a second click on it reverses", view: viewTop, steps: func(tuiState) []step {
+			return []step{{mouseTarget{Header: 5}, click}, {mouseTarget{Header: 5}, double}}
+		}, check: func(s tuiState) string {
+			return want("sort", topColumns[s.Top.Sort.Column].header+s.Top.Sort.marker(), "AGE ▲")
 		}},
-		{name: "a second quick click on a hint is the key again", view: viewTop, key: 's', steps: func(tuiState) []step { return []step{{mouseTarget{Key: 's'}, double}} }},
+		{name: "a hint is its key", view: viewTop, key: 'c', steps: func(tuiState) []step {
+			return []step{{mouseTarget{Key: 'c'}, down}, {mouseTarget{Key: 'c'}, up}, {mouseTarget{Key: 'c'}, click}}
+		}},
+		{name: "a second quick click on a hint is the key again", view: viewTop, key: 'c', steps: func(tuiState) []step { return []step{{mouseTarget{Key: 'c'}, double}} }},
 		{name: "double-click on one row is Enter", view: viewTiers, key: keyEnter, steps: func(s tuiState) []step {
 			return []step{{rowAt(s, ownerDeploy, 9), click}, {rowAt(s, ownerDeploy, 9), double}}
 		}},
@@ -230,11 +237,9 @@ func TestMouseOnTabsHintsHeadersAndDialogs(t *testing.T) {
 		resizeBoardScreen(t, runtime, screen, width, 40)
 		clickOn(t, runtime, screen, keys, "1:Jobs")
 		waitForSimulationText(t, runtime, screen, "RESERVATION")
-		for header, mode := range map[string]topSortMode{"AGE": topSortAge, "CPU CORES": topSortCPU, "SLOT": topSortSlot} {
-			clickOn(t, runtime, screen, keys, header)
-			if got := stateOf(t, runtime).Top.SortMode; got != mode {
-				t.Fatalf("width %d: a click on %s sorts by %q", width, header, got)
-			}
+		for _, header := range []string{"AGE ▼", "AGE ▲", "CPU CORES ▼", "SESSION ▲", "SLOT ▲"} {
+			clickOn(t, runtime, screen, keys, strings.TrimRight(header, " ▲▼"))
+			waitForSimulationText(t, runtime, screen, header)
 		}
 		showCwd := stateOf(t, runtime).Top.ShowCwd
 		clickOn(t, runtime, screen, keys, "c cmd/dir")
@@ -422,6 +427,42 @@ func TestMouseDragEndsWithoutAReport(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-442 — a press on a session held still past the silence ends with
+// the same notice as a drag that moved. Mutation: the notice only after a motion.
+func TestMousePressHeldStillEndsWithANotice(t *testing.T) {
+	dispatcher := newTiersDispatcher()
+	runtime, screen, keys := startTiers(t, dispatcher, 120, 24)
+	x, y := onScreen(t, runtime, screen, "speed-sweep")
+	keys.mouse(t, x+1, y, tcell.ButtonPrimary)
+	silenceDrag(t, runtime, 2*dragSilence)
+	keys.press(t, runeKey('r'))
+	waitForSimulationText(t, runtime, screen, "speed-sweep was not moved")
+	keys.mouse(t, x+1, y, tcell.ButtonNone)
+	if drag, sent := stateOf(t, runtime).Mouse.Drag, dispatcher.sentTiers(); drag != (tierDrag{}) || sent != "" {
+		t.Fatalf("drag %+v, sent %q", drag, sent)
+	}
+}
+
+// verifies: AIRA-442 — a table report of a band header row leaves the highlight
+// where it is. Mutation: the ID of any row taken.
+func TestTiersHighlightIgnoresABandHeader(t *testing.T) {
+	name := "one"
+	state := tiersTestState(tierList(nil, []runner.ConfineRecord{tierRecord("job", ownerDeploy, &name, nil, nil)}, nil), nil)
+	headers := 0
+	for index, row := range state.Panels[viewTiers].Model.Rows {
+		state = onTiersHighlight(state, index+1)
+		if row.ID == "" {
+			headers++
+		}
+		if got := state.Panels[viewTiers].SelectedID; got != ownerDeploy {
+			t.Fatalf("row %d (%q): highlight on %q", index+1, row.Cells[0], got)
+		}
+	}
+	if headers == 0 {
+		t.Fatal("no band header row was tried")
+	}
+}
+
 // verifies: AIRA-434 — when a refresh shifts the bands under a pointer that is
 // still, the release sets the tier the footer names. Mutation: the release looking
 // the band up again.
@@ -487,7 +528,7 @@ func TestMouseDoubleClickIsEnter(t *testing.T) {
 		keys.click(t, x, y)
 		return stateOf(t, runtime).Active == viewTop
 	}, "a double-click never opened the Jobs view")
-	if got := stateOf(t, runtime).Top.SessionOnly; got != ownerSpeed {
-		t.Fatalf("limited to %q", got)
+	if got := stateOf(t, runtime).Top.Only; !got.ByOwner || got.ByRepo || got.Owner != ownerSpeed {
+		t.Fatalf("limited to %+v", got)
 	}
 }

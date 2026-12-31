@@ -132,3 +132,23 @@ func renderConfineSessionsResponse(response core.Response, now time.Time, stdout
 	_ = table.Flush()
 	return response.Exit
 }
+
+// renderConfineTrendsResponse prints `aira confine --trends` (AIRA-442): the
+// lines of the Stats view.
+func renderConfineTrendsResponse(response core.Response, stdout, stderr io.Writer) int {
+	var result runner.ConfineTrendsResult
+	data, _ := responsePayload(response)
+	if err := json.Unmarshal(data, &result); err != nil {
+		return render(core.Response{Code: daemon.CodeProtocol, Error: daemon.CodeProtocol + ": invalid confine-trends response", Exit: codes.ExitForCode(daemon.CodeProtocol)}, false, stdout, stderr)
+	}
+	if result.Verdict == "unevaluated" {
+		_, _ = fmt.Fprintf(stdout, "confine trends: unevaluated: %s\n", result.Reason)
+		return response.Exit
+	}
+	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	for _, line := range trendsLines(result) {
+		_, _ = fmt.Fprintln(table, strings.TrimRight(strings.Join(line, "\t"), "\t"))
+	}
+	_ = table.Flush()
+	return response.Exit
+}
