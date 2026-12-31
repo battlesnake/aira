@@ -70,6 +70,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	if len(argv) > 0 && argv[0] == "__confine-setup" {
 		return runner.RunConfineSetup(argv[1:], stderr)
 	}
+	if exit, ran := runListing(argv, stdout, stderr, stdin, injected); ran {
+		return exit
+	}
 	// AIRA-211. `<verb> --help` / `<verb> -h` is answered from the help table
 	// before ANY verb parser or intercept below can refuse or swallow it. Only the
 	// token right after the verb is read (preParseHelpVerb), and a verb with no
@@ -192,7 +195,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 			response.Data = append(entries, entry.HelpRows()...)
 		}
 		if !renderJSON && response.OK {
-			return renderHelp(response, stdout, stderr)
+			exit := renderHelp(response, stdout, stderr)
+			_, _ = fmt.Fprintf(stdout, "\nlists\n  %s\n", core.ListingHelp)
+			return exit
 		}
 		return render(response, renderJSON, stdout, stderr)
 	}
@@ -351,7 +356,7 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 		waitSelector := options["wait"]
 		// AIRA (admission-counter rebuild) S18.
 		dumpPath := options["dump"]
-		management := options["list"] == "true" || options["kill"] != "" || options["front"] != "" || options["resize"] != "" || status || waitSelector != "" || options["budget"] == "true" || options["stats"] == "true" || dumpPath != ""
+		management := options["list"] == "true" || options["kill"] != "" || options["front"] != "" || options["resize"] != "" || status || waitSelector != "" || options["budget"] == "true" || options["stats"] == "true" || options["sessions"] == "true" || dumpPath != ""
 		if jsonOutput && !management {
 			response := core.Response{Code: "E_CONFINE_ARGUMENT_INVALID", Error: "E_CONFINE_ARGUMENT_INVALID: option --json is not valid for confine", Exit: codes.ExitForCode("E_CONFINE_ARGUMENT_INVALID")}
 			return renderConfineRefusal(args, response, true, stdout, stderr)
@@ -439,7 +444,7 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	if verb == "confine-status" {
 		return runConfineStatusCommand(context.Background(), options, renderJSON, stdout, stderr)
 	}
-	if verb == "confine-list" || verb == "confine-kill" || verb == "confine-front" || verb == "confine-resize" || verb == "confine-budget" || verb == "confine-stats" || verb == "confine-session-tier" {
+	if verb == "confine-list" || verb == "confine-kill" || verb == "confine-front" || verb == "confine-resize" || verb == "confine-budget" || verb == "confine-stats" || verb == "confine-session-tier" || verb == "confine-sessions" {
 		request, requestErr := buildRequest(verb, positional, options)
 		if requestErr != nil {
 			code := store.ErrorCode(requestErr)
@@ -929,6 +934,9 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 		if cliOptionIsBool(verb, name) {
 			options[name] = "true"
 			continue
+		}
+		if flag, _, _ := strings.Cut(arg, "="); isListingFlag(flag) {
+			return nil, nil, fmt.Errorf("E_SELECTOR_INVALID: option %s is not valid for %s: it prints no list of rows", flag, verb)
 		}
 		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
 			return nil, nil, fmt.Errorf("E_SELECTOR_INVALID: option --%s requires a value", name)
@@ -1568,7 +1576,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s does not take a value", name)
 			}
 			options[name] = "true"
-		case "list", "steal", "budget", "stats", "all", "diagnose":
+		case "list", "steal", "budget", "stats", "sessions", "all", "diagnose":
 			if hasInline {
 				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s does not take a value", name)
 			}
@@ -1611,7 +1619,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 			options[name] = value
 		default:
 			if confineLaunchOptionValueless(name) || confineLaunchOptionTakesValue(name) {
-				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --%s ... -- <cmd>; it is not valid for confine management (--list/--budget/--stats/--dump/--kill/--front/--resize/--status) on its own (run 'aira confine --help' for the full option list)", name, name)
+				return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --%s ... -- <cmd>; it is not valid for confine management (--list/--budget/--stats/--sessions/--dump/--kill/--front/--resize/--status) on its own (run 'aira confine --help' for the full option list)", name, name)
 			}
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: option --%s is not valid for confine management", name)
 		}
@@ -1630,9 +1638,10 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 	wait := options["wait"] != ""
 	budget := options["budget"] == "true"
 	stats := options["stats"] == "true"
+	sessions := options["sessions"] == "true"
 	dump := options["dump"] != ""
 	selected := 0
-	for _, chosen := range []bool{list, kill, front, resize, status, wait, budget, stats, dump} {
+	for _, chosen := range []bool{list, kill, front, resize, status, wait, budget, stats, sessions, dump} {
 		if chosen {
 			selected++
 		}
@@ -1647,10 +1656,10 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --ticket is a confine LAUNCH option and requires the -- <cmd> delimiter, e.g. aira confine --ticket AIRA-1 -- <cmd>; in confine management it is valid only with --stats")
 	}
 	if selected == 0 {
-		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine requires either a management flag (--list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector> --memory-reserve SZ, --status [<selector>], or --wait <selector>) or a launch target after the -- delimiter (e.g. aira confine --memory-reserve 4G -- make test); run 'aira confine --help' for the full option list")
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine requires either a management flag (--list, --budget, --stats, --sessions, --dump <file>, --kill <selector>, --front <selector>, --resize <selector> --memory-reserve SZ, --status [<selector>], or --wait <selector>) or a launch target after the -- delimiter (e.g. aira confine --memory-reserve 4G -- make test); run 'aira confine --help' for the full option list")
 	}
 	if selected != 1 {
-		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine management requires exactly one of --list, --budget, --stats, --dump <file>, --kill <selector>, --front <selector>, --resize <selector>, --status [<selector>], or --wait <selector>")
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: confine management requires exactly one of --list, --budget, --stats, --sessions, --dump <file>, --kill <selector>, --front <selector>, --resize <selector>, --status [<selector>], or --wait <selector>")
 	}
 	if options["diagnose"] == "true" && !wait {
 		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --diagnose is valid only with --wait")
@@ -1671,9 +1680,20 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is valid only with --budget", name)
 		}
 	}
-	for _, name := range []string{"repo", "all", "session", "command", "ticket", "since", "by"} {
+	for _, name := range []string{"repo", "all", "session", "command", "ticket", "by"} {
 		if _, present := options[name]; present && !stats {
 			return nil, nil, fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: --%s is valid only with --stats", name)
+		}
+	}
+	if _, present := options["since"]; present && !stats && !sessions {
+		return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --since is valid only with --stats or --sessions")
+	}
+	if sessions {
+		if options["slice"] != "" {
+			return nil, nil, errors.New("E_CONFINE_ARGUMENT_INVALID: --slice is not valid with --sessions: the run history is machine-wide")
+		}
+		if _, err := runner.ParseConfineSessionsSince(options["since"], time.Now().UTC()); err != nil {
+			return nil, nil, err
 		}
 	}
 	if stats {
@@ -1720,7 +1740,7 @@ func parseConfineManagementArgs(argv []string) ([]string, map[string]string, err
 // confine-reserve/confine-log/confine-input/confine-report are real, separate
 // features with their own callers (aitest, a detached job's own handle), not
 // part of the two modes AIRA-243 is about.
-var confineHelpVerbs = []string{"confine", "confine-list", "confine-budget", "confine-stats", "confine-dump", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-status"}
+var confineHelpVerbs = []string{"confine", "confine-list", "confine-budget", "confine-stats", "confine-sessions", "confine-dump", "confine-kill", "confine-front", "confine-resize", "confine-session-tier", "confine-status"}
 
 // runConfineHelpCommand answers `aira confine --help` when the request reaches
 // the parser (e.g. `confine --list --help`); the common spelling is answered by
@@ -2544,6 +2564,9 @@ func runConfineManagementCommand(ctx context.Context, options map[string]string,
 		applyDefaultConfineStatsRepo(statsArgs, options)
 		return dispatchConfineManagementRequest(ctx, core.Request{Verb: "confine-stats", Args: statsArgs}, jsonOutput, stdout, stderr, injected)
 	}
+	if options["sessions"] == "true" {
+		return dispatchConfineManagementRequest(ctx, core.Request{Verb: "confine-sessions", Args: map[string]any{"owner": owner, "since": options["since"]}}, jsonOutput, stdout, stderr, injected)
+	}
 	verb := "confine-list"
 	args := map[string]any{"slice": options["slice"], "owner": owner}
 	if options["budget"] == "true" {
@@ -2575,7 +2598,7 @@ func dispatchConfineManagementRequest(ctx context.Context, request core.Request,
 	}
 	// AIRA-381. confine-session-tier is machine-wide and its daemon handler
 	// refuses a slice key, so none is inserted for it.
-	if request.Verb != "confine-session-tier" && request.Verb != "confine-stats" {
+	if request.Verb != "confine-session-tier" && request.Verb != "confine-stats" && request.Verb != "confine-sessions" {
 		slice, _ := request.Args["slice"].(string)
 		request.Args["slice"] = runner.ResolveConfineSlice(slice)
 	}
@@ -2597,6 +2620,9 @@ func dispatchConfineManagementRequest(ctx context.Context, request core.Request,
 	}
 	if request.Verb == "confine-stats" && !jsonOutput && response.OK {
 		return renderConfineStatsResponse(response, stdout, stderr)
+	}
+	if request.Verb == "confine-sessions" && !jsonOutput && response.OK {
+		return renderConfineSessionsResponse(response, time.Now(), stdout, stderr)
 	}
 	return renderConfineManagement(response, jsonOutput, stdout, stderr)
 }
@@ -2821,11 +2847,16 @@ func buildRequestArgs(verb string, positional []string, options map[string]strin
 			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-stats accepts no selector")
 		}
 		buildConfineStatsArgs(args, options)
+	case "confine-sessions":
+		if len(positional) != 0 {
+			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-sessions accepts no selector")
+		}
+		args["since"], args["owner"] = options["since"], options["owner"]
 	case "confine-session-tier":
 		// AIRA-381. Two positionals, validated by the daemon's own validator so a
 		// bad value is refused before anything is sent.
 		if len(positional) != 2 {
-			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-session-tier requires <session-owner> <high|medium|low>")
+			return core.Request{}, errors.New("E_CONFINE_ARGUMENT_INVALID: confine-session-tier requires <session-owner> <" + strings.Join(runner.SessionTierNames(), "|") + ">")
 		}
 		if err := runner.ValidateConfineSessionTierArgs(positional[0], positional[1]); err != nil {
 			return core.Request{}, err
@@ -3948,7 +3979,7 @@ func renderSessionTiersLine(tiers *[]runner.ConfineSessionTier) string {
 		byTier[mark.Tier] = append(byTier[mark.Tier], mark.Owner)
 	}
 	var groups []string
-	for _, tier := range []string{runner.ConfineSessionTierHigh, runner.ConfineSessionTierLow} {
+	for _, tier := range runner.MarkedSessionTierNames() {
 		if owners := byTier[tier]; len(owners) > 0 {
 			sort.Strings(owners)
 			groups = append(groups, tier+" "+strings.Join(owners, ", "))

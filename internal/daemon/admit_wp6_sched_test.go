@@ -21,7 +21,7 @@ import (
 func TestWP6aLowTierPromotesUnderContinuousMediumLoad(t *testing.T) {
 	now := time.Unix(900_000, 0)
 	server := queueOrderServer(t, 64*qGiB, &now)
-	tiers := map[string]sessionTier{"lo": tierLow}
+	tiers := map[string]runner.SessionTier{"lo": runner.SessionTierLow}
 
 	lowJob := tierJob(1, "low1", "lo", 4*qGiB, false)
 	lowJob.enqueued = now

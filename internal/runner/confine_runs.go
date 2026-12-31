@@ -20,6 +20,8 @@ type ConfineRunReport struct {
 	ParentScopeID     string `json:"parent_scope_id,omitempty"`
 	Owner             string `json:"owner,omitempty"`
 	Repo              string `json:"repo,omitempty"`
+	RepoName          string `json:"repo_name,omitempty"`
+	SessionName       string `json:"session_name,omitempty"`
 	WorktreeID        string `json:"worktree_id,omitempty"`
 	TicketID          string `json:"ticket_id,omitempty"`
 	Phase             string `json:"phase,omitempty"`

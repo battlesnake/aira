@@ -230,9 +230,9 @@ func TestTopControllerPauseSortAndFilterLifecycle(t *testing.T) {
 	if state.Top.FilterInputOpen || state.Top.FilterText != "alpha" || len(state.Panels[viewTop].Model.Rows) != 1 {
 		t.Fatalf("onTopFilterSet failed: top=%+v rows=%d", state.Top, len(state.Panels[viewTop].Model.Rows))
 	}
-	state = onTopFilterClear(state)
+	state = onTopFilterSet(state, "")
 	if state.Top.FilterText != "" || len(state.Panels[viewTop].Model.Rows) != 2 {
-		t.Fatalf("onTopFilterClear failed: top=%+v rows=%d", state.Top, len(state.Panels[viewTop].Model.Rows))
+		t.Fatalf("clearing the filter failed: top=%+v rows=%d", state.Top, len(state.Panels[viewTop].Model.Rows))
 	}
 
 	// Explicit manual refresh 'r' while paused MUST fetch and update model while staying paused.

@@ -742,7 +742,7 @@ func TestTopRuntimeRendersAndQuits(t *testing.T) {
 		onUI(t, runtime, func() string { return simulationText(screen) }); !strings.Contains(drawnText, want) {
 		t.Fatalf("screen=\n%s\nwant the lane gauge %q", drawnText, want)
 	}
-	if cell := onUI(t, runtime, func() string { return runtime.tables[viewTop].GetCell(2, 5).Text }); !strings.Contains(cell, "1024M lane") {
+	if cell := onUI(t, runtime, func() string { return runtime.tables[viewTop].GetCell(2, 6).Text }); !strings.Contains(cell, "1024M lane") {
 		t.Fatalf("bravo RESERVATION cell=%q, want the small-lease marker", cell)
 	}
 	screen.InjectKey(tcell.KeyRune, 'q', tcell.ModNone)
@@ -800,7 +800,7 @@ func TestTopViewModelColumnsAreSlotNamePIDLiveReservationCommand(t *testing.T) {
 	record.AgeSeconds = &age
 	model, _ := topViewModel(topTick{}, topTestListing(topTestFrame(), record))
 
-	wantHeaders := []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", "COMMAND"}
+	wantHeaders := []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "EST", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", "COMMAND"}
 	if !reflect.DeepEqual(model.Headers, wantHeaders) {
 		t.Fatalf("headers=%v, want %v", model.Headers, wantHeaders)
 	}
@@ -816,7 +816,7 @@ func TestTopViewModelColumnsAreSlotNamePIDLiveReservationCommand(t *testing.T) {
 	// record carries no daemon-stamped VRAM reservation (AIRA-269: a real listing
 	// stamps it via ApplyConfineScopeVRAM), and SESSION is the worktree owner's
 	// 8-char prefix (never the full hex).
-	wantCells := []string{"0", "heavy-suite", "4242", "yes", "1d2h", "42160M", "9216M", "unevaluated", "unevaluated", "4f9ec70c", command}
+	wantCells := []string{"0", "heavy-suite", "4242", "yes", "1d2h", "?", "42160M", "9216M", "unevaluated", "unevaluated", "4f9ec70c", command}
 	if !reflect.DeepEqual(model.Rows[0].Cells, wantCells) {
 		t.Fatalf("cells=%v, want %v", model.Rows[0].Cells, wantCells)
 	}
@@ -1901,9 +1901,11 @@ func TestTopControllerCKeyTogglesTheLastColumn(t *testing.T) {
 	if !state.Top.ShowCwd {
 		t.Fatalf("'c' on the top view did not set the flag")
 	}
-	if len(commands) != 1 || commands[0].Kind != cmdFetch || commands[0].View != viewTop {
-		t.Fatalf("commands=%+v, want one top fetch so the model is rebuilt", commands)
+	// AIRA-434: the snapshot on screen is shown again at once, without a request.
+	if model := state.Panels[viewTop].Model; len(commands) != 0 || model.Headers[len(model.Headers)-1] != "DIRECTORY" {
+		t.Fatalf("commands=%+v headers=%v, want the model rebuilt at once", commands, model.Headers)
 	}
+	state, _ = requestPanelRefresh(state, viewTop)
 	state, _ = onTUIFetchResult(state, fetchResult{View: viewTop, Generation: state.Panels[viewTop].InFlightGeneration, Top: &listing})
 	model := state.Panels[viewTop].Model
 	if model.Headers[len(model.Headers)-1] != "DIRECTORY" || model.Rows[0].Cells[len(model.Rows[0].Cells)-1] != cwd {

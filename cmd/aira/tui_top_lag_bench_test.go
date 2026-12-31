@@ -20,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -196,4 +197,92 @@ func BenchmarkTopKeypress(b *testing.B) {
 		_ = simulationText(screen)
 	}
 	topBenchReportCPU(b, start)
+}
+
+// newTiersBenchRuntime is the Tiers view over 60 running and 170 queued jobs of
+// 80 sessions, with 256 sessions in the run history (AIRA-434).
+func newTiersBenchRuntime(b *testing.B) (*tuiRuntime, tcell.SimulationScreen, func()) {
+	runtime, screen, cancel := newTopBenchRuntime(b)
+	b.Cleanup(cancel)
+	owner := func(i int) string { return fmt.Sprintf("cc-%08x-0000-4000-8000-000000000000", i) }
+	list := tierList(map[string]string{owner(1): "high", owner(200): "low"}, nil, nil)
+	command := strings.Repeat("/home/user/tmp/wt/pkg ", 20)
+	for i := range 230 {
+		name, repo := fmt.Sprintf("window-%d", i%80), fmt.Sprintf("%016x", i%12)
+		record := tierRecord(fmt.Sprintf("job-%d", i), owner(i%80), &name, &repo, &name)
+		record.Command = &command
+		if i < 60 {
+			list.Scopes = append(list.Scopes, record)
+		} else {
+			list.Queued = append(list.Queued, record)
+			list.QueuedByOwner = append(list.QueuedByOwner, runner.ConfineOwnerQueue{Owner: record.Owner, Repo: repo, Queued: 1})
+		}
+	}
+	history := &runner.ConfineSessionsResult{Verdict: "pass"}
+	for i := range 256 {
+		history.Sessions = append(history.Sessions, runner.ConfineSession{Owner: owner(i), SessionName: "window", LastEndedMS: time.Now().UnixMilli() - int64(i)*1000,
+			Repos: []runner.ConfineSessionRepo{{Repo: fmt.Sprintf("%016x", i%12), RepoName: "repository"}}})
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		b.Fatal(err)
+	}
+	runtime.state.Tiers.History = history
+	return runtime, screen, func() {
+		var result runner.ConfineListResult
+		if err := json.Unmarshal(raw, &result); err != nil {
+			b.Fatal(err)
+		}
+		panel := runtime.state.Panels[viewTop]
+		panel.Generation++
+		panel.InFlight, panel.InFlightGeneration = true, panel.Generation
+		runtime.state.Panels[viewTop] = panel
+		runtime.state, _ = onTUIFetchResult(runtime.state, fetchResult{View: viewTop, Generation: panel.Generation, Top: &result})
+		runtime.render()
+		topBenchDraw(runtime, screen)
+		_ = simulationText(screen)
+	}
+}
+
+// BenchmarkTiersTick is one refresh tick in each view over the same large list,
+// the reducer included.
+func BenchmarkTiersTick(b *testing.B) {
+	for _, view := range topOnlyViews {
+		b.Run(string(view), func(b *testing.B) {
+			runtime, _, tick := newTiersBenchRuntime(b)
+			runtime.state.Active = view
+			tick()
+			b.ReportAllocs()
+			b.ResetTimer()
+			start := topBenchCPU()
+			for range b.N {
+				tick()
+			}
+			topBenchReportCPU(b, start)
+		})
+	}
+}
+
+// BenchmarkTiersKeypress is one arrow key in each view over the same list.
+func BenchmarkTiersKeypress(b *testing.B) {
+	for _, view := range topOnlyViews {
+		b.Run(string(view), func(b *testing.B) {
+			runtime, screen, tick := newTiersBenchRuntime(b)
+			runtime.state.Active = view
+			tick()
+			handler := runtime.tables[view].InputHandler()
+			b.ReportAllocs()
+			b.ResetTimer()
+			start := topBenchCPU()
+			for i := range b.N {
+				event := tcell.NewEventKey([]tcell.Key{tcell.KeyDown, tcell.KeyUp}[i%2], 0, tcell.ModNone)
+				if runtime.captureInput(event) != nil {
+					handler(event, func(tview.Primitive) {})
+				}
+				topBenchDraw(runtime, screen)
+				_ = simulationText(screen)
+			}
+			topBenchReportCPU(b, start)
+		})
+	}
 }

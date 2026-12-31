@@ -211,6 +211,11 @@ func TestVerbUseEndToEnd(t *testing.T) {
 	}
 
 	stdout.Reset()
+	if exit := RunWithDispatcher([]string{"daemon", "verb-use", "--tsv", "verb,count"}, &stdout, &stderr, nil); exit != 0 || stdout.String() != "verb\tcount\nlist\t2\n" {
+		t.Fatalf("verb-use --tsv: exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
 	renderVerbUse(report, &stdout)
 	for _, want := range []string{"counting since " + report.CountingSince, "DAY", row.Day + "  list  cli   unknown  2"} {
 		if !strings.Contains(stdout.String(), want) {

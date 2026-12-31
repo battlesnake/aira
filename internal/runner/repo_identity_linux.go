@@ -60,15 +60,29 @@ const repoIdentityNotARepository = "fatal: not a git repository (or any "
 // AIRA-321 must reuse this function so the stored repo and its estimator subject
 // agree.
 func RepoIdentity(cwd string) (string, bool) {
+	id, _, ok := RepoIdentityAndName(cwd)
+	return id, ok
+}
+
+// RepoIdentityAndName is RepoIdentity with the repository's display name, both
+// from the one git answer, so they cannot disagree (AIRA-434). The name is the
+// main checkout's directory name, for a linked worktree too; a bare repository or
+// a submodule has no checkout beside its git directory and gives that directory's
+// own name. It is "" outside a repository.
+func RepoIdentityAndName(cwd string) (id, name string, ok bool) {
 	common, notRepository, ok := gitCommonDirOf(cwd)
 	if notRepository {
-		return RepoIdentityNone, true
+		return RepoIdentityNone, "", true
 	}
 	if !ok {
-		return "", false
+		return "", "", false
+	}
+	name = filepath.Base(common)
+	if name == ".git" {
+		name = filepath.Base(filepath.Dir(common))
 	}
 	sum := sha256.Sum256([]byte(common))
-	return hex.EncodeToString(sum[:])[:16], true
+	return hex.EncodeToString(sum[:])[:16], name, true
 }
 
 // RepoAndWorktreeIdentity resolves both the 16-hex repository identity (from

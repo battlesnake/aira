@@ -171,7 +171,7 @@ func (d *daemonDispatcher) Dispatch(ctx context.Context, scope daemon.WorktreeSc
 	// invocation in every directory. Both shipped spellings (`confine --budget`
 	// and `confine-budget`) converge here, so the verb was wholly unreachable and
 	// the daemon's own handler at internal/daemon/server.go:785 was dead code.
-	if canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-budget" || canonical == "confine-stats" || canonical == "confine-dump" || canonical == "confine-session-tier" {
+	if canonical == "confine-list" || canonical == "confine-kill" || canonical == "confine-front" || canonical == "confine-resize" || canonical == "confine-budget" || canonical == "confine-stats" || canonical == "confine-dump" || canonical == "confine-session-tier" || canonical == "confine-sessions" {
 		if canonical == "confine-budget" || canonical == "confine-dump" {
 			return d.dispatchConfineHistory(ctx, request)
 		}
@@ -248,7 +248,7 @@ func (d *daemonDispatcher) dispatchConfineManagementOnce(ctx context.Context, re
 	frame := daemon.RequestFrame{Proto: daemon.ProtocolVersion, Scope: daemon.WorktreeScope{}, Request: request}
 	response, err := d.doExchange(ctx, frame)
 	if err == nil {
-		if request.Verb == "confine-front" || request.Verb == "confine-resize" || request.Verb == "confine-session-tier" || request.Verb == "confine-stats" {
+		if request.Verb == "confine-front" || request.Verb == "confine-resize" || request.Verb == "confine-session-tier" || request.Verb == "confine-sessions" || request.Verb == "confine-stats" {
 			return withOldDaemonManagementHint(request.Verb, response.CoreResponse())
 		}
 		return response.CoreResponse()
@@ -260,6 +260,13 @@ func (d *daemonDispatcher) dispatchConfineManagementOnce(ctx context.Context, re
 		return core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, Data: runner.ConfineStatsResult{
 			Verdict: "unevaluated",
 			Reason:  "the daemon is unreachable, and it is the only holder of the confine_runs ledger",
+		}}
+	}
+	if request.Verb == "confine-sessions" {
+		return core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, Data: runner.ConfineSessionsResult{
+			Verdict:  "unevaluated",
+			Reason:   "the daemon is unreachable, and it is the only reader of the run history",
+			Sessions: []runner.ConfineSession{},
 		}}
 	}
 	// AIRA-201. confine-budget has no daemon-down fallback and must not acquire
@@ -810,6 +817,8 @@ func withOldDaemonManagementHint(verb string, response core.Response) core.Respo
 		command = "aira confine --resize"
 	case "confine-session-tier":
 		command = "aira confine-session-tier"
+	case "confine-sessions":
+		command = "aira confine --sessions"
 	case daemon.VerbUseRead:
 		command = "aira daemon verb-use"
 	}

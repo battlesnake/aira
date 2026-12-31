@@ -192,7 +192,15 @@ func (f *dialogFrame) PasteHandler() func(string, func(tview.Primitive)) {
 	return f.content.PasteHandler()
 }
 func (f *dialogFrame) MouseHandler() func(tview.MouseAction, *tcell.EventMouse, func(tview.Primitive)) (bool, tview.Primitive) {
-	return f.content.MouseHandler()
+	handler := f.content.MouseHandler()
+	return func(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
+		return handler(action, event, func(target tview.Primitive) {
+			// A click on the text leaves the keyboard with the buttons.
+			if _, text := target.(*tview.TextView); !text {
+				setFocus(target)
+			}
+		})
+	}
 }
 func (f *dialogFrame) InputHandler() func(*tcell.EventKey, func(tview.Primitive)) {
 	return f.WrapInputHandler(func(event *tcell.EventKey, setFocus func(tview.Primitive)) {

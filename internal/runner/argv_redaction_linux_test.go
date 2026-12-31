@@ -47,7 +47,7 @@ func TestPersistedCommandLinesAreRedacted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := tc.deps()
-			deps.repoIdentity = func() (string, bool) { return "none", true }
+			deps.repoIdentity = func() (string, string, bool) { return "none", "", true }
 			var signature string
 			admit := deps.admit
 			deps.admit = func(ctx context.Context, path string, request ConfineRequest, reserve int64) (admissionResult, error) {
