@@ -2,12 +2,12 @@ import io,contextlib
 from lib import *
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'09_replay.py')).read().split('hrw=collections')[0]; exec(src)
 d=[abs(r.st-r.enq-r.wait) for r in A if r.wait>=1000]; print('|start-enqueue-wait| ms',pct(d))
-P="proven (P80 wall<=60s, today's lane test)"
 # who holds the wait hours
 I=[r for r in A if r.en>T0]; tot=sum(r.wait for r in I); X=collections.Counter(); N_=collections.Counter()
 for r in I:
-    k=('proven' if info[id(r)]['p80'] else 'no history' if info[id(r)]['prov'] else 'history long','ran<=60s' if r.wall<=60000 else 'ran>60s'); X[k]+=r.wait; N_[k]+=1
+    k=('own runs short' if info[id(r)]['p80'] else 'command key short, no own runs' if info[id(r)]['fam80'] else 'no history' if info[id(r)]['fam'] else 'history long','ran<=60s' if r.wall<=60000 else 'ran>60s'); X[k]+=r.wait; N_[k]+=1
 for k in X: print(k,'jobs',N_[k],'wait_h',round(X[k]/3.6e6),f'{X[k]/tot:.0%}')
+E_=[r for r in I if info[id(r)]['p80']]; print('own runs short: command line longer than the 240 characters kept, so runs of others may count as its own',round(sum(r.trunc for r in E_)/len(E_),3))
 def elig_wait(done,e): 
     s=[r for r in A if T0<=r.enq<T1 and e(r) and r.wait>=1000 and 'ram' not in r.reason and 'exclusive' not in r.reason]
     return pct([r.wait/1e3 for r in s],(50,80,90,95,99)),pct([done.get(id(r),r.wait)/1e3 for r in s],(50,80,90,95,99))

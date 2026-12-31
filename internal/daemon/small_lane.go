@@ -107,8 +107,9 @@ func (q *sliceQueue) cpuOrdinary() int64 {
 // beyond the ceiling: P bounds the pool, and T − C counts an excess the pool does not own
 // (leases that outlived a daemon restart, which come back unmarked, or that resumed from
 // idle). A lease that comes back after the grant is accepted on top of it, as any
-// re-declare is. Only a measured-short job qualifies: a declared
-// --timeout does not. queue.mu must be held.
+// re-declare is. Only a job whose own command line is measured
+// short qualifies: neither a declared --timeout nor the command-key family, which --label
+// can choose, does. queue.mu must be held.
 func (s *Server) laneCPUOverbookFitsLocked(queue *sliceQueue, waiter *admitWaiter, cpuCeiling int64) bool {
 	return waiter.shortMeasured &&
 		waiter.cpu <= s.laneCPUOverbookLimit()-max(queue.cpuOverbooked, queue.cpuOutstanding-cpuCeiling)
@@ -118,7 +119,7 @@ func laneKindOf(signature string) bool {
 	return signature != ""
 }
 
-// measuredShort is whether the command's recent runs were short: P80 wall at most 60 s.
+// measuredShort is whether the recent runs in stats were short: P80 wall at most 60 s.
 func measuredShort(stats runner.PeakRSSStats) bool {
 	return stats.WallSampleCount >= 1 && stats.P80WallMS <= fastDurationBoundMS
 }

@@ -353,8 +353,8 @@ type admitWaiter struct {
 	// so no lane decision ever reads it there.
 	laneKind  bool
 	fastClass admitFastClass
-	// AIRA-438. shortMeasured is set once at enqueue: its command's run history
-	// says it is short (measuredShort). cpuOverbooked is set by the lane pass just
+	// AIRA-438. shortMeasured is set once at enqueue: the command line's own run
+	// history says it is short (measuredShort). cpuOverbooked is set by the lane pass just
 	// before the grant and never cleared: this lease's cpu is not charged to the
 	// CPU slot ceiling. It is not in the re-declare frame, so a lease that survives
 	// a daemon restart comes back as an ordinary one.
@@ -2912,7 +2912,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	waiter.run.Estimate, waiter.run.Unknown = estimateRunFor(request)
 	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, fastStats)
-	waiter.shortMeasured = measuredShort(fastStats)
+	waiter.shortMeasured = measuredShort(request.stats) // never the family: --label can choose it
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 	queue.waiters = append(queue.waiters, waiter)
 	queue.signal()

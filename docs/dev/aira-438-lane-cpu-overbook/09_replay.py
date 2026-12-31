@@ -6,11 +6,13 @@ rs=runs(); rc=[r for r in rs if r.cpu is not None]; HE,HK=Hist(rc,'ex'),Hist(rc,
 A=[r for r in rc if r.en>T0-86400000 and r.book<=G and r.ncpu==1]           # small one-slot jobs
 info={}
 for r in A:
-    b=[x for x in (HE.before(r.ex,r.enq) or HK.before(r.key,r.enq)) if not x.oom]
+    own=HE.before(r.ex,r.enq); b=[x for x in own if not x.oom]                 # the rule reads a command's own runs only
+    fam=[x.wall/1e3 for x in (own or HK.before(r.key,r.enq)) if not x.oom]     # the lane's class: own, else command key
     w=[x.wall/1e3 for x in b]; cp=[x.cpu for x in b]
-    info[id(r)]=dict(prov=not b,p80=bool(b) and p80(w)<=60, a30=len(b)>=3 and max(w)<=30, a60=len(b)>=3 and max(w)<=60, c10=len(b)>=3 and max(cp)<=10, c30=len(b)>=3 and max(cp)<=30,
+    info[id(r)]=dict(prov=not b,p80=bool(b) and p80(w)<=60,fam=not fam,fam80=bool(fam) and p80(fam)<=60, a30=len(b)>=3 and max(w)<=30, a60=len(b)>=3 and max(w)<=60, c10=len(b)>=3 and max(cp)<=10, c30=len(b)>=3 and max(cp)<=30,
       cores=p80([x.cpu/max(.001,x.wall/1e3) for x in b]) if b else None)
-EL={'proven (P80 wall<=60s, today\'s lane test)':lambda r:info[id(r)]['p80'],'proven or no history':lambda r:info[id(r)]['p80'] or info[id(r)]['prov'],
+P='own runs P80 wall<=60s (the rule)'
+EL={P:lambda r:info[id(r)]['p80'],'own runs, else command key (review round 3)':lambda r:info[id(r)]['fam80'],'the rule or no runs of its own':lambda r:info[id(r)]['p80'] or info[id(r)]['prov'],
  '>=3 runs all wall<=30s':lambda r:info[id(r)]['a30'],'>=3 runs all wall<=60s':lambda r:info[id(r)]['a60'],'>=3 runs all cpu<=10s':lambda r:info[id(r)]['c10'],'>=3 runs all cpu<=30s':lambda r:info[id(r)]['c30'],
  'any small job':lambda r:True,'ORACLE wall<=60s':lambda r:r.wall<=60000}
 def sim(elig,N=None,X=None,age=None):
@@ -51,10 +53,10 @@ top=[h for h,_ in hrw.most_common(6)]; W=[('7 days',T0,T1)]+[(time.strftime('%m-
 sims={}
 for en,e in EL.items():
     for lab,kw in (('N=2',dict(N=2)),('N=4',dict(N=4)),('N=8',dict(N=8)),('X=1 core',dict(X=1.0)),('X=2 cores',dict(X=2.0)),('X=4 cores',dict(X=4.0)),('N=4 leaves count at 60s',dict(N=4,age=60))):
-        if lab.startswith('X') and en!="proven (P80 wall<=60s, today's lane test)" or 'leaves' in lab and en not in ("proven (P80 wall<=60s, today's lane test)",'any small job'): continue
+        if lab.startswith('X') and en!=P or 'leaves' in lab and en not in (P,'any small job'): continue
         sims[en+' '+lab]=sim(e,**kw)
 for nm,lo,hi in W:
     s=[r for r in A if lo<=r.enq<hi]; base=sum(r.wait/1e3 for r in s); w=sorted(r.wait/1e3 for r in s)
     print(f"\n== {nm}: small one-slot jobs {len(s)}, recorded wait mean={base/len(s):.0f} p50={w[len(w)//2]:.0f} p80={w[int(.8*len(w))]:.0f} p90={w[int(.9*len(w))]:.0f} total_h={base/3600:.0f}")
     for k,(d,o) in sims.items():
-        if nm=='7 days' or k.startswith('proven (') or k.startswith('any'): report(k,d,o,lo,hi,base)
+        if nm=='7 days' or k.startswith(P) or k.startswith('any'): report(k,d,o,lo,hi,base)

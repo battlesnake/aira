@@ -57,9 +57,9 @@ print('pool time held by:', {k: round(v/max(1, held), 3) for k, v in sorted(pare
 since = grants[0][0]; live = [r for r in rs if r.enq >= since]
 cpu = lambda L: sum(r.cpu for r in L if r.cpu is not None)
 print('CPU-seconds of overbooked runs / all runs:', round(cpu([i[3] for i in I])/max(1, cpu([r for r in rs if r.en >= since])), 4))
-HE, HK = Hist(rs, 'ex'), Hist(rs, 'key')
+HE = Hist(rs, 'ex')
 def short(r):
-    b = [x for x in (HE.before(r.ex, r.enq) or HK.before(r.key, r.enq)) if not x.oom]; return bool(b) and p80([x.wall for x in b]) <= 60000
+    b = [x for x in HE.before(r.ex, r.enq) if not x.oom]; return bool(b) and p80([x.wall for x in b]) <= 60000
 print('eligible jobs that waited 1 s or more, wait s:', pct([r.wait/1e3 for r in live if r.book <= G and r.wait >= 1000 and short(r)]))
 D = collections.defaultdict(list)
 for r in live:

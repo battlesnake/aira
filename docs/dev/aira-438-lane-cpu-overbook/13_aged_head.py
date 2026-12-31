@@ -3,7 +3,6 @@
 import os
 from lib import *
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'09_replay.py')).read().split('hrw=collections')[0]; exec(src)
-P="proven (P80 wall<=60s, today's lane test)"
 E=EL[P]
 el=[r for r in A if r.en>T0 and E(r)]
 co=[r.cpu/(r.wall/1e3) for r in el if r.wall>=1000]

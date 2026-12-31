@@ -48,6 +48,7 @@ base.MUTATIONS = [
     ("gate-counts-jobs", [(LANE, "		waiter.cpu <= " + ROOM, "		1 <= " + ROOM)], d(POOL, WALK)),
     ("eligible-without-history", [(LANE, MEASURED, "	return (waiter.shortMeasured || waiter.fastClass == fastProvisional) &&\n")], d(ELIGIBLE)),
     ("eligible-by-a-declared-timeout", [(LANE, MEASURED, "	return waiter.fastClass == fastProven &&\n")], d(ELIGIBLE)),
+    ("eligible-by-the-command-key", [(ADMIT, "measuredShort(request.stats)", "measuredShort(fastStats)")], d(ELIGIBLE, "TestLaneOverbookReadsItsOwnRunsOnly")),
     ("overbook-without-ram", [(LANE, TRY, TRY.replace("fit.ramFits && ", ""))], d(GATES)),
     ("mark-after-the-grant", [(LANE, MARK + GRANT, GRANT + MARK)], d(POOL)),
     ("mark-every-lane-grant", [(LANE, MARK, "		waiter.cpuOverbooked = true\n")], d("TestLaneOverbookUsesAnOrdinarySlotFirst")),

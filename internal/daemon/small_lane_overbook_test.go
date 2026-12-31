@@ -374,7 +374,7 @@ func TestLaneOverbookEligibilityIsMeasured(t *testing.T) {
 		{name: "P80 60 s and --timeout 30s", stats: short, timeoutMS: 30_000, want: true},
 		{name: "P80 just over 60 s", stats: long},
 		{name: "P80 just over 60 s, --timeout 30s", stats: long, timeoutMS: 30_000},
-		{name: "command key short, no runs of its own", family: short, want: true},
+		{name: "command key short, no runs of its own", family: short},
 		{name: "command key short, its own runs long", stats: long, family: short},
 		{name: "history unreadable", readErr: errors.New("unreadable")},
 	} {
@@ -397,6 +397,60 @@ func TestLaneOverbookEligibilityIsMeasured(t *testing.T) {
 			requireLaneGranted(t, job, test.want)
 			if job.cpuOverbooked != test.want {
 				t.Fatalf("cpuOverbooked=%v, want %v", job.cpuOverbooked, test.want)
+			}
+		})
+	}
+}
+
+// verifies: AIRA-438 I4 — through the real history store, a command line is judged by its
+// own runs only. The family its command key names never counts, whether --label chose the
+// key (a label of its own, or another command's key) or the command line did. The same
+// command line with its own short runs is overbooked. Mutation: judge by the family.
+func TestLaneOverbookReadsItsOwnRunsOnly(t *testing.T) {
+	seeded, fresh := []string{"git", "status"}, []string{"./never-seen", "--all"}
+	for _, test := range []struct {
+		name, seedLabel, label string
+		argv                   []string
+	}{
+		{"a label seeded by another command", "quick", "quick", fresh},
+		{"a label that names another command's key", "", "git status", fresh},
+		{"no label, another command line of the same family", "", "", []string{"git", "status", "--ignored"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Unix(438360, 0)
+			history, _ := estimateServer(t, &now)
+			signatureOf := func(argv []string) string {
+				signature, err := runner.ResourceSignature(nil, nil, argv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return signature
+			}
+			key := runner.NormalizedResourceCommandKey(test.argv, test.label, false)
+			seedRuns(t, history, signatureOf(seeded), runner.NormalizedResourceCommandKey(seeded, test.seedLabel, false), 1000, 1000, 1000)
+			admit := func() *admitWaiter {
+				server := overbookServer(t, &now)
+				server.db = history.db
+				server.admitManualEvaluation = true
+				registerAdmitQueue(server, queueOf(server, slotLeases(32)...))
+				request := asHolder(estimateRequest("fresh", 4243, signatureOf(test.argv), key))
+				server.populateAdmitPeakStats(&request)
+				if !request.statsAttempted || request.statsErr != nil || request.familyStats.WallSampleCount != 3 {
+					t.Fatalf("the family's 3 runs were not read: %+v (%v)", request.familyStats, request.statsErr)
+				}
+				queue, job, _, err := server.enqueueResolvedConfineAdmit("/slice", 256*mib, "pinned:client", laneE, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				server.evaluateAdmitQueue(queue)
+				return job
+			}
+			if job := admit(); job.cpuOverbooked || job.state != admitQueued {
+				t.Fatalf("a command line with no runs of its own: overbooked=%v state=%v, want it queued", job.cpuOverbooked, job.state)
+			}
+			seedRuns(t, history, signatureOf(test.argv), "own", 1000)
+			if job := admit(); !job.cpuOverbooked || job.state != admitGranted {
+				t.Fatalf("a command line with a short run of its own: overbooked=%v state=%v, want it granted on an extra slot", job.cpuOverbooked, job.state)
 			}
 		})
 	}

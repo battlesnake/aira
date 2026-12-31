@@ -1,6 +1,6 @@
 # Small-job lane: proven-short jobs may overbook CPU slots
 
-Status: BUILT, 2026-12-31; build review rounds 1 and 2 folded in. Ticket: AIRA-438. Read against `origin/master` at `a36787e5`. The
+Status: BUILT, 2026-12-31; build review rounds 1 to 3 folded in (round 3: a command is judged by its own runs only, section 4.1). Ticket: AIRA-438. Read against `origin/master` at `a36787e5`. The
 plan review's points are folded in: E9, E12 and E15, sections 4.2 to 4.4, 6, 7, 9 and 10. Owner decision (2026-12-31, verbatim): "Ok, small jobs should be able to overbook CPU too."
 
 ## 1. Problem
@@ -17,8 +17,10 @@ Window: 7 days to 2026-12-31 01:15 local, 62,196 finished runs, 52,860 of them s
 is read from the confine history database and the daemon journal. "Replay" applies a rule afterwards to the recorded
 queue: every recorded normal grant keeps its time, overbooked jobs start early in a separate pool, nobody is slowed.
 Scripts and their outputs are in `docs/dev/aira-438-lane-cpu-overbook/` (read-only, aggregates only; `lib.py` has the
-run order). A re-run of all of them 20 minutes after the first reproduced every figure cited here; rows for
-rejected alternatives moved by at most one job.
+run order). The replays and E5, E6 and E16 were re-run on 2026-12-31 over the same frozen window with the rule of review
+round 3 (a command's own runs only). The unchanged scripts, run just before, gave the earlier figures to within 1% of the jobs.
+The history keeps 240 characters of a command line, so 2.7% of the jobs counted as short by their own runs may owe that
+to another long command that starts the same way.
 
 | # | Finding | Source |
 |---|---|---|
@@ -26,22 +28,22 @@ rejected alternatives moved by at most one job.
 | E2 | The CPU slot ceiling alone refused the head job (its memory fitted) in 57% of all minutes; all 32 slots were booked with a queue in 78% of minutes. In those CPU-only minutes measured memory use was at least 22 GiB under the 50 GiB slice limit 90% of the time | measured, `07_binding`, `08_binding2` |
 | E3 | Slots are a poor measure of load: a mean of 30.9 slots were held while 9.9 cores were used (596 core-seconds a minute). But the CPU is contended (pressure read live at 68-72% on 2026-12-31): of the 5.7 slots using under 0.2 core, 3.0 were waiting for a CPU and only 2.75 were quiet | measured, 4.2 days, `06_slots` |
 | E4 | "Small" does not mean short: 57% of small jobs finish within 30 s, 69% within 60 s; p90 is 609 s | measured, `03_dist` |
-| E5 | History predicts. The lane's existing test (P80 wall of the command's recent runs at most 60 s; the exact command, else its command key; one run is enough) covers 51% of small jobs, and 93.4% of those finish within 60 s. Their wall time: p50 8 s, p80 31 s, p95 78 s. The 6.6% that miss run long: median 137 s, p90 1,087 s, worst 16,340 s | measured, `04_predict`, `05_wait` |
-| E6 | Those proven-short jobs still waited p50 17 s, p80 409 s, p90 1,222 s: the lane reorders but cannot create a slot. They hold 41% of the small jobs' wait hours | measured, `05_wait`, `10_checks` |
-| E7 | Replay, proven-short jobs only, at most N running beyond the ceiling, each keeping its place until it ends. N=2: total small-job wait down 29%. **N=4: down 36%** (1,847 of 5,201 hours), 38% of small jobs overbooked. N=8: down 38% | replay of 47,500 one-slot small jobs, `09_replay` |
-| E8 | Same replay, the eligible jobs that had to wait (19,503): recorded p50 / p80 / p90 / p95 = 41 / 786 / 1,272 / 1,616 s. N=2: 5 / 47 / 171 / 579 s. **N=4: 0 / 6 / 23 / 59 s.** N=8: 0 / 0 / 0 / 1 s | replay, `10_checks` |
-| E9 | Load added at N=4, at the runs' recorded rates (a job that runs faster has a higher peak): mean 30 core-seconds a minute (5% of the 596 in E3), p95 96 (16%), worst minute 180 (30%). It is work moved earlier, not new work | replay, `09_replay` |
-| E10 | At N=4, 6% of overbooked jobs (1,121 of 18,168) ran past 60 s and held 64% of the pool's time; mean pool occupancy 1.3 of 4. Letting a job leave the pool count at 60 s raises the saving from 36% to 38%. In the worst hour for misses (12-26 13:00) N=4 saved 9% without that and 43% with it | replay, `09_replay`, `10_checks` |
-| E11 | Jobs with no history: adding them at N=4 moves the saving from 36% to 37% and doubles the slot-hours spent past 60 s (281 against 140) | replay, `09_replay` |
+| E5 | History predicts. A command line's own runs (P80 wall of the recent ones at most 60 s; one run is enough) cover 36% of small jobs, and 94.3% of those finish within 60 s. Their wall time: p50 9 s, p80 33 s, p95 62 s. The 5.7% that miss run long: median 118 s, p90 1,578 s, worst 21,100 s. The lane's own test falls back to the command key and covers 51%; the one-slot jobs it adds that way ran past 60 s 9.4% of the time (728 of 7,783) against 4.6% (850 of 18,502) for those with their own short runs | measured, `04_predict`, `05_wait`, `10_checks` |
+| E6 | Jobs short by their own runs still waited p50 25 s, p80 573 s, p90 1,251 s: the lane reorders but cannot create a slot. They hold 33% of the small jobs' wait hours; those short by their command key only hold 8% | measured, `05_wait`, `10_checks` |
+| E7 | Replay, jobs short by their own runs only, at most N running beyond the ceiling, each keeping its place until it ends. N=2: total small-job wait down 26%. **N=4: down 30%** (1,546 of 5,201 hours), 30% of small jobs overbooked. N=8: down 30%. With the command-key fallback, which review round 3 removed, N=4 saved 36% (1,847 hours) and overbooked 38%: the accepted cost is 301 hours of waiting in the week | replay of 47,500 one-slot small jobs, `09_replay` |
+| E8 | Same replay, the eligible jobs that had to wait (14,324): recorded p50 / p80 / p90 / p95 = 51 / 970 / 1,305 / 1,722 s. N=2: 4 / 34 / 74 / 204 s. **N=4: 0 / 3 / 11 / 25 s.** N=8: 0 / 0 / 0 / 1 s | replay, `10_checks` |
+| E9 | Load added at N=4, at the runs' recorded rates (a job that runs faster has a higher peak): mean 23 core-seconds a minute (4% of the 596 in E3), p95 81 (14%), worst minute 180 (30%). It is work moved earlier, not new work | replay, `09_replay` |
+| E10 | At N=4, 5% of overbooked jobs (685 of 14,051) ran past 60 s, and 58% of the pool's time was spent past that mark; mean pool occupancy 0.9 of 4. Letting a job leave the pool count at 60 s saves 1,584 hours instead of 1,546 (both 30%). In the worst hour for misses (12-26 13:00) N=4 saved 13% without that and 28% with it | replay, `09_replay`, `10_checks` |
+| E11 | Jobs with no runs of their own (whatever their command key says): adding them at N=4 lowers the saving from 30% to 24% and raises the slot-hours spent past 60 s from 89 to 469, because they fill the pool | replay, `09_replay` |
 | E12 | Any small job, no history test, N=4. Each keeping its place until it ends: saving 13%, added load 58 core-seconds a minute, because the pool fills with long jobs. Each leaving the count at 60 s: **saving 89%**, 70% of small jobs overbooked, wait p90 57 s, but added load mean 193 and worst 568 core-seconds a minute (E3's whole slice: 596), and 1,833 slot-hours past 60 s | replay, `09_replay` |
-| E13 | If overbooked runs take longer under the extra contention, N=4 still saves 34% at 1.5 times, 31% at 2 times and 26% at 3 times their recorded length | replay, `10_checks` |
+| E13 | If overbooked runs take longer under the extra contention, N=4 still saves 29% at 1.5 times, 28% at 2 times and 26% at 3 times their recorded length | replay, `10_checks` |
 | E14 | The slot ledger already sits over its ceiling in about 0.5% of minutes (41 of 8,515; mostly 1 over, at worst more than 7), which today's rules allow after a restart or when an idle job resumes | measured, `07_binding` |
-| E15 | Same replay as E7 and E8 with one live rule it left out: the lane grants nothing while its reference waiter is over 10 minutes old and RAM-blocked (section 5). That held in 17% of the minutes, and 12% of the N=4 grants fell in them. Saving / eligible jobs' p80 / p90 / p95 wait: N=2 25% / 79 / 325 / 929 s; **N=4 32.5% / 17 / 75 / 268 s**; N=8 35% / 0 / 17 / 140 s | replay, `13_aged_head` |
-| E16 | Cores used by an eligible one-slot job, averaged over its run: p50 0.52, p99 0.99, worst 6.06 (28 of 22,099 above 1.5). The ones that ran past 60 s: p50 0.38, p99 0.89, worst 6.06 | measured, `13_aged_head` |
+| E15 | Same replay as E7 and E8 with one live rule it left out: the lane grants nothing while its reference waiter is over 10 minutes old and RAM-blocked (section 5). That held in 17% of the minutes, and 12% of the N=4 grants fell in them. Saving / eligible jobs' p80 / p90 / p95 wait: N=2 23% / 52 / 175 / 607 s; **N=4 27% / 10 / 46 / 213 s**; N=8 28% / 0 / 16 / 140 s | replay, `13_aged_head` |
+| E16 | Cores used by an eligible one-slot job, averaged over its run: p50 0.51, p99 0.98, worst 6.06 (15 of 16,006 above 1.5). The ones that ran past 60 s: p50 0.38, p99 1.02, worst 6.06 | measured, `13_aged_head` |
 
 E7, E8 and E13 are optimistic by the difference to E15; the decisions below use E15.
 
-Not established: the effect on larger jobs' wait or throughput (the replay neither slows anyone nor hands on the 219
+Not established: the effect on larger jobs' wait or throughput (the replay neither slows anyone nor hands on the 153
 slot-hours the overbooked jobs no longer need); what agents do once short steps return sooner; whether the lane's
 memory capacity (8G within 60 s here) would have refused some of the replay's grants; how many jobs carry a
 `--timeout` of 60 s or less. The replay covers one-slot jobs only. Median small-job wait rose daily over the window
@@ -59,11 +61,11 @@ Alternatives weighed and rejected: raising R (32 to 36) hands the extra slots to
 (E12). "Any small job, leaving the count at 60 s" (E12's second row) is the literal reading of the owner's words and
 the largest saving by far, but it is not a bound: 1,833 slot-hours in 168 hours is about 11 long jobs running at any
 moment beyond the ceiling and counted nowhere, which raises the ceiling for long jobs, not short ones. The build
-therefore takes the 51% of small jobs whose history is short (E5). Counting every job's slot by measured use is a much larger change with a smaller sure gain (section 12, D1).
+therefore takes the 36% of small jobs whose own history is short (E5). Counting every job's slot by measured use is a much larger change with a smaller sure gain (section 12, D1).
 
 ## 4. The rule
 
-**A queued small-job-lane job whose measured history says it is short may be granted when the CPU slot ceiling is the
+**A queued small-job-lane job whose own measured history says it is short may be granted when the CPU slot ceiling is the
 only thing refusing it, on a slot that is not charged to the ceiling, as long as that grant leaves at most N slots
 booked beyond the ceiling (4 on this box). It keeps that overbooked slot until it ends. Every other admission decision sees the
 ceiling exactly as today.**
@@ -85,37 +87,43 @@ A waiter is overbooked only if all of these hold:
 
 1. It is lane-eligible exactly as today (`laneEligibleLocked`): job-level, not exclusive, no VRAM, booking at most the
    lane's job maximum (1G), `cpu` at most 2, the lane on.
-2. **Its history is measured short**: the wall-time half of today's `classifyFastWaiter` test, P80 wall of its recent
-   non-OOM runs at most 60 s, from its own signature or, with no rows of its own, its command key. This is the E5
-   test, so no new classifier is built. A `--timeout` of 60 s or less keeps its lane meaning but does not qualify on
-   its own: it is a declaration, the replay did not include it, and the owner's rule is that a flag never classifies.
+2. **Its own history is measured short**: P80 wall of its recent non-OOM runs at most 60 s, over the runs of its exact
+   signature (this command line in this repository) and nothing else. The expression is the wall-time half of today's
+   `classifyFastWaiter` test, so no new classifier is built, but the lane's fallback to the command key does not apply
+   here. `--label` sets that key, so with the fallback one run of `--label quick -- true` made any new command
+   labelled `quick` count as measured, and `--label "git status"` borrowed a family with no run at all (review round
+   3). Reading only own runs removes the whole class, for derived keys too. Cost: E7. A `--timeout` of 60 s or less
+   keeps its lane meaning but does not qualify on its own: it is a declaration, the replay did not include it, and the
+   owner's rule is that a flag never classifies.
 3. It has `cpu >= 1`. A `cpu == 0` job needs no slot (see I3).
 4. The lane pass reached it: not gated by an exclusive drain or hold, not behind a `--front` job, the lane's memory
    capacity has room, and its RAM and VRAM fit. Only `cpuFits` may be false.
 5. Guard G still holds for the reference waiter, unchanged.
 
-A job with **no history is not overbooked** (E11: one point of saving for twice the long-run cost). It uses the lane
-as a provisional job, as today, and its first run gives it a history. A history read that fails leaves the job
-unmeasured, so it is not overbooked either: unevaluated is never a pass.
+A job with **no history is not overbooked** (E11: less saved, for five times the slot-hours past 60 s), and neither is
+one whose command family has history but which has no runs of its own. It uses the lane as today, and its first run
+gives it a history. A history read that fails leaves the job unmeasured, so it is not overbooked either: unevaluated
+is never a pass.
 
 ### 4.2 The bound: N = C / 8, at least 1 (4 slots here)
 
 Counted in slots (a lane job can charge 2), not jobs. Why 4 here: with the aged-head rule in the replay (E15) N=4
-takes nearly all the benefit (32.5% of 35%) and brings the eligible jobs' p90 wait to 75 s, against 325 s at N=2; N=8
-adds 2.5 points and a third more worst-case load. No N brings p95 under a minute. The default ships to every install,
-so it is derived from the ceiling rather than fixed: 4 of 32 here, 1 of 8 on a 4-core box, where a fixed 4 would be
-half the ceiling again. A bound in summed measured cores gave the same
-saving with a lower peak (130 against 180 core-seconds a minute) but needs a second input per job: deferred (D6).
+takes nearly all the benefit (27% of 28%) and brings the eligible jobs' p90 wait to 46 s, against 175 s at N=2; N=8
+adds one point and 15% more worst-case load (207 against 180 core-seconds a minute). No N brings p95 under a minute.
+The default ships to every install, so it is derived from the ceiling rather than fixed: 4 of 32 here, 1 of 8 on a
+4-core box, where a fixed 4 would be half the ceiling again. A bound in summed measured cores gave the same saving
+within a point, with a lower peak (125 against 180 core-seconds a minute), but needs a second input per job: deferred
+(D6).
 
 ### 4.3 When an overbooked job turns out long
 
 It is never killed and never moved. It keeps its overbooked slot until it ends and so blocks one place of further
 overbooking. This is the fail-safe choice: a misclassified job can only switch the feature off for a while, which is
 today's behaviour. It takes no ordinary slot while the daemon runs; after a daemon restart it holds one until it ends
-(section 5). E10 prices it: 36% instead of 38% over
-the week, and a bad hour when several long ones coincide. History corrects itself: P80 over the newest 20 runs stops
-calling a command short once 5 of them ran long (2 of 5, or 1 of 1, for a command with less history). Moving a long job onto the ordinary ledger at 60 s is deferred (D2),
-because it needs a time-dependent ledger and lets a long job consume an ordinary slot ahead of the queue.
+(section 5). E10 prices it: 38 hours of waiting over the week, and a bad hour when several long ones coincide. History
+corrects itself: P80 over the newest 20 runs stops calling a command short once 5 of them ran long (2 of 5, or 1 of 1,
+for a command with less history). Moving a long job onto the ordinary ledger at 60 s is deferred (D2), because it
+needs a time-dependent ledger and lets a long job consume an ordinary slot ahead of the queue.
 
 Auto-resize must not undo the bound: an overbooked lease is exempt from the idle CPU downgrade. Its slot is not on
 the ordinary ledger, so downgrading it frees nothing for others; it would only open a pool place that the rebound
@@ -149,7 +157,7 @@ reason for a ledger over its ceiling (section 6).
 | CI (ci-shim) mode | Off, because the lane is off there. Only the two corrections of section 4.4 reach it |
 | Up-front refusal | A request above C is still refused with `E_ADMIT_TOO_LARGE`. N never widens it |
 | Fair share | Owner weights count an overbooked job's `cpu` like any granted job's. Unchanged |
-| Daemon restart | Clients re-declare the same frame. The lease returns as an ordinary lease with its `cpu`; the flag is not in the frame and is lost. T may then sit up to N over C until those jobs end (93% within 60 s), new overbooking is held back by the same amount (section 4), and ordinary admissions wait, which is today's rule for a ledger over its ceiling. The bound holds against the ledger as the new daemon knows it. Survivors re-dial every 500 ms and new admissions are frozen for 2 s, so they are normally counted before the first grant. One that returns later is accepted unconditionally, as today: N new grants plus N late, formerly overbooked leases make an excess of up to 2N, and late ordinary survivors add to it as they did before this change. Nothing more is overbooked until the excess is back under N |
+| Daemon restart | Clients re-declare the same frame. The lease returns as an ordinary lease with its `cpu`; the flag is not in the frame and is lost. T may then sit up to N over C until those jobs end (94% within 60 s), new overbooking is held back by the same amount (section 4), and ordinary admissions wait, which is today's rule for a ledger over its ceiling. The bound holds against the ledger as the new daemon knows it. Survivors re-dial every 500 ms and new admissions are frozen for 2 s, so they are normally counted before the first grant. One that returns later is accepted unconditionally, as today: N new grants plus N late, formerly overbooked leases make an excess of up to 2N, and late ordinary survivors add to it as they did before this change. Nothing more is overbooked until the excess is back under N |
 | Live re-declare (connection lost, daemon still up) | The lease keeps its mark and its granted `cpu`, whatever `cpu` the frame carries: nothing checks the frame, and a larger value would lift P over N |
 
 ## 6. Truthfulness
@@ -171,7 +179,8 @@ A job on an overbooked slot says so on every face, and a slot total above the ce
 - Trailer: `slot=overbooked` after `admission=`, only for such a job. The grant payload gains one `omitempty` boolean
   for it. The re-declare frame does not change.
 - `aira top`: `overbook` beside `lane` in the reservation cell. `cmd/aira/tui*.go` is being changed by
-  `feat/top-eta-tiers-mouse`, which had not merged when this was built: this one line is NOT built and follows it.
+  `feat/top-sort-alloc-stats` (AIRA-442), which had not merged when this was built: this one line is NOT built and
+  follows it.
 - `--tsv` and `--filter` (AIRA-437) read `cpu_overbooked` like any other field. A row whose CPU time is unreadable
   carries the marker `cpu`, which names `cpu_usage_usec` only: `unevaluatedAlias` in `cmd/aira/listing.go` lists each
   marker's field, so a marker never reaches a field that only starts with the same word.
@@ -180,8 +189,8 @@ A job on an overbooked slot says so on every face, and a slot total above the ce
 - Daemon journal: the lane grant line gains `overbook=<0|1> pool=<P>/<N> cpu=<T>/<C> scope=<id>`. The startup line
   gains `cpu overbook <N>|off`.
 - aitest's probe (`AvailableCPU`) reports C - (T - P), the figure its workers will be judged against.
-- Guidance (`ConfineSmallLaneGuidance`, the limits guide, `docs/guide/confine-and-aitest.md`): say that a job with a
-  short measured history may start on one of a few extra slots, and that nothing can be passed to ask for it. The same
+- Guidance (`ConfineSmallLaneGuidance`, the limits guide, `docs/guide/confine-and-aitest.md`): say that a job whose
+  own runs were short may start on one of a few extra slots, and that nothing can be passed to ask for it. The same
   edit removes the stale sentence "Proven-short jobs may expand into unclaimed free RAM under a safety floor" (no such
   code exists) and corrects "a job still needs room under the ceiling and a CPU slot", which this change makes untrue.
 
@@ -189,8 +198,8 @@ A job on an overbooked slot says so on every face, and a slot total above the ce
 
 All in `internal/daemon` unless stated; identifiers must avoid the strings `cpuslots_removed_test.go` bans.
 
-1. `admitWaiter`: `shortMeasured bool`, set at enqueue from a helper extracted from `classifyFastWaiter` (the same
-   expression, used by both); `cpuOverbooked bool`, set in the lane pass before `grantWaiterLocked`, never cleared.
+1. `admitWaiter`: `shortMeasured bool`, set at enqueue from the exact-signature statistics only, by a helper
+   extracted from `classifyFastWaiter` (the same expression; the lane passes it the family's when there are no own rows); `cpuOverbooked bool`, set in the lane pass before `grantWaiterLocked`, never cleared.
 2. `rederiveLedgerLocked` also sets `queue.cpuOverbooked` (as it sets `queue.supervisorJobs`): no call site changes,
    the single writer stays single.
 3. The one fit (`admitFitWithRampLocked`) and the probe (`AvailableCPU` in worker_admit.go) use T - P; the fit gains
@@ -229,7 +238,7 @@ connections with 40 concurrent arrivals, and a pool place is shown to come back 
 | I2 | Ordinary waiters and workers see only the ordinary ledger | O4: pool full (36 of 32); one ordinary lease ends; the queued head and a queued suite worker are granted in that pass; probe `AvailableCPU` reads 0, not -4 | the fit using T: small arrivals refill the excess and long jobs starve |
 | I2 | An overbooked release frees no ordinary slot | O5: pool full; an overbooked lease ends; the ordinary head stays blocked on `cpu` | P counted on one side only |
 | I3 | A `cpu == 0` job is never blocked by CPU | O11: ordinary ledger 2 over C; a 0-slot waiter with RAM room is granted and not named `cpu` | `0 <= negative` refusing services after a restart |
-| I4 | Eligibility is measured history only | O3: at 32 of 32, not granted: no history; `--timeout 30s` alone; P80 61 s. Granted: P80 60 s; a measured-short job that also has `--timeout 30s` | provisional or declared jobs overbooked; the skipped history read |
+| I4 | Eligibility is measured history only | O3: at 32 of 32, not granted: no history; `--timeout 30s` alone; P80 61 s; a short command key and no runs of its own. `TestLaneOverbookReadsItsOwnRunsOnly`, through the real history store: a label seeded by another command, a label that names another command's key, and a derived family do not count; the same command line with one short run of its own is granted. Granted: P80 60 s; a measured-short job that also has `--timeout 30s` | provisional, declared or family-judged jobs overbooked; the skipped history read |
 | I5 | Order, `--front`, gates | O9: pushed reference, exclusive drain, hold, restart freeze, a fitting sub-reservation, an aged RAM-blocked reference: no overbook grant in each. O10: one place left, two eligible waiters: it goes to the first in the ordering function's own output (expected order taken from that function, not a tier list) | the lane walking its own order; a gate bypassed |
 | I6 | No RAM or VRAM relaxation | O8: eligible job at 32 of 32 whose RAM does not fit: not granted, named `ram`; lane capacity full: `full`; Guard G refuses: `kept`. T19: the two-horizon ceiling at every grant | overbooking past a memory rule |
 | I7 | A sub-reservation is never overbooked | O9: a worker at 32 of 32 with pool room waits. T26 unchanged | workers gaining the extra slots |
@@ -240,7 +249,7 @@ connections with 40 concurrent arrivals, and a pool place is shown to come back 
 | I11 | Single writer, signed ledger | the random walk: after every step T and P equal an independent walk | a second writer of the sums |
 
 A committed mutation check (`docs/dev/aira-438-mutation-check.py`, on the AIRA-350 model) applies at least: fit uses
-T; gate drops `T - C`; gate drops P; eligibility accepts provisional; eligibility accepts a bare timeout; auto-resize
+T; gate drops `T - C`; gate drops P; eligibility accepts provisional; eligibility accepts a bare timeout; eligibility accepts the command key; auto-resize
 exemption removed; flag set after the grant's re-derive; overbook when RAM does not fit; the switch parsed and dropped,
 or replaced by the default; the trailer's status field dropped; a re-declare that sets `cpu`. Each must fail a named test.
 
@@ -248,14 +257,14 @@ or replaced by the default; the trailer's status field dropped; a re-declare tha
 
 | Risk | Assessment |
 |---|---|
-| Long jobs starve | In slots: excluded by I2, since overbooked leases are outside the ledger long jobs fit against. In real CPU: at most N more short jobs run, each new job starting at `cpu.weight` 100 against 10 for old jobs. E9 puts the load at 5% mean and 16% at p95; the true cost to long jobs is not measured (section 10 reports it) |
-| Worst case in cores | N bounds slots, not cores: no `cpu.max` is set. Four misclassified jobs use about 2 cores typically and about 3.6 at p99 each (E16). Four at the worst ever seen (6.06) would want 24 of the box's 16, held back only by `cpu.weight` ageing from 100 to 10 over 30 minutes. The replay's worst minute is 3.0 cores |
+| Long jobs starve | In slots: excluded by I2, since overbooked leases are outside the ledger long jobs fit against. In real CPU: at most N more short jobs run, each new job starting at `cpu.weight` 100 against 10 for old jobs. E9 puts the load at 4% mean and 14% at p95; the true cost to long jobs is not measured (section 10 reports it) |
+| Worst case in cores | N bounds slots, not cores: no `cpu.max` is set. Four misclassified jobs use about 1.5 cores typically and about 4.1 with each at its p99 (E16). Four at the worst ever seen (6.06) would want 24 of the box's 16, held back only by `cpu.weight` ageing from 100 to 10 over 30 minutes. The replay's worst minute is 3.0 cores |
 | Oscillation | None by construction: no timer, and a lease's flag never changes after its grant. The pool is a counter |
-| A misclassified long job | Holds one of N places until it ends; four at once suspend overbooking, which is today's behaviour (E10: 6% of grants, 64% of pool time, already inside the 36%). It takes an ordinary slot only if the daemon restarts under it (section 5). History corrects within 5 long runs |
+| A misclassified long job | Holds one of N places until it ends; four at once suspend overbooking, which is today's behaviour (E10: 5% of grants, 58% of pool time, already inside the 30%). It takes an ordinary slot only if the daemon restarts under it (section 5). History corrects within 5 long runs |
 | After a restart | The ordinary ledger is up to N over C until formerly overbooked jobs end (the total up to 2N with late survivors, section 5); ordinary admissions wait. Bounded, self-clearing, and reported (section 6) |
-| Splitting work into short commands to ride the pool | Bounded by N and by the lane's memory capacity; each piece still needs a short measured history |
+| Splitting work into short commands to ride the pool | Bounded by N and by the lane's memory capacity; each piece still needs a short measured run of its own |
 | Earlier starts raise memory pressure | No memory rule is relaxed (I6) |
-| The saving is smaller live | E15 already takes E7's 36% to 32.5%. The replay also ignores slowdown (E13: still 26% at 3 times) and the lane's memory capacity. Section 10 decides |
+| The saving is smaller live | E15 already takes E7's 30% to 27%. The replay also ignores slowdown (E13: still 26% at 3 times) and the lane's memory capacity. Section 10 decides |
 
 ## 10. First week: check and decision rule
 
@@ -268,10 +277,10 @@ last day before the build. A high wait there is not N's doing.
 
 | Reading | Expected | Action if not |
 |---|---|---|
-| Eligible waiters' p80 wait | about 20 s (E15: 17 s); more as the lane is shut more | above 300 s: find what refuses them (lane shut, pool full, lane capacity, Guard G) before touching N |
+| Eligible waiters' p80 wait | about 10 s (E15: 10 s); more as the lane is shut more | above 300 s: find what refuses them (lane shut, pool full, lane capacity, Guard G) before touching N |
 | Share of queued minutes with the pool full, and share of pool time held by leases older than 60 s | under 25% full | above 25% and long leases hold over half: build D2; do not raise N |
 | Share of pool time held by `--delegate-ram` suite parents | not known; no threshold alone | pool full above 25% and parents hold over half: exclude them (their signature marks them); do not raise N |
-| CPU-seconds used by overbooked runs against the slice total | about 5% | above 10% over the week: set N to 2 |
+| CPU-seconds used by overbooked runs against the slice total | about 4% | above 10% over the week: set N to 2 |
 | Wait of jobs booking over 1G | reported with its daily trend; no threshold (section 2: the trend confounds it) | owner judgement |
 
 ## 11. Rollback
@@ -286,13 +295,14 @@ equally clean: nothing is persisted, no schema or frame changed, and an older cl
 | # | Not built | Evidence and trigger |
 |---|---|---|
 | D1 | Counting slots by measured use for all jobs | E3: 30.9 slots held for 9.9 cores used. But half the low-use slots are starved, not idle, so reclaiming quiet ones yields under 3 slots on average, and the daemon already frees slots idle for 2 minutes. A separate owner decision |
-| D2 | Moving an overbooked job to the ordinary ledger at 60 s | E10: 38% against 36%, and 43% against 9% in the worst hour. Trigger: section 10, pool-full reading |
+| D2 | Moving an overbooked job to the ordinary ledger at 60 s | E10: 1,584 against 1,546 hours, and 28% against 13% in the worst hour. Trigger: section 10, pool-full reading |
 | D3 | A small allowance for jobs with no history | E11. Trigger: none planned |
 | D4 | `--timeout` of 60 s or less as a qualifying override | Not measured: the history has no count of such jobs. Needs that count first |
 | D5 | An `aira install` flag for the bound | Trigger: the owner changes the value a second time |
 | D6 | The bound as summed measured cores | Section 4.2. Trigger: the CPU-share reading in section 10 above 10% while N=2 loses the benefit |
-| D7 | A stricter classifier | Stricter tests miss less and cover less: "at least 3 runs, all under 30 CPU-seconds" stays under its threshold 99.0-99.5% of the time (`04_predict`) but saves 27% at N=4 (`09_replay`). Trigger: misses dominate after D2 |
+| D7 | A stricter classifier | Stricter tests miss less and cover less: "at least 3 runs, all under 30 CPU-seconds" stays under its threshold 99.0-99.5% of the time (`04_predict`) but saves 24% at N=4 (`09_replay`). Trigger: misses dominate after D2 |
 | D8 | The lane's existing head starvation on CPU (a reference blocked only on CPU never shuts the lane) | Unchanged here. Overbooking should reduce it, since proven-short jobs stop taking freed ordinary slots; not measured |
+| D9 | The lane's own proven-short class can still be reached through a label-keyed family (`--label` sets the command key, and the lane falls back to that key's history): a separate owner decision | Older than this change, and left exactly as it is here |
 
 ## 13. Process
 

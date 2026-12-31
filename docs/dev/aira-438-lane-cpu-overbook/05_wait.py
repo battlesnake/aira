@@ -10,6 +10,8 @@ def cls(r):
     return 'provisional' if not b else 'proven' if p80([x.wall for x in b])<=60000 else 'none'
 D=collections.defaultdict(list)
 for r in S: D[cls(r)].append(r)
+own=lambda r:[x.wall for x in HE.before(r.ex,r.enq) if not x.oom]
+D['proven by its own runs (may overbook)']=[r for r in S if (w:=own(r)) and p80(w)<=60000]
 for k,L in D.items(): print('lane class',k,'waited s',pct([r.wait/1e3 for r in L]),'| wall s',pct([r.wall/1e3 for r in L]))
 print('by day median/p90 wait'); 
 import time
