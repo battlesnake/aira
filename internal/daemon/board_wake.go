@@ -340,8 +340,9 @@ func (s *Server) runBoardWakes(ctx context.Context) {
 	}
 }
 
-// handleBoardWakeSwitch stores the owner's switch. Turning wakes off ends every
-// waiter; turn notices go on.
+// handleBoardWakeSwitch stores the owner's switch. While wakes are off, waiters
+// stay connected without an answer, because the end of one starts a turn in agy;
+// turn notices go on.
 func (s *Server) handleBoardWakeSwitch(ctx context.Context, bs domain.BoardStore, args map[string]any) core.Response {
 	var req struct {
 		Off *bool `json:"off"`

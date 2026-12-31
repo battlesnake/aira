@@ -1,8 +1,8 @@
 # Message board: wake a stopped session, received receipts, read-once poll (AIRA-435)
 
-Status: design spec, revision 2 (after plan review round 1), no code yet. Evidence, the reproduction of the measured
-defect and the disposition of every round-1 finding are in the
-[appendix](2026-12-30-board-wake-after-stop-appendix.md).
+Status: design spec, revision 2 (after plan review round 1), all seven parts built. Evidence, the reproduction of the
+measured defect, the disposition of every round-1 finding, and where the build differs from this text (section F) are
+in the [appendix](2026-12-30-board-wake-after-stop-appendix.md).
 
 ## 1. Problem
 

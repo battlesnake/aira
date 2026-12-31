@@ -376,3 +376,12 @@ is not shown here.
 | `opencode run --standalone` with the plugin | exits as before (6 s) |
 
 The ticks use standard input, not `--session` arguments, because they also carry the outcomes.
+
+### F.7 What the board shows
+
+- AIRA-436 was merged during the build and gave `aira msg agents` its `harness` and `unread` columns. They are kept as
+  they are (`unread` counts messages, not receipts). This work adds `unread_direct`, `wake_via` and `last_wake`.
+- One pass over the messages counts for all listed agents: 31 ms for 50 agents and 3,000 messages. Asking the notice
+  counts of each agent in turn took 2.5 s, on the one connection that the daemon has to its database.
+- A post that is refused without an attempt is counted as `not-woken` too, so that `aira install --status` shows how
+  often a sender wrote to a session without a wake channel.

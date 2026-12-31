@@ -235,7 +235,7 @@ func WakeWarning(agent string, w Wake) string {
 type WaiterResult struct {
 	// Notice wakes the session.
 	Notice string `json:"notice,omitempty"`
-	// Closed ends the waiter without a word: a newer one took its place, its
+	// Closed ends the waiter without a word: a newer one took its place, or its
 	// session ended.
 	Closed bool `json:"closed,omitempty"`
 	// EOF says that the daemon stops: connect again.
