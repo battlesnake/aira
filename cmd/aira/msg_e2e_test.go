@@ -156,9 +156,11 @@ func TestBoardE2E_CrossProjectHandoffAndReceipts(t *testing.T) {
 	if err := json.Unmarshal([]byte(gotWait.stdout), &waitResp); err != nil || !waitResp.OK {
 		t.Fatalf("wait resp=%+v err=%v", waitResp, err)
 	}
-	waitData := decodeRespData[domain.PollResult](t, waitResp)
-	if len(waitData.Inbox) != 1 || waitData.Inbox[0].ID != posted.Message.ID {
-		t.Fatalf("wait inbox = %+v, want [%s]", waitData.Inbox, posted.Message.ID)
+	if notice := decodeRespData[domain.WaiterResult](t, waitResp).Notice; !strings.HasSuffix(notice, "aira msg poll --as agent-b") {
+		t.Fatalf("wait notice = %q", notice)
+	}
+	if got := pollAs(t, "agent-b"); got != posted.Message.ID {
+		t.Fatalf("the command in the notice returns %q, want %s", got, posted.Message.ID)
 	}
 
 	// Agent B acks, then Agent A polls -> observes ack in receipts[] (never inbox[]).
@@ -397,9 +399,11 @@ func TestBoardE2E_DaemonRestartDuringWait(t *testing.T) {
 		if err := json.Unmarshal([]byte(res.stdout), &env); err != nil || !env.OK {
 			t.Fatalf("wait envelope = %+v err=%v", env, err)
 		}
-		data := decodeRespData[domain.PollResult](t, env)
-		if len(data.Inbox) != 1 || data.Inbox[0].ID != wantID {
-			t.Fatalf("wait inbox = %+v, want [%s]", data.Inbox, wantID)
+		if data := decodeRespData[domain.WaiterResult](t, env); !strings.Contains(data.Notice, "direct 1") {
+			t.Fatalf("wait = %+v, want a notice", data)
+		}
+		if got := pollAs(t, "agent-b"); got != wantID {
+			t.Fatalf("poll = %q, want %s", got, wantID)
 		}
 	case <-testdeadline.After(8 * time.Second):
 		t.Fatal("wait did not reconnect and return message after daemon restart")

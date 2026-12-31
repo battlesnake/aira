@@ -81,7 +81,7 @@ func TestWaitClientSMTransitions(t *testing.T) {
 
 		act, err := sm.Transition(waitClientEvent{
 			kind:   waitEventDaemonEOF,
-			result: &msgWaitWireResult{PollResult: domain.PollResult{Cursor: 1}, EOF: true},
+			result: &msgWaitWireResult{PollResult: domain.PollResult{Cursor: 1}, WaiterResult: domain.WaiterResult{EOF: true}},
 		}, t0.Add(time.Second))
 		if err != nil || act.kind != waitActionSleep || act.sleep != 50*time.Millisecond || sm.State() != "backoff" {
 			t.Fatalf("eof act=%+v err=%v state=%s", act, err, sm.State())
@@ -100,7 +100,7 @@ func TestWaitClientSMTransitions(t *testing.T) {
 		// Second EOF past deadline finishes with U_MSG_WAIT_TIMEOUT (exit 3).
 		act, err = sm.Transition(waitClientEvent{
 			kind:   waitEventDaemonEOF,
-			result: &msgWaitWireResult{EOF: true},
+			result: &msgWaitWireResult{WaiterResult: domain.WaiterResult{EOF: true}},
 		}, t0.Add(6*time.Second))
 		if err != nil || act.kind != waitActionDone || act.exitCode != 3 || act.errResp == nil || act.errResp.Code != domain.CodeMsgWaitTimeout {
 			t.Fatalf("expired eof act=%+v err=%v", act, err)
@@ -117,7 +117,7 @@ func TestWaitClientSMTransitions(t *testing.T) {
 					Cursor: 7,
 					Inbox:  []domain.Message{{ID: "MSG-7", Seq: 7, From: "a", Body: "arrived"}},
 				},
-				EOF: true,
+				WaiterResult: domain.WaiterResult{EOF: true},
 			},
 		}, t0.Add(time.Second))
 		if err != nil || act.kind != waitActionDone || act.exitCode != 0 {
@@ -175,7 +175,7 @@ func TestRunMsgWaitLoopReconnectsOnDaemonEOFAndHandlesTimeoutAndSignal(t *testin
 					t.Fatalf("verb=%q, want %s", frame.Request.Verb, core.VerbMsgWait)
 				}
 				if calls == 1 {
-					raw, _ := json.Marshal(msgWaitWireResult{PollResult: domain.PollResult{Cursor: 3, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}}, EOF: true})
+					raw, _ := json.Marshal(msgWaitWireResult{PollResult: domain.PollResult{Cursor: 3, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}}, WaiterResult: domain.WaiterResult{EOF: true}})
 					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
 				}
 				raw, _ := json.Marshal(msgWaitWireResult{

@@ -63,7 +63,7 @@ const (
 	DefaultBoardRetentionDays   = 14
 	DefaultBoardCompactBatch    = 200
 
-	MaxMsgWaitSlots = 64
+	MaxMsgWaitSlots = 256
 	MaxMCPMsgWaitMS = 25000
 )
 
@@ -432,6 +432,9 @@ type Message struct {
 	// receive this broadcast and used the board within BoardActiveWindow.
 	Deliveries []Delivery `json:"deliveries,omitempty"`
 	Audience   []string   `json:"audience,omitempty"`
+	// Wake is the target's last wake if it followed this direct message, else
+	// what the board would do now. Filled by show.
+	Wake *Wake `json:"wake,omitempty"`
 }
 
 // Preview returns a copy of m with Body capped at <= maxBytes on a valid UTF-8
@@ -720,6 +723,8 @@ type PostResult struct {
 	// Audience counts the agents active within BoardActiveWindow that receive
 	// the message. It is nil when the count could not be made.
 	Audience *int `json:"audience,omitempty"`
+	// Wake says whether the target of a direct message is woken.
+	Wake *Wake `json:"wake,omitempty"`
 	// Warning is set when nobody is known to receive the message. The daemon
 	// sends it in the response's warnings.
 	Warning string `json:"-"`
@@ -946,4 +951,9 @@ type BoardStore interface {
 	ListAgents(ctx context.Context, project string) (ListAgentsResult, error)
 	TakeNotice(ctx context.Context, input HookCheckInput) (GivenNotice, error)
 	WithdrawNotice(ctx context.Context, notice GivenNotice) error
+	TouchBoardContact(ctx context.Context, agent string, projects []string) error
+	DecideWake(ctx context.Context, agent string, act bool, route func(harness, sessionID string) WakeRoute) (WakeDecision, error)
+	FinishWake(ctx context.Context, notice GivenNotice, outcome WakeOutcome) error
+	WakeTargets(ctx context.Context) ([]string, error)
+	SetWakeOff(ctx context.Context, off bool) error
 }

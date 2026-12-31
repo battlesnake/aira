@@ -114,7 +114,7 @@ func TestBoardE2E_ProjectBroadcastReachesSessionWorkingThere(t *testing.T) {
 	if got := inboxIDs(t, mustMsgFrom(t, clops, "poll", "--as", "no-hook")); got != id {
 		t.Errorf("poll without a hook returned %q", got)
 	}
-	if got := inboxIDs(t, mustMsgFrom(t, clops, "wait", "--as", "waiter", "--timeout", "5s")); got != id {
+	if got := inboxIDs(t, mustMsgFrom(t, clops, "wait", "--as", "waiter", "--since", "0", "--timeout", "5s")); got != id {
 		t.Errorf("wait returned %q", got)
 	}
 }
@@ -264,7 +264,7 @@ func TestBoardE2E_PostTellsTheSenderWhoIsReached(t *testing.T) {
 	if n, warning := post("--channel", "handoff"); n != 0 || !strings.Contains(warning, "--project") {
 		t.Errorf("channel only: n=%d warning=%q", n, warning)
 	}
-	if n, warning := post("--to", "reader"); n != 1 || warning != "" {
+	if n, warning := post("--to", "reader"); n != 1 || !strings.HasPrefix(warning, "reader is not woken: assigned name. ") {
 		t.Errorf("known recipient: n=%d warning=%q", n, warning)
 	}
 	if n, warning := post("--to", "raeder"); n != 0 || !strings.Contains(warning, `"raeder"`) || !strings.Contains(warning, "never") {

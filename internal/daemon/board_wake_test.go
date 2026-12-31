@@ -2,12 +2,17 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"aira/internal/core"
 	"aira/internal/domain"
+	"aira/internal/testdeadline"
 )
 
 // boardCall runs one board request over a connection; with a false read the
@@ -71,5 +76,431 @@ func TestBoardHookCheckCountsOnlyAnAnswerThatWasWritten(t *testing.T) {
 	}
 	if got := hookNotice(t, s, "me", true); got != "" {
 		t.Fatalf("told twice: %q", got)
+	}
+}
+
+// wakeRig is a daemon with a clock the test moves and a recorded codex runner.
+type wakeRig struct {
+	t *testing.T
+	*Server
+	bs    *hookedBoardStore
+	now   atomic.Int64 // unix nanoseconds
+	runs  atomic.Int64
+	codex func() domain.WakeOutcome
+}
+
+const (
+	wakeClaude = "cc-01957d4a-0000-7000-8000-000000000001"
+	codexUUID  = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+	wakeCodex  = "codex-" + codexUUID
+)
+
+func newWakeRig(t *testing.T) *wakeRig {
+	s, bs := newBoardServer(t)
+	r := &wakeRig{t: t, Server: s, bs: bs, codex: func() domain.WakeOutcome { return domain.WakeOutcome{Result: domain.WakeHanded} }}
+	r.now.Store(time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC).UnixNano())
+	bs.SetBoardClock(func() time.Time { return time.Unix(0, r.now.Load()) })
+	s.codexQueue = func(_ context.Context, thread, notice string) domain.WakeOutcome {
+		r.runs.Add(1)
+		if thread != codexUUID || !strings.HasPrefix(notice, "AIRA board: unread items") {
+			t.Errorf("codex queue got %q, %q", thread, notice)
+		}
+		return r.codex()
+	}
+	t.Cleanup(s.boardWakes.Wait)
+	return r
+}
+
+func (r *wakeRig) advance(d time.Duration) { r.now.Add(int64(d)) }
+
+func (r *wakeRig) tick() { r.boardWakeTick(context.Background()) }
+
+// post stores one message and returns the wake the sender is told.
+func (r *wakeRig) post(from, to string) domain.Wake {
+	r.t.Helper()
+	resp := r.handleBoardRequest(context.Background(), "msg-post", map[string]any{"from": from, "to": to, "body": "x", "project": "p"})
+	if !resp.OK {
+		r.t.Fatalf("post: %+v", resp)
+	}
+	res := resp.Data.(domain.PostResult)
+	if res.Wake == nil {
+		return domain.Wake{}
+	}
+	warned := len(resp.Warnings) > 0
+	if res.Wake.Result == domain.WakeNotWoken && !warned {
+		r.t.Errorf("no warning for %+v", *res.Wake)
+	}
+	return *res.Wake
+}
+
+func (r *wakeRig) wantWake(why string, got domain.Wake, result domain.WakeResult, reason string) {
+	r.t.Helper()
+	if got.Result != result || !strings.Contains(got.Reason, reason) {
+		r.t.Errorf("%s: wake = %+v, want %s %q", why, got, result, reason)
+	}
+}
+
+func (r *wakeRig) read(agent string, limit int) {
+	r.t.Helper()
+	if _, err := r.bs.PollBoard(context.Background(), domain.PollInput{Agent: agent, Limit: limit}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// waiting is one connected waiter.
+type waiting struct {
+	t     *testing.T
+	reply chan domain.WaiterResult
+}
+
+// wait connects a waiter and returns when the daemon has looked at it once.
+func (r *wakeRig) wait(agent string) *waiting {
+	r.t.Helper()
+	server, client := net.Pipe()
+	w := &waiting{t: r.t, reply: make(chan domain.WaiterResult, 1)}
+	served := make(chan struct{})
+	go func() { defer close(served); r.serveConnection(context.Background(), server) }()
+	r.t.Cleanup(func() { _ = client.Close(); <-served })
+	if err := writeFrame(client, RequestFrame{Proto: ProtocolVersion, Request: core.Request{Verb: core.VerbMsgWait, Args: map[string]any{"agent": agent}}}); err != nil {
+		r.t.Fatal(err)
+	}
+	go func() {
+		var frame ResponseFrame
+		if readFrame(client, &frame) != nil {
+			return
+		}
+		var res domain.WaiterResult
+		_ = json.Unmarshal(frame.Data, &res)
+		w.reply <- res
+	}()
+	r.registered(agent, func() bool { return len(w.reply) == 1 })
+	return w
+}
+
+// registered returns when agent has a waiter whose first decision is done.
+func (r *wakeRig) registered(agent string, or func() bool) {
+	r.t.Helper()
+	r.eventually("a waiter for "+agent, func() bool {
+		r.boardWaitersMu.Lock()
+		defer r.boardWaitersMu.Unlock()
+		return r.boardWaiters[agent] != nil || or()
+	})
+	r.boardWakes.Wait()
+}
+
+func (r *wakeRig) eventually(what string, ok func() bool) {
+	r.t.Helper()
+	for end := time.Now().Add(testdeadline.Wait(5 * time.Second)); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			r.t.Fatalf("never: %s", what)
+		}
+	}
+}
+
+func (w *waiting) woken(why string) {
+	w.t.Helper()
+	select {
+	case res := <-w.reply:
+		if !strings.HasPrefix(res.Notice, "AIRA board: unread items") {
+			w.t.Fatalf("%s: reply %+v, want a notice", why, res)
+		}
+	case <-testdeadline.After(5 * time.Second):
+		w.t.Fatalf("%s: not woken", why)
+	}
+}
+
+func (w *waiting) dismissed(why string) {
+	w.t.Helper()
+	select {
+	case res := <-w.reply:
+		if !res.Closed || res.Notice != "" {
+			w.t.Fatalf("%s: reply %+v, want a silent end", why, res)
+		}
+	case <-testdeadline.After(5 * time.Second):
+		w.t.Fatalf("%s: still waiting", why)
+	}
+}
+
+func (w *waiting) asleep(why string) {
+	w.t.Helper()
+	select {
+	case res := <-w.reply:
+		w.t.Fatalf("%s: woken with %+v", why, res)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+// verifies: AIRA-435
+//
+// Only a direct message, a nack and a done wake a session.
+func TestBoardWakeSet(t *testing.T) {
+	r := newWakeRig(t)
+	ctx := context.Background()
+	if err := r.bs.TouchBoardContact(ctx, "asker", []string{"p"}); err != nil {
+		t.Fatal(err)
+	}
+	w := r.wait("asker")
+	if got := r.post("peer", ""); got.Result != "" {
+		t.Errorf("a broadcast reports a wake: %+v", got)
+	}
+	r.tick()
+	w.asleep("broadcast")
+	answer := func(by string, state domain.ReceiptState) {
+		t.Helper()
+		r.post("asker", by)
+		msgs, err := r.bs.ListMessages(ctx, domain.ListMessagesInput{To: by})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := r.handleBoardRequest(ctx, "msg-receipt", map[string]any{"msg_id": msgs[len(msgs)-1].ID, "by": by, "state": string(state), "reason": "why"})
+		if !resp.OK {
+			t.Fatalf("%s: %+v", state, resp)
+		}
+	}
+	answer("h1", domain.ReceiptStateAcked)
+	if _, err := r.bs.GetMessage(ctx, "MSG-1", "h1", true); err != nil {
+		t.Fatal(err)
+	}
+	w.asleep("ack and received")
+	answer("h2", domain.ReceiptStateNacked)
+	w.woken("nack")
+	r.read("asker", 0)
+	r.advance(domain.BoardNoticeRepeat)
+	w = r.wait("asker")
+	answer("h3", domain.ReceiptStateDone)
+	w.woken("done")
+	r.read("asker", 0)
+	r.advance(domain.BoardNoticeRepeat)
+	w = r.wait("asker")
+	r.wantWake("direct", r.post("peer", "asker"), domain.WakeHanded, "")
+	w.woken("direct")
+}
+
+// verifies: AIRA-435
+//
+// A wake that led to no read is repeated after the repeat time, without a new
+// post, and given up after the limit; a read starts the count again.
+func TestBoardLostWakeIsRepeatedThenGivenUp(t *testing.T) {
+	r := newWakeRig(t)
+	const T = domain.BoardNoticeRepeat
+	w := r.wait(wakeClaude)
+	first := r.post("peer", wakeClaude)
+	r.wantWake("first", first, domain.WakeHanded, "")
+	w.woken("first")
+
+	// The woken session reads nothing. Its next waiter must not be woken at once,
+	// nor by a second message.
+	w = r.wait(wakeClaude)
+	r.advance(T - time.Second)
+	second := r.post("peer", wakeClaude)
+	r.wantWake("second message within the repeat time", second, domain.WakeWaiting, "woken")
+	if second.At != first.At || second.NextAt == "" {
+		t.Errorf("waiting = %+v, want the time of the first wake and the next one", second)
+	}
+	r.tick()
+	w.asleep("within the repeat time")
+	r.advance(time.Second)
+	r.tick()
+	w.woken("tick at the repeat time")
+	// A partial page leaves an unread direct message, but it is a read.
+	r.read(wakeClaude, 1)
+	for i := range domain.BoardWakeLimit {
+		w = r.wait(wakeClaude)
+		r.advance(T)
+		r.tick()
+		w.woken(fmt.Sprintf("attempt %d after a partial read", i+1))
+	}
+	w = r.wait(wakeClaude)
+	r.advance(10 * T)
+	r.tick()
+	w.asleep("after the limit")
+	r.wantWake("after the limit", r.post("peer", wakeClaude), domain.WakeNotWoken, "3 wakes unanswered, last ")
+	r.read(wakeClaude, 0)
+	r.wantWake("after a read", r.post("peer", wakeClaude), domain.WakeHanded, "")
+	w.woken("after a read")
+}
+
+// verifies: AIRA-435
+//
+// The turn hook and a waiter that is armed at the same turn end never both tell.
+func TestBoardWakeAndTurnNoticeDoNotRepeatEachOther(t *testing.T) {
+	r := newWakeRig(t)
+	w := r.wait("me")
+	r.post("peer", "me")
+	w.woken("mid-turn")
+	if got := hookNotice(t, r.Server, "me", true); got != "" {
+		t.Errorf("the turn end repeats the wake: %q", got)
+	}
+	r.read("me", 0)
+	r.advance(domain.BoardNoticeRepeat)
+
+	r.post("peer", "me") // nobody waits
+	r.advance(domain.BoardNoticeRepeat)
+	if got := hookNotice(t, r.Server, "me", true); got == "" {
+		t.Error("no notice at the turn end")
+	}
+	w = r.wait("me")
+	w.asleep("armed after the notice")
+	r.advance(domain.BoardNoticeRepeat)
+	r.tick()
+	w.woken("the notice was ignored for the repeat time")
+}
+
+// verifies: AIRA-435
+func TestBoardWaiterNewestWinsAndALostAnswerChangesNothing(t *testing.T) {
+	r := newWakeRig(t)
+	old := r.wait("me")
+	w := r.wait("me")
+	old.dismissed("a newer waiter")
+	r.post("peer", "me")
+	w.woken("the newest")
+	r.read("me", 0)
+	r.advance(domain.BoardNoticeRepeat)
+
+	// The waiter dies between the decision and the answer: with a pipe, an answer
+	// that nobody reads fails.
+	server, client := net.Pipe()
+	served := make(chan struct{})
+	go func() { defer close(served); r.serveConnection(context.Background(), server) }()
+	if err := writeFrame(client, RequestFrame{Proto: ProtocolVersion, Request: core.Request{Verb: core.VerbMsgWait, Args: map[string]any{"agent": "me"}}}); err != nil {
+		t.Fatal(err)
+	}
+	r.registered("me", func() bool { return false })
+	go func() { time.Sleep(20 * time.Millisecond); _ = client.Close() }()
+	r.wantWake("dead waiter", r.post("peer", "me"), domain.WakeNotWoken, "")
+	<-served
+	if got := hookNotice(t, r.Server, "me", true); !strings.Contains(got, "direct 1") {
+		t.Errorf("a lost answer counts as told: %q", got)
+	}
+	if n := len(r.resolvedMsgWaitSlots()); n != 0 {
+		t.Errorf("%d wait slots leaked", n)
+	}
+}
+
+// verifies: AIRA-435
+//
+// Codex is pushed to only under the name its own thread id gives.
+func TestBoardWakePushesToCodexUnderItsOwnNameOnly(t *testing.T) {
+	r := newWakeRig(t)
+	hook := func(agent, harness, session string) {
+		t.Helper()
+		if resp := boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": agent, "harness": harness, "session_id": session}, true); !resp.OK {
+			t.Fatalf("hook check: %+v", resp)
+		}
+	}
+	hook("backend", "codex", codexUUID)
+	r.wantWake("inherited name", r.post("peer", "backend"), domain.WakeNotWoken, "assigned name")
+	hook("codex-main", "codex", "main")
+	r.wantWake("thread name instead of an id", r.post("peer", "codex-main"), domain.WakeNotWoken, "assigned name")
+	r.wantWake("no hook has run", r.post("peer", wakeCodex), domain.WakeNotWoken, "no wake channel")
+	if r.runs.Load() != 0 {
+		t.Fatal("codex queue ran")
+	}
+	hook(wakeCodex, "codex", codexUUID)
+	r.read(wakeCodex, 0)
+	got := r.post("peer", wakeCodex)
+	r.wantWake("own name", got, domain.WakeHanded, "")
+	if got.Via != domain.WakeViaCodex || r.runs.Load() != 1 {
+		t.Errorf("via %q, %d runs", got.Via, r.runs.Load())
+	}
+	// The tick repeats it, a killed run is not "not woken", and both count.
+	r.codex = func() domain.WakeOutcome { return domain.WakeOutcome{Result: domain.WakeUnknown, Reason: "killed"} }
+	for range 5 {
+		r.advance(domain.BoardNoticeRepeat)
+		r.tick()
+	}
+	if r.runs.Load() != domain.BoardWakeLimit {
+		t.Errorf("%d runs, want %d", r.runs.Load(), domain.BoardWakeLimit)
+	}
+	r.read(wakeCodex, 0)
+	r.wantWake("run killed", r.post("peer", wakeCodex), domain.WakeUnknown, "killed")
+	// An attempt that told nobody leaves the turn notice due.
+	if got := hookNotice(t, r.Server, wakeCodex, true); got == "" {
+		t.Error("an unknown push silences the turn notice")
+	}
+}
+
+// verifies: AIRA-435
+//
+// One codex run at a time; a post does not queue behind another post's run.
+func TestBoardWakeRunsOneCodexAtATime(t *testing.T) {
+	r := newWakeRig(t)
+	boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": wakeCodex, "harness": "codex", "session_id": codexUUID}, true)
+	r.codexRunning.Lock()
+	r.wantWake("while another run is in progress", r.post("peer", wakeCodex), domain.WakeWaiting, "another codex queue run")
+	r.codexRunning.Unlock()
+	r.tick()
+	if r.runs.Load() != 1 {
+		t.Errorf("%d runs after the tick, want 1", r.runs.Load())
+	}
+}
+
+// verifies: AIRA-435
+//
+// Off: no attempt, no waiter; turn notices go on. On again: the message that
+// waited is handed over. The switch and the wake record survive a restart.
+func TestBoardWakeSwitch(t *testing.T) {
+	r := newWakeRig(t)
+	set := func(off bool) {
+		t.Helper()
+		if resp := r.handleBoardRequest(context.Background(), core.VerbMsgWakeSwitch, map[string]any{"off": off}); !resp.OK {
+			t.Fatalf("switch: %+v", resp)
+		}
+	}
+	w := r.wait("me")
+	set(true)
+	w.dismissed("switched off")
+	r.wait("me").dismissed("connecting while off")
+	r.wantWake("off", r.post("peer", "me"), domain.WakeNotWoken, "wake is off")
+	r.Server = NewServer(testPaths(t))
+	r.BoardStore, r.stopping = r.bs, make(chan struct{})
+	r.wantWake("off after a restart", r.post("peer", "me"), domain.WakeNotWoken, "wake is off")
+	if got := hookNotice(t, r.Server, "me", true); !strings.Contains(got, "direct 2") {
+		t.Errorf("turn notice while off: %q", got)
+	}
+	set(false)
+	r.advance(domain.BoardNoticeRepeat)
+	r.wait("me").woken("switched on")
+	r.Server = NewServer(testPaths(t))
+	r.BoardStore, r.stopping = r.bs, make(chan struct{})
+	r.wantWake("nobody connected after a restart", r.post("peer", "me"), domain.WakeNotWoken, "assigned name")
+	w = r.wait("me")
+	r.wantWake("woken before a restart", r.post("peer", "me"), domain.WakeWaiting, "woken")
+	w.asleep("woken before a restart")
+}
+
+// verifies: AIRA-435
+//
+// show tells the sender the wake that followed the message, or what would happen
+// now, and makes no attempt itself.
+func TestBoardShowReportsTheWake(t *testing.T) {
+	r := newWakeRig(t)
+	show := func(id string) *domain.Wake {
+		t.Helper()
+		resp := r.handleBoardRequest(context.Background(), "msg-show", map[string]any{"msg_id": id})
+		if !resp.OK {
+			t.Fatalf("show: %+v", resp)
+		}
+		return resp.Data.(domain.Message).Wake
+	}
+	r.post("peer", "me")
+	r.wantWake("no channel", *show("MSG-1"), domain.WakeNotWoken, "assigned name")
+	w := r.wait("me")
+	w.woken("connects")
+	r.eventually("the wake is recorded", func() bool { got := show("MSG-1"); return got != nil && got.Result == domain.WakeHanded })
+	if got := show("MSG-1"); got.Via != domain.WakeViaWaiter || got.At == "" {
+		t.Errorf("wake = %+v", got)
+	}
+	r.read("me", 0)
+	r.advance(domain.BoardNoticeRepeat)
+	w = r.wait("me")
+	if _, err := r.bs.PostMessage(context.Background(), domain.PostInput{From: "peer", To: "me", Body: "stored without a wake"}); err != nil {
+		t.Fatal(err)
+	}
+	r.wantWake("not attempted yet", *show("MSG-2"), domain.WakeWaiting, "")
+	w.asleep("show")
+	r.post("peer", "")
+	if got := show("MSG-3"); got != nil {
+		t.Errorf("a broadcast has a wake: %+v", got)
 	}
 }

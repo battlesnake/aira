@@ -275,7 +275,9 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 - `msg-post` -> `PostInput` -> `PostResult`; `audience` counts the agents active in the last 24 hours that receive the message (absent when it could not be counted), and response `warnings` explains a 0
 - `msg-receipt` -> single `ReceiptInput` -> `ReceiptResult`, OR atomic batch `{"items": []ReceiptInput}` / `{"msg_ids": []string, "by": ..., "state": ..., "reason": ...}` -> `{"results": []ReceiptResult}` (all-or-nothing in a single SQLite `IMMEDIATE` transaction)
 - `msg-poll` -> `PollInput` -> `PollResult`
-- `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`) -> `PollResult` (`eof: true` on daemon shutdown drain; `U_MSG_WAIT_TIMEOUT` on timeout)
+- `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`; `eof: true` on daemon shutdown; `U_MSG_WAIT_TIMEOUT` on timeout). With a scope (`since`, `receipts_for`, filters) -> `PollResult`; without one -> `notice` when the agent is woken, or `closed: true` when it must end silently (see "The wake")
+- `msg-hook-check` -> `HookCheckInput` -> `notice`, empty when the session has been told everything
+- `msg-wake-switch` -> `off` -> the stored switch
 - `msg-subscribe` -> `SubscribeInput` -> `SubscriptionRecord`
 - `msg-unsubscribe` -> `{agent}` -> `SubscriptionRecord`
 - `msg-agents` -> `{project}` -> `{agents: [{agent, projects, last_seen}], total}` (the 50 most recent)
@@ -385,6 +387,25 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 - `--peek`, scoped views (`since`, `receipts_for`, filters) and `msg-wait` never move it.
 - A client that dies after the daemon answered its poll loses its place, not the messages: they stay readable with `poll --since`, `ls` and `show`.
 
+### The wake (no state machine)
+
+One row per agent in `board_cursors` holds what it has read (`read_seq`), what it was last told (`notified_seq`, `notified_at`), its last wake (`woken_at`, `woken_via`, `woken_result`, `woken_reason`, `wakes_unread`) and its harness session. `domain.DecideWake` answers from that row alone, first match wins:
+
+| State | Answer |
+|---|---|
+| `wake_off` in `board_meta` | `not-woken: wake is off` |
+| no open direct message, `nack` or `done` after `read_seq` | `none` |
+| no route | `not-woken: no wake channel`, or `assigned name` |
+| `wakes_unread >= 3` | `not-woken: 3 wakes unanswered, last <time>` |
+| woken less than 10 minutes ago | `waiting: woken <time>, next attempt <time>` |
+| told of all of it less than 10 minutes ago | `waiting: told <time>, next attempt <time>` |
+| otherwise | one attempt: `handed`, `pending`, `unknown` or `not-woken: <error>` |
+
+- **Asked** when a direct message, `nack` or `done` is stored (before the poster is answered), when a waiter connects, and every 60 s for each agent the daemon can reach. Nothing is decided once, so a lost wake is made again 10 minutes later.
+- **An attempt is recorded, with its notice, before it is made.** One that may have told nobody takes the notice back (`notified_*` returns to what it was); `woken_at` and `wakes_unread` stay. A read sets `wakes_unread` to 0.
+- **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin. The last two go to the harness session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`).
+- **A notice** is `domain.BoardNotice` by every route: counts of what the next poll returns, the reader's own name, the read command.
+
 ### SM-6: `SubscriptionSM` (`internal/domain/msg_subscription_sm.go`)
 
 - **States:** `absent` | `active(filters)` | `off`.
@@ -404,7 +425,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 - **Ephemeral, in-memory per long-poll RPC; zero SQLite state.**
 - **States:** `Admitting` -> `Busy` | `InitialScan` -> `HasData` | `Waiting` -> `Notified` (loops to `ScanLoop`) | `Timeout` | `DaemonStopping` -> `TerminalDrain` | `PeerEOF` -> `Replying` -> `Closed`.
 - **Lost-Wakeup Invariant:** Capture `notifyCh := boardNotifier.Current()` **before** running `PollBoard`; any write committing between scan and `select` closes `notifyCh` and wakes immediately.
-- **Admission Cap:** `MaxMsgWaitSlots = 64`; overflow fails fast with `E_DAEMON_BUSY` (exit `4`).
+- **Admission Cap:** `MaxMsgWaitSlots = 256`; overflow fails fast with `E_DAEMON_BUSY` (exit `4`).
 
 ### SM-8: `WaitClientSM` (`cmd/aira/msg_wait_client_sm.go`, Wave 1 `ws3`)
 

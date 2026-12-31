@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"aira/internal/daemon"
 	"aira/internal/domain"
 )
 
@@ -100,6 +101,53 @@ func TestBoardE2E_OnlyAnUnscopedPollMovesThePosition(t *testing.T) {
 	}
 	if got := pollAs(t, "agent-h"); got != "MSG-1" {
 		t.Fatalf("poll after scoped views = %q", got)
+	}
+}
+
+// An unscoped wait prints the notice and nothing else: it runs in the background,
+// where no model may ever see its output, so it neither reads nor receives.
+//
+// verifies: AIRA-435
+func TestBoardE2E_AnUnscopedWaitOnlyWakes(t *testing.T) {
+	setupRealBoardDaemon(t)
+	posted := postTo(t, "agent-a", "agent-h", "for you")
+	if posted.Wake == nil || posted.Wake.Result != domain.WakeNotWoken {
+		t.Errorf("wake = %+v, want not-woken", posted.Wake)
+	}
+	run := func(argv ...string) (string, string, int) {
+		var out ttyBuffer
+		var errBuf bytes.Buffer
+		exit := runWithInput(append([]string{"msg"}, argv...), &out, &errBuf, strings.NewReader(""))
+		return out.String(), errBuf.String(), exit
+	}
+	out, errOut, exit := run("wait", "--as", "agent-h", "--timeout", "5s")
+	if want := domain.BoardNotice("agent-h", domain.UnreadCounts{Direct: 1}) + "\n"; exit != 0 || out != want || errOut != "" {
+		t.Fatalf("wait: exit=%d stdout=%q stderr=%q, want %q", exit, out, errOut, want)
+	}
+	out, _, _ = run("show", "MSG-1")
+	if !strings.Contains(out, "received: not yet\n  wake: handed via waiter 20") {
+		t.Errorf("show after the wake:\n%s", out)
+	}
+	if out, _, exit := run("wait", "--as", "agent-h", "--timeout", "300ms"); exit != 3 {
+		t.Errorf("woken again at once: exit=%d %q", exit, out)
+	}
+	if out, errOut, _ := run("post", "more", "--as", "agent-a", "--to", "agent-h"); !strings.Contains(out, " wake=waiting: woken 20") && !strings.Contains(errOut, "not woken") {
+		t.Errorf("second post: %q %q", out, errOut)
+	}
+	if got := pollAs(t, "agent-h"); got != "MSG-1,MSG-2" {
+		t.Errorf("poll = %q", got)
+	}
+
+	// The owner's switch: a waiter that connects ends at once without a word.
+	paths, err := daemon.PathsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := daemon.SetBoardWake(paths, true); err != nil {
+		t.Fatal(err)
+	}
+	if out, errOut, exit := run("wait", "--as", "agent-h", "--timeout", "5s"); out != "" || errOut != "" || exit != 0 {
+		t.Errorf("wait while wakes are off: exit=%d %q %q", exit, out, errOut)
 	}
 }
 

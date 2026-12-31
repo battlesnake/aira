@@ -116,11 +116,18 @@ type Server struct {
 	discoveryLastSummary [3]int
 	// stopping closes when Serve stops accepting. Watch handlers observe it
 	// directly so their terminal event drain remains distinct from peer-close.
-	stopping           chan struct{}
-	watchSlots         chan struct{}
-	watchPollInterval  time.Duration
-	boardNotifier      boardNotifier
-	msgWaitSlots       chan struct{}
+	stopping          chan struct{}
+	watchSlots        chan struct{}
+	watchPollInterval time.Duration
+	boardNotifier     boardNotifier
+	msgWaitSlots      chan struct{}
+	boardWaitersMu    sync.Mutex
+	boardWaiters      map[string]*boardWaiter // by agent
+	boardWakes        sync.WaitGroup          // decisions that no connection waits for
+	// codexQueue puts a notice into a Codex thread, one run at a time. nil when
+	// the installer recorded no codex.
+	codexQueue         func(ctx context.Context, thread, notice string) domain.WakeOutcome
+	codexRunning       sync.Mutex
 	admitSlots         chan struct{}
 	admitPollInterval  time.Duration
 	admitFreezeMaxHold time.Duration
@@ -342,6 +349,7 @@ func NewServer(paths Paths) *Server {
 		projectUses: map[string]int{},
 		watchSlots:  make(chan struct{}, watchMaxConcurrent), watchPollInterval: defaultWatchPollInterval,
 		msgWaitSlots: make(chan struct{}, domain.MaxMsgWaitSlots),
+		boardWaiters: make(map[string]*boardWaiter),
 		admitSlots:   make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
 		admitFreezeMaxHold:           defaultAdmitFreezeMaxHold,
 		restartFreeze:                defaultRestartFreeze,
@@ -721,6 +729,12 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		defer close(admitObserverDone)
 		s.runAdmitObserver(admitObserverCtx)
 	}()
+	boardWakeCtx, cancelBoardWakes := context.WithCancel(ctx)
+	boardWakesDone := make(chan struct{})
+	go func() {
+		defer close(boardWakesDone)
+		s.runBoardWakes(boardWakeCtx)
+	}()
 	// S13 restart-recovery timer (design §4 gate P1-A). At freeze-end it wakes every
 	// queue so a waiter blocked PURELY by the restart freeze re-evaluates at once rather
 	// than at the next poll tick. Cancelled on shutdown. (S13 removed the second phase —
@@ -775,6 +789,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	cancelOOMSteer()
 	cancelAutoResize()
 	cancelAdmitObserver()
+	cancelBoardWakes()
 	cancelRestartFreeze()
 	_ = listener.Close()
 	drained := make(chan struct{})
@@ -791,6 +806,8 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		<-steerDone
 		<-autoResizeDone
 		<-admitObserverDone
+		<-boardWakesDone
+		s.boardWakes.Wait()
 		<-restartFreezeDone
 		close(drained)
 	}()
@@ -1143,18 +1160,12 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 				_, _ = conn.Read(one[:])
 				cancelConn()
 			}()
-			response := s.handleBoardRequest(connCtx, verb, request.Request.Args)
-			cancelConn()
-			wrote = s.reply(conn, responseFrame(response))
-			return
+			ctx = connCtx
+			defer cancelConn()
 		}
-		if verb == core.VerbMsgHookCheck {
-			response, notice := s.boardHookCheck(ctx, request.Request.Args)
-			wrote = s.reply(conn, responseFrame(response))
-			s.noticeReplied(notice, wrote)
-			return
-		}
-		wrote = s.reply(conn, responseFrame(s.handleBoardRequest(ctx, verb, request.Request.Args)))
+		response, written := s.serveBoard(ctx, verb, request.Request.Args)
+		wrote = s.reply(conn, responseFrame(response))
+		written(wrote)
 		return
 	}
 	if scope.ProjectID != "" {

@@ -34,12 +34,12 @@ func loadBoardContacts(ctx context.Context, conn *sql.Conn, agent string) (first
 	return first, last, rows.Err()
 }
 
-// recordBoardContact remembers that agent polled from the named projects, or
+// TouchBoardContact remembers that agent polled from the named projects, or
 // from outside any. It writes only for a new pair or a last_seen older than
 // domain.BoardContactRefresh, so most polls stay read-only here.
 //
 // covers: AIRA-425
-func (db *DB) recordBoardContact(ctx context.Context, agent string, projects []string) error {
+func (db *DB) TouchBoardContact(ctx context.Context, agent string, projects []string) error {
 	if len(projects) == 0 {
 		projects = []string{""}
 	}

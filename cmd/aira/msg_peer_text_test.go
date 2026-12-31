@@ -102,7 +102,7 @@ func TestMsgOutputWithoutPeerTextIsUnchanged(t *testing.T) {
 		disp                    dispatcherFunc
 	}{
 		{"poll", "cursor=1 inbox=0 receipts=0 gap=true floor_seq=1\n", emptyPoll, "poll", []string{"msg", "poll", "--as", "me"}, empty},
-		{"wait", "cursor=1 inbox=0 receipts=0 gap=true floor_seq=1\n", emptyPoll, "", []string{"msg", "wait", "--as", "me", "--timeout", "2s"}, empty},
+		{"wait", "cursor=1 inbox=0 receipts=0 gap=true floor_seq=1\n", emptyPoll, "", []string{"msg", "wait", "--as", "me", "--since", "0", "--timeout", "2s"}, empty},
 		{"ls", "(no messages)\n", emptyLs, "ls", []string{"msg", "ls"}, empty},
 		{"receipt without a reason", "cursor=1 inbox=0 receipts=1 gap=true floor_seq=1\n  receipt seq=2 MSG-9 ack by=peer\n", noReasonPoll, "poll", []string{"msg", "poll", "--as", "me"}, noReason},
 	} {
@@ -150,7 +150,7 @@ func TestMsgOutputWithPeerTextStartsWithTheNotice(t *testing.T) {
 			}
 		}
 		poll := []string{"msg", "poll", "--as", "me"}
-		wait := []string{"msg", "wait", "--as", "me", "--timeout", "2s"}
+		wait := []string{"msg", "wait", "--as", "me", "--since", "0", "--timeout", "2s"}
 		for _, tc := range []struct {
 			argv []string
 			disp dispatcherFunc

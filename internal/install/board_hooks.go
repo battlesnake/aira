@@ -139,6 +139,22 @@ func installBoardHooks(d installDeps, opts installOpts) error {
 	return writeBoardHooks(d, home, opts.boardHooks, opts.dryRun)
 }
 
+// runBoardWake switches off or on all wakes of stopped sessions. The installed
+// hooks stay, and turn notices go on.
+//
+// covers: AIRA-435
+func runBoardWake(d installDeps, value string) error {
+	paths, err := d.daemonPaths()
+	if err == nil {
+		err = d.boardWake(paths, value == "off")
+	}
+	if err != nil {
+		return unavailable(fmt.Errorf("the daemon did not take --board-wake=%s: %w", value, err))
+	}
+	d.logf("board wake: %s", value)
+	return nil
+}
+
 func resolveBoardHookTargets(d installDeps, home, spec string) ([]string, error) {
 	switch spec {
 	case boardHooksAll:

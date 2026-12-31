@@ -10,8 +10,8 @@ import (
 	"aira/internal/domain"
 )
 
-// boardSession is what the board knows about one agent: what it has read and
-// what it was told.
+// boardSession is what the board knows about one agent: what it has read, what
+// it was told, and when it was last woken.
 //
 // covers: AIRA-435
 type boardSession struct {
@@ -19,20 +19,30 @@ type boardSession struct {
 	readSeq     int64
 	notifiedSeq int64
 	notifiedAt  time.Time
+	wokenAt     time.Time
+	woken       domain.Wake
+	wakesUnread int
+	harness     string
+	sessionID   string
 }
 
 func loadBoardSession(ctx context.Context, conn *sql.Conn, agent string) (boardSession, error) {
 	s := boardSession{agent: agent}
-	var notifiedAt string
-	err := conn.QueryRowContext(ctx, `SELECT read_seq, notified_seq, notified_at FROM board_cursors WHERE agent = ?`, agent).
-		Scan(&s.readSeq, &s.notifiedSeq, &notifiedAt)
+	var notifiedAt, wokenAt string
+	err := conn.QueryRowContext(ctx, `
+		SELECT read_seq, notified_seq, notified_at, woken_at, woken_via, woken_result, woken_reason, wakes_unread, harness, session_id
+		FROM board_cursors WHERE agent = ?`, agent).
+		Scan(&s.readSeq, &s.notifiedSeq, &notifiedAt, &wokenAt, &s.woken.Via, &s.woken.Result, &s.woken.Reason, &s.wakesUnread, &s.harness, &s.sessionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, nil
 	}
 	if err != nil {
 		return s, err
 	}
-	s.notifiedAt, err = parseBoardTime(notifiedAt)
+	if s.notifiedAt, err = parseBoardTime(notifiedAt); err != nil {
+		return s, err
+	}
+	s.wokenAt, err = parseBoardTime(wokenAt)
 	return s, err
 }
 
@@ -148,6 +158,14 @@ func (u unreadBoard) counts(ctx context.Context, conn *sql.Conn, now time.Time) 
 	return counts, err
 }
 
+func (u unreadBoard) notice(ctx context.Context, conn *sql.Conn, now time.Time) (domain.GivenNotice, error) {
+	counts, err := u.counts(ctx, conn, now)
+	return domain.GivenNotice{
+		Agent: u.session.agent, Text: domain.BoardNotice(u.session.agent, counts),
+		Seq: u.head, At: now, PrevSeq: u.session.notifiedSeq, PrevAt: u.session.notifiedAt,
+	}, err
+}
+
 // TakeNotice returns the notice a session is due at a turn start or end and
 // records it as given; Text is empty when none is due. One is due when
 // something unread is new since the last notice, or when a direct message, a
@@ -159,7 +177,10 @@ func (db *DB) TakeNotice(ctx context.Context, in domain.HookCheckInput) (domain.
 	if err := domain.RequireBoardAgent(agent); err != nil {
 		return domain.GivenNotice{}, err
 	}
-	if err := db.recordBoardContact(ctx, agent, in.Workspaces); err != nil {
+	if err := db.TouchBoardContact(ctx, agent, in.Workspaces); err != nil {
+		return domain.GivenNotice{}, err
+	}
+	if err := db.saveHarnessSession(ctx, agent, in.Harness, in.SessionID); err != nil {
 		return domain.GivenNotice{}, err
 	}
 	var notice domain.GivenNotice
@@ -176,15 +197,8 @@ func (db *DB) TakeNotice(ctx context.Context, in domain.HookCheckInput) (domain.
 				return err
 			}
 		}
-		counts, err := u.counts(ctx, conn, now)
-		if err != nil {
-			return err
-		}
-		notice = domain.GivenNotice{
-			Agent: agent, Text: domain.BoardNotice(agent, counts),
-			Seq: u.head, At: now, PrevSeq: u.session.notifiedSeq, PrevAt: u.session.notifiedAt,
-		}
-		return nil
+		notice, err = u.notice(ctx, conn, now)
+		return err
 	}
 	// Most checks find nothing, so look first without the write lock.
 	if err := db.withBoardRead(ctx, decide); err != nil || notice.Text == "" {
@@ -204,9 +218,136 @@ func (db *DB) TakeNotice(ctx context.Context, in domain.HookCheckInput) (domain.
 //
 // covers: AIRA-435
 func (db *DB) WithdrawNotice(ctx context.Context, n domain.GivenNotice) error {
+	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error { return withdrawNotice(ctx, conn, n) })
+}
+
+func withdrawNotice(ctx context.Context, conn *sql.Conn, n domain.GivenNotice) error {
+	_, err := conn.ExecContext(ctx, `UPDATE board_cursors SET notified_seq = ?, notified_at = ? WHERE agent = ? AND notified_seq = ? AND notified_at = ?`,
+		n.PrevSeq, formatBoardTime(n.PrevAt), n.Agent, n.Seq, formatBoardTime(n.At))
+	return err
+}
+
+// saveHarnessSession remembers which harness session agent is.
+func (db *DB) saveHarnessSession(ctx context.Context, agent, harness, sessionID string) error {
+	if harness == "" || sessionID == "" {
+		return nil
+	}
+	var known bool
+	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
+		s, err := loadBoardSession(ctx, conn, agent)
+		known = s.harness == harness && s.sessionID == sessionID
+		return err
+	})
+	if err != nil || known {
+		return err
+	}
 	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `UPDATE board_cursors SET notified_seq = ?, notified_at = ? WHERE agent = ? AND notified_seq = ? AND notified_at = ?`,
-			n.PrevSeq, formatBoardTime(n.PrevAt), n.Agent, n.Seq, formatBoardTime(n.At))
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO board_cursors(agent, harness, session_id, updated_at) VALUES(?, ?, ?, ?)
+			ON CONFLICT(agent) DO UPDATE SET harness = excluded.harness, session_id = excluded.session_id`,
+			agent, harness, sessionID, formatBoardTime(db.boardNowUTC()))
+		return err
+	})
+}
+
+// DecideWake says whether agent is to be woken now, through what route answers
+// for its stored harness session. With act set, an attempt that is due is
+// recorded, with its notice, before it is made: FinishWake must follow.
+//
+// covers: AIRA-435
+func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func(harness, sessionID string) domain.WakeRoute) (domain.WakeDecision, error) {
+	var d domain.WakeDecision
+	decide := func(conn *sql.Conn) error {
+		now := db.boardNowUTC()
+		u, err := loadUnreadBoard(ctx, conn, agent, now)
+		if err != nil {
+			return err
+		}
+		s := u.session
+		d = domain.WakeDecision{SessionID: s.sessionID}
+		if !s.wokenAt.IsZero() {
+			last := s.woken
+			last.At = s.wokenAt.Format(time.RFC3339)
+			d.Last, d.LastAt = &last, s.wokenAt
+		}
+		if d.Off, err = loadWakeOff(ctx, conn); err != nil {
+			return err
+		}
+		d.Wake, d.Attempt = domain.DecideWake(domain.WakeState{
+			Off: d.Off, UrgentSeq: u.urgentSeq, NotifiedSeq: s.notifiedSeq, NotifiedAt: s.notifiedAt,
+			WokenAt: s.wokenAt, WakesUnread: s.wakesUnread,
+		}, route(s.harness, s.sessionID), now)
+		if d.Attempt {
+			d.Notice, err = u.notice(ctx, conn, now)
+		}
+		return err
+	}
+	// Most decisions make no attempt, so look first without the write lock.
+	if err := db.withBoardRead(ctx, decide); err != nil || !act || !d.Attempt {
+		return d, err
+	}
+	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		if err := decide(conn); err != nil || !d.Attempt {
+			return err
+		}
+		at := formatBoardTime(d.Notice.At)
+		if err := saveNotified(ctx, conn, agent, d.Notice.Seq, d.Notice.At, at); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `UPDATE board_cursors SET woken_at = ?, woken_via = ?, woken_result = ?, woken_reason = '', wakes_unread = wakes_unread + 1 WHERE agent = ?`,
+			at, d.Wake.Via, string(d.Wake.Result), agent)
+		return err
+	})
+	return d, err
+}
+
+// FinishWake records what an attempt came to. One that may have told nobody
+// takes its notice back.
+func (db *DB) FinishWake(ctx context.Context, n domain.GivenNotice, outcome domain.WakeOutcome) error {
+	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `UPDATE board_cursors SET woken_result = ?, woken_reason = ? WHERE agent = ? AND woken_at = ?`,
+			string(outcome.Result), outcome.Reason, n.Agent, formatBoardTime(n.At)); err != nil || outcome.Result == domain.WakeHanded {
+			return err
+		}
+		return withdrawNotice(ctx, conn, n)
+	})
+}
+
+// WakeTargets lists the agents that the daemon itself can push to and that have
+// wakes left. The others are asked about when they connect.
+func (db *DB) WakeTargets(ctx context.Context) ([]string, error) {
+	var agents []string
+	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `SELECT agent FROM board_cursors WHERE harness = 'codex' AND wakes_unread < ?`, domain.BoardWakeLimit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var agent string
+			if err := rows.Scan(&agent); err != nil {
+				return err
+			}
+			agents = append(agents, agent)
+		}
+		return rows.Err()
+	})
+	return agents, err
+}
+
+func loadWakeOff(ctx context.Context, conn *sql.Conn) (bool, error) {
+	var off bool
+	err := conn.QueryRowContext(ctx, `SELECT int_val FROM board_meta WHERE key = 'wake_off'`).Scan(&off)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return off, err
+}
+
+// SetWakeOff stores the owner's switch for all wakes.
+func (db *DB) SetWakeOff(ctx context.Context, off bool) error {
+	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `INSERT INTO board_meta(key, int_val) VALUES('wake_off', ?) ON CONFLICT(key) DO UPDATE SET int_val = excluded.int_val`, off)
 		return err
 	})
 }

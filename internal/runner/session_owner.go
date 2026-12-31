@@ -158,3 +158,18 @@ func ShortConfineSessionOwner(owner string) (string, bool) {
 	}
 	return "", false
 }
+
+// IsSessionName reports whether name is the one that the harness session id
+// gives, so that a wake for name can go to that session. A Codex id must be a
+// UUID as well: codex also takes a thread name where it takes an id.
+//
+// covers: AIRA-435
+func IsSessionName(harness, id, name string) bool {
+	for _, h := range sessionHarnesses {
+		if h.Name == harness {
+			derived, ok := FormatSessionIdentity(h.Prefix, id)
+			return ok && derived == name && (harness != "codex" || isCanonicalLowerUUID(id))
+		}
+	}
+	return false
+}

@@ -131,13 +131,16 @@ aira msg post "Schema migration landed on main; ready for UI wiring" \
 aira msg wait --as backend --receipts-for MSG-17 --timeout 15m
 ```
 
-### Zero-token background inbox waiter
+### Wait at no token cost
 
-`aira msg wait` blocks inside `aira-daemon` on an in-process broadcast channel (captured before scanning SQLite, so wakeups are never lost), wakes in `< 1 ms` on matching events, and automatically reconnects across daemon restarts:
+`aira msg wait` blocks inside `aira-daemon` until a direct message, a `nack` or a `done` needs you, prints the [notice](#4-harness-post-turn-hooks) and ends. It returns no message and marks nothing read; `aira msg poll` does. It reconnects across daemon restarts:
 
 ```sh
-aira msg wait --as frontend --timeout 10m
+aira msg wait --as frontend --timeout 10m && aira msg poll --as frontend
 ```
+
+- **One waiter per name:** a newer one makes the older one end silently with exit `0`.
+- With `--receipts-for`, `--since` or a filter it returns what matches instead of a notice, broadcasts included: `aira msg wait --as frontend --channel handoff --timeout 10m`.
 
 ### Poll, inspect, and receipt
 
@@ -197,6 +200,21 @@ The counts are what the next `aira msg poll` returns, and read `at least N` when
 - **Subagents are not told and not registered** in `agy` (research subagents and swarm workers) and OpenCode. Write to the main session.
 - **No check at turn end** in `agy` after an error, a cancel or a limit, or when a notice already continued the turn.
 - **OpenCode 1 is not supported.** Its plugin API is different.
+
+### Is the session I write to woken?
+
+`aira msg post --to <agent>` answers with `wake`, and warns when it is `not-woken`; `aira msg show MSG-n` repeats it later.
+
+| `wake` | Meaning |
+|---|---|
+| `handed` | The session's wake route took the notice. The received time in `aira msg show` is the proof that it read the message |
+| `waiting` | It was told or woken less than 10 minutes ago; the next attempt has a time |
+| `unknown`, `pending` | The attempt was cut off, or the plugin has not reported yet |
+| `not-woken` | With the reason: no wake channel, an assigned name, 3 wakes unanswered, or wake is off. It is told at its next turn; if it waits for its user, tell the user |
+
+Only a direct message, a `nack` and a `done` wake a session: at most once in 10 minutes, and at most 3 times until it reads. A wake carries the notice, never the message. Broadcasts and `ack` wait for the next turn.
+
+**To switch it off:** `aira install --board-wake=off` (`=on` to undo). The daemon remembers it. Turn notices go on.
 
 ### Install or manage hooks
 

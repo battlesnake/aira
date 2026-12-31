@@ -211,6 +211,9 @@ type installOpts struct {
 	// boardHooksOff (=off: remove AIRA-managed hooks), or a normalized
 	// comma-separated harness subset (claude,agy,codex,opencode).
 	boardHooks string
+	// boardWake is --board-wake: "", "on" or "off". It stands alone: it tells the
+	// daemon and installs nothing.
+	boardWake string
 	// registerProject records a project root in $XDG_CONFIG_HOME/aira/installs.json.
 	registerProject string
 }
@@ -306,6 +309,7 @@ type installDeps struct {
 	daemonStatus    func(daemon.Paths) daemon.StatusInfo
 	daemonStop      func(daemon.Paths) error
 	verbUse         func(daemon.Paths, int) (store.VerbUseReport, error)
+	boardWake       func(paths daemon.Paths, off bool) error
 	sleep           func(time.Duration)
 	// readMemAvailable is THE MemAvailable reader (daemon.ReadMemAvailable, the
 	// same one the watchdog and the AIRA-103/106 effective ceiling use), crossing
@@ -398,6 +402,7 @@ func realInstallDeps() installDeps {
 		logf:        func(format string, args ...any) { fmt.Printf(format+"\n", args...) },
 		daemonPaths: daemon.PathsFromEnv, daemonStatus: daemon.Status, daemonStop: daemon.Stop, sleep: time.Sleep,
 		verbUse:          daemon.FetchVerbUse,
+		boardWake:        daemon.SetBoardWake,
 		readMemAvailable: daemon.ReadMemAvailable,
 		sliceUnit:        defaultSliceUnit, anchorUnit: defaultAnchorUnit, daemonUnit: defaultDaemonUnit,
 		cgroupRoot: cgroupRoot, etcRoot: defaultEtcRoot,
@@ -418,6 +423,9 @@ func Run(args []string, stdout io.Writer) error {
 	}
 	if opts.registerProject != "" {
 		return runRegisterProject(d, opts)
+	}
+	if opts.boardWake != "" {
+		return runBoardWake(d, opts.boardWake)
 	}
 	return runInstall(d, opts)
 }
@@ -469,6 +477,14 @@ func parseInstallArgs(args []string) (installOpts, error) {
 				}
 				opts.boardHooks = parsed
 			}
+		case "board-wake":
+			if value != "on" && value != "off" {
+				return opts, argumentInvalid("--board-wake takes =on or =off")
+			}
+			if len(args) > 1 {
+				return opts, argumentInvalid("--board-wake is given alone: it tells the running daemon and installs nothing")
+			}
+			opts.boardWake = value
 		case "allow-overcommit", "dry-run", "status":
 			if hasValue {
 				return opts, argumentInvalid(fmt.Sprintf("option --%s does not take a value", name))

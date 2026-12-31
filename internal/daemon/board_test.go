@@ -466,13 +466,12 @@ func TestBoardLostWakeupDeterministicWindow(t *testing.T) {
 }
 
 func TestBoardLostWakeupRaceStress(t *testing.T) {
-	// 100 concurrent writers + waiters (using 50 concurrent waiters so we stay
-	// comfortably below MaxMsgWaitSlots=64, each waiting for 2 writers = 100
-	// concurrent writers total). Every waiter must receive both of its messages
-	// with zero lost wakeups and zero data races under -race.
+	// Every waiter must receive all of its messages from concurrent writers, with
+	// no lost wakeup and no data race. Every post makes every waiter scan the
+	// store, which is slow under -race, so the numbers are small.
 	const (
-		numWaiters       = 50
-		writersPerWaiter = 2
+		numWaiters       = 15
+		writersPerWaiter = 3
 		totalWriters     = numWaiters * writersPerWaiter
 	)
 	paths := testPaths(t)
@@ -732,6 +731,7 @@ func TestBoardWaitPeerDisconnectReleasesSlotImmediately(t *testing.T) {
 			Verb: "msg-wait",
 			Args: map[string]any{
 				"agent":      "alice",
+				"since":      0,
 				"timeout_ms": int64(30000),
 			},
 		},

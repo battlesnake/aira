@@ -66,7 +66,7 @@ Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scrip
 
 ```sh
 aira msg post "API schema updated; ready for frontend" --to frontend --ticket FOO-42 --kind handoff
-aira msg wait --as frontend --timeout 10m       # wakes in <1 ms, zero polling tokens
+aira msg wait --as frontend --timeout 10m       # ends when a message needs you, zero polling tokens
 aira msg ack MSG-17 --as frontend --reason "picking up now"
 ```
 

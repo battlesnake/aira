@@ -23,10 +23,17 @@ const (
 // exchangeMsgWait is the injectable long-poll socket seam for WaitClientSM.
 var exchangeMsgWait = daemon.ExchangeLongWait
 
-// msgWaitWireResult decodes a `msg-wait` response payload (PollResult + optional daemon-shutdown EOF flag).
+// msgWaitWireResult decodes a `msg-wait` response payload: a PollResult for a
+// scoped wait, a notice or a silent end for an unscoped one, and for both the
+// daemon-shutdown EOF flag.
 type msgWaitWireResult struct {
 	domain.PollResult
-	EOF bool `json:"eof,omitempty"`
+	domain.WaiterResult
+}
+
+// done reports whether the wait has its answer.
+func (r msgWaitWireResult) done() bool {
+	return len(r.Inbox) > 0 || len(r.Receipts) > 0 || r.Gap || r.Notice != "" || r.Closed
 }
 
 // waitClientState is the unexported state of WaitClientSM (SM-8).
@@ -228,7 +235,7 @@ func (sm *WaitClientSM) Transition(ev waitClientEvent, now time.Time) (waitClien
 
 		case waitEventDaemonEOF:
 			sm.seenDaemon = true
-			if ev.result != nil && (len(ev.result.Inbox) > 0 || len(ev.result.Receipts) > 0 || ev.result.Gap) {
+			if ev.result != nil && ev.result.done() {
 				return sm.finishDone(0, ev.result, nil), nil
 			}
 			rem, hasBudget := sm.remaining(now)
@@ -377,6 +384,7 @@ func normaliseMsgWaitResult(res msgWaitWireResult) msgWaitWireResult {
 	return res
 }
 
+// runMsgWaitLoop waits and prints the answer.
 func runMsgWaitLoop(
 	ctx context.Context,
 	pollIn domain.PollInput,
@@ -386,6 +394,41 @@ func runMsgWaitLoop(
 	injected Dispatcher,
 	deps msgWaitDeps,
 ) int {
+	result, failure, exit := waitForBoard(ctx, pollIn, totalTimeout, injected, deps)
+	switch {
+	case failure != nil:
+		return render(*failure, renderJSON, stdout, stderr)
+	case result == nil || result.Closed:
+		return exit
+	case result.Notice != "":
+		if renderJSON {
+			return render(core.Response{OK: true, Code: "OK", Data: result.WaiterResult}, true, stdout, stderr)
+		}
+		_, _ = fmt.Fprintln(stdout, result.Notice)
+		return exit
+	}
+	resp := core.MarkPeerText(core.VerbMsgWait, core.Response{OK: true, Code: "OK", Data: result.PollResult})
+	if renderJSON {
+		return render(resp, true, stdout, stderr)
+	}
+	printNotice(resp, stdout)
+	renderMsgPollHuman(result.PollResult, stdout)
+	return exit
+}
+
+// waitForBoard blocks until the daemon answers the wait, over daemon restarts.
+// It returns the answer or the failure, neither after a signal, and the exit code.
+func waitForBoard(
+	ctx context.Context,
+	pollIn domain.PollInput,
+	totalTimeout time.Duration,
+	injected Dispatcher,
+	deps msgWaitDeps,
+) (*msgWaitWireResult, *core.Response, int) {
+	internal := func(err error) (*msgWaitWireResult, *core.Response, int) {
+		exit := codes.ExitForCode("E_INTERNAL")
+		return nil, &core.Response{Code: "E_INTERNAL", Error: "E_INTERNAL: " + err.Error(), Exit: exit}, exit
+	}
 	nowFn := deps.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -409,7 +452,8 @@ func runMsgWaitLoop(
 	if injected == nil && exchangeFn == nil {
 		paths, err := daemon.PathsFromEnv()
 		if err != nil {
-			return render(transportErrorResponse(err), renderJSON, stdout, stderr)
+			resp := transportErrorResponse(err)
+			return nil, &resp, resp.Exit
 		}
 		socketPath = paths.SocketPath
 		exchangeFn = exchangeMsgWait
@@ -436,28 +480,13 @@ func runMsgWaitLoop(
 	sm := newWaitClientSM(nowFn(), totalTimeout, minB, maxB)
 	action, err := sm.Transition(waitClientEvent{kind: waitEventStart}, nowFn())
 	if err != nil {
-		return render(core.Response{Code: "E_INTERNAL", Error: "E_INTERNAL: " + err.Error(), Exit: codes.ExitForCode("E_INTERNAL")}, renderJSON, stdout, stderr)
+		return internal(err)
 	}
 
 	for {
 		switch action.kind {
 		case waitActionDone:
-			if action.exitCode == 130 {
-				return 130
-			}
-			if action.result != nil {
-				resp := core.MarkPeerText(core.VerbMsgWait, core.Response{OK: true, Code: "OK", Data: action.result.PollResult})
-				if renderJSON {
-					return render(resp, true, stdout, stderr)
-				}
-				printNotice(resp, stdout)
-				renderMsgPollHuman(action.result.PollResult, stdout)
-				return 0
-			}
-			if action.errResp != nil {
-				return render(*action.errResp, renderJSON, stdout, stderr)
-			}
-			return action.exitCode
+			return action.result, action.errResp, action.exitCode
 
 		case waitActionSleep:
 			if !sleepFn(ctx, action.sleep) {
@@ -466,7 +495,7 @@ func runMsgWaitLoop(
 			}
 			action, err = sm.Transition(waitClientEvent{kind: waitEventBackoffElapsed}, nowFn())
 			if err != nil {
-				return render(core.Response{Code: "E_INTERNAL", Error: "E_INTERNAL: " + err.Error(), Exit: codes.ExitForCode("E_INTERNAL")}, renderJSON, stdout, stderr)
+				return internal(err)
 			}
 
 		case waitActionExchange:
@@ -574,7 +603,7 @@ func runMsgWaitLoop(
 				action, _ = sm.Transition(waitClientEvent{kind: waitEventDaemonEOF, result: &wireRes}, nowFn())
 				continue
 			}
-			if len(wireRes.Inbox) == 0 && len(wireRes.Receipts) == 0 && !wireRes.Gap {
+			if !wireRes.done() {
 				// Defensive: daemon returned empty OK without EOF; treat as timeout if budget expired, else reconnect.
 				action, _ = sm.Transition(waitClientEvent{kind: waitEventDaemonEOF, result: &wireRes}, nowFn())
 				continue

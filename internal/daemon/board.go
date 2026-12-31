@@ -61,6 +61,25 @@ func (s *Server) resolvedMsgWaitSlots() chan struct{} {
 	return slots
 }
 
+// serveBoard answers one board request. The returned function must be told
+// whether the answer was written: what a session was told depends on it.
+func (s *Server) serveBoard(ctx context.Context, verb string, args map[string]any) (core.Response, func(written bool)) {
+	switch {
+	case verb == core.VerbMsgHookCheck:
+		return s.boardHookCheck(ctx, args)
+	case verb == core.VerbMsgWait && !scopedWait(args):
+		return s.boardWait(ctx, args)
+	}
+	return s.handleBoardRequest(ctx, verb, args), func(bool) {}
+}
+
+// scopedWait reports whether the caller of msg-wait asks for a view of its own,
+// which returns messages. Without one a wait only wakes.
+func scopedWait(args map[string]any) bool {
+	var in domain.PollInput
+	return decodeBoardArgs(args, &in) == nil && in.Scoped()
+}
+
 // handleBoardRequest dispatches projectless `msg-*` verbs without calling
 // storeForScope, so global messageboard operations work from any directory or
 // repository.
@@ -92,6 +111,8 @@ func (s *Server) handleBoardRequest(ctx context.Context, verb string, args map[s
 		return s.handleBoardClose(ctx, bs, args)
 	case "msg-redact":
 		return s.handleBoardRedact(ctx, bs, args)
+	case core.VerbMsgWakeSwitch:
+		return s.handleBoardWakeSwitch(ctx, bs, args)
 	case "msg-ticket-summary":
 		return s.handleBoardTicketSummary(ctx, bs, args)
 	default:
@@ -114,6 +135,14 @@ func (s *Server) handleBoardPost(ctx context.Context, bs domain.BoardStore, args
 	}
 	if !res.Idempotent {
 		s.boardNotifier.Notify()
+	}
+	if to := res.Message.To; to != "" {
+		wake := s.wakeBoardAgent(ctx, bs, to)
+		res.Wake = &wake
+		// A name nobody has used says so already.
+		if res.Warning == "" {
+			res.Warning = domain.WakeWarning(to, wake)
+		}
 	}
 	resp := core.Response{OK: true, Code: "OK", Data: res}
 	if res.Warning != "" {
@@ -165,10 +194,33 @@ func (s *Server) handleBoardReceipt(ctx context.Context, bs domain.BoardStore, a
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	if !res.Idempotent {
+	s.receiptsStored(ctx, bs, []domain.ReceiptResult{res})
+	return core.Response{OK: true, Code: "OK", Data: res}
+}
+
+// receiptsStored tells the waits, and wakes the senders whose message was refused
+// or finished: a stopped sender may wait for just that.
+func (s *Server) receiptsStored(ctx context.Context, bs domain.BoardStore, results []domain.ReceiptResult) {
+	news := false
+	wake := map[string]bool{}
+	for _, res := range results {
+		if res.Idempotent {
+			continue
+		}
+		news = true
+		if res.Receipt.State != domain.ReceiptStateNacked && res.Receipt.State != domain.ReceiptStateDone {
+			continue
+		}
+		if msg, err := bs.GetMessage(ctx, res.Receipt.MsgID, "", false); err == nil {
+			wake[msg.From] = true
+		}
+	}
+	if news {
 		s.boardNotifier.Notify()
 	}
-	return core.Response{OK: true, Code: "OK", Data: res}
+	for sender := range wake {
+		s.wakeBoardAgent(ctx, bs, sender)
+	}
 }
 
 func (s *Server) executeReceiptBatch(ctx context.Context, bs domain.BoardStore, items []domain.ReceiptInput) core.Response {
@@ -184,12 +236,7 @@ func (s *Server) executeReceiptBatch(ctx context.Context, bs domain.BoardStore, 
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	for _, res := range results {
-		if !res.Idempotent {
-			s.boardNotifier.Notify()
-			break
-		}
-	}
+	s.receiptsStored(ctx, bs, results)
 	return core.Response{OK: true, Code: "OK", Data: MsgReceiptBatchResponse{Results: results}}
 }
 
@@ -240,11 +287,6 @@ func (s *Server) handleBoardWait(ctx context.Context, bs domain.BoardStore, args
 	}
 	if err := req.PollInput.Validate(); err != nil {
 		return boardStoreErrorResponse(err)
-	}
-	// A wait runs in the background, where no model may ever see its output: it
-	// leaves the unread messages unread.
-	if !req.Scoped() {
-		req.Peek = true
 	}
 	return s.runBoardWait(ctx, bs, req.PollInput, time.Duration(timeoutMS)*time.Millisecond, WaitTimeoutError)
 }
@@ -358,6 +400,9 @@ func (s *Server) handleBoardShow(ctx context.Context, bs domain.BoardStore, args
 	msg, err := bs.GetMessage(ctx, msgID, req.Agent, full)
 	if err != nil {
 		return boardStoreErrorResponse(err)
+	}
+	if msg.To != "" {
+		msg.Wake = s.showWake(ctx, bs, msg)
 	}
 	return core.Response{OK: true, Code: "OK", Data: msg}
 }

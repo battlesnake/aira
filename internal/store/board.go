@@ -489,11 +489,12 @@ func loadReadSeq(ctx context.Context, conn *sql.Conn, agent string) (int64, erro
 	return seq, err
 }
 
-// advanceReadSeq moves agent's read position forward to seq and never back.
+// advanceReadSeq moves agent's read position forward to seq and never back. A
+// session that reads is awake, so its wakes count from 0 again.
 func advanceReadSeq(ctx context.Context, conn *sql.Conn, agent string, seq int64, nowStr string) error {
 	_, err := conn.ExecContext(ctx, `
 		INSERT INTO board_cursors(agent, read_seq, updated_at) VALUES(?, ?, ?)
-		ON CONFLICT(agent) DO UPDATE SET read_seq = excluded.read_seq, updated_at = excluded.updated_at
+		ON CONFLICT(agent) DO UPDATE SET read_seq = excluded.read_seq, wakes_unread = 0, updated_at = excluded.updated_at
 		WHERE excluded.read_seq > read_seq`, agent, seq, nowStr)
 	return err
 }
@@ -1115,7 +1116,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 
 	// Every poll is a contact, a peek included: the row is what makes the nudge
 	// (a peek) and the poll it asks for agree.
-	if err := db.recordBoardContact(ctx, agent, input.Workspaces); err != nil {
+	if err := db.TouchBoardContact(ctx, agent, input.Workspaces); err != nil {
 		return domain.PollResult{}, err
 	}
 

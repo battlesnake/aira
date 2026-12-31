@@ -60,7 +60,6 @@ func TestWhichCommandsRecordAReceivedMessage(t *testing.T) {
 		{"poll --peek", []string{"poll", "--as", reader, "--peek"}, ""},
 		{"scoped peek", []string{"poll", "--as", reader, "--peek", "--since", "0"}, ""},
 		{"hook check", nil, ""},
-		{"unscoped wait", []string{"wait", "--as", reader, "--timeout", "5s"}, ""},
 		{"ls", []string{"ls"}, ""},
 		{"show by the sender", []string{"show", "MSG", "--as", "sender"}, ""},
 		{"show with no name", []string{"show", "MSG"}, ""},

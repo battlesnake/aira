@@ -78,7 +78,7 @@ func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 		{"subverb": "nack", "usage": "aira msg nack <msg-id>... --reason R [--as A]"},
 		{"subverb": "done", "usage": "aira msg done <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "poll", "usage": "aira msg poll [--as A] [--peek] [--since N|auto] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]; returns what is unread and marks it read, except with --peek, --since, --receipts-for or a filter"},
-		{"subverb": "wait", "usage": "aira msg wait [--as A] [--timeout D] [--since N|auto] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full]"},
+		{"subverb": "wait", "usage": "aira msg wait [--as A] [--timeout D]; ends with a notice when a direct message, nack or done needs you: then run aira msg poll. With [--since N] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full] it returns what matches instead"},
 		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]; replaces the broadcasts of your own projects, which you get by default; without a scope it brings them back"},
 		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no broadcasts, only direct messages and receipts"},
 		{"subverb": "agents", "usage": "aira msg agents [--project P]; the names to use with --to"},
@@ -350,12 +350,35 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if result.Audience != nil {
 		suffix += fmt.Sprintf(" audience=%d (sessions seen in the last %d h; some may have ended)", *result.Audience, int(domain.BoardActiveWindow.Hours()))
 	}
+	if result.Wake != nil {
+		suffix += " wake=" + wakeText(*result.Wake)
+	}
 	_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
 		result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)
 	for _, warning := range resp.Warnings {
 		_, _ = fmt.Fprintln(stderr, "warning: "+warning)
 	}
 	return 0
+}
+
+// wakeText says in one line whether a session is woken.
+//
+// covers: AIRA-435
+func wakeText(w domain.Wake) string {
+	text := string(w.Result)
+	switch {
+	case w.Result == domain.WakeWaiting && w.At != "":
+		text += ": " + w.Reason + " " + w.At + ", next attempt " + w.NextAt
+	case w.Reason != "":
+		text += ": " + w.Reason
+	}
+	if w.Via != "" {
+		text += " via " + w.Via
+		if w.At != "" {
+			text += " " + w.At
+		}
+	}
+	return text
 }
 
 func runMsgReceipt(ctx context.Context, state domain.ReceiptState, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
@@ -845,6 +868,9 @@ func renderMsgReceivedHuman(m domain.Message, stdout io.Writer) {
 			at = minute(m.Deliveries[0].ReceivedAt)
 		}
 		_, _ = fmt.Fprintf(stdout, "  received: %s\n", at)
+		if m.Wake != nil {
+			_, _ = fmt.Fprintf(stdout, "  wake: %s\n", wakeText(*m.Wake))
+		}
 		return
 	}
 	_, _ = fmt.Fprintf(stdout, "  audience now: %d (sessions that receive it and used the board in the last %d hours)\n", len(m.Audience), int(domain.BoardActiveWindow.Hours()))

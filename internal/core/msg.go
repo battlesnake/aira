@@ -27,6 +27,8 @@ const (
 	VerbMsgAgents        = "msg-agents"
 	// VerbMsgHookCheck asks what a session is to be told at a turn start or end.
 	VerbMsgHookCheck = "msg-hook-check"
+	// VerbMsgWakeSwitch turns all wakes off or on.
+	VerbMsgWakeSwitch = "msg-wake-switch"
 )
 
 // MsgMCPToolName is the single folded projectless MCP tool name for the board.
@@ -46,6 +48,7 @@ var msgDaemonVerbs = map[string]bool{
 	VerbMsgTicketSummary: true,
 	VerbMsgAgents:        true,
 	VerbMsgHookCheck:     true,
+	VerbMsgWakeSwitch:    true,
 }
 
 var msgSubverbs = []string{
