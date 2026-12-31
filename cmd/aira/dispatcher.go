@@ -370,6 +370,7 @@ func (d *daemonDispatcher) dispatchConfineManagementOnce(ctx context.Context, re
 		// the only honest answer: with the daemon unreachable nobody knows what is
 		// charged to whom.
 		runner.ApplyConfineScopeReserves(result.Scopes, nil)
+		runner.ApplyConfineScopeCPU(result.Scopes, nil)
 		return core.Response{OK: true, Code: "OK", Data: result}
 	}
 	selector, _ := request.Args["selector"].(string)

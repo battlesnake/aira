@@ -275,7 +275,8 @@ type ConfineRecord struct {
 	// collapsing the two would draw an unreadable scope as an idle one.
 	CPUUsageUsec *int64 `json:"cpu_usage_usec"`
 	// CPUReserved is the CPU slots the admission ledger holds for the scope
-	// (AIRA-442); nil when the daemon holds no admission record of it.
+	// (AIRA-442); nil when the daemon holds no admission record of it, and on a
+	// queued row, which holds none yet.
 	CPUReserved *int64 `json:"cpu_reserved"`
 	// ReserveBytes is what the daemon's admission ledger CHARGES this scope right
 	// now — its share of the `slice reserve: <granted>` total the same reply
@@ -368,7 +369,29 @@ type ConfineRecord struct {
 	RunEstimate        *RunEstimate `json:"run_estimate"`
 	RunEstimateUnknown string       `json:"run_estimate_unknown,omitempty"`
 	RunStartedMS       *int64       `json:"run_started_ms,omitempty"`
-	UnevaluatedFields  []string     `json:"unevaluated_fields,omitempty"`
+	// UnevaluatedFields is the ConfineMarkerFields names of what was not evaluated.
+	UnevaluatedFields []string `json:"unevaluated_fields,omitempty"`
+}
+
+// ConfineMarkerFields gives, for each name that can stand in
+// ConfineRecord.UnevaluatedFields, the JSON fields it says were not evaluated: all
+// of them, and no others. A name that is not here marks nothing.
+var ConfineMarkerFields = map[string][]string{
+	"populated":             {"populated"},
+	"rss":                   {"rss_bytes"},
+	"peak":                  {"peak_rss"},
+	"subtree_populated":     {"subtree_populated"},
+	"supervisor_live":       {"supervisor_live"},
+	"age":                   {"age_seconds"},
+	"cap":                   {"cap"},
+	"command":               {"command"},
+	"cwd":                   {"cwd"},
+	"repo":                  {"repo", "repo_name"},
+	"pane":                  {"pane"},
+	"cpu":                   {"cpu_usage_usec"},
+	ConfineCPUReservedFacet: {"cpu_reserved"},
+	ConfineReserveFacet:     {"reserve_bytes"},
+	ConfineVRAMFacet:        {"vram_bytes"},
 }
 
 // The `aira confine --priority` vocabulary (AIRA-340), spelled once: the CLI
