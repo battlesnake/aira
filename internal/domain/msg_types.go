@@ -26,6 +26,7 @@ const (
 	CodeMsgExpired             = "E_MSG_EXPIRED"
 	CodeMsgRedacted            = "E_MSG_REDACTED"
 	CodeMsgCursorRegression    = "E_MSG_CURSOR_REGRESSION"
+	CodeMsgRateLimited         = "E_MSG_RATE_LIMITED"
 
 	// Exit 2 — bad request / invalid target / malformed input.
 	CodeMsgInvalid          = "E_MSG_INVALID"
@@ -598,6 +599,11 @@ type PostInput struct {
 	TTLSeconds     int64       `json:"ttl_seconds,omitempty"`
 	ExpiresAt      string      `json:"expires_at,omitempty"`
 	IdempotencyKey string      `json:"idempotency_key,omitempty"`
+	// All addresses every session on the machine. The message is stored with
+	// the project BoardEveryProject.
+	All bool `json:"all,omitempty"`
+	// DryRun evaluates the post, reports its audience and stores nothing.
+	DryRun bool `json:"dry_run,omitempty"`
 }
 
 // Normalised validates and canonicalizes PostInput without mutating wall-clock
@@ -626,7 +632,10 @@ func (in PostInput) Normalised() (PostInput, error) {
 	if err := ValidateBoardLabel("ticket", in.Ticket); err != nil {
 		return PostInput{}, err
 	}
-	if in.To == "" && in.Project == "" && in.Channel == "" && in.Ticket == "" {
+	if in.All && (in.To != "" || in.Project != "") {
+		return PostInput{}, newBoardError(CodeMsgInvalid, "a post to every session (all) takes no to and no project")
+	}
+	if !in.All && in.To == "" && in.Project == "" && in.Channel == "" && in.Ticket == "" {
 		return PostInput{}, newBoardError(CodeMsgAudienceRequired, "the message has no audience; add --project <P> to reach the sessions working in a project, or --to <agent> to reach one (`aira msg agents` lists the names)")
 	}
 	in.Kind = MessageKind(strings.ToLower(strings.TrimSpace(string(in.Kind))))
@@ -705,6 +714,7 @@ func (in PostInput) CanonicalDigest() string {
 		Body       string      `json:"body"`
 		TTLSeconds int64       `json:"ttl_seconds"`
 		ExpiresAt  string      `json:"expires_at"`
+		All        bool        `json:"all,omitempty"`
 	}{
 		From:       in.From,
 		To:         in.To,
@@ -716,6 +726,7 @@ func (in PostInput) CanonicalDigest() string {
 		Body:       in.Body,
 		TTLSeconds: in.TTLSeconds,
 		ExpiresAt:  in.ExpiresAt,
+		All:        in.All,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -729,6 +740,11 @@ type PostResult struct {
 	// Audience counts the agents active within BoardActiveWindow that receive
 	// the message. It is nil when the count could not be made.
 	Audience *int `json:"audience,omitempty"`
+	// Recipients names the audience, most recently seen first, up to
+	// DefaultMsgListLimit names.
+	Recipients []string `json:"recipients,omitempty"`
+	// DryRun says that nothing was stored: Message has no ID and no Seq.
+	DryRun bool `json:"dry_run,omitempty"`
 	// Warning is set when nobody is known to receive the message. The daemon
 	// sends it in the response's warnings.
 	Warning string `json:"-"`
@@ -989,5 +1005,5 @@ type BoardStore interface {
 	CloseMessage(ctx context.Context, input CloseInput) (CloseResult, error)
 	RedactMessage(ctx context.Context, input RedactInput) (RedactResult, error)
 	TicketThreadSummary(ctx context.Context, ticketID string) (TicketThreadSummary, error)
-	ListAgents(ctx context.Context, project string) (ListAgentsResult, error)
+	ListAgents(ctx context.Context, project, harness string) (ListAgentsResult, error)
 }

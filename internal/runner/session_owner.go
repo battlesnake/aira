@@ -66,6 +66,19 @@ func SessionHarnessKindFromEnv() string {
 	return UnknownHarness
 }
 
+// SessionHarnessOf names the harness whose prefix identity carries, else
+// UnknownHarness: a name that somebody chose says nothing about its harness.
+//
+// covers: AIRA-436
+func SessionHarnessOf(identity string) string {
+	for _, harness := range sessionHarnesses {
+		if strings.HasPrefix(identity, harness.Prefix) {
+			return harness.Name
+		}
+	}
+	return UnknownHarness
+}
+
 // FormatSessionIdentity formats a harness session id as `<prefix><sanitized>`,
 // truncated to the identity bound and valid under ValidateConfineIdentity. A
 // value with nothing usable in it returns ok=false. A canonical Claude session

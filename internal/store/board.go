@@ -737,6 +737,9 @@ func compactBoardInTx(ctx context.Context, conn *sql.Conn, logSM *domain.BoardLo
 
 // --- domain.BoardStore Implementation (12 methods) ---
 
+// errBoardDryRun rolls a dry-run post back.
+var errBoardDryRun = errors.New("dry run")
+
 // PostMessage validates, enforces IdempotencyGateSM, allocates seq via BoardLogSM,
 // constructs MessageSM, appends board_events, and runs one bounded retention pass.
 func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.PostResult, error) {
@@ -747,6 +750,9 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 	digest := ""
 	if norm.IdempotencyKey != "" {
 		digest = norm.CanonicalDigest()
+	}
+	if norm.All {
+		norm.Project = domain.BoardEveryProject
 	}
 	refsJSON, err := encodeRefsJSON(norm.Refs)
 	if err != nil {
@@ -788,6 +794,12 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 				msg.Receipts = &sum
 				result = domain.PostResult{Message: msg, Idempotent: true}
 				return nil
+			}
+		}
+
+		if norm.All {
+			if rateErr := checkEveryoneRate(ctx, conn, norm.From, now); rateErr != nil {
+				return rateErr
 			}
 		}
 
@@ -856,16 +868,24 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 		emptySum := domain.ReceiptSummary{}
 		msg.Receipts = &emptySum
 		result = domain.PostResult{Message: msg, Idempotent: false}
+		if norm.DryRun {
+			// Roll back, so a dry run is the real post up to here, refusals included.
+			result.Message.ID, result.Message.Seq = "", 0
+			return errBoardDryRun
+		}
 		return nil
 	})
-	if err != nil {
+	result.DryRun = norm.DryRun
+	if err != nil && !errors.Is(err, errBoardDryRun) {
 		return domain.PostResult{}, err
 	}
 	// The message is stored. A failed count must not turn that into an error.
-	if audience, warning, err := db.boardAudience(ctx, result.Message); err != nil {
+	if names, warning, err := db.boardAudience(ctx, result.Message); err != nil {
 		result.Warning = fmt.Sprintf("audience not evaluated: %v", err)
 	} else {
+		audience := len(names)
 		result.Audience, result.Warning = &audience, warning
+		result.Recipients = names[:min(audience, domain.DefaultMsgListLimit)]
 	}
 	return result, nil
 }
