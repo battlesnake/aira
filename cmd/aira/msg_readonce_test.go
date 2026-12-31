@@ -138,7 +138,7 @@ func TestBoardE2E_AnUnscopedWaitOnlyWakes(t *testing.T) {
 		t.Errorf("poll = %q", got)
 	}
 
-	// The owner's switch: a waiter that connects ends at once without a word.
+	// The owner's switch: a waiter stays, unanswered.
 	paths, err := daemon.PathsFromEnv()
 	if err != nil {
 		t.Fatal(err)
@@ -146,8 +146,9 @@ func TestBoardE2E_AnUnscopedWaitOnlyWakes(t *testing.T) {
 	if err := daemon.SetBoardWake(paths, true); err != nil {
 		t.Fatal(err)
 	}
-	if out, errOut, exit := run("wait", "--as", "agent-h", "--timeout", "5s"); out != "" || errOut != "" || exit != 0 {
-		t.Errorf("wait while wakes are off: exit=%d %q %q", exit, out, errOut)
+	postTo(t, "agent-a", "agent-i", "for you")
+	if out, _, exit := run("wait", "--as", "agent-i", "--timeout", "300ms"); out != "" || exit != 3 {
+		t.Errorf("wait while wakes are off: exit=%d %q", exit, out)
 	}
 }
 

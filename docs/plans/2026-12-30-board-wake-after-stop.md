@@ -224,8 +224,8 @@ Every attempt, whatever its result, sets `woken_at` and adds one to `wakes_unrea
   turns an hour each; this replaces a separate budget. The cost: a direct message that arrives within 10 minutes of a
   wake waits until they have passed; any other is handed over at once.
 - **Off switch.** `aira install --board-wake=off|on` asks the daemon to store `wake_off` in `board_meta`; it survives a
-  daemon restart. While off, the daemon makes no attempt, turns a connecting waiter away (it exits silently), answers
-  the OpenCode tick with nothing and never asks an `agy` agent for a watcher. The installed entries stay and do
+  daemon restart. While off, the daemon makes no attempt, leaves waiters connected without an answer (changed in the
+  build, appendix F.2), answers the OpenCode tick with nothing and never asks an `agy` agent for a watcher. The installed entries stay and do
   nothing; turn-boundary notices continue. (A per-session or per-project switch is deferred.)
 
 ### 5.4 Who is woken, and through what
@@ -356,11 +356,13 @@ first, as in the owner's report. The delay is the time given below for a first m
   name the hook resolved:
 
 ```text
-AIRA board: start the message watcher, then end your turn. run_command: aira msg wait --as agy-<id>  (WaitMsBeforeAsync: 500, BypassSandbox: true)
+AIRA board: no message watcher runs for this session. Before you end your turn, start one and leave it running: run_command: aira msg wait --as agy-<id> (WaitMsBeforeAsync: 500, BypassSandbox: true)
 ```
 
   When the watcher is answered it prints the notice and exits, the conversation wakes with the notice as the command's
   result, and the agent polls. The next hook asks for the watcher again.
+- **Only in a session at a terminal** (found in the build, appendix F.3): `agy -p` waits for its background commands
+  before it exits, so a watcher would keep it open for ever.
 - **The forced continuation is an unattended model call**, so it is bounded: `watcher_asks` on the agent's row counts
   turn ends at which the daemon answered "continue and ask"; a connecting waiter sets it to 0; at 3 the daemon stops
   answering "continue" (the turn-start line, which costs nothing, goes on). The counts appear in the status counters.

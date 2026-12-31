@@ -305,3 +305,36 @@ state of any `aira` command in that sandbox, not of the wake.
   same moment from both being given it. A failed or cut-off attempt returns `notified_*` to what it was.
 - `board_cursors` also stores the reason of the last wake (`woken_reason`), so `aira msg show` can repeat it.
 - An unscoped `aira msg wait` prints a JSON envelope when its output is not a terminal, like every other command.
+- **While wakes are off, waiters stay connected and get no answer.** The spec ended them. Measured in `agy`: the end of
+  the watcher alone starts a turn, so switching off would have woken every session once.
+- **The `agy` line says "before you end your turn", not "then end your turn".** At a turn start it stands beside the
+  user's prompt, and the first wording asks the agent to end the turn without doing the work.
+
+### F.3 A run of one prompt must never get a waiter
+
+The spec did not see this. Measured on 2026-12-31:
+
+| Run | Result |
+|---|---|
+| `agy -p` 1.6.6, agent started a 90 s background command | the process waited 90 s for it, then ran a second turn |
+| `claude -p` 2.1.358 with an `asyncRewake` waiter on `Stop` | printed its answer, then never exited (stopped after 60 s) |
+| The same on `SessionStart` | never ran the prompt (stopped after 60 s) |
+
+With a waiter in every session, each script that calls either would hang. The hook payload does not say which kind of
+run it is. So the hook looks at the process that runs it: the nearest ancestor that is not a shell must have a terminal
+as its standard input and no `-p`, `--print` or `--prompt` option. Anything else, including what cannot be read, gets no
+waiter and is told at its next turn, as today. Checked against interactive runs, `-p` from a script, and `-p` typed in
+a terminal, in both harnesses.
+
+### F.4 Antigravity 1.6.6: passes, built
+
+| Measured | Result |
+|---|---|
+| A watcher that ends after 2 h 5 min of waiting | the conversation wakes and answers |
+| `BypassSandbox: true` | needed: without it neither `~/.local/state` nor `/run/user/<uid>` exists for the command |
+| The turn that a finished watcher starts | runs `PreInvocation` with `invocationNum` 0, so the hook asks for the next watcher |
+| Whole loop with the smallest model: first prompt, idle, post | the agent answered the prompt and started the watcher in the same turn; post `handed`; read within 5 s, `done` within 10 s, new watcher running |
+| `agy -p` with the hook installed | exits as before (4 s) |
+
+The watcher was started without an approval prompt in `auto` and in `accept-edits` mode, with this machine's own
+permission settings; in the second, `sleep 25` did ask. Under settings that ask for `aira` commands every start asks.

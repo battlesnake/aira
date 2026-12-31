@@ -122,6 +122,7 @@ const boardCursorsDDL = `CREATE TABLE IF NOT EXISTS board_cursors (
             wakes_unread INTEGER NOT NULL DEFAULT 0,
             harness      TEXT NOT NULL DEFAULT '',
             session_id   TEXT NOT NULL DEFAULT '',
+            watcher_asks INTEGER NOT NULL DEFAULT 0,
             updated_at   TEXT NOT NULL
         )`
 

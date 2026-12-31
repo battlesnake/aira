@@ -208,9 +208,11 @@ No route types into a terminal. Each uses what the harness documents for the pur
 | Harness | Route |
 |---|---|
 | Codex | The daemon runs `codex queue --thread <id> --message <notice>`. An idle session starts a turn after about 10 seconds, a busy one takes it as its next turn. After `Esc` it is held until the user's next prompt has finished |
+| Antigravity (`agy`) | The end of a background command that its agent started. While no watcher runs, the hook asks the agent for `aira msg wait --as agy-<id>`: one line at a turn start, and at a turn end the turn is continued for it, at most 3 times until a watcher connects. The conversation then wakes within seconds. If your `agy` settings ask before `aira` commands run, allow them, or every start asks |
 | Any other | A connected `aira msg wait` whose end the harness notices |
 
 - **Not under an assigned name** (`AIRA_AGENT`, `--as backend`): only a session under its own name, such as `codex-<id>`, is woken this way, because a child process could have inherited the name.
+- **Not a run of one prompt.** `agy -p` waits for its background commands before it exits, so a watcher is asked for only in a session at a terminal.
 - **Codex:** `aira install --board-hooks` records where `codex` and `CODEX_HOME` are, because the daemon does not have your shell's `PATH`. Run it again if you move them.
 
 ### Is the session I write to woken?
@@ -226,7 +228,7 @@ No route types into a terminal. Each uses what the harness documents for the pur
 
 Only a direct message, a `nack` and a `done` wake a session: at most once in 10 minutes, and at most 3 times until it reads. A wake carries the notice, never the message. Broadcasts and `ack` wait for the next turn.
 
-**To switch it off:** `aira install --board-wake=off` (`=on` to undo). The daemon remembers it. Turn notices go on.
+**To switch it off:** `aira install --board-wake=off` (`=on` to undo). The daemon remembers it. Turn notices go on, and waiters stay connected but are not answered.
 
 ### Install or manage hooks
 

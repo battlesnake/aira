@@ -37,7 +37,13 @@ func (s *Server) boardHookCheck(ctx context.Context, args map[string]any) (core.
 	if err != nil {
 		return boardStoreErrorResponse(err), none
 	}
-	return core.Response{OK: true, Code: "OK", Data: domain.HookCheckResult{Notice: notice.Text}}, func(wrote bool) {
+	res := domain.HookCheckResult{Notice: notice.Text}
+	if in.Watcher != "" && in.SessionID != "" && !s.boardWaiterConnected(notice.Agent) {
+		if res.Watcher, err = bs.AskForWatcher(ctx, notice.Agent, in.Watcher); err != nil {
+			log.Printf("aira daemon: ask for a board watcher: %v", err)
+		}
+	}
+	return core.Response{OK: true, Code: "OK", Data: res}, func(wrote bool) {
 		if wrote || notice.Text == "" {
 			return
 		}
@@ -73,6 +79,12 @@ func (s *Server) setBoardWaiter(agent string, w *boardWaiter) *boardWaiter {
 	return old
 }
 
+func (s *Server) boardWaiterConnected(agent string) bool {
+	s.boardWaitersMu.Lock()
+	defer s.boardWaitersMu.Unlock()
+	return s.boardWaiters[agent] != nil
+}
+
 // leaveBoardWaiter removes w unless somebody took it already.
 func (s *Server) leaveBoardWaiter(agent string, w *boardWaiter) bool {
 	s.boardWaitersMu.Lock()
@@ -82,12 +94,6 @@ func (s *Server) leaveBoardWaiter(agent string, w *boardWaiter) bool {
 	}
 	delete(s.boardWaiters, agent)
 	return true
-}
-
-func (s *Server) dismissBoardWaiter(w *boardWaiter) {
-	if w != nil {
-		w.answer <- waiterAnswer{}
-	}
 }
 
 // boardWait serves an unscoped `aira msg wait`: it blocks until the wake decision
@@ -123,13 +129,19 @@ func (s *Server) boardWait(ctx context.Context, args map[string]any) (core.Respo
 	default:
 		return boardErrorResponse(CodeBusy, CodeBusy+": too many concurrent board wait requests"), none
 	}
-	if err := bs.TouchBoardContact(ctx, agent, req.Workspaces); err != nil {
+	err := bs.TouchBoardContact(ctx, agent, req.Workspaces)
+	if err == nil {
+		err = bs.WatcherConnected(ctx, agent)
+	}
+	if err != nil {
 		return boardStoreErrorResponse(err), none
 	}
 
 	w := &boardWaiter{answer: make(chan waiterAnswer, 1)}
 	s.boardWakes.Add(1)
-	s.dismissBoardWaiter(s.setBoardWaiter(agent, w))
+	if older := s.setBoardWaiter(agent, w); older != nil {
+		older.answer <- waiterAnswer{}
+	}
 	go func() {
 		defer s.boardWakes.Done()
 		s.wakeBoardAgent(context.WithoutCancel(ctx), bs, agent)
@@ -175,9 +187,6 @@ func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent
 	if err != nil {
 		return domain.Wake{Result: domain.WakeNotWoken, Reason: fmt.Sprintf("not evaluated: %v", err)}
 	}
-	if d.Off {
-		s.dismissBoardWaiter(s.setBoardWaiter(agent, nil))
-	}
 	if !d.Attempt {
 		return d.Wake
 	}
@@ -202,11 +211,8 @@ func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) 
 	codex, codexKnown := runner.ReadCodexWake(runner.CodexWakePathFor(s.Paths.StateHome))
 	var running bool
 	route = func(harness, sessionID string) domain.WakeRoute {
-		s.boardWaitersMu.Lock()
-		connected := s.boardWaiters[agent] != nil
-		s.boardWaitersMu.Unlock()
 		switch {
-		case connected:
+		case s.boardWaiterConnected(agent):
 			return domain.WakeRoute{Via: domain.WakeViaWaiter}
 		case harness == "codex" && !codexKnown:
 			return domain.WakeRoute{Reason: "no codex program is recorded (aira install --board-hooks=codex records it)"}
@@ -295,15 +301,6 @@ func (s *Server) handleBoardWakeSwitch(ctx context.Context, bs domain.BoardStore
 	}
 	if err := bs.SetWakeOff(ctx, *req.Off); err != nil {
 		return boardStoreErrorResponse(err)
-	}
-	if *req.Off {
-		s.boardWaitersMu.Lock()
-		gone := slices.Collect(maps.Values(s.boardWaiters))
-		clear(s.boardWaiters)
-		s.boardWaitersMu.Unlock()
-		for _, w := range gone {
-			s.dismissBoardWaiter(w)
-		}
 	}
 	return core.Response{OK: true, Code: "OK", Data: map[string]any{"off": *req.Off}}
 }

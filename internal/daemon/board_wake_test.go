@@ -476,7 +476,8 @@ func TestBoardWakeRunsOneCodexAtATime(t *testing.T) {
 
 // verifies: AIRA-435
 //
-// Off: no attempt, no waiter; turn notices go on. On again: the message that
+// Off: no attempt, and no waiter ends, because in Antigravity the end alone
+// starts a turn; turn notices go on. On again: the message that
 // waited is handed over. The switch and the wake record survive a restart.
 func TestBoardWakeSwitch(t *testing.T) {
 	r := newWakeRig(t)
@@ -488,9 +489,16 @@ func TestBoardWakeSwitch(t *testing.T) {
 	}
 	w := r.wait("me")
 	set(true)
-	w.dismissed("switched off")
-	r.wait("me").dismissed("connecting while off")
 	r.wantWake("off", r.post("peer", "me"), domain.WakeNotWoken, "wake is off")
+	r.tick()
+	w.asleep("switched off")
+	w = r.wait("me")
+	w.asleep("connecting while off")
+	set(false)
+	r.tick()
+	w.woken("switched on")
+
+	set(true)
 	r.Server = NewServer(testPaths(t))
 	r.BoardStore, r.stopping = r.bs, make(chan struct{})
 	r.wantWake("off after a restart", r.post("peer", "me"), domain.WakeNotWoken, "wake is off")
@@ -499,7 +507,7 @@ func TestBoardWakeSwitch(t *testing.T) {
 	}
 	set(false)
 	r.advance(domain.BoardNoticeRepeat)
-	r.wait("me").woken("switched on")
+	r.wait("me").woken("switched on after a restart")
 	r.Server = NewServer(testPaths(t))
 	r.BoardStore, r.stopping = r.bs, make(chan struct{})
 	r.wantWake("nobody connected after a restart", r.post("peer", "me"), domain.WakeNotWoken, "assigned name")
@@ -542,4 +550,46 @@ func TestBoardShowReportsTheWake(t *testing.T) {
 	if got := show("MSG-3"); got != nil {
 		t.Errorf("a broadcast has a wake: %+v", got)
 	}
+}
+
+// verifies: AIRA-435
+//
+// An agent is asked for a watcher while none is connected. A turn that has ended
+// is continued for it at most three times until one connects; the line at a turn
+// start costs nothing and goes on.
+func TestBoardHookCheckAsksForAWatcher(t *testing.T) {
+	r := newWakeRig(t)
+	const id = "71d781ac-ec12-4871-bfb4-cc9258f5e578"
+	const agent = "agy-" + id
+	asked := func(why, as string, at domain.WatcherAsk, want bool) {
+		t.Helper()
+		resp := boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": as, "harness": "agy", "session_id": id, "watcher": string(at)}, true)
+		var res domain.HookCheckResult
+		if err := decodeBoardArgs(resp.Data.(map[string]any), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.Watcher != want {
+			t.Errorf("%s: asked = %v, want %v", why, res.Watcher, want)
+		}
+	}
+	asked("a harness that cannot run one", agent, "", false)
+	asked("an assigned name", "backend", domain.WatcherAskTurnStart, false)
+	for range domain.BoardWatcherAskLimit {
+		asked("turn end, none connected", agent, domain.WatcherAskTurnEnd, true)
+	}
+	asked("turn end, asked often enough", agent, domain.WatcherAskTurnEnd, false)
+	asked("turn start", agent, domain.WatcherAskTurnStart, true)
+
+	w := r.wait(agent)
+	asked("turn start with a watcher", agent, domain.WatcherAskTurnStart, false)
+	asked("turn end with a watcher", agent, domain.WatcherAskTurnEnd, false)
+	r.wantWake("through the watcher", r.post("peer", agent), domain.WakeHanded, "")
+	w.woken("asked for")
+	asked("turn end after the watcher has done its work", agent, domain.WatcherAskTurnEnd, true)
+
+	if err := r.bs.SetWakeOff(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	asked("wakes are off, turn start", agent, domain.WatcherAskTurnStart, false)
+	asked("wakes are off, turn end", agent, domain.WatcherAskTurnEnd, false)
 }

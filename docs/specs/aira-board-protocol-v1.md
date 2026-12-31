@@ -404,6 +404,7 @@ One row per agent in `board_cursors` holds what it has read (`read_seq`), what i
 - **Asked** when a direct message, `nack` or `done` is stored (before the poster is answered), when a waiter connects, and every 60 s for each agent the daemon can reach. Nothing is decided once, so a lost wake is made again 10 minutes later.
 - **An attempt is recorded, with its notice, before it is made.** One that may have told nobody takes the notice back (`notified_*` returns to what it was); `woken_at` and `wakes_unread` stay. A read sets `wakes_unread` to 0.
 - **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin. The last two go to the harness session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`).
+- **The watcher request (`agy`):** a `msg-hook-check` with `watcher` set is answered `watcher: true` while no waiter is connected and wakes are on. At a turn end each such answer adds one to `watcher_asks`, up to 3; a connecting waiter sets it to 0.
 - **A notice** is `domain.BoardNotice` by every route: counts of what the next poll returns, the reader's own name, the read command.
 
 ### SM-6: `SubscriptionSM` (`internal/domain/msg_subscription_sm.go`)

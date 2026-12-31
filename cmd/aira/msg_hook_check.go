@@ -28,8 +28,9 @@ const (
 const (
 	hookOutcomeNudged     = "nudged"
 	hookOutcomeNothingNew = "nothing-new"
-	hookOutcomeSkipped    = "skipped"  // a turn end that a notice must not continue
-	hookOutcomeSubagent   = "subagent" // the board speaks to top-level sessions
+	hookOutcomeWatcher    = "watcher-asked" // no notice, but a request to start a message watcher
+	hookOutcomeSkipped    = "skipped"       // a turn end that a notice must not continue
+	hookOutcomeSubagent   = "subagent"      // the board speaks to top-level sessions
 	hookOutcomeFailed     = "failed"
 )
 
@@ -59,6 +60,9 @@ type hookCheckDeps struct {
 	discoverWT func(ctx context.Context, dir string) string
 	stdinIsTTY func(io.Reader) bool
 	count      func(harness, outcome string)
+	// interactive reports whether the harness above this hook is a session at a
+	// terminal.
+	interactive func() bool
 }
 
 func defaultHookCheckDeps() hookCheckDeps {
@@ -75,10 +79,11 @@ func defaultHookCheckDeps() hookCheckDeps {
 			_, err := os.Stat(path)
 			return err
 		},
-		exchange:   daemon.Exchange,
-		discoverWT: discoverBoardWorktreeID,
-		stdinIsTTY: readerIsTerminal,
-		count:      countHookCheck,
+		exchange:    daemon.Exchange,
+		discoverWT:  discoverBoardWorktreeID,
+		stdinIsTTY:  readerIsTerminal,
+		count:       countHookCheck,
+		interactive: harnessIsInteractive,
 	}
 }
 
@@ -106,6 +111,9 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	}
 	if deps.stdinIsTTY == nil {
 		deps.stdinIsTTY = readerIsTerminal
+	}
+	if deps.interactive == nil {
+		deps.interactive = harnessIsInteractive
 	}
 	if deps.count == nil {
 		deps.count = func(string, string) {}
@@ -241,10 +249,17 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("identity unresolved: %v", err)
 	}
 
-	req, err := core.BuildMsgHookCheckRequest(domain.HookCheckInput{
+	in := domain.HookCheckInput{
 		Agent: agent, Harness: opts.harness, SessionID: stdinSessionID,
 		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...),
-	})
+	}
+	if opts.harness == "agy" && deps.interactive() {
+		in.Watcher = domain.WatcherAskTurnEnd
+		if payload.HookEventName == agyTurnStart {
+			in.Watcher = domain.WatcherAskTurnStart
+		}
+	}
+	req, err := core.BuildMsgHookCheckRequest(in)
 	if err != nil {
 		return failOpen("build request: %v", err)
 	}
@@ -260,19 +275,24 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	if err != nil {
 		return failOpen("daemon reply: %v", err)
 	}
-	if result.Notice == "" {
+	notice, outcome := result.Notice, hookOutcomeNudged
+	switch {
+	case notice == "" && !result.Watcher:
 		return silent(hookOutcomeNothingNew, "")
-	}
-	notice := result.Notice
-	if opts.harness == "agy" {
+	case notice == "":
+		notice, outcome = agyWatcherRequest(agent), hookOutcomeWatcher
+	case opts.harness == "agy":
 		notice += agySandboxHint
+		if result.Watcher {
+			notice += "\n" + agyWatcherRequest(agent)
+		}
 	}
 	if opts.harness == "agy" && payload.HookEventName == agyTurnStart {
 		writeAgyTurnStartNotice(notice, stdout)
 	} else {
 		writeHookCheckNudge(opts.harness, notice, stdout)
 	}
-	deps.count(opts.harness, hookOutcomeNudged)
+	deps.count(opts.harness, outcome)
 	return 0
 }
 
@@ -283,6 +303,15 @@ const (
 	// read-only, so the aira client cannot use its state directory there.
 	agySandboxHint = " (run_command needs BypassSandbox: true)"
 )
+
+// agyWatcherRequest asks an Antigravity agent for the one thing that wakes its
+// conversation: the end of a background command that it started itself.
+//
+// covers: AIRA-435
+func agyWatcherRequest(agent string) string {
+	return "AIRA board: no message watcher runs for this session. Before you end your turn, start one and leave it running: " +
+		"run_command: aira msg wait --as " + agent + " (WaitMsBeforeAsync: 500, BypassSandbox: true)"
+}
 
 // agyCheckDue decides whether one Antigravity hook event is a board check, and
 // what to count when it is not ("" for nothing: a model call in the middle of a

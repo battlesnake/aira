@@ -49,12 +49,30 @@ type HookCheckInput struct {
 	// they are kept only when Agent is the name they give.
 	Harness   string `json:"harness,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
+	// Watcher is set for a session that can be woken only by a watcher that its
+	// agent starts, and that may be asked to start one now.
+	Watcher WatcherAsk `json:"watcher,omitempty"`
 }
+
+// WatcherAsk is the moment at which an agent can be asked for a watcher.
+type WatcherAsk string
+
+const (
+	// WatcherAskTurnStart adds a line to a turn that starts anyway.
+	WatcherAskTurnStart WatcherAsk = "turn-start"
+	// WatcherAskTurnEnd makes a turn that has ended go on, which costs a model
+	// call that nobody asked for.
+	WatcherAskTurnEnd WatcherAsk = "turn-end"
+	// BoardWatcherAskLimit bounds the asks at a turn end until a watcher connects.
+	BoardWatcherAskLimit = 3
+)
 
 // HookCheckResult answers a hook check. Notice is empty when there is nothing
 // the session has not been told.
 type HookCheckResult struct {
 	Notice string `json:"notice,omitempty"`
+	// Watcher asks the agent to start a message watcher: none is connected.
+	Watcher bool `json:"watcher,omitempty"`
 }
 
 // GivenNotice is one notice and what the board knew before it was given, so
@@ -169,7 +187,6 @@ type WakeDecision struct {
 	Attempt   bool
 	Notice    GivenNotice
 	SessionID string
-	Off       bool
 	// Last is the last attempt, nil before the first; LastAt is its time.
 	Last   *Wake
 	LastAt time.Time

@@ -270,11 +270,12 @@ func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func
 			last.At = s.wokenAt.Format(time.RFC3339)
 			d.Last, d.LastAt = &last, s.wokenAt
 		}
-		if d.Off, err = loadWakeOff(ctx, conn); err != nil {
+		off, err := loadWakeOff(ctx, conn)
+		if err != nil {
 			return err
 		}
 		d.Wake, d.Attempt = domain.DecideWake(domain.WakeState{
-			Off: d.Off, UrgentSeq: u.urgentSeq, NotifiedSeq: s.notifiedSeq, NotifiedAt: s.notifiedAt,
+			Off: off, UrgentSeq: u.urgentSeq, NotifiedSeq: s.notifiedSeq, NotifiedAt: s.notifiedAt,
 			WokenAt: s.wokenAt, WakesUnread: s.wakesUnread,
 		}, route(s.harness, s.sessionID), now)
 		if d.Attempt {
@@ -333,6 +334,39 @@ func (db *DB) WakeTargets(ctx context.Context) ([]string, error) {
 		return rows.Err()
 	})
 	return agents, err
+}
+
+// AskForWatcher says whether agent is to be asked for a message watcher; the
+// caller knows that none is connected. Asks at a turn end are counted, whatever
+// comes of them, and end at domain.BoardWatcherAskLimit.
+//
+// covers: AIRA-435
+func (db *DB) AskForWatcher(ctx context.Context, agent string, ask domain.WatcherAsk) (bool, error) {
+	var off bool
+	err := db.withBoardRead(ctx, func(conn *sql.Conn) (err error) {
+		off, err = loadWakeOff(ctx, conn)
+		return err
+	})
+	if err != nil || off || ask != domain.WatcherAskTurnEnd {
+		return err == nil && !off, err
+	}
+	var counted int64
+	err = db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `UPDATE board_cursors SET watcher_asks = watcher_asks + 1 WHERE agent = ? AND watcher_asks < ?`, agent, domain.BoardWatcherAskLimit)
+		if err == nil {
+			counted, err = res.RowsAffected()
+		}
+		return err
+	})
+	return counted == 1, err
+}
+
+// WatcherConnected lets the agent be asked again when this watcher is gone.
+func (db *DB) WatcherConnected(ctx context.Context, agent string) error {
+	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE board_cursors SET watcher_asks = 0 WHERE agent = ? AND watcher_asks > 0`, agent)
+		return err
+	})
 }
 
 func loadWakeOff(ctx context.Context, conn *sql.Conn) (bool, error) {
