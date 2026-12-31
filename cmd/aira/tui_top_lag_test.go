@@ -63,7 +63,7 @@ func TestTopLastColumnIsBoundedForADrawPerKeypress(t *testing.T) {
 		for _, p10 := range []int64{0, p90 / 5, p90 / 3, p90} {
 			record := estimateRecord(0, 0, &runner.RunEstimate{P10MS: p10, P50MS: (p10 + p90) / 2, P90MS: p90})
 			for _, queued := range []bool{false, true} {
-				if text, _ := topEstimate(record, queued); utf8.RuneCountInString(text) > 12 {
+				if text := topEstimate(record, queued).text; utf8.RuneCountInString(text) > 12 {
 					t.Fatalf("EST cell %q for %d to %d ms is over 12 characters", text, p10, p90)
 				}
 			}

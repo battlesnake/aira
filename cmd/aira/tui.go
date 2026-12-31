@@ -51,8 +51,7 @@ type tuiRuntime struct {
 	outerPages           *tview.Pages
 	panelPages           *tview.Pages
 	tabs                 *tview.TextView
-	topFlex              *tview.Flex
-	tiersFlex            *tview.Flex
+	topFlexes            map[tuiView]*tview.Flex // of the top views
 	topBar               *tview.TextView
 	topCPUBar            *tview.TextView
 	topVRAMBar           *tview.TextView
@@ -264,7 +263,7 @@ func (r *tuiRuntime) buildWidgets() {
 				r.state = onTopHighlight(r.state, row)
 				r.syncTopDetailOnSelection()
 			})
-			r.topFlex = tview.NewFlex().SetDirection(tview.FlexRow).
+			flex := tview.NewFlex().SetDirection(tview.FlexRow).
 				AddItem(r.topBar, topRAMBarHeight, 0, false).
 				AddItem(r.topCPUBar, topCPUBarHeight, 0, false).
 				AddItem(r.topVRAMBar, topVRAMBarHeight, 0, false).
@@ -273,24 +272,27 @@ func (r *tuiRuntime) buildWidgets() {
 				AddItem(r.topDetailPane, 0, 0, false).
 				AddItem(footer, 1, 0, false).
 				AddItem(r.topKeyLegend, 1, 0, false)
-			content = r.topFlex
+			r.topFlexes = map[tuiView]*tview.Flex{view: flex}
+			content = flex
 		case viewTiers:
 			// The filter line, the inspector and the legend are the Jobs view's own
-			// widgets: only one of the two views is ever drawn.
+			// widgets: only one of the views is ever drawn.
+			rows := func() []tableRow { return r.state.Panels[view].Model.Rows }
+			drawn := bandTable{Table: table, rows: rows, drag: func() tierDrag { return r.state.Mouse.Drag }}
 			table.SetSelectionChangedFunc(func(row, _ int) {
 				if !r.placing {
 					r.state = onTiersHighlight(r.state, row)
 					r.syncTopDetailOnSelection()
 				}
 			})
-			r.tiersFlex = tview.NewFlex().SetDirection(tview.FlexRow).
-				AddItem(bandTable{Table: table, rows: func() []tableRow { return r.state.Panels[viewTiers].Model.Rows },
-					drag: func() tierDrag { return r.state.Mouse.Drag }}, 0, 1, true).
+			flex := tview.NewFlex().SetDirection(tview.FlexRow).
+				AddItem(drawn, 0, 1, true).
 				AddItem(r.topFilterInput, 0, 0, false).
 				AddItem(r.topDetailPane, 0, 0, false).
 				AddItem(footer, 1, 0, false).
 				AddItem(r.topKeyLegend, 1, 0, false)
-			content = r.tiersFlex
+			r.topFlexes[view] = flex
+			content = flex
 		case viewTickets, viewFindings:
 			detail := tview.NewTextView().SetWrap(true).SetScrollable(true)
 			detail.SetBorder(true).SetTitle(" Detail ")
@@ -321,7 +323,7 @@ func (r *tuiRuntime) buildWidgets() {
 			// the text only, not render().
 			if r.state.Mouse.Drag.Owner != "" {
 				r.state = dropDrag(r.state, "the terminal was resized")
-				r.footers[viewTiers].SetText(tiersFooter(r.state))
+				r.footers[viewTiers].SetText(filterNote(r.state) + tiersFooter(r.state))
 			}
 			r.renderTabLine()
 		}
@@ -584,10 +586,12 @@ func (r *tuiRuntime) render() {
 		if r.state.Top.Notice != "" {
 			model.Footer = r.state.Top.Notice + " | " + model.Footer
 		}
-	}
-	if view == viewTiers {
+	case viewTiers:
 		model.Footer = tiersFooter(r.state)
 		panel.Status = panelReady
+	}
+	if isTopView(view) {
+		model.Footer = filterNote(r.state) + model.Footer
 	}
 	r.renderTable(view, model, panel)
 	if isTopView(view) {
@@ -875,13 +879,12 @@ func topShadeLegend(bar *topBar) string {
 func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelState) {
 	table := r.tables[view]
 	table.Clear()
-	reservationCol, estimateCol := -1, -1
-	if view == viewTop {
-		reservationCol = slices.Index(model.Headers, "RESERVATION")
-		estimateCol = slices.Index(model.Headers, "EST")
-	}
 	for column, header := range model.Headers {
-		table.SetCell(0, column, tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold))
+		if column == model.SortColumn {
+			header += model.SortMarker
+		}
+		headerCell := tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold)
+		table.SetCell(0, column, headerCell)
 	}
 	for rowIndex, row := range model.Rows {
 		for column, cell := range row.Cells {
@@ -901,14 +904,11 @@ func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelStat
 			if row.Colour != "" {
 				tableCell.SetTextColor(tcell.GetColor(row.Colour))
 			}
-			if view == viewTop && row.WasteHighlight && column == reservationCol {
-				tableCell.SetTextColor(tcell.ColorYellow)
-			}
-			if column == estimateCol {
-				switch row.EstimateStyle {
-				case estimateLoose:
+			if column < len(row.Styles) {
+				switch row.Styles[column] {
+				case cellDim:
 					tableCell.SetAttributes(tcell.AttrDim)
-				case estimateOutrun:
+				case cellWarn:
 					tableCell.SetTextColor(tcell.ColorYellow)
 				}
 			}
@@ -969,8 +969,12 @@ func (r *tuiRuntime) resetExecuteWidgets() {
 	r.executeConfirmButton, r.executeCancelButton = nil, nil
 }
 
+// focusActivePanel gives the keyboard back to the view, or to its filter line
+// while that is open.
 func (r *tuiRuntime) focusActivePanel() {
-	if table := r.tables[r.state.Active]; table != nil {
+	if r.state.Top.FilterInputOpen && r.topFilterInput != nil {
+		r.app.SetFocus(r.topFilterInput)
+	} else if table := r.tables[r.state.Active]; table != nil {
 		r.app.SetFocus(table)
 	} else if r.insights != nil {
 		r.app.SetFocus(r.insights)
@@ -1468,19 +1472,23 @@ func topTableTitle(top topTick) string {
 	if top.Paused {
 		badges = append(badges, tview.Escape("[PAUSED · Space to resume]"))
 	}
-	if top.SortMode != "" && top.SortMode != topSortSlot {
-		badges = append(badges, tview.Escape("[sort:"+string(top.SortMode)+"]"))
-	}
-	if top.SessionOnly != "" {
-		badges = append(badges, tview.Escape("[only "+top.SessionOnlyName+" · Esc shows all]"))
-	}
-	if top.FilterText != "" {
-		badges = append(badges, tview.Escape("[filter:"+topPrintable(top.FilterText)+"]"))
+	if top.Only != (topLimit{}) {
+		badges = append(badges, tview.Escape("[only "+top.Only.Label+" · Esc shows all]"))
 	}
 	if len(badges) == 0 {
 		return " Top "
 	}
 	return " Top " + strings.Join(badges, " ") + " "
+}
+
+// filterNote starts a top view's footer while a filter is on.
+func filterNote(state tuiState) string {
+	text := *viewFilter(&state)
+	if text == "" {
+		return ""
+	}
+	model := state.Panels[state.Active].Model
+	return fmt.Sprintf("filter %q: %d of %d shown (Esc clears) | ", topBounded(text, tiersNameRunes), model.Shown, model.Total)
 }
 
 func (r *tuiRuntime) applyTopFilter(filterText string) {
@@ -1496,12 +1504,14 @@ func (r *tuiRuntime) applyTopFilter(filterText string) {
 }
 
 func (r *tuiRuntime) renderTopControls() {
-	if r.topFlex == nil {
+	flex := r.topFlexes[r.state.Active]
+	if flex == nil {
 		return
 	}
-	flex, filter, title := r.topFlex, r.state.Top.FilterText, topTableTitle(r.state.Top)
-	if r.state.Active == viewTiers {
-		flex, filter, title = r.tiersFlex, r.state.Tiers.FilterText, tiersTitle(r.state)
+	title := topTableTitle(r.state.Top)
+	switch r.state.Active {
+	case viewTiers:
+		title = tiersTitle(r.state)
 	}
 	if table := r.tables[r.state.Active]; table != nil {
 		table.SetTitle(title)
@@ -1510,7 +1520,7 @@ func (r *tuiRuntime) renderTopControls() {
 		if r.state.Top.FilterInputOpen {
 			flex.ResizeItem(r.topFilterInput, 1, 0)
 			if !r.topFilterWasOpen {
-				r.topFilterInput.SetText(filter)
+				r.topFilterInput.SetText(*viewFilter(&r.state))
 				r.app.SetFocus(r.topFilterInput)
 			}
 			r.topFilterWasOpen = true

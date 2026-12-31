@@ -33,13 +33,14 @@ const (
 	keyTab    = '\t'
 )
 
-func isTopView(view tuiView) bool { return view == viewTop || view == viewTiers }
+func isTopView(view tuiView) bool { return view == viewTop || slices.Contains(topOnlyViews, view) }
 
 func topKeys(state tuiState) []topKey {
 	var keys []topKey
-	if state.Active == viewTiers {
+	switch state.Active {
+	case viewTiers:
 		keys = tierKeys()
-	} else {
+	default:
 		keys = jobKeys()
 	}
 	mouse := "M mouse off (Shift-drag selects text)"
@@ -48,8 +49,8 @@ func topKeys(state tuiState) []topKey {
 	}
 	keys = append(keys,
 		topKey{Key: '/', Hint: "/ filter", Legend: true, Do: onTopFilterOpen},
-		topKey{Key: ' ', Hint: "Space pause", Legend: true, Do: onTopPauseKey},
 		topKey{Key: 'i', Hint: "i inspect", Legend: true, Do: onTopInspectKey},
+		topKey{Key: ' ', Hint: "Space pause", Legend: true, Do: onTopPauseKey},
 		topKey{Key: 'M', Hint: mouse, Legend: true, Drop: 1, Do: onMouseKey},
 		topKey{Key: 'r', Hint: "r refresh", Do: onRefreshKey},
 		topKey{Key: keyTab, Do: onNextViewKey},
@@ -88,10 +89,8 @@ func jobKeys() []topKey {
 			state.Top.ExpandedPools = nil
 			return refreshOrRebuildTop(state)
 		}},
-		{Key: 's', Hint: "s sort", Legend: true, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
-			state.Top.SortMode = nextTopSortMode(state.Top.SortMode)
-			return refreshOrRebuildTop(state)
-		}},
+		{Key: '<', Hint: "< sort left", Legend: true, Do: topSortKey(-1)},
+		{Key: '>', Hint: "> sort right", Legend: true, Do: topSortKey(+1)},
 		{Key: 'l', Hint: "l logs", Legend: true, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
 			state.Top.LogTailOpen = !state.Top.LogTailOpen
 			state.Top.LogTailScopeID, state.Top.LogTailText = "", ""
@@ -101,18 +100,14 @@ func jobKeys() []topKey {
 			}
 			return state, nil
 		}},
-		{Key: 'S', Hint: "S sessions", Legend: true, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
-			state.Top.SessionRollup = !state.Top.SessionRollup
-			return refreshOrRebuildTop(state)
-		}},
 		{Key: keyEnter, Do: onTopEnter},
-		{Key: keyEscape, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
-			if state.Top.SessionOnly == "" {
+		{Key: keyEscape, Do: escapeKey(func(state tuiState) (tuiState, []tuiCmd) {
+			if state.Top.Only == (topLimit{}) {
 				return state, nil
 			}
-			state.Top.SessionOnly, state.Top.SessionOnlyName = "", ""
+			state.Top.Only = topLimit{}
 			return refreshOrRebuildTop(state)
-		}},
+		})},
 	}
 }
 
@@ -167,6 +162,24 @@ func inlineTopKey(key rune) func(tuiState, []core.DispatchDescriptor) (tuiState,
 	}
 }
 
+func topSortKey(delta int) func(tuiState, []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+	return func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+		state.Top.Sort = state.Top.Sort.step(delta)
+		return refreshOrRebuildTop(state)
+	}
+}
+
+// escapeKey clears the view's filter, if there is one, else does what Esc means
+// there.
+func escapeKey(otherwise func(tuiState) (tuiState, []tuiCmd)) func(tuiState, []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+	return func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+		if state.Mouse.Drag.Owner == "" && *viewFilter(&state) != "" {
+			return onTopFilterSet(state, ""), nil
+		}
+		return otherwise(state)
+	}
+}
+
 func onTopEnter(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
 	panel := state.Panels[viewTop]
 	row, ok := inlineSelectedRow(panel, panel.SelectedID)
@@ -210,12 +223,12 @@ func onRefreshKey(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiC
 		state.Top.manualRefresh = true
 	}
 	state, commands := requestPanelRefresh(state, viewTop)
-	if state.Active == viewTiers {
-		var history []tuiCmd
+	var history []tuiCmd
+	switch state.Active {
+	case viewTiers:
 		state, history = requestPanelRefresh(state, viewTiers)
-		commands = append(commands, history...)
 	}
-	return state, commands
+	return state, append(commands, history...)
 }
 
 func onPaletteKey(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {

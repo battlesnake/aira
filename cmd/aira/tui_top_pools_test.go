@@ -216,8 +216,8 @@ func TestTopOrphanWorkerRendersStandaloneAndPoolHeaderActionsTargetParent(t *tes
 	if model.Rows[1].ID != orphan.ScopeID || model.Rows[1].IsPoolHeader || model.Rows[1].PoolParentID != "" || model.Rows[1].Cells[1] != "aitest-w9" {
 		t.Fatalf("orphan row=%+v, want standalone worker row", model.Rows[1])
 	}
-	if model.Rows[1].WasteHighlight {
-		t.Fatalf("orphan worker must NOT get WasteHighlight")
+	if model.Rows[1].Styles[6] != cellPlain {
+		t.Fatalf("an orphan worker's reservation is marked %q", model.Rows[1].Styles[6])
 	}
 
 	// Verify K, e, t, f on pool header act on parent ScopeID.

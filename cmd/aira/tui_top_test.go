@@ -2033,7 +2033,7 @@ func TestTopWasteHighlightBoundaries(t *testing.T) {
 		r.Worker = worker
 		return r
 	}
-	// WasteHighlight requires: !Worker, AgeSeconds >= 120, ReserveBytes >= 512M, RSSBytes < ReserveBytes/4.
+	// The warning requires: !Worker, AgeSeconds >= 120, ReserveBytes >= 512M, RSSBytes < ReserveBytes/4.
 	recs := []runner.ConfineRecord{
 		makeRec("CONFINE-hit-101-aa", 4101, 120, 512<<20, (512<<20)/4-1, false), // hit: exact min age & reserve, rss < 1/4
 		makeRec("CONFINE-young-102-bb", 4102, 119, 512<<20, 1<<20, false),       // miss: age 119 < 120
@@ -2061,8 +2061,8 @@ func TestTopWasteHighlightBoundaries(t *testing.T) {
 		t.Fatalf("rows=%d, want %d", len(model.Rows), len(want))
 	}
 	for _, row := range model.Rows {
-		if row.WasteHighlight != want[row.ID] {
-			t.Errorf("row %s WasteHighlight=%v, want %v", row.ID, row.WasteHighlight, want[row.ID])
+		if marked := row.Styles[6] == cellWarn; marked != want[row.ID] {
+			t.Errorf("row %s: reservation marked %v, want %v", row.ID, marked, want[row.ID])
 		}
 	}
 }

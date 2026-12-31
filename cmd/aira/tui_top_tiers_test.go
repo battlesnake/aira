@@ -302,7 +302,7 @@ func TestTiersSecondMoveWhileOneIsInFlight(t *testing.T) {
 	if sentTier(t, first) == "" {
 		t.Fatal("the first + sent nothing")
 	}
-	for _, view := range topOnlyViews {
+	for _, view := range []tuiView{viewTop, viewTiers} { // the views that send
 		state.Active = view
 		keys := "+-mtu"
 		if view == viewTop {
@@ -495,19 +495,23 @@ func (d *tiersDispatcher) Dispatch(_ context.Context, _ daemon.WorktreeScope, re
 	defer d.mu.Unlock()
 	switch request.Verb {
 	case "confine-list":
-		return reply(tierList(d.marks, d.list.Scopes, d.list.Queued, d.list.QueuedByOwner...))
+		list := tierList(d.marks, d.list.Scopes, d.list.Queued, d.list.QueuedByOwner...)
+		if d.list.SliceReserve != nil {
+			list.SliceReserve = d.list.SliceReserve
+		}
+		return reply(list)
 	case "confine-sessions":
 		return reply(d.history)
 	case topTierVerb:
 		session, tier := request.Args["session"].(string), request.Args["tier"].(string)
 		d.sent = append(d.sent, session+" "+tier)
-		if d.refuse != "" {
-			return core.Response{Code: d.refuse, Error: d.refuse + ": refused", Exit: 2}
-		}
 		if hold := d.hold; hold != nil {
 			d.mu.Unlock()
 			<-hold
 			d.mu.Lock()
+		}
+		if d.refuse != "" {
+			return core.Response{Code: d.refuse, Error: d.refuse + ": refused", Exit: 2}
 		}
 		previous := d.marks[session]
 		if previous == "" {
@@ -629,7 +633,7 @@ func TestTiersViewOnScreen(t *testing.T) {
 	keys.press(t, runeKey('i'), runeKey('/'))
 	keys.typeText("clops")
 	keys.press(t, specialKey(tcell.KeyEnter))
-	if text := simulationTextOnUI(t, runtime, screen); strings.Contains(text, "repo cccccccc") || !strings.Contains(text, "field-notes") || !strings.Contains(text, "[filter:clops]") {
+	if text := simulationTextOnUI(t, runtime, screen); strings.Contains(text, "repo cccccccc") || !strings.Contains(text, "field-notes") || !strings.Contains(text, `filter "clops": 2 of 4 shown`) {
 		t.Fatalf("filtered:\n%s", text)
 	}
 	dispatcher.set(func(d *tiersDispatcher) { d.refuse = "E_CONFINE_SESSION_TIERS_FULL" })

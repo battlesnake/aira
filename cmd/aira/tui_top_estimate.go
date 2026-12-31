@@ -7,49 +7,44 @@ import (
 	"aira/internal/runner"
 )
 
-// How an EST cell is drawn.
-const (
-	estimatePlain  = ""
-	estimateLoose  = "loose"  // past runs vary more than fourfold: dimmed
-	estimateOutrun = "outrun" // the job has outlasted nine past runs in ten: yellow
-)
-
 // topEstimate is a job's EST cell (AIRA-434). A running job's figure is the
 // estimated TOTAL, on AGE's clock: the time it queued plus what past runs took.
 // A queued job's is marked `+`: run time once it starts, its wait being unknown.
-// No figure is shown that the job has already exceeded.
-func topEstimate(record runner.ConfineRecord, queued bool) (text, style string) {
+// No figure is shown that the job has already exceeded. It is dimmed when past runs
+// vary more than fourfold and marked when the job has outlasted nine in ten.
+func topEstimate(record runner.ConfineRecord, queued bool) topCell {
+	unknown := topCell{text: "?", missing: true}
 	estimate := record.RunEstimate
 	if estimate == nil {
-		return "?", estimatePlain
+		return unknown
 	}
 	prefix, before, age := "+", int64(0), int64(0)
 	if !queued {
 		wait, ok := topQueueWaitMS(record)
 		if !ok || record.AgeSeconds == nil || *record.AgeSeconds < 0 {
-			return "?", estimatePlain
+			return unknown
 		}
 		prefix, before, age = "", wait, *record.AgeSeconds*1000
 	}
 	low, mid, high := before+estimate.P10MS, before+estimate.P50MS, before+estimate.P90MS
 	if age > high {
-		return ">" + topSpan(high, false), estimateOutrun
+		return topCell{text: ">" + topSpan(high, false), style: cellWarn, number: age}
 	}
-	style = estimatePlain
+	style := cellPlain
 	if estimate.Loose() {
-		style = estimateLoose
+		style = cellDim
 	}
 	if estimate.Tight() && age <= mid {
-		return prefix + "~" + topSpan(mid, true), style
+		return topCell{text: prefix + "~" + topSpan(mid, true), style: style, number: mid}
 	}
 	from, to := topSpan(max(low, age), true), topSpan(high, true)
 	if from == to {
-		return prefix + "~" + to, style
+		return topCell{text: prefix + "~" + to, style: style, number: high}
 	}
 	if unit := len(from) - 1; from[unit] == to[len(to)-1] {
 		from = from[:unit]
 	}
-	return prefix + from + "-" + to, style
+	return topCell{text: prefix + from + "-" + to, style: style, number: high}
 }
 
 // topQueueWaitMS is how long a running job queued: its admission time minus the

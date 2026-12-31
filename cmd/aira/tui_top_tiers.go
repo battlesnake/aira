@@ -263,11 +263,12 @@ func (s tierSession) lastJobCell(nowMS int64, historyRead bool) string {
 }
 
 func (s tierSession) matches(needle string, labels map[string]string) bool {
-	fields := []string{s.Name, s.Owner, sessionHarnessName(s.Owner)}
+	fields := []string{s.Name, topSessionOwnerDisplay(s.Owner), sessionHarnessName(s.Owner)}
 	for _, repo := range s.Repos {
 		fields = append(fields, labels[repo.Repo])
 	}
-	return slices.ContainsFunc(fields, func(field string) bool { return strings.Contains(strings.ToLower(field), needle) })
+	return strings.HasPrefix(strings.ToLower(s.Owner), needle) ||
+		slices.ContainsFunc(fields, func(field string) bool { return strings.Contains(strings.ToLower(field), needle) })
 }
 
 // tiersViewModel is the view's table: a header row and the sessions of each
@@ -290,12 +291,14 @@ func tiersViewModel(list runner.ConfineListResult, sessions []tierSession, tiers
 				continue
 			}
 			total++
+			model.Total++
 			if session.working() {
 				working++
 			}
 			if needle != "" && !session.matches(needle, labels) {
 				continue
 			}
+			model.Shown++
 			row := tableRow{ID: session.Owner, SessionOwner: session.Owner, Band: band, Label: session.label(),
 				InspectorText: session.inspect(labels, nowMS, historyRead),
 				Cells: []string{
@@ -352,6 +355,14 @@ func topSnapshot(state tuiState) *runner.ConfineListResult {
 	return state.Top.lastSnapshot
 }
 
+// showJobsOf opens the Jobs view limited to some of the jobs.
+func showJobsOf(state tuiState, limit topLimit) (tuiState, []tuiCmd) {
+	state.Top.Only = limit
+	state, first := refreshOrRebuildTop(state)
+	state, commands := onTUIActivate(state, viewTop)
+	return state, append(first, commands...)
+}
+
 // rebuildTiers rebuilds the Tiers view when it is the active one.
 func rebuildTiers(state tuiState) tuiState {
 	list := topSnapshot(state)
@@ -406,14 +417,14 @@ func followTierSelection(before, now []tableRow, selected string) string {
 	return ""
 }
 
-// onTiersHighlight is the operator's own move of the highlight.
+// onTiersHighlight is the operator's own move of the highlight. A band's header is no session and keeps it.
 func onTiersHighlight(state tuiState, tableRow int) tuiState {
 	state = cloneTUIState(state)
-	panel := state.Panels[viewTiers]
+	panel := state.Panels[state.Active]
 	if tableRow >= 1 && tableRow <= len(panel.Model.Rows) && panel.Model.Rows[tableRow-1].ID != "" {
 		panel.SelectedID, state.Top.Notice = panel.Model.Rows[tableRow-1].ID, ""
 	}
-	state.Panels[viewTiers] = panel
+	state.Panels[state.Active] = panel
 	return state
 }
 
@@ -443,14 +454,9 @@ func tierKeys() []topKey {
 			}
 			return sendTier(state, state.Tiers.Undo.Owner, state.Tiers.Undo.Tier)
 		}},
-		{Key: keyEscape, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
-			return dropDrag(state, "Esc was pressed"), nil
-		}},
+		{Key: keyEscape, Do: escapeKey(func(state tuiState) (tuiState, []tuiCmd) { return dropDrag(state, "Esc was pressed"), nil })},
 		{Key: keyEnter, Hint: "Enter jobs", Drop: 1, Do: onSelectedSession(func(state tuiState, row tableRow) (tuiState, []tuiCmd) {
-			state.Top.SessionOnly, state.Top.SessionOnlyName = row.ID, row.Label
-			state, first := refreshOrRebuildTop(state)
-			state, commands := onTUIActivate(state, viewTop)
-			return state, append(first, commands...)
+			return showJobsOf(state, topLimit{Label: row.Label, Owner: row.ID, ByOwner: true})
 		})},
 	}
 }
@@ -593,14 +599,10 @@ func tiersFooter(state tuiState) string {
 }
 
 func tiersTitle(state tuiState) string {
-	badges := ""
 	if state.Top.Paused {
-		badges += " [PAUSED · Space to resume]"
+		return tview.Escape(" Session tiers [PAUSED · Space to resume] ")
 	}
-	if state.Tiers.FilterText != "" {
-		badges += " [filter:" + topPrintable(state.Tiers.FilterText) + "]"
-	}
-	return " Session tiers" + tview.Escape(badges) + " "
+	return " Session tiers "
 }
 
 // bandTable is a table whose band rows are drawn as one line across it: a tview

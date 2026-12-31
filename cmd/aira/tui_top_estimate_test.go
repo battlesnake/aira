@@ -40,18 +40,18 @@ func TestTopEstimateCell(t *testing.T) {
 		{"queued, tight", estimateRecord(0, 60, minutes(6, 8, 11)), true, "+~8m", ""},
 		{"running, wider", estimateRecord(9*60_000, 60, minutes(5, 8, 16)), false, "14-25m", ""},
 		{"queued, wider", estimateRecord(0, 60, minutes(5, 8, 16)), true, "+5-16m", ""},
-		{"running, loose", estimateRecord(0, 60, minutes(3, 8, 16)), false, "3-16m", estimateLoose},
-		{"queued, loose", estimateRecord(0, 60, minutes(3, 8, 16)), true, "+3-16m", estimateLoose},
+		{"running, loose", estimateRecord(0, 60, minutes(3, 8, 16)), false, "3-16m", cellDim},
+		{"queued, loose", estimateRecord(0, 60, minutes(3, 8, 16)), true, "+3-16m", cellDim},
 		{"tight, past its median", estimateRecord(9*60_000, 17*60+30, minutes(6, 8, 11)), false, "18-20m", ""},
 		{"tight, about to pass its range", estimateRecord(9*60_000, 19*60+30, minutes(6, 8, 11)), false, "~20m", ""},
-		{"past its range", estimateRecord(9*60_000, 25*60+1, minutes(5, 8, 16)), false, ">25m", estimateOutrun},
-		{"past a loose range", estimateRecord(0, 17*60, minutes(3, 8, 16)), false, ">16m", estimateOutrun},
-		{"units differ", estimateRecord(0, 5, &runner.RunEstimate{P10MS: 45_000, P50MS: 100_000, P90MS: 720_000}), false, "45s-12m", estimateLoose},
+		{"past its range", estimateRecord(9*60_000, 25*60+1, minutes(5, 8, 16)), false, ">25m", cellWarn},
+		{"past a loose range", estimateRecord(0, 17*60, minutes(3, 8, 16)), false, ">16m", cellWarn},
+		{"units differ", estimateRecord(0, 5, &runner.RunEstimate{P10MS: 45_000, P50MS: 100_000, P90MS: 720_000}), false, "45s-12m", cellDim},
 		{"nothing known", estimateRecord(0, 60, nil), false, "?", ""},
 		{"nothing known, queued", estimateRecord(0, 60, nil), true, "?", ""},
 	} {
-		if got, style := topEstimate(test.record, test.queued); got != test.want || style != test.style {
-			t.Errorf("%s: %q %q, want %q %q", test.name, got, style, test.want, test.style)
+		if got := topEstimate(test.record, test.queued); got.text != test.want || got.style != test.style {
+			t.Errorf("%s: %q %q, want %q %q", test.name, got.text, got.style, test.want, test.style)
 		}
 	}
 	for _, blank := range []func(*runner.ConfineRecord){
@@ -61,8 +61,8 @@ func TestTopEstimateCell(t *testing.T) {
 	} {
 		record := estimateRecord(0, 60, minutes(6, 8, 11))
 		blank(&record)
-		if got, _ := topEstimate(record, false); got != "?" {
-			t.Errorf("a running job with no launch, start or age shows %q, want ?", got)
+		if got := topEstimate(record, false); got.text != "?" || !got.missing {
+			t.Errorf("a running job with no launch, start or age shows %q, want ?", got.text)
 		}
 	}
 }
@@ -90,7 +90,7 @@ func TestTopEstimateNeverStatesAnExceededTotal(t *testing.T) {
 		p50 := p10 + random.Int64N(1<<random.IntN(28))
 		p90 := p50 + random.Int64N(1<<random.IntN(28))
 		queuedMS, age := random.Int64N(1<<random.IntN(24)), random.Int64N(1<<random.IntN(19))
-		cell, _ := topEstimate(estimateRecord(queuedMS, age, &runner.RunEstimate{P10MS: p10, P50MS: p50, P90MS: p90}), false)
+		cell := topEstimate(estimateRecord(queuedMS, age, &runner.RunEstimate{P10MS: p10, P50MS: p50, P90MS: p90}), false).text
 		unit := cell[len(cell)-1]
 		if passed, ok := strings.CutPrefix(cell, ">"); ok {
 			if shown := spanSeconds(t, passed, unit); shown >= age+1 {
