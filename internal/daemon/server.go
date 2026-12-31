@@ -125,7 +125,6 @@ type Server struct {
 	boardWaiters       map[string]*boardWaiter   // by agent
 	pluginSessions     map[string]*pluginSession // by agent, under boardWaitersMu
 	boardWakes         sync.WaitGroup            // decisions that no connection waits for
-	codexRunning       sync.Mutex                // held during a codex queue run: one at a time
 	codexQueueLimit    time.Duration
 	admitSlots         chan struct{}
 	admitPollInterval  time.Duration

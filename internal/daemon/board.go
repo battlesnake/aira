@@ -12,7 +12,6 @@ import (
 	"aira/internal/codes"
 	"aira/internal/core"
 	"aira/internal/domain"
-	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -362,16 +361,9 @@ func (s *Server) handleBoardAgents(ctx context.Context, bs domain.BoardStore, ar
 	if err != nil {
 		return boardStoreErrorResponse(err)
 	}
-	_, codexKnown := runner.ReadCodexWake(runner.CodexWakePathFor(s.Paths.StateHome))
 	for i := range res.Agents {
-		switch a := &res.Agents[i]; {
-		case s.boardWaiterConnected(a.Agent):
-			a.WakeVia = domain.WakeViaWaiter
-		case s.pluginListed(a.Agent):
-			a.WakeVia = domain.WakeViaOpenCode
-		case !codexKnown: // the store knows of no other route
-			a.WakeVia = ""
-		}
+		a := &res.Agents[i]
+		a.WakeVia = s.wakeRoute(a.Agent, a.WakeHarness).Via
 	}
 	res.Connected = s.connectedSessions()
 	return core.Response{OK: true, Code: "OK", Data: res}

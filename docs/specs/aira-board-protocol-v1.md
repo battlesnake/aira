@@ -291,7 +291,7 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 
 Single projectless tool `aira_msg`:
 - `operation`: `"post" | "ack" | "nack" | "done" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact"`.
-- `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait` as a background task.
+- `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait`.
 
 ---
 

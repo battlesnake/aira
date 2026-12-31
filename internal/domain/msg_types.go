@@ -968,10 +968,9 @@ type BoardStore interface {
 	TakeNotice(ctx context.Context, input HookCheckInput) (GivenNotice, error)
 	WithdrawNotice(ctx context.Context, notice GivenNotice) error
 	TouchBoardContact(ctx context.Context, agent string, projects []string) error
-	DecideWake(ctx context.Context, agent string, act bool, route func(harness, sessionID string) WakeRoute) (WakeDecision, error)
+	DecideWake(ctx context.Context, agent string, act bool, route func(harness string) WakeRoute) (WakeDecision, error)
 	FinishWake(ctx context.Context, notice GivenNotice, outcome WakeOutcome) error
 	AskForWatcher(ctx context.Context, agent string, ask WatcherAsk) (bool, error)
-	WatcherConnected(ctx context.Context, agent string) error
 	WakeTargets(ctx context.Context) ([]string, error)
 	SetWakeOff(ctx context.Context, off bool) error
 }

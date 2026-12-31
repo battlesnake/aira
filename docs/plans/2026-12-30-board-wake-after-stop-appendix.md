@@ -385,3 +385,22 @@ The ticks use standard input, not `--session` arguments, because they also carry
   counts of each agent in turn took 2.5 s, on the one connection that the daemon has to its database.
 - A post that is refused without an attempt is counted as `not-woken` too, so that `aira install --status` shows how
   often a sender wrote to a session without a wake channel.
+
+### F.8 Changes after build review round 1
+
+- **A route into the session comes before a waiter** (section 5.4 had `waiter` first). The end of a background command
+  starts no turn in Codex (appendix B), so a waiter there took the wake, was reported `handed`, and told nobody; with
+  the printed recipe `wait && poll` the message was even marked received. The order of the routes is now Codex,
+  OpenCode plugin, waiter. An unscoped wait under the name of a Codex session, or of an OpenCode session that a plugin
+  lists, is refused, because passed over silently it would hold up a turn until its timeout; a waiter that connected
+  before the plugin listed its session ends silently. The recipe no longer chains the poll.
+- **`codex queue` runs are not limited to one at a time.** A run takes 150 ms and 1.5 MB (F.1), ends after at most 5 s,
+  and one session gets at most one in 10 minutes. The lock made a second post wait for the next tick, and `aira msg
+  show` could take it from a real attempt.
+- **`watcher_asks` returns to 0 when a watcher has woken its session**, not when one connects. A watcher that ends early
+  starts a turn by ending, so counting from its connection could go round without a message.
+- **The tick asks only about Codex sessions that have something unread**, not about every Codex name ever seen.
+- **An install from a shell without `codex` on its `PATH` keeps the earlier record.**
+- **The Claude waiter entries carry `"async": true` beside `"asyncRewake": true`**, so that a version that knows only the
+  first does not hold up a session start or a turn end for 7 days. Measured on 2.1.358 with both fields: a `Stop` hook
+  that ended with exit code 2 after 12 s started a turn in the idle session. No older version was tried.

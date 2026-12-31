@@ -210,10 +210,7 @@ func countUnread(ctx context.Context, conn *sql.Conn, agents []domain.BoardAgent
 		if err != nil {
 			return err
 		}
-		since[i], agents[i].LastWake = session.readSeq, session.lastWake()
-		if session.harness == "codex" {
-			agents[i].WakeVia = domain.WakeViaCodex
-		}
+		since[i], agents[i].LastWake, agents[i].WakeHarness = session.readSeq, session.lastWake(), session.harness
 		if readers[i], err = loadBoardReader(ctx, conn, agents[i].Agent, now); err != nil {
 			return err
 		}

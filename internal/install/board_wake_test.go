@@ -50,7 +50,7 @@ func TestBoardWakeSwitchStandsAlone(t *testing.T) {
 // verifies: AIRA-435
 //
 // The daemon has neither PATH nor CODEX_HOME, so the installer records both, and
-// takes the record away with the hooks.
+// takes the record away with the hooks. A shell without codex changes nothing.
 func TestBoardHooksRecordCodexForTheWake(t *testing.T) {
 	home := t.TempDir()
 	d, state, _ := newBoardHooksTestDeps(t, map[string]string{"CODEX_HOME": home})
@@ -83,8 +83,8 @@ func TestBoardHooksRecordCodexForTheWake(t *testing.T) {
 	d.lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
 	state.logs = nil
 	install("codex")
-	if rec, ok := record(); ok || !strings.Contains(strings.Join(state.logs, "\n"), "codex: not found on PATH") {
-		t.Errorf("codex is gone: record %+v, %v, logs %q", rec, ok, state.logs)
+	if rec, ok := record(); !ok || rec.Binary != "/opt/bin/codex" || !strings.Contains(strings.Join(state.logs, "\n"), "codex: not found on PATH") {
+		t.Errorf("a shell without codex: record %+v, %v, logs %q", rec, ok, state.logs)
 	}
 }
 
@@ -138,7 +138,7 @@ func TestClaudeBoardHooksIncludeTheWaiter(t *testing.T) {
 	}
 	mine := func(event string) any { return group(hook("/usr/local/bin/my-"+event, 7)) }
 	waiter := hook(command+" --wait", 604800)
-	waiter["asyncRewake"] = true
+	waiter["async"], waiter["asyncRewake"] = true, true
 
 	write(events{"Stop": {group(hook(command, 5)), mine("stop")}, "SessionStart": {mine("start")}})
 	manifest := boardHooksManifest{Schema: boardHooksManifestSchema, Harnesses: map[string]boardHookHarnessRecord{

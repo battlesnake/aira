@@ -50,6 +50,10 @@ func TestBoardE2E_CodexIsWokenAfterItsFirstTurn(t *testing.T) {
 	if out, errOut, exit := runHook(t, "codex", fmt.Sprintf(`{"hook_event_name":"Stop","session_id":%q,"stop_hook_active":false}`, wakeE2EUUID)); out != "" || exit != 0 {
 		t.Fatalf("hook: exit=%d %q %q", exit, out, errOut)
 	}
+	var refused bytes.Buffer
+	if exit := runWithInput([]string{"msg", "wait", "--as", agent, "--timeout", "2s"}, io.Discard, &refused, strings.NewReader("")); exit != 2 {
+		t.Errorf("wait: exit %d %q, want a refusal", exit, refused.String())
+	}
 	posted := postTo(t, "agent-a", agent, "for you")
 	if posted.Wake == nil || posted.Wake.Result != domain.WakeHanded || posted.Wake.Via != domain.WakeViaCodex {
 		t.Fatalf("wake = %+v", posted.Wake)
@@ -132,10 +136,10 @@ func TestBoardE2E_AgyIsAskedForItsWatcher(t *testing.T) {
 
 // claudeWaiter runs the hook that waits beside a Claude Code session and returns
 // what it printed to stderr and its exit code.
-func claudeWaiter(t *testing.T, payload string, interactive func() bool) <-chan string {
+func claudeWaiter(t *testing.T, payload string, interactive func() bool, recheck time.Duration) <-chan string {
 	t.Helper()
 	deps := defaultHookCheckDeps()
-	deps.interactive, deps.recheck = interactive, 5*time.Millisecond
+	deps.interactive, deps.recheck = interactive, recheck
 	done := make(chan string, 1)
 	go func() {
 		var out, errBuf bytes.Buffer
@@ -183,18 +187,21 @@ func TestBoardE2E_ClaudeIsWokenByItsWaiter(t *testing.T) {
 		// A stop that a hook has continued must arm the waiter again.
 		return fmt.Sprintf(`{"hook_event_name":%q,"session_id":%q,"stop_hook_active":%v,"cwd":%q}`, event, wakeE2EUUID, event == "Stop", t.TempDir())
 	}
-	waiterEnds(t, "a run of one prompt", claudeWaiter(t, payload("Stop"), func() bool { return false }), silent)
+	// The look at the session is too rare here to end a waiter that was started.
+	for _, event := range []string{"SessionStart", "Stop"} {
+		waiterEnds(t, "a run of one prompt, "+event, claudeWaiter(t, payload(event), func() bool { return false }, time.Hour), silent)
+	}
 
-	first := claudeWaiter(t, payload("SessionStart"), session)
+	first := claudeWaiter(t, payload("SessionStart"), session, time.Hour)
 	waiterConnected(t, paths, agent)
-	second := claudeWaiter(t, payload("Stop"), session)
+	second := claudeWaiter(t, payload("Stop"), session, time.Hour)
 	waiterEnds(t, "a newer waiter", first, silent)
 	if got := postTo(t, "agent-a", agent, "for you").Wake; got == nil || got.Result != domain.WakeHanded || got.Via != domain.WakeViaWaiter {
 		t.Fatalf("wake = %+v", got)
 	}
 	waiterEnds(t, "a message", second, fmt.Sprintf(`exit 2, stdout "", stderr %q`, domain.BoardNotice(agent, domain.UnreadCounts{Direct: 1})+"\n"))
 
-	last := claudeWaiter(t, payload("Stop"), session)
+	last := claudeWaiter(t, payload("Stop"), session, time.Hour)
 	waiterConnected(t, paths, agent)
 	if out, errOut, exit := runHook(t, "claude", payload("SessionEnd"), "--end"); out != "" || errOut != "" || exit != 0 {
 		t.Errorf("session end: exit %d %q %q", exit, out, errOut)
@@ -202,13 +209,13 @@ func TestBoardE2E_ClaudeIsWokenByItsWaiter(t *testing.T) {
 	waiterEnds(t, "the session's end", last, silent)
 
 	var killed atomic.Bool
-	orphan := claudeWaiter(t, payload("Stop"), func() bool { return !killed.Load() })
+	orphan := claudeWaiter(t, payload("Stop"), func() bool { return !killed.Load() }, 5*time.Millisecond)
 	waiterConnected(t, paths, agent)
 	killed.Store(true)
 	waiterEnds(t, "a killed session", orphan, silent)
 
 	t.Setenv("AIRA_AGENT", "backend")
-	waiterEnds(t, "an assigned name", claudeWaiter(t, payload("Stop"), session), silent)
+	waiterEnds(t, "an assigned name", claudeWaiter(t, payload("Stop"), session, time.Hour), silent)
 }
 
 // verifies: AIRA-435

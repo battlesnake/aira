@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
@@ -28,8 +29,10 @@ func (s *Server) pluginListed(agent string) bool {
 	return ses != nil && s.admitNowTime().Sub(ses.listed) < pluginListedFor
 }
 
-// listPluginSession notes that a plugin instance has agent's session.
+// listPluginSession notes that a plugin instance has agent's session. A waiter
+// that connected before ends: see waiterRefusal.
 func (s *Server) listPluginSession(agent string) {
+	defer func() { dismissBoardWaiter(s.setBoardWaiter(agent, nil)) }() // runs unlocked
 	s.boardWaitersMu.Lock()
 	defer s.boardWaitersMu.Unlock()
 	now := s.admitNowTime()
@@ -86,11 +89,11 @@ func (s *Server) boardWakeDue(ctx context.Context, args map[string]any) (core.Re
 		agent, _ := runner.SessionName("opencode", o.SessionID)
 		out := domain.WakeOutcome{Result: domain.WakeHanded}
 		if o.Error != "" {
-			out = domain.WakeOutcome{Result: domain.WakeNotWoken, Reason: "opencode: " + o.Error}
+			out = domain.WakeOutcome{Result: domain.WakeNotWoken, Reason: fmt.Sprintf("opencode: %.200s", o.Error)}
 		}
 		finish(agent, s.swapGiven(agent, nil), out)
 	}
-	route := func(string, string) domain.WakeRoute { return domain.WakeRoute{Via: domain.WakeViaOpenCode} }
+	route := func(string) domain.WakeRoute { return domain.WakeRoute{Via: domain.WakeViaOpenCode} }
 	res := domain.PluginTickResult{Notices: []domain.PluginNotice{}}
 	given := map[string]domain.GivenNotice{}
 	for _, id := range in.Sessions {

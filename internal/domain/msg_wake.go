@@ -65,7 +65,8 @@ const (
 	// WatcherAskTurnEnd makes a turn that has ended go on, which costs a model
 	// call that nobody asked for.
 	WatcherAskTurnEnd WatcherAsk = "turn-end"
-	// BoardWatcherAskLimit bounds the asks at a turn end until a watcher connects.
+	// BoardWatcherAskLimit bounds the asks at a turn end until a watcher has
+	// woken its session.
 	BoardWatcherAskLimit = 3
 )
 
@@ -131,11 +132,10 @@ type WakeOutcome struct {
 }
 
 // WakeRoute is how a session can be woken now. Via is empty when it cannot, and
-// Reason says why. Busy means that the route is taken for the moment.
+// Reason says why.
 type WakeRoute struct {
 	Via    string
 	Reason string
-	Busy   string
 	// Fetched means that the route comes for its notice: no attempt is made now.
 	Fetched bool
 }
@@ -198,8 +198,6 @@ func DecideWake(s WakeState, route WakeRoute, now time.Time) (wake Wake, attempt
 		return waiting("woken", s.WokenAt), false
 	case s.UrgentSeq <= s.NotifiedSeq && recent(s.NotifiedAt):
 		return waiting("told", s.NotifiedAt), false
-	case route.Busy != "":
-		return Wake{Result: WakeWaiting, Reason: route.Busy}, false
 	}
 	if route.Fetched {
 		return Wake{Result: WakePending, Via: route.Via}, false
@@ -235,8 +233,8 @@ func WakeWarning(agent string, w Wake) string {
 type WaiterResult struct {
 	// Notice wakes the session.
 	Notice string `json:"notice,omitempty"`
-	// Closed ends the waiter without a word: a newer one took its place, or its
-	// session ended.
+	// Closed ends the waiter without a word: a newer one took its place, its
+	// session ended, or an OpenCode plugin now wakes the session.
 	Closed bool `json:"closed,omitempty"`
 	// EOF says that the daemon stops: connect again.
 	EOF bool `json:"eof,omitempty"`

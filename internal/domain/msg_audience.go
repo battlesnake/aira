@@ -122,6 +122,8 @@ type BoardAgent struct {
 	UnreadDirect int `json:"unread_direct"`
 	// WakeVia is the route by which it can be woken now, empty when there is none.
 	WakeVia string `json:"wake_via,omitempty"`
+	// WakeHarness is that of the session stored for the name, "" for none.
+	WakeHarness string `json:"-"`
 	// LastWake is its last wake attempt.
 	LastWake *Wake `json:"last_wake,omitempty"`
 }

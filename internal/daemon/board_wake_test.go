@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -452,26 +453,101 @@ func TestBoardWakePushesToCodexUnderItsOwnNameOnly(t *testing.T) {
 
 // verifies: AIRA-435
 //
-// One codex run at a time; a post does not queue behind another post's run.
-func TestBoardWakeRunsOneCodexAtATime(t *testing.T) {
+// A Codex session does not notice the end of a background command, so a waiter
+// must not take its wake: none connects, whether a hook has run or not, and one
+// that is there all the same is passed over.
+func TestBoardWakePushesToCodexPastAWaiter(t *testing.T) {
 	r := newWakeRig(t)
-	boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": wakeCodex, "harness": "codex", "session_id": codexUUID}, true)
-	r.codexRunning.Lock()
-	r.wantWake("while another run is in progress", r.post("peer", wakeCodex), domain.WakeWaiting, "another codex queue run")
-	r.codexRunning.Unlock()
-	r.tick()
-	if n := len(r.codexCalls()); n != 1 {
-		t.Errorf("%d runs after the tick, want 1", n)
+	refused := func(why, agent string) {
+		t.Helper()
+		resp := boardCall(t, r.Server, core.VerbMsgWait, map[string]any{"agent": agent, "timeout_ms": 1000}, true)
+		if resp.Code != domain.CodeMsgInvalid || !strings.Contains(resp.Error, agent+" needs no waiter") {
+			t.Errorf("%s: %+v", why, resp)
+		}
 	}
-	// A run that fails is reported, and so is an installation without codex.
-	r.read(wakeCodex, 0)
-	r.advance(domain.BoardNoticeRepeat)
+	refused("no hook has run", wakeCodex)
+	boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": wakeCodex, "harness": "codex", "session_id": codexUUID}, true)
+	refused("known session", wakeCodex)
+	r.setBoardWaiter(wakeCodex, &boardWaiter{answer: make(chan waiterAnswer, 1)})
+	got := r.post("peer", wakeCodex)
+	r.wantWake("with a waiter", got, domain.WakeHanded, "")
+	if n := len(r.codexCalls()); got.Via != domain.WakeViaCodex || n != 1 {
+		t.Errorf("via %q, %d codex runs, want one", got.Via, n)
+	}
+	r.wait("codex-main").asleep("a chosen name that only starts like one")
+}
+
+// verifies: AIRA-435
+//
+// The same for an OpenCode session while a plugin names it.
+func TestBoardWakeGoesToThePluginPastAWaiter(t *testing.T) {
+	r := newWakeRig(t)
+	r.admitNow = func() time.Time { return time.Unix(0, r.now.Load()) }
+	const id = "ses_d41356f42ffelt6sSEuXwRpVsN"
+	w := r.wait("oc-" + id)
+	r.pluginTick(true, []string{id})
+	w.dismissed("the plugin has taken over")
+	if resp := boardCall(t, r.Server, core.VerbMsgWait, map[string]any{"agent": "oc-" + id, "timeout_ms": 1000}, true); resp.Code != domain.CodeMsgInvalid {
+		t.Errorf("a waiter beside the plugin: %+v", resp)
+	}
+	r.setBoardWaiter("oc-"+id, &boardWaiter{answer: make(chan waiterAnswer, 1)})
+	if got := r.post("peer", "oc-"+id); got.Result != domain.WakePending || got.Via != domain.WakeViaOpenCode {
+		t.Errorf("wake = %+v, want the plugin's", got)
+	}
+	r.advance(pluginListedFor)
+	r.wait("oc-" + id).woken("without a plugin")
+}
+
+// verifies: AIRA-435
+//
+// What an attempt came to is what `aira install --status` counts, and what the
+// sender reads: a wake that fails is never counted as handed.
+func TestBoardWakeCountsWhatAnAttemptCameTo(t *testing.T) {
+	r := newWakeRig(t)
+	r.db = r.bs.DB
+	counted := func(why string, want map[string]int64) {
+		t.Helper()
+		report, err := r.db.VerbUse(context.Background(), time.Now(), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]int64{}
+		for _, row := range report.Rows {
+			got[row.Verb+"/"+row.Harness] += row.Count
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%s: counted %v, want %v", why, got, want)
+		}
+	}
+	next := func() { r.read(wakeCodex, 0); r.advance(domain.BoardNoticeRepeat) }
+	boardCall(t, r.Server, core.VerbMsgHookCheck, map[string]any{"agent": wakeCodex, "harness": "codex", "session_id": codexUUID}, true)
+
 	r.codexDoes("echo no such thread >&2; exit 1")
 	r.wantWake("failing", r.post("peer", wakeCodex), domain.WakeNotWoken, "codex queue: exit status 1")
+	counted("failing", map[string]int64{"board-wake-not-woken/codex": 1})
+	next()
+	r.codexDoes("sleep 60")
+	r.codexQueueLimit = 300 * time.Millisecond
+	r.wantWake("cut off", r.post("peer", wakeCodex), domain.WakeUnknown, "stopped after")
+	counted("cut off", map[string]int64{"board-wake-not-woken/codex": 1, "board-wake-unknown/codex": 1})
+	next()
 	if err := os.Remove(runner.CodexWakePathFor(r.Paths.StateHome)); err != nil {
 		t.Fatal(err)
 	}
 	r.wantWake("no codex recorded", r.post("peer", wakeCodex), domain.WakeNotWoken, "no codex program is recorded")
+	counted("no codex recorded", map[string]int64{"board-wake-not-woken/codex": 2, "board-wake-unknown/codex": 1})
+
+	const id = "ses_d41356f42ffelt6sSEuXwRpVsN"
+	if _, err := r.bs.PostMessage(context.Background(), domain.PostInput{From: "peer", To: "oc-" + id, Body: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	r.pluginTick(true, []string{id})
+	r.pluginTick(true, []string{id}, map[string]any{"session_id": id, "error": strings.Repeat("x", 5000)})
+	counted("refused by the session", map[string]int64{"board-wake-not-woken/codex": 2, "board-wake-unknown/codex": 1, "board-wake-not-woken/opencode": 1})
+	d, err := r.bs.DecideWake(context.Background(), "oc-"+id, false, func(string) domain.WakeRoute { return domain.WakeRoute{} })
+	if err != nil || d.Last == nil || len(d.Last.Reason) > 250 {
+		t.Errorf("stored reason: %+v, %v", d.Last, err)
+	}
 }
 
 // verifies: AIRA-435
@@ -555,7 +631,7 @@ func TestBoardShowReportsTheWake(t *testing.T) {
 // verifies: AIRA-435
 //
 // An agent is asked for a watcher while none is connected. A turn that has ended
-// is continued for it at most three times until one connects; the line at a turn
+// is continued for it at most three times until one has woken it; the line at a turn
 // start costs nothing and goes on.
 func TestBoardHookCheckAsksForAWatcher(t *testing.T) {
 	r := newWakeRig(t)
@@ -581,6 +657,10 @@ func TestBoardHookCheckAsksForAWatcher(t *testing.T) {
 	asked("turn start", agent, domain.WatcherAskTurnStart, true)
 
 	w := r.wait(agent)
+	dismissBoardWaiter(r.setBoardWaiter(agent, nil))
+	w.dismissed("ended early")
+	asked("turn end, after a watcher that woke nobody", agent, domain.WatcherAskTurnEnd, false)
+	w = r.wait(agent)
 	asked("turn start with a watcher", agent, domain.WatcherAskTurnStart, false)
 	asked("turn end with a watcher", agent, domain.WatcherAskTurnEnd, false)
 	r.wantWake("through the watcher", r.post("peer", agent), domain.WakeHanded, "")
@@ -633,7 +713,7 @@ func TestBoardWakeDueForThePluginsOwnSessions(t *testing.T) {
 	}
 	last := func(why string, result domain.WakeResult, reason string) {
 		t.Helper()
-		d, err := r.bs.DecideWake(context.Background(), "oc-"+a, false, func(string, string) domain.WakeRoute { return domain.WakeRoute{} })
+		d, err := r.bs.DecideWake(context.Background(), "oc-"+a, false, func(string) domain.WakeRoute { return domain.WakeRoute{} })
 		if err != nil || d.Last == nil {
 			t.Fatalf("%s: %+v, %v", why, d, err)
 		}

@@ -265,7 +265,7 @@ func (db *DB) saveHarnessSession(ctx context.Context, agent, harness, sessionID 
 // recorded, with its notice, before it is made: FinishWake must follow.
 //
 // covers: AIRA-435
-func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func(harness, sessionID string) domain.WakeRoute) (domain.WakeDecision, error) {
+func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func(harness string) domain.WakeRoute) (domain.WakeDecision, error) {
 	var d domain.WakeDecision
 	decide := func(conn *sql.Conn) error {
 		now := db.boardNowUTC()
@@ -283,7 +283,7 @@ func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func
 		d.Wake, d.Attempt = domain.DecideWake(domain.WakeState{
 			Off: off, UrgentSeq: u.urgentSeq, NotifiedSeq: s.notifiedSeq, NotifiedAt: s.notifiedAt,
 			WokenAt: s.wokenAt, WakesUnread: s.wakesUnread,
-		}, route(s.harness, s.sessionID), now)
+		}, route(s.harness), now)
 		if d.Attempt {
 			d.Notice, err = u.notice(ctx, conn, now)
 		}
@@ -309,23 +309,33 @@ func (db *DB) DecideWake(ctx context.Context, agent string, act bool, route func
 }
 
 // FinishWake records what an attempt came to. One that may have told nobody
-// takes its notice back.
+// takes its notice back; one that was handed over lets a watcher be asked for
+// again. A watcher that only connected does not: its end alone starts a turn.
 func (db *DB) FinishWake(ctx context.Context, n domain.GivenNotice, outcome domain.WakeOutcome) error {
 	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `UPDATE board_cursors SET woken_result = ?, woken_reason = ? WHERE agent = ? AND woken_at = ?`,
-			string(outcome.Result), outcome.Reason, n.Agent, formatBoardTime(n.At)); err != nil || outcome.Result == domain.WakeHanded {
+			string(outcome.Result), outcome.Reason, n.Agent, formatBoardTime(n.At)); err != nil {
+			return err
+		}
+		if outcome.Result == domain.WakeHanded {
+			_, err := conn.ExecContext(ctx, `UPDATE board_cursors SET watcher_asks = 0 WHERE agent = ? AND watcher_asks > 0`, n.Agent)
 			return err
 		}
 		return withdrawNotice(ctx, conn, n)
 	})
 }
 
-// WakeTargets lists the agents that the daemon itself can push to and that have
-// wakes left. The others are asked about when they connect.
+// WakeTargets lists the agents that the daemon itself can push to, that may have
+// something unread worth a wake, and that have wakes left. The others are asked
+// about when they connect.
 func (db *DB) WakeTargets(ctx context.Context) ([]string, error) {
 	var agents []string
 	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
-		rows, err := conn.QueryContext(ctx, `SELECT agent FROM board_cursors WHERE harness = 'codex' AND wakes_unread < ?`, domain.BoardWakeLimit)
+		rows, err := conn.QueryContext(ctx, `
+			SELECT agent FROM board_cursors c WHERE harness = 'codex' AND wakes_unread < ? AND (
+				EXISTS (SELECT 1 FROM board_messages WHERE to_agent = c.agent AND seq > c.read_seq)
+				OR EXISTS (SELECT 1 FROM board_receipts r JOIN board_messages m ON m.id = r.msg_id
+					WHERE m.from_agent = c.agent AND r.seq > c.read_seq AND r.state IN ('nack', 'done')))`, domain.BoardWakeLimit)
 		if err != nil {
 			return err
 		}
@@ -365,14 +375,6 @@ func (db *DB) AskForWatcher(ctx context.Context, agent string, ask domain.Watche
 		return err
 	})
 	return counted == 1, err
-}
-
-// WatcherConnected lets the agent be asked again when this watcher is gone.
-func (db *DB) WatcherConnected(ctx context.Context, agent string) error {
-	return db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `UPDATE board_cursors SET watcher_asks = 0 WHERE agent = ? AND watcher_asks > 0`, agent)
-		return err
-	})
 }
 
 func loadWakeOff(ctx context.Context, conn *sql.Conn) (bool, error) {

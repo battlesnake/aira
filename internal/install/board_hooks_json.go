@@ -231,7 +231,9 @@ func jsonBoardHooks(harness string) []jsonBoardHook {
 func (h jsonBoardHook) handler(command string) (json.RawMessage, error) {
 	fields := map[string]any{"type": "command", "command": command + h.option, "timeout": h.timeout}
 	if h.asyncRewake {
-		fields["asyncRewake"] = true
+		// asyncRewake implies async; a Claude Code that does not know it must still
+		// not wait for the waiter.
+		fields["async"], fields["asyncRewake"] = true, true
 	}
 	return marshalCompactJSONNoEscape(fields)
 }

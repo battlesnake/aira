@@ -136,6 +136,9 @@ func (s *Server) boardWait(ctx context.Context, args map[string]any) (core.Respo
 		return boardErrorResponse(domain.CodeMsgInvalid, fmt.Sprintf("wait timeout_ms %d is out of range", req.TimeoutMS)), none
 	}
 	agent := strings.TrimSpace(req.Agent)
+	if why := s.waiterRefusal(agent); why != "" {
+		return boardErrorResponse(domain.CodeMsgInvalid, why), none
+	}
 	slots := s.resolvedMsgWaitSlots()
 	select {
 	case slots <- struct{}{}:
@@ -143,11 +146,7 @@ func (s *Server) boardWait(ctx context.Context, args map[string]any) (core.Respo
 	default:
 		return boardErrorResponse(CodeBusy, CodeBusy+": too many concurrent board wait requests"), none
 	}
-	err := bs.TouchBoardContact(ctx, agent, req.Workspaces)
-	if err == nil {
-		err = bs.WatcherConnected(ctx, agent)
-	}
-	if err != nil {
+	if err := bs.TouchBoardContact(ctx, agent, req.Workspaces); err != nil {
 		return boardStoreErrorResponse(err), none
 	}
 
@@ -193,9 +192,7 @@ func (s *Server) boardWait(ctx context.Context, args map[string]any) (core.Respo
 //
 // covers: AIRA-435
 func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent string) domain.Wake {
-	route, codex, release := s.wakeRoute(agent)
-	defer release()
-	d, err := bs.DecideWake(ctx, agent, true, route)
+	d, err := bs.DecideWake(ctx, agent, true, func(harness string) domain.WakeRoute { return s.wakeRoute(agent, harness) })
 	if err != nil {
 		return domain.Wake{Result: domain.WakeNotWoken, Reason: fmt.Sprintf("not evaluated: %v", err)}
 	}
@@ -207,6 +204,7 @@ func (s *Server) wakeBoardAgent(ctx context.Context, bs domain.BoardStore, agent
 	case domain.WakeViaWaiter:
 		out = s.answerWaiter(agent, d.Notice.Text)
 	case domain.WakeViaCodex:
+		codex, _ := s.codexWake()
 		out = runCodexQueue(ctx, codex, d.SessionID, d.Notice.Text, s.codexQueueLimit)
 	}
 	if err := bs.FinishWake(ctx, d.Notice, out); err != nil {
@@ -255,36 +253,46 @@ func FetchBoardAgents(paths Paths) (domain.ListAgentsResult, error) {
 	return res, json.Unmarshal(frame.Data, &res)
 }
 
-// wakeRoute returns how agent can be woken now; the store calls it with the
-// harness session it holds for the name. release must be called after the
-// attempt.
-func (s *Server) wakeRoute(agent string) (route func(harness, sessionID string) domain.WakeRoute, codex runner.CodexWake, release func()) {
-	codex, codexKnown := runner.ReadCodexWake(runner.CodexWakePathFor(s.Paths.StateHome))
-	var running bool
-	route = func(harness, sessionID string) domain.WakeRoute {
-		switch {
-		case s.boardWaiterConnected(agent):
-			return domain.WakeRoute{Via: domain.WakeViaWaiter}
-		case s.pluginListed(agent):
-			return domain.WakeRoute{Via: domain.WakeViaOpenCode, Fetched: true}
-		case harness == "codex" && !codexKnown:
+// wakeRoute returns how agent can be woken now; harness is that of the session
+// the store holds for the name. A route into the session itself comes before a
+// waiter, whose end does not start a turn in every harness.
+//
+// covers: AIRA-435
+func (s *Server) wakeRoute(agent, harness string) domain.WakeRoute {
+	switch {
+	case harness == "codex":
+		if _, known := s.codexWake(); !known {
 			return domain.WakeRoute{Reason: "no codex program is recorded (aira install --board-hooks=codex records it)"}
-		case harness == "codex":
-			if running = running || s.codexRunning.TryLock(); !running {
-				return domain.WakeRoute{Via: domain.WakeViaCodex, Busy: "another codex queue run is in progress"}
-			}
-			return domain.WakeRoute{Via: domain.WakeViaCodex}
 		}
-		if _, derived := runner.ShortConfineSessionOwner(agent); !derived {
-			return domain.WakeRoute{Reason: "assigned name"}
-		}
-		return domain.WakeRoute{Reason: "no wake channel"}
+		return domain.WakeRoute{Via: domain.WakeViaCodex}
+	case s.pluginListed(agent):
+		return domain.WakeRoute{Via: domain.WakeViaOpenCode, Fetched: true}
+	case s.boardWaiterConnected(agent):
+		return domain.WakeRoute{Via: domain.WakeViaWaiter}
 	}
-	return route, codex, func() {
-		if running {
-			s.codexRunning.Unlock()
-		}
+	if _, derived := runner.ShortConfineSessionOwner(agent); !derived {
+		return domain.WakeRoute{Reason: "assigned name"}
 	}
+	return domain.WakeRoute{Reason: "no wake channel"}
+}
+
+func (s *Server) codexWake() (runner.CodexWake, bool) {
+	return runner.ReadCodexWake(runner.CodexWakePathFor(s.Paths.StateHome))
+}
+
+// waiterRefusal says why an unscoped wait cannot wake agent, "" when it can. A
+// Codex session does not notice that a background command has ended, and an
+// OpenCode session that a plugin names gets its notice from the plugin. A waiter
+// there would only take the wake, or hold up the turn it runs in.
+//
+// covers: AIRA-435
+func (s *Server) waiterRefusal(agent string) string {
+	_, derived := runner.ShortConfineSessionOwner(agent)
+	if (derived && runner.SessionHarnessOf(agent) == "codex") || s.pluginListed(agent) {
+		return agent + " needs no waiter: the end of a wait does not wake this session. aira starts a turn in it itself, from its first turn with the board hook on. " +
+			"To wait for an answer inside a turn, use --receipts-for <MSG-ID> or --since <seq>"
+	}
+	return ""
 }
 
 func (s *Server) answerWaiter(agent, notice string) domain.WakeOutcome {
@@ -375,9 +383,7 @@ func SetBoardWake(paths Paths, off bool) error {
 // showWake reports the wake that followed a direct message, or what the board
 // would do for its target now. It makes no attempt.
 func (s *Server) showWake(ctx context.Context, bs domain.BoardStore, msg domain.Message) *domain.Wake {
-	route, _, release := s.wakeRoute(msg.To)
-	defer release()
-	d, err := bs.DecideWake(ctx, msg.To, false, route)
+	d, err := bs.DecideWake(ctx, msg.To, false, func(harness string) domain.WakeRoute { return s.wakeRoute(msg.To, harness) })
 	if err != nil {
 		return &domain.Wake{Result: domain.WakeNotWoken, Reason: fmt.Sprintf("not evaluated: %v", err)}
 	}

@@ -206,3 +206,40 @@ func TestBoardNoticeCarriesNoPeerText(t *testing.T) {
 		}
 	}
 }
+
+// verifies: AIRA-435
+//
+// The daemon asks each minute only about Codex sessions that may need a wake.
+func TestWakeTargetsHaveSomethingUnread(t *testing.T) {
+	b := newWakeBoard(t)
+	ctx := context.Background()
+	const agent = "codex-0199a213-81c0-7800-8aa1-bbab2a035a53"
+	want := func(why string, want int) {
+		t.Helper()
+		if got, err := b.WakeTargets(ctx); err != nil || len(got) != want {
+			t.Errorf("%s: %q, %v, want %d", why, got, err, want)
+		}
+	}
+	read := func() {
+		t.Helper()
+		if _, err := b.PollBoard(ctx, domain.PollInput{Agent: agent}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.TakeNotice(ctx, domain.HookCheckInput{Agent: agent, Harness: "codex", SessionID: agent[len("codex-"):]}); err != nil {
+		t.Fatal(err)
+	}
+	b.post(domain.PostInput{To: "somebody"})
+	want("nothing for it", 0)
+	b.post(domain.PostInput{To: agent})
+	want("a direct message", 1)
+	read()
+	want("read", 0)
+	id := b.post(domain.PostInput{From: agent, To: "peer"})
+	b.receipt(id, "peer", domain.ReceiptStateAcked)
+	want("an ack", 0)
+	b.receipt(id, "peer", domain.ReceiptStateDone)
+	want("a done", 1)
+	read()
+	want("read again", 0)
+}

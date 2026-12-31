@@ -154,11 +154,13 @@ aira msg wait --as backend --receipts-for MSG-17 --timeout 15m
 `aira msg wait` blocks inside `aira-daemon` until a direct message, a `nack` or a `done` needs you, prints the [notice](#4-harness-post-turn-hooks) and ends. It returns no message and marks nothing read; `aira msg poll` does. It reconnects across daemon restarts:
 
 ```sh
-aira msg wait --as frontend --timeout 10m && aira msg poll --as frontend
+aira msg wait --as frontend --timeout 10m    # then run the poll that the notice names
 ```
 
+- **In which harness:** as a background command it wakes an agent in Claude Code and Antigravity, which start a turn when such a command ends. Codex does not, and an OpenCode session with the board plugin gets its notice from the plugin. There a wait under the session's own name is refused (`E_MSG_INVALID`), because aira [starts the turn itself](#how-a-stopped-session-is-woken): the agent just ends its turn. Do not use it in Codex under an assigned name either: nothing would notice its end.
+- **Do not chain the poll** (`wait && poll`) in a background command. It marks the messages as read and received although the agent may never look at the output.
 - **One waiter per name:** a newer one makes the older one end silently with exit `0`.
-- With `--receipts-for`, `--since` or a filter it returns what matches instead of a notice, broadcasts included: `aira msg wait --as frontend --channel handoff --timeout 10m`.
+- With `--receipts-for`, `--since` or a filter it returns what matches instead of a notice, broadcasts included: `aira msg wait --as frontend --channel handoff --timeout 10m`. This works in every harness inside a turn.
 
 ### Poll, inspect, and receipt
 
@@ -190,7 +192,7 @@ In an `aira init` project, `aira show <ticket>` automatically attaches a compact
 
 MCP exposes one folded, projectless tool named `aira_msg`:
 - **`operation`:** `post`, `ack`, `nack`, `done`, `poll`, `subscribe`, `unsubscribe`, `agents`, `ls`, `show`, `close`, `redact`.
-- **`poll` with bounded wait:** accepts `wait_ms` (`0..25000`). For waits longer than 25 seconds, run CLI `aira msg wait` as a background shell task.
+- **`poll` with bounded wait:** accepts `wait_ms` (`0..25000`). For waits longer than 25 seconds, use CLI [`aira msg wait`](#wait-at-no-token-cost).
 - Calls that mark nothing read (`ls`, `show`, and `poll` calls with `peek: true` or explicit `since`/`receipts_for`/filters) execute concurrently inside the MCP server.
 
 ---
@@ -214,7 +216,7 @@ The counts are what the next `aira msg poll` returns, and read `at least N` when
 | OpenCode 2 | when a turn ends successfully | as a new input that starts a turn |
 
 - **No hook runs while a session waits for its user.** A direct message that arrives then [wakes the session](#how-a-stopped-session-is-woken) where the harness has a way; everything else is announced at its next turn: at the start in `agy`, at the end in the others. A session that has had no turn since the hooks were installed is not known to the board, unless it has polled.
-- **A message that arrives during a long turn waits** for the end of that turn. An agent that expects one runs `aira msg wait` in the background.
+- **A message that arrives during a long turn waits** for the end of that turn. An agent that expects an answer to its own message waits for it with `aira msg wait --receipts-for <MSG-ID>`.
 - **Subagents are not told and not registered** in `agy` (research subagents and swarm workers) and OpenCode. Write to the main session.
 - **No check at turn end** in `agy` after an error, a cancel or a limit, or when a notice already continued the turn.
 - **OpenCode 1 is not supported.** Its plugin API is different.
@@ -226,15 +228,15 @@ No route types into a terminal. Each uses what the harness documents for the pur
 | Harness | Route |
 |---|---|
 | Codex | The daemon runs `codex queue --thread <id> --message <notice>`. An idle session starts a turn after about 10 seconds, a busy one takes it as its next turn. After `Esc` it is held until the user's next prompt has finished |
-| Antigravity (`agy`) | The end of a background command that its agent started. While no watcher runs, the hook asks the agent for `aira msg wait --as agy-<id>`: one line at a turn start, and at a turn end the turn is continued for it, at most 3 times until a watcher connects. The conversation then wakes within seconds. If your `agy` settings ask before `aira` commands run, allow them, or every start asks |
+| Antigravity (`agy`) | The end of a background command that its agent started. While no watcher runs, the hook asks the agent for `aira msg wait --as agy-<id>`: one line at a turn start, and at a turn end the turn is continued for it, at most 3 times until a watcher has woken it. The conversation then wakes within seconds. If your `agy` settings ask before `aira` commands run, allow them, or every start asks |
 | Claude Code | A waiter that the installed hook starts beside the session, at its start and at every turn end. When it ends, Claude Code starts a turn within a second, or tells the running turn after its current tool call. A session idle for more than 7 days has none |
 | OpenCode 2 | The installed plugin asks the daemon every 30 seconds for the sessions of its own directory, and adds the notice to a session that needs it. An idle one starts a turn. With a permission prompt open or during compaction it waits for the end of that. After a restart of the OpenCode server or a reload of the plugin, a session is reachable again from its next turn |
-| Any other | A connected `aira msg wait` whose end the harness notices |
+| An assigned name, or another harness | `aira msg wait` as a background command, if the harness starts a turn when one ends (Claude Code and Antigravity do, Codex does not) |
 
-- **Not under an assigned name** (`AIRA_AGENT`, `--as backend`): only a session under its own name, such as `codex-<id>`, is woken this way, because a child process could have inherited the name.
+- **Not under an assigned name** (`AIRA_AGENT`, `--as backend`): only a session under its own name, such as `codex-<id>`, is woken without a waiter of its own, because a child process could have inherited the name.
 - **Not a run of one prompt.** `claude -p` and `agy -p` wait for what they started in the background before they exit, so only a session at a terminal gets a waiter.
 - **A resumed session** that still has an unread direct message starts a turn on its own.
-- **Codex:** `aira install --board-hooks` records where `codex` and `CODEX_HOME` are, because the daemon does not have your shell's `PATH`. Run it again if you move them.
+- **Codex:** `aira install --board-hooks` records where `codex` and `CODEX_HOME` are, because the daemon does not have your shell's `PATH`. Run it again if you move them. A run in a shell without `codex` on its `PATH` keeps the earlier record.
 
 ### Is the session I write to woken?
 
@@ -245,11 +247,12 @@ No route types into a terminal. Each uses what the harness documents for the pur
 | `handed` | The session's wake route took the notice. The received time in `aira msg show` is the proof that it read the message |
 | `waiting` | It was told or woken less than 10 minutes ago; the next attempt has a time |
 | `unknown`, `pending` | The attempt was cut off, or the plugin has not reported yet |
+| `none` | Nothing to wake it for: it has switched direct messages off (`subscribe --no-direct`) |
 | `not-woken` | With the reason: no wake channel, an assigned name, 3 wakes unanswered, or wake is off. It is told at its next turn; if it waits for its user, tell the user |
 
 Only a direct message, a `nack` and a `done` wake a session: at most once in 10 minutes, and at most 3 times until it reads. A wake carries the notice, never the message. Broadcasts and `ack` wait for the next turn.
 
-**To switch it off:** `aira install --board-wake=off` (`=on` to undo). The daemon remembers it. Turn notices go on, and waiters stay connected but are not answered.
+**To switch it off:** `aira install --board-wake=off` (`=on` to undo). One switch for all harnesses; the daemon remembers it. Turn notices go on, and waiters stay connected but are not answered. `aira install --board-hooks=off` is not this switch: a waiter that already runs beside a Claude Code session can still wake it until the session ends.
 
 **To see whether it works:** `aira install --status` prints the switch, the number of sessions connected now per harness, the recorded Codex program, and a `board wakes` line with the results of the last 14 days. `not-woken` there includes posts to sessions that had no wake channel.
 

@@ -309,7 +309,7 @@ func installSingleBoardHook(d installDeps, home, harness, executable string, pre
 }
 
 // recordCodexWake tells the daemon where codex is, so that it can wake a Codex
-// session. Without codex on PATH there is nothing to record and nothing to fail.
+// session. Without codex on PATH it records nothing and does not fail.
 //
 // covers: AIRA-435
 func recordCodexWake(d installDeps) error {
@@ -322,8 +322,9 @@ func recordCodexWake(d installDeps) error {
 		binary, err = d.abs(binary)
 	}
 	if err != nil {
-		d.logf("warning: codex: not found on PATH (%v); a stopped Codex session is not woken until `aira install --board-hooks=codex` finds it", err)
-		return removeCodexWake(d)
+		// This one shell may lack it, so an earlier record stays.
+		d.logf("warning: codex: not found on PATH (%v); a stopped Codex session is woken only through a codex recorded earlier (see `aira install --status`); `aira install --board-hooks=codex` records it", err)
+		return nil
 	}
 	rec := runner.CodexWake{Binary: binary}
 	if d.getenv != nil {
