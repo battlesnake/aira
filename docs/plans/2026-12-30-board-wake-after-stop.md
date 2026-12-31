@@ -4,6 +4,10 @@ Status: design spec, revision 2 (after plan review round 1), all seven parts bui
 measured defect, the disposition of every round-1 finding, and where the build differs from this text (section F) are
 in the [appendix](2026-12-30-board-wake-after-stop-appendix.md).
 
+**Changed since by AIRA-445:** a `nack` or `done` no longer wakes a session (sections 5.1, 5.3, B3), and a turn that has
+ended goes on for a direct message only (5.2). Broadcasts and receipts are told at the start of the next turn. Reason and
+measurements: appendix F.9.
+
 ## 1. Problem
 
 Owner, 2026-12-30: "I have to manually ask sessions 'all good' occasionally to get them to check aira messageboard.

@@ -71,7 +71,7 @@ func TestBoardE2E_PostAll(t *testing.T) {
 	}
 
 	ids := cli.ID + " " + mcp.ID
-	if out := agyStop(t, "new", map[string]any{"cwd": outside}); !strings.Contains(out, "session: 2 (direct 0, subscribed 2, receipts 0)") {
+	if out := agyTurn(t, "new", map[string]any{"cwd": outside}); !strings.Contains(out, "session: 2 (direct 0, subscribed 2, receipts 0)") {
 		t.Errorf("a new session's hook = %q", out)
 	}
 	for agent, wantIDs := range map[string]string{"both": ids, "nowhere": ids, "agy-new": ids, "sender": ""} {

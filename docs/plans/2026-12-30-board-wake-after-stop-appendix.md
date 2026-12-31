@@ -404,3 +404,30 @@ The ticks use standard input, not `--session` arguments, because they also carry
 - **The Claude waiter entries carry `"async": true` beside `"asyncRewake": true`**, so that a version that knows only the
   first does not hold up a session start or a turn end for 7 days. Measured on 2.1.358 with both fields: a `Stop` hook
   that ended with exit code 2 after 12 s started a turn in the idle session. No older version was tried.
+
+### F.9 Only a direct message starts a turn (AIRA-445, 2026-12-31)
+
+Seen on the live board on the day of the release: an idle Claude Code session was woken by one `done` on its own `--all`
+post, and an earlier turn end was continued for an `ack`. Neither was a fault in a route. Section 5.1 put `nack` and
+`done` in the wake set, and section 5.2 gave a turn end the same question as a turn start ("is anything unread new?").
+A post to 134 sessions could so start one unattended turn for each answer, and each read reset the limit of three.
+
+Now there is one rule, `domain.WakeState.StartsTurn`, for a wake and for a notice that continues an ended turn: an
+unread direct message. The daemon learns from the hook (`turn_end`) which kind of answer it gives. This deletes the
+receipt half of the wake query, of the tick query and of the receipt handler.
+
+A turn end alone told broadcasts and receipts in Claude Code, Codex and OpenCode; only `agy` had a check at a turn
+start. Without a new check they would have been told to nobody, so each now has one at the user's prompt. Measured with
+the real programs, a mock model that logs each request, and a private daemon:
+
+| Case | Claude Code 2.1.358 (`-p`) | Codex 0.180.0 (`exec`) | OpenCode 2.6.7 (server) |
+|---|---|---|---|
+| `done` while stopped, then a prompt | notice beside the prompt | the same | the same, before the prompt |
+| `done` during the turn | 1 model request: the turn ends | the same | the same |
+| the prompt after that | notice beside the prompt | the same | the same |
+| Direct message during the turn | 2 requests: the turn goes on with the notice | the same | the same |
+| `done` while idle for 35 s | not run | not run | no request |
+
+- Claude Code and Codex: a `UserPromptSubmit` command hook whose `additionalContext` is the notice. Its payload names a
+  subagent in `agent_id`; in Codex such a prompt has the root's session id, so a check there is skipped.
+- OpenCode: the plugin's `prompt` hook adds the notice with `synthetic(..., resume: false)`, which starts no turn.
