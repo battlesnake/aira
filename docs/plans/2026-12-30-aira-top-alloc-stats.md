@@ -103,7 +103,7 @@ or `w` (week), drawn as numbers and one-line sparklines. Nothing is estimated; w
 **One new read verb, `confine-trends <1h|24h|7d>`** (CLI `aira confine --trends`). It returns up to 60 time buckets
 from `confine_memory_samples` (at least two samples wide, so that a sample a second late leaves no gap) and the
 aggregates below from `confine_runs`, over jobs only: a suite's workers and a job's own nested jobs are left out. The daemon caches a reply per window (10 s,
-60 s and 5 min; a 7-day read costs about 0.3 s, E19) under the existing history timeout; on a timeout the reply is
+60 s and 5 min; on a copy of the live history, 62,282 jobs in 7 days, the first read took 1.8 s and the next 0.7 s) under the existing history timeout; on a timeout the reply is
 `unevaluated`. The screen fetches on entry, on a window change, on `r` and when the cache period has passed.
 
 | Panel | Shows | From |

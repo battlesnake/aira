@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -158,7 +159,7 @@ func trendsLines(result runner.ConfineTrendsResult) [][]string {
 			say("wait, all that ran", waitText(runs.Waits))
 		}
 		for _, reason := range runs.Reasons {
-			say("  waited for "+reason.Name, countedWaitText(reason))
+			say("  waited for "+cmp.Or(waitReasons[reason.Name], reason.Name), countedWaitText(reason))
 		}
 	}
 	const grantsName = "tier, priority, lane"
@@ -189,6 +190,11 @@ func trendsLines(result runner.ConfineTrendsResult) [][]string {
 		}
 	}
 	return lines
+}
+
+// waitReasons is the recorded wait reasons in words.
+var waitReasons = map[string]string{
+	"cpu": "CPU slots", "ram": "RAM", "ceiling-cut": "a cut RAM ceiling", "head": "the queue's head", "exclusive": "an exclusive job", "not recorded": "(not recorded)",
 }
 
 func waitText(waits runner.ConfineWaits) string {

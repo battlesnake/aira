@@ -103,7 +103,7 @@ func TestStatsViewOnScreen(t *testing.T) {
 		t.Fatalf("read before the view was opened: %q", got)
 	}
 	keys.press(t, runeKey('4'))
-	waitForSimulationText(t, runtime, screen, "waited for cpu")
+	waitForSimulationText(t, runtime, screen, "waited for CPU slots")
 	text := simulationTextOnUI(t, runtime, screen)
 	t.Logf("the Stats view:\n%s", text)
 	for _, want := range []string{"last 24 hours", "recorded since ", "38.0G", "█", "412 ended: 201 started at once, 204 after a wait, 7 never ran", "session tier medium", "41 by the small-job lane", "322 earlier: not recorded", "aira confine --budget"} {
@@ -131,7 +131,7 @@ func TestStatsViewOnScreen(t *testing.T) {
 	})
 	keys.press(t, runeKey('r'))
 	waitForSimulationText(t, runtime, screen, "history not read (unevaluated): context deadline exceeded")
-	if text := simulationTextOnUI(t, runtime, screen); !strings.Contains(text, "waited for cpu") {
+	if text := simulationTextOnUI(t, runtime, screen); !strings.Contains(text, "waited for CPU slots") {
 		t.Errorf("the last figures are gone:\n%s", text)
 	}
 	ticks = onUI(t, runtime, func() int { return runtime.state.Panels[viewTop].Generation })
@@ -139,7 +139,7 @@ func TestStatsViewOnScreen(t *testing.T) {
 	keys.press(t, runeKey('h'))
 	waitForSimulationText(t, runtime, screen, "last hour")
 	keys.barrier(t)
-	if text := simulationTextOnUI(t, runtime, screen); strings.Contains(text, "waited for cpu") {
+	if text := simulationTextOnUI(t, runtime, screen); strings.Contains(text, "waited for CPU slots") {
 		t.Errorf("figures of another window:\n%s", text)
 	}
 }

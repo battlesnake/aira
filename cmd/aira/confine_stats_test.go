@@ -188,7 +188,7 @@ func TestConfineTrendsCLI(t *testing.T) {
 		t.Fatalf("daemon down: exit %d %q", exit, out.String())
 	}
 	out.Reset()
-	if exit := renderConfineTrendsResponse(core.Response{OK: true, Data: syntheticTrends("24h")}, &out, &out); exit != 0 || !strings.Contains(out.String(), "waited for cpu") {
+	if exit := renderConfineTrendsResponse(core.Response{OK: true, Data: syntheticTrends("24h")}, &out, &out); exit != 0 || !strings.Contains(out.String(), "waited for CPU slots") {
 		t.Fatalf("exit %d\n%s", exit, out.String())
 	}
 }
