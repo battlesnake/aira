@@ -1,0 +1,27 @@
+|start-enqueue-wait| ms n=43485 p10=0 p50=1 p80=1 p90=1 p95=1 p99=1 p100=24
+('own runs short', 'ran<=60s') jobs 17652 wait_h 1595 31%
+('history long', 'ran>60s') jobs 10034 wait_h 1748 34%
+('command key short, no own runs', 'ran<=60s') jobs 7055 wait_h 339 7%
+('history long', 'ran<=60s') jobs 7237 wait_h 937 18%
+('own runs short', 'ran>60s') jobs 850 wait_h 103 2%
+('no history', 'ran>60s') jobs 861 wait_h 116 2%
+('no history', 'ran<=60s') jobs 3099 wait_h 273 5%
+('command key short, no own runs', 'ran>60s') jobs 728 wait_h 89 2%
+own runs short: command line longer than the 240 characters kept, so runs of others may count as its own 0.027
+short by every earlier run : jobs 18502 ran past 60 s 850 4.6% of those left no recorded time 140
+short by recorded runs only : jobs 17606 ran past 60 s 768 4.4% of those left no recorded time 102
+eligible waiters N 2 before n=14324 p50=51.01 p80=969.5 p90=1305 p95=1722 p99=2489 after n=14324 p50=3.654 p80=33.7 p90=73.87 p95=203.6 p99=1244
+eligible waiters N 4 before n=14324 p50=51.01 p80=969.5 p90=1305 p95=1722 p99=2489 after n=14324 p50=0 p80=3.457 p90=10.69 p95=25.29 p99=102.2
+eligible waiters N 8 before n=14324 p50=51.01 p80=969.5 p90=1305 p95=1722 p99=2489 after n=14324 p50=0 p80=0 p90=0 p95=0.507 p99=4.227
+N 2 mean occupancy 0.76 share of pool time held by runs past 60 s 0.58 cpu-s total 191475
+N 4 mean occupancy 0.91 share of pool time held by runs past 60 s 0.58 cpu-s total 228837
+N 8 mean occupancy 0.93 share of pool time held by runs past 60 s 0.58 cpu-s total 231330
+stretch 1.5 N 2 saved 0.225 overbooked 9736
+stretch 1.5 N 4 saved 0.285 overbooked 13552
+stretch 1.5 N 8 saved 0.304 overbooked 14289
+stretch 2 N 2 saved 0.207 overbooked 8916
+stretch 2 N 4 saved 0.277 overbooked 12864
+stretch 2 N 8 saved 0.303 overbooked 14257
+stretch 3 N 2 saved 0.147 overbooked 6255
+stretch 3 N 4 saved 0.256 overbooked 11257
+stretch 3 N 8 saved 0.301 overbooked 14069

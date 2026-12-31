@@ -210,6 +210,21 @@ func isCommandToken(token string) bool {
 	return true
 }
 
+// What RedactArgv writes in place of a value, and of the userinfo of a URL.
+const (
+	redactedValue    = "<redacted>"
+	redactedUserinfo = "[REDACTED]"
+)
+
+// SignatureHidesAValue reports whether a ResourceSignature may stand for more than
+// one command line: a value in it was redacted, so its history mixes the runs of
+// every command line that differs only there.
+//
+// covers: AIRA-438
+func SignatureHidesAValue(signature string) bool {
+	return strings.Contains(signature, redactedValue) || strings.Contains(signature, redactedUserinfo)
+}
+
 // RedactArgv returns a copy of argv with common secret-bearing flags,
 // assignments, HTTP auth/cookie headers and URL userinfo redacted (including
 // inside multi-token shell strings). Every command line AIRA stores goes through
@@ -223,12 +238,12 @@ func RedactArgv(argv []string) []string {
 	bearerNext := false
 	for _, token := range argv {
 		if redactNext {
-			redacted = append(redacted, "<redacted>")
+			redacted = append(redacted, redactedValue)
 			redactNext = false
 			continue
 		}
 		if bearerNext {
-			redacted = append(redacted, "<redacted>")
+			redacted = append(redacted, redactedValue)
 			bearerNext = false
 			continue
 		}
@@ -292,7 +307,7 @@ func redactSinglePreviewToken(token string) (out string, redactNext, headerNext,
 			if trailingSemi {
 				semi = ";"
 			}
-			return quote + key + "=<redacted>" + semi + quote, false, false, false
+			return quote + key + "=" + redactedValue + semi + quote, false, false, false
 		}
 		if hdr, hok := redactSensitiveHeaderValue(val); hok {
 			semi := ""
@@ -422,12 +437,12 @@ func redactSensitiveHeaderValue(val string) (string, bool) {
 		return val, false
 	}
 	if colon := strings.IndexByte(inner, ':'); colon >= 0 {
-		return quote + inner[:colon+1] + " <redacted>" + quote, true
+		return quote + inner[:colon+1] + " " + redactedValue + quote, true
 	}
 	if idx := strings.Index(lower, "bearer "); idx >= 0 {
-		return quote + inner[:idx+len("bearer ")] + "<redacted>" + quote, true
+		return quote + inner[:idx+len("bearer ")] + redactedValue + quote, true
 	}
-	return quote + "<redacted>" + quote, true
+	return quote + redactedValue + quote, true
 }
 
 func redactURLUserinfo(s string) string {
@@ -453,8 +468,8 @@ func redactURLUserinfo(s string) string {
 			}
 		}
 		authority := rest[:end]
-		if at := strings.LastIndexByte(authority, '@'); at > 0 && authority[:at] != "[REDACTED]" {
-			out.WriteString("[REDACTED]@")
+		if at := strings.LastIndexByte(authority, '@'); at > 0 && authority[:at] != redactedUserinfo {
+			out.WriteString(redactedUserinfo + "@")
 			out.WriteString(authority[at+1:])
 		} else {
 			out.WriteString(authority)

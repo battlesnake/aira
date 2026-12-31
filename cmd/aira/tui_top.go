@@ -85,6 +85,9 @@ func topReservationCell(record runner.ConfineRecord, reserve topReserve) string 
 	if record.Small {
 		cell += " lane"
 	}
+	if record.CPUOverbooked {
+		cell += " overbook"
+	}
 	return cell
 }
 

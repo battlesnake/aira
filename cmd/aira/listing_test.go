@@ -461,6 +461,30 @@ func TestListingKeepsTheReadableNeighbours(t *testing.T) {
 	}
 }
 
+// A row whose CPU time could not be read still has its overbook mark, which the
+// daemon established, to print and to filter on.
+//
+// verifies: AIRA-438
+func TestListingUnreadableCPUKeepsTheOverbookMark(t *testing.T) {
+	data, err := core.MarshalNoEscape(runner.ConfineListResult{Scopes: []runner.ConfineRecord{
+		{Name: "over", CPUOverbooked: true, UnevaluatedFields: []string{"cpu"}},
+		{Name: "ordinary", UnevaluatedFields: []string{"cpu"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for argv, want := range map[string]string{
+		"--tsv name,cpu_overbooked,cpu_usage_usec":       "over\ttrue\tunevaluated\nordinary\t\tunevaluated\n",
+		"--filter cpu_overbooked=true --tsv name":        "over\n",
+		"--filter cpu_overbooked=unevaluated --tsv name": "",
+	} {
+		stdout, stderr, exit := runReply(dataReply(string(data)), strings.Fields("confine --list --rows scopes --no-header "+argv)...)
+		if stdout != want || stderr != "" || exit != 0 {
+			t.Errorf("%s: exit=%d stderr=%q\n got %q\nwant %q", argv, exit, stderr, stdout, want)
+		}
+	}
+}
+
 // verifies: AIRA-442 — with the daemon down nothing knows the slots a job holds, and
 // the list says so. Mutation: the null left without its marker.
 func TestListingDaemonDownMarksTheCPUReserved(t *testing.T) {

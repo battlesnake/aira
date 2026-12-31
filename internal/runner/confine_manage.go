@@ -350,9 +350,12 @@ type ConfineRecord struct {
 	// "kept", "pushed"; empty when the lane did not refuse it, and AIRA-370's
 	// BlockedBy then says why the main walk did not), and whether today's head
 	// rule held back a job that fits. Diagnosis only.
-	Small      bool   `json:"small,omitempty"`
-	LaneWait   string `json:"lane_wait,omitempty"`
-	HeldByHead bool   `json:"held_by_head,omitempty"`
+	Small bool `json:"small,omitempty"`
+	// CPUOverbooked marks a LIVE row the small-job lane started on a CPU slot
+	// beyond the ceiling (AIRA-438). It keeps that slot until it ends.
+	CPUOverbooked bool   `json:"cpu_overbooked,omitempty"`
+	LaneWait      string `json:"lane_wait,omitempty"`
+	HeldByHead    bool   `json:"held_by_head,omitempty"`
 	// BlockedBy is a QUEUED row's AIRA-370 diagnosis: which gate held it in the
 	// daemon's last admission pass, as ConfineBlocked* tokens in precedence
 	// order (see ConfineBlockedRestartFreeze). Absent when that pass did not
@@ -462,6 +465,12 @@ func ApplyConfineScopeReserves(scopes []ConfineRecord, reserves map[string]int64
 // locked snapshot classed as small leases, matched by scope id.
 func ApplyConfineScopeSmall(scopes []ConfineRecord, small map[string]bool) {
 	applyConfineScopeFlag(scopes, small, func(record *ConfineRecord) *bool { return &record.Small })
+}
+
+// ApplyConfineScopeCPUOverbooked marks CPUOverbooked (AIRA-438) on the scopes the
+// daemon's locked snapshot holds beyond the CPU slot ceiling, matched by scope id.
+func ApplyConfineScopeCPUOverbooked(scopes []ConfineRecord, overbooked map[string]bool) {
+	applyConfineScopeFlag(scopes, overbooked, func(record *ConfineRecord) *bool { return &record.CPUOverbooked })
 }
 
 // ApplyConfineScopeService marks Service on the scopes the daemon's locked
@@ -867,6 +876,12 @@ type ConfineSliceReserve struct {
 	// can be out of slots on an idle machine. Zero ceiling is an absence.
 	CPUOutstandingCores int64 `json:"cpu_outstanding_cores,omitempty"`
 	CPUCeilingCores     int64 `json:"cpu_ceiling_cores,omitempty"`
+	// AIRA-438. CPUOverbookedCores is the part of CPUOutstandingCores held by short
+	// jobs the small-job lane started beyond the ceiling, so CPUOutstandingCores can
+	// exceed CPUCeilingCores by it; the ceiling binds only the rest.
+	// LaneCPUOverbookLimit is the most the lane may hold so, absent while that is off.
+	CPUOverbookedCores   int64 `json:"cpu_overbooked_cores,omitempty"`
+	LaneCPUOverbookLimit int64 `json:"lane_cpu_overbook_limit,omitempty"`
 
 	// AIRA-68. Jobs and GrantedBytes above are TOTALS over two structurally
 	// different populations, and only one of them can ever appear as a row in the

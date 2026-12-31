@@ -248,6 +248,7 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 		runner.ApplyConfineScopePins(result.Scopes, snapshot.scopePins)
 		// AIRA-350. The small-lease mark, from the same snapshot (lane on only).
 		runner.ApplyConfineScopeSmall(result.Scopes, snapshot.scopeSmall)
+		runner.ApplyConfineScopeCPUOverbooked(result.Scopes, snapshot.scopeCPUOverbooked)
 		// AIRA-269. The VRAM twin, from the SAME locked snapshot: each granted
 		// scope's declared --vram (0 = "not a GPU job") onto its row, a scope the
 		// ledger holds no record for left unevaluated.
@@ -337,9 +338,11 @@ func (s *Server) confineManagement(ctx context.Context, request core.Request) co
 				// SLOT ledger it may name, from the same snapshot. The ceiling is
 				// the evaluator's own cpuCeiling(), so the figures the wait line
 				// prints are the ones the fit was judged against.
-				BlockedBy:           snapshot.queuedBlockedBy,
-				CPUOutstandingCores: snapshot.cpuOutstanding,
-				CPUCeilingCores:     s.cpuCeiling(),
+				BlockedBy:            snapshot.queuedBlockedBy,
+				CPUOutstandingCores:  snapshot.cpuOutstanding,
+				CPUOverbookedCores:   snapshot.cpuOverbooked,
+				LaneCPUOverbookLimit: s.laneCPUOverbookLimit(),
+				CPUCeilingCores:      s.cpuCeiling(),
 				// AIRA-68: the same snapshot's population split, so the summary can
 				// never again be read against the Scopes table above it as though
 				// they counted the same thing.

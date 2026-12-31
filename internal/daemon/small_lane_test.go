@@ -30,6 +30,11 @@ import (
 
 const laneE = 45056 * mib
 
+// laneServerCPUOverbook is AIRA-438's bound on the server every lane test uses: on, as
+// shipped. These waiters carry no measured history, so no result here may depend on it;
+// TestSmallLaneTestsHoldWithOverbookOff runs them again with it off.
+var laneServerCPUOverbook = int64(4)
+
 // laneServer is the seam with the lane on (x 8G, y 1G), production headroom and
 // 64 CPU slots. current is the slice's real use (memory.current), 0 unless a test
 // moves it.
@@ -43,6 +48,7 @@ func laneServer(t *testing.T, maximum int64, current *int64, now *time.Time) *Se
 	}
 	server.smallLaneCap = 8192 * mib
 	server.smallLaneJobMax = 1024 * mib
+	server.smallLaneCPUOverbook = laneServerCPUOverbook
 	server.readCPUCores = func() int { return 32 } // 2 slots per core: 64
 	return server
 }
@@ -1227,7 +1233,7 @@ func TestSmallLaneT17CIShim(t *testing.T) {
 		t.Fatalf("shim no-queue snapshot published the lane: %+v", snapshot)
 	}
 	server.confineMode = runner.ConfineModeReal
-	if line := server.smallLaneStartupLine(); line != "aira daemon: small-job lane 8G, jobs booking at most 1G" {
+	if line := server.smallLaneStartupLine(); line != "aira daemon: small-job lane 8G, jobs booking at most 1G, cpu overbook 4" {
 		t.Fatalf("default startup line %q", line)
 	}
 }
@@ -2031,7 +2037,7 @@ func TestSmallLaneGrantJournalLine(t *testing.T) {
 	small := laneJob(1, 512*mib, now.Add(-1500*time.Millisecond))
 	queue := queueOf(server, laneLease(2, 256*mib), small)
 	lines := captureLaneLog(t, func() { server.evaluateAdmitQueue(queue) })
-	want := fmt.Sprintf("aira daemon: small-lane grant seq=1 reserve=%d booking=%d waited=1500 lane=%d/%d jobs=2", 512*mib, 512*mib, 768*mib, 8192*mib)
+	want := fmt.Sprintf("aira daemon: small-lane grant seq=1 reserve=%d booking=%d waited=1500 lane=%d/%d jobs=2 overbook=0 pool=0/4 cpu=2/64 scope=%s", 512*mib, 512*mib, 768*mib, 8192*mib, small.scopeID)
 	if !containsLine(lines, want) {
 		t.Fatalf("journal %q lacks %q", lines, want)
 	}

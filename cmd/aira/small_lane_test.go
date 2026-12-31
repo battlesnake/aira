@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -43,8 +44,14 @@ func TestConfineSmallLaneGuidanceIsOnEveryFace(t *testing.T) {
 			}
 		}
 	}
+	docsGuide, err := os.ReadFile("../../docs/guide/confine-and-aitest.md")
+	if err != nil {
+		t.Fatal(err)
+	}
 	short := []string{"1G", "4G", "ahead of larger", "ordinary", "larger job at the front"}
-	long := append([]string{"small-job lane", "restart", "CI", "--front", "worker", "--delegate-ram"}, short...)
+	long := append([]string{"small-job lane", "restart", "CI", "--front", "worker", "--delegate-ram", "own run history shows it is short", "runs of this exact command line in this repository count", "not recorded", "beyond the CPU slot ceiling", "no flag asks for it"}, short...)
+	ownRuns := []string{"own run history shows it is short", "runs of this exact command line in this repository", "when it exits 0", "only if it used over 1 GiB",
+		"redacts a value", "the working directory and the environment are not compared", "all directories outside a repository share one history", "no flag asks for it"}
 	for _, face := range []struct {
 		name, text string
 		want       []string
@@ -54,6 +61,9 @@ func TestConfineSmallLaneGuidanceIsOnEveryFace(t *testing.T) {
 		{"skill", string(artifacts.SkillMD), long},
 		{"guide", string(artifacts.Guide), long},
 		{"install option", installOption, long},
+		// AIRA-438 I10: which runs make a job short, in full on the skill and the docs guide.
+		{"skill", string(artifacts.SkillMD), ownRuns},
+		{"docs guide", string(docsGuide), append([]string{"neither similar commands nor `--label`"}, ownRuns...)},
 	} {
 		flat := strings.ToLower(strings.Join(strings.Fields(face.text), " "))
 		for _, want := range face.want {
@@ -97,6 +107,17 @@ func TestConfineListSmallLaneLine(t *testing.T) {
 	}
 	if queue, lane := strings.Index(out, "slice queue:"), strings.Index(out, "small-job lane:"); queue < 0 || lane < queue {
 		t.Fatalf("the lane line must follow `slice queue:`:\n%s", out)
+	}
+	over := *on
+	over.CPUOverbookedCores, over.LaneCPUOverbookLimit = 2, 4
+	small.CPUOverbooked = true
+	if out := render(&over, []runner.ConfineRecord{small}); !strings.Contains(out, "(jobs booking at most 1G go first); 2 of 4 extra CPU slots in use by short jobs\n") ||
+		!strings.Contains(out, "536870912 small overbook") {
+		t.Fatalf("an overbooked job (AIRA-438) is not named:\n%s", out)
+	}
+	small.CPUOverbooked = false
+	if strings.Contains(out, "overbook") || strings.Contains(out, "extra CPU slots") {
+		t.Fatalf("overbooking off, but the listing names it:\n%s", out)
 	}
 	if !strings.Contains(out, "536870912 small") {
 		t.Fatalf("a small row's reserve is not marked:\n%s", out)

@@ -3756,6 +3756,9 @@ func renderConfineListResponse(response core.Response, stdout, stderr io.Writer)
 		if record.Small {
 			reserve += " small"
 		}
+		if record.CPUOverbooked {
+			reserve += " overbook"
+		}
 		if record.AutoResized {
 			reserve += " auto"
 		}
@@ -4276,9 +4279,13 @@ func renderSmallLaneLine(reserve *runner.ConfineSliceReserve) string {
 	if reserve.LaneJobs == 1 {
 		jobs = "job"
 	}
-	return fmt.Sprintf("small-job lane: %s%.1fG of %s booked by %d %s%s",
+	overbook := ""
+	if reserve.LaneCPUOverbookLimit > 0 {
+		overbook = fmt.Sprintf("; %d of %d extra CPU slots in use by short jobs", reserve.CPUOverbookedCores, reserve.LaneCPUOverbookLimit)
+	}
+	return fmt.Sprintf("small-job lane: %s%.1fG of %s booked by %d %s%s%s",
 		state, float64(reserve.LaneUsedBytes)/float64(int64(1)<<30), runner.FormatConfineBytes(shownCap),
-		reserve.LaneJobs, jobs, tail)
+		reserve.LaneJobs, jobs, tail, overbook)
 }
 
 // formatReserveBytes renders a KNOWN reserve/ceiling byte count. Unlike

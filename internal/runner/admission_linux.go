@@ -37,6 +37,7 @@ type admissionResult struct {
 	cpu                        int64
 	learnedWorkerOverheadBytes int64
 	exclusiveExcludedServices  int
+	cpuOverbooked              bool // AIRA-438: see ConfineStatus.CPUOverbooked
 }
 
 // errAdmitReconnect is an INTERNAL sentinel: admitExchangeOnce returns it when the
@@ -154,6 +155,7 @@ type runnerAdmitGrant struct {
 	Charge                     int64 `json:"charge,omitempty"`
 	LearnedWorkerOverheadBytes int64 `json:"learned_worker_overhead_bytes,omitempty"`
 	ExclusiveExcludedServices  int   `json:"exclusive_excluded_services,omitempty"`
+	CPUOverbooked              bool  `json:"cpu_overbooked,omitempty"`
 }
 
 type runnerAdmitRejection struct {
@@ -736,6 +738,7 @@ func (r *Runner) admitExchangeOnce(ctx context.Context, req Request, effectiveRe
 		cpu:                        grant.Cpu,
 		learnedWorkerOverheadBytes: grant.LearnedWorkerOverheadBytes,
 		exclusiveExcludedServices:  grant.ExclusiveExcludedServices,
+		cpuOverbooked:              grant.CPUOverbooked,
 	}, true, nil
 }
 
