@@ -5868,9 +5868,12 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
         let data = refs(target);
         assert_eq!(places(&data, "call"), expected, "{:?}", data.sections);
         assert_eq!(lines_in(&data, "the name means"), others, "{target}");
-        // Only `a` in `go/b/b.go:10` is a variable of an unknown type.
+        // `a` in `go/b/b.go:10` is a variable of an unknown type, `json` of `py/app.py:1` can be
+        // `py/json.py`, and `other` can be an alias of a build tool.
         let unresolved: &[&str] = match target {
             "go/a/a.go::Open" => &["go/b/b.go:10 call in Not"],
+            "py/json.py::dumps" => &["py/app.py:7 call in a"],
+            "web/api.ts::poll" => &["web/view/a.ts:8 call in a", "web/view/a.ts:3 import"],
             _ => &[],
         };
         assert_eq!(places(&data, "unresolved"), unresolved, "{target}");
@@ -5900,12 +5903,12 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "py/json.py::dumps",
         &["py/app.py:8 call in a", "py/app.py:9 call in a"],
-        &["py/app.py:7"],
+        &[],
     );
     calls(
         "web/api.ts::poll",
         &["web/view/a.ts:6 call in a", "web/view/a.ts:7 call in a"],
-        &["web/view/a.ts:3,8"],
+        &[],
     );
     calls("c/a.c::tick", &["c/a.c:2 call in used_a"], &["c/b.c:2"]);
     calls("c/a.c::shared", &["c/b.c:2 call in used_b"], &[]);
@@ -6388,6 +6391,65 @@ def inner(x=run):  # U
             ("tools/lib/helpers.py", "from app.kinds import *\n"),
         ],
     );
+
+    // Review round 4: any directory can be one where imports begin, also one in a package, and
+    // the index does not have all files.
+    let target = "def helper():\n    pass\n";
+    let user = "\
+import json
+import built
+import kept
+import near
+import scripts.far
+import yaml
+from far import helper  # U
+from near import helper as own  # U
+
+
+def use():
+    built.helper()  # U
+    kept.helper()  # U
+    near.helper()  # U
+    scripts.far.helper()  # U
+    own()  # U
+    json.helper()  # O
+    yaml.helper()  # O
+
+
+def again():
+    import os as helper  # O
+
+    return helper  # O
+";
+    check_marks(
+        "leads-python-package",
+        "scripts/near.py::helper",
+        &[
+            ("scripts/__init__.py", ""),
+            ("scripts/near.py", target),
+            ("scripts/far.py", "from near import *\n"),
+            ("scripts/user.py", user),
+            ("scripts/built.pyx", ""),
+            (
+                ".aira/config",
+                "{\"schema\": 2, \"intel\": {\"exclude_globs\": [\"kept/**\"]}}",
+            ),
+            ("kept/__init__.py", "from scripts.near import *\n"),
+        ],
+    );
+    // The name of the project itself is not in it.
+    check_marks(
+        "leads-python-root",
+        "near.py::helper",
+        &[
+            ("__init__.py", ""),
+            ("near.py", target),
+            (
+                "user.py",
+                "import fx.near\nimport json\n\nfx.near.helper()  # U\njson.helper()  # U\n",
+            ),
+        ],
+    );
 }
 
 // verifies: AIRA-433
@@ -6419,9 +6481,11 @@ export function run() {} // D
 import { Kind, Other } from './kinds';
 import { K2 } from './shapes';
 import * as kinds from './kinds';
+import { Kind as Mapped } from '$lib/kinds';
 import { z } from 'zod';
 
 function use(k) {
+  Mapped.run(k); // U
   Kind.run(k); // R
   kinds.Kind.run(k); // R
   K2.run(k); // U
@@ -6432,7 +6496,7 @@ function use(k) {
   run(); // U
   Other.run(k); // O
   kinds.run(); // O
-  z.run(); // O
+  z.run(); // U
 }
 function bound(k) {
   const { run } = k; // O
@@ -6465,4 +6529,75 @@ int f(struct node *n) {
 int g(int size); // O
 ";
     check_marks("leads-c", "a.c::node.size", &[("a.c", c)]);
+    let c = "\
+int helper(int a) { return a; }
+int f(void) {
+  typedef int helper; // D
+  helper own = 1; // O
+  return own;
+}
+int g(void) {
+  return helper(1); // R
+}
+";
+    check_marks("leads-c-scope", "a.c::helper", &[("a.c", c)]);
+}
+
+/// Review round 4: the import on another line was taken, and a method for a variant.
+// verifies: AIRA-433
+#[test]
+fn a_use_is_resolved_only_by_its_own_import_and_constructed_only_as_a_variant() {
+    let user = "\
+from app.near import helper  # R
+from helper import other  # U
+from app.near import (
+    helper as own,  # R
+)
+from app.side import (
+    helper as far,  # O
+    thing as helper,  # U
+)
+
+
+def use(k):
+    import os as helper  # O
+
+    match k:
+        case {\"k\": far}:  # O
+            return far  # O
+";
+    check_marks(
+        "leads-import",
+        "app/near.py::helper",
+        &[
+            ("app/__init__.py", ""),
+            ("app/near.py", "def helper():\n    pass\n"),
+            ("app/side.py", "def helper():  # D\n    pass\n"),
+            ("app/user.py", user),
+        ],
+    );
+    let kinds = "\
+pub enum Kind { A }
+impl Kind {
+    pub fn run(&self) {}
+}
+fn f(k: Kind) {
+    let g = Kind::run;
+    let own = Kind::A;
+}
+";
+    let (_wt, scope, store) = indexed("refs-enum-method", &[("src/lib.rs", kinds)]);
+    let first = |target: &str| {
+        let params = inspect_op(InspectOperation::Refs, target);
+        let data = handle_inspect(&store, &scope, &params).unwrap().data;
+        data.sections[1].lines[0].clone()
+    };
+    assert_eq!(
+        first("src/lib.rs::Kind.run"),
+        "src/lib.rs:6 value in f | let g = Kind::run;"
+    );
+    assert_eq!(
+        first("src/lib.rs::Kind.A"),
+        "src/lib.rs:7 construct in f | let own = Kind::A;"
+    );
 }

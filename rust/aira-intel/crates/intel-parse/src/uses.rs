@@ -806,8 +806,8 @@ pub(crate) fn find_uses(
             })
             .filter(|head| source.is_receiver(leaf, head))
             .and_then(|_| source.type_around(leaf));
-        let imported = own.iter().filter(|_| found.kind == UseKind::Import);
-        let imported = imported.min_by_key(|import| import.line.abs_diff(line));
+        let imported = Some(leaf).filter(|_| found.kind == UseKind::Import);
+        let imported = imported.and_then(|leaf| source.import_at(leaf, imports));
         // The name of a macro is never that of a variable.
         let is_macro = source.is_macro(at + word.len());
         uses.push((
@@ -856,6 +856,26 @@ pub(crate) fn find_uses(
 }
 
 impl Source<'_> {
+    /// The import whose name or alias stands at `leaf`.
+    fn import_at<'i>(&self, leaf: Node, imports: &'i [ImportAlias]) -> Option<&'i ImportAlias> {
+        let word = self.text(leaf);
+        let is_alias = leaf.parent().is_some_and(|a| has_field(a, "alias", leaf));
+        // The file itself begins on the line of its first import.
+        let around = std::iter::once(leaf).chain(ancestors(leaf));
+        let begins: Vec<u32> = around
+            .filter(|node| node.parent().is_some())
+            .map(line_of)
+            .collect();
+        let is_it = |import: &&ImportAlias| {
+            let is_target = import.target.rsplit(['.', ':']).next() == Some(word);
+            begins.contains(&import.line) && (import.alias == word || is_target && !is_alias)
+        };
+        imports.iter().filter(is_it).max_by_key(|import| {
+            let is_target = import.target.rsplit(['.', ':']).next() == Some(word);
+            (import.line, is_target != is_alias)
+        })
+    }
+
     fn text(&self, node: Node) -> &str {
         &self.text[node.byte_range()]
     }
@@ -1207,7 +1227,8 @@ impl Source<'_> {
         let binder = loop {
             let parent = top.parent()?;
             let is_value = NOT_BOUND.iter().any(|field| has_field(parent, field, top));
-            if is_value && (parent.kind() != "pair_pattern" || has_field(parent, "key", top)) {
+            let is_pair = matches!(parent.kind(), "pair_pattern" | "dict_pattern");
+            if is_value && (!is_pair || has_field(parent, "key", top)) {
                 return None;
             }
             let is_name_of_class = parent.kind() == "class_pattern" && top.kind() == "dotted_name";
@@ -1733,9 +1754,6 @@ impl Source<'_> {
 
     /// The values that a pattern takes. Only what is recognised is stated.
     fn takes(&self, pattern: Node) -> Takes {
-        if pattern.has_error() {
-            return Takes::Unknown;
-        }
         let mut cursor = pattern.walk();
         let children: Vec<Node> = pattern.children(&mut cursor).collect();
         let is_part =

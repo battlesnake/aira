@@ -9,12 +9,13 @@ use std::rc::Rc;
 
 use intel_parse::ImportAlias;
 use intel_proto::{SymbolKind, SymbolRecord};
+use intel_store::within_deadline_ms;
 
-use crate::resolve::Names;
-use crate::util::resolve_worktree_path;
+use crate::util::{resolve_worktree_path, run_command_with_timeout};
 
 /// An import can lead back to itself.
 const MAX_STEPS: usize = 12;
+const GIT_LS_FILES_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -167,7 +168,8 @@ pub enum Lead {
     /// To a module that does not define it. This is the only definition in the modules below, and
     /// nothing here has read how it is handed on.
     Near(String),
-    /// Out of the project. It is stated only if nothing in the project has the name of the module.
+    /// Out of the project: a module of the standard library, one that the manifest gets from
+    /// elsewhere, or a name that no file or directory of the project has.
     Outside,
     /// To one of several, or on from a module that cannot be followed.
     Unclear,
@@ -203,9 +205,8 @@ impl Lead {
     }
 }
 
-/// The definitions of a name, and the project that names them.
+/// The definitions of a name, and the project that uses it.
 pub struct Scopes<'a> {
-    names: &'a Names<'a>,
     worktree: &'a Path,
     defs: Vec<Definition>,
     /// The directories in which absolute imports can begin.
@@ -213,13 +214,12 @@ pub struct Scopes<'a> {
     steps: Cell<usize>,
     reached: RefCell<HashMap<String, Lead>>,
     manifests: RefCell<HashMap<String, Option<Rc<toml::Table>>>>,
-    /// The first words of all absolute imports that can lead into the project.
-    modules: OnceCell<Option<HashSet<String>>>,
+    /// The names of all files and directories of the project.
+    stems: OnceCell<Option<HashSet<String>>>,
 }
 
 impl<'a> Scopes<'a> {
-    pub fn new(names: &'a Names<'a>, defs: Vec<Definition>) -> Self {
-        let worktree = Path::new(&names.scope.worktree_dir);
+    pub fn new(worktree: &'a Path, defs: Vec<Definition>) -> Self {
         let modules = defs.iter().map(|def| def.module.as_str());
         let mut roots: BTreeSet<&str> = modules
             .flat_map(|module| module.match_indices('/').map(|(at, _)| &module[..at]))
@@ -228,14 +228,13 @@ impl<'a> Scopes<'a> {
         // A directory in a Python package is no root.
         roots.retain(|root| !worktree.join(root).join("__init__.py").exists());
         Self {
-            names,
             worktree,
             roots: roots.into_iter().map(String::from).collect(),
             defs,
             steps: Cell::new(0),
             reached: RefCell::default(),
             manifests: RefCell::default(),
-            modules: OnceCell::new(),
+            stems: OnceCell::new(),
         }
     }
 
@@ -262,7 +261,7 @@ impl<'a> Scopes<'a> {
     fn find_here(&self, own: &[&str], space: &Space, line: u32) -> Lead {
         let lang = lang(&space.path);
         if lang == Lang::C {
-            return self.find_in_c(own, space);
+            return self.find_in_c(own, space, line);
         }
         // What the file defines, or in Go the package.
         let dir = split_path(&space.path).0;
@@ -346,11 +345,13 @@ impl<'a> Scopes<'a> {
     }
 
     /// C has one space of names for all files, but for what is static.
-    fn find_in_c(&self, own: &[&str], space: &Space) -> Lead {
+    fn find_in_c(&self, own: &[&str], space: &Space, line: u32) -> Lead {
         let named = self.defs.iter().filter(|def| def.words == own);
-        let is_here = |def: &&Definition| def.path == space.path;
-        if named.clone().any(|def| is_here(&def)) {
-            return Lead::of(named.filter(is_here).map(Definition::home));
+        let here = named.clone().filter(|def| def.path == space.path);
+        let scope = |def: &Definition| sees(&space.symbols, def.line, line);
+        if let Some(nearest) = here.clone().filter_map(scope).max() {
+            let here = here.filter(|def| scope(def) == Some(nearest));
+            return Lead::of(here.map(Definition::home));
         }
         Lead::of(
             named
@@ -381,7 +382,10 @@ impl<'a> Scopes<'a> {
             Lang::Python => {
                 let path = with_rest(&words(target).join("/"));
                 match target.len() - target.trim_start_matches('.').len() {
-                    0 => self.below_a_root(&path),
+                    0 => match self.below_a_root(&path) {
+                        Lead::Unknown if !self.has_stem(&path) => Lead::Outside,
+                        found => found,
+                    },
                     dots => {
                         let up = "../".repeat(dots - 1);
                         self.reach(&relative(dir, &format!("{up}{path}")))
@@ -403,6 +407,7 @@ impl<'a> Scopes<'a> {
                 };
                 let path = with_rest(&joined(module, name));
                 let root = module.strip_prefix("@/").or(module.strip_prefix("~/"));
+                // Any other name can be an alias from the configuration of a build tool.
                 match root {
                     _ if module.starts_with('.') => self.reach(&relative(dir, &path)),
                     Some(_) => self.below_a_root(&path[2..]),
@@ -493,39 +498,37 @@ impl<'a> Scopes<'a> {
             .roots
             .iter()
             .map(|root| self.reach(&joined(root, path)));
-        match Lead::all(leads.filter(|lead| lead.home().is_some())) {
-            Lead::Unknown => {}
-            found => return found,
-        }
-        let first = path.split('/').next().unwrap_or_default();
-        let modules = self.modules.get_or_init(|| self.importable());
-        let is_ours = modules.as_ref().is_none_or(|all| all.contains(first));
-        // A scoped package can be one of this project.
-        match is_ours || path.starts_with('@') {
-            true => Lead::Unknown,
-            false => Lead::Outside,
-        }
+        Lead::all(leads.filter(|lead| lead.home().is_some()))
     }
 
-    /// The files and directories of the project, without those in a Python package, whose
-    /// directory is no root. `None` if they cannot be listed.
-    fn importable(&self) -> Option<HashSet<String>> {
-        let files = self.names.store.files_under(self.names.scope, "").ok()?;
-        let package = |path: &'_ String| path.strip_suffix("/__init__.py").map(String::from);
-        let packages: HashSet<String> = files.iter().filter_map(package).collect();
-        let mut found = HashSet::new();
-        for path in &files {
-            let mut dir = path.as_str();
-            while !dir.is_empty() {
-                let (above, name) = split_path(dir);
-                if !packages.contains(above) {
-                    let stem = name.split('.').next().unwrap_or_default();
-                    found.insert(stem.to_string());
-                }
-                dir = above;
-            }
+    /// Whether a file or directory of the project can have the first name of `path`, wherever it
+    /// is: a program can add any directory to those where imports begin.
+    fn has_stem(&self, path: &str) -> bool {
+        let name = path.split('/').next().unwrap_or_default();
+        let stems = self.stems.get_or_init(|| self.list_stems());
+        stems.as_ref().is_none_or(|all| all.contains(name))
+    }
+
+    /// `None` if the files cannot be listed, or if the project is itself a package, whose name is
+    /// not in it. The index does not have all files, so it is not asked.
+    fn list_stems(&self) -> Option<HashSet<String>> {
+        let argv = "git ls-files -z --cached --others --exclude-standard";
+        let argv: Vec<String> = argv.split(' ').map(String::from).collect();
+        let limit = within_deadline_ms(GIT_LS_FILES_TIMEOUT_MS);
+        let out = run_command_with_timeout(&argv, self.worktree, None, limit).ok()?;
+        if out.timed_out || out.status_code != Some(0) {
+            return None;
         }
-        Some(found)
+        let files = String::from_utf8_lossy(&out.stdout);
+        let files = files.split('\0');
+        let is_package = files.clone().any(|path| path == "__init__.py");
+        let stem = |part: &str| part.split('.').next().map(String::from);
+        (!is_package).then(|| {
+            files
+                .flat_map(|path| path.split('/'))
+                .filter_map(stem)
+                .collect()
+        })
     }
 
     /// Whether `path` ends in the name of a definition, with its type.

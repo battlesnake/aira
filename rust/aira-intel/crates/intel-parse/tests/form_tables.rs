@@ -503,7 +503,7 @@ const PYTHON_NAMES: Names = &[
     ("dotted_name", "", "def f(k):\n    match k:\n        case load: load()\n", "Local Local"),
     ("dotted_name", "", "def f(k):\n    match k:\n        case load(): load()\n", "Match Call"),
     ("dotted_name", "", "def f(k):\n    match k:\n        case {load.a: 1}: load()\n", "Match Call"),
-    ("dotted_name", "", "def f(k):\n    match k:\n        case {\"a\": load}: load()\n", "Match Call"),
+    ("dotted_name", "", "def f(k):\n    match k:\n        case {\"a\": load}: load()\n", "Local Local"),
     ("dotted_name", "", "def f(k):\n    match k:\n        case load.A: load()\n", "Match Call"),
     ("dotted_name", "", "from __future__ import load\n", "Import"),
     ("dotted_name", "", "from load import x\n", "Import"),

@@ -495,7 +495,7 @@ impl<'a> Judge<'a> {
         own.splice(0..0, owner.map(String::from));
         let itself = Definition::new(target, own, &symbols);
         let mut home = itself.home();
-        let mut scopes = Scopes::new(names, defs);
+        let mut scopes = Scopes::new(Path::new(&names.scope.worktree_dir), defs);
         if owner.is_some() {
             let mut files = scan.files.iter().map(|file| &file.space);
             let space = files.find(|space| space.path == target.file);
@@ -606,7 +606,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
         tests: Split::new(),
     };
     let mut helpers: BTreeMap<String, SymbolRecord> = BTreeMap::new();
-    let is_enum = judge.owner_kind == Some(SymbolKind::Enum);
+    let is_variant = judge.owner_kind == Some(SymbolKind::Enum) && !is_function(target);
     for (file, own) in scan.files.iter().zip(judged) {
         for (name_use, sure) in file.uses.iter().zip(own) {
             let is_own = name_use.kind == UseKind::Definition
@@ -634,7 +634,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
             let is_test = is_test_path(&file.space.path) || around.is_some_and(is_test_symbol);
             // A variant is chosen where it stands as a value.
             let kind = match name_use.kind {
-                UseKind::Value | UseKind::Local if is_enum => UseKind::Construct,
+                UseKind::Value | UseKind::Local if is_variant => UseKind::Construct,
                 UseKind::Local => UseKind::Call,
                 kind => kind,
             };
