@@ -144,8 +144,9 @@ func tallyLease(tally *store.LeaseTally, w *admitWaiter) {
 // observeAdmitPassLocked copies out one finished pass's decisions: its grants, in
 // the order they were made, and the head it left queued. The head is the first waiter in
 // evaluation order still queued, and it sees the ledger as the pass left it.
-// queue.mu must be held.
-func (s *Server) observeAdmitPassLocked(queue *sliceQueue, order []*admitWaiter, now time.Time) {
+// tiers is the table the pass ordered by, nil when unevaluated. queue.mu must be
+// held.
+func (s *Server) observeAdmitPassLocked(queue *sliceQueue, order []*admitWaiter, tiers map[string]runner.SessionTier, now time.Time) {
 	o := s.admitObserver
 	if o == nil {
 		return
@@ -204,6 +205,16 @@ func (s *Server) observeAdmitPassLocked(queue *sliceQueue, order []*admitWaiter,
 		}}
 		if w.historyKey != nil {
 			observed.key = *w.historyKey
+		}
+		if decision == "granted" && !w.isSubReservation() {
+			job := store.GrantedJob{Priority: runner.ConfinePriorityNormal, Pushed: w.pushSeq > 0, Lane: w.viaLane}
+			if w.high {
+				job.Priority = runner.ConfinePriorityHigh
+			}
+			if tiers != nil {
+				job.Tier = waiterTier(w, tiers).String()
+			}
+			observed.row.Job = &job
 		}
 		pass.decisions = append(pass.decisions, observed)
 	}
@@ -410,7 +421,9 @@ func (s *Server) recordMemorySample(ctx context.Context) {
 	sample := store.MemorySample{At: time.Now(), CPUTotal: s.cpuCeiling(), LostObservations: o.lost.Load()}
 	sample.MemAvailableBytes, sample.MemTotalBytes, sample.SwapUsedBytes = o.readMachineMemory()
 	if path, ok, _ := s.sliceResolver()(runner.DefaultConfineSlice); ok {
-		sample.SliceAnonBytes, _ = readObservedSlice(path)
+		var limit *int64
+		sample.SliceAnonBytes, limit = readObservedSlice(path)
+		s.sampleListFigures(&sample, path, limit)
 		if data, err := os.ReadFile(filepath.Join(path, "memory.stat")); err == nil {
 			file, _, ok := parseSliceMemoryStat(data)
 			sample.SliceFileBytes = observed(file, ok)
@@ -427,11 +440,32 @@ func (s *Server) recordMemorySample(ctx context.Context) {
 		queue.mu.Lock()
 		sample.Leases = store.LeaseTally{Count: int64(queue.outstandingJobs), BookedBytes: queue.outstanding, BookedCPU: queue.cpuOutstanding}
 		sample.Queued = int64(queuedCountLocked(queue))
+		sample.VRAMReservedBytes = observed(queue.vramOutstanding, !s.shimMode())
 		queue.mu.Unlock()
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, admitHistoryTimeout)
 	defer cancel()
 	o.reportWrite(ctx, s.db.RecordMemorySample(writeCtx, sample))
+}
+
+// sampleListFigures adds what the list reply shows of the slice's cap, CPU and
+// free VRAM (AIRA-442), each nil when it could not be read. A ci-shim daemon has
+// no machine frame, there or here.
+func (s *Server) sampleListFigures(sample *store.MemorySample, path string, limit *int64) {
+	if s.shimMode() {
+		return
+	}
+	if limit != nil {
+		sample.SliceCapBytes = observed(sliceCeilingEffectiveMaximum(s.sliceCeilingSnapshotFor(path), *limit), true)
+	}
+	cpu := s.cpuFrameReader()(path)
+	sample.SliceCPUUsageUsec = observed(cpu.SliceUsageUsec, cpu.SliceKnown)
+	if cpu.PressureKnown {
+		sample.CPUPressure = &cpu.PressureSomeAvg10
+	}
+	var gpu runner.ConfineSliceReserve
+	s.fillVRAMFrame(&gpu, 0)
+	sample.VRAMFreeBytes = observed(gpu.VRAMFreeBytes, gpu.VRAMState == runner.VRAMStateSet)
 }
 
 // reportWrite logs the first failure of a run of failures.

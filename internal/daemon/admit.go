@@ -351,7 +351,10 @@ type admitWaiter struct {
 	// enqueue literal and never written again. A re-established lease (ARDR, whose
 	// record carries no signature) gets false; it is granted and never re-queued,
 	// so no lane decision ever reads it there.
-	laneKind  bool
+	laneKind bool
+	// viaLane: the small-job lane granted this waiter. Read by the recorder only
+	// (AIRA-442).
+	viaLane   bool
 	fastClass admitFastClass
 
 	// AIRA-350. DIAGNOSIS ONLY, on the AIRA-149 terms above: no admission or grant
@@ -2992,7 +2995,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	}
 	if !memOK {
 		if s.admitObserver != nil {
-			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), now)
+			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), tiers, now)
 		}
 		return
 	}
@@ -3127,7 +3130,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	if head == nil {
 		queue.freezeHolderSeq = 0
 	}
-	s.observeAdmitPassLocked(queue, order, now)
+	s.observeAdmitPassLocked(queue, order, tiers, now)
 }
 
 // admitFreezePhasePushed is the reported phase while a PUSHED head (AIRA-309) is

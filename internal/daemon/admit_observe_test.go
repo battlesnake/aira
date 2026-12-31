@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"aira/internal/runner"
 	"aira/internal/store"
 	"aira/internal/testdeadline"
 )
@@ -583,7 +584,7 @@ func BenchmarkObserveAdmitPassLocked(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		now = now.Add(admitObserveQueuedInterval)
-		server.observeAdmitPassLocked(queue, order, now)
+		server.observeAdmitPassLocked(queue, order, nil, now)
 		<-server.admitObserver.passes
 	}
 }
@@ -624,4 +625,98 @@ func observeBenchServer(b *testing.B) (*Server, string) {
 		b.Skipf("no aira.slice on this machine: %s", reason)
 	}
 	return server, slice
+}
+
+// verifies: AIRA-442 — a grant row carries what ordered it: one lowest-tier job,
+// pushed and granted by the small-job lane, and one plain job of an unmarked
+// session. A suite's worker carries none of the four, nor does the queued head;
+// an unevaluated tier table leaves the tier unknown, not medium. Mutations: the
+// tier taken from waiter.owner; lane set for every grant; medium for no table.
+func TestGrantRowsRecordTierPriorityPushAndLane(t *testing.T) {
+	now := time.Unix(100_000, 0)
+	server := observeTestServer(t, observeSliceFixture(t))
+	server.admitNow = func() time.Time { return now }
+	server.admitReadMemory = func(string) (int64, int64, int64, bool, string) { return 0, 20 * observeTestGiB, 0, true, "" }
+	server.smallLaneCap, server.smallLaneJobMax = 8<<30, 1<<30
+	marks := map[string]runner.SessionTier{"cc-low": runner.SessionTierLowest}
+	server.tiers.Store(&marks)
+
+	small := queuedWaiter(1, observeTestGiB/2, now)
+	small.scopeID, small.owner, small.laneKind, small.pushSeq = "CONFINE-small-1-a@cc-low", "someone-else", true, 9
+	plain := queuedWaiter(2, 2*observeTestGiB, now)
+	plain.scopeID, plain.high = "CONFINE-plain-2-a@cc-new", true
+	worker := queuedWaiter(3, observeTestGiB, now)
+	worker.scopeID, worker.parentScopeID = "CONFINE-aitest-w1-3-a@cc-low", "CONFINE-suite-9-a@cc-low"
+	head := queuedWaiter(4, 19*observeTestGiB, now)
+	head.scopeID = "CONFINE-head-4-a@cc-low"
+	server.evaluateAdmitQueue(queueOf(server, small, plain, head))
+	server.recordAdmitPass(t.Context(), requirePass(t, server))
+	server.evaluateAdmitQueue(queueOf(server, worker)) // the lane waits while a worker would fit
+	server.recordAdmitPass(t.Context(), requirePass(t, server))
+
+	server.tiers.Store(nil)
+	untiered := queuedWaiter(5, observeTestGiB, now)
+	untiered.scopeID = "CONFINE-untiered-5-a@cc-low"
+	server.evaluateAdmitQueue(queueOf(server, untiered))
+	server.recordAdmitPass(t.Context(), requirePass(t, server))
+
+	rows, err := observeTestConn(t, server).Query(`SELECT waiter_seq, COALESCE(tier,'-'), COALESCE(job_priority,'-'), COALESCE(pushed,'-'), COALESCE(lane,'-')
+		FROM confine_admit_observations ORDER BY waiter_seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var seq int64
+		var tier, priority, pushed, lane string
+		if err := rows.Scan(&seq, &tier, &priority, &pushed, &lane); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d %s %s %s %s", seq, tier, priority, pushed, lane))
+	}
+	want := []string{"1 lowest normal 1 1", "2 medium high 0 0", "3 - - - -", "4 - - - -", "5 - normal 0 0"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// verifies: AIRA-442 — a minute sample holds the cap, CPU time, CPU pressure and
+// VRAM figures the list reply shows, and NULL for each one that is not known.
+// Mutations: the static limit stored for the ceiling; a stale GPU reading stored;
+// zero for an unread counter.
+func TestMemorySampleRecordsTheListFigures(t *testing.T) {
+	now := time.Unix(100_000, 0)
+	slice := observeSliceFixture(t)
+	server := observeTestServer(t, slice)
+	server.admitNow = func() time.Time { return now }
+	read := func() string {
+		t.Helper()
+		now = now.Add(time.Millisecond)
+		server.recordMemorySample(t.Context())
+		var limit, cpu, pressure, reserved, free string
+		if err := observeTestConn(t, server).QueryRow(`SELECT COALESCE(slice_cap_bytes,'-'), COALESCE(slice_cpu_usage_usec,'-'), COALESCE(cpu_pressure_some_avg10,'-'),
+			COALESCE(vram_reserved_bytes,'-'), COALESCE(vram_free_bytes,'-') FROM confine_memory_samples ORDER BY at_ms DESC LIMIT 1`).Scan(&limit, &cpu, &pressure, &reserved, &free); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join([]string{limit, cpu, pressure, reserved, free}, " ")
+	}
+	server.readCPUFrame = func(string) runner.ConfineCPUFrame { return runner.ConfineCPUFrame{} }
+	if got := read(); got != fmt.Sprintf("%d - - - -", 50*observeTestGiB) {
+		t.Fatalf("nothing known but the limit: %s", got)
+	}
+	server.readCPUFrame = func(string) runner.ConfineCPUFrame {
+		return runner.ConfineCPUFrame{SliceUsageUsec: 77, SliceKnown: true, PressureSomeAvg10: 12.5, PressureKnown: true}
+	}
+	gpuJob := heldLease(1, observeTestGiB)
+	gpuJob.vram = 6 * observeTestGiB
+	server.admitQueue = queueOf(server, gpuJob)
+	server.vramSnap.Store(&vramSnapshot{total: 16 * observeTestGiB, free: 3 * observeTestGiB, evaluated: true, sampledAt: now})
+	if got := read(); got != fmt.Sprintf("%d 77 12.5 %d %d", 50*observeTestGiB, 6*observeTestGiB, 3*observeTestGiB) {
+		t.Fatalf("all known: %s", got)
+	}
+	server.vramSnap.Store(&vramSnapshot{total: 16 * observeTestGiB, free: 3 * observeTestGiB, evaluated: true, sampledAt: now.Add(-24 * time.Hour)})
+	if got := read(); !strings.HasSuffix(got, " -") {
+		t.Fatalf("a stale GPU reading was recorded: %s", got)
+	}
 }
