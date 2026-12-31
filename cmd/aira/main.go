@@ -70,6 +70,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	if len(argv) > 0 && argv[0] == "__confine-setup" {
 		return runner.RunConfineSetup(argv[1:], stderr)
 	}
+	if exit, ran := runListing(argv, stdout, stderr, stdin, injected); ran {
+		return exit
+	}
 	// AIRA-211. `<verb> --help` / `<verb> -h` is answered from the help table
 	// before ANY verb parser or intercept below can refuse or swallow it. Only the
 	// token right after the verb is read (preParseHelpVerb), and a verb with no
@@ -192,7 +195,9 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 			response.Data = append(entries, entry.HelpRows()...)
 		}
 		if !renderJSON && response.OK {
-			return renderHelp(response, stdout, stderr)
+			exit := renderHelp(response, stdout, stderr)
+			_, _ = fmt.Fprintf(stdout, "\nlists\n  %s\n", core.ListingHelp)
+			return exit
 		}
 		return render(response, renderJSON, stdout, stderr)
 	}
@@ -929,6 +934,9 @@ func parseArgs(verb string, argv []string) ([]string, map[string]string, error) 
 		if cliOptionIsBool(verb, name) {
 			options[name] = "true"
 			continue
+		}
+		if flag, _, _ := strings.Cut(arg, "="); isListingFlag(flag) {
+			return nil, nil, fmt.Errorf("E_SELECTOR_INVALID: option %s is not valid for %s: it prints no list of rows", flag, verb)
 		}
 		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
 			return nil, nil, fmt.Errorf("E_SELECTOR_INVALID: option --%s requires a value", name)
