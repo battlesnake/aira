@@ -370,7 +370,7 @@ target through a hit map the renderer fills, and calls the pure `onTUIMouse(stat
 | Key bar: a key hint | click | exactly that entry of the key table (kill still needs `K` twice and its dialog) | the key |
 | Jobs: a sortable column header | click | sort by it (`s` cycles the same modes) | `s` |
 | Tiers: a session row | press, move to another band, release | set that tier; the band under the pointer is highlighted and the footer names the pending move; Esc, or a release at any cell but the last one the pointer was held on, cancels | `+`, `-`, `m`, `t` |
-| Anywhere | `M` | turn mouse reporting off or on | - |
+| Anywhere (the key bar names it in the `aira top` views and the Top tab only) | `M` | turn mouse reporting off or on | - |
 
 - Drag exists only in Tiers; it starts only once the pointer leaves the pressed row, so a click stays a click.
   Every mouse action has a key. Pointer motion with no button held is ignored and redraws nothing; there is no hover.

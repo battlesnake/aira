@@ -156,7 +156,13 @@ func TestListingRepositoryComesFromTheBackgroundWorker(t *testing.T) {
 		return append(records, runner.ConfineRecord{})
 	}
 	first := rows()
-	cache.apply(first)
+	listed := make(chan struct{})
+	go func() { cache.apply(first); close(listed) }()
+	select {
+	case <-listed:
+	case <-testdeadline.After(5 * time.Second):
+		t.Fatal("the listing waited for git")
+	}
 	for i, record := range first {
 		if record.Repo != nil || record.RepoName != nil || strings.Join(record.UnevaluatedFields, ",") != "repo" {
 			t.Fatalf("row %d before any answer: %+v", i, record)

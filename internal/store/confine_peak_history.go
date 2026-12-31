@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -285,7 +286,7 @@ LIMIT ?`, string(kind), repo, signature, confinePeakHistoryLimit)
 
 func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 	var stats runner.PeakRSSStats
-	var cleanWalls []int64
+	var cleanWalls, runTimes []int64
 	var cleanAvgCores []float64
 	leadingCleanRuns := 0
 	seenOOM := false
@@ -378,6 +379,9 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 		if wallMS.Valid && wallMS.Int64 >= 0 {
 			stats.WallSampleCount++
 			cleanWalls = append(cleanWalls, wallMS.Int64)
+			if wallMS.Int64 > 0 {
+				runTimes = append(runTimes, wallMS.Int64)
+			}
 			if wallMS.Int64 > 0 && cpuUS.Valid && cpuUS.Int64 >= 0 {
 				cleanAvgCores = append(cleanAvgCores, float64(cpuUS.Int64)/(float64(wallMS.Int64)*1000.0))
 			}
@@ -387,13 +391,13 @@ func scanPeakRSSStats(rows *sql.Rows) (runner.PeakRSSStats, error) {
 		return runner.PeakRSSStats{}, translateDBError(err)
 	}
 	if len(cleanWalls) > 0 {
-		sort.Slice(cleanWalls, func(i, j int) bool { return cleanWalls[i] < cleanWalls[j] })
-		for _, percentile := range []struct {
-			rank int
-			into *int64
-		}{{10, &stats.P10WallMS}, {50, &stats.P50WallMS}, {80, &stats.P80WallMS}, {90, &stats.P90WallMS}} {
-			*percentile.into = cleanWalls[nearestRankIdx(len(cleanWalls), percentile.rank)]
-		}
+		slices.Sort(cleanWalls)
+		stats.P80WallMS = cleanWalls[nearestRankIdx(len(cleanWalls), 80)]
+	}
+	if stats.TimedRuns = len(runTimes); stats.TimedRuns > 0 {
+		slices.Sort(runTimes)
+		at := func(rank int) int64 { return runTimes[nearestRankIdx(len(runTimes), rank)] }
+		stats.P10RunMS, stats.P50RunMS, stats.P90RunMS = at(10), at(50), at(90)
 	}
 	stats.CPUSampleCount = len(cleanAvgCores)
 	if len(cleanAvgCores) > 0 {

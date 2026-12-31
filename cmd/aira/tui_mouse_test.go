@@ -427,6 +427,42 @@ func TestMouseDragEndsWithoutAReport(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-442 — a press on a session held still past the silence ends with
+// the same notice as a drag that moved. Mutation: the notice only after a motion.
+func TestMousePressHeldStillEndsWithANotice(t *testing.T) {
+	dispatcher := newTiersDispatcher()
+	runtime, screen, keys := startTiers(t, dispatcher, 120, 24)
+	x, y := onScreen(t, runtime, screen, "speed-sweep")
+	keys.mouse(t, x+1, y, tcell.ButtonPrimary)
+	silenceDrag(t, runtime, 2*dragSilence)
+	keys.press(t, runeKey('r'))
+	waitForSimulationText(t, runtime, screen, "speed-sweep was not moved")
+	keys.mouse(t, x+1, y, tcell.ButtonNone)
+	if drag, sent := stateOf(t, runtime).Mouse.Drag, dispatcher.sentTiers(); drag != (tierDrag{}) || sent != "" {
+		t.Fatalf("drag %+v, sent %q", drag, sent)
+	}
+}
+
+// verifies: AIRA-442 — a table report of a band header row leaves the highlight
+// where it is. Mutation: the ID of any row taken.
+func TestTiersHighlightIgnoresABandHeader(t *testing.T) {
+	name := "one"
+	state := tiersTestState(tierList(nil, []runner.ConfineRecord{tierRecord("job", ownerDeploy, &name, nil, nil)}, nil), nil)
+	headers := 0
+	for index, row := range state.Panels[viewTiers].Model.Rows {
+		state = onTiersHighlight(state, index+1)
+		if row.ID == "" {
+			headers++
+		}
+		if got := state.Panels[viewTiers].SelectedID; got != ownerDeploy {
+			t.Fatalf("row %d (%q): highlight on %q", index+1, row.Cells[0], got)
+		}
+	}
+	if headers == 0 {
+		t.Fatal("no band header row was tried")
+	}
+}
+
 // verifies: AIRA-434 — when a refresh shifts the bands under a pointer that is
 // still, the release sets the tier the footer names. Mutation: the release looking
 // the band up again.

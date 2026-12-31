@@ -7,7 +7,9 @@ import (
 )
 
 // verifies: AIRA-434 — nearest-rank run-time percentiles over the 20-row window,
-// OOM kills left out. Mutations: an off-by-one rank; the OOM rows counted.
+// OOM kills left out. AIRA-442 — a wall time of 0 ms is no run there, and still
+// counts in the figures admission uses. Mutations: an off-by-one rank; the OOM
+// rows counted; the zeros counted, or dropped from both.
 func TestConfinePeakHistoryRunTimePercentiles(t *testing.T) {
 	ctx := context.Background()
 	db := openConfineHistoryTestDB(t)
@@ -31,20 +33,24 @@ func TestConfinePeakHistoryRunTimePercentiles(t *testing.T) {
 	for i := range 3 {
 		record("oom", 10+i, 1, true) // newest, so they are not decayed away
 	}
+	for i := range 10 {
+		record("zeros", i, int64(max(i-4, 0))*1000, false) // five zeros, then 1..5 s
+	}
 	for _, test := range []struct {
 		signature          string
-		runs               int
+		samples, runs      int
 		p10, p50, p80, p90 int64
 	}{
-		{"full", 20, 2000, 10000, 16000, 18000},
-		{"oom", 10, 1000, 5000, 8000, 9000},
+		{"full", 20, 20, 2000, 10000, 16000, 18000},
+		{"oom", 10, 10, 1000, 5000, 8000, 9000},
+		{"zeros", 10, 5, 1000, 3000, 3000, 5000},
 	} {
 		got, err := db.ConfinePeakHistoryForRepo(ctx, "aaaaaaaaaaaaaaaa", test.signature)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.WallSampleCount != test.runs || got.P10WallMS != test.p10 || got.P50WallMS != test.p50 || got.P80WallMS != test.p80 || got.P90WallMS != test.p90 {
-			t.Fatalf("%s: runs=%d p10=%d p50=%d p80=%d p90=%d, want %+v", test.signature, got.WallSampleCount, got.P10WallMS, got.P50WallMS, got.P80WallMS, got.P90WallMS, test)
+		if got.WallSampleCount != test.samples || got.TimedRuns != test.runs || got.P10RunMS != test.p10 || got.P50RunMS != test.p50 || got.P80WallMS != test.p80 || got.P90RunMS != test.p90 {
+			t.Fatalf("%s: got %+v, want %+v", test.signature, got, test)
 		}
 	}
 }

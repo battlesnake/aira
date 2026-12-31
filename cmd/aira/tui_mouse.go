@@ -113,9 +113,11 @@ func dropDrag(state tuiState, why string) tuiState {
 	return state
 }
 
-// dropSilentDrag ends a drag that has had no report for dragSilence.
+// dropSilentDrag ends a drag that has had no report for dragSilence, and says so
+// even when the pointer had not left the pressed line.
 func dropSilentDrag(state tuiState) tuiState {
 	if drag := state.Mouse.Drag; drag.Owner != "" && time.Since(drag.Seen) > dragSilence {
+		state.Mouse.Drag.Moving = true
 		return dropDrag(state, "the pointer was still for too long")
 	}
 	return state
