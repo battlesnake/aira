@@ -10,7 +10,7 @@ use intel_store::StoreError;
 
 use crate::doc_comments::{header_len, whole_symbol_doc};
 use crate::outline::first_fitting;
-use crate::refs::{source_line, uses_of, Split, Test, Use, Uses};
+use crate::refs::{source_line, uses_of, Test, Use, Uses};
 use crate::resolve::{is_test_symbol, name_in_file, place, Names};
 use crate::scope::sees;
 use crate::util::read_redacted_slice;
@@ -23,15 +23,76 @@ const MAX_SOURCE_CHARS: usize = 110;
 /// The least that a listed place costs. No source is read for more than can be listed.
 const PLACE_TOKENS: u32 = 10;
 const MAX_TEST_FILES: usize = 5;
-const UNRESOLVED: &str = "unresolved: the name, but not known of which type or module";
 
-fn section(title: impl Into<String>, lines: Vec<String>) -> Section {
+/// An enum of titles, so that a test can go through all of them.
+macro_rules! titles {
+    ($($name:ident: $text:expr,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Title {
+            $($name,)*
+        }
+
+        impl Title {
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$name,)*];
+
+            fn text(self) -> &'static str {
+                match self {
+                    $(Self::$name => $text,)*
+                }
+            }
+        }
+    };
+}
+
+// Every title of these operations. The last four are the only ones with places that are not known
+// to use the symbol, and none of them says that a place does not. covers: AIRA-433
+titles! {
+    Place: "",
+    Doc: "doc",
+    Definition: "definition",
+    Unread: "files not read, so uses can be missing",
+    Implements: word(UseKind::Implements),
+    Construct: word(UseKind::Construct),
+    Match: word(UseKind::Match),
+    Call: word(UseKind::Call),
+    Type: word(UseKind::Type),
+    Field: word(UseKind::Field),
+    Value: word(UseKind::Value),
+    Import: word(UseKind::Import),
+    NoUses: "established uses outside of tests",
+    UsesInTests: "uses in tests",
+    HasMethods: "implemented by, as they have all its methods",
+    HasMethodsInTests: "implemented in tests by, as they have all its methods",
+    Implementors: "implemented or extended by",
+    ImplementorsInTests: "implemented or extended in tests by",
+    Constructed: "constructed or selected",
+    Callers: "callers",
+    UsedBy: "used by",
+    Plugin: "from the edges plugin",
+    Tests: "tests that use it, directly or by one helper",
+    RunThem: "run them",
+    Others: "other places with this name, not established as uses, the likelier first",
+    OthersInTests: "other places in tests with this name, not established as uses, the likelier first",
+    Definitions: "other definitions of the name",
+    Mentions: "in comments, strings and other files",
+}
+
+fn section(title: Title, lines: Vec<String>) -> Section {
     Section {
-        title: title.into(),
+        title: title.text().to_string(),
         lines,
     }
 }
 
+fn counted(title: Title, count: usize, lines: Vec<String>) -> Section {
+    Section {
+        title: format!("{} ({count})", title.text()),
+        lines,
+    }
+}
+
+/// What the syntax says of a place, whether it is known to use the symbol or not.
 fn word(kind: UseKind) -> &'static str {
     match kind {
         UseKind::Definition => "definition",
@@ -43,7 +104,7 @@ fn word(kind: UseKind) -> &'static str {
         UseKind::Field => "field",
         UseKind::Value => "value",
         UseKind::Import => "import",
-        UseKind::Local => "local",
+        UseKind::Local => "name",
         UseKind::Text => "text",
     }
 }
@@ -58,23 +119,36 @@ struct Line {
     note: Option<String>,
 }
 
-#[derive(Default)]
 struct List {
-    title: String,
+    title: Title,
+    /// How many places the title counts.
+    count: usize,
     /// The first to lose detail.
-    is_test: bool,
+    is_minor: bool,
     lines: Vec<Line>,
     /// How many more there are.
     more: usize,
 }
 
 impl List {
-    fn of_uses<'a>(title: &str, uses: impl Iterator<Item = &'a Use>) -> Self {
-        let lines: Vec<Line> = uses.map(use_line).collect();
+    fn new(title: Title, lines: Vec<Line>) -> Self {
         Self {
-            title: format!("{title} ({})", lines.len()),
+            title,
+            count: lines.len(),
+            is_minor: false,
             lines,
-            ..Self::default()
+            more: 0,
+        }
+    }
+
+    fn of_uses<'a>(title: Title, uses: impl Iterator<Item = &'a Use>) -> Self {
+        Self::new(title, uses.map(use_line).collect())
+    }
+
+    fn minor(self) -> Self {
+        Self {
+            is_minor: true,
+            ..self
         }
     }
 
@@ -110,24 +184,24 @@ enum Detail {
 }
 
 /// One line for each file: `path:12,40`.
-fn by_file<'a>(places: impl IntoIterator<Item = &'a Line>) -> Vec<String> {
+fn by_file<'a>(places: impl IntoIterator<Item = (&'a str, u32)>) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut last: Option<(&str, u32)> = None;
-    for place in places {
+    for (path, line) in places {
         match (last, lines.last_mut()) {
-            (Some((path, line)), Some(own)) if path == place.path => {
-                if line != place.line {
-                    own.push_str(&format!(",{}", place.line));
+            (Some((last, before)), Some(own)) if last == path => {
+                if before != line {
+                    own.push_str(&format!(",{line}"));
                 }
             }
-            _ => lines.push(format!("{}:{}", place.path, place.line)),
+            _ => lines.push(format!("{path}:{line}")),
         }
-        last = Some((&place.path, place.line));
+        last = Some((path, line));
     }
     lines
 }
 
-/// Renders lists with as much detail as the budget allows. The tests lose theirs first.
+/// Renders lists with as much detail as the budget allows. The minor ones lose theirs first.
 fn render(names: &Names, lists: Vec<List>, tokens: u32) -> Vec<Section> {
     let mut sources = BTreeMap::new();
     let without_note = lists.iter().flat_map(|list| &list.lines);
@@ -152,12 +226,13 @@ fn render(names: &Names, lists: Vec<List>, tokens: u32) -> Vec<Section> {
                 let is_noted = |line: &&Line| line.note.as_ref().is_some_and(|n| !n.is_empty());
                 let noted = list.lines.iter().filter(is_noted);
                 let mut lines: Vec<String> = noted.map(|line| full(line, 0)).collect();
-                lines.extend(by_file(list.lines.iter().filter(|line| !is_noted(line))));
+                let rest = list.lines.iter().filter(|line| !is_noted(line));
+                lines.extend(by_file(rest.map(|line| (line.path.as_str(), line.line))));
                 lines
             }
         }
     };
-    // The detail of the production, and of the tests.
+    // The detail of the major lists, and of the minor ones.
     let forms = [
         (Detail::Source(MAX_SOURCE_CHARS), Detail::Source(60)),
         (Detail::Source(MAX_SOURCE_CHARS), Detail::Lines),
@@ -166,14 +241,14 @@ fn render(names: &Names, lists: Vec<List>, tokens: u32) -> Vec<Section> {
         (Detail::Lines, Detail::Lines),
     ];
     let (sections, _) = first_fitting(tokens, forms.len(), |form| {
-        let (production, tests) = forms[form];
+        let (major, minor) = forms[form];
         let own = lists.iter().map(|list| {
-            let detail = if list.is_test { tests } else { production };
+            let detail = if list.is_minor { minor } else { major };
             let mut lines = lines_of(list, detail);
             if list.more > 0 {
                 lines.push(format!("and {} more: operation `refs`", list.more));
             }
-            section(list.title.clone(), lines)
+            counted(list.title, list.count, lines)
         });
         own.collect()
     });
@@ -188,7 +263,7 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
         SymbolKind::Other | SymbolKind::Const | SymbolKind::Var
     );
     if is_value {
-        return List::of_uses(word(UseKind::Match), uses.iter().copied());
+        return List::of_uses(Title::Match, uses.iter().copied());
     }
     let mut sites: BTreeMap<(&str, MatchSite), Vec<&Use>> = BTreeMap::new();
     let mut lines = Vec::new();
@@ -221,111 +296,101 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
     };
     let mut all: Vec<Line> = sites.into_iter().map(one).collect();
     all.append(&mut lines);
-    List {
-        title: format!("match ({})", all.len()),
-        lines: all,
-        ..List::default()
-    }
+    List::new(Title::Match, all)
 }
 
-/// `inspect --op refs`.
-pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Section>, ToolError> {
+/// `inspect --op refs`, and what of the lists of places does not fit.
+pub fn refs(
+    names: &Names,
+    target: &SymbolRecord,
+    tokens: u32,
+) -> Result<(Vec<Section>, Vec<String>), ToolError> {
     let uses = uses_of(names, target, false)?;
-    let in_tests = |own: &&Use| own.is_test;
-    let production = |own: &&Use| !own.is_test;
     let mut lists = Vec::new();
-    for kind in [
-        UseKind::Implements,
-        UseKind::Construct,
-        UseKind::Match,
-        UseKind::Call,
-        UseKind::Type,
-        UseKind::Field,
-        UseKind::Value,
-        UseKind::Import,
+    for (kind, title) in [
+        (UseKind::Implements, Title::Implements),
+        (UseKind::Construct, Title::Construct),
+        (UseKind::Match, Title::Match),
+        (UseKind::Call, Title::Call),
+        (UseKind::Type, Title::Type),
+        (UseKind::Field, Title::Field),
+        (UseKind::Value, Title::Value),
+        (UseKind::Import, Title::Import),
     ] {
-        let own = uses.all.resolved.iter().filter(production);
+        let own = uses.resolved.iter().filter(|u| !u.is_test);
         let own: Vec<&Use> = own.filter(|u| u.kind == kind).collect();
         if own.is_empty() {
             continue;
         }
         lists.push(match kind {
             UseKind::Match => matches(target, &own),
-            _ => List::of_uses(word(kind), own.into_iter()),
+            _ => List::of_uses(title, own.into_iter()),
         });
     }
     if lists.is_empty() {
-        lists.push(List::of_uses("uses outside of tests", std::iter::empty()));
-    }
-    let own = uses.all.unresolved.iter().filter(production);
-    let unresolved = List::of_uses(UNRESOLVED, own);
-    if !unresolved.lines.is_empty() {
-        lists.push(unresolved);
+        lists.push(List::new(Title::NoUses, Vec::new()));
     }
     let plugin = plugin_edges(names, target)?;
     if !plugin.is_empty() {
-        lists.push(from_plugin(plugin));
+        lists.push(List::new(Title::Plugin, plugin));
     }
-    for (title, own) in [
-        ("in tests", &uses.all.resolved),
-        ("unresolved in tests", &uses.all.unresolved),
-    ] {
-        let mut own: Vec<&Use> = own.iter().filter(in_tests).collect();
-        // By file, as the first thing that they lose is all but the lines.
-        own.sort_by_key(|own| (&own.path, own.line));
-        if !own.is_empty() {
-            lists.push(List {
-                is_test: true,
-                ..List::of_uses(title, own.into_iter())
-            });
-        }
+    let mut own: Vec<&Use> = uses.resolved.iter().filter(|own| own.is_test).collect();
+    // By file, as the first thing that they lose is all but the lines.
+    own.sort_by_key(|own| (&own.path, own.line));
+    if !own.is_empty() {
+        lists.push(List::of_uses(Title::UsesInTests, own.into_iter()).minor());
     }
-    let mut sections = vec![section("", vec![place(target)])];
+    // The likelier ones as lines of their own, and then the others by file.
+    let (mut late, first): (Vec<&Use>, Vec<&Use>) = uses.others.iter().partition(|own| own.is_late);
+    late.sort_by_key(|own| (own.is_test, &own.path, own.line));
+    if !uses.others.is_empty() {
+        let own = List::of_uses(Title::Others, first.into_iter()).minor();
+        lists.push(List {
+            count: uses.others.len(),
+            ..own
+        });
+    }
+    let mut sections = vec![section(Title::Place, vec![place(target)])];
     sections.extend(unread(&uses));
     let left = tokens.saturating_sub(120);
     sections.extend(render(names, lists, left));
-    for (title, places) in [
-        ("other definitions of the name", &uses.definitions),
-        ("the name means something else", &uses.others),
-        ("in comments, strings and other files", &uses.mentions),
-    ] {
-        if places.is_empty() {
-            continue;
-        }
-        let line = |(path, line): &(String, u32)| Line {
-            path: path.clone(),
-            line: *line,
-            label: String::new(),
-            note: None,
-        };
-        let lines: Vec<Line> = places.iter().map(line).collect();
+
+    let mut cut = Vec::new();
+    let mut fitting = |title: Title, places: Vec<(&str, u32)>, sections: &[Section]| {
         let used: u32 = sections.iter().map(json_tokens).sum();
         let mut budget = TokenBudget::new(tokens.saturating_sub(used + PLACE_TOKENS));
-        let mut lines = by_file(&lines);
+        let mut lines = by_file(places);
         let all = lines.len();
         if budget.fit(&mut lines) {
-            lines.push(format!("and {} more files", all - lines.len()));
+            let more = all - lines.len();
+            lines.push(format!("and {more} more files"));
+            cut.push(format!("{more} files in `{}`", title.text()));
         }
-        sections.push(section(format!("{title} ({})", places.len()), lines));
+        lines
+    };
+    if !late.is_empty() {
+        let places = late.iter().map(|own| (own.path.as_str(), own.line));
+        let lines = fitting(Title::Others, places.collect(), &sections);
+        if let Some(others) = sections.last_mut() {
+            others.lines.extend(lines);
+        }
     }
-    Ok(sections)
+    for (title, places) in [
+        (Title::Definitions, &uses.definitions),
+        (Title::Mentions, &uses.mentions),
+    ] {
+        if !places.is_empty() {
+            let own = places.iter().map(|(path, line)| (path.as_str(), *line));
+            let lines = fitting(title, own.collect(), &sections);
+            sections.push(counted(title, places.len(), lines));
+        }
+    }
+    Ok((sections, cut))
 }
 
 fn unread(uses: &Uses) -> Option<Section> {
-    let title = format!(
-        "not read, so uses can be missing ({} files)",
-        uses.unread.len()
-    );
     let shown = uses.unread.iter().take(10).cloned().collect();
-    (!uses.unread.is_empty()).then(|| section(title, shown))
-}
-
-fn from_plugin(lines: Vec<Line>) -> List {
-    List {
-        title: format!("from the edges plugin ({})", lines.len()),
-        lines,
-        ..List::default()
-    }
+    (!uses.unread.is_empty()).then(|| counted(Title::Unread, uses.unread.len(), shown))
 }
 
 fn plugin_edges(names: &Names, target: &SymbolRecord) -> Result<Vec<Line>, StoreError> {
@@ -343,17 +408,39 @@ fn plugin_edges(names: &Names, target: &SymbolRecord) -> Result<Vec<Line>, Store
 /// `inspect --op tests`.
 pub fn tests(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Section>, ToolError> {
     let uses = uses_of(names, target, true)?;
-    let mut sections = vec![section("", vec![place(target)])];
+    let mut sections = vec![section(Title::Place, vec![place(target)])];
     sections.extend(unread(&uses));
     let left = tokens.saturating_sub(60);
-    sections.extend(test_sections(names, target, &uses.tests, left, usize::MAX));
+    let others = uses.others.iter().filter(|own| own.is_test).collect();
+    let others = short(Title::OthersInTests, others, usize::MAX);
+    let lists = Vec::new();
+    sections.extend(with_tests(
+        names,
+        target,
+        lists,
+        &uses,
+        others,
+        left,
+        usize::MAX,
+    ));
     Ok(sections)
 }
 
-fn test_sections(
+/// The likelier ones of the places that are not known to be uses, and how many more there are.
+fn short(title: Title, others: Vec<&Use>, cap: usize) -> Option<List> {
+    let first: Vec<&Use> = others.iter().copied().filter(|own| !own.is_late).collect();
+    let cap = by_function(title, &first).lines.len().min(cap);
+    let list = by_function(title, &others).cut_to(cap).minor();
+    (!others.is_empty()).then_some(list)
+}
+
+/// Renders `lists`, the tests with the command that runs them, and `others`.
+fn with_tests(
     names: &Names,
     target: &SymbolRecord,
-    tests: &Split<Test>,
+    mut lists: Vec<List>,
+    uses: &Uses,
+    others: Option<List>,
     tokens: u32,
     cap: usize,
 ) -> Vec<Section> {
@@ -369,24 +456,15 @@ fn test_sections(
             note: Some(String::new()),
         }
     };
-    let (sure, by_name) = (&tests.resolved, &tests.unresolved);
-    let title = "tests that use it, directly or by one helper";
-    let mut lists = vec![List {
-        title: format!("{title} ({})", sure.len()),
-        lines: sure.iter().map(line).collect(),
-        ..List::default()
-    }];
-    if !by_name.is_empty() {
-        lists.push(List {
-            title: format!("in tests, but only the name says so ({})", by_name.len()),
-            lines: by_name.iter().map(line).collect(),
-            ..List::default()
-        });
-    }
-    let lists = lists.into_iter().map(|list| list.cut_to(cap)).collect();
-    let mut sections = render(names, lists, tokens);
-    if let Some(command) = test_command(target, sure) {
-        sections.insert(1, section("run them", vec![command]));
+    lists.push(List::new(Title::Tests, uses.tests.iter().map(line).collect()).cut_to(cap));
+    let after = lists.len();
+    lists.extend(others);
+    let command = test_command(target, &uses.tests);
+    let command = command.map(|command| section(Title::RunThem, vec![command]));
+    let left = tokens.saturating_sub(command.as_ref().map_or(0, json_tokens));
+    let mut sections = render(names, lists, left);
+    if let Some(command) = command {
+        sections.insert(after, command);
     }
     sections
 }
@@ -444,7 +522,7 @@ pub fn explain(
     let source = read_redacted_slice(names.store, scope, path, 1, u32::MAX, None)?.content;
     let lines: Vec<&str> = source.lines().collect();
     let children = names.store.symbols_in_file(scope, path)?;
-    let mut sections = vec![section("", vec![place(target)])];
+    let mut sections = vec![section(Title::Place, vec![place(target)])];
     let doc = whole_symbol_doc(path, &lines, target.start_line);
     let inside = doc.as_ref().map_or(0..0, |doc| doc.inside.clone());
     if let Some(doc) = doc {
@@ -452,11 +530,11 @@ pub fn explain(
         while text.last().is_some_and(|line| line.is_empty()) {
             text.pop();
         }
-        sections.push(section("doc", text));
+        sections.push(section(Title::Doc, text));
     }
     let shown = |i: usize| !inside.contains(&i);
     let own = definition(target, &lines, &children, shown);
-    sections.push(section("definition", own));
+    sections.push(section(Title::Definition, own));
 
     let uses = match uses_of(names, target, true) {
         Ok(uses) => uses,
@@ -466,47 +544,39 @@ pub fn explain(
     sections.extend(unread(&uses));
     // What a section can take, so that one with many entries leaves room for the next.
     let cap = (tokens / 170).clamp(6, 40) as usize;
-    let production = || uses.all.resolved.iter().filter(|u| !u.is_test);
+    let production = || uses.resolved.iter().filter(|u| !u.is_test);
     let mut lists = Vec::new();
     let implementors = go_implementors(names, target, &lines, false)?;
-    let mut with_tests = go_implementors(names, target, &lines, true)?;
+    let mut in_tests = go_implementors(names, target, &lines, true)?;
     let is_known = |own: &Line| {
         let mut known = implementors.iter();
         known.any(|known| (&known.path, known.line) == (&own.path, own.line))
     };
-    with_tests.retain(|own| !is_known(own));
-    for (is_test, place, lines) in [(false, "", implementors), (true, "in tests ", with_tests)] {
-        if !lines.is_empty() {
-            let count = lines.len();
-            let list = List {
-                title: format!("implemented {place}by, as they have all its methods ({count})"),
-                is_test,
-                lines,
-                ..List::default()
-            };
-            lists.push(list.cut_to(cap));
-        }
+    in_tests.retain(|own| !is_known(own));
+    if !implementors.is_empty() {
+        lists.push(List::new(Title::HasMethods, implementors).cut_to(cap));
+    }
+    if !in_tests.is_empty() {
+        let list = List::new(Title::HasMethodsInTests, in_tests);
+        lists.push(list.minor().cut_to(cap));
     }
     let own: Vec<&Use> = production()
         .filter(|u| u.kind == UseKind::Implements)
         .collect();
     if !own.is_empty() {
-        lists.push(List::of_uses("implemented or extended by", own.into_iter()).cut_to(2 * cap));
+        lists.push(List::of_uses(Title::Implementors, own.into_iter()).cut_to(2 * cap));
     }
-    let own = uses.all.resolved.iter();
+    let own = uses.resolved.iter();
     let own = own.filter(|u| u.is_test && u.kind == UseKind::Implements);
-    let own = List::of_uses("implemented or extended in tests by", own);
+    let own = List::of_uses(Title::ImplementorsInTests, own);
     if !own.lines.is_empty() {
-        lists.push(List {
-            is_test: true,
-            ..own.cut_to(cap)
-        });
+        lists.push(own.minor().cut_to(cap));
     }
     let own: Vec<&Use> = production()
         .filter(|u| u.kind == UseKind::Construct)
         .collect();
     if !own.is_empty() {
-        lists.push(by_function("constructed or selected", &own).cut_to(cap));
+        lists.push(by_function(Title::Constructed, &own).cut_to(cap));
     }
     let own: Vec<&Use> = production().filter(|u| u.kind == UseKind::Match).collect();
     if !own.is_empty() {
@@ -516,7 +586,7 @@ pub fn explain(
         target.kind,
         SymbolKind::Function | SymbolKind::Method | SymbolKind::Macro
     );
-    let title = if calls { "callers" } else { "used by" };
+    let title = if calls { Title::Callers } else { Title::UsedBy };
     let own: Vec<&Use> = production()
         .filter(|u| {
             matches!(
@@ -532,22 +602,18 @@ pub fn explain(
         Err(e) => return Err(e.into()),
     };
     if !plugin.is_empty() {
-        lists.push(from_plugin(plugin).cut_to(cap));
+        lists.push(List::new(Title::Plugin, plugin).cut_to(cap));
     }
-    let own = uses.all.unresolved.iter().filter(|u| !u.is_test);
-    let own: Vec<&Use> = own.collect();
-    if !own.is_empty() {
-        lists.push(by_function(UNRESOLVED, &own).cut_to(cap));
-    }
+    let others = short(Title::Others, uses.others.iter().collect(), cap);
     let used: u32 = sections.iter().map(json_tokens).sum();
     let left = tokens.saturating_sub(used);
-    sections.extend(render(names, lists, left));
-    sections.extend(test_sections(names, target, &uses.tests, left, cap));
+    let own = with_tests(names, target, lists, &uses, others, left, cap);
+    sections.extend(own);
     Ok((sections, late))
 }
 
 /// One line for each function that uses the symbol, with the number of its uses.
-fn by_function(title: &str, uses: &[&Use]) -> List {
+fn by_function(title: Title, uses: &[&Use]) -> List {
     let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
     let mut firsts = Vec::new();
     for own in uses {
@@ -567,12 +633,7 @@ fn by_function(title: &str, uses: &[&Use]) -> List {
         }
         line
     };
-    let lines: Vec<Line> = firsts.into_iter().map(line).collect();
-    List {
-        title: format!("{title} ({})", lines.len()),
-        lines,
-        ..List::default()
-    }
+    List::new(title, firsts.into_iter().map(line).collect())
 }
 
 /// The source of a symbol without the bodies of its functions, and where the methods are that
@@ -710,4 +771,141 @@ fn go_implementors(
         });
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a text says of the places beside it.
+    #[derive(Debug, PartialEq)]
+    enum Says {
+        /// They use the symbol.
+        Use,
+        /// What the syntax is there, or no more than that the name is there.
+        Nothing,
+        /// It has no place.
+        NoPlace,
+    }
+
+    /// Five reviews found a use under a title that denied it. No text denies one. The matches have
+    /// no wildcard arm here, so that a new text is judged too.
+    // verifies: AIRA-433
+    #[test]
+    fn no_title_and_no_mark_says_that_a_place_is_no_use() {
+        let of_title = |title: Title| match title {
+            Title::Place | Title::Doc | Title::Definition => Says::NoPlace,
+            Title::Unread | Title::RunThem => Says::NoPlace,
+            Title::Implements | Title::Construct | Title::Match | Title::Call => Says::Use,
+            Title::Type | Title::Field | Title::Value | Title::Import => Says::Use,
+            Title::NoUses | Title::UsesInTests | Title::Constructed => Says::Use,
+            Title::HasMethods | Title::HasMethodsInTests => Says::Use,
+            Title::Implementors | Title::ImplementorsInTests => Says::Use,
+            Title::Callers | Title::UsedBy | Title::Plugin | Title::Tests => Says::Use,
+            Title::Others | Title::OthersInTests => Says::Nothing,
+            Title::Definitions | Title::Mentions => Says::Nothing,
+        };
+        let said = |says: Says| -> Vec<&str> {
+            let own = Title::ALL.iter().filter(|title| of_title(**title) == says);
+            own.map(|title| title.text()).collect()
+        };
+        assert_eq!(
+            said(Says::NoPlace),
+            [
+                "",
+                "doc",
+                "definition",
+                "files not read, so uses can be missing",
+                "run them",
+            ]
+        );
+        assert_eq!(
+            said(Says::Use),
+            [
+                "implements",
+                "construct",
+                "match",
+                "call",
+                "type",
+                "field",
+                "value",
+                "import",
+                "established uses outside of tests",
+                "uses in tests",
+                "implemented by, as they have all its methods",
+                "implemented in tests by, as they have all its methods",
+                "implemented or extended by",
+                "implemented or extended in tests by",
+                "constructed or selected",
+                "callers",
+                "used by",
+                "from the edges plugin",
+                "tests that use it, directly or by one helper",
+            ]
+        );
+        assert_eq!(
+            said(Says::Nothing),
+            [
+                "other places with this name, not established as uses, the likelier first",
+                "other places in tests with this name, not established as uses, the likelier first",
+                "other definitions of the name",
+                "in comments, strings and other files",
+            ]
+        );
+
+        // The mark of a line is what the syntax is there, also in the lists that say nothing.
+        let marks = [
+            (UseKind::Definition, "definition"),
+            (UseKind::Implements, "implements"),
+            (UseKind::Construct, "construct"),
+            (UseKind::Match, "match"),
+            (UseKind::Call, "call"),
+            (UseKind::Type, "type"),
+            (UseKind::Field, "field"),
+            (UseKind::Value, "value"),
+            (UseKind::Import, "import"),
+            (UseKind::Local, "name"),
+            (UseKind::Text, "text"),
+        ];
+        let place = |kind: UseKind, implementor: Option<&str>| {
+            use_line(&Use {
+                is_late: true,
+                is_test: false,
+                kind,
+                path: "a.rs".into(),
+                line: 1,
+                inside: Some("f".into()),
+                implementor: implementor.map(String::from),
+                site: None,
+            })
+        };
+        for (kind, mark) in marks {
+            // All kinds are in the table.
+            match kind {
+                UseKind::Definition | UseKind::Implements | UseKind::Construct => {}
+                UseKind::Match | UseKind::Call | UseKind::Type | UseKind::Field => {}
+                UseKind::Value | UseKind::Import | UseKind::Local | UseKind::Text => {}
+            }
+            assert_eq!(place(kind, None).label, format!("{mark} in f"));
+            assert!(place(kind, None).note.is_none());
+        }
+        assert_eq!(place(UseKind::Implements, Some("T")).label, "implements T");
+        let twice = [place_of("a.rs"), place_of("a.rs")];
+        let twice: Vec<&Use> = twice.iter().collect();
+        let list = short(Title::Others, twice, 9).unwrap();
+        assert_eq!(list.lines[0].label, "call in f (2x)");
+    }
+
+    fn place_of(path: &str) -> Use {
+        Use {
+            is_late: false,
+            is_test: false,
+            kind: UseKind::Call,
+            path: path.into(),
+            line: 1,
+            inside: Some("f".into()),
+            implementor: None,
+            site: None,
+        }
+    }
 }

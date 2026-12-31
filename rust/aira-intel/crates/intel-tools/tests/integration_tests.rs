@@ -4963,6 +4963,10 @@ fn a_ledger_lookup_without_a_ledger_says_so() {
 // 11. Explain, refs, tests and text replies
 // ===========================================================================
 
+/// The beginning of the one title for the places that are not known to use a symbol.
+const OTHERS: &str = "other places with this name, not established as uses";
+const OTHERS_IN_TESTS: &str = "other places in tests with this name, not established as uses";
+
 /// The lines of the section whose title begins with `title`; none if it is not there.
 fn lines_in<'a>(data: &'a intel_proto::InspectResult, title: &str) -> Vec<&'a str> {
     let own = data.sections.iter().find(|s| s.title.starts_with(title));
@@ -5024,7 +5028,7 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
         ["app/src/lib.rs:3 import", "app/src/serve.rs:1 import"]
     );
     assert_eq!(
-        places(&refs, "in tests (1)"),
+        places(&refs, "uses in tests (1)"),
         ["app/src/serve.rs:33 match in picks"]
     );
     // Of a constant the arm is listed, and a match on something else has the arms of the type.
@@ -5081,7 +5085,7 @@ fn refs_of_an_enum_list_each_match_with_its_wildcard_arm() {
     // Two types have this method. The place that names neither is not decided.
     let refs = run(InspectOperation::Refs, "Tool.label");
     assert_eq!(
-        places(&refs, "unresolved"),
+        places(&refs, OTHERS),
         [
             "app/src/serve.rs:14 call in serve",
             "app/src/serve.rs:15 call in serve",
@@ -5134,10 +5138,16 @@ fn refs_tell_what_only_has_the_same_name() {
             "app/b.py:1 import"
         ]
     );
-    // What `s` and `x` are is not known, so that neither is said to mean something else.
+    // What `s` and `x` are is not known. Those that the text leads elsewhere are after them.
     assert_eq!(
-        places(&refs, "unresolved"),
-        ["app/a.py:11 call in two", "app/b.py:7 call in three"]
+        places(&refs, OTHERS),
+        [
+            "app/a.py:11 call in two",
+            "app/b.py:7 call in three",
+            "app/a.py:6",
+            "app/b.py:2,6,11,12",
+            "app/store.py:8"
+        ]
     );
     let refs = run("Store.load");
     assert_eq!(
@@ -5147,17 +5157,20 @@ fn refs_tell_what_only_has_the_same_name() {
     // `json.load` is not of this project; what `s` and `x` are is not known, nor what the package
     // `app` hands on.
     assert_eq!(
-        places(&refs, "unresolved"),
+        places(&refs, OTHERS),
         [
             "app/a.py:11 call in two",
             "app/b.py:7 call in three",
             "app/b.py:8 call in three",
-            "app/b.py:1 import"
+            "app/b.py:1 import",
+            "app/__init__.py:1",
+            "app/a.py:1,6,7",
+            "app/b.py:2,6,11,12"
         ]
     );
     // A method of an object without a name: a call can mean it.
     assert_eq!(
-        places(&run("destroy"), "unresolved"),
+        places(&run("destroy"), OTHERS),
         ["app/view.js:8 call in close"]
     );
     assert_eq!(
@@ -5306,8 +5319,8 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
     let data = run("Box.open");
     assert!(lines_in(&data, "tests that").is_empty());
     assert_eq!(
-        lines_in(&data, "in tests, but only the name"),
-        ["tests/test_b.py:6 test_open"]
+        lines_in(&data, OTHERS_IN_TESTS),
+        ["tests/test_b.py:6 call in test_open | thing.open()"]
     );
     let data = run("Run");
     assert_eq!(lines_in(&data, "tests that"), ["go/a_test.go:3 TestRun"]);
@@ -5380,7 +5393,7 @@ fn every_reply_fits_its_budget_and_says_what_is_cut() {
     let calls = lines_in(&refs, "call (60)");
     assert_eq!(calls[0], "src/caller_0.py:5 call in use_0");
     assert_eq!(calls.len(), 60);
-    let in_tests = lines_in(&refs, "in tests (120)");
+    let in_tests = lines_in(&refs, "uses in tests (120)");
     assert_eq!(in_tests[0], "tests/test_0.py:1,5");
 }
 
@@ -5533,6 +5546,170 @@ fn refs_have_the_edges_of_the_plugin() {
 // 12. What a name means at a place
 // ===========================================================================
 
+/// The likelier places are first, so that a small budget drops the others, and says so. The text
+/// has the same lists as the JSON.
+// verifies: AIRA-433
+#[test]
+fn a_cut_list_of_places_drops_the_less_likely_and_says_so() {
+    let mut files = vec![
+        (
+            "app/run.py".to_string(),
+            "class Job:\n    def run(self):\n        pass\n".to_string(),
+        ),
+        (
+            "app/z.py".into(),
+            "from app.jobs import Job\n\n\ndef one(job):\n    job.run()\n    Job.run(job)\n".into(),
+        ),
+    ];
+    for i in 0..400 {
+        let source = "import subprocess\n\n\ndef f(run):\n    subprocess.run(run)\n";
+        files.push((format!("app/a{i:03}.py"), source.into()));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
+    let (_wt, scope, store) = indexed("cut-places", &files);
+    let mut params = inspect_op(InspectOperation::Refs, "Job.run");
+    params.budget_tokens = Some(1_000);
+    let out = handle_inspect(&store, &scope, &params).unwrap();
+    let own = out.data.sections.last().unwrap();
+    assert!(own.title.starts_with(OTHERS), "{}", own.title);
+    assert!(
+        own.title.ends_with("the likelier first (802)"),
+        "{}",
+        own.title
+    );
+    assert_eq!(own.lines[0], "app/z.py:5 call in one | job.run()");
+    assert_eq!(own.lines[1], "app/z.py:6 call in one | Job.run(job)");
+    assert_eq!(own.lines[2], "app/a000.py:4,5");
+    let more = 400 - (own.lines.len() - 3);
+    assert_eq!(own.lines.last().unwrap(), &format!("and {more} more files"));
+    assert!(out.truncated);
+    let said =
+        format!("left out: {more} files in `{OTHERS}, the likelier first`; raise budget_tokens");
+    assert_eq!(out.data.warnings, std::slice::from_ref(&said));
+
+    let mut lists = String::new();
+    for section in &out.data.sections {
+        if !section.title.is_empty() {
+            lists.push_str(&format!("{}:\n", section.title));
+        }
+        for line in &section.lines {
+            lists.push_str(&format!("{line}\n"));
+        }
+    }
+    params.as_text = true;
+    let text = handle_inspect(&store, &scope, &params).unwrap().data.text;
+    assert_eq!(text, format!("{lists}note: {said}\n"));
+}
+
+/// Review round 5: a type can use its member through its trait or base class, and these through
+/// the type. Nothing here says that such a place is no use.
+// verifies: AIRA-433
+#[test]
+fn a_call_through_a_trait_or_a_base_class_is_not_denied() {
+    let traits = |own: [&str; 6]| {
+        let [decl, default, body, ufcs, of_type, in_type] = own;
+        format!(
+            "\
+pub trait Store {{
+    fn load(&self) -> u32;{decl}
+    fn named(&self) -> u32 {{
+        self.load(){default}
+    }}
+}}
+pub struct Sqlite;
+impl Store for Sqlite {{
+    fn load(&self) -> u32 {{ 1 }}{body}
+}}
+impl Sqlite {{
+    fn again(&self) -> u32 {{
+        self.load(){in_type}
+    }}
+}}
+fn f(s: &Sqlite, d: &dyn Store) {{
+    Store::load(s);{ufcs}
+    Sqlite::load(s);{of_type}
+    <Sqlite as Store>::load(s); // U
+    s.load(); // U
+    d.load(); // U
+}}
+"
+        )
+    };
+    let (used, open, defined) = (" // R", " // U", " // D");
+    for (tag, target, own) in [
+        (
+            "through-trait",
+            "Sqlite.load",
+            [defined, open, "", open, used, used],
+        ),
+        (
+            "through-type",
+            "Store.load",
+            ["", used, defined, used, open, open],
+        ),
+    ] {
+        check_marks(tag, target, &[("src/lib.rs", &traits(own))]);
+    }
+
+    let python = |own: [&str; 4]| {
+        let [base, in_base, sub, in_sub] = own;
+        format!(
+            "\
+class Base:
+    def helper(self):{base}
+        pass
+
+    def run(self):
+        self.helper(){in_base}
+
+
+class Kind(Base):
+    def helper(self):{sub}
+        pass
+
+    def again(self):
+        self.helper(){in_sub}
+        super().helper()  # U
+"
+        )
+    };
+    let script = |own: [&str; 4]| {
+        let [base, in_base, sub, in_sub] = own;
+        format!(
+            "\
+class Base {{
+  helper() {{}}{base}
+  run() {{
+    this.helper();{in_base}
+  }}
+}}
+class Kind extends Base {{
+  helper() {{}}{sub}
+  again() {{
+    this.helper();{in_sub}
+    super.helper(); // U
+  }}
+}}
+"
+        )
+    };
+    for (tag, target, own) in [
+        ("through-base", "Kind.helper", ["D", "U", "", "R"]),
+        ("through-sub", "Base.helper", ["", "R", "D", "U"]),
+    ] {
+        let marks = |comment: &str| {
+            own.map(|mark| match mark {
+                "" => String::new(),
+                mark => format!("  {comment} {mark}"),
+            })
+        };
+        let source = python(marks("#").each_ref().map(String::as_str));
+        check_marks(&format!("{tag}-py"), target, &[("a.py", &source)]);
+        let source = script(marks("//").each_ref().map(String::as_str));
+        check_marks(&format!("{tag}-ts"), target, &[("a.ts", &source)]);
+    }
+}
+
 /// What `operation` lists for `target`, each list by the beginning of its title.
 fn listed(
     index: &(TempGitWorktree, WorktreeScope, SqliteIndexStore),
@@ -5608,16 +5785,17 @@ fn only_a_path_or_self_resolves_a_member() {
         ]
     );
     assert_eq!(
-        places(&data, "unresolved"),
+        places(&data, OTHERS),
         [
             "src/a.rs:16 call in fill",
             "src/a.rs:17 call in fill",
             "src/b.rs:10 call in fill",
+            "tests/queue.rs:12 call in vec_push_only",
+            "tests/queue.rs:21 call in helper",
+            "src/b.rs:5,11",
+            "src/c.rs:5",
+            "tests/queue.rs:17",
         ]
-    );
-    assert_eq!(
-        lines_in(&data, "the name means"),
-        ["src/b.rs:5,11", "src/c.rs:5", "tests/queue.rs:17"]
     );
     assert_eq!(
         places(&refs("src/b.rs::Queue.push"), "call"),
@@ -5630,7 +5808,7 @@ fn only_a_path_or_self_resolves_a_member() {
     // It is the only one of its name, but that does not say what `names` is.
     let data = refs("Seen.is_empty");
     assert!(places(&data, "call").is_empty(), "{:?}", data.sections);
-    assert_eq!(places(&data, "unresolved"), ["src/c.rs:15 call in seen"]);
+    assert_eq!(places(&data, OTHERS), ["src/c.rs:15 call in seen"]);
     let data = refs("alpha.py::Loader.load");
     assert_eq!(
         places(&data, "call"),
@@ -5639,12 +5817,11 @@ fn only_a_path_or_self_resolves_a_member() {
             "beta.py:14 call in other"
         ]
     );
-    // `gamma.Loader` has no `load`, so it can inherit this one.
+    // `gamma.Loader` can inherit this one, and nothing says that `beta.Loader` does not.
     assert_eq!(
-        places(&data, "unresolved"),
-        ["alpha.py:11 call in use", "gamma.py:6 call in Loader.run"]
+        places(&data, OTHERS),
+        ["alpha.py:11 call in use", "beta.py:6,10", "gamma.py:6"]
     );
-    assert_eq!(lines_in(&data, "the name means"), ["beta.py:6,10"]);
 
     let data = listed(&index, InspectOperation::Tests, "src/a.rs::Queue.push");
     assert_eq!(
@@ -5652,26 +5829,19 @@ fn only_a_path_or_self_resolves_a_member() {
         ["tests/queue.rs:5 real_push"]
     );
     assert_eq!(
-        lines_in(&data, "in tests, but only the name"),
-        [
-            "tests/queue.rs:12 vec_push_only",
-            "tests/queue.rs:21 helper"
-        ]
-    );
-    // `refs` says the same of a helper that is no test.
-    assert_eq!(
-        places(&refs("src/a.rs::Queue.push"), "unresolved in tests"),
+        places(&data, OTHERS_IN_TESTS),
         [
             "tests/queue.rs:12 call in vec_push_only",
-            "tests/queue.rs:21 call in helper"
+            "tests/queue.rs:21 call in helper",
+            "and 1 more: operation `refs`"
         ]
     );
     let data = listed(&index, InspectOperation::Explain, "Seen.is_empty");
     assert!(places(&data, "callers (0)").is_empty());
-    assert_eq!(places(&data, "unresolved"), ["src/c.rs:15 call in seen"]);
+    assert_eq!(places(&data, OTHERS), ["src/c.rs:15 call in seen"]);
 }
 
-/// Review round 2, blocker 2: what is not resolved is in a list that says so, in tests too.
+/// Review round 2, blocker 2: what is not resolved is in a list of its own, in tests too.
 // verifies: AIRA-433
 #[test]
 fn unresolved_uses_are_apart_in_production_and_in_tests() {
@@ -5692,41 +5862,43 @@ fn unresolved_uses_are_apart_in_production_and_in_tests() {
     let data = refs("Real.Run");
     assert_eq!(places(&data, "call"), ["go/a/a.go:11 call in Real.Again"]);
     assert_eq!(
-        places(&data, "unresolved: "),
-        ["go/a/a.go:13 call in start"]
+        places(&data, OTHERS),
+        [
+            "go/a/a.go:13 call in start",
+            "go/a/a_test.go:11 call in TestFake",
+            "go/a/a_test.go:15 call in TestReal"
+        ]
     );
-    let sure = places(&data, "in tests");
+    let sure = places(&data, "uses in tests");
     assert!(
         sure.iter().all(|line| !line.contains("TestFake")),
         "{sure:?}"
     );
-    let unsure = places(&data, "unresolved in tests");
-    assert!(
-        unsure.contains(&"go/a/a_test.go:11 call in TestFake"),
-        "{:?}",
-        data.sections
-    );
     // Also if nothing else in the project has the name.
     let data = refs("Lone.only");
-    let calls = ["src/lone.py:7 call in use", "src/lone.py:8 call in use"];
-    assert_eq!(places(&data, "unresolved: "), calls);
     assert_eq!(
-        places(&data, "in tests"),
-        ["tests/test_lone.py:9 call in test_lone"]
+        places(&data, OTHERS),
+        [
+            "src/lone.py:7 call in use",
+            "src/lone.py:8 call in use",
+            "tests/test_lone.py:5 call in test_other"
+        ]
     );
     assert_eq!(
-        places(&data, "unresolved in tests"),
-        ["tests/test_lone.py:5 call in test_other"]
+        places(&data, "uses in tests"),
+        ["tests/test_lone.py:9 call in test_lone"]
     );
     let data = listed(&index, InspectOperation::Explain, "Lone.only");
     assert_eq!(
-        places(&data, "unresolved: "),
-        ["src/lone.py:7 call in use (2x)"]
+        places(&data, OTHERS),
+        [
+            "src/lone.py:7 call in use (2x)",
+            "tests/test_lone.py:5 call in test_other"
+        ]
     );
     // Nothing says which of two functions this is.
     let data = refs("src/part.py::part");
-    assert_eq!(places(&data, "unresolved: "), ["src/user.py:2 call in use"]);
-    assert!(lines_in(&data, "the name means").is_empty());
+    assert_eq!(places(&data, OTHERS), ["src/user.py:2 call in use"]);
 
     let data = listed(&index, InspectOperation::Explain, "go/a/a.go::Runner");
     assert_eq!(places(&data, "implemented by"), ["go/a/a.go:7 struct Real"]);
@@ -5867,16 +6039,7 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     let calls = |target: &str, expected: &[&str], others: &[&str]| {
         let data = refs(target);
         assert_eq!(places(&data, "call"), expected, "{:?}", data.sections);
-        assert_eq!(lines_in(&data, "the name means"), others, "{target}");
-        // `a` in `go/b/b.go:10` is a variable of an unknown type, `json` of `py/app.py:1` can be
-        // `py/json.py`, and `other` can be an alias of a build tool.
-        let unresolved: &[&str] = match target {
-            "go/a/a.go::Open" => &["go/b/b.go:10 call in Not"],
-            "py/json.py::dumps" => &["py/app.py:7 call in a"],
-            "web/api.ts::poll" => &["web/view/a.ts:8 call in a", "web/view/a.ts:3 import"],
-            _ => &[],
-        };
-        assert_eq!(places(&data, "unresolved"), unresolved, "{target}");
+        assert_eq!(places(&data, OTHERS), others, "{target}");
     };
     calls(
         "core/src/mem.rs::take",
@@ -5894,7 +6057,8 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "go/a/a.go::Open",
         &["go/b/b.go:6 call in Run"],
-        &["go/c/c.go:6"],
+        // `a` is a variable of an unknown type; the other import has a word of this path.
+        &["go/b/b.go:10 call in Not", "go/c/c.go:6 call in Run"],
     );
     assert_eq!(
         places(&refs("go/a/a.go::Store"), "type"),
@@ -5903,18 +6067,18 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "py/json.py::dumps",
         &["py/app.py:8 call in a", "py/app.py:9 call in a"],
-        &[],
+        &["py/app.py:7 call in a"],
     );
     calls(
         "web/api.ts::poll",
         &["web/view/a.ts:6 call in a", "web/view/a.ts:7 call in a"],
-        &[],
+        &["web/view/a.ts:3,8"],
     );
     calls("c/a.c::tick", &["c/a.c:2 call in used_a"], &["c/b.c:2"]);
     calls("c/a.c::shared", &["c/b.c:2 call in used_b"], &[]);
     let lone = refs("c/a.c::lone");
     assert!(places(&lone, "call").is_empty(), "{:?}", lone.sections);
-    assert_eq!(places(&lone, "unresolved"), ["c/b.c:3 call in used_c"]);
+    assert_eq!(places(&lone, OTHERS), ["c/b.c:3 call in used_c"]);
     calls("web/api.ts::start", &["web/view/a.ts:9 call in a"], &[]);
     // A module in a file knows by `super::*` what the file imports.
     let data = listed(&index, InspectOperation::Tests, "core/src/load.rs::load");
@@ -5939,7 +6103,7 @@ fn source_lines_of_uses_are_masked() {
     let index = indexed("masked-uses", &files);
     for (operation, title) in [
         (InspectOperation::Refs, "call"),
-        (InspectOperation::Refs, "in tests"),
+        (InspectOperation::Refs, "uses in tests"),
         (InspectOperation::Explain, "callers"),
     ] {
         let data = listed(&index, operation, "lib.py::send");
@@ -6009,9 +6173,23 @@ fn a_fixture_is_used_by_the_tests_that_can_see_it() {
     }
 }
 
+/// The titles of the lists of `refs` that state a use.
+const USES: [&str; 10] = [
+    "implements",
+    "construct",
+    "match",
+    "call",
+    "type",
+    "field",
+    "value",
+    "import",
+    "established uses outside of tests",
+    "uses in tests",
+];
+
 /// Checks each line of the sources that ends in a mark: `R` if the use there is resolved to the
-/// target, `U` if it is unresolved, `O` if the name means something else, `D` if it is another
-/// definition. No other line may be listed.
+/// target, `U` if it is listed as not established, `D` if it is another definition. No other line
+/// may be listed, and no other list.
 fn check_marks(tag: &str, target: &str, files: &[(&str, &str)]) {
     let index = indexed(tag, files);
     let mut params = inspect_op(InspectOperation::Refs, target);
@@ -6020,11 +6198,11 @@ fn check_marks(tag: &str, target: &str, files: &[(&str, &str)]) {
     let mut found = std::collections::BTreeSet::new();
     for section in data.sections.iter().filter(|own| !own.title.is_empty()) {
         let mark = match section.title.as_str() {
-            title if title.starts_with("unresolved") => 'U',
+            title if title.starts_with(OTHERS) => 'U',
             title if title.starts_with("other definitions") => 'D',
-            title if title.starts_with("the name means") => 'O',
             title if title.starts_with("in comments") => continue,
-            _ => 'R',
+            title if USES.contains(&title.split(" (").next().unwrap()) => 'R',
+            title => panic!("{tag}: `{title}`"),
         };
         for line in &section.lines {
             let (path, lines) = line.split(' ').next().unwrap().split_once(':').unwrap();
@@ -6037,7 +6215,7 @@ fn check_marks(tag: &str, target: &str, files: &[(&str, &str)]) {
     for (path, source) in files {
         for (i, line) in source.lines().enumerate() {
             let mark = line.rsplit_once("//").or(line.rsplit_once('#'));
-            if let Some((_, mark @ (" R" | " U" | " O" | " D"))) = mark {
+            if let Some((_, mark @ (" R" | " U" | " D"))) = mark {
                 expected.insert((path.to_string(), i + 1, mark.chars().last().unwrap()));
             }
         }
@@ -6061,11 +6239,11 @@ fn check_marks(tag: &str, target: &str, files: &[(&str, &str)]) {
     );
 }
 
-/// Review round 3, blocker 3, and all other ways in which a path can lead somewhere: `O` only if
-/// it leads to another definition or out of the project, or if the name is bound there.
+/// Review round 3, blocker 3, and all other ways in which a path can lead somewhere: a use is
+/// stated only if it leads to the target. Of no other place anything is said.
 // verifies: AIRA-433
 #[test]
-fn a_rust_use_means_something_else_only_if_the_text_leads_there() {
+fn a_rust_use_is_resolved_only_if_the_text_leads_there() {
     let kinds = "\
 pub enum Kind { A, B }
 impl Kind {
@@ -6079,7 +6257,7 @@ pub struct Other;
 impl Other {
     pub fn run(&self) {} // D
     fn again(&self) {
-        self.run(); // O
+        self.run(); // U
     }
 }
 pub trait Go {
@@ -6102,8 +6280,8 @@ use std::collections::HashMap;
 impl Wide {
     fn run(&self) {} // D
     fn again(&self) {
-        self.run(); // O
-        Wide::run(self); // O
+        self.run(); // U
+        Wide::run(self); // U
     }
 }
 fn f<T: Go>(k: Kind, v: T) {
@@ -6125,16 +6303,16 @@ fn f<T: Go>(k: Kind, v: T) {
     unknown::run(); // U
     run(); // U
     Queue { run: 1 }; // U
-    Other::run(&Other); // O
-    crate::kinds::run(); // O
-    Go::run(&v); // O
-    Thing::run(); // O
-    HashMap::run(); // O
-    std::mem::run(); // O
+    Other::run(&Other); // U
+    crate::kinds::run(); // U
+    Go::run(&v); // U
+    Thing::run(); // U
+    HashMap::run(); // U
+    std::mem::run(); // U
 }
-fn g(run: u32) { // O
-    run; // O
-    let x = |run| 1; // O
+fn g(run: u32) { // U
+    run; // U
+    let x = |run| 1; // U
 }
 #[run] // U
 fn h() {}
@@ -6146,7 +6324,7 @@ pub mod shapes;
 pub mod user;
 fn f() {
     core::Kind::run(); // U
-    alloc::Kind::run(); // O
+    alloc::Kind::run(); // U
 }
 ";
     check_marks(
@@ -6172,7 +6350,7 @@ fn f(k: Kind) {
     let _ = First; // R
     let _ = K2::First; // U
     let _ = Shape::First; // U
-    let _ = Side::First; // O
+    let _ = Side::First; // U
     let _ = k.First; // U
 }
 enum Side { First } // D
@@ -6195,7 +6373,7 @@ enum Side { First } // D
 
 // verifies: AIRA-433
 #[test]
-fn a_go_use_means_something_else_only_if_the_text_leads_there() {
+fn a_go_use_is_resolved_only_if_the_text_leads_there() {
     let deps = "\
 package install
 
@@ -6210,11 +6388,11 @@ func two(installDeps, map[string]error) { // R
 	_ = d
 }
 
-func named(installDeps int) { // O
-	_ = installDeps // O
+func named(installDeps int) { // U
+	_ = installDeps // U
 }
 
-func call(f func(installDeps int)) { // O
+func call(f func(installDeps int)) { // U
 	_ = installDeps{} // R
 }
 ";
@@ -6243,7 +6421,7 @@ type Other struct{}
 func (o Other) Run() {} // D
 
 func (o Other) Again() {
-	o.Run() // O
+	o.Run() // U
 }
 
 type Wrap struct{ Kind }
@@ -6266,8 +6444,8 @@ func use(k Kind, r Runner) {
 	k.Run() // U
 	r.Run() // U
 	make().Run() // U
-	Other.Run(Other{}) // O
-	Runner.Run(r) // O
+	Other.Run(Other{}) // U
+	Runner.Run(r) // U
 }
 ";
     let b = "\
@@ -6286,10 +6464,10 @@ func use(k a.Kind) {
 	a.Wrap.Run(k) // U
 	z.Kind.Run(k) // U
 	Run() // U
-	a.Other.Run(k) // O
-	z.Run() // O
-	Run := 1 // O
-	_ = Run // O
+	a.Other.Run(k) // U
+	z.Run() // U
+	Run := 1 // U
+	_ = Run // U
 }
 ";
     check_marks(
@@ -6305,7 +6483,7 @@ func use(k a.Kind) {
 
 // verifies: AIRA-433
 #[test]
-fn a_python_use_means_something_else_only_if_the_text_leads_there() {
+fn a_python_use_is_resolved_only_if_the_text_leads_there() {
     let kinds = "\
 class Kind:
     def run(self):
@@ -6314,12 +6492,12 @@ class Kind:
     def again(self):
         self.run()  # R
         self.next.run()  # U
-        run()  # O
+        run()  # U
 
 
 class Other:
     def run(self):  # D
-        self.run()  # O
+        self.run()  # U
 
 
 class Sub(Kind):
@@ -6358,23 +6536,23 @@ def use(k):
     k[0].run()  # U
     f(run=1)  # U
     run()  # U
-    Other.run(k)  # O
-    kinds.run()  # O
-    json.run()  # O
-    yaml.run()  # O
+    Other.run(k)  # U
+    kinds.run()  # U
+    json.run()  # U
+    yaml.run()  # U
 
 
-def bound(run):  # O
-    run()  # O
+def bound(run):  # U
+    run()  # U
 
 
 def inner(x=run):  # U
-    [run for run in x]  # O
+    [run for run in x]  # U
 
     def run():  # D
         pass
 
-    run()  # O
+    run()  # U
 ";
     check_marks(
         "leads-python",
@@ -6412,14 +6590,14 @@ def use():
     near.helper()  # U
     scripts.far.helper()  # U
     own()  # U
-    json.helper()  # O
-    yaml.helper()  # O
+    json.helper()  # U
+    yaml.helper()  # U
 
 
 def again():
-    import os as helper  # O
+    import os as helper  # U
 
-    return helper  # O
+    return helper  # U
 ";
     check_marks(
         "leads-python-package",
@@ -6454,7 +6632,7 @@ def again():
 
 // verifies: AIRA-433
 #[test]
-fn a_script_or_c_use_means_something_else_only_if_the_text_leads_there() {
+fn a_script_or_c_use_is_resolved_only_if_the_text_leads_there() {
     let kinds = "\
 export class Kind {
   run() {}
@@ -6466,7 +6644,7 @@ export class Kind {
 export class Other {
   run() {} // D
   again() {
-    this.run(); // O
+    this.run(); // U
   }
 }
 class Sub extends Kind {
@@ -6494,15 +6672,15 @@ function use(k) {
   k().run(); // U
   f({ run: 1 }); // U
   run(); // U
-  Other.run(k); // O
-  kinds.run(); // O
+  Other.run(k); // U
+  kinds.run(); // U
   z.run(); // U
 }
 function bound(k) {
-  const { run } = k; // O
-  run(); // O
+  const { run } = k; // U
+  run(); // U
 }
-function label(k: [run: number]) { // O
+function label(k: [run: number]) { // U
   run(); // U
 }
 ";
@@ -6523,17 +6701,17 @@ int f(struct node *n) {
   struct node own = { .size = 1 }; // U
   n->size = own.size; // U
   size(); // U
-  int size = 1; // O
-  return size; // O
+  int size = 1; // U
+  return size; // U
 }
-int g(int size); // O
+int g(int size); // U
 ";
     check_marks("leads-c", "a.c::node.size", &[("a.c", c)]);
     let c = "\
 int helper(int a) { return a; }
 int f(void) {
   typedef int helper; // D
-  helper own = 1; // O
+  helper own = 1; // U
   return own;
 }
 int g(void) {
@@ -6554,17 +6732,17 @@ from app.near import (
     helper as own,  # R
 )
 from app.side import (
-    helper as far,  # O
+    helper as far,  # U
     thing as helper,  # U
 )
 
 
 def use(k):
-    import os as helper  # O
+    import os as helper  # U
 
     match k:
-        case {\"k\": far}:  # O
-            return far  # O
+        case {\"k\": far}:  # U
+            return far  # U
 ";
     check_marks(
         "leads-import",

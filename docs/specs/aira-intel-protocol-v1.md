@@ -227,7 +227,7 @@ Explains a symbol or file, lists every use of a name and the tests that reach it
   - `target`, `operation`, `resolved_path?`
   - `warnings: string[]`
   - `text?: string` (with `as_text`: all of the following as lines; the other fields are then empty. In a batch, a target that failed is `CODE: target: message`)
-  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small. A place is under `the name means something else`, and a match has `no wildcard arm`, only if the text establishes it; else it is under `unresolved`, or `wildcard not established`)
+  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small. A place is listed as a use only if the text leads to the definition. All others in the code are under one title, `other places with this name, not established as uses, the likelier first`, and no title says that a place is no use. A match has `no wildcard arm` only if the text establishes it, else `wildcard not established`)
   - `doc?: string` (`outline` or `explain` of a file: its own leading doc)
   - `entries?: {path: string, files?: usize, doc?: string, symbols?: string}[]` (`outline` of a directory; `files` is the number of files in a subdirectory that is not entered)
   - `matches?: string[]` (`find`: `path:line kind name | source line`, or `path:line string in name | source line`)

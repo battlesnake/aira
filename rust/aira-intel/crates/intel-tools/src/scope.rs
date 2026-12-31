@@ -2,20 +2,18 @@
 //! or imports there, followed by module path. It only says what the text establishes; a path that
 //! cannot be followed is unclear. covers: AIRA-433
 
-use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
 use intel_parse::ImportAlias;
 use intel_proto::{SymbolKind, SymbolRecord};
-use intel_store::within_deadline_ms;
 
-use crate::util::{resolve_worktree_path, run_command_with_timeout};
+use crate::util::resolve_worktree_path;
 
 /// An import can lead back to itself.
 const MAX_STEPS: usize = 12;
-const GIT_LS_FILES_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -168,8 +166,8 @@ pub enum Lead {
     /// To a module that does not define it. This is the only definition in the modules below, and
     /// nothing here has read how it is handed on.
     Near(String),
-    /// Out of the project: a module of the standard library, one that the manifest gets from
-    /// elsewhere, or a name that no file or directory of the project has.
+    /// To the standard library of Rust, or to a crate that the manifest gets from elsewhere. An
+    /// import of all names is not asked after that.
     Outside,
     /// To one of several, or on from a module that cannot be followed.
     Unclear,
@@ -214,8 +212,6 @@ pub struct Scopes<'a> {
     steps: Cell<usize>,
     reached: RefCell<HashMap<String, Lead>>,
     manifests: RefCell<HashMap<String, Option<Rc<toml::Table>>>>,
-    /// The names of all files and directories of the project.
-    stems: OnceCell<Option<HashSet<String>>>,
 }
 
 impl<'a> Scopes<'a> {
@@ -234,7 +230,6 @@ impl<'a> Scopes<'a> {
             steps: Cell::new(0),
             reached: RefCell::default(),
             manifests: RefCell::default(),
-            stems: OnceCell::new(),
         }
     }
 
@@ -372,20 +367,13 @@ impl<'a> Scopes<'a> {
                     is_it && self.is_go_import(target, split_path(&def.path).0)
                 });
                 // A package hands nothing on.
-                match Lead::of(own.map(Definition::home)) {
-                    // More words are the member of a variable of the package.
-                    Lead::Unknown if rest.len() == 1 => Lead::Outside,
-                    found => found,
-                }
+                Lead::of(own.map(Definition::home))
             }
             Lang::Rust => self.rust_path(&[&words(target), rest].concat(), space, line),
             Lang::Python => {
                 let path = with_rest(&words(target).join("/"));
                 match target.len() - target.trim_start_matches('.').len() {
-                    0 => match self.below_a_root(&path) {
-                        Lead::Unknown if !self.has_stem(&path) => Lead::Outside,
-                        found => found,
-                    },
+                    0 => self.below_a_root(&path),
                     dots => {
                         let up = "../".repeat(dots - 1);
                         self.reach(&relative(dir, &format!("{up}{path}")))
@@ -499,36 +487,6 @@ impl<'a> Scopes<'a> {
             .iter()
             .map(|root| self.reach(&joined(root, path)));
         Lead::all(leads.filter(|lead| lead.home().is_some()))
-    }
-
-    /// Whether a file or directory of the project can have the first name of `path`, wherever it
-    /// is: a program can add any directory to those where imports begin.
-    fn has_stem(&self, path: &str) -> bool {
-        let name = path.split('/').next().unwrap_or_default();
-        let stems = self.stems.get_or_init(|| self.list_stems());
-        stems.as_ref().is_none_or(|all| all.contains(name))
-    }
-
-    /// `None` if the files cannot be listed, or if the project is itself a package, whose name is
-    /// not in it. The index does not have all files, so it is not asked.
-    fn list_stems(&self) -> Option<HashSet<String>> {
-        let argv = "git ls-files -z --cached --others --exclude-standard";
-        let argv: Vec<String> = argv.split(' ').map(String::from).collect();
-        let limit = within_deadline_ms(GIT_LS_FILES_TIMEOUT_MS);
-        let out = run_command_with_timeout(&argv, self.worktree, None, limit).ok()?;
-        if out.timed_out || out.status_code != Some(0) {
-            return None;
-        }
-        let files = String::from_utf8_lossy(&out.stdout);
-        let files = files.split('\0');
-        let is_package = files.clone().any(|path| path == "__init__.py");
-        let stem = |part: &str| part.split('.').next().map(String::from);
-        (!is_package).then(|| {
-            files
-                .flat_map(|path| path.split('/'))
-                .filter_map(stem)
-                .collect()
-        })
     }
 
     /// Whether `path` ends in the name of a definition, with its type.

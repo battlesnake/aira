@@ -1,6 +1,7 @@
 //! Every use of a symbol, resolved when it is asked for: git finds the files with the name, the
-//! parser says what each place is, and the scopes of the language say whether it means this
-//! symbol. What they do not establish is kept as such. covers: AIRA-433
+//! parser says what each place is, and the scopes of the language say whether the text leads to
+//! this symbol. Of all other places nothing is said: that one is no use would take the types of
+//! the whole program, as a call of a trait or a base class can reach it too. covers: AIRA-433
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use intel_parse::{MatchSite, NameUse, ParserRegistry, UseKind};
+use intel_parse::{ImportAlias, MatchSite, NameUse, ParserRegistry, UseKind};
 use intel_proto::{is_denied_secret_path, SymbolKind, SymbolRecord};
 use intel_store::{check_deadline, within_deadline_ms, StoreError};
 
@@ -327,18 +328,21 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// How sure it is that a use means the symbol. It is not a part of a use, for a reader could
-/// forget to ask: what is not resolved goes into another list.
+/// What is known of a place with the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sure {
     /// The text leads to the definition: by an import, by a path, or by `self`.
     Resolved,
-    /// Only the name is the same: a member of a value of unknown type, or one of several.
-    Unresolved,
+    /// It leads nowhere: a member of a value of unknown type, or one of several.
+    Open,
+    /// No more is known, but in a list it stands after those that are open.
+    Late,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Use {
+    /// [`Sure::Late`], so that these are sorted last.
+    pub is_late: bool,
     pub is_test: bool,
     pub kind: UseKind,
     pub path: String,
@@ -350,44 +354,18 @@ pub struct Use {
     pub site: Option<MatchSite>,
 }
 
-/// What is known to mean the symbol, and what only has its name.
-#[derive(Debug)]
-pub struct Split<T> {
-    pub resolved: Vec<T>,
-    pub unresolved: Vec<T>,
-}
-
-impl<T: Ord> Split<T> {
-    fn new() -> Self {
-        Self {
-            resolved: Vec::new(),
-            unresolved: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, sure: Sure, own: T) {
-        match sure {
-            Sure::Resolved => self.resolved.push(own),
-            Sure::Unresolved => self.unresolved.push(own),
-        }
-    }
-
-    fn sort(&mut self) {
-        self.resolved.sort();
-        self.unresolved.sort();
-    }
-}
-
 pub struct Uses {
-    pub all: Split<Use>,
+    /// What is known to use the symbol.
+    pub resolved: Vec<Use>,
+    /// All other places in the code with its name, those first that are likely to use it.
+    pub others: Vec<Use>,
     /// Other definitions of the name.
     pub definitions: BTreeSet<(String, u32)>,
-    /// Places where the name means something else.
-    pub others: BTreeSet<(String, u32)>,
     /// Places in comments, strings and files that are not code.
     pub mentions: BTreeSet<(String, u32)>,
     pub unread: Vec<String>,
-    pub tests: Split<Test>,
+    /// Only those that are known to use it.
+    pub tests: Vec<Test>,
 }
 
 /// A call from a test, or from a function that a test calls.
@@ -407,8 +385,6 @@ struct Judge<'a> {
     scopes: Scopes<'a>,
     /// The [`Definition::home`] of the target.
     home: String,
-    /// The homes of the types with the name of the owner that do not define the member.
-    inheriting: HashSet<String>,
     /// All definitions of the name, also the target.
     same_name: Vec<SymbolRecord>,
 }
@@ -417,12 +393,6 @@ fn owner_of(sym: &SymbolRecord) -> Option<&str> {
     let parent = sym.parent_symbol.as_deref()?;
     let parent = parent.split('<').next().unwrap_or(parent);
     Some(trailing_name(parent)).filter(|name| !name.is_empty())
-}
-
-/// Whether two files see each other's definitions without an import.
-fn is_beside(a: &str, b: &str) -> bool {
-    let dir = |path: &'_ str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
-    a == b || (lang(a) == Lang::Go && lang(b) == Lang::Go && dir(a) == dir(b))
 }
 
 impl<'a> Judge<'a> {
@@ -458,7 +428,6 @@ impl<'a> Judge<'a> {
         };
         let mut defs = Vec::new();
         let mut kinds = Vec::new();
-        let mut inheriting = HashSet::new();
         for sym in &parent {
             let is_type = owner.is_none_or(|owner| {
                 let is_member = matches!(sym.kind, SymbolKind::Other | SymbolKind::Module);
@@ -471,16 +440,11 @@ impl<'a> Judge<'a> {
             let mut own = vec![sym.name.clone()];
             own.extend(owner.map(|_| target.name.clone()));
             let def = Definition::new(sym, own, &symbols_in(&sym.file)?);
-            let defines = |member: &SymbolRecord| {
-                owner_of(member) == owner && is_beside(&member.file, &sym.file)
-            };
-            if !same_name.iter().any(defines) {
-                inheriting.insert(def.home());
-            }
             kinds.push((def.home(), sym.kind));
             defs.push(def);
         }
-        // The other definitions of the name, for a use of one of them is no use of the target.
+        // The other definitions of the name: a path that can lead to one of them does not lead to
+        // the target.
         for sym in &same_name {
             let own = owner_of(sym);
             if own == owner || lang(&sym.file) != lang(&target.file) {
@@ -516,18 +480,15 @@ impl<'a> Judge<'a> {
             owner_kind,
             scopes,
             home,
-            inheriting,
             same_name,
         })
     }
 
-    /// `None` if the place means something else. That is stated only if the text leads to another
-    /// definition or out of the project; all that is not established is unresolved.
-    fn judge(&self, name_use: &NameUse, file: &File) -> Option<Sure> {
+    fn judge(&self, name_use: &NameUse, file: &File) -> Sure {
         let (space, line) = (&file.space, name_use.line);
         let language = lang(&space.path);
         if language != lang(&self.target.file) {
-            return None;
+            return Sure::Late;
         }
         let mut path = words(&name_use.path);
         // `Tool::Docs::page`: the field is one of the enum.
@@ -554,25 +515,43 @@ impl<'a> Judge<'a> {
             _ => self.scopes.find(&path, space, line),
         };
         match lead {
-            Lead::To(home) | Lead::Near(home) if home == self.home => Some(Sure::Resolved),
-            Lead::Outside => None,
-            // A type of the same name can inherit this member.
-            Lead::To(home) if !self.inheriting.contains(&home) => None,
-            _ => Some(Sure::Unresolved),
+            Lead::To(home) | Lead::Near(home) if home == self.home => Sure::Resolved,
+            Lead::To(_) | Lead::Outside => Sure::Late,
+            Lead::Unknown if !name_use.is_unclear && self.is_far(import, &path, space) => {
+                Sure::Late
+            }
+            _ => Sure::Open,
         }
     }
 
+    /// Whether `import`, or else the one that `path` begins with, has no word in common with the
+    /// path of the target, as that of `json` in `json.load`. It only orders a list.
+    fn is_far(&self, import: Option<&ImportAlias>, path: &[&str], space: &Space) -> bool {
+        let mut all = space.imports.iter();
+        let named = || all.find(|import| path.first() == Some(&import.alias.as_str()));
+        let Some(import) = import.or_else(named) else {
+            return false;
+        };
+        let mut near = self.target.file.split(['/', '.']);
+        let words = import.target.split(['/', '.', ':']);
+        !near.any(|own| !own.is_empty() && words.clone().any(|word| word == own))
+    }
+
     /// What each place of the name has to do with the target.
-    fn all(&self, scan: &Scan) -> Vec<Vec<Option<Sure>>> {
+    fn all(&self, scan: &Scan) -> Vec<Vec<Sure>> {
         let own_file = |file: &&File| file.space.path == self.target.file;
         let own_file = scan.files.iter().find(own_file);
         let is_fixture = own_file.is_some_and(|file| file.is_fixture(self.target));
         let judge = |file: &File, name_use: &NameUse| match name_use.kind {
             // pytest gives a fixture to the parameter with its name.
-            UseKind::Local if is_fixture && is_test_path(&file.space.path) => self
-                .is_fixture_of(&file.space.path)
-                .then_some(Sure::Resolved),
-            UseKind::Local | UseKind::Definition => None,
+            UseKind::Local
+                if is_fixture
+                    && is_test_path(&file.space.path)
+                    && self.is_fixture_of(&file.space.path) =>
+            {
+                Sure::Resolved
+            }
+            UseKind::Local | UseKind::Definition => Sure::Late,
             _ => self.judge(name_use, file),
         };
         let of_file = |file: &File| file.uses.iter().map(|own| judge(file, own)).collect();
@@ -598,12 +577,12 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     let judge = Judge::new(names, target, &scan)?;
     let judged = judge.all(&scan);
     let mut uses = Uses {
-        all: Split::new(),
+        resolved: Vec::new(),
+        others: Vec::new(),
         definitions: BTreeSet::new(),
-        others: BTreeSet::new(),
         mentions: scan.elsewhere,
         unread: scan.unread,
-        tests: Split::new(),
+        tests: Vec::new(),
     };
     let mut helpers: BTreeMap<String, SymbolRecord> = BTreeMap::new();
     let is_variant = judge.owner_kind == Some(SymbolKind::Enum) && !is_function(target);
@@ -626,40 +605,37 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     .insert((file.space.path.clone(), name_use.line));
                 continue;
             }
-            let Some(sure) = sure else {
-                uses.others.insert((file.space.path.clone(), name_use.line));
-                continue;
-            };
+            let is_known = sure == Sure::Resolved;
             let around = file.around(name_use.line);
             let is_test = is_test_path(&file.space.path) || around.is_some_and(is_test_symbol);
             // A variant is chosen where it stands as a value.
             let kind = match name_use.kind {
-                UseKind::Value | UseKind::Local if is_variant => UseKind::Construct,
-                UseKind::Local => UseKind::Call,
+                UseKind::Value | UseKind::Local if is_known && is_variant => UseKind::Construct,
+                UseKind::Local if is_known => UseKind::Call,
                 kind => kind,
             };
-            if is_test && !matches!(kind, UseKind::Import | UseKind::Definition) {
+            if is_known && is_test && kind != UseKind::Import {
                 let helper = around.filter(|sym| !file.is_test(sym));
-                let helper = helper.filter(|sym| sym.kind != SymbolKind::Class);
-                match helper.filter(|_| sure == Sure::Resolved) {
+                match helper.filter(|sym| sym.kind != SymbolKind::Class) {
                     Some(helper) => {
                         if is_function(helper) && helper.id != target.id {
                             helpers.insert(helper.id.clone(), helper.clone());
                         }
                     }
-                    // What calls a helper that is not known to use it says nothing.
-                    None => {
-                        let test = Test {
-                            path: file.space.path.clone(),
-                            line: name_use.line,
-                            name: around.map(|sym| name_in_file(sym).to_string()),
-                            via: None,
-                        };
-                        uses.tests.push(sure, test);
-                    }
+                    None => uses.tests.push(Test {
+                        path: file.space.path.clone(),
+                        line: name_use.line,
+                        name: around.map(|sym| name_in_file(sym).to_string()),
+                        via: None,
+                    }),
                 }
             }
-            let own = Use {
+            let list = match is_known {
+                true => &mut uses.resolved,
+                false => &mut uses.others,
+            };
+            list.push(Use {
+                is_late: sure == Sure::Late,
                 is_test,
                 kind,
                 path: file.space.path.clone(),
@@ -670,16 +646,18 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     .clone()
                     .filter(|_| kind == UseKind::Implements),
                 site: name_use.site,
-            };
-            uses.all.push(sure, own);
+            });
         }
     }
-    uses.all.sort();
-    uses.all.resolved.dedup();
-    uses.all.unresolved.dedup();
+    uses.resolved.sort();
+    uses.resolved.dedup();
+    // Each line once, where it comes first.
+    uses.others.sort();
+    let mut seen = HashSet::new();
+    uses.others
+        .retain(|own| seen.insert((own.path.clone(), own.line)));
     let direct: HashSet<(String, Option<String>)> = uses
         .tests
-        .resolved
         .iter()
         .map(|test| (test.path.clone(), test.name.clone()))
         .collect();
@@ -713,12 +691,12 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
                     name_use.kind,
                     UseKind::Definition | UseKind::Import | UseKind::Text
                 );
-                let Some(test) = around.filter(|_| is_call && sure == Some(Sure::Resolved)) else {
+                let Some(test) = around.filter(|_| is_call && sure == Sure::Resolved) else {
                     continue;
                 };
                 let name = Some(name_in_file(test).to_string());
                 if !direct.contains(&(file.space.path.clone(), name.clone())) {
-                    uses.tests.resolved.push(Test {
+                    uses.tests.push(Test {
                         path: file.space.path.clone(),
                         line: name_use.line,
                         name,
@@ -732,8 +710,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     // One line for each test.
     let is_same =
         |b: &mut Test, a: &mut Test| a.name.is_some() && (&a.path, &a.name) == (&b.path, &b.name);
-    uses.tests.resolved.dedup_by(is_same);
-    uses.tests.unresolved.dedup_by(is_same);
+    uses.tests.dedup_by(is_same);
     Ok(uses)
 }
 

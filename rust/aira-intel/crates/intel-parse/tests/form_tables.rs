@@ -1561,7 +1561,7 @@ const NAMES: [&str; 15] = [
     "type_identifier",
 ];
 
-/// Review rounds 2 and 3: a place was said to mean something else because the parser took a type
+/// Review rounds 2 and 3: a place was taken for another name because the parser took a type
 /// for a variable, or a variable to be known where it is not.
 // verifies: AIRA-433
 #[test]
