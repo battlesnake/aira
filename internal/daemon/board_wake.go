@@ -33,6 +33,12 @@ func (s *Server) boardHookCheck(ctx context.Context, args map[string]any) (core.
 	if !runner.IsSessionName(in.Harness, in.SessionID, strings.TrimSpace(in.Agent)) {
 		in.Harness, in.SessionID = "", ""
 	}
+	if in.Ended {
+		if in.SessionID != "" {
+			dismissBoardWaiter(s.setBoardWaiter(strings.TrimSpace(in.Agent), nil))
+		}
+		return core.Response{OK: true, Code: "OK", Data: domain.HookCheckResult{}}, none
+	}
 	notice, err := bs.TakeNotice(ctx, in)
 	if err != nil {
 		return boardStoreErrorResponse(err), none
@@ -96,6 +102,13 @@ func (s *Server) leaveBoardWaiter(agent string, w *boardWaiter) bool {
 	return true
 }
 
+// dismissBoardWaiter ends w, nil for none, without a word.
+func dismissBoardWaiter(w *boardWaiter) {
+	if w != nil {
+		w.answer <- waiterAnswer{}
+	}
+}
+
 // boardWait serves an unscoped `aira msg wait`: it blocks until the wake decision
 // makes an attempt for the agent, and answers with the notice. It delivers no
 // message. The newest waiter of a name wins. The returned function must be told
@@ -139,9 +152,7 @@ func (s *Server) boardWait(ctx context.Context, args map[string]any) (core.Respo
 
 	w := &boardWaiter{answer: make(chan waiterAnswer, 1)}
 	s.boardWakes.Add(1)
-	if older := s.setBoardWaiter(agent, w); older != nil {
-		older.answer <- waiterAnswer{}
-	}
+	dismissBoardWaiter(s.setBoardWaiter(agent, w))
 	go func() {
 		defer s.boardWakes.Done()
 		s.wakeBoardAgent(context.WithoutCancel(ctx), bs, agent)

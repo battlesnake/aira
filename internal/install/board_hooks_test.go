@@ -229,7 +229,7 @@ func TestBoardHooksExplicitAllIdempotentAndOff(t *testing.T) {
 	if err := json.Unmarshal(claudeBytes, &claudeDoc); err != nil {
 		t.Fatal(err)
 	}
-	if len(claudeDoc.Hooks.Stop) != 1 || len(claudeDoc.Hooks.Stop[0].Hooks) != 1 {
+	if len(claudeDoc.Hooks.Stop) != 2 || len(claudeDoc.Hooks.Stop[0].Hooks) != 1 {
 		t.Fatalf("unexpected claude Stop hooks: %s", claudeBytes)
 	}
 	h := claudeDoc.Hooks.Stop[0].Hooks[0]

@@ -52,6 +52,8 @@ type HookCheckInput struct {
 	// Watcher is set for a session that can be woken only by a watcher that its
 	// agent starts, and that may be asked to start one now.
 	Watcher WatcherAsk `json:"watcher,omitempty"`
+	// Ended says that the session is over: its waiter ends, nothing is checked.
+	Ended bool `json:"ended,omitempty"`
 }
 
 // WatcherAsk is the moment at which an agent can be asked for a watcher.

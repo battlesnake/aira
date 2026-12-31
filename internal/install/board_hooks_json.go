@@ -6,14 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // Non-destructive JSON hook merge/remove/status for harnesses that share the
-// `hooks.Stop[]` matcher-group array format:
+// `hooks.<event>[]` matcher-group array format:
 //   - Claude Code: ~/.claude/settings.json
 //   - Codex CLI:   $CODEX_HOME/hooks.json (default ~/.codex/hooks.json)
 
@@ -34,7 +36,7 @@ func preflightJSONHookInstall(d installDeps, root, path, harness, prevCmd string
 	if !exists {
 		return nil
 	}
-	if _, _, err := extractHooksStop(rootObj); err != nil {
+	if _, err := readHookEvents(rootObj, harness); err != nil {
 		return unavailable(fmt.Errorf("board hooks (%s): invalid hooks structure in %s: %w", harness, path, err))
 	}
 	_ = prevCmd
@@ -57,7 +59,7 @@ func installJSONBoardHook(d installDeps, root, path, harness, executable, prevCm
 		return boardHookHarnessRecord{}, unavailable(fmt.Errorf("board hooks (%s): parse %s: %w", harness, path, err))
 	}
 	desiredCmd := boardHookCommand(executable, harness)
-	updated, err := mergeJSONStopHook(rootObj, harness, desiredCmd, prevCmd)
+	updated, err := mergeJSONBoardHooks(rootObj, harness, desiredCmd, prevCmd)
 	if err != nil {
 		return boardHookHarnessRecord{}, unavailable(fmt.Errorf("board hooks (%s): merge %s: %w", harness, path, err))
 	}
@@ -98,7 +100,7 @@ func removeJSONBoardHook(d installDeps, root, path, harness, recordedCmd string,
 		d.logf("board hooks (%s): %s is not valid JSON (%v); left alone", harness, path, err)
 		return nil
 	}
-	updated, removed, err := pruneJSONStopHook(rootObj, harness, recordedCmd, allowFallback)
+	updated, removed, err := pruneJSONBoardHooks(rootObj, harness, recordedCmd, allowFallback)
 	if err != nil {
 		d.logf("board hooks (%s): %s has unexpected hooks structure (%v); left alone", harness, path, err)
 		return nil
@@ -107,7 +109,7 @@ func removeJSONBoardHook(d installDeps, root, path, harness, recordedCmd string,
 		return nil
 	}
 	if dryRun {
-		d.logf("planned: board hooks (%s): remove AIRA Stop hook from %s", harness, path)
+		d.logf("planned: board hooks (%s): remove AIRA hooks from %s", harness, path)
 		return nil
 	}
 	encoded, err := marshalJSONNoEscape(updated)
@@ -145,28 +147,33 @@ func statusJSONBoardHook(d installDeps, root, path, harness string, rec boardHoo
 		}
 		return boardHookStatus{state: "absent"}
 	}
-	_, stopArr, err := extractHooksStop(rootObj)
+	events, err := readHookEvents(rootObj, harness)
+	var counts []int
+	if err == nil {
+		counts, err = countJSONBoardHooks(events, harness, rec.Command)
+	}
 	if err != nil {
 		if tracked && rec.Installed {
-			return boardHookStatus{state: "modified", detail: fmt.Sprintf("%s has invalid hooks.Stop (%v)", path, err), binary: rec.Binary}
+			return boardHookStatus{state: "modified", detail: fmt.Sprintf("%s has invalid hooks (%v)", path, err), binary: rec.Binary}
 		}
 		return boardHookStatus{state: "absent"}
 	}
-
-	exactCount, managedCount := inspectJSONStopHooks(stopArr, harness, rec.Command)
-	if tracked && rec.Installed {
-		if exactCount == 1 && managedCount == 1 {
-			return boardHookStatus{state: "ok", binary: rec.Binary}
+	if !tracked || !rec.Installed {
+		if slices.Max(counts) > 0 {
+			return boardHookStatus{state: "modified", detail: fmt.Sprintf("managed hook present in %s without manifest record", path)}
 		}
-		if managedCount == 0 {
-			return boardHookStatus{state: "modified", detail: fmt.Sprintf("managed Stop hook missing from %s", path), binary: rec.Binary}
+		return boardHookStatus{state: "absent"}
+	}
+	for i, h := range jsonBoardHooks(harness) {
+		detail := "is altered or missing"
+		if counts[i] == 1 {
+			continue
+		} else if counts[i] > 1 {
+			detail = "is there more than once"
 		}
-		return boardHookStatus{state: "modified", detail: fmt.Sprintf("managed Stop hook altered or duplicated in %s", path), binary: rec.Binary}
+		return boardHookStatus{state: "modified", detail: fmt.Sprintf("the %s hook `hook-check --harness %s%s` %s in %s", h.event, harness, h.option, detail, path), binary: rec.Binary}
 	}
-	if managedCount > 0 {
-		return boardHookStatus{state: "modified", detail: fmt.Sprintf("managed Stop hook present in %s without manifest record", path)}
-	}
-	return boardHookStatus{state: "absent"}
+	return boardHookStatus{state: "ok", binary: rec.Binary}
 }
 
 func readJSONObject(d installDeps, path string) (map[string]json.RawMessage, bool, error) {
@@ -190,46 +197,92 @@ func readJSONObject(d installDeps, path string) (map[string]json.RawMessage, boo
 	return obj, true, nil
 }
 
-func extractHooksStop(rootObj map[string]json.RawMessage) (map[string]json.RawMessage, []json.RawMessage, error) {
-	hooksMap := map[string]json.RawMessage{}
-	if rawHooks, ok := rootObj["hooks"]; ok && !isJSONNull(rawHooks) {
-		if err := json.Unmarshal(rawHooks, &hooksMap); err != nil {
-			return nil, nil, fmt.Errorf("hooks field is not a JSON object: %w", err)
-		}
-		if hooksMap == nil {
-			hooksMap = map[string]json.RawMessage{}
+// jsonBoardHook is one entry that aira keeps in a harness's `hooks` object.
+type jsonBoardHook struct {
+	event   string
+	option  string // follows the harness's hook command
+	timeout int    // seconds
+	// asyncRewake: Claude Code runs it beside the session, and its exit code 2
+	// starts a turn.
+	asyncRewake bool
+}
+
+// claudeWaiterTimeoutSeconds is how long a session can be idle and still be
+// woken: 7 days. Each turn end starts a new waiter.
+const claudeWaiterTimeoutSeconds = 7 * 24 * 3600
+
+// jsonBoardHooks lists the entries of a harness.
+//
+// covers: AIRA-435
+func jsonBoardHooks(harness string) []jsonBoardHook {
+	check := jsonBoardHook{event: "Stop", timeout: boardHookTimeoutSeconds}
+	if harness != HarnessClaude {
+		return []jsonBoardHook{check}
+	}
+	return []jsonBoardHook{
+		check,
+		{event: "Stop", option: " --wait", timeout: claudeWaiterTimeoutSeconds, asyncRewake: true},
+		{event: "SessionStart", option: " --wait", timeout: claudeWaiterTimeoutSeconds, asyncRewake: true},
+		{event: "SessionEnd", option: " --end", timeout: boardHookTimeoutSeconds},
+	}
+}
+
+// handler encodes the entry for a harness's hook command.
+func (h jsonBoardHook) handler(command string) (json.RawMessage, error) {
+	fields := map[string]any{"type": "command", "command": command + h.option, "timeout": h.timeout}
+	if h.asyncRewake {
+		fields["asyncRewake"] = true
+	}
+	return marshalCompactJSONNoEscape(fields)
+}
+
+// matches reports whether raw is this entry as aira writes it, for the recorded
+// command or, when none is recorded and allowFallback is set, for any aira.
+func (h jsonBoardHook) matches(raw json.RawMessage, harness, recordedCmd string, allowFallback bool) bool {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	full, _ := fields["command"].(string)
+	command, ok := strings.CutSuffix(strings.TrimSpace(full), h.option)
+	if !ok || (recordedCmd == "" && !allowFallback) || !isManagedBoardHookCommand(command, harness, recordedCmd) {
+		return false
+	}
+	fields["command"] = command + h.option
+	got, err := marshalCompactJSONNoEscape(fields)
+	want, wantErr := h.handler(command)
+	return err == nil && wantErr == nil && bytes.Equal(got, want)
+}
+
+// readHookEvents returns the `hooks` object, empty when there is none, after
+// checking that each event aira writes to is an array.
+func readHookEvents(rootObj map[string]json.RawMessage, harness string) (map[string]json.RawMessage, error) {
+	events := map[string]json.RawMessage{}
+	if raw, ok := rootObj["hooks"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &events); err != nil {
+			return nil, fmt.Errorf("hooks field is not a JSON object: %w", err)
 		}
 	}
-	var stopArr []json.RawMessage
-	if rawStop, ok := hooksMap["Stop"]; ok && !isJSONNull(rawStop) {
-		if err := json.Unmarshal(rawStop, &stopArr); err != nil {
-			return nil, nil, fmt.Errorf("hooks.Stop field is not a JSON array: %w", err)
+	for _, h := range jsonBoardHooks(harness) {
+		if _, err := hookGroups(events, h.event); err != nil {
+			return nil, err
 		}
 	}
-	return hooksMap, stopArr, nil
+	return events, nil
+}
+
+func hookGroups(events map[string]json.RawMessage, event string) ([]json.RawMessage, error) {
+	var groups []json.RawMessage
+	if raw, ok := events[event]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &groups); err != nil {
+			return nil, fmt.Errorf("hooks.%s field is not a JSON array: %w", event, err)
+		}
+	}
+	return groups, nil
 }
 
 func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
-}
-
-func canonicalStopHandler(cmd string) map[string]any {
-	return map[string]any{
-		"type":    "command",
-		"command": cmd,
-		"timeout": boardHookTimeoutSeconds,
-	}
-}
-
-func canonicalStopGroupRaw(cmd string) (json.RawMessage, error) {
-	group := map[string]any{
-		"hooks": []any{canonicalStopHandler(cmd)},
-	}
-	raw, err := marshalCompactJSONNoEscape(group)
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(raw), nil
 }
 
 func marshalCompactJSONNoEscape(v any) ([]byte, error) {
@@ -242,233 +295,167 @@ func marshalCompactJSONNoEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// mergeJSONStopHook inserts or updates the AIRA-managed Stop hook in-place
-// while preserving all unrelated top-level keys, other hook events, and user
-// Stop hooks untouched.
-func mergeJSONStopHook(rootObj map[string]json.RawMessage, harness, desiredCmd, prevCmd string) (map[string]json.RawMessage, error) {
-	hooksMap, stopArr, err := extractHooksStop(rootObj)
-	if err != nil {
-		return nil, err
-	}
-	desiredHandlerRaw, err := marshalCompactJSONNoEscape(canonicalStopHandler(desiredCmd))
-	if err != nil {
-		return nil, err
-	}
-
-	outStop := make([]json.RawMessage, 0, len(stopArr)+1)
-	replaced := false
-
-	for _, entryRaw := range stopArr {
+// mapHandlers returns groups with each handler replaced by what edit returns, nil
+// to drop it. A group that edit emptied goes with it; one that edit left alone,
+// or that is not in the known form, is returned byte for byte.
+func mapHandlers(groups []json.RawMessage, edit func(json.RawMessage) json.RawMessage) ([]json.RawMessage, error) {
+	out := make([]json.RawMessage, 0, len(groups)+1)
+	for _, raw := range groups {
 		var group map[string]json.RawMessage
-		if err := json.Unmarshal(entryRaw, &group); err != nil || group == nil {
-			outStop = append(outStop, entryRaw)
-			continue
-		}
-		rawHandlers, hasHandlers := group["hooks"]
-		if !hasHandlers || isJSONNull(rawHandlers) {
-			outStop = append(outStop, entryRaw)
-			continue
-		}
 		var handlers []json.RawMessage
-		if err := json.Unmarshal(rawHandlers, &handlers); err != nil {
-			outStop = append(outStop, entryRaw)
+		if json.Unmarshal(raw, &group) != nil || json.Unmarshal(group["hooks"], &handlers) != nil {
+			out = append(out, raw)
 			continue
 		}
-
-		newHandlers := make([]json.RawMessage, 0, len(handlers))
-		groupTouched := false
-		for _, hRaw := range handlers {
-			if !replaced && prevCmd != "" && handlerMatchesManaged(hRaw, harness, prevCmd, false) {
-				groupTouched = true
-				newHandlers = append(newHandlers, json.RawMessage(desiredHandlerRaw))
-				replaced = true
-				continue
+		kept, edited := make([]json.RawMessage, 0, len(handlers)), false
+		for _, handler := range handlers {
+			replacement := edit(handler)
+			edited = edited || !bytes.Equal(replacement, handler)
+			if replacement != nil {
+				kept = append(kept, replacement)
 			}
-			newHandlers = append(newHandlers, hRaw)
 		}
-		if !groupTouched {
-			outStop = append(outStop, entryRaw)
+		if edited && len(kept) == 0 {
 			continue
 		}
-		if len(newHandlers) == 0 {
-			// Drop duplicate empty AIRA group.
-			continue
+		if edited {
+			var err error
+			if group["hooks"], err = marshalCompactJSONNoEscape(kept); err != nil {
+				return nil, err
+			}
+			if raw, err = marshalCompactJSONNoEscape(group); err != nil {
+				return nil, err
+			}
 		}
-		encodedHandlers, err := marshalCompactJSONNoEscape(newHandlers)
-		if err != nil {
-			return nil, err
-		}
-		group["hooks"] = json.RawMessage(encodedHandlers)
-		encodedGroup, err := marshalCompactJSONNoEscape(group)
-		if err != nil {
-			return nil, err
-		}
-		outStop = append(outStop, json.RawMessage(encodedGroup))
+		out = append(out, raw)
 	}
-
-	if !replaced {
-		groupRaw, err := canonicalStopGroupRaw(desiredCmd)
-		if err != nil {
-			return nil, err
-		}
-		outStop = append(outStop, groupRaw)
-	}
-
-	encodedStop, err := marshalCompactJSONNoEscape(outStop)
-	if err != nil {
-		return nil, err
-	}
-	hooksMap["Stop"] = json.RawMessage(encodedStop)
-	encodedHooks, err := marshalCompactJSONNoEscape(hooksMap)
-	if err != nil {
-		return nil, err
-	}
-	outRoot := make(map[string]json.RawMessage, len(rootObj)+1)
-	for k, v := range rootObj {
-		outRoot[k] = v
-	}
-	outRoot["hooks"] = json.RawMessage(encodedHooks)
-	return outRoot, nil
+	return out, nil
 }
 
-// pruneJSONStopHook surgically removes AIRA-managed Stop hook handler(s) for
-// harness, preserving all other handlers, hook events, and top-level keys.
-func pruneJSONStopHook(rootObj map[string]json.RawMessage, harness, recordedCmd string, allowFallback bool) (map[string]json.RawMessage, bool, error) {
-	hooksMap, stopArr, err := extractHooksStop(rootObj)
+// withHookEvents returns a copy of rootObj with events as its `hooks`; an event
+// without groups, and an object without events, is left out.
+func withHookEvents(rootObj, events map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	out := maps.Clone(rootObj)
+	if len(events) == 0 {
+		delete(out, "hooks")
+		return out, nil
+	}
+	encoded, err := marshalCompactJSONNoEscape(events)
+	out["hooks"] = encoded
+	return out, err
+}
+
+func setHookGroups(events map[string]json.RawMessage, event string, groups []json.RawMessage) error {
+	if len(groups) == 0 {
+		delete(events, event)
+		return nil
+	}
+	encoded, err := marshalCompactJSONNoEscape(groups)
+	events[event] = encoded
+	return err
+}
+
+// mergeJSONBoardHooks inserts or updates the AIRA-managed hooks in place and
+// leaves everything else as it is.
+func mergeJSONBoardHooks(rootObj map[string]json.RawMessage, harness, desiredCmd, prevCmd string) (map[string]json.RawMessage, error) {
+	events, err := readHookEvents(rootObj, harness)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range jsonBoardHooks(harness) {
+		desired, err := h.handler(desiredCmd)
+		if err != nil {
+			return nil, err
+		}
+		groups, err := hookGroups(events, h.event)
+		if err != nil {
+			return nil, err
+		}
+		replaced := false
+		groups, err = mapHandlers(groups, func(raw json.RawMessage) json.RawMessage {
+			if !replaced && h.matches(raw, harness, prevCmd, false) {
+				replaced = true
+				return desired
+			}
+			return raw
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !replaced {
+			group, err := marshalCompactJSONNoEscape(map[string]any{"hooks": []json.RawMessage{desired}})
+			if err != nil {
+				return nil, err
+			}
+			groups = append(groups, group)
+		}
+		if err := setHookGroups(events, h.event, groups); err != nil {
+			return nil, err
+		}
+	}
+	return withHookEvents(rootObj, events)
+}
+
+// pruneJSONBoardHooks removes the AIRA-managed hooks of a harness and leaves
+// everything else as it is.
+func pruneJSONBoardHooks(rootObj map[string]json.RawMessage, harness, recordedCmd string, allowFallback bool) (map[string]json.RawMessage, bool, error) {
+	events, err := readHookEvents(rootObj, harness)
 	if err != nil {
 		return nil, false, err
 	}
-	if len(stopArr) == 0 {
-		return rootObj, false, nil
-	}
-
-	outStop := make([]json.RawMessage, 0, len(stopArr))
 	removedAny := false
-	for _, entryRaw := range stopArr {
-		var group map[string]json.RawMessage
-		if err := json.Unmarshal(entryRaw, &group); err != nil || group == nil {
-			outStop = append(outStop, entryRaw)
-			continue
+	for _, h := range jsonBoardHooks(harness) {
+		groups, err := hookGroups(events, h.event)
+		if err != nil {
+			return nil, false, err
 		}
-		rawHandlers, hasHandlers := group["hooks"]
-		if !hasHandlers || isJSONNull(rawHandlers) {
-			outStop = append(outStop, entryRaw)
-			continue
-		}
-		var handlers []json.RawMessage
-		if err := json.Unmarshal(rawHandlers, &handlers); err != nil {
-			outStop = append(outStop, entryRaw)
-			continue
-		}
-		newHandlers := make([]json.RawMessage, 0, len(handlers))
-		groupRemoved := false
-		for _, hRaw := range handlers {
-			if !removedAny && handlerMatchesManaged(hRaw, harness, recordedCmd, allowFallback) {
-				groupRemoved = true
-				removedAny = true
-				continue
+		removed := false
+		groups, err = mapHandlers(groups, func(raw json.RawMessage) json.RawMessage {
+			if !removed && h.matches(raw, harness, recordedCmd, allowFallback) {
+				removed = true
+				return nil
 			}
-			newHandlers = append(newHandlers, hRaw)
-		}
-		if !groupRemoved {
-			outStop = append(outStop, entryRaw)
-			continue
-		}
-		if len(newHandlers) == 0 {
-			// Entire group contained only AIRA-managed handler(s); drop it.
-			continue
-		}
-		encodedHandlers, err := marshalCompactJSONNoEscape(newHandlers)
+			return raw
+		})
 		if err != nil {
 			return nil, false, err
 		}
-		group["hooks"] = json.RawMessage(encodedHandlers)
-		encodedGroup, err := marshalCompactJSONNoEscape(group)
-		if err != nil {
+		if !removed {
+			continue
+		}
+		removedAny = true
+		if err := setHookGroups(events, h.event, groups); err != nil {
 			return nil, false, err
 		}
-		outStop = append(outStop, json.RawMessage(encodedGroup))
 	}
 	if !removedAny {
 		return rootObj, false, nil
 	}
-
-	outRoot := make(map[string]json.RawMessage, len(rootObj))
-	for k, v := range rootObj {
-		outRoot[k] = v
-	}
-	if len(outStop) == 0 {
-		delete(hooksMap, "Stop")
-	} else {
-		encodedStop, err := marshalCompactJSONNoEscape(outStop)
-		if err != nil {
-			return nil, false, err
-		}
-		hooksMap["Stop"] = json.RawMessage(encodedStop)
-	}
-	if len(hooksMap) == 0 {
-		delete(outRoot, "hooks")
-	} else {
-		encodedHooks, err := marshalCompactJSONNoEscape(hooksMap)
-		if err != nil {
-			return nil, false, err
-		}
-		outRoot["hooks"] = json.RawMessage(encodedHooks)
-	}
-	return outRoot, true, nil
+	out, err := withHookEvents(rootObj, events)
+	return out, true, err
 }
 
-func handlerMatchesManaged(raw json.RawMessage, harness, recordedCmd string, allowFallback bool) bool {
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &rawMap); err != nil || len(rawMap) != 3 {
-		return false
-	}
-	var h struct {
-		Type    string `json:"type"`
-		Command string `json:"command"`
-		Timeout int    `json:"timeout"`
-	}
-	if err := json.Unmarshal(raw, &h); err != nil {
-		return false
-	}
-	if h.Type != "command" || h.Timeout != boardHookTimeoutSeconds {
-		return false
-	}
-	if recordedCmd != "" {
-		return strings.TrimSpace(h.Command) == strings.TrimSpace(recordedCmd)
-	}
-	if !allowFallback {
-		return false
-	}
-	return isManagedBoardHookCommand(h.Command, harness, "")
-}
-
-func inspectJSONStopHooks(stopArr []json.RawMessage, harness, expectedCmd string) (exactCount, managedCount int) {
-	for _, entryRaw := range stopArr {
-		var group struct {
-			Hooks []json.RawMessage `json:"hooks"`
+// countJSONBoardHooks counts each AIRA-managed hook of a harness in rootObj.
+func countJSONBoardHooks(events map[string]json.RawMessage, harness, recordedCmd string) ([]int, error) {
+	var counts []int
+	for _, h := range jsonBoardHooks(harness) {
+		groups, err := hookGroups(events, h.event)
+		if err != nil {
+			return nil, err
 		}
-		if err := json.Unmarshal(entryRaw, &group); err != nil {
-			continue
+		n := 0
+		_, err = mapHandlers(groups, func(raw json.RawMessage) json.RawMessage {
+			if h.matches(raw, harness, recordedCmd, recordedCmd == "") {
+				n++
+			}
+			return raw
+		})
+		if err != nil {
+			return nil, err
 		}
-		for _, hRaw := range group.Hooks {
-			if !handlerMatchesManaged(hRaw, harness, expectedCmd, expectedCmd == "") {
-				continue
-			}
-			managedCount++
-			var h struct {
-				Type    string `json:"type"`
-				Command string `json:"command"`
-				Timeout int    `json:"timeout"`
-			}
-			if err := json.Unmarshal(hRaw, &h); err == nil {
-				if h.Type == "command" && expectedCmd != "" && h.Command == expectedCmd && h.Timeout == boardHookTimeoutSeconds {
-					exactCount++
-				}
-			}
-		}
+		counts = append(counts, n)
 	}
-	return exactCount, managedCount
+	return counts, nil
 }
 
 // checkCodexConfigTOML inspects $CODEX_HOME/config.toml (if present as a plain

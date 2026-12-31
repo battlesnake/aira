@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -15,6 +18,7 @@ import (
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/domain"
+	"aira/internal/runner"
 )
 
 const (
@@ -63,6 +67,8 @@ type hookCheckDeps struct {
 	// interactive reports whether the harness above this hook is a session at a
 	// terminal.
 	interactive func() bool
+	// recheck is how often a waiter looks whether its session is still there.
+	recheck time.Duration
 }
 
 func defaultHookCheckDeps() hookCheckDeps {
@@ -84,6 +90,7 @@ func defaultHookCheckDeps() hookCheckDeps {
 		stdinIsTTY:  readerIsTerminal,
 		count:       countHookCheck,
 		interactive: harnessIsInteractive,
+		recheck:     time.Minute,
 	}
 }
 
@@ -186,6 +193,10 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		}
 	}
 
+	if opts.wait {
+		return waitForClaudeWake(ctx, payload, opts.cwd, stderr, deps)
+	}
+
 	// Harness stdin guards (loop prevention).
 	switch opts.harness {
 	case "claude", "codex":
@@ -251,7 +262,7 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 
 	in := domain.HookCheckInput{
 		Agent: agent, Harness: opts.harness, SessionID: stdinSessionID,
-		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...),
+		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...), Ended: opts.end,
 	}
 	if opts.harness == "agy" && deps.interactive() {
 		in.Watcher = domain.WatcherAskTurnEnd
@@ -277,6 +288,8 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	}
 	notice, outcome := result.Notice, hookOutcomeNudged
 	switch {
+	case opts.end:
+		return silent("", "")
 	case notice == "" && !result.Watcher:
 		return silent(hookOutcomeNothingNew, "")
 	case notice == "":
@@ -294,6 +307,46 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	}
 	deps.count(opts.harness, outcome)
 	return 0
+}
+
+// claudeWakeExit makes Claude Code start a turn with the hook's stderr, when the
+// hook is one that runs beside the session (asyncRewake).
+const claudeWakeExit = 2
+
+// waitForClaudeWake blocks beside a Claude Code session until the daemon wakes
+// it. It is started again at each turn end, also one that a hook continued, and
+// never holds up the turn. It does not start a daemon.
+//
+// covers: AIRA-435
+func waitForClaudeWake(ctx context.Context, payload hookCheckStdin, cwd string, stderr io.Writer, deps hookCheckDeps) int {
+	if !deps.interactive() {
+		return 0
+	}
+	agent, err := core.ResolveBoardIdentity(core.BoardIdentityInput{Env: deps.getenv, Harness: "claude", StdinID: payload.SessionID})
+	if err != nil || !runner.IsSessionName("claude", payload.SessionID, agent) {
+		return 0
+	}
+	if payload.CWD != "" {
+		cwd = payload.CWD
+	}
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	// A Claude Code that was killed ends neither its waiter nor its session, and a
+	// message would be handed to nobody.
+	go func() {
+		for ctx.Err() == nil {
+			if defaultMsgWaitSleep(ctx, deps.recheck) && !deps.interactive() {
+				stop()
+			}
+		}
+	}()
+	in := domain.PollInput{Agent: agent, Workspaces: boardWorkspaces(cwd)}
+	result, _, _ := waitForBoard(ctx, in, 0, nil, msgWaitDeps{ensureDaemon: func(context.Context) error { return nil }})
+	if result == nil || result.Notice == "" {
+		return 0
+	}
+	_, _ = fmt.Fprintln(stderr, result.Notice)
+	return claudeWakeExit
 }
 
 const (
@@ -382,12 +435,13 @@ type hookCheckOpts struct {
 	cwd         string
 	timeout     time.Duration
 	debugStderr bool
+	wait        bool // Claude Code: block until the session is woken
+	end         bool // Claude Code: the session is over
 }
 
 func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 	opts := hookCheckOpts{
 		harness: "plain",
-		timeout: hookCheckDefaultTimeout,
 	}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
@@ -437,6 +491,11 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 				return opts, fmt.Errorf("invalid --timeout %q", v)
 			}
 			opts.timeout = d
+		case "--wait", "--end":
+			if hasInline {
+				return opts, fmt.Errorf("option %s takes no value", name)
+			}
+			opts.wait, opts.end = opts.wait || name == "--wait", opts.end || name == "--end"
 		case "--debug-stderr":
 			if hasInline {
 				b, bErr := strconv.ParseBool(strings.TrimSpace(inline))
@@ -449,6 +508,15 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 			}
 		default:
 			return opts, fmt.Errorf("unknown hook-check option %q", arg)
+		}
+	}
+	if (opts.wait || opts.end) && (opts.harness != "claude" || opts.wait == opts.end) {
+		return opts, errors.New("--wait and --end exclude each other and need --harness claude")
+	}
+	if opts.timeout == 0 {
+		// Nothing waits for these two.
+		if opts.timeout = hookCheckDefaultTimeout; opts.wait || opts.end {
+			opts.timeout = 5 * time.Second
 		}
 	}
 	return opts, nil

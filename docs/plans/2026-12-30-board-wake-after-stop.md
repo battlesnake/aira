@@ -387,7 +387,8 @@ AIRA board: no message watcher runs for this session. Before you end your turn, 
   installer's merge and status code, which handles one `Stop` entry today, is generalised to a list of entries.
 - **Possible and not.** Tested: idle, a turn starts in under 1 s for both events; busy, the notice is delivered inside
   the running turn after the current tool call. A session idle for longer than the hook `timeout` has no waiter, nor
-  has one run with `-p`, `--bare`, hooks disabled, or in an untrusted folder. The agent's fallback is
+  has one run with `--bare`, hooks disabled, or in an untrusted folder. A run with `-p` would have one and never
+  exit (found in the build, appendix F.3), so the hook starts none there. The agent's fallback is
   `aira msg wait --as <me>` as a background command; the newest waiter wins.
 
 ### 6.4 OpenCode: a timer in the plugin aira installs

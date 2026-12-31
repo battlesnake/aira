@@ -2,14 +2,20 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"aira/internal/core"
+	"aira/internal/daemon"
 	"aira/internal/domain"
 	"aira/internal/runner"
+	"aira/internal/testdeadline"
 )
 
 const wakeE2EUUID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
@@ -95,4 +101,85 @@ func TestBoardE2E_AgyIsAskedForItsWatcher(t *testing.T) {
 	if got := fmt.Sprint(counted); got != "[nothing-new nothing-new watcher-asked watcher-asked nudged]" {
 		t.Errorf("counted %s", got)
 	}
+}
+
+// claudeWaiter runs the hook that waits beside a Claude Code session and returns
+// what it printed to stderr and its exit code.
+func claudeWaiter(t *testing.T, payload string, interactive func() bool) <-chan string {
+	t.Helper()
+	deps := defaultHookCheckDeps()
+	deps.interactive, deps.recheck = interactive, 5*time.Millisecond
+	done := make(chan string, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		exit := runMsgHookCheckWithDeps(t.Context(), []string{"--harness", "claude", "--wait"}, nonTTYReader{strings.NewReader(payload)}, &out, &errBuf, deps)
+		done <- fmt.Sprintf("exit %d, stdout %q, stderr %q", exit, out.String(), errBuf.String())
+	}()
+	return done
+}
+
+func waiterEnds(t *testing.T, why string, waiter <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-waiter:
+		if got != want {
+			t.Errorf("%s: %s, want %s", why, got, want)
+		}
+	case <-testdeadline.After(10 * time.Second):
+		t.Fatalf("%s: the waiter does not end", why)
+	}
+}
+
+// waiterConnected blocks until the daemon has a waiter for agent.
+func waiterConnected(t *testing.T, paths daemon.Paths, agent string) {
+	t.Helper()
+	testdeadline.Eventually(t, 10*time.Second, func() bool {
+		var res domain.HookCheckResult
+		frame, err := daemon.Exchange(t.Context(), paths.SocketPath, daemon.RequestFrame{Proto: daemon.ProtocolVersion, Request: core.Request{
+			Verb: core.VerbMsgHookCheck, Args: map[string]any{"agent": agent, "harness": "claude", "session_id": wakeE2EUUID, "watcher": string(domain.WatcherAskTurnStart)},
+		}})
+		return err == nil && json.Unmarshal(frame.Data, &res) == nil && !res.Watcher
+	}, "no waiter for %s", agent)
+}
+
+// verifies: AIRA-435
+//
+// Claude Code: the waiter wakes with the notice on stderr and exit code 2, ends
+// without a word with its session, and is never started for a run of one prompt
+// or under an assigned name.
+func TestBoardE2E_ClaudeIsWokenByItsWaiter(t *testing.T) {
+	paths := setupRealBoardDaemon(t)
+	session := func() bool { return true }
+	const silent = `exit 0, stdout "", stderr ""`
+	agent := "cc-" + wakeE2EUUID
+	payload := func(event string) string {
+		// A stop that a hook has continued must arm the waiter again.
+		return fmt.Sprintf(`{"hook_event_name":%q,"session_id":%q,"stop_hook_active":%v,"cwd":%q}`, event, wakeE2EUUID, event == "Stop", t.TempDir())
+	}
+	waiterEnds(t, "a run of one prompt", claudeWaiter(t, payload("Stop"), func() bool { return false }), silent)
+
+	first := claudeWaiter(t, payload("SessionStart"), session)
+	waiterConnected(t, paths, agent)
+	second := claudeWaiter(t, payload("Stop"), session)
+	waiterEnds(t, "a newer waiter", first, silent)
+	if got := postTo(t, "agent-a", agent, "for you").Wake; got == nil || got.Result != domain.WakeHanded || got.Via != domain.WakeViaWaiter {
+		t.Fatalf("wake = %+v", got)
+	}
+	waiterEnds(t, "a message", second, fmt.Sprintf(`exit 2, stdout "", stderr %q`, domain.BoardNotice(agent, domain.UnreadCounts{Direct: 1})+"\n"))
+
+	last := claudeWaiter(t, payload("Stop"), session)
+	waiterConnected(t, paths, agent)
+	if out, errOut, exit := runHook(t, "claude", payload("SessionEnd"), "--end"); out != "" || errOut != "" || exit != 0 {
+		t.Errorf("session end: exit %d %q %q", exit, out, errOut)
+	}
+	waiterEnds(t, "the session's end", last, silent)
+
+	var killed atomic.Bool
+	orphan := claudeWaiter(t, payload("Stop"), func() bool { return !killed.Load() })
+	waiterConnected(t, paths, agent)
+	killed.Store(true)
+	waiterEnds(t, "a killed session", orphan, silent)
+
+	t.Setenv("AIRA_AGENT", "backend")
+	waiterEnds(t, "an assigned name", claudeWaiter(t, payload("Stop"), session), silent)
 }

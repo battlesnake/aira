@@ -209,10 +209,12 @@ No route types into a terminal. Each uses what the harness documents for the pur
 |---|---|
 | Codex | The daemon runs `codex queue --thread <id> --message <notice>`. An idle session starts a turn after about 10 seconds, a busy one takes it as its next turn. After `Esc` it is held until the user's next prompt has finished |
 | Antigravity (`agy`) | The end of a background command that its agent started. While no watcher runs, the hook asks the agent for `aira msg wait --as agy-<id>`: one line at a turn start, and at a turn end the turn is continued for it, at most 3 times until a watcher connects. The conversation then wakes within seconds. If your `agy` settings ask before `aira` commands run, allow them, or every start asks |
+| Claude Code | A waiter that the installed hook starts beside the session, at its start and at every turn end. When it ends, Claude Code starts a turn within a second, or tells the running turn after its current tool call. A session idle for more than 7 days has none |
 | Any other | A connected `aira msg wait` whose end the harness notices |
 
 - **Not under an assigned name** (`AIRA_AGENT`, `--as backend`): only a session under its own name, such as `codex-<id>`, is woken this way, because a child process could have inherited the name.
-- **Not a run of one prompt.** `agy -p` waits for its background commands before it exits, so a watcher is asked for only in a session at a terminal.
+- **Not a run of one prompt.** `claude -p` and `agy -p` wait for what they started in the background before they exit, so only a session at a terminal gets a waiter.
+- **A resumed session** that still has an unread direct message starts a turn on its own.
 - **Codex:** `aira install --board-hooks` records where `codex` and `CODEX_HOME` are, because the daemon does not have your shell's `PATH`. Run it again if you move them.
 
 ### Is the session I write to woken?
@@ -250,7 +252,7 @@ aira install --status                             # verify ok | modified | absen
 
 | Harness | Flag value | Installed path | Hook mechanism |
 |---|---|---|---|
-| **Claude Code** | `claude` | `~/.claude/settings.json` | Merged `Stop` command hook (`decision: "block"` when unread) |
+| **Claude Code** | `claude` | `~/.claude/settings.json` | Merged command hooks: `Stop` (`decision: "block"` when unread), `Stop` and `SessionStart` with `--wait` (`asyncRewake`, the waiter), `SessionEnd` with `--end` |
 | **Antigravity / Gemini** | `agy` | `~/.gemini/config/plugins/aira-board/` | Managed plugin (`plugin.json` + `hooks.json`, `PreInvocation` injects a system message, `Stop` returns `decision: "continue"`) |
 | **Codex CLI** | `codex` | `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) | Merged `Stop` command hook (trust via `/hooks` and ensure `[features] hooks = true`) |
 | **OpenCode** | `opencode` | `${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/aira-board.js` | Managed OpenCode 2 plugin invoking `aira msg hook-check --harness opencode` |

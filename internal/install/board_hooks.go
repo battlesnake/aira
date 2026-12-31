@@ -250,7 +250,7 @@ func planBoardHookInstall(d installDeps, home, harness, executable string) {
 	switch harness {
 	case HarnessClaude:
 		path := claudeSettingsPath(home)
-		d.logf("planned: board hooks (%s): merge Stop hook into %s (%s)", harness, path, boardHookCommand(executable, harness))
+		d.logf("planned: board hooks (%s): merge Stop, SessionStart and SessionEnd hooks into %s (%s)", harness, path, boardHookCommand(executable, harness))
 	case HarnessCodex:
 		codexRoot := codexConfigRoot(d, home)
 		path := codexHooksPath(d, home)

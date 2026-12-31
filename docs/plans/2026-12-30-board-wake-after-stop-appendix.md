@@ -338,3 +338,23 @@ a terminal, in both harnesses.
 
 The watcher was started without an approval prompt in `auto` and in `accept-edits` mode, with this machine's own
 permission settings; in the second, `sleep 25` did ask. Under settings that ask for `aira` commands every start asks.
+
+### F.5 Claude Code 2.1.358: passes, built
+
+| Measured | Result |
+|---|---|
+| `"timeout": 604800` on an `asyncRewake` hook | accepted |
+| A waiter answered after 2 h 6 min idle | the turn started within 1 s |
+| Esc, `/compact` | waiters stay |
+| `/clear` | `SessionEnd` (reason `clear`) with the old id, then `SessionStart` with the new one; the old waiter stays, so `--end` is needed. With it, one waiter is left and a post to the old name answers `no wake channel` |
+| `/resume` | `SessionEnd` (reason `resume`) with the old id |
+| `/exit`, terminal closed | the waiter gets `TERM` |
+| Claude Code killed with `KILL` | the waiter stays. It now looks once a minute whether its session is there, and ends |
+| The turn that a waiter starts | its `Stop` has `stop_hook_active: true`, so the `--wait` entry ignores that field |
+| Memory of 30 waiters | 80 MB together (proportional set size), 88 MB in their cgroup, daemon not counted |
+| Whole loop, idle | `handed`; the notice was read within 5 s; the next waiter was running |
+| Busy in a 30 s command, with an unsent draft | read after the command in the same turn; the draft was untouched |
+| `claude -p` with the four entries installed | exits as before (3 s) |
+
+A daemon restart does not end a waiter. An update that changes the daemon's protocol version does: the session then has
+no waiter until its next turn ends.
