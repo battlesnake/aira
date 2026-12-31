@@ -274,6 +274,9 @@ type ConfineRecord struct {
 	// zero — a scope that has genuinely used no CPU publishes usage_usec 0, and
 	// collapsing the two would draw an unreadable scope as an idle one.
 	CPUUsageUsec *int64 `json:"cpu_usage_usec"`
+	// CPUReserved is the CPU slots the admission ledger holds for the scope
+	// (AIRA-442); nil when the daemon holds no admission record of it.
+	CPUReserved *int64 `json:"cpu_reserved"`
 	// ReserveBytes is what the daemon's admission ledger CHARGES this scope right
 	// now — its share of the `slice reserve: <granted>` total the same reply
 	// carries (AIRA-191, AIRA-192). It is established only by
@@ -533,6 +536,15 @@ const (
 // consumer must infer which of the two it holds.
 func ApplyConfineScopeVRAM(scopes []ConfineRecord, vram map[string]int64) {
 	applyConfineScopeCharge(scopes, vram, ConfineVRAMFacet, func(record *ConfineRecord) **int64 { return &record.VRAMBytes })
+}
+
+// ConfineCPUReservedFacet names an unestablished CPUReserved in UnevaluatedFields.
+const ConfineCPUReservedFacet = "cpu_reserved"
+
+// ApplyConfineScopeCPU stamps the CPU slots the ledger holds for each scope
+// (AIRA-442), matched by scope id, on the terms of ApplyConfineScopeVRAM.
+func ApplyConfineScopeCPU(scopes []ConfineRecord, cores map[string]int64) {
+	applyConfineScopeCharge(scopes, cores, ConfineCPUReservedFacet, func(record *ConfineRecord) **int64 { return &record.CPUReserved })
 }
 
 // withoutConfineFacet returns a NEW slice when it has to drop something, and the

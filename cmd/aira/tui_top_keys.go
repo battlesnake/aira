@@ -40,19 +40,32 @@ func topKeys(state tuiState) []topKey {
 	switch state.Active {
 	case viewTiers:
 		keys = tierKeys()
+	case viewAlloc:
+		keys = allocKeys()
+	case viewStats:
+		keys = statsKeys()
 	default:
 		keys = jobKeys()
+		if slices.Contains(tuiViews(state), viewAlloc) {
+			keys = append(keys, topKey{Key: 'S', Hint: "S by session", Legend: true, Drop: 1, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
+				state.Alloc.BySession = true
+				return onTUIActivate(state, viewAlloc)
+			}})
+		}
+	}
+	if state.Active != viewStats {
+		keys = append(keys,
+			topKey{Key: '/', Hint: "/ filter", Legend: true, Do: onTopFilterOpen},
+			topKey{Key: 'i', Hint: "i inspect", Legend: true, Do: onTopInspectKey})
 	}
 	mouse := "M mouse off (Shift-drag selects text)"
 	if state.Mouse.Off {
 		mouse = "M mouse on"
 	}
 	keys = append(keys,
-		topKey{Key: '/', Hint: "/ filter", Legend: true, Do: onTopFilterOpen},
-		topKey{Key: 'i', Hint: "i inspect", Legend: true, Do: onTopInspectKey},
 		topKey{Key: ' ', Hint: "Space pause", Legend: true, Do: onTopPauseKey},
 		topKey{Key: 'M', Hint: mouse, Legend: true, Drop: 1, Do: onMouseKey},
-		topKey{Key: 'r', Hint: "r refresh", Do: onRefreshKey},
+		topKey{Key: 'r', Hint: "r refresh", Drop: 3, Do: onRefreshKey},
 		topKey{Key: keyTab, Do: onNextViewKey},
 	)
 	for index := range tuiViews(state) {
@@ -77,7 +90,7 @@ func jobKeys() []topKey {
 		{Key: 'K', Hint: "KK kill", Sends: true, Do: onSelectedJob(func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
 			return onTopKillKey(state)
 		})},
-		{Key: 'f', Hint: "f to front", Sends: true, Do: onSelectedJob(inlineTopKey('f'))},
+		{Key: 'f', Hint: "f front", Sends: true, Do: onSelectedJob(inlineTopKey('f'))},
 		{Key: 'e', Hint: "e lower reserve", Sends: true, Do: onSelectedJob(inlineTopKey('e'))},
 		{Key: 't', Hint: "t tier", Drop: 2, Sends: true, Do: onSelectedJob(inlineTopKey('t'))},
 		{Key: 'c', Hint: "c cmd/dir", Drop: 1, Do: func(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiCmd) {
@@ -227,6 +240,8 @@ func onRefreshKey(state tuiState, _ []core.DispatchDescriptor) (tuiState, []tuiC
 	switch state.Active {
 	case viewTiers:
 		state, history = requestPanelRefresh(state, viewTiers)
+	case viewStats:
+		state, history = requestTrends(state)
 	}
 	return state, append(commands, history...)
 }

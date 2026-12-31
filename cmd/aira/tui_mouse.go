@@ -67,6 +67,8 @@ func onTUIMouse(state tuiState, target mouseTarget, action tview.MouseAction) (n
 		switch state.Active {
 		case viewTop:
 			state = onTopHighlight(state, target.Row)
+		case viewAlloc:
+			state = onTiersHighlight(state, target.Row)
 		case viewTiers:
 			state = onTiersHighlight(state, target.Row)
 			if row, ok := inlineSelectedRow(state.Panels[viewTiers], target.RowID); ok && target.RowID != "" {

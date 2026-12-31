@@ -33,7 +33,7 @@ func CanonicalVerb(verb string) string {
 func isClientConfineVerb(canonical string) bool {
 	switch canonical {
 	case "confine", "confine-reserve", "confine-list", "confine-kill", "confine-front",
-		"confine-resize", "confine-session-tier", "confine-sessions", "confine-budget", "confine-dump",
+		"confine-resize", "confine-session-tier", "confine-sessions", "confine-trends", "confine-budget", "confine-dump",
 		"confine-status", "confine-log", "confine-input":
 		return true
 	default:

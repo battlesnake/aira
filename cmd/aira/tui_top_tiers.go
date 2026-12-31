@@ -427,7 +427,8 @@ func followTierSelection(before, now []tableRow, selected string) string {
 	return ""
 }
 
-// onTiersHighlight is the operator's own move of the highlight. A band's header is no session and keeps it.
+// onTiersHighlight is the operator's own move of the highlight in the Tiers or the
+// Alloc view. A band's header is no session and keeps it.
 func onTiersHighlight(state tuiState, tableRow int) tuiState {
 	state = cloneTUIState(state)
 	panel := state.Panels[state.Active]
@@ -596,7 +597,7 @@ func onTiersHistory(state tuiState, panel panelState, result fetchResult, dirty 
 		}
 	}
 	state.Panels[viewTiers] = panel
-	state = rebuildTiers(state)
+	state = rebuildShown(state)
 	if dirty {
 		return requestPanelRefresh(state, viewTiers)
 	}

@@ -150,3 +150,45 @@ func TestConfineSessionsCLI(t *testing.T) {
 		t.Fatalf("daemon down: %+v", response)
 	}
 }
+
+// verifies: AIRA-442 — both spellings send the window; a window that is none of the
+// three, another management flag beside it and a slice are refused before anything
+// is sent; an unread history says so and exits 3. Mutation: the flag missing from
+// the "exactly one" check.
+func TestConfineTrendsCLI(t *testing.T) {
+	var seen []core.Request
+	fake := dispatcherFunc(func(_ context.Context, _ daemon.WorktreeScope, request core.Request) core.Response {
+		seen = append(seen, request)
+		return core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, Data: runner.ConfineTrendsResult{Verdict: "unevaluated", Reason: "too slow"}}
+	})
+	for _, argv := range [][]string{{"confine", "--trends", "--since", "7d"}, {"confine-trends", "--since", "7d"}} {
+		var out, errBuf bytes.Buffer
+		if exit := runWithInputDispatcher(argv, &out, &errBuf, strings.NewReader(""), fake); exit != 3 {
+			t.Fatalf("%v: exit %d %q %q", argv, exit, out.String(), errBuf.String())
+		}
+	}
+	for _, argv := range [][]string{{"confine", "--trends", "--since", "2h"}, {"confine", "--trends", "--slice", "x.slice"}, {"confine", "--trends", "--list"}, {"confine-trends", "extra"}} {
+		var out, errBuf bytes.Buffer
+		if exit := runWithInputDispatcher(argv, &out, &errBuf, strings.NewReader(""), fake); exit != 2 {
+			t.Errorf("%v: exit %d, want 2", argv, exit)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("%d requests sent, want 2", len(seen))
+	}
+	for _, request := range seen {
+		if _, slice := request.Args["slice"]; request.Verb != "confine-trends" || request.Args["since"] != "7d" || slice {
+			t.Fatalf("sent %+v", request)
+		}
+	}
+	down := &daemonDispatcher{paths: daemon.Paths{SocketPath: t.TempDir() + "/missing.sock"}}
+	response := down.dispatchConfineManagementOnce(context.Background(), core.Request{Verb: "confine-trends", Args: map[string]any{"owner": "me"}})
+	var out bytes.Buffer
+	if exit := renderConfineTrendsResponse(response, &out, &out); exit != 3 || !strings.HasPrefix(out.String(), "confine trends: unevaluated: the daemon is unreachable") {
+		t.Fatalf("daemon down: exit %d %q", exit, out.String())
+	}
+	out.Reset()
+	if exit := renderConfineTrendsResponse(core.Response{OK: true, Data: syntheticTrends("24h")}, &out, &out); exit != 0 || !strings.Contains(out.String(), "waited for cpu") {
+		t.Fatalf("exit %d\n%s", exit, out.String())
+	}
+}

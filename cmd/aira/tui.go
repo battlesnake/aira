@@ -276,11 +276,17 @@ func (r *tuiRuntime) buildWidgets() {
 				AddItem(r.topKeyLegend, 1, 0, false)
 			r.topFlexes = map[tuiView]*tview.Flex{view: flex}
 			content = flex
-		case viewTiers:
+		case viewTiers, viewAlloc, viewStats:
 			// The filter line, the inspector and the legend are the Jobs view's own
 			// widgets: only one of the views is ever drawn.
 			rows := func() []tableRow { return r.state.Panels[view].Model.Rows }
-			drawn := bandTable{Table: table, rows: rows, drag: func() tierDrag { return r.state.Mouse.Drag }}
+			var drawn tview.Primitive = table
+			switch view {
+			case viewTiers:
+				drawn = bandTable{Table: table, rows: rows, drag: func() tierDrag { return r.state.Mouse.Drag }}
+			case viewAlloc:
+				drawn = barTable{Table: table, rows: rows}
+			}
 			table.SetSelectionChangedFunc(func(row, _ int) {
 				if !r.placing {
 					r.state = onTiersHighlight(r.state, row)
@@ -599,6 +605,14 @@ func (r *tuiRuntime) render() {
 	case viewTiers:
 		model.Footer = tiersFooter(r.state)
 		panel.Status = panelReady
+	case viewAlloc, viewStats:
+		if r.state.Top.Notice != "" {
+			model.Footer = r.state.Top.Notice + " | " + model.Footer
+		}
+		if list := r.state.Panels[viewTop]; view == viewAlloc && list.Status == panelError {
+			model.Footer = "ERROR " + list.ErrorCode + ": the job list was not read | " + model.Footer
+		}
+		panel.Status = panelReady
 	}
 	if isTopView(view) {
 		model.Footer = filterNote(r.state) + model.Footer
@@ -651,7 +665,7 @@ func (r *tuiRuntime) resumeHighlight(key tcell.Key) bool {
 		return false
 	}
 	rows := len(r.state.Panels[r.state.Active].Model.Rows)
-	if rows == 0 {
+	if rows == 0 || r.state.Active == viewStats { // its lines are not rows to select
 		return false
 	}
 	table := r.tables[r.state.Active]
@@ -894,6 +908,9 @@ func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelStat
 			header += model.SortMarker
 		}
 		headerCell := tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold)
+		if view == viewAlloc && column == allocBarColumn {
+			headerCell.SetExpansion(1)
+		}
 		table.SetCell(0, column, headerCell)
 	}
 	for rowIndex, row := range model.Rows {
@@ -1522,6 +1539,10 @@ func (r *tuiRuntime) renderTopControls() {
 	switch r.state.Active {
 	case viewTiers:
 		title = tiersTitle(r.state)
+	case viewAlloc:
+		title = allocTitle(r.state.Alloc)
+	case viewStats:
+		title = statsTitle(r.state.Stats)
 	}
 	if table := r.tables[r.state.Active]; table != nil {
 		table.SetTitle(title)
@@ -1543,7 +1564,7 @@ func (r *tuiRuntime) renderTopControls() {
 		}
 	}
 	if r.topDetailPane != nil {
-		if r.state.Top.InspectorOpen || r.logTailShown() {
+		if r.state.Top.InspectorOpen && r.state.Active != viewStats || r.logTailShown() {
 			flex.ResizeItem(r.topDetailPane, topDetailPaneRows, 0)
 			if r.logTailShown() {
 				r.maybeFetchTopLogTail()

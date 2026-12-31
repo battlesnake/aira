@@ -471,6 +471,8 @@ type tiersDispatcher struct {
 	marks   map[string]string
 	sent    []string
 	refuse  string
+	trends  func(window string) runner.ConfineTrendsResult
+	asked   []string      // the windows of the history asked for
 	hold    chan struct{} // when set, a tier change waits for it
 }
 
@@ -502,6 +504,13 @@ func (d *tiersDispatcher) Dispatch(_ context.Context, _ daemon.WorktreeScope, re
 		return reply(list)
 	case "confine-sessions":
 		return reply(d.history)
+	case "confine-trends":
+		window := request.Args["since"].(string)
+		d.asked = append(d.asked, window)
+		if d.trends == nil {
+			return core.Response{Code: "E_UNKNOWN_VERB", Error: "no history"}
+		}
+		return reply(d.trends(window))
 	case topTierVerb:
 		session, tier := request.Args["session"].(string), request.Args["tier"].(string)
 		d.sent = append(d.sent, session+" "+tier)
@@ -682,7 +691,7 @@ func TestTiersBandLinesFollowTheScroll(t *testing.T) {
 
 // verifies: AIRA-434 — `aira tui`'s Top tab has no Tiers view beside it.
 func TestTiersIsAnAiraTopView(t *testing.T) {
-	if slices.Contains(allViews, viewTiers) || !slices.Equal(topOnlyViews, []tuiView{viewTop, viewTiers}) {
+	if slices.Contains(allViews, viewTiers) || !slices.Equal(topOnlyViews, []tuiView{viewTop, viewTiers, viewAlloc, viewStats}) {
 		t.Fatalf("views %v and %v", allViews, topOnlyViews)
 	}
 }
