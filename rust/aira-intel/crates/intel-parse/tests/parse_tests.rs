@@ -908,6 +908,46 @@ export function run(svc: any) {
         .any(|i| i.alias == "H" && i.target == "./helper::Helper"));
 }
 
+// verifies: AIRA-433
+#[test]
+fn a_script_exports_names_of_its_own_and_of_other_files() {
+    let source = "export function run() {}
+export const a = 1, b = 2;
+export class Box {}
+export default function start() {}
+export { run as go, Box };
+export { poll, send as post } from './api';
+export * from './all';
+export * as api from './api';
+function own() {}
+export default () => 1;
+";
+    let parsed = ParserRegistry::new()
+        .parse_file("a.ts", source, None)
+        .unwrap();
+    let own = parsed.exports.iter();
+    let own: Vec<String> = own
+        .map(|own| format!("{} {}={}", own.line, own.alias, own.target))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            "1 run=::run",
+            "2 a=::a",
+            "2 b=::b",
+            "3 Box=::Box",
+            "4 default=::start",
+            "5 go=::run",
+            "5 Box=::Box",
+            "6 poll=./api::poll",
+            "6 post=./api::send",
+            "7 *=./all",
+            "8 api=./api",
+            "10 default=::",
+        ]
+    );
+}
+
 #[test]
 fn go_generic_single_and_multi_type_arg_calls_captured_with_import_aliases() {
     assert_eq!(trailing_ident_segment("zzcodes.ZZGen[int]"), "ZZGen");

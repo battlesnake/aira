@@ -1,7 +1,9 @@
 //! Every place in a file where a name stands, and what the name does there. Nothing of this is
 //! in the index: a request parses the files that contain the name. covers: AIRA-433
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
@@ -47,6 +49,16 @@ pub enum Wildcard {
     Unknown,
 }
 
+/// What stands behind a name in Rust, where a function, a macro and a module can share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Behind {
+    /// `name!`: it is a macro.
+    Bang,
+    /// `name::`: it is a module or a type.
+    Member,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NameUse {
     pub line: u32,
@@ -61,6 +73,9 @@ pub struct NameUse {
     /// The text does not say what the path begins with: a local variable, or a place in the
     /// syntax that is not known here.
     pub is_unclear: bool,
+    pub behind: Behind,
+    /// `T { name: 1 }` and `T(name=1)`: it is a field or a parameter, and never a method.
+    pub is_key: bool,
     pub site: Option<MatchSite>,
 }
 
@@ -693,6 +708,10 @@ fn function_around(node: Node) -> Option<Node> {
     ancestors(node).find(|a| FUNCTIONS.contains(&a.kind()))
 }
 
+fn is_in(ranges: &[(usize, usize)], at: usize) -> bool {
+    ranges.iter().any(|(from, to)| (*from..*to).contains(&at))
+}
+
 fn line_of(node: Node) -> u32 {
     node.start_position().row as u32 + 1
 }
@@ -706,6 +725,7 @@ struct Found {
     hides: Vec<(usize, usize)>,
     is_type_parameter: bool,
     is_unclear: bool,
+    is_key: bool,
 }
 
 impl Found {
@@ -718,6 +738,7 @@ impl Found {
             hides: Vec::new(),
             is_type_parameter: false,
             is_unclear: false,
+            is_key: false,
         }
     }
 }
@@ -732,10 +753,14 @@ struct Hidden<'a> {
     item: Option<usize>,
 }
 
+/// Where a name is bound as a local variable, and where that is known.
+type Bound = Vec<(usize, Vec<(usize, usize)>)>;
+
 struct Source<'a> {
     lang: SupportedLanguage,
     text: &'a str,
     root: Node<'a>,
+    variables: RefCell<HashMap<String, Rc<Bound>>>,
 }
 
 /// The uses of `name` in `text`, also under the names that the file imports it as.
@@ -746,7 +771,12 @@ pub(crate) fn find_uses(
     imports: &[ImportAlias],
     name: &str,
 ) -> Vec<NameUse> {
-    let source = Source { lang, text, root };
+    let source = Source {
+        lang,
+        text,
+        root,
+        variables: RefCell::default(),
+    };
     let is_named = |import: &&ImportAlias| import.target.rsplit(['.', ':']).next() == Some(name);
     let own: Vec<&ImportAlias> = imports.iter().filter(is_named).collect();
     let mut names = vec![name];
@@ -804,16 +834,19 @@ pub(crate) fn find_uses(
                     .filter(|h| *h != "self")
                     .unwrap_or(head)
             })
-            .filter(|head| source.is_receiver(leaf, head))
-            .and_then(|_| source.type_around(leaf));
+            .and_then(|head| source.type_of_receiver(leaf, head));
         let imported = Some(leaf).filter(|_| found.kind == UseKind::Import);
         let imported = imported.and_then(|leaf| source.import_at(leaf, imports));
         // The name of a macro is never that of a variable.
-        let is_macro = source.is_macro(at + word.len());
+        let behind = source.behind(at + word.len());
         uses.push((
             at,
             word,
-            if is_macro { Some(usize::MAX) } else { item },
+            if behind == Behind::Bang {
+                Some(usize::MAX)
+            } else {
+                item
+            },
             NameUse {
                 line,
                 kind: found.kind,
@@ -821,6 +854,8 @@ pub(crate) fn find_uses(
                 owner: found.owner,
                 on_self,
                 is_unclear: found.is_unclear,
+                behind,
+                is_key: found.is_key,
                 site: found.site,
             },
         ));
@@ -842,15 +877,13 @@ pub(crate) fn find_uses(
             name_use.kind = UseKind::Local;
         }
     }
-    let mut variables: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     for (at, _, _, name_use) in &mut uses {
         let head = match name_use.path.split_once('.') {
             Some((head, _)) if name_use.kind != UseKind::Import && !head.is_empty() => head,
             _ => continue,
         };
-        let known = variables.entry(head.to_string());
-        let known = known.or_insert_with(|| source.variables(root, head));
-        name_use.is_unclear |= known.iter().any(|(from, to)| (*from..*to).contains(at));
+        let known = source.variables(head);
+        name_use.is_unclear |= known.iter().any(|(_, ranges)| is_in(ranges, *at));
     }
     uses.into_iter().map(|(.., name_use)| name_use).collect()
 }
@@ -887,10 +920,16 @@ impl Source<'_> {
             .map(|a| a.start_byte())
     }
 
-    /// Whether the word that ends at `end` is the name of a macro: `name!(..)`.
-    fn is_macro(&self, end: usize) -> bool {
+    /// What stands behind the word that ends at `end`.
+    fn behind(&self, end: usize) -> Behind {
         let rest = &self.text[end..];
-        self.lang == SupportedLanguage::Rust && rest.starts_with('!') && !rest.starts_with("!=")
+        match self.lang {
+            SupportedLanguage::Rust if rest.starts_with('!') && !rest.starts_with("!=") => {
+                Behind::Bang
+            }
+            SupportedLanguage::Rust if self.after(end).starts_with("::") => Behind::Member,
+            _ => Behind::Other,
+        }
     }
 
     /// The word that ends at `end` and what it is asked of, `?` for an expression.
@@ -1017,6 +1056,7 @@ impl Source<'_> {
         }
         if let Some(path) = self.member_of_literal(leaf) {
             let mut found = Found::new(UseKind::Field, path);
+            found.is_key = true;
             // `let T { name } = t` also names a variable.
             if kind.starts_with("shorthand") {
                 found.hides = self.bound_in(leaf).flatten().unwrap_or_default();
@@ -1436,8 +1476,10 @@ impl Source<'_> {
         None
     }
 
-    /// Where `name` is a local variable.
-    fn variables(&self, root: Node, name: &str) -> Vec<(usize, usize)> {
+    fn variables(&self, name: &str) -> Rc<Bound> {
+        if let Some(known) = self.variables.borrow().get(name) {
+            return known.clone();
+        }
         let is_whole = |at: usize| {
             !self.text[..at].ends_with(is_word)
                 && !self.text[at + name.len()..].starts_with(is_word)
@@ -1447,11 +1489,14 @@ impl Source<'_> {
             .match_indices(name)
             .filter(|(at, _)| is_whole(*at));
         let bound = places.filter_map(|(at, _)| {
-            let leaf = root.descendant_for_byte_range(at, at + name.len())?;
+            let leaf = self.root.descendant_for_byte_range(at, at + name.len())?;
             let is_name = leaf.kind().contains("identifier") && self.text(leaf) == name;
-            is_name.then(|| self.bound_in(leaf))??
+            Some((at, is_name.then(|| self.bound_in(leaf))???))
         });
-        bound.flatten().collect()
+        let bound: Rc<Bound> = Rc::new(bound.collect());
+        let mut known = self.variables.borrow_mut();
+        known.insert(name.to_string(), bound.clone());
+        bound
     }
 
     /// `int name(void)`, as a prototype and in brackets too.
@@ -1527,23 +1572,60 @@ impl Source<'_> {
         })
     }
 
-    fn is_receiver(&self, leaf: Node, head: &str) -> bool {
-        if self.lang != SupportedLanguage::Go {
-            // An object or a function in a method has its own `this`.
-            let own = |a: &Node| {
-                matches!(
-                    a.kind(),
-                    "object" | "function_expression" | "function_declaration"
-                )
-            };
-            let mut inside = ancestors(leaf).take_while(|a| self.type_of(*a).is_none());
-            return matches!(head, "self" | "Self" | "cls")
-                || (head == "this" && !inside.any(|a| own(&a)));
-        }
-        let method = ancestors(leaf).find(|a| a.kind() == "method_declaration");
-        let receiver = method.and_then(|method| method.child_by_field_name("receiver"));
-        let text = receiver.map_or("", |receiver| self.text(receiver));
-        text.trim_start_matches('(').split_whitespace().next() == Some(head)
+    /// The type of `head`, if that is what the method around `leaf` is called on: a keyword, or
+    /// in Go and Python its first parameter, if nothing nearer has that name.
+    fn type_of_receiver(&self, leaf: Node, head: &str) -> Option<String> {
+        let around = || ancestors(leaf).take_while(|a| self.type_of(*a).is_none());
+        let parameter = match self.lang {
+            SupportedLanguage::Rust => {
+                return self
+                    .type_around(leaf)
+                    .filter(|_| matches!(head, "self" | "Self"))
+            }
+            SupportedLanguage::C => return None,
+            SupportedLanguage::Go => {
+                let method = around().find(|a| a.kind() == "method_declaration")?;
+                let receiver = method.child_by_field_name("receiver")?.named_child(0)?;
+                receiver.child_by_field_name("name")?
+            }
+            SupportedLanguage::Python => {
+                let method = around()
+                    .filter(|a| a.kind() == "function_definition")
+                    .last()?;
+                let is_static = method.parent().is_some_and(|own| {
+                    own.kind() == "decorated_definition" && {
+                        let mut cursor = own.walk();
+                        let mut all = own.named_children(&mut cursor);
+                        all.any(|own| self.text(own) == "@staticmethod")
+                    }
+                });
+                let list = method.child_by_field_name("parameters")?;
+                let mut cursor = list.walk();
+                let mut own = list.named_children(&mut cursor).filter(|a| !a.is_extra());
+                let first = own.next().filter(|_| !is_static)?;
+                match first.kind() {
+                    "typed_parameter" => first.named_child(0)?,
+                    _ => first,
+                }
+            }
+            // An object, a function and a class in a method have their own `this`.
+            _ => {
+                let is_own = |a: Node| {
+                    let kind = a.kind();
+                    matches!(kind, "object" | "class" | "internal_module")
+                        || kind.contains("function") && kind != "arrow_function"
+                };
+                let is_this = head == "this" && !around().any(is_own);
+                return self.type_around(leaf).filter(|_| is_this);
+            }
+        };
+        let at = leaf.start_byte();
+        let known = self.variables(head);
+        let mut near = known.iter().filter(|(_, ranges)| is_in(ranges, at));
+        let is_it = self.text(parameter) == head
+            && parameter.kind() == "identifier"
+            && near.all(|(from, _)| *from == parameter.start_byte());
+        self.type_around(leaf).filter(|_| is_it)
     }
 
     /// `T { name: 1 }` and `T(name=1)`: the name as a member of `T`.

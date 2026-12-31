@@ -176,6 +176,7 @@ impl TreeSitterExtractor {
             edges: ctx.edges,
             citations,
             imports: ctx.imports,
+            exports: ctx.exports,
         }
     }
 }
@@ -189,6 +190,7 @@ struct ExtractCtx<'a> {
     symbols: Vec<SymbolRecord>,
     edges: Vec<EdgeRecord>,
     imports: Vec<ImportAlias>,
+    exports: Vec<ImportAlias>,
     seen_ids: HashSet<String>,
 }
 
@@ -208,6 +210,7 @@ impl<'a> ExtractCtx<'a> {
             symbols: Vec::new(),
             edges: Vec::new(),
             imports: Vec::new(),
+            exports: Vec::new(),
             seen_ids: HashSet::new(),
         }
     }
@@ -964,6 +967,7 @@ impl<'a> ExtractCtx<'a> {
                 }
                 return;
             }
+            "export_statement" => self.record_js_ts_exports(node),
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
                     let callee = self.text(func).trim().to_string();
@@ -1619,6 +1623,60 @@ impl<'a> ExtractCtx<'a> {
         for child in node.named_children(&mut cursor) {
             self.walk_c(child, enclosing_sym_id);
         }
+    }
+
+    fn record_js_ts_exports(&mut self, node: Node<'_>) {
+        let source = node.child_by_field_name("source");
+        let source = source.map_or(String::new(), |source| strip_quotes(self.text(source)));
+        let line = self.line_span(node).0;
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        let is_default = children.iter().any(|child| child.kind() == "default");
+        let mut own: Vec<(String, String)> = Vec::new();
+        let name_of = |node: Node<'_>| {
+            let name = node.child_by_field_name("name").unwrap_or(node);
+            let is_name = name.kind().contains("identifier");
+            is_name.then(|| self.text(name).to_string())
+        };
+        for child in children {
+            let mut cursor = child.walk();
+            let mut parts = child.named_children(&mut cursor);
+            match child.kind() {
+                "*" => own.push(("*".into(), source.clone())),
+                "namespace_export" => own.extend(
+                    parts
+                        .next()
+                        .map(|name| (self.text(name).to_string(), source.clone())),
+                ),
+                "export_clause" => own.extend(parts.filter_map(|part| {
+                    let name = self.text(part.child_by_field_name("name")?);
+                    let alias = part.child_by_field_name("alias");
+                    let alias = alias.map_or(name, |alias| self.text(alias));
+                    Some((alias.to_string(), format!("{source}::{name}")))
+                })),
+                "lexical_declaration" | "variable_declaration" => own.extend(
+                    parts
+                        .filter_map(name_of)
+                        .map(|name| (name.clone(), format!("::{name}"))),
+                ),
+                _ if !child.is_named() || child.kind() == "decorator" => {}
+                _ => {
+                    let name = name_of(child);
+                    let alias = match is_default {
+                        true => Some("default".into()),
+                        false => name.clone(),
+                    };
+                    let target = format!("::{}", name.unwrap_or_default());
+                    own.extend(alias.map(|alias| (alias, target)));
+                }
+            }
+        }
+        let own = own.into_iter().map(|(alias, target)| ImportAlias {
+            alias,
+            target,
+            line,
+        });
+        self.exports.extend(own);
     }
 
     fn extract_js_ts_import_aliases(

@@ -3,18 +3,19 @@
 //! this symbol. Of all other places nothing is said: that one is no use would take the types of
 //! the whole program, as a call of a trait or a base class can reach it too. covers: AIRA-433
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use intel_parse::{ImportAlias, MatchSite, NameUse, ParserRegistry, UseKind};
+use intel_parse::{Behind, MatchSite, NameUse, ParsedFile, ParserRegistry, UseKind};
 use intel_proto::{is_denied_secret_path, SymbolKind, SymbolRecord};
 use intel_store::{check_deadline, within_deadline_ms, StoreError};
 
 use crate::resolve::{is_test_symbol, name_in_file, Names};
-use crate::scope::{lang, words, Definition, Lang, Lead, Scopes, Space};
+use crate::scope::{lang, without_attributes, words, Definition, Lang, Lead, Scopes, Space};
 use crate::util::{
     compact_one_line_preview, is_test_path, read_redacted_slice, resolve_worktree_path,
     run_command_with_timeout,
@@ -59,9 +60,77 @@ const OTHER_FILES: [&str; 25] = [
 
 /// A file with the name in it.
 struct File {
-    space: Space,
-    text: String,
+    space: Arc<Space>,
     uses: Vec<NameUse>,
+}
+
+/// `None` if it cannot be read or is too long.
+fn text_of(worktree: &Path, path: &str) -> Option<String> {
+    let full = resolve_worktree_path(worktree, path).ok()?;
+    if std::fs::metadata(&full).ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&std::fs::read(&full).ok()?).into_owned())
+}
+
+fn space_of(parsed: ParsedFile, text: String) -> Arc<Space> {
+    Arc::new(Space {
+        path: parsed.path,
+        text,
+        symbols: parsed.symbols,
+        imports: parsed.imports,
+        exports: parsed.exports,
+    })
+}
+
+/// The files that paths lead through, each parsed once.
+pub struct Files<'a> {
+    names: &'a Names<'a>,
+    registry: OnceCell<Option<ParserRegistry>>,
+    known: RefCell<HashMap<String, Option<Arc<Space>>>>,
+}
+
+impl<'a> Files<'a> {
+    fn new(names: &'a Names<'a>) -> Self {
+        Self {
+            names,
+            registry: OnceCell::new(),
+            known: RefCell::default(),
+        }
+    }
+
+    pub fn worktree(&self) -> &'a Path {
+        Path::new(&self.names.scope.worktree_dir)
+    }
+
+    fn add(&self, scan: &Scan) {
+        let own = scan.files.iter().map(|file| &file.space);
+        let own = own.map(|space| (space.path.clone(), Some(space.clone())));
+        self.known.borrow_mut().extend(own);
+    }
+
+    /// The code at `path`, `None` if there is none that can be read.
+    pub fn get(&self, path: &str) -> Option<Arc<Space>> {
+        if let Some(known) = self.known.borrow().get(path) {
+            return known.clone();
+        }
+        let found = self.read(path);
+        let mut known = self.known.borrow_mut();
+        known.insert(path.to_string(), found.clone());
+        found
+    }
+
+    fn read(&self, path: &str) -> Option<Arc<Space>> {
+        let is_hidden = self.names.is_excluded(path) || is_denied_secret_path(Path::new(path));
+        if is_hidden || !self.worktree().join(path).is_file() {
+            return None;
+        }
+        let new = || ParserRegistry::from_config(self.names.cfg).ok();
+        let registry = self.registry.get_or_init(new).as_ref()?;
+        let text = text_of(self.worktree(), path)?;
+        let parsed = registry.parse_file(path, &text, None).ok()?;
+        Some(space_of(parsed, text))
+    }
 }
 
 /// Every place where a name stands.
@@ -157,25 +226,14 @@ impl Scan {
         let end = Instant::now() + time;
         // `None` if it cannot be read, `Some(None)` if nothing in it is wanted.
         let read = |name: &str, path: &str| -> Option<Option<File>> {
-            let full = resolve_worktree_path(worktree, path).ok()?;
-            if std::fs::metadata(&full).ok()?.len() > MAX_FILE_BYTES {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&std::fs::read(&full).ok()?).into_owned();
+            let text = text_of(worktree, path)?;
             if !can_use(name, path, &text) {
                 return Some(None);
             }
             let extractor = registry.extractor_for_path(path)?;
             let (parsed, uses) = extractor.parse_uses(path, &text, name).ok()?;
-            Some(Some(File {
-                space: Space {
-                    path: path.to_string(),
-                    symbols: parsed.symbols,
-                    imports: parsed.imports,
-                },
-                text,
-                uses,
-            }))
+            let space = space_of(parsed, text);
+            Some(Some(File { space, uses }))
         };
         let next = AtomicUsize::new(0);
         let work = || {
@@ -244,7 +302,7 @@ impl Scan {
 
 impl File {
     fn line(&self, line: u32) -> Option<&str> {
-        self.text.lines().nth((line as usize).checked_sub(1)?)
+        self.space.text.lines().nth((line as usize).checked_sub(1)?)
     }
 
     /// The function around a line, or else the type.
@@ -262,7 +320,7 @@ impl File {
     fn lines_of(&self, sym: &SymbolRecord) -> impl Iterator<Item = &str> {
         let from = (sym.start_line as usize).saturating_sub(1);
         let len = (sym.end_line + 1).saturating_sub(sym.start_line) as usize;
-        self.text.lines().skip(from).take(len)
+        self.space.text.lines().skip(from).take(len)
     }
 
     /// Whether a runner calls this function: its name says so, or in Rust its attributes.
@@ -275,6 +333,7 @@ impl File {
                 .any(|word| name.starts_with(word)),
             "rust" => {
                 let above: Vec<&str> = self
+                    .space
                     .text
                     .lines()
                     .take(sym.start_line as usize - 1)
@@ -387,6 +446,9 @@ struct Judge<'a> {
     home: String,
     /// All definitions of the name, also the target.
     same_name: Vec<SymbolRecord>,
+    /// In Rust another implementation gives its type a method of this name, as `From` does for
+    /// each type that it is of: a path to the name does not say which.
+    is_one_of_several: bool,
 }
 
 fn owner_of(sym: &SymbolRecord) -> Option<&str> {
@@ -396,12 +458,17 @@ fn owner_of(sym: &SymbolRecord) -> Option<&str> {
 }
 
 impl<'a> Judge<'a> {
-    fn new(names: &'a Names, target: &'a SymbolRecord, scan: &Scan) -> Result<Self, ToolError> {
+    fn new(files: &'a Files<'a>, target: &'a SymbolRecord, scan: &Scan) -> Result<Self, ToolError> {
+        let names = files.names;
+        files.add(scan);
         let mut same_name = names.store.symbols_named(names.scope, &target.name)?;
         same_name.retain(|sym| {
-            // In Rust a module can have the name of a function in it.
-            let is_module = |sym: &SymbolRecord| sym.kind == SymbolKind::Module;
-            let can_be = sym.name == target.name && is_module(sym) == is_module(target);
+            // In Rust a module, a macro and a function can share a name.
+            let space = |sym: &SymbolRecord| match sym.kind {
+                kind @ (SymbolKind::Module | SymbolKind::Macro) => Some(kind),
+                _ => None,
+            };
+            let can_be = sym.name == target.name && space(sym) == space(target);
             can_be && !names.is_excluded(&sym.file)
         });
         for member in scan.members() {
@@ -413,12 +480,16 @@ impl<'a> Judge<'a> {
                 same_name.push(member);
             }
         }
-        let symbols_in = |path: &str| match scan.files.iter().find(|file| file.space.path == path) {
-            Some(file) => Ok(Cow::Borrowed(&file.space.symbols[..])),
-            None => names
-                .store
-                .symbols_in_file(names.scope, path)
-                .map(Cow::Owned),
+        let space_at = |path: &str| -> Result<Arc<Space>, ToolError> {
+            if let Some(space) = files.get(path) {
+                return Ok(space);
+            }
+            let symbols = names.store.symbols_in_file(names.scope, path)?;
+            Ok(Arc::new(Space {
+                path: path.to_string(),
+                symbols,
+                ..Space::default()
+            }))
         };
         // A member is found by its type, which can be defined in another file.
         let owner = owner_of(target);
@@ -439,7 +510,7 @@ impl<'a> Judge<'a> {
             }
             let mut own = vec![sym.name.clone()];
             own.extend(owner.map(|_| target.name.clone()));
-            let def = Definition::new(sym, own, &symbols_in(&sym.file)?);
+            let def = Definition::new(sym, own, &*space_at(&sym.file)?);
             kinds.push((def.home(), sym.kind));
             defs.push(def);
         }
@@ -452,28 +523,51 @@ impl<'a> Judge<'a> {
             }
             let mut words = vec![sym.name.clone()];
             words.splice(0..0, own.map(String::from));
-            defs.push(Definition::new(sym, words, &symbols_in(&sym.file)?));
+            defs.push(Definition::new(sym, words, &*space_at(&sym.file)?));
         }
-        let symbols = symbols_in(&target.file)?;
+        let space = space_at(&target.file)?;
         let mut own = vec![target.name.clone()];
         own.splice(0..0, owner.map(String::from));
-        let itself = Definition::new(target, own, &symbols);
+        let itself = Definition::new(target, own, &space);
         let mut home = itself.home();
-        let mut scopes = Scopes::new(Path::new(&names.scope.worktree_dir), defs);
+        let mut scopes = Scopes::new(files, &itself, defs);
         if owner.is_some() {
-            let mut files = scan.files.iter().map(|file| &file.space);
-            let space = files.find(|space| space.path == target.file);
             let parent = target.parent_symbol.as_deref().unwrap_or_default();
             let path = [words(parent), vec![target.name.as_str()]].concat();
-            let own = space.map(|space| scopes.find(&path, space, target.start_line));
-            match own {
-                Some(Lead::To(own)) => home = own,
+            match scopes.find(&path, &space, target.start_line) {
+                Lead::To(own) => home = own,
                 // The text does not define the type, as a macro does.
                 _ => scopes.add(itself),
             }
         }
         let kind = kinds.iter().find(|(own, _)| *own == home);
         let owner_kind = kind.map(|(_, kind)| *kind).filter(|_| owner.is_some());
+
+        let implements = |sym: &SymbolRecord, space: &Space| -> Option<String> {
+            let is_impl =
+                |own: &SymbolRecord| own.kind == SymbolKind::Other && own.name.starts_with("impl");
+            let own = innermost(&space.symbols, sym.start_line, is_impl)?;
+            let own = own
+                .signature
+                .as_deref()
+                .filter(|_| own.name.contains(" for "))?;
+            Some(without_attributes(own).to_string())
+        };
+        let mut is_one_of_several = false;
+        let own = implements(target, &space);
+        if own.is_some() && lang(&target.file) == Lang::Rust {
+            for sym in same_name.iter().filter(|sym| owner_of(sym) == owner) {
+                let space = space_at(&sym.file)?;
+                let path = [
+                    words(sym.parent_symbol.as_deref().unwrap_or_default()),
+                    vec![&*sym.name],
+                ];
+                is_one_of_several |= is_function(sym)
+                    && implements(sym, &space) != own
+                    && scopes.find(&path.concat(), &space, sym.start_line)
+                        == Lead::To(home.clone());
+            }
+        }
         Ok(Self {
             target,
             owner,
@@ -481,6 +575,7 @@ impl<'a> Judge<'a> {
             scopes,
             home,
             same_name,
+            is_one_of_several,
         })
     }
 
@@ -498,6 +593,7 @@ impl<'a> Judge<'a> {
         {
             path.remove(path.len() - 2);
         }
+        let is_member_call = name_use.path.contains('.');
         let is_import = name_use.kind == UseKind::Import;
         let mut imports = space.imports.iter();
         let import = imports.find(|import| is_import && import.target == name_use.path);
@@ -505,7 +601,29 @@ impl<'a> Judge<'a> {
         let is_member = name_use.path.contains('.') && matches!(language, Lang::Rust | Lang::C);
         // The module in `from name import other`; a script exports what it defines.
         let is_module = is_import && language != Lang::Script;
+        // `name!` is a macro, and `name::other` is in a module or a type.
+        let is_macro = self.target.kind == SymbolKind::Macro;
+        let is_value = is_function(self.target)
+            || matches!(self.target.kind, SymbolKind::Const | SymbolKind::Var);
+        let is_other = match name_use.behind {
+            Behind::Bang => !is_macro,
+            Behind::Member => is_macro || is_value,
+            Behind::Other => is_macro && !is_import && language == Lang::Rust,
+        };
+        // In Rust a field can have the name of a method: only the method is called.
+        let signature = self.target.signature.as_deref().unwrap_or_default();
+        let is_method = is_function(self.target) || has_word(signature, "fn");
+        let is_other = is_other
+            || is_method && name_use.is_key
+            || language == Lang::Rust
+                && self.owner.is_some()
+                && match name_use.kind {
+                    UseKind::Field => is_method,
+                    UseKind::Call => is_member_call && !is_method,
+                    _ => false,
+                };
         let lead = match (&name_use.on_self, import) {
+            _ if is_other => Lead::Unclear,
             (Some(own), _) => {
                 let path = [&words(own)[..], &[self.target.name.as_str()]].concat();
                 self.scopes.find(&path, space, line)
@@ -515,26 +633,13 @@ impl<'a> Judge<'a> {
             _ => self.scopes.find(&path, space, line),
         };
         match lead {
-            Lead::To(home) | Lead::Near(home) if home == self.home => Sure::Resolved,
+            Lead::To(home) if home == self.home => match self.is_one_of_several {
+                true => Sure::Open,
+                false => Sure::Resolved,
+            },
             Lead::To(_) | Lead::Outside => Sure::Late,
-            Lead::Unknown if !name_use.is_unclear && self.is_far(import, &path, space) => {
-                Sure::Late
-            }
             _ => Sure::Open,
         }
-    }
-
-    /// Whether `import`, or else the one that `path` begins with, has no word in common with the
-    /// path of the target, as that of `json` in `json.load`. It only orders a list.
-    fn is_far(&self, import: Option<&ImportAlias>, path: &[&str], space: &Space) -> bool {
-        let mut all = space.imports.iter();
-        let named = || all.find(|import| path.first() == Some(&import.alias.as_str()));
-        let Some(import) = import.or_else(named) else {
-            return false;
-        };
-        let mut near = self.target.file.split(['/', '.']);
-        let words = import.target.split(['/', '.', ':']);
-        !near.any(|own| !own.is_empty() && words.clone().any(|word| word == own))
     }
 
     /// What each place of the name has to do with the target.
@@ -573,15 +678,16 @@ impl<'a> Judge<'a> {
 
 /// The uses of `target`, and with `by_helper` also the tests that reach it by a helper.
 pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<Uses, ToolError> {
-    let scan = Scan::of(names, &target.name, |_| true)?;
-    let judge = Judge::new(names, target, &scan)?;
+    let mut scan = Scan::of(names, &target.name, |_| true)?;
+    let files = Files::new(names);
+    let judge = Judge::new(&files, target, &scan)?;
     let judged = judge.all(&scan);
     let mut uses = Uses {
         resolved: Vec::new(),
         others: Vec::new(),
         definitions: BTreeSet::new(),
-        mentions: scan.elsewhere,
-        unread: scan.unread,
+        mentions: std::mem::take(&mut scan.elsewhere),
+        unread: std::mem::take(&mut scan.unread),
         tests: Vec::new(),
     };
     let mut helpers: BTreeMap<String, SymbolRecord> = BTreeMap::new();
@@ -651,9 +757,10 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     }
     uses.resolved.sort();
     uses.resolved.dedup();
-    // Each line once, where it comes first.
+    // Each line once, where it comes first: in `load::load()` the first is only the module.
     uses.others.sort();
-    let mut seen = HashSet::new();
+    let known = uses.resolved.iter().map(|u| (u.path.clone(), u.line));
+    let mut seen: HashSet<(String, u32)> = known.collect();
     uses.others
         .retain(|own| seen.insert((own.path.clone(), own.line)));
     let direct: HashSet<(String, Option<String>)> = uses
@@ -683,7 +790,7 @@ pub fn uses_of(names: &Names, target: &SymbolRecord, by_helper: bool) -> Result<
     uses.unread.dedup();
     for helper in &helpers {
         let scan = &scans[wanted.partition_point(|name| *name < helper.name.as_str())];
-        let judged = Judge::new(names, helper, scan)?.all(scan);
+        let judged = Judge::new(&files, helper, scan)?.all(scan);
         for (file, own) in scan.files.iter().zip(judged) {
             for (name_use, sure) in file.uses.iter().zip(own) {
                 let around = file.around(name_use.line).filter(|sym| file.is_test(sym));

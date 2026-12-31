@@ -5217,8 +5217,8 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
             "definition",
             "implemented or extended by (2)",
             "implemented or extended in tests by (1)",
-            "used by (1)",
-            "tests that use it, directly or by one helper (0)",
+            "other established uses (1)",
+            "tests established to use it, directly or by one helper (0)",
         ]
     );
     assert_eq!(
@@ -5247,7 +5247,10 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
             "la/src/lib.rs:14 implements Cpu"
         ]
     );
-    assert_eq!(places(&data, "used by"), ["la/src/lib.rs:20 type in run"]);
+    assert_eq!(
+        places(&data, "other established uses"),
+        ["la/src/lib.rs:20 type in run"]
+    );
     assert_eq!(
         places(&run("a/run.go::Runner"), "implemented by"),
         ["a/run.go:9 struct Job"]
@@ -5277,7 +5280,8 @@ fn explain_gives_the_doc_the_definition_and_who_uses_it() {
     assert_eq!(data.symbols.len(), 3);
     let data = run("run");
     assert_eq!(lines_in(&data, "definition").len(), 3);
-    assert!(places(&data, "callers (0)").is_empty());
+    let empty = |own: &intel_proto::Section| own.title == "established callers (0)";
+    assert!(data.sections.iter().any(empty), "{:?}", data.sections);
 }
 
 // verifies: AIRA-433
@@ -5299,7 +5303,7 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
     };
     let data = run("resume_input");
     assert_eq!(
-        lines_in(&data, "tests that"),
+        lines_in(&data, "tests established"),
         [
             "tests/test_a.py:5 test_input",
             "tests/test_a.py:21 test_by_helper via check",
@@ -5313,17 +5317,20 @@ fn tests_are_those_that_call_it_and_not_those_with_a_like_name() {
         ["pytest tests/test_a.py tests/test_b.py tests/test_c.py"]
     );
     assert_eq!(
-        lines_in(&run("resume"), "tests that"),
+        lines_in(&run("resume"), "tests established"),
         ["tests/test_a.py:9 test_other"]
     );
     let data = run("Box.open");
-    assert!(lines_in(&data, "tests that").is_empty());
+    assert!(lines_in(&data, "tests established").is_empty());
     assert_eq!(
         lines_in(&data, OTHERS_IN_TESTS),
         ["tests/test_b.py:6 call in test_open | thing.open()"]
     );
     let data = run("Run");
-    assert_eq!(lines_in(&data, "tests that"), ["go/a_test.go:3 TestRun"]);
+    assert_eq!(
+        lines_in(&data, "tests established"),
+        ["go/a_test.go:3 TestRun"]
+    );
     assert_eq!(lines_in(&data, "run them"), ["go test ./go"]);
 }
 
@@ -5580,12 +5587,17 @@ fn a_cut_list_of_places_drops_the_less_likely_and_says_so() {
     assert_eq!(own.lines[0], "app/z.py:5 call in one | job.run()");
     assert_eq!(own.lines[1], "app/z.py:6 call in one | Job.run(job)");
     assert_eq!(own.lines[2], "app/a000.py:4,5");
-    let more = 400 - (own.lines.len() - 3);
-    assert_eq!(own.lines.last().unwrap(), &format!("and {more} more files"));
     assert!(out.truncated);
-    let said =
-        format!("left out: {more} files in `{OTHERS}, the likelier first`; raise budget_tokens");
-    assert_eq!(out.data.warnings, std::slice::from_ref(&said));
+    let said = [
+        format!(
+            "cut in `{}`: {} of 402 lines are shown",
+            own.title,
+            own.lines.len()
+        ),
+        "output truncated to fit budget_tokens=1000; ask for less or raise it (maximum 8192)"
+            .into(),
+    ];
+    assert_eq!(out.data.warnings, said);
 
     let mut lists = String::new();
     for section in &out.data.sections {
@@ -5598,7 +5610,10 @@ fn a_cut_list_of_places_drops_the_less_likely_and_says_so() {
     }
     params.as_text = true;
     let text = handle_inspect(&store, &scope, &params).unwrap().data.text;
-    assert_eq!(text, format!("{lists}note: {said}\n"));
+    assert_eq!(
+        text,
+        format!("{lists}note: {}\nnote: {}\n", said[0], said[1])
+    );
 }
 
 /// Review round 5: a type can use its member through its trait or base class, and these through
@@ -5649,6 +5664,35 @@ fn f(s: &Sqlite, d: &dyn Store) {{
         ),
     ] {
         check_marks(tag, target, &[("src/lib.rs", &traits(own))]);
+    }
+
+    // No zero stands above the calls without saying that it is of what is established.
+    let source = traits([""; 6]);
+    let index = indexed("through-explain", &[("src/lib.rs", &source)]);
+    for (operation, titles) in [
+        (
+            InspectOperation::Explain,
+            ["tests established to use it, directly or by one helper (0)"; 2],
+        ),
+        (
+            InspectOperation::Refs,
+            ["call (2)", "other definitions of the name (1)"],
+        ),
+        (
+            InspectOperation::Tests,
+            ["tests established to use it, directly or by one helper (0)"; 2],
+        ),
+    ] {
+        for target in ["Sqlite.load", "Store.load"] {
+            let data = listed(&index, operation, target);
+            let own: Vec<&str> = data.sections.iter().map(|own| &*own.title).collect();
+            for title in titles {
+                assert!(own.contains(&title), "{target}: {own:?}");
+            }
+            for title in own.iter().filter(|title| title.ends_with("(0)")) {
+                assert!(title.contains("established"), "{title}");
+            }
+        }
     }
 
     let python = |own: [&str; 4]| {
@@ -5825,7 +5869,7 @@ fn only_a_path_or_self_resolves_a_member() {
 
     let data = listed(&index, InspectOperation::Tests, "src/a.rs::Queue.push");
     assert_eq!(
-        lines_in(&data, "tests that use it"),
+        lines_in(&data, "tests established to use it"),
         ["tests/queue.rs:5 real_push"]
     );
     assert_eq!(
@@ -5837,8 +5881,56 @@ fn only_a_path_or_self_resolves_a_member() {
         ]
     );
     let data = listed(&index, InspectOperation::Explain, "Seen.is_empty");
-    assert!(places(&data, "callers (0)").is_empty());
+    let empty = |own: &intel_proto::Section| own.title == "established callers (0)";
+    assert!(data.sections.iter().any(empty), "{:?}", data.sections);
     assert_eq!(places(&data, OTHERS), ["src/c.rs:15 call in seen"]);
+}
+
+/// A count is of places in each operation, and what is left out of a list says where it is.
+// verifies: AIRA-433
+#[test]
+fn explain_and_refs_count_the_same_places() {
+    let python = |own: std::ops::Range<u32>, prefix: &str, call: &str| -> String {
+        let one = |n: u32| format!("def {prefix}{n}(x):\n    {call}\n    {call}\n\n\n");
+        own.map(one).collect()
+    };
+    let lone = "class Lone:\n    def only(self):\n        pass\n\n\n";
+    let made = python(0..30, "use_", "Lone.only(x)");
+    let tests = python(0..30, "test_", "Lone.only(None)");
+    let index = indexed(
+        "same-count",
+        &[
+            ("src/lone.py", &format!("{lone}{made}")),
+            ("src/other.py", &python(0..30, "far_", "x.only()")),
+            (
+                "tests/test_lone.py",
+                &format!("from src.lone import Lone\n\n\n{tests}"),
+            ),
+        ],
+    );
+    let run = |operation, tokens| {
+        let mut params = inspect_op(operation, "Lone.only");
+        params.budget_tokens = Some(tokens);
+        handle_inspect(&index.2, &index.1, &params).unwrap().data
+    };
+    let explained = run(InspectOperation::Explain, 3000);
+    let refs = run(InspectOperation::Refs, 24_000);
+    let count = |data: &intel_proto::InspectResult, title: &str| -> usize {
+        let mut own = data.sections.iter();
+        let own = own.find(|own| own.title.starts_with(title)).unwrap();
+        let count = own.title.rsplit(['(', ')']).nth(1).unwrap();
+        count.parse().unwrap()
+    };
+    assert_eq!(count(&explained, "established callers"), 60);
+    assert_eq!(count(&refs, "call"), 60);
+    assert_eq!(count(&explained, OTHERS), 60);
+    assert_eq!(count(&refs, OTHERS), 60);
+
+    let last = |title: &str| *lines_in(&explained, title).last().unwrap();
+    let callers = last("established callers");
+    assert!(callers.starts_with("and ") && callers.ends_with("more: operation `refs`"));
+    let tests = last("tests established to use it");
+    assert!(tests.starts_with("and ") && tests.ends_with("more: operation `tests`"));
 }
 
 /// Review round 2, blocker 2: what is not resolved is in a list of its own, in tests too.
@@ -5986,7 +6078,10 @@ mod tests {
         places(&data, "implemented or extended in tests by"),
         ["src/lib.rs:34 implements Mock"]
     );
-    assert_eq!(places(&data, "used by"), ["src/lib.rs:11 type in run"]);
+    assert_eq!(
+        places(&data, "other established uses"),
+        ["src/lib.rs:11 type in run"]
+    );
     let methods = |data: &intel_proto::InspectResult| {
         let own = lines_in(data, "definition").into_iter();
         own.filter(|l| l.starts_with("methods:")).count()
@@ -6002,7 +6097,7 @@ mod tests {
         ["src/lib.rs:37 implements Mock"]
     );
     assert_eq!(
-        places(&data, "used by"),
+        places(&data, "other established uses"),
         ["src/lib.rs:25 type in impl dyn Backend"]
     );
     assert_eq!(methods(&data), 0, "{:?}", data.sections);
@@ -6057,8 +6152,8 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "go/a/a.go::Open",
         &["go/b/b.go:6 call in Run"],
-        // `a` is a variable of an unknown type; the other import has a word of this path.
-        &["go/b/b.go:10 call in Not", "go/c/c.go:6 call in Run"],
+        // `a` is a variable of an unknown type; the other import is of no package here.
+        &["go/b/b.go:10 call in Not", "go/c/c.go:6"],
     );
     assert_eq!(
         places(&refs("go/a/a.go::Store"), "type"),
@@ -6067,7 +6162,7 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     calls(
         "py/json.py::dumps",
         &["py/app.py:8 call in a", "py/app.py:9 call in a"],
-        &["py/app.py:7 call in a"],
+        &["py/app.py:7"],
     );
     calls(
         "web/api.ts::poll",
@@ -6083,7 +6178,7 @@ fn an_import_leads_to_one_module_and_not_to_every_one_of_its_name() {
     // A module in a file knows by `super::*` what the file imports.
     let data = listed(&index, InspectOperation::Tests, "core/src/load.rs::load");
     assert_eq!(
-        lines_in(&data, "tests that use it"),
+        lines_in(&data, "tests established to use it"),
         ["app/src/main.rs:16 reads"]
     );
 }
@@ -6104,7 +6199,7 @@ fn source_lines_of_uses_are_masked() {
     for (operation, title) in [
         (InspectOperation::Refs, "call"),
         (InspectOperation::Refs, "uses in tests"),
-        (InspectOperation::Explain, "callers"),
+        (InspectOperation::Explain, "established callers"),
     ] {
         let data = listed(&index, operation, "lib.py::send");
         let lines = lines_in(&data, title);
@@ -6169,7 +6264,7 @@ fn a_fixture_is_used_by_the_tests_that_can_see_it() {
         ),
     ] {
         let data = listed(&index, InspectOperation::Tests, target);
-        assert_eq!(lines_in(&data, "tests that use it"), [expected]);
+        assert_eq!(lines_in(&data, "tests established to use it"), [expected]);
     }
 }
 
@@ -6292,7 +6387,7 @@ fn f<T: Go>(k: Kind, v: T) {
     [k].map(Kind::run); // R
     Shape::run(&k); // U
     K2::run(&k); // U
-    Handed::run(&k); // U
+    Handed::run(&k); // R
     crate::shapes::Shape::run(&k); // U
     T::run(&v); // U
     <Kind as Go>::run(&k); // U
@@ -6323,7 +6418,7 @@ pub mod kinds;
 pub mod shapes;
 pub mod user;
 fn f() {
-    core::Kind::run(); // U
+    core::Kind::run(); // R
     alloc::Kind::run(); // U
 }
 ";
@@ -6367,6 +6462,435 @@ enum Side { First } // D
             ("src/kinds.rs", "pub enum Kind {\n    First,\n}\n"),
             ("src/shapes.rs", shapes),
             ("src/user.rs", user),
+        ],
+    );
+}
+
+/// Review round 6, blocker 1: a path to a module led to the only definition of the name below it,
+/// whatever the module says that the name is.
+// verifies: AIRA-433
+#[test]
+fn a_module_hands_on_only_what_it_imports() {
+    let lonely = "pub fn lonely() {}\n";
+    let user = |marks: [&str; 2]| {
+        format!(
+            "use crate::lonely; // {}\n\nfn f() {{\n    lonely(); // {}\n}}\n",
+            marks[0], marks[1]
+        )
+    };
+    let manifest =
+        "[package]\nname = \"fx\"\n[dependencies]\nserde = \"1\"\nother = { path = \"other\" }\n";
+    let mods = "pub mod deep;\nmod d;\nmod e;\n";
+    let own = [("R", ""), ("U", " // U")];
+    for (tag, import, (mark, at)) in [
+        ("other", "pub use serde::lonely;", own[1]),
+        ("other-glob", "pub use serde::*;", own[1]),
+        ("name", "pub use deep::inner::lonely;", own[0]),
+        ("glob", "pub use deep::inner::*;", own[0]),
+        ("two-globs", "pub use serde::*;\npub use deep::*;", own[0]),
+        ("two-steps", "pub use deep::lonely;", own[0]),
+        (
+            "second-name",
+            "pub use deep::inner::lonely as lone;",
+            own[1],
+        ),
+        ("for-one-name", "pub use other::thing as lonely;", own[1]),
+        ("nothing", "", own[1]),
+    ] {
+        // The import itself leads to the definition or is one more place.
+        let at = match tag {
+            "second-name" => " // R",
+            "other-glob" | "nothing" => "",
+            _ if mark == "R" && import.contains("lonely") => " // R",
+            _ => at,
+        };
+        let lib = format!("{mods}{import}{at}\n");
+        check_marks(
+            &format!("hands-{tag}"),
+            "src/deep/inner.rs::lonely",
+            &[
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", &lib),
+                (
+                    "src/deep/mod.rs",
+                    "pub mod inner;\npub use self::inner::*;\n",
+                ),
+                ("src/deep/inner.rs", lonely),
+                ("src/d.rs", &user([mark, mark])),
+                ("src/e.rs", "use super::*;\n"),
+                ("other/Cargo.toml", "[package]\nname = \"other\"\n"),
+                ("other/src/lib.rs", "pub fn thing() {}\n"),
+            ],
+        );
+    }
+
+    // The cases in stoner: a module of another crate, and a helper in the tests of this one.
+    let solve =
+        "[package]\nname = \"solve\"\n[dependencies]\nfs-output = { path = \"../output\" }\n";
+    check_marks(
+        "hands-module",
+        "solve/src/output/rollup_tests.rs::caveat",
+        &[
+            ("solve/Cargo.toml", solve),
+            ("solve/src/lib.rs", "mod output;\nmod grade;\n"),
+            ("solve/src/output/mod.rs", "use fs_output::caveat; // U\nmod rollup_tests;\n"),
+            (
+                "solve/src/output/rollup_tests.rs",
+                "fn caveat() {}\nfn f() {\n    caveat(); // R\n    super::caveat::render(); // U\n}\n",
+            ),
+            (
+                "solve/src/grade.rs",
+                "fn f() {\n    crate::output::caveat::render(); // U\n    let _ = crate::output::caveat::Caveat {}; // U\n}\n",
+            ),
+            ("output/Cargo.toml", "[package]\nname = \"fs-output\"\n"),
+            ("output/src/lib.rs", "pub mod caveat; // D\n"),
+            ("output/src/caveat.rs", "pub fn render() {}\npub struct Caveat {}\n"),
+        ],
+    );
+    // A module and a function of one name.
+    check_marks(
+        "hands-both",
+        "src/load.rs::load",
+        &[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", "mod load; // D\npub use load::load; // R\nmod user;\n"),
+            ("src/load.rs", "pub fn load() {}\npub fn other() {}\nmacro_rules! load { () => {}; } // D\n"),
+            (
+                "src/user.rs",
+                "use crate::load; // R\nfn f() {\n    load(); // R\n    crate::load(); // R\n    crate::load::load(); // R\n    crate::load::other(); // U\n    load!(); // U\n}\n",
+            ),
+        ],
+    );
+    // Only a module and those in it know its private names, and a macro can be in the root.
+    let near = "use crate::deep::Fault; // R\npub fn near() {}\nmod low {\n    use super::*;\n    fn f(x: Fault) {} // R\n}\n";
+    check_marks(
+        "hands-private",
+        "src/deep.rs::Fault",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub mod deep;\nmod near;\nmod user;\nmod last;\n",
+            ),
+            ("src/deep.rs", "pub struct Fault;\n"),
+            ("src/near.rs", near),
+            (
+                "src/user.rs",
+                "use crate::near::*;\nuse serde::*;\nfn f(x: Fault) {} // U\n",
+            ),
+            (
+                "src/last.rs",
+                "use serde::*;\nuse crate::deep::*;\nfn f(x: Fault) {} // R\n",
+            ),
+        ],
+    );
+    check_marks(
+        "hands-macro",
+        "src/deep.rs::shout",
+        &[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", "pub mod deep;\nmod user;\npub fn shout() {} // D\n"),
+            (
+                "src/deep.rs",
+                "#[macro_export]\nmacro_rules! shout {\n    () => {};\n}\nfn f() {\n    shout!(); // R\n}\n",
+            ),
+            (
+                "src/user.rs",
+                "fn f() {\n    crate::shout!(); // R\n    crate::shout(); // U\n}\n",
+            ),
+        ],
+    );
+    // A program is not the library beside it.
+    let program = "fn run() {} // D\nfn main() {\n    run(); // U\n    crate::run(); // U\n    fx::run(); // R\n}\n";
+    check_marks(
+        "hands-program",
+        "src/lib.rs::run",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub fn run() {}\nfn f() {\n    run(); // R\n}\n",
+            ),
+            ("src/bin/tool.rs", program),
+        ],
+    );
+    check_marks(
+        "hands-main",
+        "src/lib.rs::run",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub fn run() {}\nfn f() {\n    run(); // R\n}\n",
+            ),
+            (
+                "src/main.rs",
+                &program.replace("fx::run(); // R", "fx::run(); // U"),
+            ),
+        ],
+    );
+
+    let solo = "def solo():\n    pass\n\n\ndef _low():\n    pass\n";
+    for (tag, package, mark, at) in [
+        ("other", "from yaml import solo", "U", "  # U"),
+        (
+            "other-star",
+            "from app.sub.mod import *\nfrom yaml import *",
+            "U",
+            "",
+        ),
+        ("name", "from app.sub.mod import solo", "R", "  # R"),
+        ("near", "from .sub.mod import solo", "R", "  # R"),
+        ("star", "from .sub.mod import *", "R", ""),
+        ("nothing", "", "U", ""),
+    ] {
+        let package = format!("{package}{at}\n");
+        let user = format!("import app\nfrom app import solo  # {mark}\n\nsolo()  # {mark}\napp.solo()  # {mark}\n");
+        check_marks(
+            &format!("hands-python-{tag}"),
+            "app/sub/mod.py::solo",
+            &[
+                ("app/__init__.py", &package),
+                ("app/sub/__init__.py", ""),
+                ("app/sub/mod.py", solo),
+                ("user.py", &user),
+            ],
+        );
+    }
+    let star = [
+        ("app/__init__.py", ""),
+        ("app/mod.py", solo),
+        ("a.py", "from app.mod import *\n\n_low()  # U\n"),
+        ("b.py", "from app.mod import _low  # R\n\n_low()  # R\n"),
+    ];
+    check_marks("hands-python-low", "app/mod.py::_low", &star);
+    check_marks(
+        "hands-python-all",
+        "app/mod.py::solo",
+        &[
+            (
+                "app/mod.py",
+                "__all__ = [\"other\"]\n\n\ndef solo():\n    pass\n",
+            ),
+            ("a.py", "from app.mod import *\n\nsolo()  # U\n"),
+        ],
+    );
+
+    let api =
+        "export function poll() {}\nexport default function start() {}\nfunction hidden() {}\n";
+    for (tag, index, mark, at) in [
+        ("name", "export { poll } from './api';", "R", " // U"),
+        ("star", "export * from './api';", "R", ""),
+        (
+            "own",
+            "import { poll } from './api';\nexport { poll };",
+            "R",
+            " // U",
+        ),
+        ("other", "export { poll } from 'zod';", "U", " // U"),
+        (
+            "for-one-name",
+            "export { start as poll } from './api';",
+            "U",
+            " // U",
+        ),
+        (
+            "private",
+            "import { poll } from './api';\nexport const x = 1;",
+            "U",
+            "",
+        ),
+        (
+            "two-stars",
+            "export * from './api';\nexport * from 'zod';",
+            "U",
+            "",
+        ),
+        ("nothing", "", "U", ""),
+    ] {
+        let index = match tag {
+            "own" => "import { poll } from './api'; // R\nexport { poll }; // R\n".to_string(),
+            "private" => index.replacen(";\n", "; // R\n", 1),
+            _ => format!("{index}{at}\n"),
+        };
+        let user = format!("import {{ poll }} from './web'; // {mark}\nimport * as web from './web/index';\npoll(); // {mark}\nweb.poll(); // {mark}\n");
+        check_marks(
+            &format!("hands-script-{tag}"),
+            "web/api.ts::poll",
+            &[
+                ("web/api.ts", api),
+                ("web/index.ts", &index),
+                ("user.ts", &user),
+            ],
+        );
+    }
+    check_marks(
+        "hands-script-default",
+        "web/api.ts::poll",
+        &[
+            ("web/api.ts", api),
+            ("web/api.test.ts", "function poll() {} // D\npoll(); // U\n"),
+            ("a.ts", "import poll from './web/api'; // U\npoll(); // U\n"),
+            (
+                "b.ts",
+                "import * as poll from './web/api'; // U\npoll.poll(); // R\npoll.other(); // U\n",
+            ),
+        ],
+    );
+    check_marks(
+        "hands-script-start",
+        "web/api.ts::start",
+        &[
+            ("web/api.ts", api),
+            (
+                "a.ts",
+                "import start from './web/api'; // R\nstart(); // R\n",
+            ),
+            (
+                "b.ts",
+                "import { start } from './web/api'; // U\nstart(); // U\n",
+            ),
+        ],
+    );
+    check_marks(
+        "hands-script-hidden",
+        "web/api.ts::hidden",
+        &[
+            ("web/api.ts", api),
+            (
+                "a.ts",
+                "import * as api from './web/api';\napi.hidden(); // U\n",
+            ),
+        ],
+    );
+
+    check_marks(
+        "hands-go-package",
+        "a/a.go::open",
+        &[
+            ("go.mod", "module example.org/fx\n"),
+            ("a/a.go", "package a\n\nfunc open() {}\n"),
+            ("a/b.go", "package a\n\nfunc use() { open() } // R\n"),
+            ("a/in_test.go", "package a\n\nfunc use2() { open() } // R\n"),
+            (
+                "a/out_test.go",
+                "package a_test\n\nfunc open() {} // D\n\nfunc use3() { open() } // U\n",
+            ),
+        ],
+    );
+}
+
+/// In Rust a field can have the name of a method, and two implementations give one type two
+/// methods of one name.
+// verifies: AIRA-433
+#[test]
+fn a_field_is_no_method_and_one_of_several_methods_is_not_known() {
+    let kind = |own: [&str; 2]| {
+        let [method, field] = own;
+        format!(
+            "\
+pub struct Kind {{
+    size: u32,{}
+}}
+impl Kind {{
+    pub fn size(&self) -> u32 {{{}
+        self.size{field}
+    }}
+    fn again(&self) -> u32 {{
+        let Kind {{ size }} = self;{field}
+        let own = Kind {{ size: 1 }};{field}
+        format!(\"{{}}\", self.size);{field}
+        let own = Kind::size;{method}
+        assert!(self.size() > 1);{method}
+        self.size(){method}
+    }}
+}}
+",
+            if field == " // R" { "" } else { " // D" },
+            if method == " // R" { "" } else { " // D" },
+        )
+    };
+    let (used, open) = (" // R", " // U");
+    let own = [("src/lib.rs", kind([used, open]))];
+    let own: Vec<(&str, &str)> = own.iter().map(|(p, c)| (*p, &**c)).collect();
+    check_marks("key-method", "src/lib.rs:5", &own);
+
+    let fault = "\
+pub struct Fault;
+impl From<u8> for Fault {
+    fn from(x: u8) -> Self { Fault }
+}
+impl From<u16> for Fault {
+    fn from(x: u16) -> Self { Fault } // D
+}
+impl Fault {
+    fn go() {
+        Fault::from(1); // U
+        Self::from(1); // U
+    }
+}
+";
+    check_marks("several", "src/lib.rs:3", &[("src/lib.rs", fault)]);
+    let store = |own: [&str; 3]| {
+        let [inherent, of_trait, used] = own;
+        format!(
+            "\
+pub struct Disk;
+impl Disk {{
+    fn load(&self) {{}}{inherent}
+    fn go(&self) {{
+        self.load();{used}
+        Disk::load(self);{used}
+    }}
+}}
+impl Store for Disk {{
+    fn load(&self) {{}}{of_trait}
+}}
+"
+        )
+    };
+    let own = store(["", " // D", " // R"]);
+    check_marks("inherent", "src/lib.rs:3", &[("src/lib.rs", &own)]);
+    let own = store([" // D", "", " // U"]);
+    check_marks("of-trait", "src/lib.rs:10", &[("src/lib.rs", &own)]);
+
+    // The import of one function is not known in another.
+    let elsewhere = "\
+mod kinds;
+fn one() {
+    use crate::kinds::Kind;
+    Kind::run(); // R
+}
+fn two() {
+    Kind::run(); // U
+}
+";
+    let run = "pub struct Kind;\nimpl Kind {\n    pub fn run() {}\n}\n";
+    check_marks(
+        "import-elsewhere",
+        "src/kinds.rs:3",
+        &[("src/lib.rs", elsewhere), ("src/kinds.rs", run)],
+    );
+
+    let python = "\
+class Kind:
+    def size(self):
+        pass
+
+    def again(self):
+        f(self.size)  # R
+        return Kind(size=1)  # U
+";
+    check_marks("key-python", "Kind.size", &[("a.py", python)]);
+    // A module of the standard library, and one of the programs beside it.
+    let user = "import select\n\nselect.pick()  # R\n";
+    check_marks(
+        "far-python",
+        "tools/select.py::pick",
+        &[
+            ("tools/select.py", "def pick():\n    pass\n"),
+            ("tools/user.py", user),
+            ("lib/user.py", &user.replace("# R", "# U")),
         ],
     );
 }
@@ -6422,6 +6946,21 @@ func (o Other) Run() {} // D
 
 func (o Other) Again() {
 	o.Run() // U
+}
+
+func (k Kind) Bound(o Other) {
+	run := func(k Other) { k.Run() } // U
+	run(o)
+	func() { k.Run() }() // R
+	for _, k := range others {
+		k.Run() // U
+	}
+	if k := o; ok {
+		k.Run() // U
+	}
+	k.Run() // R
+	k := Other{}
+	k.Run() // U
 }
 
 type Wrap struct{ Kind }
@@ -6493,6 +7032,35 @@ class Kind:
         self.run()  # R
         self.next.run()  # U
         run()  # U
+
+    def bound(self, others):
+        def loose(self):
+            self.run()  # U
+
+        def close():
+            self.run()  # R
+
+        f = lambda self: self.run()  # U
+        g = [self.run() for self in others]  # U
+
+        class Inner:
+            def go(self):
+                self.run()  # U
+
+        return f, g, loose, close, Inner
+
+    def again_bound(self):
+        self = Other()
+        self.run()  # U
+
+    @classmethod
+    def of(cls, self):
+        cls.run(cls)  # R
+        self.run()  # U
+
+    @staticmethod
+    def free(self):
+        self.run()  # U
 
 
 class Other:
@@ -6639,6 +7207,10 @@ export class Kind {
   again() {
     this.run(); // R
     this.next.run(); // U
+    self.run(); // U
+    list.map(() => this.run()); // R
+    list.map(function* () { this.run(); }); // U
+    return class { go() { this.run(); } }; // U
   }
 }
 export class Other {

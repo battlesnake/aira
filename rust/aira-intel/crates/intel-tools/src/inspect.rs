@@ -216,17 +216,7 @@ fn inspect_single_target(
         (InspectOperation::Refs | InspectOperation::Tests, Part::Symbol) => {
             let symbol = &target.symbols[0];
             result.sections = match params.operation {
-                InspectOperation::Refs => {
-                    let (sections, cut) = explain::refs(names, symbol, listing)?;
-                    if !cut.is_empty() {
-                        reply.is_cut = true;
-                        let cut = cut.join(", ");
-                        reply
-                            .warnings
-                            .push(format!("left out: {cut}; raise budget_tokens"));
-                    }
-                    sections
-                }
+                InspectOperation::Refs => explain::refs(names, symbol, listing)?,
                 _ => explain::tests(names, symbol, listing)?,
             };
         }

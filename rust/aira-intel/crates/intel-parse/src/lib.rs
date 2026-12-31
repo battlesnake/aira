@@ -17,7 +17,7 @@ pub use markdown::{
 pub use registry::ParserRegistry;
 pub use scip::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role, DefaultScipIngester};
 pub use treesitter::{trailing_ident_segment, SupportedLanguage, TreeSitterExtractor};
-pub use uses::{MatchSite, NameUse, UseKind, Wildcard};
+pub use uses::{Behind, MatchSite, NameUse, UseKind, Wildcard};
 
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -47,6 +47,8 @@ pub struct ParsedFile {
     pub edges: Vec<EdgeRecord>,
     pub citations: Vec<CitationSite>,
     pub imports: Vec<ImportAlias>,
+    /// What a script exports: the target is `module::name` of another file, `::name` of its own.
+    pub exports: Vec<ImportAlias>,
 }
 
 #[derive(Debug, Clone, Default)]

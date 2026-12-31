@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use intel_parse::{MatchSite, UseKind, Wildcard};
-use intel_proto::{json_tokens, EdgeConfidence, Section, SymbolKind, SymbolRecord, TokenBudget};
+use intel_proto::{json_tokens, EdgeConfidence, Section, SymbolKind, SymbolRecord};
 use intel_store::StoreError;
 
 use crate::doc_comments::{header_len, whole_symbol_doc};
@@ -46,7 +46,8 @@ macro_rules! titles {
 }
 
 // Every title of these operations. The last four are the only ones with places that are not known
-// to use the symbol, and none of them says that a place does not. covers: AIRA-433
+// to use the symbol, and none of them says that a place does not. A list that is shown when it is
+// empty says so of what is established. covers: AIRA-433
 titles! {
     Place: "",
     Doc: "doc",
@@ -67,10 +68,10 @@ titles! {
     Implementors: "implemented or extended by",
     ImplementorsInTests: "implemented or extended in tests by",
     Constructed: "constructed or selected",
-    Callers: "callers",
-    UsedBy: "used by",
+    Callers: "established callers",
+    UsedBy: "other established uses",
     Plugin: "from the edges plugin",
-    Tests: "tests that use it, directly or by one helper",
+    Tests: "tests established to use it, directly or by one helper",
     RunThem: "run them",
     Others: "other places with this name, not established as uses, the likelier first",
     OthersInTests: "other places in tests with this name, not established as uses, the likelier first",
@@ -86,6 +87,7 @@ fn section(title: Title, lines: Vec<String>) -> Section {
 }
 
 fn counted(title: Title, count: usize, lines: Vec<String>) -> Section {
+    debug_assert!(count > 0 || title.text().contains("established"));
     Section {
         title: format!("{} ({count})", title.text()),
         lines,
@@ -117,6 +119,8 @@ struct Line {
     label: String,
     /// `None` to show the line of the source.
     note: Option<String>,
+    /// How many places it stands for.
+    places: usize,
 }
 
 struct List {
@@ -126,7 +130,7 @@ struct List {
     /// The first to lose detail.
     is_minor: bool,
     lines: Vec<Line>,
-    /// How many more there are.
+    /// How many more places there are.
     more: usize,
 }
 
@@ -134,7 +138,7 @@ impl List {
     fn new(title: Title, lines: Vec<Line>) -> Self {
         Self {
             title,
-            count: lines.len(),
+            count: lines.iter().map(|line| line.places).sum(),
             is_minor: false,
             lines,
             more: 0,
@@ -153,7 +157,7 @@ impl List {
     }
 
     fn cut_to(mut self, cap: usize) -> Self {
-        self.more = self.lines.len().saturating_sub(cap);
+        self.more = self.lines.iter().skip(cap).map(|line| line.places).sum();
         self.lines.truncate(cap);
         self
     }
@@ -171,6 +175,7 @@ fn use_line(own: &Use) -> Line {
         line: own.line,
         label,
         note: None,
+        places: 1,
     }
 }
 
@@ -246,7 +251,11 @@ fn render(names: &Names, lists: Vec<List>, tokens: u32) -> Vec<Section> {
             let detail = if list.is_minor { minor } else { major };
             let mut lines = lines_of(list, detail);
             if list.more > 0 {
-                lines.push(format!("and {} more: operation `refs`", list.more));
+                let operation = match list.title {
+                    Title::Tests => "tests",
+                    _ => "refs",
+                };
+                lines.push(format!("and {} more: operation `{operation}`", list.more));
             }
             counted(list.title, list.count, lines)
         });
@@ -292,6 +301,7 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
             line: site.line,
             label: use_line(own[0]).label,
             note: Some(note),
+            places: 1,
         }
     };
     let mut all: Vec<Line> = sites.into_iter().map(one).collect();
@@ -299,12 +309,8 @@ fn matches(target: &SymbolRecord, uses: &[&Use]) -> List {
     List::new(Title::Match, all)
 }
 
-/// `inspect --op refs`, and what of the lists of places does not fit.
-pub fn refs(
-    names: &Names,
-    target: &SymbolRecord,
-    tokens: u32,
-) -> Result<(Vec<Section>, Vec<String>), ToolError> {
+/// `inspect --op refs`. The last lists have all their places, whatever fits.
+pub fn refs(names: &Names, target: &SymbolRecord, tokens: u32) -> Result<Vec<Section>, ToolError> {
     let uses = uses_of(names, target, false)?;
     let mut lists = Vec::new();
     for (kind, title) in [
@@ -355,25 +361,9 @@ pub fn refs(
     let left = tokens.saturating_sub(120);
     sections.extend(render(names, lists, left));
 
-    let mut cut = Vec::new();
-    let mut fitting = |title: Title, places: Vec<(&str, u32)>, sections: &[Section]| {
-        let used: u32 = sections.iter().map(json_tokens).sum();
-        let mut budget = TokenBudget::new(tokens.saturating_sub(used + PLACE_TOKENS));
-        let mut lines = by_file(places);
-        let all = lines.len();
-        if budget.fit(&mut lines) {
-            let more = all - lines.len();
-            lines.push(format!("and {more} more files"));
-            cut.push(format!("{more} files in `{}`", title.text()));
-        }
-        lines
-    };
-    if !late.is_empty() {
+    if let Some(others) = sections.last_mut().filter(|_| !late.is_empty()) {
         let places = late.iter().map(|own| (own.path.as_str(), own.line));
-        let lines = fitting(Title::Others, places.collect(), &sections);
-        if let Some(others) = sections.last_mut() {
-            others.lines.extend(lines);
-        }
+        others.lines.extend(by_file(places));
     }
     for (title, places) in [
         (Title::Definitions, &uses.definitions),
@@ -381,11 +371,10 @@ pub fn refs(
     ] {
         if !places.is_empty() {
             let own = places.iter().map(|(path, line)| (path.as_str(), *line));
-            let lines = fitting(title, own.collect(), &sections);
-            sections.push(counted(title, places.len(), lines));
+            sections.push(counted(title, places.len(), by_file(own)));
         }
     }
-    Ok((sections, cut))
+    Ok(sections)
 }
 
 fn unread(uses: &Uses) -> Option<Section> {
@@ -401,6 +390,7 @@ fn plugin_edges(names: &Names, target: &SymbolRecord) -> Result<Vec<Line>, Store
         line: edge.line,
         label: format!("{} from {}", edge.kind, edge.src),
         note: None,
+        places: 1,
     };
     Ok(edges.into_iter().map(line).collect())
 }
@@ -454,6 +444,7 @@ fn with_tests(
             line: test.line,
             label,
             note: Some(String::new()),
+            places: 1,
         }
     };
     lists.push(List::new(Title::Tests, uses.tests.iter().map(line).collect()).cut_to(cap));
@@ -628,8 +619,9 @@ fn by_function(title: Title, uses: &[&Use]) -> List {
     }
     let line = |(key, own): (Option<(&str, &str)>, &&Use)| {
         let mut line = use_line(own);
-        if let Some(count) = key.map(|key| counts[&key]).filter(|count| *count > 1) {
-            line.label.push_str(&format!(" ({count}x)"));
+        line.places = key.map_or(1, |key| counts[&key]);
+        if line.places > 1 {
+            line.label.push_str(&format!(" ({}x)", line.places));
         }
         line
     };
@@ -768,6 +760,7 @@ fn go_implementors(
             line: sym.start_line,
             label: format!("{} {}", sym.kind.as_str(), name_in_file(sym)),
             note: Some(String::new()),
+            places: 1,
         });
     }
     Ok(found)
@@ -837,10 +830,10 @@ mod tests {
                 "implemented or extended by",
                 "implemented or extended in tests by",
                 "constructed or selected",
-                "callers",
-                "used by",
+                "established callers",
+                "other established uses",
                 "from the edges plugin",
-                "tests that use it, directly or by one helper",
+                "tests established to use it, directly or by one helper",
             ]
         );
         assert_eq!(
@@ -852,6 +845,12 @@ mod tests {
                 "in comments, strings and other files",
             ]
         );
+
+        // A place that uses it can be among the others: these are shown when they are empty.
+        for title in [Title::NoUses, Title::Callers, Title::UsedBy, Title::Tests] {
+            let own = counted(title, 0, Vec::new()).title;
+            assert!(own.contains("established"), "{own}");
+        }
 
         // The mark of a line is what the syntax is there, also in the lists that say nothing.
         let marks = [

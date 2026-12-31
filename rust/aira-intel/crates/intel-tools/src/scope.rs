@@ -2,18 +2,17 @@
 //! or imports there, followed by module path. It only says what the text establishes; a path that
 //! cannot be followed is unclear. covers: AIRA-433
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use intel_parse::ImportAlias;
 use intel_proto::{SymbolKind, SymbolRecord};
 
+use crate::refs::Files;
 use crate::util::resolve_worktree_path;
-
-/// An import can lead back to itself.
-const MAX_STEPS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -34,11 +33,54 @@ pub fn lang(path: &str) -> Lang {
     }
 }
 
-/// The symbols and imports of a file.
+/// A file, with what it defines, imports and (a script) exports.
+#[derive(Default)]
 pub struct Space {
     pub path: String,
+    pub text: String,
     pub symbols: Vec<SymbolRecord>,
     pub imports: Vec<ImportAlias>,
+    pub exports: Vec<ImportAlias>,
+}
+
+impl Space {
+    /// The package of a Go file: the tests in a directory can have one of their own.
+    fn package(&self) -> &str {
+        let mut lines = self.text.lines();
+        let own = lines.find_map(|line| line.strip_prefix("package "));
+        own.and_then(|own| own.split_whitespace().next())
+            .unwrap_or_default()
+    }
+
+    /// Whether `import *` gives this name of a Python module.
+    fn is_in_star(&self, name: &str) -> bool {
+        match self.text.contains("__all__") {
+            true => ['"', '\''].iter().any(|quote| {
+                let quoted = format!("{quote}{name}{quote}");
+                self.text.contains(&quoted)
+            }),
+            false => !name.starts_with('_'),
+        }
+    }
+
+    /// Whether a `use` in Rust hands its names on.
+    fn is_handed_on(&self, import: &ImportAlias) -> bool {
+        let line = self.text.lines().nth(import.line as usize - 1);
+        let before = line.and_then(|line| line.split("use ").next());
+        before.is_some_and(|before| before.contains("pub"))
+    }
+
+    /// Whether a script imports what another exports by default under this name.
+    fn is_default(&self, import: &ImportAlias) -> bool {
+        let is_import = |word: &str| {
+            let own = format!("{word} {}", import.alias);
+            let mut rest = self.text.split(&own).skip(1);
+            rest.any(|rest| rest.starts_with([' ', ',']))
+        };
+        !import.target.contains("::")
+            && import.alias != "*"
+            && (is_import("import") || is_import("import type"))
+    }
 }
 
 /// The parts of a path in the source.
@@ -104,7 +146,14 @@ pub fn sees(symbols: &[SymbolRecord], from: u32, line: u32) -> Option<u32> {
 /// The module path of a line as a file path, without `mod.rs` and the like.
 pub fn module_at(path: &str, symbols: &[SymbolRecord], line: u32) -> String {
     let (dir, file) = split_path(path);
-    let stem = file.split('.').next().unwrap_or_default();
+    let stem = match lang(path) {
+        // `a.test.ts` is not `a.ts`.
+        Lang::Script => {
+            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+            stem.strip_suffix(".d").unwrap_or(stem)
+        }
+        _ => file.split('.').next().unwrap_or_default(),
+    };
     let is_dir = match lang(path) {
         Lang::Go => true,
         Lang::Rust => matches!(stem, "mod" | "lib" | "main"),
@@ -124,6 +173,21 @@ pub fn module_at(path: &str, symbols: &[SymbolRecord], line: u32) -> String {
     module
 }
 
+/// Whether the module `from` is `module` or in it.
+fn is_within(from: &str, module: &str) -> bool {
+    let below = from.strip_prefix(module);
+    below.is_some_and(|below| below.is_empty() || module.is_empty() || below.starts_with('/'))
+}
+
+/// A signature in Rust, which begins with the attributes.
+pub fn without_attributes(signature: &str) -> &str {
+    let mut item = signature;
+    while let Some((_, rest)) = item.split_once("] ").filter(|_| item.starts_with("#[")) {
+        item = rest;
+    }
+    item
+}
+
 /// A definition, and from where it can be named.
 pub struct Definition {
     path: String,
@@ -131,22 +195,37 @@ pub struct Definition {
     /// Its name, after that of its type.
     words: Vec<String>,
     module: String,
+    /// What tells apart modules of one path: a library and its program, or the packages of Go.
+    package: String,
     /// Its scope, if only its file can name it.
     local: Option<u32>,
+    /// Whether another module in Rust can name it.
+    is_public: bool,
+    /// A macro that Rust puts in the root of its crate.
+    is_exported: bool,
 }
 
 impl Definition {
-    /// `sym`, or its member `member`. `symbols` are those of its file.
-    pub fn new(sym: &SymbolRecord, words: Vec<String>, symbols: &[SymbolRecord]) -> Self {
+    /// `sym`, or its member `member`, in the file `space`.
+    pub fn new(sym: &SymbolRecord, words: Vec<String>, space: &Space) -> Self {
         let signature = sym.signature.as_deref().unwrap_or_default();
         let is_static = lang(&sym.file) == Lang::C && signature.starts_with("static ");
-        let function = around(symbols, sym.start_line, &FUNCTIONS).map(|sym| sym.start_line);
+        let function = around(&space.symbols, sym.start_line, &FUNCTIONS);
+        let function = function.map(|sym| sym.start_line);
+        let package = match lang(&sym.file) {
+            Lang::Go => space.package(),
+            Lang::Rust if split_path(&sym.file).1 == "main.rs" => "main",
+            _ => "",
+        };
         Self {
             path: sym.file.clone(),
             line: sym.start_line,
             words,
-            module: module_at(&sym.file, symbols, sym.start_line),
+            module: module_at(&sym.file, &space.symbols, sym.start_line),
+            package: package.to_string(),
             local: function.or(is_static.then_some(0)),
+            is_public: without_attributes(signature).starts_with("pub"),
+            is_exported: sym.kind == SymbolKind::Macro && signature.contains("macro_export"),
         }
     }
 
@@ -154,7 +233,8 @@ impl Definition {
     /// two platforms.
     pub fn home(&self) -> String {
         let local = self.local.map_or(String::new(), |line| line.to_string());
-        format!("{}#{local}:{}", self.module, self.words.join("."))
+        let (module, package) = (&self.module, &self.package);
+        format!("{module}@{package}#{local}:{}", self.words.join("."))
     }
 }
 
@@ -163,59 +243,80 @@ impl Definition {
 pub enum Lead {
     /// To the definition with this [`Definition::home`].
     To(String),
-    /// To a module that does not define it. This is the only definition in the modules below, and
-    /// nothing here has read how it is handed on.
-    Near(String),
-    /// To the standard library of Rust, or to a crate that the manifest gets from elsewhere. An
-    /// import of all names is not asked after that.
+    /// Out of the files of the project.
     Outside,
-    /// To one of several, or on from a module that cannot be followed.
+    /// To one of several, or to something that is not known here.
     Unclear,
-    /// The file does not say what the name is.
+    /// What was read does not have the name.
     Unknown,
+    /// Back to a path that is being followed: this says nothing.
+    Again,
 }
 
 impl Lead {
     fn of(homes: impl Iterator<Item = String>) -> Self {
-        let mut homes: BTreeSet<String> = homes.collect();
-        match (homes.pop_first(), homes.is_empty()) {
-            (None, _) => Self::Unknown,
-            (Some(home), true) => Self::To(home),
-            _ => Self::Unclear,
-        }
-    }
-
-    fn home(&self) -> Option<&String> {
-        match self {
-            Self::To(home) | Self::Near(home) => Some(home),
-            _ => None,
-        }
+        Self::all(homes.map(Self::To))
     }
 
     /// Where several bindings of one name lead.
     fn all(leads: impl Iterator<Item = Self>) -> Self {
-        let same = |a: Self, b: Self| match (a.home(), b.home()) {
-            _ if a == b => a,
-            (Some(own), Some(other)) if own == other => Self::To(own.clone()),
+        let same = |a: Self, b: Self| match (a, b) {
+            (Self::Again, other) | (other, Self::Again) => other,
+            (a, b) if a == b => a,
             _ => Self::Unclear,
         };
         leads.reduce(same).unwrap_or(Self::Unknown)
     }
+
+    /// The same for places of which only one has to have the name.
+    fn any(leads: impl Iterator<Item = Self>) -> Self {
+        Self::all(leads.filter(|lead| *lead != Self::Unknown))
+    }
+
+    /// For a name that is bound: if that does not lead to a definition, it is something else.
+    fn bound(self) -> Self {
+        match self {
+            Self::Unknown => Self::Unclear,
+            lead => lead,
+        }
+    }
+
+    fn is_found(&self) -> bool {
+        matches!(self, Self::To(_))
+    }
+}
+
+/// What is known of the paths, each as seen from a module.
+#[derive(Default)]
+struct Reached {
+    known: HashMap<(String, String), Lead>,
+    /// Those that are being followed.
+    open: Vec<(String, String)>,
+    /// Those that were found while a path led back to an open one, so that a part can be missing.
+    partial: Vec<(String, String)>,
+    is_partial: bool,
+    /// The imports that are being followed, by file: one can lead back to itself, as `use load::load`
+    /// does if no file has the module.
+    imports: Vec<(String, ImportAlias)>,
 }
 
 /// The definitions of a name, and the project that uses it.
 pub struct Scopes<'a> {
     worktree: &'a Path,
+    lang: Lang,
+    /// The words of the target.
+    wanted: Vec<String>,
     defs: Vec<Definition>,
     /// The directories in which absolute imports can begin.
     roots: BTreeSet<String>,
-    steps: Cell<usize>,
-    reached: RefCell<HashMap<String, Lead>>,
+    files: &'a Files<'a>,
+    reached: RefCell<Reached>,
     manifests: RefCell<HashMap<String, Option<Rc<toml::Table>>>>,
 }
 
 impl<'a> Scopes<'a> {
-    pub fn new(worktree: &'a Path, defs: Vec<Definition>) -> Self {
+    pub fn new(files: &'a Files<'a>, target: &Definition, defs: Vec<Definition>) -> Self {
+        let worktree = files.worktree();
         let modules = defs.iter().map(|def| def.module.as_str());
         let mut roots: BTreeSet<&str> = modules
             .flat_map(|module| module.match_indices('/').map(|(at, _)| &module[..at]))
@@ -225,9 +326,11 @@ impl<'a> Scopes<'a> {
         roots.retain(|root| !worktree.join(root).join("__init__.py").exists());
         Self {
             worktree,
+            lang: lang(&target.path),
+            wanted: target.words.clone(),
             roots: roots.into_iter().map(String::from).collect(),
             defs,
-            steps: Cell::new(0),
+            files,
             reached: RefCell::default(),
             manifests: RefCell::default(),
         }
@@ -239,33 +342,38 @@ impl<'a> Scopes<'a> {
 
     /// What the path `own` means at a line of `space`.
     pub fn find(&self, own: &[&str], space: &Space, line: u32) -> Lead {
-        let steps = self.steps.get();
-        if own.is_empty() || steps >= MAX_STEPS {
-            return if own.is_empty() {
-                Lead::Unknown
-            } else {
-                Lead::Unclear
-            };
-        }
-        self.steps.set(steps + 1);
-        let found = self.find_here(own, space, line);
-        self.steps.set(steps);
-        found
+        self.find_as(own, space, line, true)
     }
 
-    fn find_here(&self, own: &[&str], space: &Space, line: u32) -> Lead {
+    /// The same, or without `all` only what the file gives to those outside of it.
+    fn find_as(&self, own: &[&str], space: &Space, line: u32, all: bool) -> Lead {
+        if own.is_empty() {
+            return Lead::Unknown;
+        }
         let lang = lang(&space.path);
         if lang == Lang::C {
             return self.find_in_c(own, space, line);
         }
         // What the file defines, or in Go the package.
-        let dir = split_path(&space.path).0;
+        let (dir, file) = split_path(&space.path);
+        let is_root = matches!(file, "lib.rs" | "main.rs");
+        let package = space.package();
+        let is_given = |is_public: bool| match lang {
+            _ if all => true,
+            Lang::Python => space.is_in_star(own[0]),
+            _ => is_public,
+        };
         let here = self.defs.iter().filter(|def| def.words == own);
         let here = here.filter_map(|def| {
-            let scope = if def.path == space.path {
+            let scope = if is_root && def.is_exported && is_within(&def.path, dir) {
+                Some(0)
+            } else if !is_given(def.is_public) {
+                None
+            } else if def.path == space.path {
                 sees(&space.symbols, def.line, line)
             } else {
-                let is_beside = lang == Lang::Go && split_path(&def.path).0 == dir;
+                let is_beside =
+                    lang == Lang::Go && split_path(&def.path).0 == dir && def.package == package;
                 (is_beside && def.local.is_none()).then_some(0)
             };
             Some((scope?, def.home()))
@@ -276,7 +384,8 @@ impl<'a> Scopes<'a> {
         // What it imports under the longest beginning of the path.
         let seen = space.imports.iter().filter_map(|import| {
             let scope = sees(&space.symbols, import.line, line)?;
-            Some((scope, words(&import.alias), import))
+            let is_given = is_given(lang == Lang::Rust && space.is_handed_on(import));
+            is_given.then(|| (scope, words(&import.alias), import))
         });
         let seen: Vec<(u32, Vec<&str>, &ImportAlias)> = seen.collect();
         for n in (1..=own.len()).rev() {
@@ -305,7 +414,7 @@ impl<'a> Scopes<'a> {
             let leads = named
                 .iter()
                 .map(|import| self.follow(import, &own[n..], space, line));
-            return Lead::all(leads.chain(both.map(Lead::To)));
+            return Lead::all(leads.chain(both.map(Lead::To))).bound();
         }
         if defined.is_some() {
             let own = here
@@ -321,20 +430,25 @@ impl<'a> Scopes<'a> {
                 && sees(&space.symbols, sym.start_line, line).is_some()
         };
         if space.symbols.iter().any(is_own) {
-            return Lead::Unknown;
+            return Lead::Unclear;
         }
-        let found = match lang == Lang::Rust && own.len() > 1 {
+        let found = match lang == Lang::Rust && own.len() > 1 && all {
             true => self.rust_path(own, space, line),
             false => Lead::Unknown,
         };
-        if found.home().is_some() || found == Lead::Outside {
+        if found.is_found() || found == Lead::Outside {
             return found;
         }
-        // An import of all names says nothing if it does not have this one.
         let globs = seen.iter().filter(|(_, alias, _)| *alias == ["*"]);
         let globs = globs.map(|(.., import)| self.follow(import, own, space, line));
-        match Lead::all(globs.filter(|lead| lead.home().is_some())) {
+        // In Rust two of them cannot give one name. In Python the last one does.
+        let from_glob = match lang {
+            Lang::Rust => Lead::any(globs.filter(Lead::is_found)),
+            _ => Lead::any(globs),
+        };
+        match from_glob {
             Lead::Unknown => found,
+            Lead::Outside => Lead::Unclear,
             from_glob => from_glob,
         }
     }
@@ -357,49 +471,73 @@ impl<'a> Scopes<'a> {
 
     /// Where an import leads, and on to its member `rest`.
     pub fn follow(&self, import: &ImportAlias, rest: &[&str], space: &Space, line: u32) -> Lead {
+        let own = (space.path.clone(), import.clone());
+        let mut reached = self.reached.borrow_mut();
+        if reached.imports.contains(&own) {
+            reached.is_partial = true;
+            return Lead::Again;
+        }
+        reached.imports.push(own);
+        drop(reached);
+        let found = self.lead_of(import, rest, space, line);
+        self.reached.borrow_mut().imports.pop();
+        found
+    }
+
+    fn lead_of(&self, import: &ImportAlias, rest: &[&str], space: &Space, line: u32) -> Lead {
         let dir = split_path(&space.path).0;
         let target = import.target.as_str();
         let with_rest = |module: &str| joined(module, &rest.join("/"));
         match lang(&space.path) {
             Lang::Go => {
-                let own = self.defs.iter().filter(|def| {
-                    let is_it = def.local.is_none() && def.words == rest;
-                    is_it && self.is_go_import(target, split_path(&def.path).0)
+                let of_package = self.defs.iter().filter(|def| {
+                    let is_test = def.path.ends_with("_test.go") && def.package.ends_with("_test");
+                    !is_test && self.is_go_import(target, split_path(&def.path).0)
                 });
+                let of_package: Vec<&Definition> = of_package.collect();
+                let own = of_package.iter();
+                let own = own.filter(|def| def.local.is_none() && def.words == rest);
                 // A package hands nothing on.
-                Lead::of(own.map(Definition::home))
+                match of_package.is_empty() {
+                    true => Lead::Outside,
+                    false => Lead::of(own.map(|def| def.home())),
+                }
             }
             Lang::Rust => self.rust_path(&[&words(target), rest].concat(), space, line),
             Lang::Python => {
                 let path = with_rest(&words(target).join("/"));
+                // Only `import *` does not give all names.
+                let all = import.alias != "*";
                 match target.len() - target.trim_start_matches('.').len() {
-                    0 => self.below_a_root(&path),
+                    0 => self.below_a_root(&path, dir, all),
                     dots => {
                         let up = "../".repeat(dots - 1);
-                        self.reach(&relative(dir, &format!("{up}{path}")))
+                        let path = relative(dir, &format!("{up}{path}"));
+                        self.reach(&path, if all { &path } else { "" })
                     }
                 }
             }
             Lang::Script => {
                 let (module, name) = target.split_once("::").unwrap_or((target, ""));
+                if module.is_empty() {
+                    // An export of what the file itself has.
+                    return self.find(&[&[name], rest].concat(), space, 0).bound();
+                }
                 let (stem, extension) = module.rsplit_once('.').unwrap_or((module, ""));
                 let is_script = matches!(extension, "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx");
                 let module = if is_script { stem } else { module };
                 let module = module.strip_suffix("/index").unwrap_or(module);
-                // What a module exports by default is taken to have the name that it is given.
-                let is_default = name.is_empty() && rest.is_empty();
-                let name = if is_default {
-                    import.alias.as_str()
-                } else {
-                    name
+                let name = match space.is_default(import) {
+                    true => "default",
+                    false => name,
                 };
                 let path = with_rest(&joined(module, name));
                 let root = module.strip_prefix("@/").or(module.strip_prefix("~/"));
                 // Any other name can be an alias from the configuration of a build tool.
                 match root {
-                    _ if module.starts_with('.') => self.reach(&relative(dir, &path)),
-                    Some(_) => self.below_a_root(&path[2..]),
-                    None => self.below_a_root(&path),
+                    _ if module.starts_with('.') => self.reach(&relative(dir, &path), ""),
+                    Some(_) => self.below_a_root(&path[2..], dir, false),
+                    None => self.below_a_root(&path, dir, false),
                 }
             }
             Lang::C => Lead::Unknown,
@@ -415,7 +553,14 @@ impl<'a> Scopes<'a> {
             let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
             above.rfind(|dir| split_path(dir).1 == *name)
         };
-        let root = dirs.iter().find_map(last).unwrap_or(split_path(path).0);
+        let mut root = dirs.iter().find_map(last).unwrap_or(split_path(path).0);
+        // A program beside the library, unless `bin` is a module of that.
+        let programs = joined(root, "bin");
+        if is_within(path, &programs) && self.files_of(&programs, Lang::Rust).is_empty() {
+            let below = &path[programs.len() + 1..];
+            let len = below.find('/').map_or(0, |len| len + 1);
+            root = &path[..programs.len() + len];
+        }
         // Every file in `tests` is a crate; its modules are in the same directory.
         let is_crate = split_path(path).0 == root && split_path(root).1 != "src";
         let within = |module: &str, rest: &[&str]| {
@@ -435,10 +580,13 @@ impl<'a> Scopes<'a> {
         };
         match own[0] {
             "std" | "core" | "alloc" if !is_module(own[0]) => Lead::Outside,
-            "crate" => self.reach(&within(if is_crate { &file } else { root }, &own[1..])),
+            "crate" => self.reach(
+                &within(if is_crate { &file } else { root }, &own[1..]),
+                &here,
+            ),
             "self" | "super" => {
                 let mut rest = own;
-                let mut at = here;
+                let mut at = here.clone();
                 let mut line = line;
                 while let [first @ ("self" | "super"), left @ ..] = rest {
                     if *first == "super" {
@@ -454,23 +602,24 @@ impl<'a> Scopes<'a> {
                         found => return found,
                     }
                 }
-                self.reach(&within(&at, rest))
+                self.reach(&within(&at, rest), &here)
             }
             first => {
-                let beside = self.reach(&within(&here, own));
-                if beside.home().is_some() || is_module(first) {
+                let beside = self.reach(&within(&here, own), &here);
+                if beside.is_found() || is_module(first) {
                     return beside;
                 }
                 match self.crate_dir(first, split_path(path).0) {
                     Some(Some(dir)) => {
-                        self.reach(&joined(&joined(&dir, "src"), &own[1..].join("/")))
+                        let path = joined(&joined(&dir, "src"), &own[1..].join("/"));
+                        self.reach(&path, &here)
                     }
                     Some(None) => Lead::Outside,
                     // `use Kind::*` after `use crate::kind::Kind`.
-                    None if space
-                        .imports
-                        .iter()
-                        .any(|i| i.alias == first && i.target != first) =>
+                    None if space.imports.iter().any(|i| {
+                        let is_it = i.alias == first && i.target != first;
+                        is_it && sees(&space.symbols, i.line, line).is_some()
+                    }) =>
                     {
                         self.find(own, space, line)
                     }
@@ -481,52 +630,142 @@ impl<'a> Scopes<'a> {
     }
 
     /// A path from a directory where imports begin, which the importing file does not name.
-    fn below_a_root(&self, path: &str) -> Lead {
-        let leads = self
-            .roots
-            .iter()
-            .map(|root| self.reach(&joined(root, path)));
-        Lead::all(leads.filter(|lead| lead.home().is_some()))
+    /// `dir` is the directory of that. A module that is only a file is one of a program beside it:
+    /// elsewhere `import select` is that of the standard library.
+    fn below_a_root(&self, path: &str, dir: &str, all: bool) -> Lead {
+        let first = path.split('/').next().unwrap_or_default();
+        let leads = self.roots.iter().filter_map(|root| {
+            let first = joined(root, first);
+            let is_package = self.worktree.join(&first).is_dir();
+            if !is_package && self.files_of(&first, self.lang).is_empty() {
+                return None;
+            }
+            let path = joined(root, path);
+            Some(match is_package || is_within(dir, root) {
+                true => self.reach(&path, if all { &path } else { "" }),
+                false => Lead::Unclear,
+            })
+        });
+        let leads: Vec<Lead> = leads.collect();
+        match leads.is_empty() {
+            true => Lead::Outside,
+            false => Lead::any(leads.into_iter()),
+        }
     }
 
-    /// Whether `path` ends in the name of a definition, with its type.
+    /// Whether `path` ends in the name of the target, with its type. A second name is not followed.
     fn is_wanted(&self, path: &str) -> bool {
         let own: Vec<&str> = path.split('/').collect();
-        self.defs.iter().any(|def| {
-            let at = own.len().checked_sub(def.words.len());
-            at.is_some_and(|at| def.words == own[at..])
-        })
+        let at = own.len().checked_sub(self.wanted.len());
+        // What a module exports by default has its name there.
+        own.contains(&"default") || at.is_some_and(|at| self.wanted == own[at..])
     }
 
-    /// The definition with the full path `path`. A module can hand on what one below it defines.
-    fn reach(&self, path: &str) -> Lead {
+    /// Where the full path `path` leads, asked in the module `from`: only a module and those in it
+    /// know its private names.
+    fn reach(&self, path: &str, from: &str) -> Lead {
         if !self.is_wanted(path) {
-            return Lead::Unknown;
+            // No more is asked than whether it is another definition, for the order of the places.
+            let is_it = |def: &&Definition| joined(&def.module, &def.words.join("/")) == path;
+            return Lead::of(self.defs.iter().filter(is_it).map(Definition::home));
         }
-        if let Some(known) = self.reached.borrow().get(path) {
+        let key = (path.to_string(), from.to_string());
+        let mut reached = self.reached.borrow_mut();
+        if let Some(known) = reached.known.get(&key) {
             return known.clone();
         }
-        let found = self.look_up(path);
+        if reached.open.contains(&key) {
+            reached.is_partial = true;
+            return Lead::Again;
+        }
+        reached.open.push(key.clone());
+        drop(reached);
+        let found = self.look_up(path, from);
         let mut reached = self.reached.borrow_mut();
-        reached.insert(path.to_string(), found.clone());
+        reached.open.pop();
+        if reached.open.is_empty() {
+            for own in std::mem::take(&mut reached.partial) {
+                reached.known.remove(&own);
+            }
+            reached.is_partial = false;
+        } else if reached.is_partial {
+            reached.partial.push(key.clone());
+        }
+        reached.known.insert(key, found.clone());
         found
     }
 
-    fn look_up(&self, path: &str) -> Lead {
-        let shared = || self.defs.iter().filter(|def| def.local.is_none());
-        let exact = shared().filter(|def| joined(&def.module, &def.words.join("/")) == path);
-        match Lead::of(exact.map(Definition::home)) {
-            Lead::Unknown => {}
-            found => return found,
+    /// Reads the nearest module on the path: it defines the rest, or its imports lead on.
+    fn look_up(&self, path: &str, from: &str) -> Lead {
+        let ends = path.rmatch_indices('/').map(|(at, _)| at).chain([0]);
+        for end in ends {
+            let (module, rest) = (&path[..end], path[end..].trim_start_matches('/'));
+            let files = self.files_of(module, self.lang);
+            if files.is_empty() {
+                continue;
+            }
+            let rest: Vec<&str> = rest.split('/').collect();
+            let all = is_within(from, module);
+            return Lead::any(files.iter().map(|space| match self.lang {
+                Lang::Script => self.exported(&rest, space),
+                _ => self.find_in(&rest, space, all),
+            }));
         }
-        let below = shared().filter(|def| {
-            let module = path.strip_suffix(&def.words.join("/"));
-            module.is_some_and(|module| def.module.starts_with(module) && !module.is_empty())
+        Lead::Unknown
+    }
+
+    /// The files that can be the module at `module`.
+    fn files_of(&self, module: &str, lang: Lang) -> Vec<Arc<Space>> {
+        const SCRIPTS: [&str; 9] = ["ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+        let (file, extensions): (&[&str], &[&str]) = match lang {
+            Lang::Python => (&["__init__"], &["py", "pyi"]),
+            Lang::Rust => (&["mod", "lib", "main"], &["rs"]),
+            Lang::Script => (&["index"], &SCRIPTS),
+            Lang::Go | Lang::C => return Vec::new(),
+        };
+        let beside = Some(module.to_string()).filter(|module| !module.is_empty());
+        let inside = file.iter().map(|file| joined(module, file));
+        let stems = beside.into_iter().chain(inside);
+        let paths = stems.flat_map(|stem| {
+            let own = extensions.iter();
+            own.map(move |extension| format!("{stem}.{extension}"))
         });
-        match Lead::of(below.map(Definition::home)) {
-            Lead::To(home) => Lead::Near(home),
-            _ => Lead::Unclear,
+        paths.filter_map(|path| self.files.get(&path)).collect()
+    }
+
+    /// What the module in the file `space` has under the path `rest`, which can begin with modules
+    /// in the same file.
+    fn find_in(&self, mut rest: &[&str], space: &Space, all: bool) -> Lead {
+        let mut line = 0;
+        while rest.len() > 1 {
+            let inner = space.symbols.iter().find(|sym| {
+                let is_it = sym.kind == SymbolKind::Module && sym.name == rest[0];
+                let has_body = sym.start_line < sym.end_line;
+                is_it && has_body && sees(&space.symbols, sym.start_line, line).is_some()
+            });
+            let Some(inner) = inner else { break };
+            line = inner.end_line;
+            rest = &rest[1..];
         }
+        self.find_as(rest, space, line, all)
+    }
+
+    /// What a script exports as `rest`.
+    fn exported(&self, rest: &[&str], space: &Space) -> Lead {
+        let exports = |name: &'_ str| -> Vec<&ImportAlias> {
+            let own = space.exports.iter();
+            own.filter(|own| own.alias == name).collect()
+        };
+        let named = exports(rest[0]);
+        if !named.is_empty() {
+            let named = named.iter();
+            return Lead::all(named.map(|own| self.follow(own, &rest[1..], space, 0))).bound();
+        }
+        if rest[0] == "default" {
+            return Lead::Unknown;
+        }
+        let stars = exports("*");
+        Lead::any(stars.iter().map(|own| self.follow(own, rest, space, 0)))
     }
 
     /// The directory of the crate that is called `name` in a file of `dir`: `Some(None)` if it is
