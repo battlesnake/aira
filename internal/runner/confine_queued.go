@@ -83,7 +83,7 @@ func queuedConfineRecord(entry ConfineQueuedEntry, now time.Time) (ConfineRecord
 		ReserveBytes: &reserve, VRAMBytes: &vram, Pushed: entry.Pushed,
 		LaneWait: entry.LaneWait, HeldByHead: entry.HeldByHead, BlockedBy: entry.BlockedBy,
 		Priority:          ConfinePriorityNormal,
-		UnevaluatedFields: []string{"populated", "rss", "cap", "cpu", ConfineCPUReservedFacet, "supervisor_live"},
+		UnevaluatedFields: []string{"populated", "rss", "peak", "subtree_populated", "cap", "cpu", ConfineCPUReservedFacet, "supervisor_live"},
 	}
 	entry.Run.stamp(&record)
 	if entry.High {

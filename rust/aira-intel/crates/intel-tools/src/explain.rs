@@ -89,9 +89,12 @@ const LEGEND: &str = "uses are matched from the text of imports and paths, no co
 fn head(names: &Names, target: &SymbolRecord) -> Section {
     let mut lines = vec![place(target), LEGEND.to_string()];
     let globs = names.cfg.exclude_globs.iter();
-    let excluded = globs.filter(|glob| !glob.trim().is_empty()).count();
-    if excluded > 0 {
-        lines.push(format!("{excluded} excluded paths not searched"));
+    let patterns = globs.filter(|glob| !glob.trim().is_empty()).count();
+    if patterns > 0 {
+        let plural = if patterns == 1 { "" } else { "s" };
+        lines.push(format!(
+            "paths matching {patterns} exclude pattern{plural} not searched"
+        ));
     }
     section(Title::Place, lines)
 }

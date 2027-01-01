@@ -110,6 +110,30 @@ func TestBoardNoticeRepeatsOnlyWhatAsksForAnAnswer(t *testing.T) {
 	b.told("closed", "late", "")
 }
 
+// verifies: AIRA-445
+//
+// Entering a project makes its earlier broadcasts new to the session, and the
+// notice looks back from the read position for them. A receipt that the session
+// was told of is not new for that, and is not told again.
+func TestBoardReceiptIsNotRetoldInANewProject(t *testing.T) {
+	b := newWakeBoard(t)
+	b.notice("asker", "p")
+	id := b.post(domain.PostInput{From: "asker", To: "helper"})
+	b.receipt(id, "helper", domain.ReceiptStateDone)
+	b.told("receipt", "asker", "1 (direct 0, subscribed 0, receipts 1)")
+	b.now = b.now.Add(time.Minute)
+	if got := b.notice("asker", "q").Text; got != "" {
+		t.Errorf("first check in a new project retells the receipt: %q", got)
+	}
+	// A broadcast there is told, and the count holds the receipt, which the poll
+	// still returns.
+	b.post(domain.PostInput{Project: "r"})
+	b.now = b.now.Add(time.Minute)
+	if got := b.notice("asker", "r").Text; !strings.Contains(got, "2 (direct 0, subscribed 1, receipts 1)") {
+		t.Errorf("first check in a project with a broadcast: %q", got)
+	}
+}
+
 // verifies: AIRA-435
 //
 // Two hooks of one session at the same moment tell it once, and what it was told

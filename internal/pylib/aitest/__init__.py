@@ -87,12 +87,19 @@ def _aira_time_for_item(item, default): return _parse_pos_int_marker(item, "aira
 def _aira_failfast_for_item(item): return item.get_closest_marker("aira_failfast") is not None
 
 
+def _aira_revision_line(environ):
+    """The start-up line that says which aira launched the pool (its buildid)."""
+    revision = environ.get("AIRA_AITEST_AIRA_REVISION", "").strip()
+    return "aitest: aira " + (revision or "unevaluated (not launched by aira confine --delegate-ram)")
+
+
 def pytest_runtestloop(session):
     workers_opt = session.config.getoption("aitest_workers")
     opt = session.config.option
     if workers_opt is None or opt.collectonly or (session.testsfailed and not opt.continue_on_collection_errors):
         return None
     collection_errors = session.testsfailed
+    print(_aira_revision_line(os.environ))
     from aitest.supervisor import Supervisor
     initial_env = session.config.stash.get(_INITIAL_AIRA_ENV_KEY, {})
     sup = Supervisor(config=session.config, initial_env=initial_env)

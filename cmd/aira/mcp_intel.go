@@ -22,7 +22,7 @@ func registerIntelMCPTools(server *mcpServer) {
 	bindings := []mcpToolBinding{
 		makeIntelToolBinding(
 			intelclient.ToolInspect,
-			"Explain a symbol or file (doc comment, definition, implementors, where it is used, tests), list every use of a name, find names and strings, and outline a file or directory in the caller's worktree. Up to 16 targets in one call.",
+			"Explain a symbol or file (doc comment, definition, implementors, where it is used, tests), list the uses of a name (matched by import and name, no compiler), find names and strings, and outline a file or directory in the caller's worktree. Up to 16 targets in one call.",
 			mcpInputSchema{
 				Type: "object",
 				Properties: map[string]mcpProperty{

@@ -98,10 +98,10 @@ func TestQueuedConfineRowsReadSupervisorFacetsLiveAndNameWhatTheyCannotRead(t *t
 	// No scope exists, so no cgroup facet is established and none is invented.
 	for _, record := range rows {
 		if record.Pending || record.RSSBytes != nil || record.Cap != nil || record.Populated != nil ||
-			record.SubtreePopulated != nil || record.CPUUsageUsec != nil || record.CPUReserved != nil || record.SupervisorLive != nil {
+			record.PeakRSS != nil || record.SubtreePopulated != nil || record.CPUUsageUsec != nil || record.CPUReserved != nil || record.SupervisorLive != nil {
 			t.Fatalf("queued row carries a scope-derived value: %+v", record)
 		}
-		for _, facet := range []string{"populated", "rss", "cap", "cpu", ConfineCPUReservedFacet, "supervisor_live"} {
+		for _, facet := range []string{"populated", "rss", "peak", "subtree_populated", "cap", "cpu", ConfineCPUReservedFacet, "supervisor_live"} {
 			if !confineContainsString(record.UnevaluatedFields, facet) {
 				t.Fatalf("%s not named unevaluated on %s: %v", facet, record.ScopeID, record.UnevaluatedFields)
 			}
@@ -169,7 +169,7 @@ func TestShimQueuedConfinesMakeNoLiveRead(t *testing.T) {
 	if row.ReserveBytes == nil || *row.ReserveBytes != 2<<30 || row.AgeSeconds == nil || *row.AgeSeconds != 5 {
 		t.Fatalf("shim row lost its non-live facets: %+v", row)
 	}
-	for _, facet := range []string{"command", "cwd", "pane", "populated", "rss", "cap", "cpu", "supervisor_live"} {
+	for _, facet := range []string{"command", "cwd", "pane", "populated", "rss", "peak", "subtree_populated", "cap", "cpu", "supervisor_live"} {
 		if !confineContainsString(row.UnevaluatedFields, facet) {
 			t.Fatalf("%s not named unevaluated: %v", facet, row.UnevaluatedFields)
 		}

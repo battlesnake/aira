@@ -263,7 +263,7 @@ func listConfinesWithDeps(ctx context.Context, slicePath string, registry []Conf
 		path := filepath.Join(slicePath, entry.Name())
 		fd, openErr := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		if openErr != nil {
-			record.UnevaluatedFields = append(record.UnevaluatedFields, "populated", "rss", "cap", "cpu")
+			record.UnevaluatedFields = append(record.UnevaluatedFields, "populated", "rss", "peak", "subtree_populated", "cap", "cpu")
 			byID[scopeID] = record
 			continue
 		}

@@ -9,9 +9,7 @@ use intel_store::{overlay::build_exclude_globset, trailing_ident_segment, IndexS
 use intel_store::{StoreError, WorktreeScope};
 
 use crate::refs::Scan;
-use crate::util::{
-    is_denied_secret_path_in_worktree, is_test_path, normalize_rel_path, resolve_worktree_path,
-};
+use crate::util::{is_test_path, normalize_rel_path, resolve_worktree_path};
 use crate::ToolError;
 
 const MAX_LISTED_CANDIDATES: usize = 12;
@@ -247,12 +245,8 @@ impl<'a> Names<'a> {
     /// The file or directory at `raw`, if there is one.
     fn path(&self, raw: &str) -> Result<Option<Resolved>, ToolError> {
         let worktree = self.worktree();
-        let canonical = std::fs::canonicalize(worktree).ok();
-        if is_denied_secret_path_in_worktree(worktree, canonical.as_deref(), Path::new(raw)) {
-            return Err(ToolError::InvalidArgument(format!(
-                "refusing to inspect sensitive secret/key file `{raw}`"
-            )));
-        }
+        // A secret file is refused by `resolve_worktree_path` when it exists, and the index
+        // holds none, so a name shaped like one (`Store.key`, a method) is not tested here.
         if raw.is_empty() || raw.contains("::") {
             return Ok(None);
         }

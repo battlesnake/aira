@@ -17,7 +17,7 @@ AIRA is a local coordination layer and resource referee for AI coding agents sha
 
 ## Quick Start
 
-Install the static `aira` binary, the memory-capped systemd slice (`aira.slice`), the per-user coordination daemon (`aira-daemon.service`), the optional Rust code-intel daemon (`aira-intel`), and post-turn messageboard hooks for any detected agent harnesses:
+Install the static `aira` binary, the memory-capped systemd slice (`aira.slice`), the per-user coordination daemon (`aira-daemon.service`), the optional Rust code-intel daemon (`aira-intel`), and messageboard hooks (run at a prompt and at a turn end) for any detected agent harnesses:
 
 ```sh
 ./install.sh
@@ -62,7 +62,7 @@ Full reference (flags, `--kill`/`--front`/`--resize`, `--budget`, `aitest` marke
 
 ### 2. Coordinate across repos and harnesses (`aira msg`)
 
-Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`ack`/`nack`/`done` — no ping-pong loops), a record of who received each message, a `poll` that marks what it returns as read, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic post-turn hooks for all four harnesses (`aira install --board-hooks`).
+Agents in Claude Code, Antigravity/Gemini, Codex, OpenCode, or plain shell scripts often need to hand off work without dirtying git worktrees. `aira msg` provides a machine-wide, out-of-git messageboard stored in `aira-daemon`'s SQLite DB with a single monotonic `seq` stream, leaf receipts (`ack`/`nack`/`done` — no ping-pong loops), a record of who received each message, a `poll` that marks what it returns as read, zero-token `wait`, a single folded MCP tool (`aira_msg`), and automatic board hooks for all four harnesses (`aira install --board-hooks`).
 
 ```sh
 aira msg post "API schema updated; ready for frontend" --to frontend --ticket FOO-42 --kind handoff
@@ -74,12 +74,12 @@ Full reference (receipt state machine, reading, subscriptions, MCP, and 4-harnes
 
 ### 3. Worktree-aware code intelligence (`aira intel`)
 
-The optional Rust companion daemon (`aira-intel`) indexes repositories by git blob SHA and overlays each caller's dirty/branch worktree synchronously so answers always reflect the live checkout, never a stale `master`. Five read-only MCP tools (`aira_inspect`, `aira_docs`, `aira_impact`, `aira_diagnose`, `aira_scout`) and matching `aira intel` subcommands return bounded outlines, explanations of a symbol with every use of it, Markdown/ledger sections, blast-radius preflights, deduplicated failure-log clusters, and mechanically verified scout briefs (with an optional local GPU sidecar).
+The optional Rust companion daemon (`aira-intel`) indexes repositories by git blob SHA and overlays each caller's dirty/branch worktree synchronously so answers always reflect the live checkout, never a stale `master`. Five read-only MCP tools (`aira_inspect`, `aira_docs`, `aira_impact`, `aira_diagnose`, `aira_scout`) and matching `aira intel` subcommands return bounded outlines, explanations of a symbol with its uses (matched by import and name), Markdown/ledger sections, blast-radius preflights, deduplicated failure-log clusters, and mechanically verified scout briefs (with an optional local GPU sidecar).
 
 ```sh
 aira intel status
 aira intel inspect DB.PollBoard                               # doc, definition, who uses it, tests
-aira intel inspect DB.PollBoard --op refs                     # every use, with its line
+aira intel inspect DB.PollBoard --op refs                     # uses, matched by import and name
 aira intel impact --op preflight                              # blast radius & test targets for dirty files
 aira intel diagnose --job-name gate                           # cluster failures + worktree source slices
 ```
@@ -108,7 +108,7 @@ AIRA splits cleanly into **machine-wide** tools that work in any directory (`con
 ```text
   Agents & Humans (Claude Code | Antigravity | Codex | OpenCode | Terminal)
         │              │                 │                    │
-     CLI / TUI     MCP stdio       Post-turn hooks       aira skill
+     CLI / TUI     MCP stdio         Board hooks         aira skill
         └──────────────┴────────┬────────┴────────────────────┘
                                 ▼
                    ┌─────────────────────────┐

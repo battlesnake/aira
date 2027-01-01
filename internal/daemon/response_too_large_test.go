@@ -136,7 +136,9 @@ func TestOversizedWatchReplyIsRefusedByName(t *testing.T) {
 // cannot add a second frame), false when the fallback write itself fails, and
 // false (with no fallback sent) for a non-size failure.
 func TestWriteOrRefuseTooLargeReturnValue(t *testing.T) {
-	tooLarge := func() error { return &frameTooLargeError{What: "frame", Size: MaxFrameBytes + 1, Limit: MaxFrameBytes} }
+	tooLarge := func(io.Writer) error {
+		return &frameTooLargeError{What: "frame", Size: MaxFrameBytes + 1, Limit: MaxFrameBytes}
+	}
 
 	serverConn, clientConn := net.Pipe()
 	received := make(chan ResponseFrame, 1)
@@ -145,7 +147,7 @@ func TestWriteOrRefuseTooLargeReturnValue(t *testing.T) {
 		_ = readResponse(clientConn, &response)
 		received <- response
 	}()
-	if !writeOrRefuseTooLarge(serverConn, tooLarge) {
+	if !writeOrRefuseTooLarge(serverConn, time.Second, tooLarge) {
 		t.Fatal("a successful fallback write must report true")
 	}
 	if response := <-received; response.Code != CodeResponseTooLarge {
@@ -157,21 +159,85 @@ func TestWriteOrRefuseTooLargeReturnValue(t *testing.T) {
 	closedServer, closedClient := net.Pipe()
 	_ = closedClient.Close()
 	_ = closedServer.Close()
-	if writeOrRefuseTooLarge(closedServer, tooLarge) {
+	if writeOrRefuseTooLarge(closedServer, time.Second, tooLarge) {
 		t.Fatal("a failed fallback write must report false")
 	}
 
 	plainServer, plainClient := net.Pipe()
 	defer plainServer.Close()
 	defer plainClient.Close()
-	if writeOrRefuseTooLarge(plainServer, func() error { return errors.New("broken pipe") }) {
+	if writeOrRefuseTooLarge(plainServer, time.Second, func(io.Writer) error { return errors.New("broken pipe") }) {
 		t.Fatal("a non-size failure must report false")
 	}
 	_ = plainClient.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 	if n, _ := plainClient.Read(make([]byte, 1)); n != 0 {
 		t.Fatal("a fallback frame was sent for a non-size failure")
 	}
-	if !writeOrRefuseTooLarge(plainServer, func() error { return nil }) {
+	if !writeOrRefuseTooLarge(plainServer, time.Second, func(io.Writer) error { return nil }) {
 		t.Fatal("a successful write must report true")
+	}
+}
+
+// verifies: AIRA-443 — the write budget starts at the first byte, not before
+// the encode: a reply whose encode outlasts the budget is still written, and so
+// is the refusal of one that turned out too large. Mutation: stamp the deadline
+// before calling write, and both fail.
+func TestWriteBudgetStartsAfterTheEncode(t *testing.T) {
+	const budget = 20 * time.Millisecond
+	slowEncode := func(then func(io.Writer) error) func(io.Writer) error {
+		return func(w io.Writer) error {
+			time.Sleep(3 * budget)
+			return then(w)
+		}
+	}
+	for name, write := range map[string]func(io.Writer) error{
+		"written": slowEncode(func(w io.Writer) error { return writeFrame(w, errorFrame("E_X", "slow but written")) }),
+		"too large": slowEncode(func(io.Writer) error {
+			return &frameTooLargeError{What: "frame", Size: MaxFrameBytes + 1, Limit: MaxFrameBytes}
+		}),
+	} {
+		serverConn, clientConn := net.Pipe()
+		received := make(chan ResponseFrame, 1)
+		go func() {
+			var response ResponseFrame
+			_ = readResponse(clientConn, &response)
+			received <- response
+		}()
+		if !writeOrRefuseTooLarge(serverConn, budget, write) {
+			t.Errorf("%s: the write failed after a slow encode", name)
+		}
+		_ = serverConn.Close() // net.Pipe: a write returns once it has been read
+		if response := <-received; response.Code == "" {
+			t.Errorf("%s: no frame arrived", name)
+		}
+		_ = clientConn.Close()
+	}
+}
+
+// verifies: AIRA-443
+//
+// A peer that reads nothing must not hold a writer past its budget: the
+// frame and the too-large refusal that replaces it both carry a deadline.
+func TestWriteToAPeerThatNeverReadsEndsWithinTheBudget(t *testing.T) {
+	const budget = 20 * time.Millisecond
+	for name, write := range map[string]func(io.Writer) error{
+		"written": func(w io.Writer) error { return writeFrame(w, errorFrame("E_X", "never read")) },
+		"too large": func(io.Writer) error {
+			return &frameTooLargeError{What: "frame", Size: MaxFrameBytes + 1, Limit: MaxFrameBytes}
+		},
+	} {
+		serverConn, clientConn := net.Pipe()
+		done := make(chan bool, 1)
+		go func() { done <- writeOrRefuseTooLarge(serverConn, budget, write) }()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Errorf("%s: reported written to a peer that read nothing", name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: the write outlived its %v budget by 5s", name, budget)
+		}
+		_ = serverConn.Close()
+		_ = clientConn.Close()
 	}
 }

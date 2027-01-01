@@ -39,11 +39,13 @@ only for runs it records (section 4.1). E17 gives the main figures with the daem
 | E12 | Any small job, no history test, N=4. Each keeping its place until it ends: saving 13%, added load 58 core-seconds a minute, because the pool fills with long jobs. Each leaving the count at 60 s: **saving 89%**, 70% of small jobs overbooked, wait p90 57 s, but added load mean 193 and worst 568 core-seconds a minute (E3's whole slice: 596), and 1,833 slot-hours past 60 s | replay, `09_replay` |
 | E13 | If overbooked runs take longer under the extra contention, N=4 still saves 29% at 1.5 times, 28% at 2 times and 26% at 3 times their recorded length | replay, `10_checks` |
 | E14 | The slot ledger already sits over its ceiling in about 0.5% of minutes (41 of 8,515; mostly 1 over, at worst more than 7), which today's rules allow after a restart or when an idle job resumes | measured, `07_binding` |
-| E15 | Same replay as E7 and E8 with one live rule it left out: the lane grants nothing while its reference waiter is over 10 minutes old and RAM-blocked (section 5). That held in 17% of the minutes, and 12% of the N=4 grants fell in them. Saving / eligible jobs' p80 / p90 / p95 wait: N=2 23% / 52 / 175 / 607 s; **N=4 27% / 10 / 46 / 213 s**; N=8 28% / 0 / 16 / 140 s | replay, `13_aged_head` |
-| E16 | Cores used by an eligible one-slot job, averaged over its run: p50 0.51, p99 0.98, worst 6.06 (15 of 16,006 above 1.5). The ones that ran past 60 s: p50 0.38, p99 1.02, worst 6.06 | measured, `13_aged_head` |
+| E15 | Same replay as E7 and E8 with one live rule it left out: the lane grants nothing while its reference waiter is over 10 minutes old and RAM-blocked (section 5). That held in 17% of the minutes, and 12% of the N=4 grants fell in them. Saving / eligible jobs' p80 / p90 / p95 wait: N=2 23% / 51 / 174 / 607 s; **N=4 27% / 10 / 46 / 216 s**; N=8 28% / 0 / 16 / 140 s (re-run 2027-01-01 with the round 4 rule) | replay, `13_aged_head` |
+| E16 | Cores used by an eligible one-slot job, averaged over its run: p50 0.51, p99 0.98, worst 6.06 (15 of 15,953 above 1.5). The ones that ran past 60 s: p50 0.38, p99 1.02, worst 6.06 | measured, `13_aged_head` |
 | E17 | E5, E7 and E10 again, counting only the runs the daemon records. 17,606 jobs are short by their own runs (not 18,502) and 4.4% of them (768) ran past 60 s; 102 of those 768 left no recorded time (failed, killed or out of memory). N=4 saves 1,521 hours (29%, not 30%) and overbooks 13,443 jobs (28%), 629 of them past 60 s | replay, `09_replay`, `10_checks` |
 
 E7, E8 and E13 are optimistic by the difference to E15; the decisions below use E15.
+`13_aged_head` reads the live `confine.db`, so a later re-run counts a few jobs more or fewer as rows arrive and age
+out: a second run on 2027-01-01 counted 2 fewer (15,951 eligible), with every percentile, saving and share unchanged.
 
 Not established: the effect on larger jobs' wait or throughput (the replay neither slows anyone nor hands on the 153
 slot-hours the overbooked jobs no longer need); what agents do once short steps return sooner; whether the lane's
@@ -111,11 +113,13 @@ What "its own runs" are, exactly: the newest 20 recorded jobs with the same repo
 - **Recorded** (`shouldRecordConfinePeak`): a run that exited 0, or one that exited with an error and used over 1 GiB. A
   killed run is not recorded; an out-of-memory run is, but its time does not count. So a small check that always
   exits 1 is never overbooked, however often it runs.
-- **Not compared**: the working directory, the environment and the content of a script. `make test` in two directories
-  of one repository, or a rewritten `./run.sh`, share a history: the same program with the same arguments. The harm is a
-  long job on one of N extra slots, which the bound holds.
-- **Outside a repository** every directory has the same identity, so a command line has one history for all of them
-  (about 5% of eligible jobs, by the round 4 review; D11).
+- **Not compared**: the working directory, the environment, the content of a script, and the confine flags `--cpus` and
+  `--no-cpu-env`, which are not part of the command line. `--delegate-ram` is compared: a suite parent's history is its
+  own, apart from the same command run without it. `make test` in two directories of one repository, or a rewritten
+  `./run.sh`, share a history: the same program with the same arguments. The harm is a long job on one of N extra
+  slots, which the bound holds.
+- **Outside a repository**, and where git did not answer, every directory has the same identity, so a command line has
+  one history for all of them (about 5% of eligible jobs, by the round 4 review; D11).
 
 A job with **no history is not overbooked** (E11: less saved, for five times the slot-hours past 60 s), and neither is
 one whose command family has history but which has no recorded runs of its own. It uses the lane as today, and its
@@ -323,7 +327,7 @@ equally clean: nothing is persisted, no schema or frame changed, and an older cl
 | D8 | The lane's existing head starvation on CPU (a reference blocked only on CPU never shuts the lane) | Unchanged here. Overbooking should reduce it, since proven-short jobs stop taking freed ordinary slots; not measured |
 | D9 | The lane's own proven-short class can still be reached through a label-keyed family (`--label` sets the command key, and the lane falls back to that key's history): a separate owner decision | Closed by AIRA-447: the command key always comes from the command line, so a label keys no history and moves no admission decision. The lane's proven-short class may still read the family of the same program and subcommand, a measurement of that command line's program, except where the program is a launcher (`nice`, `uv run`, a wrapper script): AIRA-448, held |
 | D10 | The trends chart (`CPU slots reserved` against `CPU slots in all`) does not say that the excess may be extra slots | Its samples hold T only (section 6, no column added). Trigger: the owner asks why the line passes the ceiling |
-| D11 | Not judging a job started outside any repository by the history all such directories share. The run-time estimate already refuses that history (`estimateRunFor`) | A separate owner decision; one condition beside the redaction one. Until then the guide says it |
+| D11 | Not judging a job by the history that directories without an established repository share: one outside any repository (`repo` "none") or one git did not answer for (`repo` ""). The run-time estimate already refuses both (`estimateRunFor`) | A separate owner decision; one condition beside the redaction one. Until then the guide says it |
 
 ## 13. Process
 
