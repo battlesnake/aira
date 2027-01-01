@@ -37,7 +37,7 @@ func TestConfineRunsLedgerStatsRetentionAndCommandLatency(t *testing.T) {
 			TicketID:        "AIRA-383",
 			Phase:           "build",
 			Label:           "unit",
-			CommandKey:      "label:unit",
+			CommandKey:      "go test",
 			ArgvPreview:     "go test ./...",
 			EnqueuedAtMS:    nowMS - 10_000,
 			StartedAtMS:     nowMS - 9_000,
@@ -136,7 +136,7 @@ func TestConfineRunsLedgerStatsRetentionAndCommandLatency(t *testing.T) {
 	if gauge.Unevaluated || gauge.Universe.Count != 2 {
 		t.Fatalf("unexpected command-latency gauge: %+v", gauge)
 	}
-	unitCell, ok := gauge.Breakdown["label:unit"]
+	unitCell, ok := gauge.Breakdown["go test"]
 	if !ok || unitCell.Fields["p50_ms"].Unevaluated {
 		t.Fatalf("expected evaluated p50_ms on 6 runs: %+v", unitCell)
 	}

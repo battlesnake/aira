@@ -58,6 +58,14 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 		}
 		var gotPeak ConfinePeakReport
 		var gotRun ConfineRunReport
+		// AIRA-447: the request handed to admission carries the command line's keys, not
+		// the label, with the label still set on it (so nothing cleared it to pass).
+		var admitted ConfineRequest
+		innerAdmit := deps.admit
+		deps.admit = func(ctx context.Context, path string, request ConfineRequest, reserve int64) (admissionResult, error) {
+			admitted = request
+			return innerAdmit(ctx, path, request, reserve)
+		}
 		deps.reportPeak = func(_ context.Context, _ ConfineRequest, r ConfinePeakReport) error {
 			gotPeak = r
 			return nil
@@ -81,6 +89,10 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 		}
 		if gotPeak.AnonPeak == nil || *gotPeak.AnonPeak != 48<<20 || gotPeak.CPUUS == nil || *gotPeak.CPUUS != 2000 {
 			t.Fatalf("peak report = %+v", gotPeak)
+		}
+		if admitted.Label != "unit-check" || admitted.CommandKey != "sleep" || admitted.ResourceSignature != "/bin/sleep\x000.02" {
+			t.Fatalf("admit request label=%q key=%q signature=%q, want label unit-check keyed by the command line (sleep, /bin/sleep 0.02)",
+				admitted.Label, admitted.CommandKey, admitted.ResourceSignature)
 		}
 		if gotRun.Containment != "enforced" || gotRun.Label != "unit-check" || gotRun.CommandKey != "sleep" || gotPeak.CommandKey != "sleep" || gotRun.AnonPeakBytes == nil || *gotRun.AnonPeakBytes != 48<<20 {
 			t.Fatalf("run report = %+v", gotRun)

@@ -796,7 +796,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	containerPlan := PlanContainerIntegration(request.Argv)
 	var containerReserveSkip string
 	reserve, pinned, containerReserveSkip = containerPlan.ResolveReserve(reserve, pinned, maximum)
-	signature, commandKey := ConfineHistoryKeys(request)
+	signature, commandKey := ConfineHistoryKeys(request.Argv, request.DelegateRAM)
 	request.ResourceSignature = signature
 	request.CommandKey = commandKey
 	request.MemoryReserve = reserve

@@ -82,7 +82,7 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// budget is what refuses an over-large charge, one gate instead of two.
 	reserve, pinned, containerReserveSkip = containerPlan.ResolveReserve(reserve, pinned, 0)
 	// Same keys as the real path (§16.1/P2-2 namespacing included).
-	signature, commandKey := ConfineHistoryKeys(request)
+	signature, commandKey := ConfineHistoryKeys(request.Argv, request.DelegateRAM)
 	request.ResourceSignature = signature
 	request.CommandKey = commandKey
 	request.MemoryReserve = reserve

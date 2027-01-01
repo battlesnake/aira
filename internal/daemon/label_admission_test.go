@@ -17,7 +17,7 @@ type labelDecisions struct {
 	overbooked, granted  bool
 }
 
-// admitLaunch sends one launch through the keys the runner derives from its request, the
+// admitLaunch sends one launch through the keys the runner derives from its command line, the
 // real history read, CPU and reserve resolution and the real enqueue, with all 32 CPU
 // slots booked, and runs one pass.
 func admitLaunch(t *testing.T, history *Server, now *time.Time, launch runner.ConfineRequest) labelDecisions {
@@ -26,7 +26,7 @@ func admitLaunch(t *testing.T, history *Server, now *time.Time, launch runner.Co
 	server.db = history.db
 	server.admitManualEvaluation = true
 	registerAdmitQueue(server, queueOf(server, slotLeases(32)...))
-	signature, key := runner.ConfineHistoryKeys(launch)
+	signature, key := runner.ConfineHistoryKeys(launch.Argv, launch.DelegateRAM)
 	request := asHolder(estimateRequest("job", 4244, signature, key))
 	server.populateAdmitPeakStats(&request)
 	if !request.statsAttempted || request.statsErr != nil {
@@ -47,7 +47,7 @@ func admitLaunch(t *testing.T, history *Server, now *time.Time, launch runner.Co
 // with: 30 s of wall, 1 ms of CPU, 50M peak.
 func recordLaunchRuns(t *testing.T, history *Server, launch runner.ConfineRequest, n int) {
 	t.Helper()
-	signature, key := runner.ConfineHistoryKeys(launch)
+	signature, key := runner.ConfineHistoryKeys(launch.Argv, launch.DelegateRAM)
 	for i := 0; i < n; i++ {
 		peak, wall, cpu := int64(50*mib), int64(30_000), int64(1_000)
 		if err := history.db.RecordConfinePeak(context.Background(), store.ResourcePeakObservation{
@@ -64,8 +64,10 @@ func recordLaunchRuns(t *testing.T, history *Server, launch runner.ConfineReques
 // book 0 CPU slots and start at 32 of 32, with the idle runs' small memory reserve and the
 // lane's proven-short class. Every row's labelled launch must be admitted exactly as the
 // same command line without the label: no fewer CPU slots, no smaller reserve or booking,
-// no lane class or overbook the command line alone does not earn. Mutation: restore the
-// label branch of NormaliseCommandKey.
+// no lane class or overbook the command line alone does not earn. The keys come from
+// runner.ConfineHistoryKeys, which takes only the command line; that both launch paths hand
+// admission exactly those keys with the label set is pinned in internal/runner
+// (TestAnonSamplerIgnoresPostExitZero..., TestShimConfineAdmitsUnderTheCommandLineKeysNotTheLabel).
 func TestALabelDecidesNothingAtAdmission(t *testing.T) {
 	idle := runner.ConfineRequest{Argv: []string{"sleep", "30"}, Label: "idle"}
 	for _, test := range []struct {

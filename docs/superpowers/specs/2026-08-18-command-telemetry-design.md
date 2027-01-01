@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS command_events (
     at_seq      INTEGER NOT NULL,            -- per-project monotonic ordering authority
 
     key         TEXT NOT NULL,               -- aggregation key (see §5)
-    key_source  TEXT NOT NULL,               -- 'label' | 'program-subcommand' | 'program'
+    key_source  TEXT NOT NULL,               -- 'program-subcommand' | 'program' ('label' removed by AIRA-447)
     program     TEXT NOT NULL DEFAULT '',    -- basename(normalised target program); launch prefix excluded
     argv_preview TEXT NOT NULL DEFAULT '',   -- token+length-capped target snapshot (human drill only)
     argv_digest TEXT NOT NULL DEFAULT '',    -- sha256 over the NUL-delimited join of the target argv tokens (identity, not verbatim storage; NUL-delimited so ["ab","c"] and ["a","bc"] cannot collide)
@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS command_events (
 
     PRIMARY KEY(project_id, id),
     CHECK(status IN ('exited','signalled','timeout','launch-failed','unknown')),
-    CHECK(key_source IN ('label','program-subcommand','program')),
+    CHECK(key_source IN ('program-subcommand','program')),   -- AIRA-447: no 'label'
     -- Illegal-states-unrepresentable at the DB boundary (mirrors §8-I2):
     CHECK((status='exited'       AND exit_code IS NOT NULL AND signal='' AND wall_ms IS NOT NULL)
        OR (status='signalled'    AND exit_code IS NULL     AND signal<>'' AND wall_ms IS NOT NULL)
@@ -160,7 +160,7 @@ Honesty tradeoff, all three modes recorded:
 - **caller `--label`** — most aggregable and intentional, but an unverifiable claim needing agent effort.
 
 **Resolution (deterministic, pure, golden-tested — no shell parsing):**
-1. `--label L` present → `key=L`, `key_source=label`.
+1. ~~`--label L` present → `key=L`, `key_source=label`.~~ Superseded by AIRA-447 (2027-01-01): the key always comes from the command line, because `aira confine` history keyed this way sizes admission and a label is an agent's declaration. A label stays a separate column; `key_source` has no `label` value.
 2. Else operate on the **target argv** (the configured/override prefix is already separate). Repeatedly consume leading `VAR=val` assignments and only these exact wrapper forms:
    - `timeout <duration>`: consume two tokens.
    - `nice -n <N>` and `ionice -c <N>`: consume three tokens.
@@ -258,7 +258,7 @@ Two live-query surfaces (§17: never a stored numeral; each carries universe + a
 4. **Per-statistic floor:** 6 exited samples → p50 evaluated, p95 `unevaluated("n=6, need ≥20")`; 3 samples → both unevaluated; ≥20 → both exact nearest-rank. (A p95 from <20 fabricated fails.)
 5. **Key = target subcommand, prefix separate:** `aira time --prefix whale-run -- go test ./x` → `key="go test"`, `key_source=program-subcommand`, `program="go"`, `argv_digest` set; target double-wrap `aira time -- whale-run go test` → `key="go test"` (leading argumentless wrapper consumed). (Keying on configured prefix or `whale-run` fails.)
 6. **Wrapper-argument goldens:** `timeout 30s go test ./x` → `key="go test"`; `nice -n 10 go build` → `key="go build"`; `whale-run go test` → `key="go test"`. Duration/priority arguments becoming the key fails.
-7. **Pair aggregation:** one `--label "go test"` row and one heuristic `go test` row produce two (`key_source`,`key`) buckets/cells. Each drilldown includes and applies both filters; querying only the spelling cannot back a singular gauge cell.
+7. **Pair aggregation** (the `--label` half is void since AIRA-447: a label never sets the key): one `--label "go test"` row and one heuristic `go test` row produce two (`key_source`,`key`) buckets/cells. Each drilldown includes and applies both filters; querying only the spelling cannot back a singular gauge cell.
 8. **launch-failed ≠ failure:** `aira time -- /nonexistent` → `status=launch-failed`, `exit_code NULL`, `wall_ms NULL`, wrapper exit **127**, excluded from failure denominator, surfaced as its own count. A permission error uses the same 127 (documented shell-126/127 conflation).
 9. **Telemetry write never alters target exit:** force `AddCommandEvent` to error after target exit 0 → process still exits 0 + a stderr diagnostic. A focused core response-construction test (factor the carrier branch into a tiny helper if necessary) supplies a warning and non-nil `AfterWrite` and proves both survive alongside `Exit`.
 10. **Human suppression / structured retention:** interactive `aira time -- true` writes no event JSON and no separator; `aira time --json -- true` and `aira_time` contain the outcome object. The human warning path still reaches stderr and `AfterWrite` still runs.

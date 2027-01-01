@@ -45,7 +45,7 @@ Every confined scope runs with:
 |---|---|
 | `--name N` | Per-job label (shown in `aira top` and `--list`; usable as a selector) |
 | `--owner ID` | Explicit session owner override |
-| `--label L` | Reporting tag stored with the run (shown on `--stats` run rows). It never keys run history, so it changes no reserve, CPU slot or lane decision |
+| `--label L` | Tag stored with the run: it appears in the JSON run rows of `--stats --by slowest\|wasted\|oom\|failed` (not in the terminal table) and selects a recently finished run for `--wait`. It never keys run history, so it changes no reserve, CPU slot, lane or overbook decision |
 | `--memory-reserve S` | Pin RAM reservation (e.g. `512M`, `4G`). Omit by default so AIRA estimates from history |
 | `--memory-max S` / `--memory-high S` | Explicit scope hard/soft cap (`--memory-max` also up-charges the admission reserve to `S`) |
 | `--cpus N` | Declare CPU slots needed (admission accounting only; does not pin CPUs) |

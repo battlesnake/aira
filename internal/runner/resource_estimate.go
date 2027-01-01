@@ -115,13 +115,12 @@ func NormalizedResourceCommandKey(argv []string, delegateRAM bool) string {
 
 // ConfineHistoryKeys returns the two keys a confined job is admitted under and its
 // run is recorded under: its exact signature and its command-key family. Both the
-// real and the ci-shim launch paths take them from here.
-func ConfineHistoryKeys(request ConfineRequest) (signature, commandKey string) {
-	signature = request.ResourceSignature
-	if signature == "" {
-		if computed, err := ResourceSignature(nil, nil, request.Argv); err == nil {
-			signature = computed
-		}
+// real and the ci-shim launch paths take them from here. It takes the command line
+// and --delegate-ram only, so by type no other request field (a --label, a preset
+// key) can choose the history an admission decision reads (AIRA-447).
+func ConfineHistoryKeys(argv []string, delegateRAM bool) (signature, commandKey string) {
+	if computed, err := ResourceSignature(nil, nil, argv); err == nil {
+		signature = computed
 	}
 	// §16.1/P2-2: a --delegate-ram parent scope is admitted and recorded against a
 	// namespaced signature so its small supervisor+framework footprint never
@@ -129,16 +128,10 @@ func ConfineHistoryKeys(request ConfineRequest) (signature, commandKey string) {
 	// --delegate-ram. Guarded on a non-empty signature: an unresolved argv has no
 	// per-command history to namespace, and bare-prefixing "" would instead pool
 	// every such run under one key.
-	if request.DelegateRAM && signature != "" {
+	if delegateRAM && signature != "" {
 		signature = AitestParentSignaturePrefix + signature
 	}
-	commandKey = strings.TrimSpace(request.CommandKey)
-	if commandKey == "" {
-		commandKey = NormalizedResourceCommandKey(request.Argv, request.DelegateRAM)
-	} else if request.DelegateRAM && !strings.HasPrefix(commandKey, AitestParentSignaturePrefix) {
-		commandKey = AitestParentSignaturePrefix + commandKey
-	}
-	return signature, commandKey
+	return signature, NormalizedResourceCommandKey(argv, delegateRAM)
 }
 
 // EstimateMemoryReserveWithFallback runs EstimateMemoryReserve on exact

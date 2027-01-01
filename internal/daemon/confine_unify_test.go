@@ -67,7 +67,7 @@ func TestConfineRunRPCWorktreeTicketResolutionAndStats(t *testing.T) {
 		"owner":           "sess-1",
 		"repo":            repoID,
 		"worktree_id":     worktreeID,
-		"command_key":     "label:test",
+		"command_key":     "go test",
 		"argv_preview":    "go test ./...",
 		"enqueued_at_ms":  nowMS - 1000,
 		"started_at_ms":   nowMS - 900,
@@ -101,7 +101,7 @@ func TestConfineRunRPCWorktreeTicketResolutionAndStats(t *testing.T) {
 	if err := json.Unmarshal(encoded, &stats); err != nil {
 		t.Fatal(err)
 	}
-	if stats.Totals.TotalRuns != 1 || len(stats.Groups) != 1 || stats.Groups[0].Key != "label:test" {
+	if stats.Totals.TotalRuns != 1 || len(stats.Groups) != 1 || stats.Groups[0].Key != "go test" {
 		t.Fatalf("expected post-run ticket resolution to attribute AIRA-383: %+v", stats)
 	}
 }

@@ -239,28 +239,30 @@ func TestRedactArgvTerminatesOnQuotedShellWords(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-447 — a --label is never a history key: the signature and the command-key
-// family a launch is admitted and recorded under are those of its command line alone,
-// with or without --delegate-ram, for a generic shell that has no family of its own too.
-// Mutation: restore the label branch of NormaliseCommandKey.
-func TestConfineHistoryKeysIgnoreTheLabel(t *testing.T) {
-	for _, argv := range [][]string{
-		{"go", "test", "./..."},
-		{"make", "-j16", "all"},
-		{"bash", "-c", "make -j16 all"},
-		{"./scripts/check.sh", "fast"},
+// verifies: AIRA-447 — the signature and the command-key family a launch is admitted and
+// recorded under come from its command line and --delegate-ram alone (the function takes
+// nothing else, so a --label cannot reach them), and --delegate-ram namespaces BOTH keys so
+// a parent scope never reads whole-job history of the same command line. Goldens, so a
+// mutation that drops either namespace or keys a generic shell fails here. Mutation:
+// ConfineHistoryKeys computing the command key with delegateRAM=false.
+func TestConfineHistoryKeysComeFromTheCommandLine(t *testing.T) {
+	const parent = AitestParentSignaturePrefix
+	for _, test := range []struct {
+		argv           []string
+		delegate       bool
+		signature, key string
+	}{
+		{[]string{"make", "-j16", "all"}, false, "make\x00-j16\x00all", "make all"},
+		{[]string{"make", "-j16", "all"}, true, parent + "make\x00-j16\x00all", parent + "make all"},
+		{[]string{"/usr/bin/go", "test", "./..."}, true, parent + "/usr/bin/go\x00test\x00./...", parent + "go test"},
+		{[]string{"bash", "-c", "make -j16 all"}, false, "bash\x00-c\x00make -j16 all", ""},
+		{[]string{"bash", "-c", "make -j16 all"}, true, parent + "bash\x00-c\x00make -j16 all", ""},
+		{nil, true, "", ""},
 	} {
-		for _, delegate := range []bool{false, true} {
-			for _, label := range []string{"idle", "git status", "go test"} {
-				alone := ConfineRequest{Argv: argv, DelegateRAM: delegate}
-				labelled := alone
-				labelled.Label = label
-				wantSignature, wantKey := ConfineHistoryKeys(alone)
-				if signature, key := ConfineHistoryKeys(labelled); signature != wantSignature || key != wantKey {
-					t.Fatalf("argv %q delegate=%v label %q: keys (%q, %q), want the command line's (%q, %q)",
-						argv, delegate, label, signature, key, wantSignature, wantKey)
-				}
-			}
+		signature, key := ConfineHistoryKeys(test.argv, test.delegate)
+		if signature != test.signature || key != test.key {
+			t.Fatalf("ConfineHistoryKeys(%q, %v) = (%q, %q), want (%q, %q)",
+				test.argv, test.delegate, signature, key, test.signature, test.key)
 		}
 	}
 }
