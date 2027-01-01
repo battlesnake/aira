@@ -537,7 +537,7 @@ def main() -> int:
 
         bench_specs: list[tuple[str, str, dict[str, Any]]] = []
         if code_file:
-            bench_specs.append(("inspect target", "aira_inspect", {"target": code_file, "operation": "target"}))
+            bench_specs.append(("inspect explain", "aira_inspect", {"target": code_file, "operation": "explain"}))
             if sample_sym_name:
                 bench_specs.append(
                     (

@@ -72,7 +72,7 @@ The optional top-level `"intel"` object is accepted in both schema-1 and schema-
 |---|---|---|
 | `intel.languages` | `string[]` | `[]` (auto-detect supported languages: `python`, `javascript`, `typescript`, `rust`, `go`, `c`, `markdown`) |
 | `intel.exclude_globs` | `string[]` | `[]` (gitignore-style globs excluded from base index and overlay) |
-| `intel.unit_globs` | `{kind: string, glob: string}[]` | `[]` (maps paths to architectural units for caller grouping & impact) |
+| `intel.unit_globs` | `{kind: string, glob: string}[]` | `[]` (maps paths to architectural units for impact & the repo map) |
 | `intel.citations.covers_regex` | `string?` | `\bcovers:\s*([A-Z]+-\d+(?:\s*,\s*[A-Z]+-\d+)*)` |
 | `intel.citations.verifies_regex` | `string?` | `\bverifies:\s*([A-Z]+-\d+(?:\s*,\s*[A-Z]+-\d+)*)` |
 | `intel.docs.weights` | `{glob: string, weight: uint32, retired?: bool}[]` | `[]` (`retired` defaults to `false`; default weight `50`) |
@@ -119,7 +119,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
   "repo_common_dir": "/home/user/repo/.git",
   "worktree_dir": "/home/user/repo-wt",
   "tool": "aira_inspect",
-  "params": {"target": "src/app.py", "operation": "target"},
+  "params": {"target": "src/app.py", "operation": "explain"},
   "budget_tokens": 2000,
   "timeout_ms": 15000
 }
@@ -211,32 +211,29 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 All five tools are exposed via `aira mcp` with `readOnlyHint: true`, `destructiveHint: false`, and accept face-level `scope_dir` (absolute path, AIRA-82).
 
 ### 4.1 `aira_inspect`
-Finds names and strings, outlines a file or directory, and inspects a file or symbol: exact AST symbol body slices, grouped callers/callees, covering tests/helpers, traceability IDs, local test command, and (on request) recent commits.
+Explains a symbol or file, lists every use of a name and the tests that reach it, gives source, finds names and strings, and outlines a file or directory.
 
 - **Params (`InspectParams`):**
-  - `target?: string` (required unless `targets` is non-empty): a file, `path:line`, `path:start-end`, an id as an outline prints it, or the end of a qualified name; for `outline` also a directory; for `find` the pattern: a regular expression over symbol names, or a string in quotes
+  - `target?: string` (required unless `targets` is non-empty): a file, `path:line`, `path:start-end`, an id as an outline prints it, or the end of a qualified name; for `outline` and `explain` also a directory; for `find` the pattern: a regular expression over symbol names, or a string in quotes
   - `targets?: string[]` *(v1.1)* (batch multi-target inspect, capped at `MAX_INSPECT_BATCH = 16`; single-target requests remain 100% backwards-compatible)
-  - `operation: "target" | "symbol" | "outline" | "find"` (required on MCP; defaults to `"target"` on CLI/RPC if omitted)
+  - `operation?: "explain" | "refs" | "tests" | "symbol" | "outline" | "find"` (default `"explain"`; the CLI and MCP faces take `"symbol"` if `names` is given)
   - `names?: string[]` (symbol names to fetch for `operation: "symbol"`)
   - `kinds?: SymbolKind[]`, `path?: string` (`find` only: the kinds of symbols, and the file, directory or glob to look in)
-  - `include_slices?: bool` (include source slices; default `false` for `target`/`outline`, `true` for `symbol`)
-  - `include_commits?: bool` (add `recent_commits`; default `false`)
+  - `include_slices?: bool` (include source slices; default `true` for `symbol`; a file in `outline` and `explain` has them on request)
+  - `as_text?: bool` (one `text` in the place of the lists; the CLI asks for it without `--json`, and MCP always)
   - `budget_tokens?: uint32` (default `2000`)
   - `scope_dir?: string` (MCP face-only)
-- **Result (`InspectResult`):** fields come in this order. The budget is spent on source, resolved calls, tests and citations, then on edges with `confidence: "name"`.
+- **Result (`InspectResult`):** fields come in this order.
   - `target`, `operation`, `resolved_path?`
   - `warnings: string[]`
-  - `doc?: string` (`outline` of a file: its own leading doc)
+  - `text?: string` (with `as_text`: all of the following as lines; the other fields are then empty. In a batch, a target that failed is `CODE: target: message`)
+  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small. A place is listed as a use only if the text of its imports and paths leads to the definition (matched by import and name, without a compiler). All others in the code are under one title, `other places with this name`, calls and imports first, edges of the edges plugin under `plugin edges to this name` (matched by name only), and no title says that a place is no use. The first section has the place of the target, a line on how uses are matched, and `N excluded paths not searched` if there are exclusions. A match has `no wildcard arm` only if the text establishes it, else `wildcard not established`)
+  - `doc?: string` (`outline` or `explain` of a file: its own leading doc)
   - `entries?: {path: string, files?: usize, doc?: string, symbols?: string}[]` (`outline` of a directory; `files` is the number of files in a subdirectory that is not entered)
   - `matches?: string[]` (`find`: `path:line kind name | source line`, or `path:line string in name | source line`)
   - `slices: SourceSlice[]` (a cut slice has `truncated: true` and the `end_line` it reaches)
   - `symbols: SymbolRecord[]` (an outline adds `doc` and leaves out `file`, `qualified_name`, `language` and `parent_symbol`, which the `id` says)
-  - `callers?: {same_pkg: EdgeRecord[], cross_tree: EdgeRecord[], mesh_or_contract: EdgeRecord[], test: EdgeRecord[], unresolved_name_matches?: usize, same_name_definitions?: usize, caller_note?: string}`
-  - `callees: EdgeRecord[]` (no import statements)
-  - `tests: {path: string, symbol?: string, kind: "test"|"fixture"|"helper", distance: u8}[]` (at most 500, nearest first)
-  - `test_command?: string`
   - `covers_ids: string[]`, `verifies_ids: string[]`
-  - `recent_commits: CommitRecord[]` (up to 3, only with `include_commits`)
   - `batch?: InspectBatchItem[]` *(v1.1, omitted when empty)* (`{target, ok, code?, message?, result?}`)
 
 - **Names.** A name that several symbols have is `E_SELECTOR_AMBIGUOUS` (exit 2) and the message lists them as `path:line kind name`; tests count only if nothing else has the name. An unknown name is `E_NOT_FOUND` with the nearest ones. No operation takes a symbol that is only similar. `aira_impact` `preflight` resolves its targets in the same way.

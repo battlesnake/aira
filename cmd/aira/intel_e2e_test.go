@@ -402,7 +402,7 @@ Never put scratch files in /tmp; use ~/tmp instead.
 
 	// 1. Go CLI: pre-sync inspect must return exit 3 (`unevaluated`, `U_INTEL_INDEX_MISSING`).
 	var stdout, stderr bytes.Buffer
-	exit := Run([]string{"--scope-dir", mainCanon, "intel", "inspect", "src/engine.py", "--op", "outline"}, &stdout, &stderr)
+	exit := Run([]string{"--scope-dir", mainCanon, "intel", "inspect", "src/engine.py", "--op", "outline", "--json"}, &stdout, &stderr)
 	if exit != 3 {
 		t.Fatalf("pre-sync CLI inspect exit=%d, want 3; stdout=%s stderr=%s", exit, stdout.String(), stderr.String())
 	}
@@ -432,7 +432,7 @@ Never put scratch files in /tmp; use ~/tmp instead.
 	inspectLine := func(scopeDir string) (int, int) {
 		stdout.Reset()
 		stderr.Reset()
-		code := Run([]string{"--scope-dir", scopeDir, "intel", "inspect", "src/engine.py", "--op", "symbol", "--names", "compute_score", "--slices"}, &stdout, &stderr)
+		code := Run([]string{"--scope-dir", scopeDir, "intel", "inspect", "src/engine.py", "--op", "symbol", "--names", "compute_score", "--slices", "--json"}, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("CLI inspect(%s) exit=%d stdout=%s stderr=%s", scopeDir, code, stdout.String(), stderr.String())
 		}
@@ -510,7 +510,7 @@ Never put scratch files in /tmp; use ~/tmp instead.
 		"include_slices": true,
 		"scope_dir":      wtCanon,
 	})
-	if isErr || !inspResp.OK || !strings.Contains(string(inspResp.Data), `"start_line":36`) {
+	if isErr || !inspResp.OK || !strings.Contains(string(inspResp.Data), `src/engine.py:36-`) {
 		t.Fatalf("MCP aira_inspect wt mismatch: isErr=%v resp=%+v data=%s", isErr, inspResp, string(inspResp.Data))
 	}
 
@@ -598,17 +598,15 @@ FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
 		t.Fatalf("MCP batch aira_inspect failed: isErr=%v resp=%+v", isErr, batchResp)
 	}
 	var batchData struct {
-		Batch []struct {
-			Target string `json:"target"`
-			OK     bool   `json:"ok"`
-			Code   string `json:"code"`
-		} `json:"batch"`
+		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(batchResp.Data, &batchData); err != nil {
 		t.Fatalf("decode batch inspect data: %v (%s)", err, string(batchResp.Data))
 	}
-	if len(batchData.Batch) != 3 || !batchData.Batch[0].OK || !batchData.Batch[1].OK || batchData.Batch[2].OK || batchData.Batch[2].Code != "E_NOT_FOUND" {
-		t.Fatalf("unexpected batch inspect items: %+v", batchData.Batch)
+	for _, want := range []string{"src/engine.py:\n", "\n\nsrc/webhook.py:\n", "\n\nE_NOT_FOUND: src/does_not_exist.py: "} {
+		if !strings.Contains(batchData.Text, want) {
+			t.Fatalf("batch inspect lacks %q: %s", want, batchData.Text)
+		}
 	}
 	stdout.Reset()
 	stderr.Reset()
@@ -656,7 +654,6 @@ FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
 	// similar symbol; `find` is for a part of a name. verifies: AIRA-430
 	isErr, splitSymResp := mcpCall(9, "aira_inspect", map[string]any{
 		"target":    "webhook signature",
-		"operation": "target",
 		"scope_dir": wtCanon,
 	})
 	if !isErr || splitSymResp.Code != "E_NOT_FOUND" || !strings.Contains(splitSymResp.Message, "function verify_webhook_signature") {
@@ -667,7 +664,7 @@ FAILED tests/test_engine.py::test_compute_negative - ValueError: negative input
 	if code := Run([]string{"--scope-dir", wtCanon, "intel", "inspect", "--op", "find", "webhook.*SIG", "--kind", "function", "--path", "src"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("CLI find exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), `"src/webhook.py:1 function verify_webhook_signature | `) {
+	if !strings.Contains(stdout.String(), `src/webhook.py:1 function verify_webhook_signature | `) {
 		t.Fatalf("CLI find: %s", stdout.String())
 	}
 	isErr, splitScoutResp := mcpCall(10, "aira_scout", map[string]any{

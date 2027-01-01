@@ -15,7 +15,7 @@ use crate::StoreError;
 static LEDGER_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Z]{2,}-[1-9][0-9]*[a-z]?)\b").expect("valid id regex"));
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeDiff {
     pub modified: Vec<String>,
     /// Those of `modified` that the base commit does not have.
@@ -259,120 +259,80 @@ pub fn read_blobs_batch(
     Ok(results)
 }
 
-/// Computes all modified/added/untracked and deleted paths in `worktree_dir`
-/// relative to `base_sha`. Detects:
-/// - committed branch changes relative to `base_sha`
-/// - staged and unstaged working tree modifications & deletions
-/// - untracked non-ignored files
+/// The files of `worktree_dir` that differ from `base_sha`, untracked ones included. A file that
+/// a commit changed and the worktree changed back is listed too.
+///
+/// The worktree is compared once, with `HEAD`; what `HEAD` changed since the base is a comparison
+/// of two trees, which reads no file. Submodules are left out: the index has none of their files,
+/// and a scan of them takes seconds.
 pub fn worktree_changes_against_base(
     worktree_dir: &Path,
     base_sha: &str,
 ) -> Result<WorktreeDiff, StoreError> {
-    let mut modified = BTreeSet::new();
-    let mut added = BTreeSet::new();
-    let mut deleted = BTreeSet::new();
-
-    // 1. Compare base_sha directly to live working tree (catches branch commits + dirty edits + deletes).
-    // `--ignore-submodules=all` prevents multi-second recursive scans of huge submodules (which
-    // `list_tracked_blobs` already skips).
-    let diff_out = run_git(
-        worktree_dir,
-        &[
-            "diff",
-            "--name-status",
-            "-z",
-            "--ignore-submodules=all",
-            base_sha,
-        ],
-    )?;
-    let tokens: Vec<&[u8]> = diff_out
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut i = 0;
-    while i < tokens.len() {
-        let status = String::from_utf8_lossy(tokens[i]);
-        let code = status.chars().next().unwrap_or(' ');
-        match code {
-            'R' | 'C' => {
-                if i + 2 < tokens.len() {
-                    let old_path = String::from_utf8_lossy(tokens[i + 1]).to_string();
-                    let new_path = String::from_utf8_lossy(tokens[i + 2]).to_string();
-                    if code == 'R' {
-                        deleted.insert(old_path);
-                    }
-                    added.insert(new_path.clone());
-                    modified.insert(new_path);
-                    i += 3;
-                } else {
-                    break;
-                }
-            }
-            'D' => {
-                if i + 1 < tokens.len() {
-                    let path = String::from_utf8_lossy(tokens[i + 1]).to_string();
-                    deleted.insert(path);
-                    i += 2;
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                if i + 1 < tokens.len() {
-                    let path = String::from_utf8_lossy(tokens[i + 1]).to_string();
-                    if code == 'A' {
-                        added.insert(path.clone());
-                    }
-                    modified.insert(path);
-                    i += 2;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    // 2. Discover untracked non-ignored files via git status --porcelain=v1 -z.
-    // `--ignore-submodules=all` avoids scanning submodule worktrees (cuts 4-12s -> ~100ms on large repos).
-    let status_out = run_git(
+    // In this order a commit made in between shows in both lists, not in neither.
+    let status = run_git(
         worktree_dir,
         &[
             "status",
             "--porcelain=v1",
             "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=all",
         ],
     )?;
-    let st_tokens: Vec<&[u8]> = status_out
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut j = 0;
-    while j < st_tokens.len() {
-        let raw = st_tokens[j];
-        if raw.len() >= 4 {
-            let x = raw[0];
-            let y = raw[1];
-            let path = String::from_utf8_lossy(&raw[3..]).to_string();
-            if x == b'?' && y == b'?' && path.ends_with('/') {
-                // A nested repository: a directory, never a file of this one.
-            } else if x == b'?' && y == b'?' {
-                if !deleted.remove(&path) {
-                    added.insert(path.clone());
-                }
-                modified.insert(path);
-            } else if x == b'R' || x == b'C' {
-                // Next NUL token is the original path in porcelain -z.
-                j += 1;
-            }
-        }
-        j += 1;
-    }
+    let committed = run_git(
+        worktree_dir,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-status",
+            "--no-renames",
+            "--ignore-submodules=all",
+            base_sha,
+            "HEAD",
+        ],
+    )?;
 
-    // If a path was both deleted and recreated (e.g. replaced), modified wins.
-    for m in &modified {
-        deleted.remove(m);
+    let mut modified = BTreeSet::new();
+    let mut added = BTreeSet::new();
+    let mut deleted = BTreeSet::new();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut fields = committed.split(|&b| b == 0).filter(|f| !f.is_empty());
+    while let (Some(code), Some(path)) = (fields.next(), fields.next()) {
+        let path = text(path);
+        match code[0] {
+            b'D' => deleted.insert(path),
+            b'A' => added.insert(path.clone()) && modified.insert(path),
+            _ => modified.insert(path),
+        };
+    }
+    for entry in status.split(|&b| b == 0).filter(|entry| entry.len() > 3) {
+        let (code, path) = (&entry[..2], text(&entry[3..]));
+        // A nested repository is a directory, never a file of this one.
+        if path.ends_with('/') {
+            continue;
+        }
+        // A path that was taken out of the git index is listed twice: as deleted and as untracked.
+        let is_new = code == b"??" || code[0] == b'A';
+        let in_base = match modified.contains(&path) {
+            true => !added.contains(&path),
+            false => deleted.contains(&path) || !is_new,
+        };
+        if worktree_dir.join(&path).symlink_metadata().is_ok() {
+            deleted.remove(&path);
+            if !in_base {
+                added.insert(path.clone());
+            }
+            modified.insert(path);
+        } else {
+            modified.remove(&path);
+            if added.remove(&path) || !in_base {
+                continue;
+            }
+            deleted.insert(path);
+        }
     }
 
     Ok(WorktreeDiff {

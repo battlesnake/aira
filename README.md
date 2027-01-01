@@ -74,11 +74,12 @@ Full reference (receipt state machine, reading, subscriptions, MCP, and 4-harnes
 
 ### 3. Worktree-aware code intelligence (`aira intel`)
 
-The optional Rust companion daemon (`aira-intel`) indexes repositories by git blob SHA and overlays each caller's dirty/branch worktree synchronously so answers always reflect the live checkout, never a stale `master`. Five read-only MCP tools (`aira_inspect`, `aira_docs`, `aira_impact`, `aira_diagnose`, `aira_scout`) and matching `aira intel` subcommands return bounded AST outlines, callers/callees, Markdown/ledger sections, blast-radius preflights, deduplicated failure-log clusters, and mechanically verified scout briefs (with an optional local GPU sidecar).
+The optional Rust companion daemon (`aira-intel`) indexes repositories by git blob SHA and overlays each caller's dirty/branch worktree synchronously so answers always reflect the live checkout, never a stale `master`. Five read-only MCP tools (`aira_inspect`, `aira_docs`, `aira_impact`, `aira_diagnose`, `aira_scout`) and matching `aira intel` subcommands return bounded outlines, explanations of a symbol with every use of it, Markdown/ledger sections, blast-radius preflights, deduplicated failure-log clusters, and mechanically verified scout briefs (with an optional local GPU sidecar).
 
 ```sh
 aira intel status
-aira intel inspect internal/daemon/board.go --op target
+aira intel inspect DB.PollBoard                               # doc, definition, who uses it, tests
+aira intel inspect DB.PollBoard --op refs                     # every use, with its line
 aira intel impact --op preflight                              # blast radius & test targets for dirty files
 aira intel diagnose --job-name gate                           # cluster failures + worktree source slices
 ```

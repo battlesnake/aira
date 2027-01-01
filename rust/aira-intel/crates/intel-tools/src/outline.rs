@@ -1,13 +1,13 @@
 //! `inspect --op outline`: the symbols of a file with their docs, or the files of a directory.
 //! covers: AIRA-430
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use intel_proto::{json_tokens, redact_as, OutlineEntry, SymbolKind, SymbolRecord, TextKind};
 use intel_store::{check_deadline, StoreError};
 
 use crate::doc_comments::{file_doc, first_paragraph, symbol_doc, without_decorations};
-use crate::resolve::{is_test_symbol, Names};
+use crate::resolve::{is_test_symbol, kind_of, Names};
 use crate::util::{compact_one_line_preview, is_doc_path, is_test_path, read_redacted_slice};
 use crate::ToolError;
 
@@ -38,13 +38,52 @@ pub fn first_fitting<T: serde::Serialize>(
     forms: usize,
     form: impl Fn(usize) -> Vec<T>,
 ) -> (Vec<T>, usize) {
+    first_fitting_at(json_tokens, tokens, forms, form)
+}
+
+/// [`first_fitting`] for items that are not written as JSON.
+fn first_fitting_at<T>(
+    cost: impl Fn(&T) -> u32,
+    tokens: u32,
+    forms: usize,
+    form: impl Fn(usize) -> Vec<T>,
+) -> (Vec<T>, usize) {
     for i in 0..forms - 1 {
         let items = form(i);
-        if items.iter().map(json_tokens).sum::<u32>() <= tokens {
+        if items.iter().map(&cost).sum::<u32>() <= tokens {
             return (items, i);
         }
     }
     (form(forms - 1), forms - 1)
+}
+
+/// The line of a symbol in the outline of its file.
+pub fn symbol_line(sym: &SymbolRecord) -> String {
+    let (start, end, kind) = (sym.start_line, sym.end_line, kind_of(sym));
+    let lines = match end > start {
+        true => format!("{start}-{end}"),
+        false => start.to_string(),
+    };
+    // The records of an outline have no more than the id.
+    let name = sym.id.split_once("::").map_or(&*sym.name, |(_, name)| name);
+    let doc = sym.doc.iter().map(|doc| format!(" | {doc}"));
+    format!(":{lines} {kind} {name}{}", doc.collect::<String>())
+}
+
+/// The line of a file or a directory in the outline of a directory.
+pub fn entry_line(entry: &OutlineEntry) -> String {
+    let files = entry.files.map(|files| format!("{files} files"));
+    let parts = [&files, &entry.doc, &entry.symbols].into_iter().flatten();
+    let parts: String = parts.map(|part| format!(" | {part}")).collect();
+    format!("{}{parts}", entry.path)
+}
+
+/// How an outline is written, which decides what it costs.
+#[derive(Clone, Copy)]
+pub struct Form {
+    pub as_text: bool,
+    /// Whether all of the doc of the file is wanted, and not only its beginning.
+    pub whole_doc: bool,
 }
 
 /// The doc of a file and the compact records of `symbols`, whose ids name them in later calls.
@@ -53,6 +92,7 @@ pub fn outline_file(
     path: &str,
     symbols: &[SymbolRecord],
     whole_file: bool,
+    form: Form,
     tokens: u32,
     warnings: &mut Vec<String>,
 ) -> Result<(Option<String>, Vec<SymbolRecord>, Cut), ToolError> {
@@ -68,8 +108,18 @@ pub fn outline_file(
     };
     let lines: Vec<&str> = source.lines().collect();
     let own = file_doc(path, &lines).filter(|_| whole_file);
-    let doc = own.as_deref().map(|doc| shorten(doc, MAX_FILE_DOC_CHARS));
+    let max_chars = if form.whole_doc {
+        usize::MAX
+    } else {
+        MAX_FILE_DOC_CHARS
+    };
+    let doc = own.as_deref().map(|doc| shorten(doc, max_chars));
     let mut cut = doc != own;
+    if cut {
+        warnings.push(format!(
+            "the doc of the file is cut to {MAX_FILE_DOC_CHARS} characters; `explain` gives all of it"
+        ));
+    }
     let compact: Vec<SymbolRecord> = symbols
         .iter()
         .map(|sym| {
@@ -97,7 +147,11 @@ pub fn outline_file(
         .collect();
 
     let left = tokens.saturating_sub(json_tokens(&doc));
-    let (symbols, form) = first_fitting(left, 3, |form| {
+    let cost = |sym: &SymbolRecord| match form.as_text {
+        true => json_tokens(&symbol_line(sym)),
+        false => json_tokens(sym),
+    };
+    let (symbols, form) = first_fitting_at(cost, left, 3, |form| {
         let mut symbols = compact.clone();
         for sym in &mut symbols {
             sym.doc = sym.doc.take().filter(|_| form < 2).map(|doc| match form {
@@ -129,6 +183,7 @@ fn shorten(text: &str, max_chars: usize) -> String {
 pub fn outline_directory(
     names: &Names,
     dir: &str,
+    as_text: bool,
     tokens: u32,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<OutlineEntry>, Cut), ToolError> {
@@ -137,22 +192,35 @@ pub fn outline_directory(
     if files.is_empty() {
         warnings.push(format!("the index has no files in `{dir}`"));
     }
-    let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
-    let depth = |path: &str| path[skip..].matches('/').count();
-    let deepest = files.iter().map(|path| depth(path)).max().unwrap_or(0);
-    let cost = |entries: &[OutlineEntry]| -> u32 {
-        entries
-            .iter()
-            .map(|e| e.path.len() as u32 / 4 + ENTRY_TOKENS)
-            .sum()
+    let cost = |entry: &OutlineEntry| entry.path.len() as u32 / 4 + ENTRY_TOKENS;
+    let below = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
     };
-    let mut entries = entries_to_depth(&files, skip, 0);
-    for level in 1..=deepest {
-        let deeper = entries_to_depth(&files, skip, level);
-        if cost(&deeper) > tokens {
-            break;
+    let mut entries = Vec::new();
+    let mut used = 0;
+    // Directories are entered one by one, those near the top first, while there is room.
+    let mut closed = VecDeque::from([OutlineEntry {
+        path: below,
+        ..OutlineEntry::default()
+    }]);
+    while let Some(next) = closed.pop_front() {
+        let own = entries_of(&files, &next.path);
+        let more: u32 = own.iter().map(cost).sum();
+        let is_top = next.files.is_none();
+        let used_then = used + more - if is_top { 0 } else { cost(&next) };
+        if !is_top && used_then > tokens {
+            entries.push(next);
+            continue;
         }
-        entries = deeper;
+        used = used_then;
+        for entry in own {
+            match entry.files {
+                Some(_) => closed.push_back(entry),
+                None => entries.push(entry),
+            }
+        }
     }
     entries.sort_by_cached_key(|e| (rank(&e.path), e.path.clone()));
 
@@ -180,7 +248,11 @@ pub fn outline_directory(
         warnings.push("the request deadline passed; some docs and symbols are missing".into());
     }
 
-    let (entries, form) = first_fitting(tokens, 5, |form| {
+    let cost = |entry: &OutlineEntry| match as_text {
+        true => json_tokens(&entry_line(entry)),
+        false => json_tokens(entry),
+    };
+    let (entries, form) = first_fitting_at(cost, tokens, 5, |form| {
         let mut entries = entries.clone();
         for entry in &mut entries {
             let is_test = is_test_path(&entry.path);
@@ -220,20 +292,22 @@ pub fn rank(path: &str) -> u8 {
     }
 }
 
-/// The files at most `depth` directories down, and the directories below that.
-fn entries_to_depth(files: &[String], skip: usize, depth: usize) -> Vec<OutlineEntry> {
+/// The files in the directory `dir` (`""` or with a slash at the end), then its directories.
+fn entries_of(files: &[String], dir: &str) -> Vec<OutlineEntry> {
     let mut entries = Vec::new();
-    let mut closed: BTreeMap<&str, usize> = BTreeMap::new();
-    for path in files {
-        match path[skip..].match_indices('/').nth(depth) {
-            Some((end, _)) => *closed.entry(&path[..=skip + end]).or_default() += 1,
+    let mut dirs: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in files.iter().filter(|path| path.starts_with(dir)) {
+        match path[dir.len()..].find('/') {
+            Some(end) => *dirs.entry(&path[..=dir.len() + end]).or_default() += 1,
             None => entries.push(OutlineEntry {
                 path: path.clone(),
                 ..OutlineEntry::default()
             }),
         }
     }
-    entries.extend(closed.into_iter().map(|(path, files)| OutlineEntry {
+    let mut dirs: Vec<(&str, usize)> = dirs.into_iter().collect();
+    dirs.sort_by_key(|(path, _)| rank(path));
+    entries.extend(dirs.into_iter().map(|(path, files)| OutlineEntry {
         path: path.to_string(),
         files: Some(files),
         ..OutlineEntry::default()

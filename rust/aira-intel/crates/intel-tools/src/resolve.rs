@@ -4,10 +4,11 @@ use std::cmp::Reverse;
 use std::path::Path;
 
 use globset::GlobSet;
-use intel_proto::{split_identifier_tokens, IntelConfig, SymbolRecord};
+use intel_proto::{split_identifier_tokens, IntelConfig, SymbolKind, SymbolRecord};
 use intel_store::{overlay::build_exclude_globset, trailing_ident_segment, IndexStore};
 use intel_store::{StoreError, WorktreeScope};
 
+use crate::refs::Scan;
 use crate::util::{
     is_denied_secret_path_in_worktree, is_test_path, normalize_rel_path, resolve_worktree_path,
 };
@@ -20,7 +21,7 @@ const MAX_NEAREST: usize = 5;
 pub struct Names<'a> {
     pub store: &'a dyn IndexStore,
     pub scope: &'a WorktreeScope,
-    exclude_globs: Vec<String>,
+    pub cfg: &'a IntelConfig,
     excludes: GlobSet,
 }
 
@@ -39,12 +40,22 @@ pub struct Resolved {
     pub part: Part,
     /// All symbols of a file, none of a directory, those of the lines, or the symbol.
     pub symbols: Vec<SymbolRecord>,
+    /// The lines that were asked for.
+    pub lines: Option<(u32, u32)>,
 }
 
 /// `path:line kind name`, the form in which candidates and hits are listed.
 pub fn place(sym: &SymbolRecord) -> String {
-    let (file, line, kind) = (&sym.file, sym.start_line, sym.kind.as_str());
+    let (file, line, kind) = (&sym.file, sym.start_line, kind_of(sym));
     format!("{file}:{line} {kind} {}", name_in_file(sym))
+}
+
+pub fn kind_of(sym: &SymbolRecord) -> &'static str {
+    match sym.kind {
+        SymbolKind::Other if sym.name.starts_with("impl") => "impl",
+        SymbolKind::Other if sym.parent_symbol.is_some() => "member",
+        kind => kind.as_str(),
+    }
 }
 
 /// The qualified name without the path that some indexers put before it.
@@ -74,18 +85,18 @@ fn split_lines(raw: &str) -> Option<(&str, u32, Option<u32>)> {
 }
 
 impl<'a> Names<'a> {
-    pub fn new(store: &'a dyn IndexStore, scope: &'a WorktreeScope, cfg: &IntelConfig) -> Self {
+    pub fn new(store: &'a dyn IndexStore, scope: &'a WorktreeScope, cfg: &'a IntelConfig) -> Self {
         Self {
             store,
             scope,
-            exclude_globs: cfg.exclude_globs.clone(),
+            cfg,
             excludes: build_exclude_globset(&cfg.exclude_globs),
         }
     }
 
     /// The excluded globs for git, without those that git reads in another way.
     pub fn excluding_pathspecs(&self) -> impl Iterator<Item = String> + '_ {
-        let globs = self.exclude_globs.iter().map(|glob| glob.trim());
+        let globs = self.cfg.exclude_globs.iter().map(|glob| glob.trim());
         // Without a wildcard, a pathspec is also a directory; one outside the worktree is an error.
         let globs = globs
             .filter(|glob| glob.contains('*') && !glob.starts_with('/') && !glob.contains(".."));
@@ -121,7 +132,10 @@ impl<'a> Names<'a> {
         };
         if !name.is_empty() {
             if let Some(file) = self.path(file)? {
-                let found = self.in_file(&file, name)?;
+                let found = match self.in_file(&file, name)? {
+                    Some(sym) => Some(sym),
+                    None => self.member(name, Some(&file.path))?,
+                };
                 let sym = found.ok_or_else(|| self.not_found(raw, name, &file.path))?;
                 return Ok(symbol(sym));
             }
@@ -153,12 +167,19 @@ impl<'a> Names<'a> {
     /// is listed in it, since the bare name does not reach that.
     pub fn is_a_directory(&self, raw: &str) -> ToolError {
         let mut message = format!("`{raw}` is a directory: list it with operation `outline`");
-        match self.symbol(raw) {
-            Ok(sym) => message.push_str(&format!("; the symbol is:\n{}", place(&sym))),
-            Err(ToolError::Ambiguous(symbols)) => message.push_str(&format!("; {symbols}")),
-            Err(_) => {}
+        if let Some(symbols) = self.same_name(raw) {
+            message.push_str(&format!("; {symbols}"));
         }
         ToolError::InvalidArgument(message)
+    }
+
+    /// The symbols with the name of the directory `raw`.
+    pub fn same_name(&self, raw: &str) -> Option<String> {
+        match self.symbol(raw) {
+            Ok(sym) => Some(format!("the symbol is:\n{}", place(&sym))),
+            Err(ToolError::Ambiguous(symbols)) => Some(symbols),
+            Err(_) => None,
+        }
     }
 
     /// The one symbol of the repository with this name.
@@ -168,8 +189,25 @@ impl<'a> Names<'a> {
         if last != name {
             named.extend(self.store.symbols_named(self.scope, last)?);
         }
-        let found = self.one_of(named, name)?;
+        let found = match self.one_of(named, name)? {
+            Some(sym) => Some(sym),
+            None => self.member(name, None)?,
+        };
         found.ok_or_else(|| self.not_found(name, name, ""))
+    }
+
+    /// The field, variant or method without a body of this name. The index has none of them, so
+    /// they are looked for in the files.
+    fn member(&self, name: &str, file: Option<&str>) -> Result<Option<SymbolRecord>, ToolError> {
+        let last = segments(name).next().unwrap_or(name);
+        let is_word = last.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !is_word || last.is_empty() {
+            return Ok(None);
+        }
+        let mut found =
+            Scan::of(self, last, |path| file.is_none_or(|file| file == path))?.members();
+        found.retain(|sym| sym.name == last);
+        self.one_of(found, name)
     }
 
     /// The only one of `candidates` whose qualified name ends in `name`. A test counts only if
@@ -235,6 +273,7 @@ impl<'a> Names<'a> {
                 path,
                 part: Part::Directory,
                 symbols: Vec::new(),
+                lines: None,
             }));
         }
         let symbols = self.store.symbols_in_file(self.scope, &path)?;
@@ -243,6 +282,7 @@ impl<'a> Names<'a> {
             path,
             part: Part::File,
             symbols,
+            lines: None,
         }))
     }
 
@@ -278,6 +318,7 @@ fn symbol(sym: SymbolRecord) -> Resolved {
         path: sym.file.clone(),
         part: Part::Symbol,
         symbols: vec![sym],
+        lines: None,
     }
 }
 
@@ -326,5 +367,6 @@ fn lines_of(
         path: file.path,
         part,
         symbols,
+        lines: Some((start, last)),
     })
 }

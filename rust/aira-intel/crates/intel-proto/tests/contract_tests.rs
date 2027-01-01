@@ -3,18 +3,18 @@ use std::collections::{BTreeMap, HashMap};
 use intel_proto::{
     codes, cosine_similarity, decode_f16_le, edge_kind, encode_f16_le, estimate_tokens,
     expand_fts_or_query, f16_to_f32, f32_to_f16, glob_matches, json_tokens, redact_secrets,
-    split_identifier_tokens, AiraConfigSubset, CallerGroups, CheckerOutcome, CheckerStatus,
-    CitationsConfig, CommitRecord, DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport,
-    DocSection, DocWeightRule, DocsConfig, DocsOperation, DocsParams, DocsResult, DoctorCheck,
-    DoctorParams, DoctorResult, DraftCitation, DraftClaim, DraftEdge, EdgeConfidence, EdgeRecord,
-    EdgesPluginInput, EdgesPluginLine, EmbedParams, EmbedResult, EmbedScope, ExclusionsSummary,
-    FailureCluster, GpuConfig, GpuMapSummary, HealthData, ImpactOperation, ImpactParams,
-    ImpactPluginInput, ImpactPluginOutput, ImpactResult, IndexState, IndexStatus, InspectBatchItem,
-    InspectOperation, InspectParams, InspectResult, IntelConfig, LanguageCount, LedgerRecord,
-    LogParserPluginInput, LogParserPluginOutput, MetricsParams, MetricsResult, MetricsToolSummary,
-    PingData, PluginLogFailure, PluginMode, PluginsConfig, PreflightReport, RepoMapResult,
-    ResponseStatus, RpcRequest, RpcResponse, ScoutDraft, ScoutParams, SourceSlice, SymbolKind,
-    SymbolRecord, TokenBudget, ToolName, TopDocSummary, UnitCount, UnitGlob, VerificationError,
+    split_identifier_tokens, AiraConfigSubset, CheckerOutcome, CheckerStatus, CitationsConfig,
+    DiagnoseParams, DiagnoseResult, DiffDiagnosticsReport, DocSection, DocWeightRule, DocsConfig,
+    DocsOperation, DocsParams, DocsResult, DoctorCheck, DoctorParams, DoctorResult, DraftCitation,
+    DraftClaim, DraftEdge, EdgeConfidence, EdgeRecord, EdgesPluginInput, EdgesPluginLine,
+    EmbedParams, EmbedResult, EmbedScope, ExclusionsSummary, FailureCluster, GpuConfig,
+    GpuMapSummary, HealthData, ImpactOperation, ImpactParams, ImpactPluginInput,
+    ImpactPluginOutput, ImpactResult, IndexState, IndexStatus, InspectBatchItem, InspectOperation,
+    InspectParams, InspectResult, IntelConfig, LanguageCount, LedgerRecord, LogParserPluginInput,
+    LogParserPluginOutput, MetricsParams, MetricsResult, MetricsToolSummary, PingData,
+    PluginLogFailure, PluginMode, PluginsConfig, PreflightReport, RepoMapResult, ResponseStatus,
+    RpcRequest, RpcResponse, ScoutDraft, ScoutParams, SourceSlice, SymbolKind, SymbolRecord,
+    TokenBudget, ToolName, TopDocSummary, UnitCount, UnitGlob, VerificationError,
     VerificationErrorKind, VerifiedBrief, VerifiedCitation, DEFAULT_BUDGET_TOKENS,
     MAX_BUDGET_TOKENS, MAX_INSPECT_BATCH, PROTOCOL_VERSION,
 };
@@ -307,7 +307,7 @@ fn five_mcp_tools_payloads_roundtrip() {
 
     let inspect_res = InspectResult {
         target: "src/foo.py".into(),
-        operation: InspectOperation::Target,
+        operation: InspectOperation::Explain,
         resolved_path: Some("src/foo.py".into()),
         symbols: vec![SymbolRecord {
             id: "src/foo.py::compute".into(),
@@ -328,21 +328,10 @@ fn five_mcp_tools_payloads_roundtrip() {
         entries: Vec::new(),
         matches: Vec::new(),
         slices: vec![],
-        callers: CallerGroups::default(),
-        callees: vec![],
-        tests: vec![],
         covers_ids: vec!["AIRA-1".into()],
         verifies_ids: vec![],
-        test_command: Some("pytest tests/test_foo.py".into()),
-        recent_commits: vec![CommitRecord {
-            sha: "1dfd9df0".into(),
-            short_sha: "1dfd9df0".into(),
-            author: "dev".into(),
-            timestamp: 1_700_000_000,
-            subject: "update compute".into(),
-            files: vec!["src/foo.py".into()],
-            ledger_ids: vec!["AIRA-1".into()],
-        }],
+        text: String::new(),
+        sections: Vec::new(),
         warnings: vec![],
         batch: vec![],
     };
@@ -744,39 +733,33 @@ fn v1_1_additive_wire_contracts_roundtrip() {
     // InspectResult with batch items
     let child_res = InspectResult {
         target: "src/a.rs".into(),
-        operation: InspectOperation::Target,
+        operation: InspectOperation::Explain,
         resolved_path: Some("src/a.rs".into()),
         symbols: vec![],
         doc: None,
         entries: Vec::new(),
         matches: Vec::new(),
         slices: vec![],
-        callers: CallerGroups::default(),
-        callees: vec![],
-        tests: vec![],
         covers_ids: vec![],
         verifies_ids: vec![],
-        test_command: None,
-        recent_commits: vec![],
+        text: String::new(),
+        sections: Vec::new(),
         warnings: vec![],
         batch: vec![],
     };
     let batch_res = InspectResult {
         target: String::new(),
-        operation: InspectOperation::Target,
+        operation: InspectOperation::Explain,
         resolved_path: None,
         symbols: vec![],
         doc: None,
         entries: Vec::new(),
         matches: Vec::new(),
         slices: vec![],
-        callers: CallerGroups::default(),
-        callees: vec![],
-        tests: vec![],
         covers_ids: vec![],
         verifies_ids: vec![],
-        test_command: None,
-        recent_commits: vec![],
+        text: String::new(),
+        sections: Vec::new(),
         warnings: vec![],
         batch: vec![
             InspectBatchItem {
@@ -1039,18 +1022,4 @@ fn v1_2_v3_hardening_wire_contracts_roundtrip() {
         serde_json::from_str::<PreflightReport>(&serde_json::to_string(&pf).unwrap()).unwrap(),
         pf
     );
-
-    // 6. CallerGroups: unresolved_name_matches, same_name_definitions, caller_note.
-    let cg_default = CallerGroups::default();
-    assert_eq!(serde_json::to_string(&cg_default).unwrap(), "{}");
-    let cg = CallerGroups {
-        unresolved_name_matches: 4,
-        same_name_definitions: 2,
-        caller_note: Some("4 callers matched by bare name across 2 definitions".into()),
-        ..Default::default()
-    };
-    let cg_wire = serde_json::to_string(&cg).unwrap();
-    assert!(cg_wire.contains("\"unresolved_name_matches\":4"));
-    assert!(cg_wire.contains("\"same_name_definitions\":2"));
-    assert_eq!(serde_json::from_str::<CallerGroups>(&cg_wire).unwrap(), cg);
 }

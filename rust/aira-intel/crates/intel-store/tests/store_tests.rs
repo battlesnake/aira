@@ -4007,3 +4007,137 @@ fn a_search_over_all_names_stops_soon_after_its_deadline() {
     assert_eq!((whole.content.as_str(), whole.end_line), ("", 1));
     assert!(store.read_worktree_lines(&scope, "empty.py", 2, 3).is_err());
 }
+
+// verifies: AIRA-431, AIRA-433
+#[test]
+fn changes_against_the_base_are_those_of_the_branch_and_of_the_worktree() {
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    for name in [
+        "same",
+        "branch",
+        "dirty",
+        "gone",
+        "gone_dirty",
+        "back",
+        "old",
+        "untrack",
+    ] {
+        write_rel(
+            &repo,
+            &format!("{name}.py"),
+            &format!("def {name}(): pass\n"),
+        );
+    }
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let base = run_git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    write_rel(&repo, "branch.py", "def changed(): pass\n");
+    write_rel(&repo, "new.py", "def new(): pass\n");
+    write_rel(&repo, "new_gone.py", "def new_gone(): pass\n");
+    run_git(&repo, &["rm", "-q", "gone.py", "back.py"]);
+    run_git(&repo, &["mv", "old.py", "moved.py"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "branch"]);
+
+    write_rel(&repo, "dirty.py", "def edited(): pass\n");
+    write_rel(&repo, "back.py", "def again(): pass\n");
+    write_rel(&repo, "staged.py", "def staged(): pass\n");
+    run_git(&repo, &["add", "staged.py"]);
+    run_git(&repo, &["rm", "-q", "--cached", "untrack.py"]);
+    write_rel(&repo, "dir/untracked file.py", "def untracked(): pass\n");
+    fs::remove_file(repo.join("gone_dirty.py")).unwrap();
+    fs::remove_file(repo.join("new_gone.py")).unwrap();
+
+    let found = intel_store::git::worktree_changes_against_base(&repo, &base).unwrap();
+    assert_eq!(
+        found.modified,
+        [
+            "back.py",
+            "branch.py",
+            "dir/untracked file.py",
+            "dirty.py",
+            "moved.py",
+            "new.py",
+            "staged.py",
+            "untrack.py"
+        ]
+    );
+    let added: Vec<&str> = found.added.iter().map(String::as_str).collect();
+    assert_eq!(
+        added,
+        ["dir/untracked file.py", "moved.py", "new.py", "staged.py"]
+    );
+    assert_eq!(found.deleted, ["gone.py", "gone_dirty.py", "old.py"]);
+}
+
+/// A base that is far behind makes every request see hundreds of changed files.
+// verifies: AIRA-431
+#[test]
+fn a_worktree_state_is_read_once_and_a_change_reads_only_what_changed() {
+    use intel_store::overlay::{compute_overlay, OverlayCache};
+    let tmp = test_temp_dir();
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    write_rel(&repo, "base.py", "def base(): pass\n");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let base = run_git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    // More than the 512 files that were kept when each request parsed the rest again.
+    for i in 0..600 {
+        write_rel(
+            &repo,
+            &format!("m{i}.py"),
+            &format!("def f{i:04}(): pass\n"),
+        );
+    }
+    std::os::unix::fs::symlink("nowhere", repo.join("broken.py")).unwrap();
+    let scope = WorktreeScope::new(repo.join(".git").to_string_lossy(), repo.to_string_lossy());
+    let cache = OverlayCache::new();
+    let read = || compute_overlay(&scope, &base, &Default::default(), [0; 32], &cache).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    let first = read();
+    assert_eq!(cache.len(), 600);
+    // A request without time takes what is known, and does not lose it.
+    write_rel(&repo, "late.py", "def late(): pass\n");
+    let late = {
+        let _deadline = intel_store::DeadlineScope::enter(std::time::Instant::now());
+        compute_overlay(&scope, &base, &Default::default(), [0; 32], &cache)
+    };
+    assert!(
+        matches!(late, Err(StoreError::DeadlineExceeded)),
+        "{late:?}"
+    );
+    let then = read();
+    assert_eq!(then.code_files["late.py"].symbols[0].name, "late");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.code_files["m8.py"],
+        &then.code_files["m8.py"]
+    ));
+    fs::remove_file(repo.join("late.py")).unwrap();
+    let first = read();
+    let again = read();
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+
+    // The same length and the same modification time: only the inode tells.
+    let path = repo.join("m7.py");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    write_rel(&repo, "m7.py", "def g0007(): pass\n");
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(modified).unwrap();
+    let edited = read();
+    assert_eq!(edited.code_files["m7.py"].symbols[0].name, "g0007");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.code_files["m8.py"],
+        &edited.code_files["m8.py"]
+    ));
+    // It was edited a moment ago, so it is read again; the others are not.
+    write_rel(&repo, "m7.py", "def h0007(): pass\n");
+    assert_eq!(read().code_files["m7.py"].symbols[0].name, "h0007");
+
+    fs::remove_file(&path).unwrap();
+    assert!(!read().code_files.contains_key("m7.py"));
+}

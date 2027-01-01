@@ -516,7 +516,7 @@ func TestClientCanonicalizesWirePathsFromSubdirectoryAndTildeWithoutCorruptingSy
 	_ = client.Inspect(context.Background(), subScope, InspectParams{
 		Target:    "webhook signature",
 		Targets:   []string{"compute_score", "intel_server::IntelServer", "./handler.go::Serve"},
-		Operation: "target",
+		Operation: "explain",
 	})
 	// 3. Docs, Impact, Diagnose (`~/...`), and Sync (`--scip ./index.scip`) all send canonical absolute paths!
 	_ = client.Docs(context.Background(), subScope, DocsParams{Operation: "toc", Path: "../../docs/GUIDE.md"})
@@ -678,7 +678,7 @@ func TestClientSubdirRepoRelativeFallbackDirCollisionMidPathDotDotAndCrossRepoTa
 	_ = client.Inspect(context.Background(), internalScope, InspectParams{
 		Target:    "store",
 		Targets:   []string{"Foo.Bar"},
-		Operation: "target",
+		Operation: "explain",
 	})
 
 	// 1c. Mid-path `..` in `Inspect` (`cmd/aira/../aira/intel.go`) from repo root / scope_dir MUST be collapsed!

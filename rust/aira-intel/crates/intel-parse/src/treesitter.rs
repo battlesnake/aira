@@ -7,9 +7,10 @@ use intel_proto::{
     edge_kind, CitationsConfig, EdgeConfidence, EdgeRecord, SymbolKind, SymbolRecord,
 };
 use serde_json::json;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::citations::CitationExtractor;
+use crate::uses::{find_uses, NameUse};
 use crate::{ImportAlias, LanguageExtractor, ParseError, ParsedFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +102,27 @@ impl LanguageExtractor for TreeSitterExtractor {
         source: &str,
         blob_sha: Option<&str>,
     ) -> Result<ParsedFile, ParseError> {
+        let tree = self.tree(path, source)?;
+        let ctx = self.extract(path, source, blob_sha, tree.root_node());
+        Ok(self.parsed(path, source, blob_sha, ctx))
+    }
+
+    fn parse_uses(
+        &self,
+        path: &str,
+        source: &str,
+        name: &str,
+    ) -> Result<(ParsedFile, Vec<NameUse>), ParseError> {
+        let tree = self.tree(path, source)?;
+        let root = tree.root_node();
+        let ctx = self.extract(path, source, None, root);
+        let uses = find_uses(self.lang, source, root, &ctx.imports, name);
+        Ok((self.parsed(path, source, None, ctx), uses))
+    }
+}
+
+impl TreeSitterExtractor {
+    fn tree(&self, path: &str, source: &str) -> Result<Tree, ParseError> {
         let mut parser = Parser::new();
         parser
             .set_language(&self.lang.ts_language())
@@ -108,17 +130,22 @@ impl LanguageExtractor for TreeSitterExtractor {
                 path: path.to_string(),
                 message: format!("failed to load tree-sitter language: {e}"),
             })?;
-
-        let tree = parser
+        parser
             .parse(source, None)
             .ok_or_else(|| ParseError::Syntax {
                 path: path.to_string(),
                 message: "tree-sitter returned no parse tree".to_string(),
-            })?;
+            })
+    }
 
+    fn extract<'a>(
+        &self,
+        path: &'a str,
+        source: &'a str,
+        blob_sha: Option<&str>,
+        root: Node<'_>,
+    ) -> ExtractCtx<'a> {
         let mut ctx = ExtractCtx::new(path, source, self.lang, blob_sha);
-        let root = tree.root_node();
-
         match self.lang {
             SupportedLanguage::Python => ctx.walk_python(root, None, None),
             SupportedLanguage::JavaScript
@@ -128,13 +155,20 @@ impl LanguageExtractor for TreeSitterExtractor {
             SupportedLanguage::Go => ctx.walk_go(root, None),
             SupportedLanguage::C => ctx.walk_c(root, None),
         }
-
         ctx.annotate_edges_with_imports();
+        ctx
+    }
 
+    fn parsed(
+        &self,
+        path: &str,
+        source: &str,
+        blob_sha: Option<&str>,
+        mut ctx: ExtractCtx<'_>,
+    ) -> ParsedFile {
         let (citations, mut citation_edges) = self.citations.extract(path, source, &ctx.symbols);
         ctx.edges.append(&mut citation_edges);
-
-        Ok(ParsedFile {
+        ParsedFile {
             path: path.to_string(),
             language: self.lang.name().to_string(),
             blob_sha: blob_sha.map(ToString::to_string),
@@ -142,7 +176,8 @@ impl LanguageExtractor for TreeSitterExtractor {
             edges: ctx.edges,
             citations,
             imports: ctx.imports,
-        })
+            exports: ctx.exports,
+        }
     }
 }
 
@@ -155,6 +190,7 @@ struct ExtractCtx<'a> {
     symbols: Vec<SymbolRecord>,
     edges: Vec<EdgeRecord>,
     imports: Vec<ImportAlias>,
+    exports: Vec<ImportAlias>,
     seen_ids: HashSet<String>,
 }
 
@@ -174,6 +210,7 @@ impl<'a> ExtractCtx<'a> {
             symbols: Vec::new(),
             edges: Vec::new(),
             imports: Vec::new(),
+            exports: Vec::new(),
             seen_ids: HashSet::new(),
         }
     }
@@ -930,6 +967,7 @@ impl<'a> ExtractCtx<'a> {
                 }
                 return;
             }
+            "export_statement" => self.record_js_ts_exports(node),
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
                     let callee = self.text(func).trim().to_string();
@@ -1587,6 +1625,60 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
+    fn record_js_ts_exports(&mut self, node: Node<'_>) {
+        let source = node.child_by_field_name("source");
+        let source = source.map_or(String::new(), |source| strip_quotes(self.text(source)));
+        let line = self.line_span(node).0;
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        let is_default = children.iter().any(|child| child.kind() == "default");
+        let mut own: Vec<(String, String)> = Vec::new();
+        let name_of = |node: Node<'_>| {
+            let name = node.child_by_field_name("name").unwrap_or(node);
+            let is_name = name.kind().contains("identifier");
+            is_name.then(|| self.text(name).to_string())
+        };
+        for child in children {
+            let mut cursor = child.walk();
+            let mut parts = child.named_children(&mut cursor);
+            match child.kind() {
+                "*" => own.push(("*".into(), source.clone())),
+                "namespace_export" => own.extend(
+                    parts
+                        .next()
+                        .map(|name| (self.text(name).to_string(), source.clone())),
+                ),
+                "export_clause" => own.extend(parts.filter_map(|part| {
+                    let name = self.text(part.child_by_field_name("name")?);
+                    let alias = part.child_by_field_name("alias");
+                    let alias = alias.map_or(name, |alias| self.text(alias));
+                    Some((alias.to_string(), format!("{source}::{name}")))
+                })),
+                "lexical_declaration" | "variable_declaration" => own.extend(
+                    parts
+                        .filter_map(name_of)
+                        .map(|name| (name.clone(), format!("::{name}"))),
+                ),
+                _ if !child.is_named() || child.kind() == "decorator" => {}
+                _ => {
+                    let name = name_of(child);
+                    let alias = match is_default {
+                        true => Some("default".into()),
+                        false => name.clone(),
+                    };
+                    let target = format!("::{}", name.unwrap_or_default());
+                    own.extend(alias.map(|alias| (alias, target)));
+                }
+            }
+        }
+        let own = own.into_iter().map(|(alias, target)| ImportAlias {
+            alias,
+            target,
+            line,
+        });
+        self.exports.extend(own);
+    }
+
     fn extract_js_ts_import_aliases(
         &self,
         import_node: Node<'_>,
@@ -1935,7 +2027,7 @@ fn strip_quotes(raw: &str) -> String {
         .to_string()
 }
 
-fn clean_rust_type(raw: &str) -> String {
+pub(crate) fn clean_rust_type(raw: &str) -> String {
     raw.split('<')
         .next()
         .unwrap_or(raw)
@@ -1945,7 +2037,7 @@ fn clean_rust_type(raw: &str) -> String {
         .to_string()
 }
 
-fn extract_go_receiver_type(raw: &str) -> Option<String> {
+pub(crate) fn extract_go_receiver_type(raw: &str) -> Option<String> {
     let inner = raw
         .trim()
         .trim_start_matches('(')

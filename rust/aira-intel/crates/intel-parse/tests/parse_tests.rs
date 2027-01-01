@@ -908,6 +908,46 @@ export function run(svc: any) {
         .any(|i| i.alias == "H" && i.target == "./helper::Helper"));
 }
 
+// verifies: AIRA-433
+#[test]
+fn a_script_exports_names_of_its_own_and_of_other_files() {
+    let source = "export function run() {}
+export const a = 1, b = 2;
+export class Box {}
+export default function start() {}
+export { run as go, Box };
+export { poll, send as post } from './api';
+export * from './all';
+export * as api from './api';
+function own() {}
+export default () => 1;
+";
+    let parsed = ParserRegistry::new()
+        .parse_file("a.ts", source, None)
+        .unwrap();
+    let own = parsed.exports.iter();
+    let own: Vec<String> = own
+        .map(|own| format!("{} {}={}", own.line, own.alias, own.target))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            "1 run=::run",
+            "2 a=::a",
+            "2 b=::b",
+            "3 Box=::Box",
+            "4 default=::start",
+            "5 go=::run",
+            "5 Box=::Box",
+            "6 poll=./api::poll",
+            "6 post=./api::send",
+            "7 *=./all",
+            "8 api=./api",
+            "10 default=::",
+        ]
+    );
+}
+
 #[test]
 fn go_generic_single_and_multi_type_arg_calls_captured_with_import_aliases() {
     assert_eq!(trailing_ident_segment("zzcodes.ZZGen[int]"), "ZZGen");
@@ -987,4 +1027,549 @@ func runGenericCalls(raw string, ptr *MyResp) {
             "expected import_target annotation on {pkg_call}"
         );
     }
+}
+
+/// `line kind dst`, with the owner in `<>`, the type of `self` in `[]` and the arms of a match.
+fn uses(path: &str, source: &str, name: &str) -> Vec<String> {
+    let registry = ParserRegistry::new();
+    let extractor = registry.extractor_for_path(path).unwrap();
+    let (_, uses) = extractor.parse_uses(path, source, name).unwrap();
+    let show = |u: &intel_parse::NameUse| {
+        let mut text = format!("{} {:?} {}", u.line, u.kind, u.path);
+        if let Some(owner) = &u.owner {
+            text.push_str(&format!(" <{owner}>"));
+        }
+        if let Some(on_self) = &u.on_self {
+            text.push_str(&format!(" [{on_self}]"));
+        }
+        if let Some(site) = u.site {
+            let rest = match site.wildcard {
+                intel_parse::Wildcard::No => String::new(),
+                intel_parse::Wildcard::At(line) => format!(" rest {line}"),
+                intel_parse::Wildcard::Unknown => " rest unknown".to_string(),
+            };
+            text.push_str(&format!(" of {} at {}{rest}", site.arms, site.line));
+        }
+        text
+    };
+    uses.iter().map(show).collect()
+}
+
+fn assert_uses(path: &str, source: &str, name: &str, expected: &[&str]) {
+    assert_eq!(uses(path, source, name), expected, "{name} in\n{source}");
+}
+
+// verifies: AIRA-433
+#[test]
+fn uses_of_a_rust_enum_and_its_variants() {
+    let source = "\
+use crate::tools::Tool;
+#[derive(Debug)]
+pub enum Tool {
+    Inspect,
+    Docs { page: u32 },
+}
+impl Tool {
+    fn name(&self) -> &str {
+        match self {
+            Self::Inspect => \"inspect\",
+            Self::Docs { .. } => \"docs\",
+        }
+    }
+}
+impl Shown for Tool {}
+// A Tool in a comment.
+fn run(tool: Tool) -> Option<Tool> {
+    let other = Tool::Docs { page: 1 };
+    if let Tool::Inspect = tool {}
+    match other {
+        x::Tool::Inspect if tool == Tool::Inspect => {}
+        _ => {}
+    }
+    assert!(matches!(tool, Tool::Inspect | Tool::Docs { .. }));
+    Tool::parse(\"Tool\").map(Tool::Inspect)
+}
+";
+    assert_uses(
+        "a.rs",
+        source,
+        "Tool",
+        &[
+            "1 Import crate::tools::Tool",
+            "3 Definition Tool",
+            "7 Type Tool",
+            "10 Match Tool of 2 at 9 rest unknown",
+            "11 Match Tool of 2 at 9 rest unknown",
+            "15 Type Tool",
+            "16 Text Tool",
+            "17 Type Tool",
+            "17 Type Tool",
+            "18 Construct Tool",
+            "19 Match Tool",
+            "21 Match x::Tool of 2 at 20 rest 22",
+            "21 Construct Tool",
+            "24 Match Tool",
+            "24 Match Tool",
+            "25 Call Tool",
+            "25 Text Tool",
+            "25 Construct Tool",
+        ],
+    );
+    assert_uses(
+        "a.rs",
+        source,
+        "Docs",
+        &[
+            "5 Definition Docs <Tool>",
+            "11 Match Self::Docs [Tool] of 2 at 9 rest unknown",
+            "18 Construct Tool::Docs",
+            "24 Match Tool::Docs",
+        ],
+    );
+    assert_uses(
+        "a.rs",
+        source,
+        "page",
+        &["5 Definition page <Tool>", "18 Field Tool::Docs::page"],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn uses_of_rust_functions_traits_and_fields() {
+    let source = "\
+use crate::queue::{push as put, Queue};
+trait Backend: Send {
+    fn apply(&self);
+}
+impl<T: Clone> Backend for Cpu<T> {
+    fn apply(&self) {
+        self.apply();
+        self.inner.apply();
+    }
+}
+fn a(b: &dyn Backend, list: Vec<Cpu>) {
+    b.apply();
+    put::<u8>(1);
+    crate::queue::push(2);
+    list.iter().map(crate::queue::push);
+    println!(\"{}\", push(3));
+    (list.len()).apply();
+}
+fn b(push: u8) {
+    let q = Queue { len: push, push };
+    q.push += q.push();
+    let len = len(q.len);
+    len;
+}
+";
+    assert_uses(
+        "a.rs",
+        source,
+        "Backend",
+        &[
+            "2 Definition Backend",
+            "5 Implements Backend <Cpu>",
+            "11 Type Backend",
+        ],
+    );
+    assert_uses(
+        "a.rs",
+        source,
+        "apply",
+        &[
+            "3 Definition apply <Backend>",
+            "6 Definition apply <Cpu>",
+            "7 Call self.apply [Cpu]",
+            "8 Call self.inner.apply",
+            "12 Call b.apply",
+            "17 Call ?.apply",
+        ],
+    );
+    assert_uses(
+        "a.rs",
+        source,
+        "push",
+        &[
+            "1 Import crate::queue::push",
+            "1 Import crate::queue::push",
+            "13 Call put",
+            "14 Call crate::queue::push",
+            "15 Value crate::queue::push",
+            "16 Call push",
+            "19 Local push",
+            "20 Local push",
+            "20 Field Queue::push",
+            "21 Field q.push",
+            "21 Call q.push",
+        ],
+    );
+    assert_uses(
+        "a.rs",
+        source,
+        "len",
+        &[
+            "17 Call list.len",
+            "20 Field Queue::len",
+            "22 Local len",
+            "22 Call len",
+            "22 Field q.len",
+            "23 Local len",
+        ],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn uses_in_python() {
+    let source = "\
+from .store import Store, load
+import app.store as st
+LIMIT = 3
+class Local(Store):
+    size: int = LIMIT
+    def load(self, x: \"Store\"):
+        self.load(x)
+        return super().load(Store(size=1), LIMIT)
+def f(load, *, size=LIMIT) -> Store:
+    return load(size)
+@load
+def g(items):
+    st.load(1)
+    size = 2
+    match items:
+        case Store(size=1):
+            pass
+        case Kind.LIMIT | 3:
+            pass
+        case other:
+            pass
+    return [load for load in items]
+";
+    assert_uses(
+        "a.py",
+        source,
+        "Store",
+        &[
+            "1 Import .store.Store",
+            "4 Implements Store <Local>",
+            "6 Type Store",
+            "8 Construct Store",
+            "9 Type Store",
+            "16 Match Store of 3 at 15 rest 20",
+        ],
+    );
+    assert_uses(
+        "a.py",
+        source,
+        "load",
+        &[
+            "1 Import .store.load",
+            "6 Definition load <Local>",
+            "7 Call self.load [Local]",
+            "8 Call ?.load",
+            "9 Local load",
+            "10 Local load",
+            "11 Call load",
+            "13 Call st.load",
+            "22 Local load",
+            "22 Local load",
+        ],
+    );
+    assert_uses(
+        "a.py",
+        source,
+        "size",
+        &[
+            "5 Definition size <Local>",
+            "8 Field Store.size",
+            "9 Local size",
+            "10 Local size",
+            "14 Local size",
+            "16 Field Store.size",
+        ],
+    );
+    assert_uses(
+        "a.py",
+        source,
+        "LIMIT",
+        &[
+            "3 Definition LIMIT",
+            "5 Value LIMIT",
+            "8 Value LIMIT",
+            "9 Value LIMIT",
+            "18 Match Kind.LIMIT of 3 at 15 rest 20",
+        ],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn uses_in_go() {
+    let source = "\
+package a
+import \"x/store\"
+type Kind int
+const Big Kind = 1
+type Box struct {
+\tstore.Base
+\tSize int
+}
+type Runner interface{ Run(k Kind) error }
+func (b *Box) Run(k Kind) error {
+\tswitch k {
+\tcase Big:
+\tdefault:
+\t}
+\tb.Run(k)
+\tstore.Run(Box{Size: 1}, b.Size)
+\tlist := []Box{{Size: 2}}
+\tRun := list
+\treturn Run
+}
+func use(v any) Kind {
+\tswitch v := v.(type) {
+\tcase *Box:
+\t\treturn Kind(v.Size)
+\t}
+\treturn Big
+}
+";
+    assert_uses(
+        "a.go",
+        source,
+        "Run",
+        &[
+            "9 Definition Run <Runner>",
+            "10 Definition Run <Box>",
+            "15 Call b.Run [Box]",
+            "16 Call store.Run",
+            "18 Local Run",
+            "19 Local Run",
+        ],
+    );
+    assert_uses(
+        "a.go",
+        source,
+        "Box",
+        &[
+            "5 Definition Box",
+            "10 Type Box",
+            "16 Construct Box",
+            "17 Construct Box",
+            "23 Match Box of 1 at 22",
+        ],
+    );
+    assert_uses(
+        "a.go",
+        source,
+        "Big",
+        &[
+            "4 Definition Big",
+            "12 Match Big of 2 at 11 rest 13",
+            "26 Value Big",
+        ],
+    );
+    assert_uses(
+        "a.go",
+        source,
+        "Size",
+        &[
+            "7 Definition Size <Box>",
+            "16 Field Box.Size",
+            "16 Field b.Size [Box]",
+            "17 Field ?.Size",
+            "24 Field v.Size",
+        ],
+    );
+    assert_uses("a.go", source, "Base", &["6 Implements store.Base <Box>"]);
+}
+
+// verifies: AIRA-433
+#[test]
+fn uses_in_typescript_and_c() {
+    let source = "\
+import { Board as B, poll } from './board';
+export enum Kind { Big, Small }
+interface Wide extends B { size: number }
+export class Part extends B implements Wide {
+  size = 1;
+  poll(kind: Kind): B {
+    switch (kind) {
+      case Kind.Big: return new B<Kind>({ size: 1 });
+      default: return this.poll(kind);
+    }
+  }
+}
+const view = <Part size={1} />;
+export const run = (poll) => poll(Kind.Small);
+poll();
+";
+    assert_uses(
+        "a.tsx",
+        source,
+        "Board",
+        &[
+            "1 Import ./board::Board",
+            "1 Import ./board::Board",
+            "3 Implements B <Wide>",
+            "4 Implements B <Part>",
+            "6 Type B",
+            "8 Construct B",
+        ],
+    );
+    assert_uses(
+        "a.tsx",
+        source,
+        "Kind",
+        &[
+            "2 Definition Kind",
+            "6 Type Kind",
+            "8 Match Kind of 2 at 7 rest 9",
+            "8 Type Kind",
+            "14 Value Kind",
+        ],
+    );
+    assert_uses(
+        "a.tsx",
+        source,
+        "poll",
+        &[
+            "1 Import ./board::poll",
+            "6 Definition poll <Part>",
+            "9 Call this.poll [Part]",
+            "14 Local poll",
+            "14 Local poll",
+            "15 Call poll",
+        ],
+    );
+    let c = "\
+#define TWICE(x) add(x, x)
+struct node { int size; struct node *next; };
+enum mode { FAST, SLOW };
+int add(int a, int b);
+int add(int a, int b) { return a + b; }
+int run(struct node *n, enum mode m) {
+  int add2 = add(n->size, n->next->size);
+  switch (m) { case FAST: return 1; default: break; }
+  return add2;
+}
+";
+    assert_uses(
+        "a.c",
+        c,
+        "add",
+        &[
+            "1 Call add",
+            "4 Definition add",
+            "5 Definition add",
+            "7 Call add",
+        ],
+    );
+    assert_uses(
+        "a.c",
+        c,
+        "size",
+        &[
+            "2 Definition size <node>",
+            "7 Field n.size",
+            "7 Field n.next.size",
+        ],
+    );
+    assert_uses(
+        "a.c",
+        c,
+        "FAST",
+        &["3 Definition FAST <mode>", "8 Match FAST of 2 at 8 rest 8"],
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn a_name_in_a_long_text_has_the_line_that_it_stands_on() {
+    let python = "\"\"\"Loads.\n\nNot `load` alone.\n\"\"\"\n\n\ndef load():\n    pass\n";
+    let expected = ["3 Text load", "7 Definition load"];
+    assert_uses("a.py", python, "load", &expected);
+    let rust = "/* One.\n   See load. */\nfn load() {}\n";
+    let expected = ["2 Text load", "3 Definition load"];
+    assert_uses("a.rs", rust, "load", &expected);
+}
+
+/// Review round 2, blocker 3: `Some(_)` takes every other variant, but not every value. Whether
+/// the name stands in the place of the open part is not asked, so `Kind::B(_)` is not denied to be
+/// one either.
+// verifies: AIRA-433
+#[test]
+fn a_wildcard_beside_a_nested_name_is_not_denied() {
+    let rust = |first: &str, arm: &str| {
+        let text = format!("fn f(k: K) {{\n    match k {{\n        {first} => {{}}\n        {arm} => {{}}\n        None => {{}}\n    }}\n}}\n");
+        uses("a.rs", &text, "Kind")[0].clone()
+    };
+    for (first, arm, rest) in [
+        ("Some(Kind::A)", "Some(_)", " rest unknown"),
+        ("Some(Kind::A)", "Some(other)", " rest unknown"),
+        ("Some(Kind::A)", "Some(Kind::B(_))", " rest unknown"),
+        ("Some(Kind::A)", "(..)", " rest 4"),
+        ("Some(Kind::A)", "_", " rest 4"),
+        ("Some(Kind::A)", "Some(Kind::B)", ""),
+        ("(Kind::A, 1)", "(_, 2)", " rest unknown"),
+        ("(Kind::A,)", "(x,) if x.is_b()", " rest unknown"),
+        ("(1, Kind::A)", "(x, _) if x > 1", " rest unknown"),
+        ("[Kind::A, 1]", "[_, ..]", " rest unknown"),
+        ("Way { kind: Kind::A }", "Way { .. }", " rest unknown"),
+        ("&Some(Kind::A)", "&Some(_)", " rest unknown"),
+        ("Kind::A(Some(1))", "Kind::B(_)", " rest unknown"),
+        ("Kind::A { x: 1 }", "Kind::B { .. }", " rest unknown"),
+        ("k @ (Kind::A | Kind::C)", "Kind::B", ""),
+        ("&Kind::A", "&Kind::B(_)", " rest unknown"),
+        ("&Kind::A", "&Kind::B", ""),
+    ] {
+        let expected = format!("3 Match Kind of 3 at 2{rest}");
+        assert_eq!(rust(first, arm), expected, "{first} / {arm}");
+    }
+    for (first, arm, rest) in [
+        ("(Kind.A, 1)", "(_, 1)", " rest unknown"),
+        ("[Kind.A]", "[Kind.B]", ""),
+        ("Way(kind=Kind.A)", "Way()", " rest unknown"),
+        ("Kind.A | Kind.B", "Kind.C", ""),
+        ("Kind(x=1)", "Kind(x=y)", " rest unknown"),
+        ("Kind.A", "_ as name", " rest 5"),
+    ] {
+        let text = format!("def f(k):\n    match k:\n        case {first}:\n            pass\n        case {arm}:\n            pass\n");
+        let found = &uses("a.py", &text, "Kind")[0];
+        let expected = format!("3 Match Kind of 2 at 2{rest}");
+        assert_eq!(*found, expected, "{first} / {arm}");
+    }
+}
+
+// verifies: AIRA-433
+#[test]
+fn self_and_variables_are_not_the_modules_of_their_name() {
+    assert_uses(
+        "a.rs",
+        "struct Q;\nimpl Q {\n    fn f(&self) {\n        self::push();\n        self.push();\n        Self::push();\n    }\n}\n",
+        "push",
+        &["4 Call self::push", "5 Call self.push [Q]", "6 Call Self::push [Q]"],
+    );
+    assert_uses(
+        "a.js",
+        "class Q {\n  f() {\n    this.push();\n    [].map(() => this.push());\n    [].map(function () { this.push(); });\n    return { g() { this.push(); } };\n  }\n}\n",
+        "push",
+        &["3 Call this.push [Q]", "4 Call this.push [Q]", "5 Call this.push", "6 Call this.push"],
+    );
+    assert_uses(
+        "a.rs",
+        "fn f() {\n    // A small box.\n    push(1);\n    q.\n        push(2);\n}\n",
+        "push",
+        &["3 Call push", "5 Call q.push"],
+    );
+    let registry = ParserRegistry::new();
+    let go = "package a\n\nfunc f(store Store) {\n\tstore.Open()\n}\n\nfunc g() {\n\tstore.Open()\n\tstore := New()\n\tstore.Open()\n}\n";
+    let (_, uses) = registry
+        .extractor_for_path("a.go")
+        .unwrap()
+        .parse_uses("a.go", go, "Open")
+        .unwrap();
+    let on_variable: Vec<bool> = uses.iter().map(|own| own.is_unclear).collect();
+    assert_eq!(on_variable, [true, false, true]);
 }

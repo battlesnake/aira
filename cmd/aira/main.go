@@ -203,7 +203,7 @@ func runWithInputDispatcher(argv []string, stdout, stderr io.Writer, stdin io.Re
 	}
 	verb := strings.ToLower(args[0])
 	if verb == "intel" {
-		return runIntelCommand(context.Background(), args[1:], scopeDirOption, renderJSON, stdout, stderr)
+		return runIntelCommand(context.Background(), args[1:], scopeDirOption, jsonOutput, renderJSON, stdout, stderr)
 	}
 	if verb == "msg" {
 		return runMsgCommand(context.Background(), args[1:], scopeDir, renderJSON, stdin, stdout, stderr, injected)

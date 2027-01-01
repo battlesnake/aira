@@ -5,6 +5,7 @@ pub mod markdown;
 pub mod registry;
 pub mod scip;
 pub mod treesitter;
+pub mod uses;
 
 use intel_proto::{CitationSite, DocSection, EdgeRecord, SymbolRecord};
 use thiserror::Error;
@@ -16,6 +17,7 @@ pub use markdown::{
 pub use registry::ParserRegistry;
 pub use scip::{encode_scip_index, scip_proto, symbol_info_kind, symbol_role, DefaultScipIngester};
 pub use treesitter::{trailing_ident_segment, SupportedLanguage, TreeSitterExtractor};
+pub use uses::{Behind, MatchSite, NameUse, UseKind, Wildcard};
 
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -45,6 +47,8 @@ pub struct ParsedFile {
     pub edges: Vec<EdgeRecord>,
     pub citations: Vec<CitationSite>,
     pub imports: Vec<ImportAlias>,
+    /// What a script exports: the target is `module::name` of another file, `::name` of its own.
+    pub exports: Vec<ImportAlias>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,6 +67,13 @@ pub trait LanguageExtractor: Send + Sync {
         source: &str,
         blob_sha: Option<&str>,
     ) -> Result<ParsedFile, ParseError>;
+    /// The file and every place in it where `name` stands.
+    fn parse_uses(
+        &self,
+        path: &str,
+        source: &str,
+        name: &str,
+    ) -> Result<(ParsedFile, Vec<NameUse>), ParseError>;
 }
 
 /// Deterministic Markdown heading-tree extractor (`#`..`######`, `§N.M`, `#slug`).

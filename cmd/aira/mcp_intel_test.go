@@ -250,7 +250,7 @@ func TestMCPIntelBatchInspectAndDocsMap(t *testing.T) {
 	}
 
 	// Valid batch targets[] without target succeeds and forwards exact wire JSON.
-	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"operation":"target","targets":["cmd/aira/intel.go","cmd/aira/mcp_intel.go"],"scope_dir":%q}}}`, repo))
+	resp = callOne(fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aira_inspect","arguments":{"targets":["cmd/aira/intel.go","cmd/aira/mcp_intel.go"],"scope_dir":%q}}}`, repo))
 	if resp.Error != nil {
 		t.Fatalf("batch inspect error: %+v", resp.Error)
 	}
@@ -286,7 +286,7 @@ func TestMCPIntelBatchInspectAndDocsMap(t *testing.T) {
 	if err := json.Unmarshal(gotReqs[1].Params, &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Target != "" || len(p.Targets) != 2 || p.Targets[0] != "cmd/aira/intel.go" || p.Targets[1] != "cmd/aira/mcp_intel.go" {
+	if !p.AsText || p.Operation != "explain" || p.Target != "" || len(p.Targets) != 2 || p.Targets[0] != "cmd/aira/intel.go" || p.Targets[1] != "cmd/aira/mcp_intel.go" {
 		t.Fatalf("unexpected batch InspectParams: %+v", p)
 	}
 	var dp intelclient.DocsParams

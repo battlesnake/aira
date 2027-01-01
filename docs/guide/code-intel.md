@@ -18,7 +18,7 @@
 
 ## Architecture and Live Worktree Overlay
 
-- **Shared base index, live worktree truth:** Base indexes (tree-sitter AST, Markdown sections, FTS5, optional SCIP edges) are shared per git common dir and keyed by git blob SHA. On every query, `aira` sends both `repo_common_dir` and the caller's `worktree_dir`, and `aira-intel` synchronously overlays dirty and branch-modified files before returning results. Your worktree always wins over `master`.
+- **Shared base index, live worktree truth:** Base indexes (tree-sitter AST, Markdown sections, FTS5, optional SCIP edges) are shared per git common dir and keyed by git blob SHA. On every query, `aira` sends both `repo_common_dir` and the caller's `worktree_dir`, and `aira-intel` overlays dirty and branch-modified files before it answers. It keeps what it parsed for as long as the file does not change. Your worktree always wins over `master`.
 - **Local Unix socket:** `$AIRA_INTEL_SOCKET` > `$XDG_RUNTIME_DIR/aira/intel.sock` > `$XDG_STATE_HOME/aira/intel.sock` > `~/.local/state/aira/intel.sock` (`0600`).
 - **Explicit `scope_dir` on MCP:** All 5 MCP tools are read-only (`readOnlyHint: true`) and accept an optional absolute `scope_dir` override so multi-worktree agents always query the right checkout (relative `scope_dir` is refused with `E_ARGUMENT_INVALID`).
 
@@ -49,27 +49,53 @@ aira intel sync --scip index.scip          # ingest SCIP symbol/edge graph
 
 Every tool is available both on the CLI (`aira [--scope-dir DIR] intel <subcmd>`) and via `aira mcp`.
 
-**Size.** `--budget N` (`budget_tokens`) limits the whole reply, counted as 4 bytes per token: default 2000, maximum 8192 (`scout --max-tokens`: default 600). Below about 500 the reply can be larger than that. `inspect` spends it on source first, then on resolved calls, tests, and matches by name only. `truncated: true` means that something was left out.
+**Size.** `--budget N` (`budget_tokens`) limits the whole reply, counted as 4 bytes per token: default 2000, maximum 8192 (`scout --max-tokens`: default 600). Below about 500 the reply can be larger than that. `inspect` gives up detail, such as source lines, before it leaves out places, and cuts from the end. `truncated: true` means that something was left out.
 
 **Time.** The client sends its time limit (15 s) with each request. An `inspect` or `diagnose` that reaches it returns what it has as `partial_facts_only` with `truncated: true`, and `inspect` names what is missing. `docs`, `impact`, and a read that found no free worker in that time are `unevaluated` (`U_INTEL_TIMEOUT`). `queue_ms` is the time spent waiting for a worker.
 
 **Index state.** `index_state` is there only if the reply looked at the index. `missing` means that there is no index yet: run `aira intel sync`.
 
 ### 1. `aira_inspect` / `aira intel inspect`
-Find names and strings, outline a file or directory, and inspect a file or symbol: exact symbol bodies, callers/callees split (`same_pkg`, `cross_tree`, `mesh_or_contract`, `test`), covering tests/fixtures, traceability citations (`covers:`/`verifies:`), local test command, and (with `--commits`) the last 3 commits.
 
 ```sh
+aira intel inspect --op outline internal/core                 # the files of a directory, with their docs
 aira intel inspect --op find hook                             # symbols with "hook" in their name
-aira intel inspect --op find '^Poll' --kind method --path internal/store
-aira intel inspect --op find '"aira_scout"'                   # the string, in every language
-aira intel inspect --op outline internal/core                 # the files of a directory
-aira intel inspect --op outline internal/daemon/board.go      # the symbols of a file
-aira intel inspect --op symbol DB.PollBoard                   # the source of one symbol
-aira intel inspect --op target internal/daemon/board.go
-aira intel inspect internal/daemon/board.go --op symbol --names handleBoardPost,handleBoardPoll
+aira intel inspect DB.PollBoard                               # what it is and who uses it
+aira intel inspect --op refs ToolName                         # every use
+aira intel inspect --op tests DB.PollBoard                    # the tests that call it
 ```
 
-**What a target names.** `inspect` and `impact --op preflight` accept a file, `path:line`, `path:start-end`, an id that an outline printed (`path::Type.name`), a name, or the end of a qualified name (`DB.PollBoard`; `.` and `::` are the same). A name must mean one symbol. Tests count only if nothing else has the name. If several symbols have it, the answer is `E_SELECTOR_AMBIGUOUS` with the candidates as `path:line kind name`. If none has it, it is `E_NOT_FOUND` with up to 5 of the nearest names. A path that `intel.exclude_globs` excludes is reported as excluded. A bare name that is also a directory means the directory; `symbol` and `target` refuse it and list the symbols of that name. In `--names` and in preflight targets, a name that fails is a warning as long as another one is found.
+For a string or a line that you already know, `git grep` or reading the file is better.
+
+The CLI prints text. `--json` gives the same as lists, and MCP carries the text in `data.text`. A reply that is not a full answer begins with its code, and `note:` lines say what is cut or missing.
+
+**`explain`** is what `inspect` does without `--op`.
+
+- For a symbol: its doc comment word for word; the definition (a type with its fields or variants, or its required methods in full and its others as `... N lines`; a function of up to 30 lines whole); the types that implement or extend it, those in tests apart; where it is constructed or selected; the matches on an enum; its callers, or for a type its other uses, matched by import and name; the tests that use it, matched the same way; and the other places with the name. A count is of places, and `(0)` says that none is matched, not that there is none. Each list is short: `and N more` leads to `refs`, or for the tests to `tests`.
+- For a file: its doc, then its symbols, each with the first paragraph of its doc. For a directory: its outline.
+
+**`refs`** lists every use of a function, type, variant, field, constant or macro as `path:line kind in function | source line`. The kinds are `implements`, `construct`, `match`, `call`, `type`, `field`, `value` and `import`; uses in tests are a list of their own. For an enum there is one line for each `match`, with its number of arms and what is known of a wildcard arm. The line says `no wildcard arm` only if no arm has a part that can take more than what it names; it gives the line of an arm that takes everything; and in all other cases, as with `Kind::B(_)`, `Some(_)`, an arm with a guard or a form that the parser does not know, it says `wildcard not established`. The files are searched when you ask, so nothing depends on the age of the index. Paths under `intel.exclude_globs` are not searched, and a line of the reply says so: `2 excluded paths not searched` for two globs.
+
+- Uses are matched by import and name: from the text of imports and paths, with no compiler. A rare layout can list a place wrongly, or leave a real use among the other places.
+- A use is listed by its kind, or under `uses in tests`, only if the text leads to the definition: by an import, by a path, by a name that the file (in Go the package) defines, or by `self` in the type itself. An import is followed through the files that hand the name on, as `pub use`, `import *` and `export ... from` do, and only if each of them does. A path leads there only if nothing nearer has its first name: a module that the file of its parent has inline (`mod kinds { .. }`), a package or module of that name in a directory of the importer below the directory where imports begin, or in Python a binding of the name in the scope of the import (`Kind = Other`). The type of a variable is not worked out, so `queue.push()` is not matched, even if nothing else in the project is called `push`.
+- Every other place in the code with the name is under `other places with this name`. The title says nothing more: some of them can be uses, and `refs` never says that one is not. A call through a trait or a base class (`self.push()` in a default method, `Trait::push(x)`), a second name (`type Shape = Kind`) and a local variable of that name are all there. Places outside tests come first, and among them calls and imports; a small budget drops the last ones first, and a `note:` says how many lines of a list are shown.
+- Other definitions of the name, and places in comments, strings and files that are not indexed as code, are lists of their own. So is a file that there was no time to read.
+- The edges of an `intel.plugins.edges` plugin are under `plugin edges to this name`. The index attaches such an edge to every symbol of the name it points to, so some of them can be edges to another symbol of that name.
+- Not followed, so among the other places: a second name for the symbol (`use Kind as K2`, then `K2`, in another file), a name that a macro or `module.exports` hands on, an import that depends on a changed `sys.path` or on the configuration of a build tool, in Go a method that is reached through an embedded type or a package of a project without `go.mod`, and in Rust a method that several implementations give one type (`Fault::from`).
+- In no list: a name directly followed or preceded by `$`, in every language, because `$` counts as part of a word (the name in the Python string `r"^Reader$"` is not found).
+- Listed as a use although it is not, seen only in made-up layouts: in Python a name that another function rebinds through `global Kind`, or a module path rebound after its import (`import app.kinds`, then `app.kinds = app.other`); in Rust a path into a one-line inline module (`pub mod inner { .. }`) beside `inner.rs`, or into an inline module nested in another inline module beside a file of that path.
+
+**`tests`** lists the tests that use a symbol themselves, or through one helper or fixture in the test code (`via helper`), and the command that runs them. The places in tests that have the name without such a path, for example as a method of a variable, are a second list: `other places in tests with this name`.
+
+```sh
+aira intel inspect --op find '^Poll' --kind method --path internal/store
+aira intel inspect --op find '"aira_scout"'                   # the string, in every language
+aira intel inspect --op outline internal/daemon/board.go      # the symbols of a file
+aira intel inspect --op symbol DB.PollBoard                   # the source of one symbol
+aira intel inspect internal/daemon/board.go --names handleBoardPost,handleBoardPoll
+```
+
+**What a target names.** `inspect` and `impact --op preflight` accept a file, `path:line`, `path:start-end`, an id that an outline printed (`path::Type.name`), a name, or the end of a qualified name (`DB.PollBoard`; `.` and `::` are the same). A name must mean one symbol. Tests count only if nothing else has the name. If several symbols have it, the answer is `E_SELECTOR_AMBIGUOUS` with the candidates as `path:line kind name`. If none has it, it is `E_NOT_FOUND` with up to 5 of the nearest names. A path that `intel.exclude_globs` excludes is reported as excluded. A bare name that is also a directory means the directory: `explain` outlines it and names the symbols that are called the same, and `symbol`, `refs` and `tests` refuse it. A line past the end of the file is `E_NOT_FOUND`, and a blank one is said to be blank. In `--names` and in preflight targets, a name that fails is a warning as long as another one is found.
 
 **`find`** lists `path:line kind name | source line`, production before tests.
 

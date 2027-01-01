@@ -119,9 +119,24 @@ type InspectParams struct {
 	Kinds         []string `json:"kinds,omitempty"`
 	Path          string   `json:"path,omitempty"`
 	IncludeSlices *bool    `json:"include_slices,omitempty"`
-	// IncludeCommits adds the last commits that touch the target.
-	IncludeCommits *bool   `json:"include_commits,omitempty"`
-	BudgetTokens   *uint32 `json:"budget_tokens,omitempty"`
+	// AsText asks for one `text` for a reader in the place of the lists.
+	AsText       bool    `json:"as_text,omitempty"`
+	BudgetTokens *uint32 `json:"budget_tokens,omitempty"`
+}
+
+// InspectOperations are the operations of `aira_inspect`; the first is the default.
+var InspectOperations = []string{"explain", "refs", "tests", "symbol", "outline", "find"}
+
+// InspectOperation returns op, or the operation that is meant without one: names ask for source.
+func InspectOperation(op string, names []string) string {
+	switch {
+	case op != "":
+		return op
+	case len(names) > 0:
+		return "symbol"
+	default:
+		return InspectOperations[0]
+	}
 }
 
 // DocsParams are the typed parameters for `aira_docs`.

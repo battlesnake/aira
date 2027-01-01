@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    CitationSite, CommitRecord, DocSection, EdgeConfidence, EdgeRecord, FailureCluster,
-    LedgerClassSchema, LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
+    CitationSite, CommitRecord, DocSection, EdgeConfidence, FailureCluster, LedgerClassSchema,
+    LedgerRecord, SourceSlice, SymbolKind, SymbolRecord,
 };
 
 // ---------------------------------------------------------------------------
@@ -18,8 +18,14 @@ pub const MAX_INSPECT_BATCH: usize = 16;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectOperation {
+    /// What a file or a symbol is and what it is for: its doc, its definition, who uses it.
     #[default]
-    Target,
+    Explain,
+    /// Every use of `target`.
+    Refs,
+    /// The tests that call `target`.
+    Tests,
+    /// The source of `target`.
     Symbol,
     Outline,
     /// `target` is part of a name, a regular expression over names, or a quoted string.
@@ -42,64 +48,15 @@ pub struct InspectParams {
     /// `find` only: the file, directory or glob to look in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Adds the last commits that touch the target. Off by default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_commits: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_slices: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_dir: Option<String>,
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-impl CallerGroups {
-    fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CallerGroups {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub same_pkg: Vec<EdgeRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cross_tree: Vec<EdgeRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mesh_or_contract: Vec<EdgeRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub test: Vec<EdgeRecord>,
-    /// Number of callers matched by trailing identifier segment (`confidence: "name"`)
-    /// rather than import/AST-resolved qualified target.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub unresolved_name_matches: usize,
-    /// Number of distinct symbol definitions in the repository sharing the target's bare name.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub same_name_definitions: usize,
-    /// Optional human/agent diagnostic note explaining name-only caller ambiguity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_note: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TestCoverageKind {
-    Test,
-    Fixture,
-    Helper,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestCoverageItem {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<String>,
-    pub kind: TestCoverageKind,
-    pub distance: u8,
+    /// The reply is one `text` for a reader, and `budget_tokens` bounds that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +86,15 @@ pub struct OutlineEntry {
     pub symbols: Option<String>,
 }
 
+/// A titled list of the answer of `explain`, `refs` or `tests`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    /// With the number of all its entries, also when not all are listed.
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+}
+
 /// The fields are in the order in which a reader needs them, which is the order on the wire.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InspectResult {
@@ -138,6 +104,11 @@ pub struct InspectResult {
     pub resolved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// All of the answer, if it was asked for `as_text`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
     /// `outline`: what the file says about itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
@@ -151,20 +122,10 @@ pub struct InspectResult {
     pub slices: Vec<SourceSlice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<SymbolRecord>,
-    #[serde(default, skip_serializing_if = "CallerGroups::is_empty")]
-    pub callers: CallerGroups,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callees: Vec<EdgeRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tests: Vec<TestCoverageItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verifies_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_commits: Vec<CommitRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<InspectBatchItem>,
 }

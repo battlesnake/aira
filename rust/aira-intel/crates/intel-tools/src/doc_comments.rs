@@ -1,6 +1,7 @@
 //! Doc comments, read from the lines of a file. They are not in the index: the file is there at
 //! query time, and its lines match the symbols of the live overlay. covers: AIRA-430
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Match, Regex, RegexBuilder};
@@ -63,7 +64,7 @@ fn style_of(path: &str) -> Style {
 pub fn file_doc(path: &str, lines: &[&str]) -> Option<String> {
     let style = style_of(path);
     let text = match style {
-        Style::Python => docstring(lines),
+        Style::Python => docstring(lines).map(|(_, text)| text),
         Style::Rust => {
             let from = lines
                 .iter()
@@ -110,13 +111,41 @@ pub fn file_doc(path: &str, lines: &[&str]) -> Option<String> {
 
 /// The first paragraph of the doc comment of the symbol that starts at `start_line`.
 pub fn symbol_doc(path: &str, lines: &[&str], start_line: u32) -> Option<String> {
+    let doc = whole_symbol_doc(path, lines, start_line)?;
+    Some(first_paragraph(&doc.text)).filter(|text| !text.is_empty())
+}
+
+pub struct SymbolDoc {
+    pub text: Vec<String>,
+    /// The lines of the symbol itself that hold it, from 0 on.
+    pub inside: Range<usize>,
+}
+
+/// All of the doc comment of the symbol that starts at `start_line`.
+pub fn whole_symbol_doc(path: &str, lines: &[&str], start_line: u32) -> Option<SymbolDoc> {
     let at = (start_line as usize).checked_sub(1)?;
-    let text = match style_of(path) {
-        Style::Markdown | Style::None => return None,
-        Style::Python => docstring(lines.get(at + python_header_len(lines.get(at..)?)?..)?),
-        style => comment_above(style, lines, at.min(lines.len())),
-    }?;
-    Some(first_paragraph(&text)).filter(|text| !text.is_empty())
+    match style_of(path) {
+        Style::Markdown | Style::None => None,
+        Style::Python => {
+            let body = at + python_header_len(lines.get(at..)?)?;
+            let (from, text) = docstring(lines.get(body..)?)?;
+            let inside = body + from..body + from + text.len();
+            Some(SymbolDoc { text, inside })
+        }
+        style => {
+            let text = comment_above(style, lines, at.min(lines.len()))?;
+            Some(SymbolDoc { text, inside: 0..0 })
+        }
+    }
+}
+
+/// How many of the lines from `start_line` on are the header of a function, up to its body.
+pub fn header_len(path: &str, lines: &[&str]) -> usize {
+    if style_of(path) == Style::Python {
+        return python_header_len(lines).unwrap_or(1);
+    }
+    let opens = |l: &&str| l.contains('{') || l.trim_end().ends_with(';');
+    lines.iter().position(opens).map_or(1, |at| at + 1)
 }
 
 /// The first paragraph of `text` in one line.
@@ -269,8 +298,8 @@ fn python_header_len(lines: &[&str]) -> Option<usize> {
     (body.is_empty() || body.starts_with('#')).then_some(header_lines)
 }
 
-/// The string that is the first statement of `lines`.
-fn docstring(lines: &[&str]) -> Option<Vec<String>> {
+/// The string that is the first statement of `lines`, and the line where it begins.
+fn docstring(lines: &[&str]) -> Option<(usize, Vec<String>)> {
     let is_blank = |l: &&str| l.trim().is_empty() || l.trim_start().starts_with('#');
     let from = lines.iter().position(|l| !is_blank(l))?;
     let first = lines[from]
@@ -286,7 +315,7 @@ fn docstring(lines: &[&str]) -> Option<Vec<String>> {
             text.push(last.trim().to_string());
             // Else the string is a part of an expression.
             let after = after.trim_start();
-            return (after.is_empty() || after.starts_with(['#', ';'])).then_some(text);
+            return (after.is_empty() || after.starts_with(['#', ';'])).then_some((from, text));
         }
         if quote.len() == 1 {
             return None;

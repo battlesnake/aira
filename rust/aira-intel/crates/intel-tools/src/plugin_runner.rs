@@ -1,13 +1,13 @@
 //! Generic JSON-stdio repo plugin runner with caller-worktree git blob-SHA caching
-//! and strict wall-clock timeouts (`edges`, `impact`, `log_parsers`).
+//! and strict wall-clock timeouts (`impact`, `log_parsers`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
 use intel_proto::{
-    EdgeRecord, EdgesPluginInput, EdgesPluginLine, ImpactPluginInput, ImpactPluginOutput,
-    LogParserPluginInput, LogParserPluginOutput, DEFAULT_PLUGIN_TIMEOUT_MS,
+    ImpactPluginInput, ImpactPluginOutput, LogParserPluginInput, LogParserPluginOutput,
+    DEFAULT_PLUGIN_TIMEOUT_MS,
 };
 use intel_store::{check_deadline, within_deadline_ms};
 use thiserror::Error;
@@ -22,7 +22,6 @@ const DEFAULT_TRACKED_INPUTS: &[&str] = &[".aira/config", "affected.toml", ".imp
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PluginKind {
-    Edges,
     Impact,
     LogParsers,
 }
@@ -30,7 +29,6 @@ pub enum PluginKind {
 impl PluginKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Edges => "edges",
             Self::Impact => "impact",
             Self::LogParsers => "log_parsers",
         }
@@ -90,7 +88,6 @@ struct PluginCacheKey {
 
 #[derive(Debug, Clone)]
 enum CachedPayload {
-    Edges(Vec<EdgeRecord>),
     Impact(ImpactPluginOutput),
     LogParser(LogParserPluginOutput),
 }
@@ -130,55 +127,6 @@ impl PluginRunner {
         if let Ok(mut guard) = self.cache.lock() {
             guard.clear();
         }
-    }
-
-    /// Invoke an `edges` plugin (NDJSON stdout -> `Vec<EdgeRecord>`).
-    pub fn run_edges(
-        &self,
-        worktree_dir: &Path,
-        argv: &[String],
-        input: &EdgesPluginInput,
-    ) -> Result<PluginRunResult<Vec<EdgeRecord>>, PluginError> {
-        let kind = PluginKind::Edges;
-        let payload = serde_json::to_vec(input).map_err(|e| PluginError::SerializeInput {
-            plugin: kind.as_str(),
-            detail: e.to_string(),
-        })?;
-        let extra_files: Vec<String> = input.changed_files.clone();
-        let (cache_key, bypassed_dirty) =
-            compute_cache_key(worktree_dir, kind, argv, &payload, &extra_files);
-
-        if let Some(ref key) = cache_key {
-            if let Ok(guard) = self.cache.lock() {
-                if let Some(CachedPayload::Edges(edges)) = guard.get(key) {
-                    return Ok(PluginRunResult {
-                        value: edges.clone(),
-                        from_cache: true,
-                        cache_bypassed_dirty: false,
-                        stderr: String::new(),
-                        elapsed_ms: 0,
-                    });
-                }
-            }
-        }
-
-        let (stdout, stderr, elapsed_ms) =
-            self.exec_subprocess(worktree_dir, kind, argv, &payload)?;
-        let edges = parse_edges_ndjson(&stdout, &stderr)?;
-
-        if let Some(key) = cache_key {
-            if let Ok(mut guard) = self.cache.lock() {
-                guard.insert(key, CachedPayload::Edges(edges.clone()));
-            }
-        }
-
-        Ok(PluginRunResult {
-            value: edges,
-            from_cache: false,
-            cache_bypassed_dirty: bypassed_dirty,
-            stderr,
-            elapsed_ms,
-        })
     }
 
     /// Invoke an `impact` plugin (single JSON object stdout -> `ImpactPluginOutput`).
@@ -324,24 +272,6 @@ impl PluginRunner {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         Ok((stdout, stderr, out.elapsed_ms))
     }
-}
-
-fn parse_edges_ndjson(stdout: &str, stderr: &str) -> Result<Vec<EdgeRecord>, PluginError> {
-    let mut edges = Vec::new();
-    for (idx, raw_line) in stdout.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parsed: EdgesPluginLine =
-            serde_json::from_str(line).map_err(|e| PluginError::InvalidOutput {
-                plugin: PluginKind::Edges.as_str(),
-                detail: format!("line {}: {e}", idx + 1),
-                stderr: stderr.to_string(),
-            })?;
-        edges.push(EdgeRecord::from(parsed));
-    }
-    Ok(edges)
 }
 
 /// Compute a blob-SHA cache key from the caller worktree's tracked inputs.

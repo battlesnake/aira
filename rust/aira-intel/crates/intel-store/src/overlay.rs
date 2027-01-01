@@ -4,9 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,37 +17,104 @@ use intel_parse::{
 };
 use intel_proto::{
     is_denied_secret_path, AiraConfigSubset, DocSection, EdgeRecord, EdgesPluginInput,
-    EdgesPluginLine, LedgerRecord, PluginMode, SymbolRecord, DEFAULT_PLUGIN_TIMEOUT_MS,
+    EdgesPluginLine, IntelConfig, LedgerRecord, PluginMode, SymbolRecord,
+    DEFAULT_PLUGIN_TIMEOUT_MS,
 };
-use sha2::{Digest, Sha256};
+use rayon::prelude::*;
 
 use crate::git;
 use crate::ledger::{is_ledger_path, parse_ledger_file};
-use crate::sqlite::edge_record_dst_name;
-use crate::{check_deadline, within_deadline_ms, StoreError, WorktreeScope};
+use crate::sqlite::{edge_record_dst_name, resolve_sync_threads};
+use crate::{check_deadline, current_deadline, within_deadline_ms, StoreError, WorktreeScope};
 
 const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MTIME_FAST_PATH_AGE: Duration = Duration::from_secs(2);
-const MAX_OVERLAY_CACHE_ENTRIES: usize = 512;
+/// A file that changed this shortly before it was read can change again within one tick of the
+/// file system's clock, and its stamp would not show that.
+const SETTLED_AGE: Duration = Duration::from_secs(2);
+/// How many parsed files the live states keep in memory. The state in use is always kept.
+const MAX_LIVE_FILES: usize = 4096;
 const MAX_PLUGIN_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
-pub struct CachedOverlayEntry {
-    pub mtime: Option<SystemTime>,
-    pub size: u64,
-    pub content_hash: [u8; 32],
-    pub config_hash: [u8; 32],
-    pub code: Option<ParsedFile>,
-    pub docs: Option<Vec<DocSection>>,
-    pub doc_bodies: HashMap<String, String>,
-    pub ledger: Option<LedgerRecord>,
+/// What tells one state of a file from another without reading it. The time is that of the last
+/// change of the inode, which no program can set back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    changed: (i64, i64),
+    inode: u64,
+    size: u64,
 }
 
-/// Bounded thread-safe cache of parsed dirty/untracked/branch overlay files
-/// keyed by `(worktree_dir, relative_path)` and validated by `.aira/config` hash.
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            inode: meta.ino(),
+            size: meta.size(),
+        })
+    }
+
+    fn is_settled(&self, now: SystemTime) -> bool {
+        let changed = Duration::new(self.changed.0.max(0) as u64, self.changed.1 as u32);
+        now.duration_since(SystemTime::UNIX_EPOCH)
+            .is_ok_and(|now| now.checked_sub(changed) >= Some(SETTLED_AGE))
+    }
+}
+
+/// What the index holds of one changed file.
+#[derive(Debug, Default)]
+struct LiveFile {
+    code: Option<Arc<ParsedFile>>,
+    docs: Option<Arc<Vec<DocSection>>>,
+    doc_bodies: Arc<HashMap<String, String>>,
+    ledger: Option<LedgerRecord>,
+}
+
+/// A changed path as it was read.
+#[derive(Debug, Clone)]
+struct LivePath {
+    /// `None` if there was no file.
+    stamp: Option<Stamp>,
+    /// Whether an equal stamp means the same content.
+    is_settled: bool,
+    /// `None` if it is not indexed.
+    file: Option<Arc<LiveFile>>,
+}
+
+/// The snapshot of one worktree and all that it was computed from.
+#[derive(Debug)]
+struct LiveState {
+    config_hash: [u8; 32],
+    changes: git::WorktreeDiff,
+    paths: HashMap<String, LivePath>,
+    snapshot: Arc<OverlaySnapshot>,
+}
+
+impl LiveState {
+    fn is_current(
+        &self,
+        config_hash: [u8; 32],
+        changes: &git::WorktreeDiff,
+        stamps: &[Option<Stamp>],
+    ) -> bool {
+        self.config_hash == config_hash
+            && self.changes == *changes
+            && self.snapshot.plugin_error.is_none()
+            && changes.modified.iter().zip(stamps).all(|(path, stamp)| {
+                let known = self.paths.get(path);
+                known.is_some_and(|known| known.is_settled && known.stamp == *stamp)
+            })
+    }
+}
+
+type SharedState = Arc<Mutex<Option<LiveState>>>;
+
+/// The live state of the worktrees that were asked about last. A request finds out what changed
+/// since then, and only that is read again. covers: AIRA-431, AIRA-433
 #[derive(Debug, Default)]
 pub struct OverlayCache {
-    entries: RwLock<HashMap<(String, String), CachedOverlayEntry>>,
+    /// The last used one first, each with the number of its parsed files.
+    worktrees: Mutex<Vec<(String, usize, SharedState)>>,
 }
 
 impl OverlayCache {
@@ -54,33 +122,43 @@ impl OverlayCache {
         Self::default()
     }
 
+    /// The number of parsed files.
     pub fn len(&self) -> usize {
-        self.entries.read().map(|m| m.len()).unwrap_or(0)
+        let worktrees = self.worktrees.lock();
+        worktrees.map_or(0, |all| all.iter().map(|(_, files, _)| files).sum())
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn clear_worktree(&self, worktree_dir: &str) {
-        if let Ok(mut map) = self.entries.write() {
-            map.retain(|(wt, _), _| wt != worktree_dir);
-        }
+    fn state_of(&self, worktree_dir: &str) -> SharedState {
+        let Ok(mut all) = self.worktrees.lock() else {
+            return SharedState::default();
+        };
+        let known = all.iter().position(|(dir, _, _)| dir == worktree_dir);
+        let used = match known {
+            Some(at) => all.remove(at),
+            None => (worktree_dir.to_string(), 0, SharedState::default()),
+        };
+        let state = Arc::clone(&used.2);
+        all.insert(0, used);
+        state
     }
 
-    fn insert_bounded(&self, key: (String, String), entry: CachedOverlayEntry) {
-        if let Ok(mut map) = self.entries.write() {
-            if map.len() >= MAX_OVERLAY_CACHE_ENTRIES && !map.contains_key(&key) {
-                // Evict half the table deterministically to keep memory bounded.
-                let drop_count = map.len() / 2;
-                let keys_to_drop: Vec<(String, String)> =
-                    map.keys().take(drop_count).cloned().collect();
-                for k in keys_to_drop {
-                    map.remove(&k);
-                }
-            }
-            map.insert(key, entry);
+    fn note_size(&self, worktree_dir: &str, files: usize) {
+        let Ok(mut all) = self.worktrees.lock() else {
+            return;
+        };
+        if let Some(own) = all.iter_mut().find(|(dir, _, _)| dir == worktree_dir) {
+            own.1 = files;
         }
+        let mut total = 0;
+        let mut first = true;
+        all.retain(|(_, files, _)| {
+            total += files;
+            std::mem::take(&mut first) || total <= MAX_LIVE_FILES
+        });
     }
 }
 
@@ -91,9 +169,10 @@ pub struct OverlaySnapshot {
     /// not indexed (excluded, denied, not a file, or a symlink out of the worktree).
     pub hidden_paths: HashSet<String>,
     pub modified_paths: HashSet<String>,
-    pub code_files: HashMap<String, ParsedFile>,
-    pub doc_files: HashMap<String, Vec<DocSection>>,
-    pub doc_bodies: HashMap<(String, String), String>,
+    pub code_files: HashMap<String, Arc<ParsedFile>>,
+    pub doc_files: HashMap<String, Arc<Vec<DocSection>>>,
+    /// The text of each section of a file, by its slug.
+    pub doc_bodies: HashMap<String, Arc<HashMap<String, String>>>,
     pub ledger_entries: HashMap<String, LedgerRecord>,
     pub plugin_edges: Vec<EdgeRecord>,
     pub plugin_error: Option<String>,
@@ -381,206 +460,178 @@ pub fn run_edges_plugin(
     Ok(edges)
 }
 
-/// Synchronously inspects `scope.worktree_dir` against `base_sha`, parsing ONLY
-/// changed/dirty/untracked files (with mtime/size + content-hash + config-hash caching).
+/// The live files of `scope.worktree_dir` that differ from `base_sha`. One `git status` and one
+/// `stat` per changed file say whether the last snapshot still holds; else the files that
+/// changed since then are parsed. covers: AIRA-431
 pub fn compute_overlay(
     scope: &WorktreeScope,
     base_sha: &str,
     cfg: &AiraConfigSubset,
     config_hash: [u8; 32],
-    registry: &ParserRegistry,
-    excludes: &GlobSet,
     cache: &OverlayCache,
-) -> Result<OverlaySnapshot, StoreError> {
+) -> Result<Arc<OverlaySnapshot>, StoreError> {
     let wt = Path::new(&scope.worktree_dir);
-    if !wt.exists() {
-        return Ok(OverlaySnapshot::default());
-    }
     let Ok(wt_canon) = fs::canonicalize(wt) else {
-        return Ok(OverlaySnapshot::default());
+        return Ok(Arc::default());
     };
 
-    let diff = git::worktree_changes_against_base(wt, base_sha)?;
-    let mut snap = OverlaySnapshot::default();
-
-    // Every path of the base that changed hides its base rows, also when it is not indexed.
-    snap.hidden_paths.extend(diff.deleted);
+    let changes = git::worktree_changes_against_base(wt, base_sha)?;
+    let now = SystemTime::now();
+    let stamps: Vec<Option<Stamp>> = changes
+        .modified
+        .iter()
+        .map(|path| Stamp::of(&wt.join(path)))
+        .collect();
+    let shared = cache.state_of(&scope.worktree_dir);
+    let mut state = shared
+        .lock()
+        .map_err(|_| StoreError::Backend("overlay state mutex poisoned".to_string()))?;
+    if let Some(last) = state.as_ref() {
+        if last.is_current(config_hash, &changes, &stamps) {
+            return Ok(Arc::clone(&last.snapshot));
+        }
+    }
 
     let intel_cfg = cfg.intel.clone().unwrap_or_default();
-    let md_extractor = DefaultMarkdownExtractor;
-    let now = SystemTime::now();
-    let mut modified_list: Vec<String> = Vec::new();
+    let excludes = build_exclude_globset(&intel_cfg.exclude_globs);
+    let registry = ParserRegistry::from_config(&intel_cfg)?;
+    let last = state.take().filter(|last| last.config_hash == config_hash);
+    let deadline = current_deadline();
+    let read = |(path, stamp): (&String, &Option<Stamp>)| -> Option<LivePath> {
+        let known = last.as_ref().and_then(|last| last.paths.get(path));
+        if let Some(known) = known.filter(|known| known.is_settled && known.stamp == *stamp) {
+            return Some(known.clone());
+        }
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return None;
+        }
+        let found = resolve_overlay_file(wt, &wt_canon, &excludes, path);
+        Some(LivePath {
+            stamp: *stamp,
+            is_settled: stamp.is_none_or(|stamp| stamp.is_settled(now)),
+            file: found.map(|(file, meta)| {
+                let is_small = meta.len() <= MAX_OVERLAY_FILE_BYTES;
+                let bytes = is_small.then(|| fs::read(file).ok()).flatten();
+                // A binary file only hides its base rows.
+                let bytes = bytes.filter(|b| !b.iter().take(8192).any(|&b| b == 0));
+                let parse = |b: Vec<u8>| parse_live_file(path, &b, cfg, &intel_cfg, &registry);
+                Arc::new(bytes.map(parse).unwrap_or_default())
+            }),
+        })
+    };
+    let read_all = || -> Vec<Option<LivePath>> {
+        let changed = changes.modified.par_iter().zip(&stamps);
+        changed.map(read).collect()
+    };
+    // Bounded like the index build: a request must not take all processors.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(resolve_sync_threads())
+        .build();
+    let live = match pool {
+        Ok(pool) => pool.install(read_all),
+        Err(_) => read_all(),
+    };
 
-    for path in diff.modified {
-        let Some((canon_abs, meta)) = resolve_overlay_file(wt, &wt_canon, excludes, &path) else {
-            // Never read, parsed, or handed to plugins.
-            if !diff.added.contains(&path) {
-                snap.hidden_paths.insert(path);
+    let mut state_then = LiveState {
+        config_hash,
+        paths: HashMap::new(),
+        snapshot: Arc::default(),
+        changes,
+    };
+    if live.iter().any(Option::is_none) {
+        // The next request goes on from here: it finds that paths are missing.
+        let read = state_then.changes.modified.iter().cloned().zip(live);
+        state_then.paths = read
+            .filter_map(|(path, live)| Some((path, live?)))
+            .collect();
+        *state = Some(state_then);
+        return Err(StoreError::DeadlineExceeded);
+    }
+    let live: Vec<LivePath> = live.into_iter().flatten().collect();
+    let changes = &state_then.changes;
+
+    let mut snap = OverlaySnapshot::default();
+    // Every path of the base that changed hides its base rows, also when it is not indexed.
+    snap.hidden_paths.extend(changes.deleted.iter().cloned());
+    let mut indexed: Vec<String> = Vec::new();
+    for (path, live) in changes.modified.iter().zip(&live) {
+        let Some(file) = &live.file else {
+            if !changes.added.contains(path) {
+                snap.hidden_paths.insert(path.clone());
             }
             continue;
         };
-
         snap.modified_paths.insert(path.clone());
-        modified_list.push(path.clone());
-        let size = meta.len();
-        if size > MAX_OVERLAY_FILE_BYTES {
-            continue;
+        indexed.push(path.clone());
+        if let Some(code) = &file.code {
+            snap.code_files.insert(path.clone(), Arc::clone(code));
         }
-        let mtime = meta.modified().ok();
-        let cache_key = (scope.worktree_dir.clone(), path.clone());
-
-        // Fast path: if mtime + size + config_hash match AND mtime is older than 2 seconds,
-        // skip reading bytes from disk (< 0.05 ms).
-        if let Some(cached) = cache
-            .entries
-            .read()
-            .ok()
-            .and_then(|m| m.get(&cache_key).cloned())
-        {
-            let mtime_is_settled = mtime
-                .and_then(|mt| now.duration_since(mt).ok())
-                .map(|age| age >= MTIME_FAST_PATH_AGE)
-                .unwrap_or(false);
-            if cached.size == size
-                && cached.mtime == mtime
-                && cached.config_hash == config_hash
-                && mtime_is_settled
-            {
-                apply_cached_entry(&path, cached, &mut snap);
-                continue;
-            }
+        if let Some(docs) = &file.docs {
+            snap.doc_files.insert(path.clone(), Arc::clone(docs));
+            let bodies = Arc::clone(&file.doc_bodies);
+            snap.doc_bodies.insert(path.clone(), bodies);
         }
-
-        // Read file bytes from the canonicalized in-worktree path and check SHA-256 content hash
-        // + config hash so rapid same-second edits or `.aira/config` edits are never served stale.
-        let Ok(bytes) = fs::read(&canon_abs) else {
-            continue;
-        };
-        if bytes.iter().take(8192).any(|&b| b == 0) {
-            // Binary file: still in modified_paths to shadow base, skip parsing.
-            continue;
+        if let Some(ledger) = &file.ledger {
+            let id = ledger.id.clone();
+            snap.ledger_entries.insert(id, ledger.clone());
         }
-        let content_hash = sha256_bytes(&bytes);
-
-        if let Some(mut cached) = cache
-            .entries
-            .read()
-            .ok()
-            .and_then(|m| m.get(&cache_key).cloned())
-        {
-            if cached.content_hash == content_hash && cached.config_hash == config_hash {
-                cached.mtime = mtime;
-                cached.size = size;
-                cache.insert_bounded(cache_key, cached.clone());
-                apply_cached_entry(&path, cached, &mut snap);
-                continue;
-            }
-        }
-
-        let source = String::from_utf8_lossy(&bytes);
-        let entry = parse_single_overlay_file(
-            &path,
-            &source,
-            mtime,
-            size,
-            content_hash,
-            config_hash,
-            cfg,
-            &intel_cfg.docs,
-            registry,
-            &md_extractor,
-        );
-
-        cache.insert_bounded(cache_key, entry.clone());
-        apply_cached_entry(&path, entry, &mut snap);
     }
 
     // Run `edges` plugin in delta mode for modified worktree files so dirty edits
     // immediately update plugin-contributed edges (mesh_calls, contract_binds, etc.).
     // On failure, record `plugin_error` so base plugin edges are preserved rather than wiped.
-    if !modified_list.is_empty() {
+    if !indexed.is_empty() {
         if let Some(ref argv) = intel_cfg.plugins.edges {
-            match run_edges_plugin(argv, wt, &modified_list, PluginMode::Delta) {
+            match run_edges_plugin(argv, wt, &indexed, PluginMode::Delta) {
                 Ok(edges) => snap.plugin_edges = edges,
                 Err(err) => snap.plugin_error = Some(err),
             }
         }
     }
 
-    Ok(snap)
+    let snapshot = Arc::new(snap);
+    let parsed = snapshot.code_files.len() + snapshot.doc_files.len();
+    state_then.paths = changes.modified.iter().cloned().zip(live).collect();
+    state_then.snapshot = Arc::clone(&snapshot);
+    *state = Some(state_then);
+    drop(state);
+    cache.note_size(&scope.worktree_dir, parsed);
+    Ok(snapshot)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_single_overlay_file(
+fn parse_live_file(
     path: &str,
-    source: &str,
-    mtime: Option<SystemTime>,
-    size: u64,
-    content_hash: [u8; 32],
-    config_hash: [u8; 32],
+    bytes: &[u8],
     cfg: &AiraConfigSubset,
-    docs_cfg: &intel_proto::DocsConfig,
+    intel_cfg: &IntelConfig,
     registry: &ParserRegistry,
-    md_extractor: &DefaultMarkdownExtractor,
-) -> CachedOverlayEntry {
-    let code = if registry.supports_path(path) {
-        registry.parse_file(path, source, None).ok()
-    } else {
-        None
-    };
-
-    let (docs, doc_bodies) = if is_markdown_path(path) {
-        let (weight, retired) = resolve_doc_metadata(path, docs_cfg);
-        let parsed = md_extractor
-            .parse_markdown(path, source, weight, retired, None)
-            .ok();
-        let mut bodies = HashMap::new();
-        if let Some(ref sections) = parsed {
+) -> LiveFile {
+    let source = String::from_utf8_lossy(bytes);
+    let mut live = LiveFile::default();
+    if registry.supports_path(path) {
+        let code = registry.parse_file(path, &source, None).ok();
+        live.code = code.map(Arc::new);
+    }
+    if is_markdown_path(path) {
+        let (weight, retired) = resolve_doc_metadata(path, &intel_cfg.docs);
+        let sections =
+            DefaultMarkdownExtractor.parse_markdown(path, &source, weight, retired, None);
+        if let Ok(sections) = sections {
             let lines: Vec<&str> = source.lines().collect();
-            for sec in sections {
+            let body = |sec: &DocSection| {
                 let start = sec.start_line.saturating_sub(1) as usize;
                 let end = (sec.end_line as usize).min(lines.len());
-                if start < end {
-                    bodies.insert(sec.slug.clone(), lines[start..end].join("\n"));
-                }
-            }
+                let text = lines.get(start..end).filter(|text| !text.is_empty())?;
+                Some((sec.slug.clone(), text.join("\n")))
+            };
+            live.doc_bodies = Arc::new(sections.iter().filter_map(body).collect());
+            live.docs = Some(Arc::new(sections));
         }
-        (parsed, bodies)
-    } else {
-        (None, HashMap::new())
-    };
-
-    let ledger = if is_ledger_path(path, cfg) {
-        parse_ledger_file(path, source, cfg)
-    } else {
-        None
-    };
-
-    CachedOverlayEntry {
-        mtime,
-        size,
-        content_hash,
-        config_hash,
-        code,
-        docs,
-        doc_bodies,
-        ledger,
     }
-}
-
-fn apply_cached_entry(path: &str, entry: CachedOverlayEntry, snap: &mut OverlaySnapshot) {
-    if let Some(code) = entry.code {
-        snap.code_files.insert(path.to_string(), code);
+    if is_ledger_path(path, cfg) {
+        live.ledger = parse_ledger_file(path, &source, cfg);
     }
-    if let Some(docs) = entry.docs {
-        snap.doc_files.insert(path.to_string(), docs);
-    }
-    for (slug, body) in entry.doc_bodies {
-        snap.doc_bodies.insert((path.to_string(), slug), body);
-    }
-    if let Some(ledger) = entry.ledger {
-        snap.ledger_entries.insert(ledger.id.clone(), ledger);
-    }
+    live
 }
 
 pub fn is_markdown_path(path: &str) -> bool {
@@ -588,18 +639,69 @@ pub fn is_markdown_path(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let out = hasher.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // verifies: AIRA-431
+    #[test]
+    fn a_file_is_settled_when_its_last_change_is_long_enough_ago() {
+        let stamp = Stamp {
+            changed: (1_000, 0),
+            inode: 1,
+            size: 1,
+        };
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        assert!(!stamp.is_settled(at(1_001_999)));
+        assert!(stamp.is_settled(at(1_002_000)));
+        // A clock that was set back proves nothing.
+        assert!(!stamp.is_settled(at(999_000)));
+    }
+
+    /// Two edits within one tick of the clock give one stamp.
+    // verifies: AIRA-431
+    #[test]
+    fn a_state_with_a_file_that_was_not_settled_is_not_current() {
+        let stamp = Some(Stamp {
+            changed: (1_000, 0),
+            inode: 1,
+            size: 1,
+        });
+        let changes = git::WorktreeDiff {
+            modified: vec!["a.py".to_string()],
+            ..Default::default()
+        };
+        for is_settled in [true, false] {
+            let known = LivePath {
+                stamp,
+                is_settled,
+                file: None,
+            };
+            let state = LiveState {
+                config_hash: [0; 32],
+                changes: changes.clone(),
+                paths: HashMap::from([("a.py".to_string(), known)]),
+                snapshot: Arc::default(),
+            };
+            let is_current = state.is_current([0; 32], &changes, &[stamp]);
+            assert_eq!(is_current, is_settled);
+        }
+    }
+
+    // verifies: AIRA-431
+    #[test]
+    fn the_worktrees_used_last_stay_within_the_limit() {
+        let cache = OverlayCache::new();
+        for (dir, files) in [("a", 3_000), ("b", 1_000), ("c", 1_000)] {
+            cache.state_of(dir);
+            cache.note_size(dir, files);
+        }
+        assert_eq!(cache.len(), 2_000);
+        // The one in use is kept, whatever its size.
+        cache.state_of("b");
+        cache.note_size("b", 2 * MAX_LIVE_FILES);
+        assert_eq!(cache.len(), 2 * MAX_LIVE_FILES);
+    }
 
     #[test]
     fn edges_plugin_sets_safe_child_env_defaults() {

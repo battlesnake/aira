@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 pub use intel_proto::is_denied_secret_path;
 use intel_proto::{
     codes, glob_matches, redact_as, redact_slice, AiraConfigSubset, CitationSite, CommitRecord,
-    DocsConfig, IndexState, IndexStatus, IntelConfig, RedactionResult, SourceSlice,
-    TestCoverageKind, TextKind, UnitGlob, DEFAULT_DOC_WEIGHT,
+    DocsConfig, IndexState, IndexStatus, IntelConfig, RedactionResult, SourceSlice, TextKind,
+    UnitGlob, DEFAULT_DOC_WEIGHT,
 };
 use intel_store::{git::resolve_default_branch, IndexStore, StoreError, WorktreeScope};
 use regex::Regex;
@@ -390,21 +390,6 @@ pub fn unit_prefix_from_glob(path: &str, glob: &str) -> String {
     }
 }
 
-/// Determine architectural package/unit key for `same_pkg` vs `cross_tree` grouping.
-pub fn package_group_key(path: &str, unit_globs: &[UnitGlob]) -> String {
-    let norm = intel_proto::normalize_rel_path(path);
-    for u in unit_globs {
-        if glob_matches(&u.glob, &norm) {
-            return unit_prefix_from_glob(&norm, &u.glob);
-        }
-    }
-    // Fallback: parent directory of the file.
-    Path::new(&norm)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// Compute effective `(weight, retired)` for a documentation file path.
 /// Always flags paths under `docs/retired/` as retired even without config rules.
 pub fn doc_weight_and_retired(path: &str, docs_cfg: &DocsConfig) -> (u32, bool) {
@@ -448,35 +433,6 @@ pub fn is_test_path(path: &str) -> bool {
         || file_name.contains("fixture")
         || file_name.contains("testutil")
         || file_name.contains("test_helper")
-}
-
-/// Classify a test/helper/fixture path or symbol.
-pub fn classify_test_kind(path: &str, symbol: Option<&str>) -> TestCoverageKind {
-    let p = path.replace('\\', "/").to_ascii_lowercase();
-    let s = symbol.unwrap_or("").to_ascii_lowercase();
-    let fname = p.rsplit('/').next().unwrap_or("");
-    if fname == "conftest.py"
-        || p.contains("fixture")
-        || s.contains("fixture")
-        || p.contains("/fixtures/")
-    {
-        TestCoverageKind::Fixture
-    } else if p.contains("helper")
-        || s.contains("helper")
-        || p.contains("testutil")
-        || p.contains("test_util")
-        || p.contains("test_support")
-        || p.contains("factory")
-        || p.contains("factories")
-        || p.contains("mock")
-        || p.contains("stub")
-        || s.starts_with("make_")
-        || s.starts_with("build_")
-    {
-        TestCoverageKind::Helper
-    } else {
-        TestCoverageKind::Test
-    }
 }
 
 /// Returns true if a path is a documentation file.
