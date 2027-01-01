@@ -1,0 +1,70 @@
+[
+ {
+  "id": "Q1",
+  "repo": "aira-ed17f200",
+  "question": "When an agent session finishes a turn, how does aira decide whether to tell it about unread message-board items, end to end? And why would a message posted to a project channel with no named recipient never be announced to a session working in that project?"
+ },
+ {
+  "id": "Q2",
+  "repo": "aira-ed17f200",
+  "question": "If I add a new tool to the intel sidecar's RPC tool enum (the Rust `ToolName`), what else has to change across the Rust crates and the Go side for the new tool to be callable from the `aira` CLI?"
+ },
+ {
+  "id": "Q3",
+  "repo": "stoner-64f6679c"
+ },
+ {
+  "id": "Q4",
+  "repo": "stoner-64f6679c"
+ },
+ {
+  "id": "Q5",
+  "repo": "stoner-64f6679c"
+ },
+ {
+  "id": "Q6",
+  "repo": "fastest-ee-ffe85369"
+ },
+ {
+  "id": "Q7",
+  "repo": "fastest-ee-ffe85369"
+ },
+ {
+  "id": "Q8",
+  "repo": "fastest-ee-ffe85369"
+ },
+ {
+  "id": "N1",
+  "repo": "aira-ed17f200",
+  "question": "How does aira know which ticket a git worktree is for, and what does `aira worktree audit` actually check before it says a worktree is safe to remove? What does it do when it cannot tell?"
+ },
+ {
+  "id": "N2",
+  "repo": "aira-ed17f200",
+  "question": "What is the `redeclare` package (the \"ARDR\" frame) for, and why does the daemon handle that frame before its normal protocol handshake and version check?"
+ },
+ {
+  "id": "N3",
+  "repo": "stoner-64f6679c"
+ },
+ {
+  "id": "N4",
+  "repo": "stoner-64f6679c"
+ },
+ {
+  "id": "N5",
+  "repo": "stoner-64f6679c"
+ },
+ {
+  "id": "N6",
+  "repo": "fastest-ee-ffe85369"
+ },
+ {
+  "id": "N7",
+  "repo": "fastest-ee-ffe85369"
+ },
+ {
+  "id": "N8",
+  "repo": "fastest-ee-ffe85369"
+ }
+]
