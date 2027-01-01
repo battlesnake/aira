@@ -97,11 +97,6 @@ time, aira's own `aira ready` shows only the current release's committed work.
   To wait for a detached or another session's confined job, use
   `aira confine --wait <name|scope-id> [--timeout D] [--diagnose]` instead of
   polling loops.
-- Prefer AIRA's code-intelligence MCP tools (`aira_inspect`, `aira_docs`,
-  `aira_impact`, `aira_diagnose`, `aira_scout`) or `aira intel <subcmd>`
-  (`aira skill guide intel`) over multi-turn grep/sed/log-slicing when exploring
-  code, specs, blast radius, or test failures. Pass explicit `scope_dir` /
-  `--scope-dir` when targeting another worktree.
 - Do not claim a command is green from truncated output. Record its exact exit
   code and distinguish `pass`, `fail`, and `unevaluated`.
 - Phase 0 uses `covers:` in Go doc comments and `verifies:` in tests as a

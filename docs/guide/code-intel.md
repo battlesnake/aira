@@ -65,7 +65,7 @@ aira intel inspect --op refs ToolName                         # every use
 aira intel inspect --op tests DB.PollBoard                    # the tests that call it
 ```
 
-For a string or a line that you already know, `git grep` or reading the file is better.
+For a string or a line that you already know, `git grep` or reading the file is better. In a blind test of 16 code-understanding questions, answers written with intel first scored the same as grep and file reads alone and took more tool calls and output tokens ([results](../dev/2027-01-01-intel-retest-results.md)); impact, diff diagnostics and failure-log diagnosis were not compared.
 
 The CLI prints text. `--json` gives the same as lists, and MCP carries the text in `data.text`. A reply that is not a full answer begins with its code, and `note:` lines say what is cut or missing.
 
