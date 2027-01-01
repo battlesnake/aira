@@ -213,3 +213,31 @@ func TestWriteBudgetStartsAfterTheEncode(t *testing.T) {
 		_ = clientConn.Close()
 	}
 }
+
+// verifies: AIRA-443
+//
+// A peer that reads nothing must not hold a writer past its budget: the
+// frame and the too-large refusal that replaces it both carry a deadline.
+func TestWriteToAPeerThatNeverReadsEndsWithinTheBudget(t *testing.T) {
+	const budget = 20 * time.Millisecond
+	for name, write := range map[string]func(io.Writer) error{
+		"written": func(w io.Writer) error { return writeFrame(w, errorFrame("E_X", "never read")) },
+		"too large": func(io.Writer) error {
+			return &frameTooLargeError{What: "frame", Size: MaxFrameBytes + 1, Limit: MaxFrameBytes}
+		},
+	} {
+		serverConn, clientConn := net.Pipe()
+		done := make(chan bool, 1)
+		go func() { done <- writeOrRefuseTooLarge(serverConn, budget, write) }()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Errorf("%s: reported written to a peer that read nothing", name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: the write outlived its %v budget by 5s", name, budget)
+		}
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+	}
+}

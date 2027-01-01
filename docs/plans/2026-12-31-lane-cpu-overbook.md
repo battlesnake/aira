@@ -44,6 +44,8 @@ only for runs it records (section 4.1). E17 gives the main figures with the daem
 | E17 | E5, E7 and E10 again, counting only the runs the daemon records. 17,606 jobs are short by their own runs (not 18,502) and 4.4% of them (768) ran past 60 s; 102 of those 768 left no recorded time (failed, killed or out of memory). N=4 saves 1,521 hours (29%, not 30%) and overbooks 13,443 jobs (28%), 629 of them past 60 s | replay, `09_replay`, `10_checks` |
 
 E7, E8 and E13 are optimistic by the difference to E15; the decisions below use E15.
+`13_aged_head` reads the live `confine.db`, so a later re-run counts a few jobs more or fewer as rows arrive and age
+out: a second run on 2027-01-01 counted 2 fewer (15,951 eligible), with every percentile, saving and share unchanged.
 
 Not established: the effect on larger jobs' wait or throughput (the replay neither slows anyone nor hands on the 153
 slot-hours the overbooked jobs no longer need); what agents do once short steps return sooner; whether the lane's

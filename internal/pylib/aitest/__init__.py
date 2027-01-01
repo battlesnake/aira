@@ -90,7 +90,7 @@ def _aira_failfast_for_item(item): return item.get_closest_marker("aira_failfast
 def _aira_revision_line(environ):
     """The start-up line that says which aira launched the pool (its buildid)."""
     revision = environ.get("AIRA_AITEST_AIRA_REVISION", "").strip()
-    return "aitest: aira " + (revision or "unevaluated (not launched by aira confine)")
+    return "aitest: aira " + (revision or "unevaluated (not launched by aira confine --delegate-ram)")
 
 
 def pytest_runtestloop(session):

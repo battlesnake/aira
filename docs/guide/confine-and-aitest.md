@@ -192,6 +192,7 @@ How it works:
 - Neighbouring tests with the same markers are dispatched as one batch (up to `AIRA_AITEST_BATCH_MAX_TESTS`) so they share fixtures. A batch ranks by the sum of its members' `aira_time` marks; a batch of unmarked tests ranks as one unmarked test.
 - A worker exceeding its reservation is OOM-killed alone without taking down the suite. Its test is retried once; a second OOM reports the test `unevaluated` rather than passed or failed.
 - `--delegate-ram` is mandatory: without it, `AIRA_AITEST_*` coordinates are stripped by design.
+- The pool's start-up output names the aira that launched it once, as `aitest: aira <revision>`, or `aitest: aira unevaluated (not launched by aira confine --delegate-ram)` when no revision reached it, so a gate log states which build ran it.
 
 ### Per-test markers & environment knobs
 

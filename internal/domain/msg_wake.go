@@ -202,7 +202,7 @@ type WakeState struct {
 // route: a wake of a stopped session, and a turn that goes on after its end. Only
 // an unread direct message causes one, when the session has not been told of it
 // or was last told BoardNoticeRepeat ago. A receipt of any state or a broadcast
-// never does: it is told at the start of the next turn.
+// never does: it is told at the next user prompt.
 //
 // covers: AIRA-445
 func (s WakeState) StartsTurn(now time.Time) bool {
@@ -260,7 +260,7 @@ func WakeWarning(agent string, w Wake) string {
 	if w.Result != WakeNotWoken {
 		return ""
 	}
-	return fmt.Sprintf("%s is not woken: %s. It is told at its next turn; if it is waiting for its user, tell the user.", agent, w.Reason)
+	return fmt.Sprintf("%s is not woken: %s. It is told at its next user prompt; if it is waiting for its user, tell the user.", agent, w.Reason)
 }
 
 // WaiterResult answers an unscoped wait. Exactly one field is set.

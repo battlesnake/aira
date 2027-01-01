@@ -524,4 +524,4 @@ def test_supervisor_collect_auto_batch_clamp_uses_physical_cpu_count(pytester, m
 def test_aira_revision_line_names_the_launching_aira_or_says_it_is_unevaluated():
     assert _aira_revision_line({"AIRA_AITEST_AIRA_REVISION": "abc123 (2027-01-01T00:00:00Z)"}) == "aitest: aira abc123 (2027-01-01T00:00:00Z)"
     for environ in ({}, {"AIRA_AITEST_AIRA_REVISION": "  "}):
-        assert _aira_revision_line(environ) == "aitest: aira unevaluated (not launched by aira confine)"
+        assert _aira_revision_line(environ) == "aitest: aira unevaluated (not launched by aira confine --delegate-ram)"

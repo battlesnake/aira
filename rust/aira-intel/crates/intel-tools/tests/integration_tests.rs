@@ -5270,6 +5270,7 @@ fn a_method_named_key_is_not_a_key_file() {
             "class Store:\n    def key(self):\n        return 1\n",
         ),
         ("tls/private.key", "KEY\n"),
+        ("root.key", "KEY\n"),
     ];
     let (_wt, scope, store) = indexed("key-method", &files);
     let run = |target: &str| {
@@ -5279,12 +5280,30 @@ fn a_method_named_key_is_not_a_key_file() {
             &inspect_op(InspectOperation::Symbol, target),
         )
     };
-    let found = run("app/store.py::Store.key").unwrap().data;
-    assert_eq!(found.symbols[0].name, "key", "{:?}", found.symbols);
+    // The bare `Type.method` form is the one the guide teaches.
+    for method in [
+        "app/store.py::Store.key",
+        "app/store.py::key",
+        "Store.key",
+        "key",
+    ] {
+        let found = run(method).unwrap_or_else(|e| panic!("{method}: {e}")).data;
+        assert_eq!(
+            found.symbols[0].name, "key",
+            "{method}: {:?}",
+            found.symbols
+        );
+    }
+    // No file `Store.key` exists, so this is a name that is not found, not a refused file.
+    let absent = run("Store.key::x").unwrap_err();
+    assert_eq!(absent.aira_code(), codes::E_NOT_FOUND, "{absent}");
+    // A real key file is refused in every form, with or without a directory.
     for secret in [
         "tls/private.key",
         "tls/private.key:1",
         "tls/private.key::KEY",
+        "root.key",
+        "root.key:1",
     ] {
         let refused = run(secret).unwrap_err();
         assert_eq!(
