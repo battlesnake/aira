@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 
 	"aira/internal/core"
 	"aira/internal/runner"
+	"aira/internal/store"
 )
 
 // workerAdmitEstimatedBytesMin matches --memory-reserve's minimum
@@ -507,7 +510,7 @@ func (s *Server) workerAdmitConnection(conn net.Conn, args map[string]any) {
 		return
 	}
 	queue.mu.Lock()
-	grantedState := waiter.state
+	grantedState, grantedAt := waiter.state, waiter.grantedAt
 	queue.mu.Unlock()
 	if grantedState != admitGranted {
 		// A blocking claim never times out, so the only non-grant terminal state is a
@@ -579,6 +582,10 @@ func (s *Server) workerAdmitConnection(conn net.Conn, args map[string]any) {
 		// the daemon must, on THIS peer-EOF. Discharge the lease here so `discharged`
 		// reflects whether THIS connection was still the anchor.
 		if !shim && scopeID != "" {
+			// AIRA-449: the scope's CPU before the release and the teardown, while the
+			// directory is there. The supervisor may remove it first: then unevaluated.
+			cpuUsec, cpuOK := readWorkerScopeCPU(path, scopeID)
+			endedAt := s.admitNowTime()
 			release()
 			// NEVER kill on a daemon restart: close(stopping) EOFs every relay, but live
 			// workers must survive and re-declare (§16b). Re-check under the select so a
@@ -591,9 +598,41 @@ func (s *Server) workerAdmitConnection(conn net.Conn, args map[string]any) {
 			default:
 				if discharged {
 					s.killWorkerScope(path, scopeID)
+					wall := max(endedAt.Sub(grantedAt).Milliseconds(), 0)
+					s.recordWorkerRun(workerRunOf(scopeID, parentScopeID, endedAt, &wall, req.estimatedCPU, cpuUsec, cpuOK))
 				}
 			}
 		}
 	case <-s.stopping:
+	}
+}
+
+// readWorkerScopeCPU is usage_usec of a worker scope under the slice at path.
+func readWorkerScopeCPU(path, scopeID string) (int64, bool) {
+	dir := runner.WorkerScopeChildPath(path, scopeID)
+	if dir == "" {
+		return 0, false
+	}
+	return readScopeCPUUsageUsec(dir)
+}
+
+func workerRunOf(scopeID, parentScopeID string, endedAt time.Time, wallMS *int64, bookedCPU, cpuUsec int64, cpuOK bool) store.ConfineWorkerRun {
+	run := store.ConfineWorkerRun{ScopeID: scopeID, ParentScopeID: parentScopeID, EndedAt: endedAt, WallMS: wallMS, BookedCPU: bookedCPU}
+	if cpuOK {
+		run.CPUUsec = &cpuUsec
+	}
+	return run
+}
+
+// recordWorkerRun stores one ended worker lease (AIRA-449), best-effort: the lease is
+// already released, and a lost row is only a gap in the history.
+func (s *Server) recordWorkerRun(run store.ConfineWorkerRun) {
+	if s.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), admitHistoryTimeout)
+	defer cancel()
+	if err := s.db.RecordConfineWorkerRun(ctx, run); err != nil {
+		log.Printf("aira daemon: worker run %q not recorded: %v", run.ScopeID, err)
 	}
 }

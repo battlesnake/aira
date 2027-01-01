@@ -1153,6 +1153,10 @@ type admitRequest struct {
 	cpu       int64
 	hasCPU    bool
 	cpuPinned bool
+	// AIRA-449. baseCPU is what a lease admitted at 0 slots because its history says
+	// idle may book again when auto-resize measures it busy; 0 for every other lease.
+	// resolveAdmitCPU sets it.
+	baseCPU   int64
 	timeoutMS int64
 	// AIRA-268. vram is the declared GPU-VRAM reservation, the third ledger
 	// resource. OPTIONAL on the wire (absent → 0, not a GPU job, ungated). Only
@@ -1921,24 +1925,29 @@ func estimateRunFor(request admitRequest) (*runner.RunEstimate, string) {
 	return runner.EstimateRun(request.stats, request.familyStats)
 }
 
-func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
+// resolveAdmitCPU returns the slots a lease is admitted with and, for one admitted at 0
+// because its history says idle, the base auto-resize may book it back to on a measured
+// rebound (AIRA-449): 1, or the client's larger unpinned count, at most the ceiling. Every
+// other lease gets base 0 here (a downgrade records its own). A pin, a service and a
+// request with no cores and no key stay at 0 for good.
+func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) (cpu, base int64) {
 	if request.cpuPinned {
-		return request.cpu
+		return request.cpu, 0
 	}
 	if request.service {
-		return 0
+		return 0, 0
 	}
 	if !request.hasCPU && request.signature == "" {
-		return 0
+		return 0, 0
 	}
 	if stats.CPUSampleCount < 3 && stats.OOMCount == 0 && request.familyStats.CPUSampleCount >= 3 {
 		stats = request.familyStats
 	}
 	if request.hasCPU && request.cpu != runner.DefaultConfineCPUCores && stats.CPUSampleCount < 3 {
-		return request.cpu
+		return request.cpu, 0
 	}
 	if stats.CPUSampleCount >= 3 && stats.P80WallMS >= 5000 && stats.P80AvgCores < 0.10 {
-		return 0
+		return 0, min(max(runner.DefaultConfineCPUCores, request.cpu), s.cpuCeiling())
 	}
 	if stats.CPUSampleCount >= 3 {
 		cores := int64(s.cpuCoreCounter()())
@@ -1947,14 +1956,14 @@ func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats
 		}
 		rounded := int64(math.Round(stats.P80AvgCores))
 		if rounded < 1 {
-			return 1
+			return 1, 0
 		}
 		if rounded > cores {
-			return cores
+			return cores, 0
 		}
-		return rounded
+		return rounded, 0
 	}
-	return 1
+	return 1, 0
 }
 
 func (s *Server) resolveAdmitReserve(request admitRequest, ceiling int64) (int64, string) {
@@ -2236,7 +2245,7 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		return
 	}
 	s.populateAdmitPeakStats(&request)
-	request.cpu = s.resolveAdmitCPU(request, request.stats)
+	request.cpu, request.baseCPU = s.resolveAdmitCPU(request, request.stats)
 	if request.cpu > s.cpuCeiling() {
 		s.writeAdmitRejection(conn, CodeAdmitTooLarge, admitRejection{
 			Required: request.cpu, Ceiling: s.cpuCeiling(), Basis: "reject:cpu-too-large",
@@ -2573,11 +2582,20 @@ func anchorLeaseLocked(w *admitWaiter, conn net.Conn, pid int, startTick uint64)
 // paths, but a later reader must not block). outcome is "immediate", NOT a novel
 // spelling: validRunnerAdmitGrant accepts only {immediate,waited,unevaluated}, so a
 // later plain dup-scope admit that re-anchors and frames this lease stays valid.
+//
+// AIRA-449. A lease re-declared at 0 slots comes back with base 1, as an idle-history
+// admit has, so a restart does not make its 0 permanent. The frame does not say why the
+// lease was at 0, so a service or `--cpus 0` lease comes back re-bookable too: it books 1
+// slot only when measured busy (the frame already drops the service mark itself).
 func newEstablishedWaiter(seq, reserve, cpu int64, basis string, request admitRequest, now time.Time) *admitWaiter {
 	grantedCh := make(chan struct{})
 	close(grantedCh)
+	base := int64(0)
+	if cpu == 0 {
+		base = runner.DefaultConfineCPUCores
+	}
 	return &admitWaiter{
-		seq: seq, reserve: reserve, cpu: cpu, vram: request.vram, basis: basis,
+		seq: seq, reserve: reserve, cpu: cpu, baseCPU: base, vram: request.vram, basis: basis,
 		state: admitGranted, accounted: true, grantedCh: grantedCh,
 		enqueued: now, grantedAt: now, outcome: "immediate",
 		scopeID: request.scopeID, name: request.name, owner: request.owner,
@@ -2911,7 +2929,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), repo: request.repo, historyKey: s.admitHistoryKeyOf(request)}
+	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, baseCPU: request.baseCPU, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), repo: request.repo, historyKey: s.admitHistoryKeyOf(request)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats

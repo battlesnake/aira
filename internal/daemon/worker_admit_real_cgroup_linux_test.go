@@ -3,7 +3,9 @@
 package daemon
 
 import (
+	"database/sql"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	"aira/internal/cgrouptest"
 	"aira/internal/runner"
+	"aira/internal/store"
 )
 
 // realOuterParentPID is the parent supervisor pid embedded in realOuterScope's
@@ -166,5 +169,63 @@ func TestWorkerAdmitCreatesARealWorkerScopeAndEOFFreesTheLedger(t *testing.T) {
 	// directory must be GONE.
 	if _, err := os.Stat(resp.ScopePath); !os.IsNotExist(err) {
 		t.Fatalf("the worker scope still exists after EOF (stat err=%v); the daemon must cgroup.kill+rmdir the sibling scope on the relay's peer-EOF (§16b)", err)
+	}
+}
+
+// verifies: AIRA-449 — against a real cgroup, the daemon records a worker lease's CPU
+// and wall when the lease ends: a process moved into the granted worker scope burns CPU,
+// the relay's EOF releases the lease and removes the scope, and the recorded usage is
+// the scope's own (at least most of what the burner's rusage says, read before the
+// rmdir, since the scope is gone afterwards), with the parent scope id it was admitted
+// under and its grant-time slot. No client field carries any of it.
+func TestWorkerLeaseEndRecordsTheRealScopeCPU(t *testing.T) {
+	outer, parent := realOuterScope(t)
+	server := realWorkerAdmitServer(t, parent, 1<<40)
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	db, err := store.OpenDB(dbPath, filepath.Join(t.TempDir(), "registry.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	server.db = db
+
+	resp, client, done := startWorkerAdmit(t, server, workerArgs(outer, 32<<20, false, 0))
+	if resp.State != runner.WorkerAdmitStateGranted {
+		t.Fatalf("resp=%+v", resp)
+	}
+	burn := exec.Command("sh", "-c", `echo $$ > "$1/cgroup.procs" || exit 9
+i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done`, "sh", resp.ScopePath)
+	if err := burn.Run(); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 9 {
+			cgrouptest.SkipOrFailRealCgroup(t, "cannot move a process into the worker scope %s", resp.ScopePath)
+		}
+		t.Fatalf("burner: %v", err)
+	}
+	burned := (burn.ProcessState.UserTime() + burn.ProcessState.SystemTime()).Microseconds()
+	if burned < 50_000 {
+		t.Fatalf("test premise: the burner used %d µs of CPU, want at least 50 ms", burned)
+	}
+	_ = client.Close()
+	waitClosed(t, done, "worker handler to return on EOF")
+	if _, err := os.Stat(resp.ScopePath); !os.IsNotExist(err) {
+		t.Fatalf("the worker scope still exists after EOF (stat err=%v)", err)
+	}
+
+	conn, err := sql.Open("sqlite", store.ConfineDBPathFor(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var scopeID, parentID string
+	var wall, cpu sql.NullInt64
+	var booked int64
+	if err := conn.QueryRow(`SELECT scope_id, parent_scope_id, wall_ms, booked_cpu, cpu_usec FROM confine_worker_runs`).Scan(&scopeID, &parentID, &wall, &booked, &cpu); err != nil {
+		t.Fatalf("no worker run recorded: %v", err)
+	}
+	if want := strings.TrimPrefix(filepath.Base(resp.ScopePath), ".aira-"); scopeID != want || parentID != resp.ParentScopeID || booked != 1 {
+		t.Fatalf("recorded scope=%q parent=%q booked=%d, want %q, %q, 1", scopeID, parentID, booked, want, resp.ParentScopeID)
+	}
+	if !cpu.Valid || cpu.Int64 < burned/2 || !wall.Valid || wall.Int64 <= 0 {
+		t.Fatalf("recorded cpu=%v wall=%v, want the scope's usage (the burner used %d µs) and a positive wall", cpu, wall, burned)
 	}
 }

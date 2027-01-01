@@ -33,6 +33,7 @@ Every confined scope runs with:
 - **`memory.swap.max=0`** — a memory cap is a real bound, not a threshold the job quietly pages past.
 - **Deprioritised scheduling** — nice/ionice/`oom_score_adj`, plus `cpu.weight` aging (`100 -> 10` over 30 minutes) so long jobs yield CPU to newer ones.
 - **Admission gating** — RAM (learned from the command's own peak-RSS history; with fewer than 3 runs, from other command lines of the same program in this repository, and the same subcommand for tools such as `make`, `go` and `git`: `make test` runs count for `make -j8 test`; else a 1 GiB default prior), CPU slots (`R × NumCPU`, configured once at install via `aira install --cpu-slots-per-core=R`, default `R=2`), and optional `--vram`.
+- **CPU slots follow measured use** — a job whose history (at least 3 runs, 80th percentile of 5 s or more) shows under 0.10 cores starts on 0 CPU slots, and a job older than 3 minutes that used under 0.05 cores for 2 minutes drops to 0. Either books again (1 slot for the first, its earlier slots for the second) once a 30-second reading of its scope shows 0.25 cores or more. A `--service` or `--cpus 0` job stays at 0, except after a daemon restart, which does not know why a job was at 0.
 
 ### Naming sessions vs. tasks
 
@@ -162,6 +163,7 @@ If a detached job needs stdin (default is `/dev/null`), launch with `--detach --
   aira confine --trends --since 24h                          # utilisation, queue depth, waits and job ends (1h, 24h or 7d)
   aira confine --dump confine-records.jsonl                  # archival dump for CI
   ```
+  `--stats` shows CPU time (user + system) for all runs and for each group (`cpu=`, JSON `total_cpu_ms`), leaving out runs that recorded none and counting them in `cpu_unevaluated_runs`. A group's `workers=` and `worker-cpu=` are the `aitest` workers of its runs, whose CPU the daemon reads from each worker's scope when the worker ends. The `workers:` line counts worker admissions and their waits, and the ended workers with their CPU. Those records name no repository, session, ticket or command, so the line reads `unevaluated` unless the query has `--all` and no `--session`, `--ticket` or `--command`. `--tsv` and `--filter` take the JSON names of the group columns.
 
 ---
 

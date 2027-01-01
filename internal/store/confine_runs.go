@@ -119,7 +119,7 @@ func (db *DB) ResolveUnambiguousWorktreeTicket(ctx context.Context, repo, worktr
 
 // PruneConfineTables enforces machine-wide retention on confine_runs (14 days
 // and newest 100,000 rows), confine_peak_history (30 days UTC) and the admission
-// records (30 days).
+// records and worker runs (30 days).
 func (db *DB) PruneConfineTables(ctx context.Context, now time.Time) error {
 	conn, err := db.getConfineDB(ctx)
 	if err != nil {
@@ -142,6 +142,9 @@ func (db *DB) PruneConfineTables(ctx context.Context, now time.Time) error {
 		return translateDBError(err)
 	}
 	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_memory_samples WHERE at_ms < ?`, observeCutoffMS); err != nil {
+		return translateDBError(err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM confine_worker_runs WHERE ended_at_ms < ?`, observeCutoffMS); err != nil {
 		return translateDBError(err)
 	}
 	return nil
@@ -198,7 +201,105 @@ func (db *DB) QueryConfineRunsStats(ctx context.Context, filter runner.ConfineSt
 const (
 	escapedIntegritySQL = `scope_integrity IN ('migrated','descendant-escaped','handoff-unverified')`
 	failedRunSQL        = `(exit_code <> 0 OR oom_killed = 1 OR timed_out = 1)`
+	// AIRA-449. A launched run's CPU time is known when both halves were recorded; the
+	// sum is NULL when no run's is.
+	runCPUKnownSQL       = `started_at_ms > 0 AND cpu_user_us IS NOT NULL AND cpu_sys_us IS NOT NULL`
+	runCPUSQL            = `SUM(CASE WHEN ` + runCPUKnownSQL + ` THEN cpu_user_us + cpu_sys_us END)`
+	runCPUUnevaluatedSQL = `COALESCE(SUM(CASE WHEN started_at_ms > 0 AND NOT (` + runCPUKnownSQL + `) THEN 1 ELSE 0 END), 0)`
 )
+
+// usecToMS rounds a recorded microsecond sum to milliseconds; NULL stays nil.
+func usecToMS(usec sql.NullInt64) *int64 {
+	if !usec.Valid {
+		return nil
+	}
+	ms := (usec.Int64 + 500) / 1000
+	return &ms
+}
+
+// queryConfineStatsWorkers is the suite-worker block (AIRA-449): the granted worker
+// admissions and their waits from confine_admit_observations, and the ended worker
+// leases from confine_worker_runs, both over the window. Neither names a repo, session,
+// ticket or command, so a narrowed query gets an unevaluated block.
+func queryConfineStatsWorkers(ctx context.Context, conn *sql.DB, sinceMS *int64, narrowed bool) (*runner.ConfineStatsWorkers, error) {
+	if narrowed {
+		return &runner.ConfineStatsWorkers{Verdict: "unevaluated",
+			Reason: "worker admissions are recorded per slice, not per repo, session, ticket or command; give --all and no --session, --ticket or --command"}, nil
+	}
+	since := int64(math.MinInt64)
+	if sinceMS != nil {
+		since = *sinceMS
+	}
+	workers := &runner.ConfineStatsWorkers{Verdict: "ok"}
+	var p50, p95 sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `WITH granted AS (
+			SELECT waited_ms, ROW_NUMBER() OVER (ORDER BY waited_ms) AS rn, COUNT(*) OVER () AS cnt
+			FROM confine_admit_observations
+			WHERE is_worker = 1 AND decision = 'granted' AND decided_at_ms >= ?
+		)
+		SELECT COUNT(*), COALESCE(SUM(waited_ms), 0),
+			MAX(CASE WHEN rn = (50 * cnt + 99) / 100 THEN waited_ms END),
+			MAX(CASE WHEN rn = (95 * cnt + 99) / 100 THEN waited_ms END)
+		FROM granted`, since).Scan(&workers.Admissions, &workers.TotalWaitMS, &p50, &p95); err != nil {
+		return nil, translateDBError(err)
+	}
+	if p50.Valid {
+		workers.P50WaitMS = &p50.Int64
+	}
+	if p95.Valid {
+		workers.P95WaitMS = &p95.Int64
+	}
+	var cpu, wall sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*), SUM(cpu_usec),
+			COALESCE(SUM(CASE WHEN cpu_usec IS NULL THEN 1 ELSE 0 END), 0),
+			SUM(wall_ms), COALESCE(SUM(CASE WHEN wall_ms IS NULL THEN 1 ELSE 0 END), 0)
+		FROM confine_worker_runs WHERE ended_at_ms >= ?`, since).Scan(
+		&workers.Recorded, &cpu, &workers.CPUUnevaluated, &wall, &workers.WallUnevaluated); err != nil {
+		return nil, translateDBError(err)
+	}
+	workers.CPUMS = usecToMS(cpu)
+	if wall.Valid {
+		workers.WallMS = &wall.Int64
+	}
+	return workers, nil
+}
+
+// addGroupWorkersSQL adds to each group the worker leases recorded for its runs, joined
+// on the parent scope id the worker was admitted under (AIRA-449).
+func addGroupWorkersSQL(ctx context.Context, conn *sql.DB, whereSQL string, queryArgs []any, by string, groups []runner.ConfineStatsGroupRow) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	index := make(map[string]int, len(groups))
+	args := append([]any(nil), queryArgs...)
+	for i, group := range groups {
+		index[group.Key] = i
+		args = append(args, group.Key)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(groups)), ",")
+	rows, err := conn.QueryContext(ctx, `SELECT r.grp_key, COUNT(*), SUM(w.cpu_usec),
+			COALESCE(SUM(CASE WHEN w.cpu_usec IS NULL THEN 1 ELSE 0 END), 0)
+		FROM (SELECT scope_id AS run_scope_id, `+confineGroupKeySQL(by)+` AS grp_key FROM confine_runs`+whereSQL+`) r
+		JOIN confine_worker_runs w ON w.parent_scope_id = r.run_scope_id
+		WHERE r.grp_key IN (`+placeholders+`)
+		GROUP BY r.grp_key`, args...)
+	if err != nil {
+		return translateDBError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var count, unevaluated int
+		var cpu sql.NullInt64
+		if err := rows.Scan(&key, &count, &cpu, &unevaluated); err != nil {
+			return translateDBError(err)
+		}
+		if i, ok := index[key]; ok {
+			groups[i].Workers, groups[i].WorkerCPUMS, groups[i].WorkerCPUUnevaluated = count, usecToMS(cpu), unevaluated
+		}
+	}
+	return translateDBError(rows.Err())
+}
 
 func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.ConfineStatsFilter) (runner.ConfineStatsResult, error) {
 	by := filter.By
@@ -247,6 +348,7 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 	}
 
 	var totals runner.ConfineStatsTotals
+	var totalCPU sql.NullInt64
 	if err := conn.QueryRowContext(ctx, `SELECT
 		COUNT(*),
 		COALESCE(SUM(CASE WHEN started_at_ms > 0 THEN 1 ELSE 0 END), 0),
@@ -257,15 +359,19 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND timed_out = 1 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN started_at_ms > 0 AND `+escapedIntegritySQL+` THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(wait_ms), 0),
-		COALESCE(SUM(CASE WHEN started_at_ms > 0 THEN wall_ms ELSE 0 END), 0)
+		COALESCE(SUM(CASE WHEN started_at_ms > 0 THEN wall_ms ELSE 0 END), 0),
+		`+runCPUSQL+`,
+		`+runCPUUnevaluatedSQL+`
 	FROM confine_runs`+whereSQL, queryArgs...).Scan(
 		&totals.TotalRuns, &totals.LaunchedRuns, &totals.NeverRanRuns,
 		&totals.CleanRuns, &totals.FailedRuns, &totals.OOMRuns,
 		&totals.TimedOutRuns, &totals.EscapedRuns,
 		&totals.TotalWaitMS, &totals.TotalWallMS,
+		&totalCPU, &totals.CPUUnevaluatedRuns,
 	); err != nil {
 		return runner.ConfineStatsResult{}, translateDBError(err)
 	}
+	totals.TotalCPUMS = usecToMS(totalCPU)
 
 	result := runner.ConfineStatsResult{
 		Verdict: "ok",
@@ -279,10 +385,20 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 		return result, nil
 	}
 
+	narrowed := filter.Repo != "" && !filter.All || filter.Session != "" || filter.Ticket != "" || filter.Command != ""
+	workers, err := queryConfineStatsWorkers(ctx, conn, filter.SinceMS, narrowed)
+	if err != nil {
+		return runner.ConfineStatsResult{}, err
+	}
+	result.Workers = workers
+
 	switch by {
 	case "command", "session", "outcome":
 		groups, totalGroups, err := queryConfineRunGroupsSQL(ctx, conn, whereSQL, queryArgs, by, limit)
 		if err != nil {
+			return runner.ConfineStatsResult{}, err
+		}
+		if err := addGroupWorkersSQL(ctx, conn, whereSQL, queryArgs, by, groups); err != nil {
 			return runner.ConfineStatsResult{}, err
 		}
 		result.TotalRows = totalGroups
@@ -337,6 +453,8 @@ func queryConfineRunGroupsSQL(ctx context.Context, conn *sql.DB, whereSQL string
 		MAX(CASE WHEN booked_bytes > 0 THEN booked_bytes END) AS max_booked_bytes,
 		MAX(CASE WHEN anon_peak_bytes > 0 THEN anon_peak_bytes END) AS max_anon_peak_bytes,
 		MAX(CASE WHEN cgroup_peak_bytes > 0 THEN cgroup_peak_bytes END) AS max_cgroup_peak_bytes,
+		`+runCPUSQL+` AS cpu_usec,
+		`+runCPUUnevaluatedSQL+` AS cpu_unevaluated,
 		COUNT(*) OVER() AS total_groups
 	FROM confine_runs`+whereSQL+`
 	GROUP BY grp_key
@@ -353,15 +471,16 @@ func queryConfineRunGroupsSQL(ctx context.Context, conn *sql.DB, whereSQL string
 	totalGroups := 0
 	for rows.Next() {
 		var g runner.ConfineStatsGroupRow
-		var meanWait, maxWall, maxBooked, maxAnon, maxCgroup sql.NullInt64
+		var meanWait, maxWall, maxBooked, maxAnon, maxCgroup, cpu sql.NullInt64
 		if err := rows.Scan(
 			&g.Key, &g.Runs, &g.Launched, &g.NeverRan,
 			&g.Failed, &g.OOM, &g.TimedOut, &g.Escaped,
 			&g.TotalWallMS, &meanWait, &maxWall,
-			&maxBooked, &maxAnon, &maxCgroup, &totalGroups,
+			&maxBooked, &maxAnon, &maxCgroup, &cpu, &g.CPUUnevaluatedRuns, &totalGroups,
 		); err != nil {
 			return nil, 0, translateDBError(err)
 		}
+		g.TotalCPUMS = usecToMS(cpu)
 		if meanWait.Valid {
 			v := meanWait.Int64
 			g.MeanWaitMS = &v

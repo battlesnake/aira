@@ -176,6 +176,10 @@ type ConfineStatsTotals struct {
 	EscapedRuns  int   `json:"escaped_runs"`
 	TotalWallMS  int64 `json:"total_wall_ms"`
 	TotalWaitMS  int64 `json:"total_wait_ms"`
+	// AIRA-449. CPU time (user + system) of the launched runs that recorded it; nil when
+	// none did. CPUUnevaluatedRuns counts the launched runs that did not.
+	TotalCPUMS         *int64 `json:"total_cpu_ms,omitempty"`
+	CPUUnevaluatedRuns int    `json:"cpu_unevaluated_runs"`
 }
 
 // ConfineStatsGroupRow is one aggregated row for --by command|session|outcome.
@@ -196,6 +200,33 @@ type ConfineStatsGroupRow struct {
 	MaxAnonPeakBytes   *int64 `json:"max_anon_peak_bytes,omitempty"`
 	MaxCgroupPeakBytes *int64 `json:"max_cgroup_peak_bytes,omitempty"`
 	MaxBookedBytes     *int64 `json:"max_booked_bytes,omitempty"`
+	// AIRA-449. TotalCPUMS and CPUUnevaluatedRuns as in ConfineStatsTotals, for the
+	// group's own runs. Workers is the suite-worker leases recorded for the group's runs,
+	// WorkerCPUMS their CPU time (nil when none was read), WorkerCPUUnevaluated those
+	// whose CPU was not.
+	TotalCPUMS           *int64 `json:"total_cpu_ms,omitempty"`
+	CPUUnevaluatedRuns   int    `json:"cpu_unevaluated_runs,omitempty"`
+	Workers              int    `json:"workers,omitempty"`
+	WorkerCPUMS          *int64 `json:"worker_cpu_ms,omitempty"`
+	WorkerCPUUnevaluated int    `json:"worker_cpu_unevaluated,omitempty"`
+}
+
+// ConfineStatsWorkers is suite-worker admission over the query's window (AIRA-449).
+// Admissions and their waits are the daemon's admission records; Recorded, CPUMS and
+// WallMS are the ended worker leases. Verdict is "unevaluated", with Reason, when the
+// query narrows by repo, session, ticket or command: those records name no such thing.
+type ConfineStatsWorkers struct {
+	Verdict         string `json:"verdict"`
+	Reason          string `json:"reason,omitempty"`
+	Admissions      int    `json:"admissions"`
+	TotalWaitMS     int64  `json:"total_wait_ms"`
+	P50WaitMS       *int64 `json:"p50_wait_ms,omitempty"`
+	P95WaitMS       *int64 `json:"p95_wait_ms,omitempty"`
+	Recorded        int    `json:"recorded"`
+	CPUMS           *int64 `json:"cpu_ms,omitempty"`
+	CPUUnevaluated  int    `json:"cpu_unevaluated"`
+	WallMS          *int64 `json:"wall_ms,omitempty"`
+	WallUnevaluated int    `json:"wall_unevaluated"`
 }
 
 // ConfineStatsRunRow is one individual run row for --by slowest|wasted|oom|failed.
@@ -235,6 +266,7 @@ type ConfineStatsResult struct {
 	Scope     string                 `json:"scope"`
 	By        string                 `json:"by"`
 	Totals    ConfineStatsTotals     `json:"totals"`
+	Workers   *ConfineStatsWorkers   `json:"workers,omitempty"`
 	Groups    []ConfineStatsGroupRow `json:"groups,omitempty"`
 	Runs      []ConfineStatsRunRow   `json:"runs,omitempty"`
 	TotalRows int                    `json:"total_rows"`
