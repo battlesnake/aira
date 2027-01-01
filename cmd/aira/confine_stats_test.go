@@ -21,7 +21,7 @@ func TestBothConfineStatsSpellingsReachManagementDispatch(t *testing.T) {
 		By:      "command",
 		Totals:  runner.ConfineStatsTotals{TotalRuns: 2, LaunchedRuns: 2, CleanRuns: 2},
 		Groups: []runner.ConfineStatsGroupRow{
-			{Key: "label:unit", Runs: 2, Launched: 2},
+			{Key: "go test", Runs: 2, Launched: 2},
 		},
 		TotalRows: 1,
 		Returned:  1,
@@ -58,7 +58,7 @@ func TestBothConfineStatsSpellingsReachManagementDispatch(t *testing.T) {
 
 	var textOut, textErr bytes.Buffer
 	exit := renderConfineStatsResponse(core.Response{OK: true, Code: "OK", Data: sample}, &textOut, &textErr)
-	if exit != 0 || !strings.Contains(textOut.String(), "label:unit") {
+	if exit != 0 || !strings.Contains(textOut.String(), "go test") {
 		t.Fatalf("renderConfineStatsResponse exit=%d out=%q err=%q", exit, textOut.String(), textErr.String())
 	}
 }

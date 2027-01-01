@@ -98,8 +98,8 @@ func ResourceSignature(_, _, argv []string) (string, error) {
 // and leading directory/worktree paths stripped via NormaliseCommandKey). When
 // delegateRAM is true, the key is namespaced with AitestParentSignaturePrefix
 // so a --delegate-ram parent scope never inherits whole-job peak history.
-func NormalizedResourceCommandKey(argv []string, explicitLabel string, delegateRAM bool) string {
-	key, source := NormaliseCommandKey(argv, explicitLabel)
+func NormalizedResourceCommandKey(argv []string, delegateRAM bool) string {
+	key, source := NormaliseCommandKey(argv)
 	key = strings.TrimSpace(key)
 	if key == "" || key == "unknown" {
 		return ""
@@ -111,6 +111,27 @@ func NormalizedResourceCommandKey(argv []string, explicitLabel string, delegateR
 		return AitestParentSignaturePrefix + key
 	}
 	return key
+}
+
+// ConfineHistoryKeys returns the two keys a confined job is admitted under and its
+// run is recorded under: its exact signature and its command-key family. Both the
+// real and the ci-shim launch paths take them from here. It takes the command line
+// and --delegate-ram only, so by type no other request field (a --label, a preset
+// key) can choose the history an admission decision reads (AIRA-447).
+func ConfineHistoryKeys(argv []string, delegateRAM bool) (signature, commandKey string) {
+	if computed, err := ResourceSignature(nil, nil, argv); err == nil {
+		signature = computed
+	}
+	// §16.1/P2-2: a --delegate-ram parent scope is admitted and recorded against a
+	// namespaced signature so its small supervisor+framework footprint never
+	// collides with the whole-job history of the same argv run without
+	// --delegate-ram. Guarded on a non-empty signature: an unresolved argv has no
+	// per-command history to namespace, and bare-prefixing "" would instead pool
+	// every such run under one key.
+	if delegateRAM && signature != "" {
+		signature = AitestParentSignaturePrefix + signature
+	}
+	return signature, NormalizedResourceCommandKey(argv, delegateRAM)
 }
 
 // EstimateMemoryReserveWithFallback runs EstimateMemoryReserve on exact

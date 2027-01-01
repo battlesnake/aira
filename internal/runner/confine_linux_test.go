@@ -2141,16 +2141,16 @@ func TestConfineDelegateRAMDeliversAitestCoordinates(t *testing.T) {
 // whole-subtree peak of a plain run and refuse it, or over-book the slice.
 func TestConfineDelegateRAMNamespacesTheParentSignature(t *testing.T) {
 	argv := []string{"/bin/true"}
-	capture := func(t *testing.T, delegate bool) string {
+	capture := func(t *testing.T, delegate bool) (string, string) {
 		t.Helper()
 		scope := &confineFakeScope{}
 		deps := confineUnitDeps(scope)
 		// DelegateRAM writes the scope memory cap; the fake scope has no real fd.
 		deps.writeScopeMemoryCap = func(Scope, int64, int64, bool) error { return nil }
-		var seen string
+		var seen, seenKey string
 		inner := deps.admit
 		deps.admit = func(ctx context.Context, path string, request ConfineRequest, reserve int64) (admissionResult, error) {
-			seen = request.ResourceSignature
+			seen, seenKey = request.ResourceSignature, request.CommandKey
 			return inner(ctx, path, request, reserve)
 		}
 		result, err := confineWithDeps(context.Background(), ConfineRequest{
@@ -2160,13 +2160,18 @@ func TestConfineDelegateRAMNamespacesTheParentSignature(t *testing.T) {
 		if err != nil || result.Exit != 0 {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
-		return seen
+		return seen, seenKey
 	}
-	plain := capture(t, false)
+	plain, plainKey := capture(t, false)
 	if plain == "" {
 		t.Fatal("non-delegate signature is empty; the capture proves nothing")
 	}
-	delegate := capture(t, true)
+	delegate, delegateKey := capture(t, true)
+	// The command-key family is namespaced the same way (AIRA-447 review M07): a parent
+	// scope must not read the whole-job family history either.
+	if plainKey != "true" || delegateKey != "aitest-parent\x00true" {
+		t.Fatalf("admit command keys plain=%q delegate=%q, want \"true\" and the aitest-parent-namespaced \"true\"", plainKey, delegateKey)
+	}
 	if delegate == plain {
 		t.Fatalf("delegate parent signature %q must not equal the whole-job signature %q", delegate, plain)
 	}

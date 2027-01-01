@@ -329,7 +329,7 @@ const ConfineSmallLaneSummary = "Jobs booking at most 1G go ahead of larger queu
 
 // ConfineSmallLaneGuidance is the long form of ConfineSmallLaneSummary.
 const ConfineSmallLaneGuidance = "Small-job lane (on by default and after `aira install`, never in CI mode): " + ConfineSmallLaneSummary +
-	" Leases age out of the lane after 60s; the small total can pass 4G, also after a restart. It adds no memory: a job still needs room under the RAM ceiling. A lane job whose own run history shows it is short may start beyond the CPU slot ceiling, on one of a few extra slots. Only recorded runs of this exact command line in this repository count, not its command family's, and a run that fails is normally not recorded; every other job needs an ordinary slot, and no flag asks for it." +
+	" Leases age out of the lane after 60s; the small total can pass 4G, also after a restart. It adds no memory: a job still needs room under the RAM ceiling. A lane job whose own run history shows it is short may start beyond the CPU slot ceiling, on one of a few extra slots. Only recorded runs of this exact command line in this repository count, not its command family's, and a run that fails is normally not recorded; every other job needs an ordinary slot, and no flag asks for it. `--label` is a tag for reports and `--wait` only: it never keys run history, so it changes no reserve, CPU slot, lane or overbook decision." +
 	" It closes behind a `--front` job, lets a fitting suite worker go first, and includes short `--delegate-ram` suites."
 
 func renderSkillMarkdown(actions []SkillAction, contract ResponseContractSpec) string {

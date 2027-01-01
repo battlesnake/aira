@@ -32,7 +32,7 @@ Every confined scope runs with:
 - **`memory.oom.group=1`** — a runaway group-kills its own scope rather than taking down neighbours.
 - **`memory.swap.max=0`** — a memory cap is a real bound, not a threshold the job quietly pages past.
 - **Deprioritised scheduling** — nice/ionice/`oom_score_adj`, plus `cpu.weight` aging (`100 -> 10` over 30 minutes) so long jobs yield CPU to newer ones.
-- **Admission gating** — RAM (learned from the command's own peak-RSS history or a 1 GiB default prior on first run), CPU slots (`R × NumCPU`, configured once at install via `aira install --cpu-slots-per-core=R`, default `R=2`), and optional `--vram`.
+- **Admission gating** — RAM (learned from the command's own peak-RSS history; with fewer than 3 runs, from other command lines of the same program in this repository, and the same subcommand for tools such as `make`, `go` and `git`: `make test` runs count for `make -j8 test`; else a 1 GiB default prior), CPU slots (`R × NumCPU`, configured once at install via `aira install --cpu-slots-per-core=R`, default `R=2`), and optional `--vram`.
 
 ### Naming sessions vs. tasks
 
@@ -45,6 +45,7 @@ Every confined scope runs with:
 |---|---|
 | `--name N` | Per-job label (shown in `aira top` and `--list`; usable as a selector) |
 | `--owner ID` | Explicit session owner override |
+| `--label L` | Tag stored with the run: it appears in the JSON run rows of `--stats --by slowest\|wasted\|oom\|failed` (not in the terminal table) and selects a recently finished run for `--wait`. It never keys run history, so it changes no reserve, CPU slot, lane or overbook decision |
 | `--memory-reserve S` | Pin RAM reservation (e.g. `512M`, `4G`). Omit by default so AIRA estimates from history |
 | `--memory-max S` / `--memory-high S` | Explicit scope hard/soft cap (`--memory-max` also up-charges the admission reserve to `S`) |
 | `--cpus N` | Declare CPU slots needed (admission accounting only; does not pin CPUs) |

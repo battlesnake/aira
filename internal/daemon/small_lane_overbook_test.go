@@ -404,40 +404,29 @@ func TestLaneOverbookEligibilityIsMeasured(t *testing.T) {
 }
 
 // verifies: AIRA-438 I4 — through the real history store, a command line is judged by its
-// own runs only. The family its command key names never counts, whether --label chose the
-// key (a label of its own, or another command's key) or the command line did. The same
-// command line with its own short runs is overbooked. Mutation: judge by the family.
+// own runs only. The family its command key names (another command line of the same
+// program and subcommand) never counts; a label never names a family at all
+// (TestALabelDecidesNothingAtAdmission). The same command line with its own short runs is
+// overbooked. Mutation: judge by the family.
 func TestLaneOverbookReadsItsOwnRunsOnly(t *testing.T) {
-	seeded, fresh := []string{"git", "status"}, []string{"./never-seen", "--all"}
-	for _, test := range []struct {
-		name, seedLabel, label string
-		argv                   []string
-	}{
-		{"a label seeded by another command", "quick", "quick", fresh},
-		{"a label that names another command's key", "", "git status", fresh},
-		{"no label, another command line of the same family", "", "", []string{"git", "status", "--ignored"}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			now := time.Unix(438360, 0)
-			history, _ := estimateServer(t, &now)
-			signatureOf := func(argv []string) string { return overbookSignature(t, argv) }
-			key := runner.NormalizedResourceCommandKey(test.argv, test.label, false)
-			seedRuns(t, history, signatureOf(seeded), runner.NormalizedResourceCommandKey(seeded, test.seedLabel, false), 1000, 1000, 1000)
-			admit := func() *admitWaiter {
-				job, request := admitFromHistory(t, history, &now, signatureOf(test.argv), key)
-				if request.familyStats.WallSampleCount != 3 {
-					t.Fatalf("the family's 3 runs were not read: %+v", request.familyStats)
-				}
-				return job
-			}
-			if job := admit(); job.cpuOverbooked || job.state != admitQueued {
-				t.Fatalf("a command line with no runs of its own: overbooked=%v state=%v, want it queued", job.cpuOverbooked, job.state)
-			}
-			seedRuns(t, history, signatureOf(test.argv), "own", 1000)
-			if job := admit(); !job.cpuOverbooked || job.state != admitGranted {
-				t.Fatalf("a command line with a short run of its own: overbooked=%v state=%v, want it granted on an extra slot", job.cpuOverbooked, job.state)
-			}
-		})
+	now := time.Unix(438360, 0)
+	history, _ := estimateServer(t, &now)
+	seeded, argv := []string{"git", "status"}, []string{"git", "status", "--ignored"}
+	key := runner.NormalizedResourceCommandKey(argv, false)
+	seedRuns(t, history, overbookSignature(t, seeded), runner.NormalizedResourceCommandKey(seeded, false), 1000, 1000, 1000)
+	admit := func() *admitWaiter {
+		job, request := admitFromHistory(t, history, &now, overbookSignature(t, argv), key)
+		if request.familyStats.WallSampleCount != 3 {
+			t.Fatalf("the family's 3 runs were not read: %+v", request.familyStats)
+		}
+		return job
+	}
+	if job := admit(); job.cpuOverbooked || job.state != admitQueued {
+		t.Fatalf("a command line with no runs of its own: overbooked=%v state=%v, want it queued", job.cpuOverbooked, job.state)
+	}
+	seedRuns(t, history, overbookSignature(t, argv), "own", 1000)
+	if job := admit(); !job.cpuOverbooked || job.state != admitGranted {
+		t.Fatalf("a command line with a short run of its own: overbooked=%v state=%v, want it granted on an extra slot", job.cpuOverbooked, job.state)
 	}
 }
 
@@ -476,15 +465,24 @@ func admitFromHistory(t *testing.T, history *Server, now *time.Time, signature, 
 // line that differs only there, so it never qualifies, not even for the same value: which
 // one ran is not recorded. Nor does a run in another repository, or one that ended in OOM.
 // Each redacted row checks that the two command lines do share the history, so it cannot
-// pass for want of one. Mutation: drop the redaction condition, or either mark.
+// pass for want of one; three runs of one redacted signature are no better than one, and
+// the mark is read from the request's whole signature, not the waiter's bounded copy.
+// Mutation: drop the redaction condition, or either mark, or read waiter.signature.
 func TestLaneOverbookIgnoresAHistoryOthersShare(t *testing.T) {
 	const here = "aaaaaaaaaaaaaaaa" // estimateRequest's
 	check := []string{"./check", "--all"}
+	// The waiter keeps a bounded copy of the signature (512 runes); this redaction lies
+	// beyond it, so only the request's own signature shows it.
+	longRedacted := []string{"./check", strings.Repeat("x", 600), "--token", "a"}
+	if full := overbookSignature(t, longRedacted); !runner.SignatureHidesAValue(full) || runner.SignatureHidesAValue(boundedAdmitSignature(full)) {
+		t.Fatal("the long row's redaction is not past the bounded signature")
+	}
 	for _, test := range []struct {
 		name        string
 		ran, argv   []string
 		repo        string
 		oom         bool
+		runs        int
 		wallSamples int64
 		want        bool
 	}{
@@ -495,6 +493,8 @@ func TestLaneOverbookIgnoresAHistoryOthersShare(t *testing.T) {
 		{name: "inside a shell string", ran: []string{"sh", "-c", "run --key a"}, argv: []string{"sh", "-c", "run --key b"}, repo: here, wallSamples: 1},
 		{name: "login in a URL", ran: []string{"get", "https://a@host/x"}, argv: []string{"get", "https://b@host/x"}, repo: here, wallSamples: 1},
 		{name: "the same redacted value again", ran: []string{"git", "log", "--author", "a"}, argv: []string{"git", "log", "--author", "a"}, repo: here, wallSamples: 1},
+		{name: "three runs of the same redacted value", ran: []string{"git", "log", "--author", "a"}, argv: []string{"git", "log", "--author", "a"}, repo: here, runs: 3, wallSamples: 3},
+		{name: "a redacted value past rune 512", ran: longRedacted, argv: longRedacted, repo: here, wallSamples: 1},
 		{name: "another repository", ran: check, argv: check, repo: "bbbbbbbbbbbbbbbb"},
 		{name: "ended in OOM", ran: check, argv: check, repo: here, oom: true},
 	} {
@@ -502,11 +502,13 @@ func TestLaneOverbookIgnoresAHistoryOthersShare(t *testing.T) {
 			now := time.Unix(438370, 0)
 			history, _ := estimateServer(t, &now)
 			peak, wall := int64(100*mib), int64(1000)
-			if err := history.db.RecordConfinePeak(context.Background(), store.ResourcePeakObservation{
-				Kind: store.ResourcePeakKindConfine, Signature: overbookSignature(t, test.ran), CommandKey: "other", Peak: &peak, WallMS: &wall,
-				Repo: test.repo, OOM: test.oom, At: time.Unix(1000, 0),
-			}); err != nil {
-				t.Fatal(err)
+			for run := 0; run < max(test.runs, 1); run++ {
+				if err := history.db.RecordConfinePeak(context.Background(), store.ResourcePeakObservation{
+					Kind: store.ResourcePeakKindConfine, Signature: overbookSignature(t, test.ran), CommandKey: "other", Peak: &peak, WallMS: &wall,
+					Repo: test.repo, OOM: test.oom, At: time.Unix(int64(1000+run), 0),
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			job, request := admitFromHistory(t, history, &now, overbookSignature(t, test.argv), "key")
 			if int64(request.stats.WallSampleCount) != test.wallSamples {
