@@ -17,7 +17,6 @@ type ConfineWorkerRun struct {
 	ParentScopeID string
 	EndedAt       time.Time
 	WallMS        *int64
-	BookedCPU     int64
 	CPUUsec       *int64
 }
 
@@ -32,9 +31,9 @@ func (db *DB) RecordConfineWorkerRun(ctx context.Context, row ConfineWorkerRun) 
 		return translateDBError(err)
 	}
 	_, err = conn.ExecContext(ctx, `INSERT OR REPLACE INTO confine_worker_runs (
-		scope_id, parent_scope_id, ended_at_ms, wall_ms, booked_cpu, cpu_usec
-	) VALUES (?,?,?,?,?,?)`,
+		scope_id, parent_scope_id, ended_at_ms, wall_ms, cpu_usec
+	) VALUES (?,?,?,?,?)`,
 		row.ScopeID, row.ParentScopeID, row.EndedAt.UnixMilli(),
-		nullableNonNegInt64(row.WallMS), row.BookedCPU, nullableNonNegInt64(row.CPUUsec))
+		nullableNonNegInt64(row.WallMS), nullableNonNegInt64(row.CPUUsec))
 	return translateDBError(err)
 }

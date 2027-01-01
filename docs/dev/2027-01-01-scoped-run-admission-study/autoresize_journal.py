@@ -55,8 +55,10 @@ def main():
         q(rates, 10), q(rates, 50), q(rates, 90)))
     workers = [s for s in down if "aitest-w" in s]
     print("of them aitest workers=%d, rebounded=%d" % (len(workers), sum(1 for s in workers if s in rebound)))
-    rebound_only = [s for s in rebound if s not in down]
-    print("scopes that rebounded without a downgrade in the window (admitted at 0 slots, AIRA-449): %d" % len(rebound_only))
+    # Admitted at 0 slots: the first rebound comes before any downgrade (a later
+    # downgrade, the job idle again, does not make it a downgraded scope).
+    admitted_zero = [s for s in rebound if s not in down or min(rebound[s]) < down[s]]
+    print("scopes whose first cpu line is a rebound (admitted at 0 slots, AIRA-449): %d" % len(admitted_zero))
 
     first = min(down.values())
     db = sqlite3.connect("file:%s?mode=ro" % os.path.expanduser("~/.local/state/aira/confine.db"), uri=True)

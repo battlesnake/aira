@@ -212,21 +212,19 @@ type ConfineStatsGroupRow struct {
 }
 
 // ConfineStatsWorkers is suite-worker admission over the query's window (AIRA-449).
-// Admissions and their waits are the daemon's admission records; Recorded, CPUMS and
-// WallMS are the ended worker leases. Verdict is "unevaluated", with Reason, when the
+// Admissions and their waits are the daemon's admission records; Recorded and CPUMS
+// are the ended worker leases. Verdict is "unevaluated", with Reason, when the
 // query narrows by repo, session, ticket or command: those records name no such thing.
 type ConfineStatsWorkers struct {
-	Verdict         string `json:"verdict"`
-	Reason          string `json:"reason,omitempty"`
-	Admissions      int    `json:"admissions"`
-	TotalWaitMS     int64  `json:"total_wait_ms"`
-	P50WaitMS       *int64 `json:"p50_wait_ms,omitempty"`
-	P95WaitMS       *int64 `json:"p95_wait_ms,omitempty"`
-	Recorded        int    `json:"recorded"`
-	CPUMS           *int64 `json:"cpu_ms,omitempty"`
-	CPUUnevaluated  int    `json:"cpu_unevaluated"`
-	WallMS          *int64 `json:"wall_ms,omitempty"`
-	WallUnevaluated int    `json:"wall_unevaluated"`
+	Verdict        string `json:"verdict"`
+	Reason         string `json:"reason,omitempty"`
+	Admissions     int    `json:"admissions"`
+	TotalWaitMS    int64  `json:"total_wait_ms"`
+	P50WaitMS      *int64 `json:"p50_wait_ms,omitempty"`
+	P95WaitMS      *int64 `json:"p95_wait_ms,omitempty"`
+	Recorded       int    `json:"recorded"`
+	CPUMS          *int64 `json:"cpu_ms,omitempty"`
+	CPUUnevaluated int    `json:"cpu_unevaluated"`
 }
 
 // ConfineStatsRunRow is one individual run row for --by slowest|wasted|oom|failed.

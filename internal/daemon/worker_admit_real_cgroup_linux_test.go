@@ -177,7 +177,7 @@ func TestWorkerAdmitCreatesARealWorkerScopeAndEOFFreesTheLedger(t *testing.T) {
 // the relay's EOF releases the lease and removes the scope, and the recorded usage is
 // the scope's own (at least most of what the burner's rusage says, read before the
 // rmdir, since the scope is gone afterwards), with the parent scope id it was admitted
-// under and its grant-time slot. No client field carries any of it.
+// under. No client field carries any of it.
 func TestWorkerLeaseEndRecordsTheRealScopeCPU(t *testing.T) {
 	outer, parent := realOuterScope(t)
 	server := realWorkerAdmitServer(t, parent, 1<<40)
@@ -218,12 +218,11 @@ i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done`, "sh", resp.ScopePath)
 	defer conn.Close()
 	var scopeID, parentID string
 	var wall, cpu sql.NullInt64
-	var booked int64
-	if err := conn.QueryRow(`SELECT scope_id, parent_scope_id, wall_ms, booked_cpu, cpu_usec FROM confine_worker_runs`).Scan(&scopeID, &parentID, &wall, &booked, &cpu); err != nil {
+	if err := conn.QueryRow(`SELECT scope_id, parent_scope_id, wall_ms, cpu_usec FROM confine_worker_runs`).Scan(&scopeID, &parentID, &wall, &cpu); err != nil {
 		t.Fatalf("no worker run recorded: %v", err)
 	}
-	if want := strings.TrimPrefix(filepath.Base(resp.ScopePath), ".aira-"); scopeID != want || parentID != resp.ParentScopeID || booked != 1 {
-		t.Fatalf("recorded scope=%q parent=%q booked=%d, want %q, %q, 1", scopeID, parentID, booked, want, resp.ParentScopeID)
+	if want := strings.TrimPrefix(filepath.Base(resp.ScopePath), ".aira-"); scopeID != want || parentID != resp.ParentScopeID {
+		t.Fatalf("recorded scope=%q parent=%q, want %q, %q", scopeID, parentID, want, resp.ParentScopeID)
 	}
 	if !cpu.Valid || cpu.Int64 < burned/2 || !wall.Valid || wall.Int64 <= 0 {
 		t.Fatalf("recorded cpu=%v wall=%v, want the scope's usage (the burner used %d µs) and a positive wall", cpu, wall, burned)

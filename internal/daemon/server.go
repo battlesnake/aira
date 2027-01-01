@@ -1422,22 +1422,8 @@ func (s *Server) serveReDeclare(conn net.Conn, inbound io.Reader) {
 		// (AIRA-417). Never in shim mode (no cgroup), never on s.stopping (a restart
 		// must not kill live workers — re-checked below).
 		if !s.shimMode() && isWorkerScopeID(waiter.scopeID) {
-			// AIRA-449, as the fresh path. The wall is unevaluated: a lease held through
-			// a re-declare has no start this handler knows.
-			cpuUsec, cpuOK := readWorkerScopeCPU(path, waiter.scopeID)
-			endedAt := s.admitNowTime()
-			release()
-			// Anchor-gate (§16.2 P1-B), same as the fresh path: kill only when THIS
-			// connection's release actually discharged. A reconnect re-anchors the live
-			// lease to a newer conn, so a stale conn's EOF discharges nothing here too.
-			select {
-			case <-s.stopping:
-			default:
-				if discharged {
-					s.killWorkerScope(path, waiter.scopeID)
-					s.recordWorkerRun(workerRunOf(waiter.scopeID, waiter.parentScopeID, endedAt, nil, request.cpu, cpuUsec, cpuOK))
-				}
-			}
+			// A lease held through a re-declare has no start this handler knows.
+			s.endWorkerLease(path, waiter.scopeID, waiter.parentScopeID, time.Time{}, func() bool { release(); return discharged })
 		}
 	case <-s.stopping:
 	}

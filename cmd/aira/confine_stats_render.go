@@ -66,15 +66,15 @@ func renderConfineStatsResponse(response core.Response, stdout, stderr io.Writer
 		result.Totals.CleanRuns, result.Totals.FailedRuns, result.Totals.OOMRuns,
 		result.Totals.TimedOutRuns, result.Totals.EscapedRuns,
 	)
-	_, _ = fmt.Fprintf(stdout, "cpu: %s%s\n", statsCPU(result.Totals.TotalCPUMS), statsUnevaluated(result.Totals.CPUUnevaluatedRuns, "runs"))
+	_, _ = fmt.Fprintf(stdout, "cpu: %s\n", statsCPUSum(result.Totals.TotalCPUMS, result.Totals.CPUUnevaluatedRuns, "runs"))
 	if w := result.Workers; w != nil {
 		if w.Verdict == "unevaluated" {
 			_, _ = fmt.Fprintf(stdout, "workers: unevaluated: %s\n", w.Reason)
 		} else {
-			_, _ = fmt.Fprintf(stdout, "workers: admissions=%d wait p50=%s p95=%s total=%s; ended=%d cpu=%s%s\n",
+			_, _ = fmt.Fprintf(stdout, "workers: admissions=%d wait p50=%s p95=%s total=%s; ended=%d cpu=%s\n",
 				w.Admissions, statsDuration(w.P50WaitMS), statsDuration(w.P95WaitMS),
 				(time.Duration(w.TotalWaitMS) * time.Millisecond).String(),
-				w.Recorded, statsCPU(w.CPUMS), statsUnevaluated(w.CPUUnevaluated, "ended"))
+				w.Recorded, statsCPUSum(w.CPUMS, w.CPUUnevaluated, "ended"))
 		}
 	}
 	for _, g := range result.Groups {
@@ -96,10 +96,10 @@ func renderConfineStatsResponse(response core.Response, stdout, stderr io.Writer
 		}
 		workers := ""
 		if g.Workers > 0 {
-			workers = fmt.Sprintf(" workers=%d worker-cpu=%s", g.Workers, statsCPU(g.WorkerCPUMS))
+			workers = fmt.Sprintf(" workers=%d worker-cpu=%s", g.Workers, statsCPUSum(g.WorkerCPUMS, g.WorkerCPUUnevaluated, "workers"))
 		}
 		_, _ = fmt.Fprintf(stdout, "  %-36s runs=%-4d fail=%-3d oom=%-2d p50=%-9s p95=%-9s anon-max=%-9s booked-max=%-9s cpu=%s%s\n",
-			g.Key, g.Runs, g.Failed, g.OOM, p50, p95, anon, booked, statsCPU(g.TotalCPUMS), workers)
+			g.Key, g.Runs, g.Failed, g.OOM, p50, p95, anon, booked, statsCPUSum(g.TotalCPUMS, g.CPUUnevaluatedRuns, "runs"), workers)
 	}
 	for _, r := range result.Runs {
 		anon := "-"
@@ -168,12 +168,18 @@ func renderConfineTrendsResponse(response core.Response, stdout, stderr io.Write
 	return response.Exit
 }
 
-// statsCPU is a CPU time in seconds, "-" when no run recorded one (AIRA-449).
-func statsCPU(ms *int64) string {
-	if ms == nil {
-		return "-"
+// statsCPUSum is a CPU time in seconds ("-" when no row recorded one, never 0) and the
+// rows the sum leaves out, the same on the totals, worker and group lines (AIRA-449):
+// a partial sum never prints without its marker.
+func statsCPUSum(ms *int64, unevaluated int, of string) string {
+	sum := "-"
+	if ms != nil {
+		sum = fmt.Sprintf("%.1fs", float64(*ms)/1000)
 	}
-	return fmt.Sprintf("%.1fs", float64(*ms)/1000)
+	if unevaluated == 0 {
+		return sum
+	}
+	return fmt.Sprintf("%s (unevaluated for %d %s)", sum, unevaluated, of)
 }
 
 func statsDuration(ms *int64) string {
@@ -181,12 +187,4 @@ func statsDuration(ms *int64) string {
 		return "-"
 	}
 	return (time.Duration(*ms) * time.Millisecond).String()
-}
-
-// statsUnevaluated names the rows a CPU sum leaves out, or nothing when none.
-func statsUnevaluated(n int, of string) string {
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf(" (unevaluated for %d %s)", n, of)
 }

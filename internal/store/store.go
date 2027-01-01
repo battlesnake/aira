@@ -1745,7 +1745,6 @@ func confineSchemaDDL() []string {
             parent_scope_id TEXT NOT NULL,
             ended_at_ms INTEGER NOT NULL,
             wall_ms INTEGER,
-            booked_cpu INTEGER NOT NULL,
             cpu_usec INTEGER,
             CHECK(wall_ms IS NULL OR wall_ms >= 0), CHECK(cpu_usec IS NULL OR cpu_usec >= 0)
         )`,

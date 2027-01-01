@@ -44,7 +44,10 @@ above C takes one place from the pool until the ledger drains, and the ledger re
 the summed base of the 0-slot leases that rebound. Before this change R counted only leases the idle downgrade had
 moved to 0; now it also counts every lease admitted at 0.
 
-- Bound: R is at most the number of 0-slot leases live at once. In the 7 days to 2027-01-01 that was 65.
+- Bound: R is at most the summed base of the 0-slot leases live at once. A lease admitted at 0 has base 1 unless
+  `--cpus` asks more (at most C); a lease the idle downgrade moved to 0 keeps its earlier slots as its base, which can
+  exceed 1. In the 7 days to 2027-01-01 at most 65 jobs admitted at 0 were live at once (`zero_slot_jobs.py`); that
+  count leaves out leases downgraded to 0 during their life, so it is not a bound on R in slots.
 - Expected: at most 2 jobs admitted at 0 that averaged 0.25 cores or more ran at once in those 7 days. A 30 s reading
   can pass 0.25 where the life average does not, so this is a floor, not a bound.
 - `TestRebookTakesFromTheLanePool` states it: with the pool full (T = 36, P = 4), three rebounds give T = 39, and no

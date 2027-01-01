@@ -249,18 +249,14 @@ func queryConfineStatsWorkers(ctx context.Context, conn *sql.DB, sinceMS *int64,
 	if p95.Valid {
 		workers.P95WaitMS = &p95.Int64
 	}
-	var cpu, wall sql.NullInt64
+	var cpu sql.NullInt64
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*), SUM(cpu_usec),
-			COALESCE(SUM(CASE WHEN cpu_usec IS NULL THEN 1 ELSE 0 END), 0),
-			SUM(wall_ms), COALESCE(SUM(CASE WHEN wall_ms IS NULL THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN cpu_usec IS NULL THEN 1 ELSE 0 END), 0)
 		FROM confine_worker_runs WHERE ended_at_ms >= ?`, since).Scan(
-		&workers.Recorded, &cpu, &workers.CPUUnevaluated, &wall, &workers.WallUnevaluated); err != nil {
+		&workers.Recorded, &cpu, &workers.CPUUnevaluated); err != nil {
 		return nil, translateDBError(err)
 	}
 	workers.CPUMS = usecToMS(cpu)
-	if wall.Valid {
-		workers.WallMS = &wall.Int64
-	}
 	return workers, nil
 }
 
@@ -337,6 +333,9 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 		clauses = append(clauses, "(command_key = ? OR instr(command_key, ?) > 0 OR instr(argv_preview, ?) > 0)")
 		queryArgs = append(queryArgs, filter.Command, filter.Command, filter.Command)
 	}
+	// Every clause so far names a repo, session, ticket or command, which the worker
+	// records do not carry: the worker block is then unevaluated (AIRA-449).
+	narrowed := len(clauses) > 0
 	if filter.SinceMS != nil {
 		clauses = append(clauses, "ended_at_ms >= ?")
 		queryArgs = append(queryArgs, *filter.SinceMS)
@@ -385,7 +384,6 @@ func queryConfineRunsStatsConn(ctx context.Context, conn *sql.DB, filter runner.
 		return result, nil
 	}
 
-	narrowed := filter.Repo != "" && !filter.All || filter.Session != "" || filter.Ticket != "" || filter.Command != ""
 	workers, err := queryConfineStatsWorkers(ctx, conn, filter.SinceMS, narrowed)
 	if err != nil {
 		return runner.ConfineStatsResult{}, err

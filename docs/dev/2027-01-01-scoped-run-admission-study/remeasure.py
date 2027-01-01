@@ -43,6 +43,18 @@ def q(xs, p):
     return xs[min(len(xs) - 1, max(0, int(round(p / 100.0 * (len(xs) - 1)))))]
 
 
+def rebooked_scopes(zero, journal_lines, t0):
+    """The runs admitted at 0 slots that booked again: every one with a cpu-rebound line
+    after t0. A lease admitted at 0 can be downgraded only after it has rebounded, so a
+    later downgrade (the job went idle again) does not undo the re-book."""
+    up = set()
+    for line in journal_lines:
+        m = REBOUND.match(line)
+        if m and m.group(2) == "rebound" and float(m.group(1)) * 1000 >= t0:
+            up.add(m.group(3))
+    return [s for s in zero if s in up]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=float, default=7.0)
@@ -126,14 +138,10 @@ def main():
     # Leases admitted at 0 slots that re-booked (needs the journal).
     rebook = None
     if args.journal:
-        down, up = set(), set()
-        for line in open(os.path.expanduser(args.journal)):
-            m = REBOUND.match(line)
-            if m and float(m.group(1)) * 1000 >= t0:
-                (down if m.group(2) == "downgrade" else up).add(m.group(3))
         zero = [s for (s,) in db.execute("SELECT scope_id FROM confine_runs WHERE started_at_ms >= ? AND cpu_reserved = 0 "
                                          "AND parent_scope_id = ''", (t0,))]
-        rebooked = [s for s in zero if s in up and s not in down]
+        with open(os.path.expanduser(args.journal)) as journal:
+            rebooked = rebooked_scopes(zero, journal, t0)
         rebook = len(rebooked) / max(1, len(zero))
         print("runs admitted at 0 slots=%d, re-booked=%d (%.1f%%)" % (len(zero), len(rebooked), 100 * rebook))
     else:

@@ -39,7 +39,7 @@ func TestConfineStatsCPUAndWorkers(t *testing.T) {
 
 	worker := func(scope, parent string, ended time.Time, wall, cpu *int64) {
 		t.Helper()
-		if err := db.RecordConfineWorkerRun(ctx, ConfineWorkerRun{ScopeID: scope, ParentScopeID: parent, EndedAt: ended, WallMS: wall, BookedCPU: 1, CPUUsec: cpu}); err != nil {
+		if err := db.RecordConfineWorkerRun(ctx, ConfineWorkerRun{ScopeID: scope, ParentScopeID: parent, EndedAt: ended, WallMS: wall, CPUUsec: cpu}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -92,8 +92,8 @@ func TestConfineStatsCPUAndWorkers(t *testing.T) {
 	if w == nil || w.Verdict != "ok" || w.Admissions != 3 || w.TotalWaitMS != 13_000 || ms(w.P50WaitMS) != int64(2000) || ms(w.P95WaitMS) != int64(10_000) {
 		t.Fatalf("workers = %+v, want ok, 3 admissions, 13000 ms, p50 2000, p95 10000", w)
 	}
-	if w.Recorded != 3 || ms(w.CPUMS) != int64(4500) || w.CPUUnevaluated != 1 || ms(w.WallMS) != int64(25_000) || w.WallUnevaluated != 1 {
-		t.Fatalf("worker leases = %+v, want 3 ended, 4500 ms cpu (1 unevaluated), 25000 ms wall (1 unevaluated)", w)
+	if w.Recorded != 3 || ms(w.CPUMS) != int64(4500) || w.CPUUnevaluated != 1 {
+		t.Fatalf("worker leases = %+v, want 3 ended, 4500 ms cpu (1 unevaluated)", w)
 	}
 
 	narrowed, err := db.QueryConfineRunsStats(ctx, runner.ConfineStatsFilter{Repo: "aaaaaaaaaaaaaaaa", SinceMS: &since})
@@ -114,5 +114,62 @@ func TestConfineStatsCPUAndWorkers(t *testing.T) {
 	var kept int
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM confine_worker_runs`).Scan(&kept); err != nil || kept != 3 {
 		t.Fatalf("after the prune %d worker rows (err=%v), want the 3 inside 30 days", kept, err)
+	}
+}
+
+// verifies: AIRA-449 — a CPU sum over worker leases none of which has a reading is none
+// (nil), never 0, in a group and in the worker block, and the rows left out are counted;
+// a query narrowed by --session, --command or --ticket (not only by repo) gets an
+// unevaluated worker block.
+func TestConfineStatsUnreadWorkerCPUAndNarrowing(t *testing.T) {
+	db := openConfineHistoryTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	nowMS := now.UnixMilli()
+	user, sys := int64(1_000_000), int64(0)
+	if err := db.RecordConfineRun(ctx, runner.ConfineRunReport{
+		ScopeID: "CONFINE-c-1-x", Owner: "sess-c", Repo: "cccccccccccccccc", TicketID: "AIRA-1", CommandKey: "fam-c",
+		EnqueuedAtMS: nowMS - 60_000, StartedAtMS: nowMS - 50_000, EndedAtMS: nowMS - 1000, WallMS: 49_000,
+		AdmitOutcome: "immediate", Containment: "enforced", CPUUserUS: &user, CPUSysUS: &sys,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wall := int64(1000)
+	for _, scope := range []string{"CONFINE-aitest-w1-1-c", "CONFINE-aitest-w2-1-c"} {
+		if err := db.RecordConfineWorkerRun(ctx, ConfineWorkerRun{ScopeID: scope, ParentScopeID: "CONFINE-c-1-x", EndedAt: now, WallMS: &wall}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result, err := db.QueryConfineRunsStats(ctx, runner.ConfineStatsFilter{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Groups) != 1 {
+		t.Fatalf("groups = %+v, want fam-c only", result.Groups)
+	}
+	if g := result.Groups[0]; g.Key != "fam-c" || g.Workers != 2 || g.WorkerCPUMS != nil || g.WorkerCPUUnevaluated != 2 {
+		t.Fatalf("fam-c workers=%d worker-cpu=%v unevaluated=%d, want 2, none, 2", g.Workers, g.WorkerCPUMS, g.WorkerCPUUnevaluated)
+	}
+	if w := result.Workers; w == nil || w.Verdict != "ok" || w.Recorded != 2 || w.CPUMS != nil || w.CPUUnevaluated != 2 {
+		t.Fatalf("workers = %+v, want ok, 2 ended, no cpu, 2 unevaluated", w)
+	}
+
+	for name, filter := range map[string]runner.ConfineStatsFilter{
+		"repo":    {Repo: "cccccccccccccccc"},
+		"session": {All: true, Session: "sess-c"},
+		"command": {All: true, Command: "fam-c"},
+		"ticket":  {All: true, Ticket: "AIRA-1"},
+	} {
+		narrowed, err := db.QueryConfineRunsStats(ctx, filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if narrowed.Verdict != "ok" || narrowed.Totals.TotalRuns != 1 {
+			t.Fatalf("%s: verdict=%q runs=%d, want the one run matched", name, narrowed.Verdict, narrowed.Totals.TotalRuns)
+		}
+		if w := narrowed.Workers; w == nil || w.Verdict != "unevaluated" || w.Reason == "" || w.Recorded != 0 {
+			t.Fatalf("%s-filtered workers = %+v, want unevaluated with a reason", name, w)
+		}
 	}
 }

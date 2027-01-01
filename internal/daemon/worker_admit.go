@@ -582,26 +582,7 @@ func (s *Server) workerAdmitConnection(conn net.Conn, args map[string]any) {
 		// the daemon must, on THIS peer-EOF. Discharge the lease here so `discharged`
 		// reflects whether THIS connection was still the anchor.
 		if !shim && scopeID != "" {
-			// AIRA-449: the scope's CPU before the release and the teardown, while the
-			// directory is there. The supervisor may remove it first: then unevaluated.
-			cpuUsec, cpuOK := readWorkerScopeCPU(path, scopeID)
-			endedAt := s.admitNowTime()
-			release()
-			// NEVER kill on a daemon restart: close(stopping) EOFs every relay, but live
-			// workers must survive and re-declare (§16b). Re-check under the select so a
-			// simultaneous stopping+EOF cannot slip a kill through. Anchor-gate on
-			// `discharged` (§16.2 P1-B): a late-ack redial closes THIS conn while conn2
-			// re-anchors the LIVE worker, so a release that discharged nothing must not
-			// kill a mid-test worker (a release is idempotent; a kill is not).
-			select {
-			case <-s.stopping:
-			default:
-				if discharged {
-					s.killWorkerScope(path, scopeID)
-					wall := max(endedAt.Sub(grantedAt).Milliseconds(), 0)
-					s.recordWorkerRun(workerRunOf(scopeID, parentScopeID, endedAt, &wall, req.estimatedCPU, cpuUsec, cpuOK))
-				}
-			}
+			s.endWorkerLease(path, scopeID, parentScopeID, grantedAt, func() bool { release(); return discharged })
 		}
 	case <-s.stopping:
 	}
@@ -616,12 +597,41 @@ func readWorkerScopeCPU(path, scopeID string) (int64, bool) {
 	return readScopeCPUUsageUsec(dir)
 }
 
-func workerRunOf(scopeID, parentScopeID string, endedAt time.Time, wallMS *int64, bookedCPU, cpuUsec int64, cpuOK bool) store.ConfineWorkerRun {
-	run := store.ConfineWorkerRun{ScopeID: scopeID, ParentScopeID: parentScopeID, EndedAt: endedAt, WallMS: wallMS, BookedCPU: bookedCPU}
+// endWorkerLease ends a worker lease on its holder's EOF, the one path the fresh
+// admission and the re-declare both take. The scope's CPU is read first, while the
+// directory is there (the supervisor may remove it first: then unevaluated). release
+// discharges the lease and reports whether THIS connection was still its anchor.
+//
+// NEVER kill on a daemon restart: close(stopping) EOFs every relay, but live workers
+// must survive and re-declare (§16b); stopping is re-checked here so a simultaneous
+// stopping+EOF cannot slip a kill through. Anchor-gate on the discharge (§16.2 P1-B): a
+// late-ack redial closes a stale conn while a newer one re-anchors the LIVE worker, so a
+// release that discharged nothing must not kill a mid-test worker (a release is
+// idempotent; a kill is not). Only a killed scope's lease is recorded (AIRA-449).
+// grantedAt is zero when this handler does not know the start (a lease held through a
+// re-declare): the wall is then unevaluated.
+func (s *Server) endWorkerLease(path, scopeID, parentScopeID string, grantedAt time.Time, release func() bool) {
+	cpuUsec, cpuOK := readWorkerScopeCPU(path, scopeID)
+	endedAt := s.admitNowTime()
+	discharged := release()
+	select {
+	case <-s.stopping:
+		return
+	default:
+	}
+	if !discharged {
+		return
+	}
+	s.killWorkerScope(path, scopeID)
+	run := store.ConfineWorkerRun{ScopeID: scopeID, ParentScopeID: parentScopeID, EndedAt: endedAt}
+	if !grantedAt.IsZero() {
+		wall := max(endedAt.Sub(grantedAt).Milliseconds(), 0)
+		run.WallMS = &wall
+	}
 	if cpuOK {
 		run.CPUUsec = &cpuUsec
 	}
-	return run
+	s.recordWorkerRun(run)
 }
 
 // recordWorkerRun stores one ended worker lease (AIRA-449), best-effort: the lease is

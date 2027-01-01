@@ -20,7 +20,9 @@ Scripts, their outputs and the re-measure script are in
 ## 1. What was claimed, and what was found
 
 "Confirmed" means an independent re-derivation agreed within a few percent. The scripts re-run the figures over a
-sliding 7-day window, so their outputs differ slightly from the table.
+sliding 7-day window, so their outputs differ slightly from the table. Source "challenge" marks a figure the
+challenger computed with one-off queries (some need the daemon journal's lane-grant lines): it is reported as the
+challenge gave it, and no committed script prints it.
 
 | Claim in the proposal | Finding | Source |
 |---|---|---|
@@ -28,15 +30,15 @@ sliding 7-day window, so their outputs differ slightly from the table.
 | All 32 slots booked in 83% of minutes | Confirmed (83.2%). But in the same 24 h the ledger was above 32 in 43.9% of minutes, because AIRA-438 lets measured-short jobs start beyond the ceiling; over 7 days, 7.0%. The slice used 0.36 cores per booked slot | challenge |
 | An idle parent (0.025 cores at p50) waits p50 61 s for its first worker | Confirmed over 7 days (60.5 s), but it blends two regimes: 77.2 s in the 5.9 days before the first AIRA-438 grant, 40.1 s in the 1.1 days after. Runs with a CPU wait fell from 56.9% to 31.2%. Uncontrolled: holiday mix, 8,941 against 11,750 runs a day | challenge |
 | A lease admitted at 0 slots is never booked again | Confirmed: `baseCPU` had one assignment, in the idle downgrade | code, challenge |
-| The move cuts first-worker wait by 12.2 of 29.3 h/day | 12.1 h/day reproduced, but 29.3 h/day is the wait behind slot-holding parents only. All first-worker wait is 77.4 h/day and all worker wait 168.5 h/day; 62% of first-worker wait is behind parents that already hold 0 slots, which have nothing to pass | `slot_move.py` |
+| The move cuts first-worker wait by 12.2 of 29.3 h/day | 12.1 h/day reproduced (challenge), but 29.3 h/day is the wait behind slot-holding parents only. All first-worker wait is 77.4 h/day and all worker wait 168.5 h/day; 62% of first-worker wait is behind parents that already hold 0 slots, which have nothing to pass | challenge (12.1); `slot_move.py` (the rest) |
 | Up to 124.5 of 768 slot-h/day freed | About 9 times too high. Auto-resize already downgrades these parents: 64% of slot-holding parents, and all but a handful of those that live 330 s or more, at p50 196 s after their grant (p10 182, p90 209). Capped there, 12.5 to 14.4 slot-h/day remain (1.6 to 1.9% of 768) | `slot_move.py`, `autoresize_journal.py` |
 | 84% of slot-holding parents have missing or short history | A misreading: the 84% was "measured under 0.10 cores in that run". Rebuilding the CPU rule, 69% of slot-holding parents had a history whose p80 is at or above the 0.10 threshold; 25% had fewer than 3 samples | challenge |
 | A parent that works hard runs unbooked for at most one 30 s interval | Unsupported: a rate needs two readings, so the first comes 30 to 60 s after a lease appears, and a CPU-bound scope aged to weight 10 measured under 0.25 cores in 41% of 30 s windows | challenge |
-| 99 such parents at once with 0.97 cores summed | Joins two instants: 99 at once (64 of them already past 330 s, so already at 0 slots today) and, separately, 0.97 cores with 6 live | `slot_move.py` |
+| 99 such parents at once with 0.97 cores summed | Joins two instants: 99 at once (64 of them already past 330 s, so already at 0 slots today) and, separately, 0.97 cores with 6 live | `slot_move.py` (99, 64); challenge (0.97 cores, 6 live) |
 | Every worker books 1 core with no measurement to correct it | Wrong for the live path: auto-resize reads worker scopes and downgraded 137 workers in 7 days. What was missing is recorded worker history | `autoresize_journal.py` |
 | 57 of 356 CPU-h (16%) over 31 h has no owner | Confirmed: 16.4% over 32.6 h | `worker_cpu_share.py` |
 | A family percentile cuts 311 GiB-h a week but adds about 267 OOM kills | Confirmed: at p90, 312 GiB-h less booked and 264 more kills (open-loop replay) | `memory_replay.py` |
-| Stripping the worktree root saves about 15 GiB-h a week, about 2% of over-booking | Confirmed: 15.0 GiB-h, 1.9% | `memory_replay.py` |
+| Stripping the worktree root saves about 15 GiB-h a week, about 2% of over-booking | Confirmed with a list of each repository's checkout paths: 15.0 GiB-h, 1.9%. That list names private checkouts and is not committed (`memory_replay.py REPO_PATHS`). Without it the script rewrites only paths whose checkout still exists: 3.4 GiB-h, 0.4% (2027-01-02). Either way at most about 2% | `memory_replay.py` |
 
 ## 2. The proposal
 
@@ -61,11 +63,12 @@ Beyond the figures in section 1:
 - **The freed slot goes to the queue, not to the worker.** A slot freed by the parent is granted to the first waiter
   that fits in queue order, and the worker is the youngest. Realising the gain needs a queue jump past other CPU waiters.
 - **Closed-loop flip.** A delegating parent's wall includes its workers' wait. As recorded, 16.9% of 0-slot
-  single-worker parents average 0.10 cores or more; without the first-worker wait in the wall, 48.6% would. Shorter
+  single-worker parents average 0.10 cores or more; without the first-worker wait in the wall, 48.6% would (both
+  reported by the challenge). Shorter
   worker waits raise parents' measured cores and push today's 0-slot parents to 1 slot.
 - **Rebounds eat the lane pool.** A rebound books without the ceiling check, and AIRA-438's bound counts every slot
   above the ceiling. More 0-slot leases with a base means more of that. AIRA-449 states the worst case (spec, section 4).
-- **Restarts undo a move.** 22 daemon starts in 7 days. A re-declare carries the client's grant-time slots, so a
+- **Restarts undo a move.** 22 daemon starts in 7 days (reported by the challenge). A re-declare carries the client's grant-time slots, so a
   parent that gave its slot away would come back at 1 beside its worker at 1.
 - **The trigger is an unverified client field.** The parent scope id a worker claim carries is checked for shape only.
   Used to zero a lease's CPU, any same-user process could zero another session's job.
@@ -129,6 +132,15 @@ Not evaluated: running a one-worker selection inside the parent's scope with no 
 | `zero_slot_jobs.py` | Jobs admitted at 0 slots, at once and busy (spec section 4) |
 | `remeasure.py` | The one-week re-measure and its decision |
 
-`outputs-2027-01-01.txt` holds their outputs when this was written. The challenge's first-worker split before and after
-AIRA-438 and its rebuild of the CPU rule came from one-off queries that need the daemon journal's lane-grant lines;
-they are reported here, not re-run by these scripts.
+`outputs-2027-01-01.txt` holds their outputs when this was written. `test_remeasure.py` checks the re-book count
+of `remeasure.py` (`python3 -I test_remeasure.py`).
+
+`memory_replay.py` models the sizing code at ed17f200, 126 commits behind the e8344afb base this change is built on
+(the same kind of lag section 3 faults the proposal for; whether those commits change the sizing is not checked).
+The replay prints its own fidelity: in the committed output, 17,420 of 21,675 unpinned bookings are within 1% of the
+recorded booking.
+
+Reported by the challenge and not printed by any committed script: 3,657 against 999 runs waiting (section 1); 83.2%,
+43.9%, 7.0% and 0.36 cores per slot; the before/after AIRA-438 split of first-worker wait (60.5, 77.2 and 40.1 s;
+56.9% and 31.2%; 8,941 and 11,750 runs a day); the rebuild of the CPU rule (69%, 25%); 41% of 30 s windows; 12.1
+h/day; 0.97 cores with 6 live; 16.9% and 48.6% (section 3); and the 22 daemon starts.

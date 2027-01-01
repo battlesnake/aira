@@ -17,11 +17,13 @@ most slot-holding parents at once after their first worker asked: 99 (64 already
 scopes cpu-downgraded=2105, of them rebounded=174 (8.3%); rebound cpu_rate p10=0.26 p50=0.30 p90=0.43
 of them aitest workers=137, rebounded=20
 scopes that rebounded without a downgrade in the window (admitted at 0 slots, AIRA-449): 0
+# (printed by the script before the round-1 fix; it now prints "scopes whose first cpu line is a rebound")
 slot-holding parents=2529, cpu-downgraded=1611 (64%); living >=330 s=1400, of them downgraded=1394
 downgrade after the parent's grant (s): p10=182 p50=196 p90=209; downgraded parents that rebounded=16
 0-slot parents=4353
 
-## memory_replay.py
+## memory_replay.py REPO_PATHS
+# REPO_PATHS: a list of each repository's checkout paths; it names private checkouts and is not committed.
 7 d runs replayed: 57670
 as recorded, by basis: n, OOM kills, GiB-h booked over the measured anon peak (clean runs)
   pinned             n= 35995 oom= 585 over=  3011.3
@@ -41,6 +43,10 @@ replay, unpinned admitted runs:
       vs current: -312.1 GiB-h booked-over (-39.1%), +264 kills
   (b) family p95           n=21675 booked-over=  678.6 GiB-h; clean runs killed= 105; recorded OOMs still killed= 359; booking as recorded within 1%: 14770
       vs current: -120.0 GiB-h booked-over (-15.0%), +102 kills
+
+## memory_replay.py (no REPO_PATHS, the committed usage), run 2027-01-02, (a) only
+  (a) strip worktree root  n=21507 booked-over=  795.5 GiB-h; clean runs killed=  48; recorded OOMs still killed= 309; booking as recorded within 1%: 17276
+      vs current: -3.4 GiB-h booked-over (-0.4%), -1 kills
 
 ## worker_cpu_share.py
 window 32.6 h: slice 370.7 CPU-h, recorded runs 309.8 CPU-h (4 runs without CPU), no owner 60.9 CPU-h (16.4%)
