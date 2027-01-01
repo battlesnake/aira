@@ -66,7 +66,7 @@ type boardHookStatus struct {
 	binary string
 }
 
-// RunBoardHooks installs or removes post-turn `aira msg` notification hooks for
+// RunBoardHooks installs or removes `aira msg` board notification hooks for
 // supported coding harnesses without touching systemd units or the AIRA daemon.
 //
 // target may be:

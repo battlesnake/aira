@@ -1216,10 +1216,9 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		}()
 		response = s.watch(connCtx, request.Scope, request.Request.Args)
 		// Watch keeps its own tighter write budget: it is a streaming path with
-		// its own design, deliberately out of AIRA-84's scope. It already obeys
-		// rule (3) — stamped immediately before the write.
-		_ = conn.SetWriteDeadline(time.Now().Add(watchWriteTimeout))
-		wrote = writeOrRefuseTooLarge(conn, func() error { return writeFrame(conn, responseFrame(response)) })
+		// its own design, deliberately out of AIRA-84's scope. It obeys rule (3):
+		// the budget starts at the first byte written.
+		wrote = writeOrRefuseTooLarge(conn, watchWriteTimeout, func(w io.Writer) error { return writeFrame(w, responseFrame(response)) })
 		return
 	} else if s.Handle != nil {
 		response = s.Handle(ctx, request.Scope, request.Request)

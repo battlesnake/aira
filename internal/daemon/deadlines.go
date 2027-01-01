@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 )
@@ -157,15 +158,13 @@ func (s *Server) resolvedDeadlines() deadlinePolicy {
 // fresh 30s window instead would let a slow peer hold a serve goroutine longer
 // than the handshake it failed (plan-review finding, accepted).
 func (s *Server) reply(conn net.Conn, frame any) bool {
-	_ = conn.SetWriteDeadline(time.Now().Add(s.resolvedDeadlines().Write))
-	return writeOrRefuseTooLarge(conn, func() error { return writeFrame(conn, frame) })
+	return writeOrRefuseTooLarge(conn, s.resolvedDeadlines().Write, func(w io.Writer) error { return writeFrame(w, frame) })
 }
 
 // replyStoreOp is reply for the store-op path, whose response carries a
 // separately framed body.
 func (s *Server) replyStoreOp(conn net.Conn, frame ResponseFrame) bool {
-	_ = conn.SetWriteDeadline(time.Now().Add(s.resolvedDeadlines().Write))
-	return writeOrRefuseTooLarge(conn, func() error { return writeResponse(conn, frame) })
+	return writeOrRefuseTooLarge(conn, s.resolvedDeadlines().Write, func(w io.Writer) error { return writeResponse(w, frame) })
 }
 
 // writeOrRefuseTooLarge runs one post-handler response write. If the write
@@ -179,14 +178,18 @@ func (s *Server) replyStoreOp(conn net.Conn, frame ResponseFrame) bool {
 // It returns true whenever the original write or the fallback write succeeded,
 // and false only when the bytes actually sent failed, so serveConnection's
 // panic-recovery writer can never put a second frame on the connection after a
-// fallback. It chooses no deadline: each caller stamps its own immediately before
-// calling it (rule 3 above), and the fallback frame is tiny.
+// fallback.
+//
+// budget is the caller's write deadline (rule 3 above). It starts at the first
+// byte written, not before the encode: both writers encode a whole frame before
+// they send anything, and a slow encode of a large reply must not spend the
+// budget of its write, nor leave none for the refusal that follows (AIRA-443).
 //
 // Used by the three post-handler writers: reply, replyStoreOp and watch's
 // answer. Handshake rejections and the panic frame are fixed short strings and
 // keep their direct writes.
-func writeOrRefuseTooLarge(conn net.Conn, write func() error) bool {
-	err := write()
+func writeOrRefuseTooLarge(conn net.Conn, budget time.Duration, write func(io.Writer) error) bool {
+	err := write(&budgetFromFirstWrite{conn: conn, budget: budget})
 	if err == nil {
 		return true
 	}
@@ -195,5 +198,20 @@ func writeOrRefuseTooLarge(conn net.Conn, write func() error) bool {
 		return false
 	}
 	message := fmt.Sprintf("%s: the %s is %d bytes, over the %d-byte limit; nothing was sent", CodeResponseTooLarge, tooLarge.What, tooLarge.Size, tooLarge.Limit)
-	return writeFrame(conn, errorFrame(CodeResponseTooLarge, message)) == nil
+	return writeFrame(&budgetFromFirstWrite{conn: conn, budget: budget}, errorFrame(CodeResponseTooLarge, message)) == nil
+}
+
+// budgetFromFirstWrite stamps conn's write deadline at its first Write.
+type budgetFromFirstWrite struct {
+	conn    net.Conn
+	budget  time.Duration
+	stamped bool
+}
+
+func (w *budgetFromFirstWrite) Write(p []byte) (int, error) {
+	if !w.stamped {
+		w.stamped = true
+		_ = w.conn.SetWriteDeadline(time.Now().Add(w.budget))
+	}
+	return w.conn.Write(p)
 }

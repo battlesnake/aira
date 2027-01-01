@@ -248,7 +248,9 @@ impl<'a> Names<'a> {
     fn path(&self, raw: &str) -> Result<Option<Resolved>, ToolError> {
         let worktree = self.worktree();
         let canonical = std::fs::canonicalize(worktree).ok();
-        if is_denied_secret_path_in_worktree(worktree, canonical.as_deref(), Path::new(raw)) {
+        // Only the file part of an id can be a secret file: `Store.key` is a method.
+        let file = raw.split_once("::").map_or(raw, |(file, _)| file);
+        if is_denied_secret_path_in_worktree(worktree, canonical.as_deref(), Path::new(file)) {
             return Err(ToolError::InvalidArgument(format!(
                 "refusing to inspect sensitive secret/key file `{raw}`"
             )));

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"aira/internal/buildid"
 )
 
 // legacyGovernorEnvironmentKeys are the coordinates AIRA-33 retired with the
@@ -178,6 +180,7 @@ func TestAppendAitestChildEnvironmentInjectsAndStripsStaleKeys(t *testing.T) {
 		"AIRA_AITEST_MAX_WORKERS_FALLBACK=999",
 		"AIRA_AITEST_OUTER_SCOPE=/stale/scope",
 		"AIRA_AITEST_REPO=stale-repo",
+		AitestAiraRevisionEnv + "=stale-revision",
 	}
 	got := childEnvValues(t, AppendAitestChildEnvironment(inherited, runtimeDir, nil, "/opt/aira", "/sys/fs/cgroup/aira.slice/.aira-CONFINE-x", "cgroup-sub-scope", false, "0123456789abcdef"))
 	if got["AIRA_AITEST_LIB"] == "" || got["AIRA_AITEST_LIB"] == "/stale" {
@@ -207,6 +210,13 @@ func TestAppendAitestChildEnvironmentInjectsAndStripsStaleKeys(t *testing.T) {
 	}
 	if got["AIRA_AITEST_REPO"] != "0123456789abcdef" {
 		t.Fatalf("AIRA_AITEST_REPO=%q, want 0123456789abcdef", got["AIRA_AITEST_REPO"])
+	}
+	// The supervisor prints which aira launched it; a stale one is replaced.
+	if want := buildid.Current().String(); got[AitestAiraRevisionEnv] != want {
+		t.Fatalf("%s=%q, want %q", AitestAiraRevisionEnv, got[AitestAiraRevisionEnv], want)
+	}
+	if !isAitestEnvironmentKey(AitestAiraRevisionEnv) {
+		t.Fatalf("%s is part of the tested environment's identity: a rebuild would change every signature", AitestAiraRevisionEnv)
 	}
 }
 

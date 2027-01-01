@@ -508,7 +508,8 @@ func topViewModel(previous topTick, result runner.ConfineListResult) (panelModel
 			model.Total += len(entry.workers)
 		}
 		// A pool that matches is shown whole, else with the workers that do.
-		if needle != "" && !topRecordMatchesFilter(entry.job.record, look, needle) {
+		// An empty needle matches every job: strings.Contains(s, "") holds.
+		if !topRecordMatchesFilter(entry.job.record, look, needle) {
 			entry.workers = slices.DeleteFunc(entry.workers, func(worker topJob) bool { return !topRecordMatchesFilter(worker.record, look, needle) })
 			if len(entry.workers) == 0 {
 				continue

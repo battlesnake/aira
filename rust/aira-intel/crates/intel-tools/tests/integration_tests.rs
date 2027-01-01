@@ -4468,7 +4468,8 @@ fn an_excluded_path_is_reported_and_never_returned() {
     ];
     // The files are indexed first, and excluded later.
     let (wt, scope, store) = indexed("excluded", &files);
-    let config = r#"{"schema": 2, "intel": {"exclude_globs": ["gen/**", "docs/private.md"]}}"#;
+    // A blank pattern excludes nothing and is not counted.
+    let config = r#"{"schema": 2, "intel": {"exclude_globs": ["gen/**", " ", "docs/private.md"]}}"#;
     wt.write_file(".aira/config", config);
     let run =
         |operation, target: &str| handle_inspect(&store, &scope, &inspect_op(operation, target));
@@ -4495,7 +4496,10 @@ fn an_excluded_path_is_reported_and_never_returned() {
         InspectOperation::Explain,
     ] {
         let head = &run(operation, "Shared").unwrap().data.sections[0];
-        assert_eq!(head.lines[2], "2 excluded paths not searched", "{head:?}");
+        assert_eq!(
+            head.lines[2], "paths matching 2 exclude patterns not searched",
+            "{head:?}"
+        );
     }
     let missing = run(InspectOperation::Symbol, "OnlyThere").unwrap_err();
     assert!(!missing.to_string().contains("gen/b.go"), "{missing}");
@@ -4515,6 +4519,16 @@ fn an_excluded_path_is_reported_and_never_returned() {
     let root = run(InspectOperation::Outline, ".").unwrap().data;
     assert!(root.entries.iter().all(|e| !e.path.starts_with("gen")));
     assert!(root.entries.iter().any(|e| e.path == "src/a.go"));
+    // Only blank patterns: nothing is excluded, and the head says nothing of it.
+    wt.write_file(
+        ".aira/config",
+        r#"{"schema": 2, "intel": {"exclude_globs": [""]}}"#,
+    );
+    let head = &run(InspectOperation::Refs, "OnlyThere")
+        .unwrap()
+        .data
+        .sections[0];
+    assert_eq!(head.lines.len(), 2, "{head:?}");
 }
 
 // verifies: AIRA-430
@@ -5203,6 +5217,82 @@ fn refs_tell_what_only_has_the_same_name() {
         places(&run("limit"), "field"),
         ["app/store.py:5 field in Store.load"]
     );
+}
+
+// verifies: AIRA-433
+#[test]
+fn refs_keep_languages_apart_and_rank_imports_with_calls() {
+    let files = [
+        ("app/store.py", "def load(path):\n    return path\n"),
+        // A script beside a Python file of the same stem: its import names the stem.
+        (
+            "app/view.ts",
+            "import { load } from './store';\n\nexport function show(p: string) {\n  return load(p);\n}\n",
+        ),
+        (
+            "app/b.py",
+            "from lib.other import load as other\n\n\ndef three(x):\n    f = x.load\n    return other(f)\n",
+        ),
+        ("lib/other.py", "def load(x):\n    return x\n"),
+    ];
+    let (_wt, scope, store) = indexed("refs-languages", &files);
+    let params = inspect_op(InspectOperation::Refs, "app/store.py::load");
+    let refs = handle_inspect(&store, &scope, &params).unwrap().data;
+    // The script's import of `./store` does not reach the Python file.
+    for kind in ["call", "import"] {
+        assert!(
+            places(&refs, kind).is_empty(),
+            "{kind}: {:?}",
+            refs.sections
+        );
+    }
+    // Calls and imports come before the other kinds of place.
+    assert_eq!(
+        places(&refs, OTHERS),
+        [
+            "app/b.py:6 call in three",
+            "app/view.ts:4 call in show",
+            "app/b.py:1 import",
+            "app/view.ts:1 import",
+            "app/b.py:5 field in three",
+        ],
+        "{:?}",
+        refs.sections
+    );
+}
+
+// verifies: AIRA-433
+#[test]
+fn a_method_named_key_is_not_a_key_file() {
+    let files = [
+        (
+            "app/store.py",
+            "class Store:\n    def key(self):\n        return 1\n",
+        ),
+        ("tls/private.key", "KEY\n"),
+    ];
+    let (_wt, scope, store) = indexed("key-method", &files);
+    let run = |target: &str| {
+        handle_inspect(
+            &store,
+            &scope,
+            &inspect_op(InspectOperation::Symbol, target),
+        )
+    };
+    let found = run("app/store.py::Store.key").unwrap().data;
+    assert_eq!(found.symbols[0].name, "key", "{:?}", found.symbols);
+    for secret in [
+        "tls/private.key",
+        "tls/private.key:1",
+        "tls/private.key::KEY",
+    ] {
+        let refused = run(secret).unwrap_err();
+        assert_eq!(
+            refused.aira_code(),
+            codes::E_ARGUMENT_INVALID,
+            "{secret}: {refused}"
+        );
+    }
 }
 
 // verifies: AIRA-433

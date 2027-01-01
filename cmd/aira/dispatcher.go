@@ -371,6 +371,10 @@ func (d *daemonDispatcher) dispatchConfineManagementOnce(ctx context.Context, re
 		// charged to whom.
 		runner.ApplyConfineScopeReserves(result.Scopes, nil)
 		runner.ApplyConfineScopeCPU(result.Scopes, nil)
+		runner.ApplyConfineScopeVRAM(result.Scopes, nil)
+		for i := range result.Scopes { // the daemon's cache names a job's repository
+			result.Scopes[i].UnevaluatedFields = append(result.Scopes[i].UnevaluatedFields, "repo")
+		}
 		return core.Response{OK: true, Code: "OK", Data: result}
 	}
 	selector, _ := request.Args["selector"].(string)

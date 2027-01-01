@@ -270,7 +270,14 @@ func (w *waiting) asleep(why string) {
 //
 // Only a direct message wakes a session, by every route: no broadcast, no receipt
 // of any state and no received record does, when it is stored, at a tick, or when
-// a waiter connects. The wake then counts everything unread, once.
+// a waiter connects. The wake then counts everything unread, once. Nor does a
+// message to its own name, or a direct message that expired unread.
+//
+// For a broadcast or a receipt the codex leg is quiet by the prefilter alone:
+// the tick asks only about the Codex sessions that store.WakeTargets lists, and
+// it lists only those with a direct message past their read position, so
+// DecideWake is never asked. TestWakeTargetsHaveSomethingUnread pins that
+// prefilter, and the other legs pin DecideWake for the same rows.
 func TestBoardWakeSet(t *testing.T) {
 	const opencodeID = "ses_d41356f42ffelt6sSEuXwRpVsN"
 	const wakeAgy = "agy-71d781ac-ec12-4871-bfb4-cc9258f5e578"
@@ -332,11 +339,25 @@ func TestBoardWakeSet(t *testing.T) {
 				}
 				quiet(state)
 			}
+			// A direct message to its own name and one that expired unread are not
+			// unread direct messages. Unlike the rows above, both pass the codex
+			// prefilter (store.WakeTargets), so here the codex leg asks DecideWake too.
+			if got := r.post(tc.agent, tc.agent); got.Result != domain.WakeNone {
+				t.Errorf("a message to its own name reports a wake: %+v", got)
+			}
+			quiet("message to its own name")
+			if _, err := r.bs.PostMessage(ctx, domain.PostInput{From: "peer", To: tc.agent, Body: "x", TTLSeconds: 60}); err != nil {
+				t.Fatal(err)
+			}
+			r.advance(2 * time.Minute)
+			quiet("expired direct message")
 
 			tick()
 			got := r.post("peer", tc.agent)
 			tick()
-			counts := domain.BoardNotice(tc.agent, domain.UnreadCounts{Direct: 1, Subscribed: 2, Receipts: 3})
+			// The expired message is still unread and a poll returns it, so the notice,
+			// which counts what the poll returns, counts it.
+			counts := domain.BoardNotice(tc.agent, domain.UnreadCounts{Direct: 2, Subscribed: 2, Receipts: 3})
 			switch {
 			case w != nil:
 				r.wantWake("direct", got, domain.WakeHanded, "")

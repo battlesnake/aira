@@ -197,7 +197,7 @@ All telemetry stays strictly in your local SQLite database — zero analytics en
   aira daemon verb-use                             # last 14 days, today included
   aira daemon verb-use --days 30 --json
   ```
-  A post-turn hook is counted when its check ends, under the result: `msg-hook-check-nudged`, `-nothing-new`, `-skipped`, `-subagent` or `-failed` (see [the messageboard guide](messageboard.md#install-or-manage-hooks)).
+  A board hook check is counted when its check ends, under the result: `msg-hook-check-nudged`, `-nothing-new`, `-skipped`, `-subagent` or `-failed` (see [the messageboard guide](messageboard.md#install-or-manage-hooks)).
   An absent row means "not counted since `counting_since`", which is weaker than "never used". Not counted: anything run while the daemon is down or older than the counter, `aira daemon serve` and aira's own helper processes, a TUI's background refreshes and detail views (its actions and searches are), and MCP calls refused for invalid arguments. All `aira intel` subcommands and tools count as `intel`.
 
 ---

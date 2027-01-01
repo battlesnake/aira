@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -195,6 +196,65 @@ func TestShimConfineManagementListsAndRefusesToKill(t *testing.T) {
 	}
 	if !strings.Contains(killed.Error, runner.CodeConfineKillUnconfirmed) || !strings.Contains(killed.Error, "kill ") {
 		t.Fatalf("kill refusal %q must carry %s and name the supervisor pid to signal", killed.Error, runner.CodeConfineKillUnconfirmed)
+	}
+}
+
+// unmarkedNulls names the null fields of a listing row that no marker in its
+// unevaluated_fields speaks for. supervisor_pid and run_estimate say what their
+// null means otherwise.
+func unmarkedNulls(t *testing.T, row runner.ConfineRecord) []string {
+	t.Helper()
+	raw, err := json.Marshal(row)
+	var fields map[string]any
+	if err == nil {
+		err = json.Unmarshal(raw, &fields)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked := map[string]bool{"supervisor_pid": true, "run_estimate": true}
+	for _, marker := range row.UnevaluatedFields {
+		for _, field := range runner.ConfineMarkerFields[marker] {
+			marked[field] = true
+		}
+	}
+	var unmarked []string
+	for name, value := range fields {
+		if value == nil && !marked[name] {
+			unmarked = append(unmarked, name)
+		}
+	}
+	slices.Sort(unmarked)
+	return unmarked
+}
+
+// A null in a listing row is a fact only beside its marker: a ci-shim row and a
+// queued row have no cgroup behind them, so every figure read from one is null
+// and marked, never a bare null a renderer prints as nothing.
+func TestShimAndQueuedRowsMarkEveryNull(t *testing.T) {
+	server := shimTestServer(t, 4<<30)
+	queue, running := enqueueOn(t, server, runner.ShimConfineSlice, 3<<30)
+	waitAdmitGrant(t, running)
+	_, waiting := enqueueOn(t, server, runner.ShimConfineSlice, 2<<30)
+	requireAdmitQueued(t, waiting)
+	queue.mu.Lock()
+	running.scopeID = shimTestScopeID()
+	waiting.scopeID = shimTestScopeID()
+	queue.mu.Unlock()
+
+	listed := server.confineManagement(t.Context(), core.Request{Verb: "confine-list", Args: map[string]any{"owner": "session-a"}})
+	data, _ := json.Marshal(listed.Data)
+	var result runner.ConfineListResult
+	if err := json.Unmarshal(data, &result); err != nil || !listed.OK {
+		t.Fatalf("list: %+v (%v)", listed, err)
+	}
+	if len(result.Scopes) != 1 || len(result.Queued) != 1 {
+		t.Fatalf("scopes=%+v queued=%+v, want one of each", result.Scopes, result.Queued)
+	}
+	for kind, row := range map[string]runner.ConfineRecord{"shim": result.Scopes[0], "queued": result.Queued[0]} {
+		if nulls := unmarkedNulls(t, row); len(nulls) != 0 {
+			t.Errorf("%s row: null without a marker: %q (markers %q)", kind, nulls, row.UnevaluatedFields)
+		}
 	}
 }
 

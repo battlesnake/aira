@@ -21,7 +21,7 @@ pub enum InspectOperation {
     /// What a file or a symbol is and what it is for: its doc, its definition, who uses it.
     #[default]
     Explain,
-    /// Every use of `target`.
+    /// The uses of `target`, matched by import and name.
     Refs,
     /// The tests that call `target`.
     Tests,

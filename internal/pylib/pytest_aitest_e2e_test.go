@@ -140,9 +140,14 @@ func TestRealPytestAitestEndToEndFallback(t *testing.T) {
 		"AIRA_AITEST_OUTER_SCOPE="+t.TempDir(),
 		"AIRA_AITEST_ADMISSION=cgroup-sub-scope",
 		"AIRA_AITEST_WORKER_ADMIT_CMD="+filepath.Join(t.TempDir(), "missing-aira"),
+		pylib.AitestAiraRevisionEnv+"=rev-under-test",
 	)
 	output, err := command.CombinedOutput()
 	text := string(output)
+	// The gate log says once which aira ran the pool.
+	if n := strings.Count(text, "aitest: aira rev-under-test\n"); n != 1 {
+		t.Fatalf("the aira revision line appears %d times, want once: %v\n%s", n, err, text)
+	}
 	// test_fail.py's deliberate failure makes this a nonzero pytest exit --
 	// expected, not a Go test failure. A Go test failure is anything OTHER
 	// than a clean, complete pytest run (a crash, a missing report line).

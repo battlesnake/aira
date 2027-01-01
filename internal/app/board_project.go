@@ -14,7 +14,7 @@ import (
 // they agree on the name. A config above the root is ignored: it would give every
 // repository beneath it the same name.
 //
-// It only reads files. The post-turn hook calls it inside a 250 ms budget, which
+// It only reads files. The board hook calls it inside a 250 ms budget, which
 // a git subprocess on a busy machine can use up.
 //
 // covers: AIRA-425

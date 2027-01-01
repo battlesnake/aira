@@ -485,8 +485,9 @@ func TestListingUnreadableCPUKeepsTheOverbookMark(t *testing.T) {
 	}
 }
 
-// verifies: AIRA-442 — with the daemon down nothing knows the slots a job holds, and
-// the list says so. Mutation: the null left without its marker.
+// verifies: AIRA-442 — with the daemon down nothing knows the slots a job holds, its
+// reserve, its VRAM or its repository (the daemon's cache names that), and the
+// list says so. Mutation: a null left without its marker.
 func TestListingDaemonDownMarksTheCPUReserved(t *testing.T) {
 	d := &daemonDispatcher{paths: daemon.Paths{SocketPath: t.TempDir() + "/missing.sock"},
 		resolveConfineSlice: func(string) (string, string, error) { return "aira.slice", "/unused", nil },
@@ -494,8 +495,8 @@ func TestListingDaemonDownMarksTheCPUReserved(t *testing.T) {
 			return runner.ConfineListResult{Verdict: "pass", Scopes: []runner.ConfineRecord{{Name: "a"}}}, nil
 		}}
 	response := d.dispatchConfineManagementOnce(context.Background(), core.Request{Verb: "confine-list", Args: map[string]any{"owner": "me"}})
-	stdout, stderr, exit := runReply(response, "confine", "--list", "--rows", "scopes", "--no-header", "--tsv", "name,cpu_reserved")
-	if stdout != "a\tunevaluated\n" || stderr != "" || exit != 0 {
+	stdout, stderr, exit := runReply(response, "confine", "--list", "--rows", "scopes", "--no-header", "--tsv", "name,cpu_reserved,reserve_bytes,vram_bytes,repo,repo_name")
+	if stdout != "a"+strings.Repeat("\tunevaluated", 5)+"\n" || stderr != "" || exit != 0 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
 }
@@ -552,7 +553,7 @@ func confineMarkersWritten(t *testing.T) map[string][]string {
 		}
 		written[text] = append(written[text], fmt.Sprintf("%s:%d", filepath.Base(place.Filename), place.Line))
 	}
-	write := func(value ast.Expr) {
+	write := func(value ast.Expr, function string) {
 		var added []ast.Expr
 		switch value := value.(type) {
 		case *ast.CompositeLit:
@@ -571,31 +572,38 @@ func confineMarkersWritten(t *testing.T) map[string][]string {
 			t.Errorf("%s: cannot follow this write of UnevaluatedFields", fset.Position(value.Pos()))
 		}
 		for _, one := range added {
-			if nameOf(one) != "facet" { // applyConfineScopeCharge's parameter: read at its calls
+			// applyConfineScopeCharge's parameter: read at its calls.
+			if function != "applyConfineScopeCharge" || nameOf(one) != "facet" {
 				marker(one)
 			}
 		}
 	}
 	for _, file := range files {
-		ast.Inspect(file, func(node ast.Node) bool {
-			switch node := node.(type) {
-			case *ast.KeyValueExpr:
-				if nameOf(node.Key) == "UnevaluatedFields" {
-					write(node.Value)
-				}
-			case *ast.AssignStmt:
-				for i, target := range node.Lhs {
-					if nameOf(target) == "UnevaluatedFields" {
-						write(node.Rhs[min(i, len(node.Rhs)-1)])
+		for _, decl := range file.Decls {
+			function := ""
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				function = fn.Name.Name
+			}
+			ast.Inspect(decl, func(node ast.Node) bool {
+				switch node := node.(type) {
+				case *ast.KeyValueExpr:
+					if nameOf(node.Key) == "UnevaluatedFields" {
+						write(node.Value, function)
+					}
+				case *ast.AssignStmt:
+					for i, target := range node.Lhs {
+						if nameOf(target) == "UnevaluatedFields" {
+							write(node.Rhs[min(i, len(node.Rhs)-1)], function)
+						}
+					}
+				case *ast.CallExpr:
+					if nameOf(node.Fun) == "applyConfineScopeCharge" {
+						marker(node.Args[2])
 					}
 				}
-			case *ast.CallExpr:
-				if nameOf(node.Fun) == "applyConfineScopeCharge" {
-					marker(node.Args[2])
-				}
-			}
-			return true
-		})
+				return true
+			})
+		}
 	}
 	return written
 }

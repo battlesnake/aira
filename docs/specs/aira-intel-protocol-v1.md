@@ -211,7 +211,7 @@ aira confine --service --name aira-intel-llm --vram 9G -- nice -n 10 \
 All five tools are exposed via `aira mcp` with `readOnlyHint: true`, `destructiveHint: false`, and accept face-level `scope_dir` (absolute path, AIRA-82).
 
 ### 4.1 `aira_inspect`
-Explains a symbol or file, lists every use of a name and the tests that reach it, gives source, finds names and strings, and outlines a file or directory.
+Explains a symbol or file, lists the uses of a name (matched by import and name) and the tests that reach it, gives source, finds names and strings, and outlines a file or directory.
 
 - **Params (`InspectParams`):**
   - `target?: string` (required unless `targets` is non-empty): a file, `path:line`, `path:start-end`, an id as an outline prints it, or the end of a qualified name; for `outline` and `explain` also a directory; for `find` the pattern: a regular expression over symbol names, or a string in quotes
@@ -227,7 +227,7 @@ Explains a symbol or file, lists every use of a name and the tests that reach it
   - `target`, `operation`, `resolved_path?`
   - `warnings: string[]`
   - `text?: string` (with `as_text`: all of the following as lines; the other fields are then empty. In a batch, a target that failed is `CODE: target: message`)
-  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small. A place is listed as a use only if the text of its imports and paths leads to the definition (matched by import and name, without a compiler). All others in the code are under one title, `other places with this name`, calls and imports first, edges of the edges plugin under `plugin edges to this name` (matched by name only), and no title says that a place is no use. The first section has the place of the target, a line on how uses are matched, and `N excluded paths not searched` if there are exclusions. A match has `no wildcard arm` only if the text establishes it, else `wildcard not established`)
+  - `sections?: {title: string, lines?: string[]}[]` (`explain` of a symbol, `refs`, `tests`; a place is `path:line kind in function | source line`, or `path:line,line` if the budget is small. A place is listed as a use only if the text of its imports and paths leads to the definition (matched by import and name, without a compiler). All others in the code are under one title, `other places with this name`, calls and imports first, edges of the edges plugin under `plugin edges to this name` (matched by name only), and no title says that a place is no use. The first section has the place of the target, a line on how uses are matched, and `paths matching N exclude patterns not searched` if a non-blank pattern exists. A match has `no wildcard arm` only if the text establishes it, else `wildcard not established`)
   - `doc?: string` (`outline` or `explain` of a file: its own leading doc)
   - `entries?: {path: string, files?: usize, doc?: string, symbols?: string}[]` (`outline` of a directory; `files` is the number of files in a subdirectory that is not entered)
   - `matches?: string[]` (`find`: `path:line kind name | source line`, or `path:line string in name | source line`)

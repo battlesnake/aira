@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"aira/internal/buildid"
 )
 
 var (
@@ -24,7 +26,13 @@ var aitestEnvironmentKeys = map[string]struct{}{
 	"AIRA_AITEST_OUTER_SCOPE":            {},
 	"AIRA_AITEST_LEARNED_OVERHEAD_BYTES": {},
 	"AIRA_AITEST_REPO":                   {},
+	AitestAiraRevisionEnv:                {},
 }
+
+// AitestAiraRevisionEnv carries the launching aira binary's revision
+// (buildid), which the aitest supervisor prints once at start-up so a gate log
+// says which aira ran it.
+const AitestAiraRevisionEnv = "AIRA_AITEST_AIRA_REVISION"
 
 // isAitestEnvironmentKey reports whether key is aitest launch coordination
 // rather than part of the tested child environment identity.
@@ -99,6 +107,7 @@ func AppendAitestChildEnvironment(env []string, runtimeDir string, diagnostics i
 	result = upsertChildEnv(result, "AIRA_AITEST_WORKER_ADMIT_CMD", workerAdmitCommand)
 	result = upsertChildEnv(result, "AIRA_AITEST_WORKER_ADMIT_BROKER", "1")
 	result = upsertChildEnv(result, "AIRA_AITEST_MAX_WORKERS_FALLBACK", strconv.Itoa(fallbackWorkers))
+	result = upsertChildEnv(result, AitestAiraRevisionEnv, buildid.Current().String())
 	if scope := strings.TrimSpace(outerScope); scope != "" {
 		result = upsertChildEnv(result, "AIRA_AITEST_OUTER_SCOPE", scope)
 	}
