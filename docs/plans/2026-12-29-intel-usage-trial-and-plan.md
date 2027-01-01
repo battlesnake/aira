@@ -212,6 +212,8 @@ Only for capabilities that have passed their re-test.
 
 ## 5. The re-test
 
+**Result of the 2027-01-01 re-test** (16 questions, two runs per arm): intel first scored the same as grep and reads (80.1 % against 80.8 % of key points) and cost more calls and output tokens; the prefer-intel guidance was then removed. Method, table and caveats: [docs/dev/2027-01-01-intel-retest-results.md](../dev/2027-01-01-intel-retest-results.md).
+
 **After each stage,** run the same 8 questions plus 8 new ones. The new ones are written before the stage is built, by someone who does not build it, with keys checked against the source. Four are "explore" and four "what is". Correct the Q2 key first.
 
 **The bar, per question kind.** Intel must have:
