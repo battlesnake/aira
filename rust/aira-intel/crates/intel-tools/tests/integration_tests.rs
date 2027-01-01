@@ -5557,6 +5557,9 @@ fn a_passed_deadline_gives_the_definition_and_names_what_is_missing() {
     assert_eq!(code, Some(codes::U_INTEL_TIMEOUT));
 }
 
+/// Round 8: the store gives an edge of the plugin to every symbol of its name (fastest-ee: 27
+/// places of another `StopReason` under `loop.py::StopReason`). The edges are listed under a title
+/// that says no more than the name, never among the uses.
 // verifies: AIRA-433
 #[test]
 fn refs_have_the_edges_of_the_plugin() {
@@ -5569,10 +5572,27 @@ fn refs_have_the_edges_of_the_plugin() {
     for confidence in [EdgeConfidence::Plugin, EdgeConfidence::Ast] {
         store.add_edge(edge("svc/b.py::g", "src/a.py::f", "mesh_calls", confidence));
     }
-    let params = inspect_op(InspectOperation::Refs, "f");
-    let out = handle_inspect(&store, &wt.scope(), &params).unwrap().data;
-    let plugin = lines_in(&out, "from the edges plugin (1)");
-    assert_eq!(plugin, ["svc/b.py:1 mesh_calls from svc/b.py::g"]);
+    for operation in [InspectOperation::Refs, InspectOperation::Explain] {
+        let params = inspect_op(operation, "f");
+        let out = handle_inspect(&store, &wt.scope(), &params).unwrap().data;
+        let plugin = lines_in(&out, "plugin edges to this name (1)");
+        assert_eq!(
+            plugin,
+            ["svc/b.py:1 mesh_calls from svc/b.py::g"],
+            "{out:?}"
+        );
+        for section in &out.sections {
+            let has = section
+                .lines
+                .iter()
+                .any(|line| line.starts_with("svc/b.py:1"));
+            let title = &section.title;
+            assert!(
+                !has || title.starts_with("plugin edges to this name"),
+                "{title}"
+            );
+        }
+    }
 }
 
 // ===========================================================================

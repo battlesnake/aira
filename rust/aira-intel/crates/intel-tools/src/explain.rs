@@ -71,7 +71,7 @@ titles! {
     Constructed: "constructed or selected",
     Callers: "callers, matched by import and name",
     UsedBy: "other uses, matched by import and name",
-    Plugin: "from the edges plugin",
+    Plugin: "plugin edges to this name",
     Tests: "tests that use it, directly or by one helper, matched by import and name",
     RunThem: "run them",
     Others: "other places with this name",
@@ -797,8 +797,9 @@ mod tests {
             Title::NoUses | Title::UsesInTests | Title::Constructed => Says::Use,
             Title::HasMethods | Title::HasMethodsInTests => Says::Use,
             Title::Implementors | Title::ImplementorsInTests => Says::Use,
-            Title::Callers | Title::UsedBy | Title::Plugin | Title::Tests => Says::Use,
-            Title::Others | Title::OthersInTests => Says::Nothing,
+            Title::Callers | Title::UsedBy | Title::Tests => Says::Use,
+            // Round 8: the store gives an edge of the plugin to every symbol of its name.
+            Title::Plugin | Title::Others | Title::OthersInTests => Says::Nothing,
             Title::Definitions | Title::Mentions => Says::Nothing,
         };
         let said = |says: Says| -> Vec<&str> {
@@ -835,13 +836,13 @@ mod tests {
                 "constructed or selected",
                 "callers, matched by import and name",
                 "other uses, matched by import and name",
-                "from the edges plugin",
                 "tests that use it, directly or by one helper, matched by import and name",
             ]
         );
         assert_eq!(
             said(Says::Nothing),
             [
+                "plugin edges to this name",
                 "other places with this name",
                 "other places in tests with this name",
                 "other definitions of the name",
