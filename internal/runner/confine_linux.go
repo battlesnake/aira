@@ -703,7 +703,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 			request.Cwd = cwd
 		}
 	}
-	result.Status.CommandKey, result.Status.CommandKeySource = NormaliseCommandKey(request.Argv, request.Label)
+	result.Status.CommandKey, result.Status.CommandKeySource = NormaliseCommandKey(request.Argv)
 	// AIRA-121. The ci-shim branch, taken HERE: after every argument, cap,
 	// reserve-bound and identity check (all of which are mode-independent and
 	// must refuse identically in both modes), and BEFORE the first line that
@@ -796,27 +796,7 @@ func confineWithDeps(ctx context.Context, request ConfineRequest, deps confineDe
 	containerPlan := PlanContainerIntegration(request.Argv)
 	var containerReserveSkip string
 	reserve, pinned, containerReserveSkip = containerPlan.ResolveReserve(reserve, pinned, maximum)
-	signature := request.ResourceSignature
-	if signature == "" {
-		if computed, signatureErr := ResourceSignature(nil, nil, request.Argv); signatureErr == nil {
-			signature = computed
-		}
-	}
-	// §16.1/P2-2: a --delegate-ram parent scope is admitted and recorded against a
-	// namespaced signature so its small supervisor+framework footprint never
-	// collides with the whole-job history of the same argv run without
-	// --delegate-ram. Guarded on a non-empty signature: an unresolved argv has no
-	// per-command history to namespace, and bare-prefixing "" would instead pool
-	// every such run under one key.
-	if request.DelegateRAM && signature != "" {
-		signature = AitestParentSignaturePrefix + signature
-	}
-	commandKey := strings.TrimSpace(request.CommandKey)
-	if commandKey == "" {
-		commandKey = NormalizedResourceCommandKey(request.Argv, request.Label, request.DelegateRAM)
-	} else if request.DelegateRAM && !strings.HasPrefix(commandKey, AitestParentSignaturePrefix) {
-		commandKey = AitestParentSignaturePrefix + commandKey
-	}
+	signature, commandKey := ConfineHistoryKeys(request)
 	request.ResourceSignature = signature
 	request.CommandKey = commandKey
 	request.MemoryReserve = reserve

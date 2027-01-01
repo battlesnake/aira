@@ -98,8 +98,8 @@ func ResourceSignature(_, _, argv []string) (string, error) {
 // and leading directory/worktree paths stripped via NormaliseCommandKey). When
 // delegateRAM is true, the key is namespaced with AitestParentSignaturePrefix
 // so a --delegate-ram parent scope never inherits whole-job peak history.
-func NormalizedResourceCommandKey(argv []string, explicitLabel string, delegateRAM bool) string {
-	key, source := NormaliseCommandKey(argv, explicitLabel)
+func NormalizedResourceCommandKey(argv []string, delegateRAM bool) string {
+	key, source := NormaliseCommandKey(argv)
 	key = strings.TrimSpace(key)
 	if key == "" || key == "unknown" {
 		return ""
@@ -111,6 +111,34 @@ func NormalizedResourceCommandKey(argv []string, explicitLabel string, delegateR
 		return AitestParentSignaturePrefix + key
 	}
 	return key
+}
+
+// ConfineHistoryKeys returns the two keys a confined job is admitted under and its
+// run is recorded under: its exact signature and its command-key family. Both the
+// real and the ci-shim launch paths take them from here.
+func ConfineHistoryKeys(request ConfineRequest) (signature, commandKey string) {
+	signature = request.ResourceSignature
+	if signature == "" {
+		if computed, err := ResourceSignature(nil, nil, request.Argv); err == nil {
+			signature = computed
+		}
+	}
+	// §16.1/P2-2: a --delegate-ram parent scope is admitted and recorded against a
+	// namespaced signature so its small supervisor+framework footprint never
+	// collides with the whole-job history of the same argv run without
+	// --delegate-ram. Guarded on a non-empty signature: an unresolved argv has no
+	// per-command history to namespace, and bare-prefixing "" would instead pool
+	// every such run under one key.
+	if request.DelegateRAM && signature != "" {
+		signature = AitestParentSignaturePrefix + signature
+	}
+	commandKey = strings.TrimSpace(request.CommandKey)
+	if commandKey == "" {
+		commandKey = NormalizedResourceCommandKey(request.Argv, request.DelegateRAM)
+	} else if request.DelegateRAM && !strings.HasPrefix(commandKey, AitestParentSignaturePrefix) {
+		commandKey = AitestParentSignaturePrefix + commandKey
+	}
+	return signature, commandKey
 }
 
 // EstimateMemoryReserveWithFallback runs EstimateMemoryReserve on exact

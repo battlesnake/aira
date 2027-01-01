@@ -2918,7 +2918,7 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	waiter.run.Estimate, waiter.run.Unknown = estimateRunFor(request)
 	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, fastStats)
-	// Its own runs only: never the family, which --label can choose, nor a history that
+	// Its own runs only: never the family (other command lines of its program), nor a history that
 	// other command lines share because a value in the signature is redacted.
 	waiter.shortMeasured = measuredShort(request.stats) && !runner.SignatureHidesAValue(request.signature)
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)

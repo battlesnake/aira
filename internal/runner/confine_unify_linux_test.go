@@ -82,7 +82,7 @@ func TestAnonSamplerIgnoresPostExitZeroAndSub5msFallbackRespectsDescendants(t *t
 		if gotPeak.AnonPeak == nil || *gotPeak.AnonPeak != 48<<20 || gotPeak.CPUUS == nil || *gotPeak.CPUUS != 2000 {
 			t.Fatalf("peak report = %+v", gotPeak)
 		}
-		if gotRun.Containment != "enforced" || gotRun.CommandKey != "unit-check" || gotRun.AnonPeakBytes == nil || *gotRun.AnonPeakBytes != 48<<20 {
+		if gotRun.Containment != "enforced" || gotRun.Label != "unit-check" || gotRun.CommandKey != "sleep" || gotPeak.CommandKey != "sleep" || gotRun.AnonPeakBytes == nil || *gotRun.AnonPeakBytes != 48<<20 {
 			t.Fatalf("run report = %+v", gotRun)
 		}
 	})

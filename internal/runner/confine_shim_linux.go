@@ -81,25 +81,8 @@ func confineShim(ctx context.Context, request ConfineRequest, deps confineDeps, 
 	// --memory against. The daemon's own E_ADMIT_TOO_LARGE against the shim
 	// budget is what refuses an over-large charge, one gate instead of two.
 	reserve, pinned, containerReserveSkip = containerPlan.ResolveReserve(reserve, pinned, 0)
-	signature := request.ResourceSignature
-	if signature == "" {
-		if computed, signatureErr := ResourceSignature(nil, nil, request.Argv); signatureErr == nil {
-			signature = computed
-		}
-	}
-	// §16.1/P2-2, same as the real path: a --delegate-ram parent books the
-	// advisory ledger against a namespaced signature so its small
-	// supervisor+framework footprint never inherits the whole-job history of a
-	// plain run of the same argv (which would over-book the ledger here).
-	if request.DelegateRAM && signature != "" {
-		signature = AitestParentSignaturePrefix + signature
-	}
-	commandKey := strings.TrimSpace(request.CommandKey)
-	if commandKey == "" {
-		commandKey = NormalizedResourceCommandKey(request.Argv, request.Label, request.DelegateRAM)
-	} else if request.DelegateRAM && !strings.HasPrefix(commandKey, AitestParentSignaturePrefix) {
-		commandKey = AitestParentSignaturePrefix + commandKey
-	}
+	// Same keys as the real path (§16.1/P2-2 namespacing included).
+	signature, commandKey := ConfineHistoryKeys(request)
 	request.ResourceSignature = signature
 	request.CommandKey = commandKey
 	request.MemoryReserve = reserve
