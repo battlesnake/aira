@@ -774,18 +774,19 @@ func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *t
 	}, "top rows never populated")
 	waitForSimulationText(t, runtime, screen, "alpha")
 	// Top key-legend footer is visible on screen.
-	if screenText := simulationTextOnUI(t, runtime, screen); !strings.Contains(screenText, topPanelKeyLegend) {
-		t.Fatalf("screen lacks top key-legend footer %q:\n%s", topPanelKeyLegend, screenText)
+	const legend = "w pools · < sort left · > sort right · l logs · / filter · i inspect · Space pause"
+	if screenText := simulationTextOnUI(t, runtime, screen); !strings.Contains(screenText, legend) {
+		t.Fatalf("screen lacks top key-legend footer %q:\n%s", legend, screenText)
 	}
 
-	// 1. WasteHighlight colors ONLY RESERVATION cell yellow; non-waste keeps slot color.
+	// 1. A cell marked cellWarn colours ONLY RESERVATION cell yellow; non-waste keeps slot color.
 	// Also test InspectorOpen syncing immediately on selection change, and IsPoolHeader + Enter.
 	onUIDraw(t, runtime, func() struct{} {
 		panel := runtime.state.Panels[viewTop]
-		panel.Model.Rows[0].WasteHighlight = true
+		panel.Model.Rows[0].Styles = []string{6: cellWarn}
 		panel.Model.Rows[0].IsPoolHeader = true
 		panel.Model.Rows[0].InspectorText = "INSPECTOR-ALPHA: booked=8G rss=1G"
-		panel.Model.Rows[1].WasteHighlight = false
+		panel.Model.Rows[1].Styles = nil
 		panel.Model.Rows[1].InspectorText = "INSPECTOR-BRAVO: booked=2G rss=1G"
 		runtime.state.Panels[viewTop] = panel
 		runtime.state.Top.InspectorOpen = true
@@ -813,25 +814,25 @@ func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *t
 		}
 	})
 	if colors.wasteRes != tcell.ColorYellow || colors.normalRes == tcell.ColorYellow || colors.wasteName == tcell.ColorYellow {
-		t.Fatalf("WasteHighlight colors: %+v, want only waste RESERVATION yellow", colors)
+		t.Fatalf("cell colours: %+v, want only waste RESERVATION yellow", colors)
 	}
 	waitForSimulationText(t, runtime, screen, "INSPECTOR-ALPHA: booked=8G rss=1G")
 	// Selection change immediately updates inspector text.
 	keys.press(t, specialKey(tcell.KeyDown))
 	waitForSimulationText(t, runtime, screen, "INSPECTOR-BRAVO: booked=2G rss=1G")
 
-	// 2. Title badges ([PAUSED · Space to resume], [sort:ram], [filter:alpha]) + pause skips msgRefreshDue while `r` refreshes.
+	// 2. The paused badge, the sort marker and the filter note + pause skips msgRefreshDue while `r` refreshes.
 	onUIDraw(t, runtime, func() struct{} {
 		runtime.state.Top.Paused = true
-		runtime.state.Top.SortMode = topSortRAM
+		runtime.state.Top.Sort = topSort{}.to(topColumnNamed(t, "RAM"))
 		runtime.state.Top.FilterText = "alpha"
 		runtime.render()
 		return struct{}{}
 	})
 	screenText := simulationTextOnUI(t, runtime, screen)
-	for _, badge := range []string{"[PAUSED · Space to resume]", "[sort:ram]", "[filter:alpha]"} {
+	for _, badge := range []string{"[PAUSED · Space to resume]", `filter "alpha": `} {
 		if !strings.Contains(screenText, badge) {
-			t.Fatalf("top panel title missing badge %q:\n%s", badge, screenText)
+			t.Fatalf("top view does not show %q:\n%s", badge, screenText)
 		}
 	}
 	beforeCalls := dispatcher.calls.Load()
@@ -851,7 +852,7 @@ func TestTopUIControlsWasteHighlightPauseFilterPoolInspectorAndAsyncLogTail(t *t
 	onUIDraw(t, runtime, func() struct{} {
 		runtime.state.Top.Paused = true
 		runtime.state.Top.FilterText = ""
-		runtime.state.Top.SortMode = topSortSlot
+		runtime.state.Top.Sort = topSort{}
 		runtime.tables[viewTop].Select(2, 0)
 		runtime.state = onTopHighlight(runtime.state, 2)
 		return struct{}{}

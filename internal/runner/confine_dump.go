@@ -83,6 +83,9 @@ type ConfineDumpQueueRow struct {
 	AvailableBytes      *int64 `json:"available_bytes,omitempty"`
 	NegativeAvailable   bool   `json:"negative_available"`
 	CPUOutstandingCores int64  `json:"cpu_outstanding_cores"`
+	// CPUOverbookedCores is the part of CPUOutstandingCores held beyond the ceiling
+	// by the small-job lane (AIRA-438); the ceiling binds only the rest.
+	CPUOverbookedCores  int64  `json:"cpu_overbooked_cores,omitempty"`
 	CPUCeilingCores     int64  `json:"cpu_ceiling_cores"`
 	QueuedCount         int    `json:"queued_count"`
 	OldestBlockedWaitMS *int64 `json:"oldest_blocked_wait_ms,omitempty"`
@@ -120,9 +123,12 @@ type ConfineDumpWaiterRow struct {
 	ReserveBytes int64  `json:"reserve_bytes"`
 	PinBytes     *int64 `json:"pin_bytes,omitempty"`
 	CPUCores     int64  `json:"cpu_cores"`
-	State        string `json:"state"`
-	Outcome      string `json:"outcome"`
-	WaitMS       int64  `json:"wait_ms"`
+	// CPUOverbooked: the CPUCores of this row are not charged to the CPU slot
+	// ceiling (AIRA-438).
+	CPUOverbooked bool   `json:"cpu_overbooked,omitempty"`
+	State         string `json:"state"`
+	Outcome       string `json:"outcome"`
+	WaitMS        int64  `json:"wait_ms"`
 }
 
 // ConfineDumpResult is the whole `confine-dump` reply, mirroring

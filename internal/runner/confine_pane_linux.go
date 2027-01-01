@@ -4,13 +4,18 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -148,11 +153,14 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 // tmuxWindowNames returns "<server pid> <pane id>" -> raw window name for every
-// pane on the server behind socket.
+// pane on the server behind socket. An error is a sentence for the operator.
 func tmuxWindowNames(ctx context.Context, socket string) (map[string]string, error) {
 	path, err := exec.LookPath("tmux")
 	if err != nil {
-		return nil, err
+		return nil, errors.New("tmux is not installed")
+	}
+	if _, err := os.Stat(socket); errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("the tmux socket %s is missing", socket)
 	}
 	ctx, cancel := context.WithTimeout(ctx, confineTmuxTimeout)
 	defer cancel()
@@ -161,9 +169,14 @@ func tmuxWindowNames(ctx context.Context, socket string) (map[string]string, err
 	// would keep Output() waiting past the timeout.
 	cmd.WaitDelay = 100 * time.Millisecond
 	out := &cappedBuffer{max: confineTmuxOutputLimit}
-	cmd.Stdout = out
+	diagnostic := &cappedBuffer{max: 4096}
+	cmd.Stdout, cmd.Stderr = out, diagnostic
 	if err := cmd.Run(); err != nil {
-		return nil, err
+		line, _, _ := strings.Cut(strings.TrimSpace(diagnostic.buf.String()), "\n")
+		if ctx.Err() != nil {
+			line = "no answer within " + confineTmuxTimeout.String()
+		}
+		return nil, fmt.Errorf("tmux list-panes failed: %s", cmp.Or(line, err.Error()))
 	}
 	names := make(map[string]string)
 	for _, line := range strings.Split(out.buf.String(), "\n") {
@@ -202,6 +215,31 @@ func confinePaneLabel(name, paneID string) string {
 	return label
 }
 
+// startConfineSessionName asks tmux, in the background, for the name of the window
+// this supervisor was launched from (AIRA-434: the run report keeps it, so a
+// session with no job can still be named). The reader it returns never waits: ""
+// means not in tmux, or no answer yet.
+func startConfineSessionName() func() string {
+	ref, lookup := parseConfineTmuxRef([]byte("TMUX=" + os.Getenv("TMUX") + "\x00TMUX_PANE=" + os.Getenv("TMUX_PANE")))
+	if lookup != paneInTmux {
+		return func() string { return "" }
+	}
+	var label atomic.Pointer[string]
+	go func() {
+		names, err := tmuxWindowNames(context.Background(), ref.socket)
+		if name, ok := names[ref.key()]; err == nil && ok {
+			resolved := confinePaneLabel(name, ref.pane)
+			label.Store(&resolved)
+		}
+	}()
+	return func() string {
+		if resolved := label.Load(); resolved != nil {
+			return *resolved
+		}
+		return ""
+	}
+}
+
 // resolveConfinePanes sets Pane (or names "pane" unevaluated) on every record in
 // refs, calling tmux at most once per distinct server socket.
 func resolveConfinePanes(ctx context.Context, byID map[string]ConfineRecord, refs map[string]confineTmuxRef, notInTmux map[string]bool, unestablished map[string]bool,
@@ -210,13 +248,13 @@ func resolveConfinePanes(ctx context.Context, byID map[string]ConfineRecord, ref
 		names = tmuxWindowNames
 	}
 	bySocket := make(map[string]map[string]string)
-	failed := make(map[string]bool)
+	failed := make(map[string]string)
 	for scopeID, ref := range refs {
-		if _, done := bySocket[ref.socket]; !done && !failed[ref.socket] {
+		if _, done := bySocket[ref.socket]; !done && failed[ref.socket] == "" {
 			if table, err := names(ctx, ref.socket); err == nil {
 				bySocket[ref.socket] = table
 			} else {
-				failed[ref.socket] = true
+				failed[ref.socket] = err.Error()
 			}
 		}
 		record := byID[scopeID]
@@ -224,6 +262,7 @@ func resolveConfinePanes(ctx context.Context, byID map[string]ConfineRecord, ref
 			label := confinePaneLabel(name, ref.pane)
 			record.Pane = &label
 		} else {
+			record.PaneError = failed[ref.socket]
 			record.UnevaluatedFields = append(record.UnevaluatedFields, "pane")
 		}
 		byID[scopeID] = record

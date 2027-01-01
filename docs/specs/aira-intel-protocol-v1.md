@@ -15,7 +15,7 @@
    - If the optional GPU sidecar is unavailable, saturated, or fails mechanical verification after bounded retries, `aira_scout` strips unverified LLM prose and returns `status: "partial_facts_only"` with verified deterministic facts and explicit `gaps[]`.
 3. **Worktree truth wins over `master`:** Every repo-scoped RPC carries both `repo_common_dir` and `worktree_dir`. Base indexes are shared per `repo_common_dir` (keyed by git blob SHA); dirty/branch files in `worktree_dir` synchronously shadow base rows before answers are returned.
 4. **Explicit `scope_dir` (AIRA-82):** On MCP, `scope_dir` is a face-only absolute directory argument used by Go to resolve `repo_common_dir` and `worktree_dir`. Relative `scope_dir` is refused on MCP (`E_ARGUMENT_INVALID`).
-5. **MCP budget & read-only tools:** All 5 intel MCP tools set `readOnlyHint: true`, `destructiveHint: false`. `mcpServerInstructions` in `cmd/aira/mcp.go` must remain `<= 1,536` bytes; detailed usage lives in `aira skill guide intel`.
+5. **MCP budget & read-only tools:** All 5 intel MCP tools set `readOnlyHint: true`, `destructiveHint: false`. `mcpServerInstructions` in `cmd/aira/mcp.go` must remain `<= 1,700` bytes; detailed usage lives in `aira skill guide intel`.
 6. **Local-only & secret-redacted:** Sockets are Unix domain (`0600`) or `127.0.0.1`. Log/doc slices run deterministic secret redaction (`redact_secrets`) before reaching any LLM prompt, cache row, or response.
 
 ---

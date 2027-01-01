@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +27,7 @@ var confineRunFields = map[string]bool{
 	"booked_bytes": true, "cap_bytes": true, "cpu_reserved": true, "reserve_basis": true,
 	"anon_peak_bytes": true, "cgroup_peak_bytes": true,
 	"cpu_user_us": true, "cpu_sys_us": true, "rusage_maxrss_bytes": true,
+	"repo_name": true, "session_name": true,
 }
 
 func (s *Server) pruneConfineTables(ctx context.Context) {
@@ -118,6 +121,36 @@ func (s *Server) confineStats(args map[string]any) core.Response {
 		return core.Response{Code: code, Error: err.Error()}
 	}
 	if result.Verdict == "unevaluated" {
+		return core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, Data: result}
+	}
+	return core.Response{OK: true, Code: "OK", Data: result}
+}
+
+// confineSessions handles the project-less "confine-sessions" query verb
+// (AIRA-434): the sessions the run history knows, for the Tiers screen of
+// `aira top`. A read that fails or times out is unevaluated, never an empty list.
+func (s *Server) confineSessions(args map[string]any) core.Response {
+	if err := runner.ValidateConfineOwner(stringArg(args, "owner")); err != nil {
+		return confineManagementError(fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: owner: %w", err))
+	}
+	sinceMS, err := runner.ParseConfineSessionsSince(stringArg(args, "since"), time.Now().UTC())
+	if err != nil {
+		return confineManagementError(err)
+	}
+	result := runner.ConfineSessionsResult{Verdict: "pass", SinceMS: sinceMS, Sessions: []runner.ConfineSession{}}
+	if s.db == nil {
+		err = errors.New("the state database is unavailable")
+	} else {
+		var marked []string
+		if tiers := s.tiers.Load(); tiers != nil {
+			marked = slices.Collect(maps.Keys(*tiers))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), dumpHistoryTimeout)
+		defer cancel()
+		result.Sessions, err = s.db.ConfineSessions(ctx, sinceMS, marked)
+	}
+	if err != nil {
+		result.Verdict, result.Reason, result.Sessions = "unevaluated", "the run history was not read: "+err.Error(), []runner.ConfineSession{}
 		return core.Response{OK: true, Code: "UNEVALUATED", Exit: 3, Data: result}
 	}
 	return core.Response{OK: true, Code: "OK", Data: result}

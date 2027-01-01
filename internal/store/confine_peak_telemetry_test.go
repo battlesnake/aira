@@ -138,8 +138,8 @@ func TestConfinePeakHistoryTelemetryChangesNothingElse(t *testing.T) {
 				t.Fatal(err)
 			}
 			gotWithoutWall := got
-			gotWithoutWall.P80WallMS = 0
-			gotWithoutWall.WallSampleCount = 0
+			gotWithoutWall.P10RunMS, gotWithoutWall.P50RunMS, gotWithoutWall.P80WallMS, gotWithoutWall.P90RunMS = 0, 0, 0, 0
+			gotWithoutWall.WallSampleCount, gotWithoutWall.TimedRuns = 0, 0
 			if gotWithoutWall != want {
 				t.Fatalf("%s: history RAM fields with telemetry %+v != without %+v", signature, got, want)
 			}

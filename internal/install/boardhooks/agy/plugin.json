@@ -1,6 +1,6 @@
 {
   "name": "aira-board",
-  "description": "Checks the local AIRA message board after each turn and nudges the agent when unread messages are waiting.",
+  "description": "Checks the local AIRA message board at the start and end of each turn and tells the agent about unread messages.",
   "author": {
     "name": "aira"
   }

@@ -28,7 +28,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			"operation": {
 				Type:        "string",
 				Enum:        ops,
-				Description: "Board operation: post, ack, nack, done, seen, poll, subscribe, unsubscribe, agents, ls, show, close, redact, or commit",
+				Description: "Board operation: post, ack, nack, done, poll, subscribe, unsubscribe, agents, ls, show, close, or redact",
 			},
 			"agent": {
 				Type:        "string",
@@ -41,7 +41,7 @@ func registerMsgMCPTool(server *mcpServer) {
 			"msg_ids": {
 				Type:        "array",
 				Items:       map[string]string{"type": "string"},
-				Description: "Batch target message IDs for ack, nack, done, or seen",
+				Description: "Batch target message IDs for ack, nack, or done",
 			},
 			"body": {
 				Type:        "string",
@@ -54,6 +54,18 @@ func registerMsgMCPTool(server *mcpServer) {
 			"from": {
 				Type:        "string",
 				Description: "Sender agent filter for ls",
+			},
+			"all": {
+				Type:        "boolean",
+				Description: "On post: send to every session on this machine, once each, instead of to or project. Only for machine-wide conditions (disk, memory, an outage), not project talk",
+			},
+			"dry_run": {
+				Type:        "boolean",
+				Description: "On post: report who would receive it and store nothing",
+			},
+			"harness": {
+				Type:        "string",
+				Description: "On agents: only sessions of this harness (claude, agy, codex, opencode, or unknown for a chosen name)",
 			},
 			"project": {
 				Type:        "string",
@@ -111,23 +123,15 @@ func registerMsgMCPTool(server *mcpServer) {
 			},
 			"reason": {
 				Type:        "string",
-				Description: "Receipt reason (required for nack, optional for ack/done, forbidden for seen)",
+				Description: "Receipt reason (required for nack, optional for ack/done)",
 			},
 			"since": {
 				Type:        "integer",
-				Description: "Explicit starting sequence number for poll or ls",
-			},
-			"commit_seq": {
-				Type:        "integer",
-				Description: "Commit previous cursor sequence atomically on poll",
-			},
-			"auto_commit": {
-				Type:        "boolean",
-				Description: "Commit delivered cursor atomically on poll",
+				Description: "Explicit starting sequence number for poll or ls; on poll it marks nothing read",
 			},
 			"peek": {
 				Type:        "boolean",
-				Description: "Inspect inbox/receipts without mutating cursor on poll",
+				Description: "Look at the unread items on poll without marking them read",
 			},
 			"receipts_for": {
 				Type:        "string",
@@ -162,14 +166,6 @@ func registerMsgMCPTool(server *mcpServer) {
 				Type:        "boolean",
 				Description: "Force closing another agent's message on close",
 			},
-			"seq": {
-				Type:        "integer",
-				Description: "Sequence number to commit on commit",
-			},
-			"reset": {
-				Type:        "boolean",
-				Description: "Allow rewinding committed cursor on commit",
-			},
 		},
 		Required: []string{"operation"},
 	}
@@ -177,7 +173,7 @@ func registerMsgMCPTool(server *mcpServer) {
 	binding := mcpToolBinding{
 		tool: mcpTool{
 			Name:        core.MsgMCPToolName,
-			Description: "Machine-wide, out-of-git agent messageboard (post, receipts ack/nack/done/seen, poll with optional bounded wait_ms 0..25000, subscribe/unsubscribe, agents, ls, show, close, redact, commit). Projectless; requires explicit agent or attested session env.",
+			Description: "Machine-wide, out-of-git agent messageboard (post, receipts ack/nack/done, poll with optional bounded wait_ms 0..25000, subscribe/unsubscribe, agents, ls, show, close, redact). Projectless; requires explicit agent or attested session env.",
 			InputSchema: schema,
 			Annotations: mcpToolAnnotations{
 				ReadOnlyHint:    false,
@@ -310,6 +306,14 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if err != nil {
 			return core.Response{}, err
 		}
+		all, err := decodeOptBool(values, "all")
+		if err != nil {
+			return core.Response{}, err
+		}
+		dryRun, err := decodeOptBool(values, "dry_run")
+		if err != nil {
+			return core.Response{}, err
+		}
 		var ttlVal int64
 		if ttl != nil {
 			ttlVal = *ttl
@@ -326,13 +330,19 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 			TTLSeconds:     ttlVal,
 			ExpiresAt:      expiresAt,
 			IdempotencyKey: idemKey,
+			All:            all != nil && *all,
+			DryRun:         dryRun != nil && *dryRun,
 		})
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
-		return dispatch(ctx, req), nil
+		resp := dispatch(ctx, req)
+		if dryRun != nil && *dryRun {
+			resp = requireDryRun(resp)
+		}
+		return resp, nil
 
-	case "ack", "nack", "done", "seen":
+	case "ack", "nack", "done":
 		agent, idErr := resolveMCPBoardAgent(values)
 		if idErr != nil {
 			return boardErrorResponse(idErr), nil
@@ -381,14 +391,6 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if err != nil {
 			return core.Response{}, err
 		}
-		commitSeq, err := decodeOptInt64(values, "commit_seq")
-		if err != nil {
-			return core.Response{}, err
-		}
-		autoCommit, err := decodeOptBool(values, "auto_commit")
-		if err != nil {
-			return core.Response{}, err
-		}
 		peek, err := decodeOptBool(values, "peek")
 		if err != nil {
 			return core.Response{}, err
@@ -422,8 +424,6 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		in := domain.PollInput{
 			Agent:       agent,
 			Since:       since,
-			CommitSeq:   commitSeq,
-			AutoCommit:  autoCommit != nil && *autoCommit,
 			Peek:        peek != nil && *peek,
 			ReceiptsFor: receiptsFor,
 			Full:        full != nil && *full,
@@ -482,7 +482,11 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if err != nil {
 			return core.Response{}, err
 		}
-		req, reqErr := core.BuildMsgAgentsRequest(project)
+		harness, err := decodeOptString(values, "harness")
+		if err != nil {
+			return core.Response{}, err
+		}
+		req, reqErr := core.BuildMsgAgentsRequest(project, harness)
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
@@ -559,7 +563,11 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		if full != nil {
 			fullVal = *full
 		}
-		req, reqErr := core.BuildMsgShowRequest(msgID, fullVal)
+		reader, idErr := resolveMCPBoardAgent(values)
+		if idErr != nil && domain.BoardErrorCode(idErr) != domain.CodeMsgAgentRequired {
+			return boardErrorResponse(idErr), nil
+		}
+		req, reqErr := core.BuildMsgShowRequest(msgID, reader, fullVal)
 		if reqErr != nil {
 			return boardErrorResponse(reqErr), nil
 		}
@@ -606,31 +614,6 @@ func handleMCPMsg(ctx context.Context, values map[string]json.RawMessage, dispat
 		}
 		return dispatch(ctx, req), nil
 
-	case "commit":
-		agent, idErr := resolveMCPBoardAgent(values)
-		if idErr != nil {
-			return boardErrorResponse(idErr), nil
-		}
-		seq, err := decodeOptInt64(values, "seq")
-		if err != nil {
-			return core.Response{}, err
-		}
-		if seq == nil {
-			return boardErrorResponse(&domain.BoardError{Code: domain.CodeMsgInvalid, Message: "operation \"commit\" requires seq"}), nil
-		}
-		reset, err := decodeOptBool(values, "reset")
-		if err != nil {
-			return core.Response{}, err
-		}
-		req, reqErr := core.BuildMsgCommitRequest(domain.CommitCursorInput{
-			Agent: agent,
-			Seq:   *seq,
-			Reset: reset != nil && *reset,
-		})
-		if reqErr != nil {
-			return boardErrorResponse(reqErr), nil
-		}
-		return dispatch(ctx, req), nil
 	}
 
 	return core.Response{}, fmt.Errorf("E_ARGUMENT_INVALID: unknown operation %q", op)

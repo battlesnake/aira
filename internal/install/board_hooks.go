@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"aira/internal/daemon"
+	"aira/internal/domain"
+	"aira/internal/runner"
 	"aira/internal/store"
 )
 
@@ -139,6 +141,22 @@ func installBoardHooks(d installDeps, opts installOpts) error {
 	return writeBoardHooks(d, home, opts.boardHooks, opts.dryRun)
 }
 
+// runBoardWake switches off or on all wakes of stopped sessions. The installed
+// hooks stay, and turn notices go on.
+//
+// covers: AIRA-435
+func runBoardWake(d installDeps, value string) error {
+	paths, err := d.daemonPaths()
+	if err == nil {
+		err = d.boardWake(paths, value == "off")
+	}
+	if err != nil {
+		return unavailable(fmt.Errorf("the daemon did not take --board-wake=%s: %w", value, err))
+	}
+	d.logf("board wake: %s", value)
+	return nil
+}
+
 func resolveBoardHookTargets(d installDeps, home, spec string) ([]string, error) {
 	switch spec {
 	case boardHooksAll:
@@ -233,12 +251,12 @@ func planBoardHookInstall(d installDeps, home, harness, executable string) {
 	switch harness {
 	case HarnessClaude:
 		path := claudeSettingsPath(home)
-		d.logf("planned: board hooks (%s): merge Stop hook into %s (%s)", harness, path, boardHookCommand(executable, harness))
+		d.logf("planned: board hooks (%s): merge Stop, UserPromptSubmit, SessionStart and SessionEnd hooks into %s (%s)", harness, path, boardHookCommand(executable, harness))
 	case HarnessCodex:
 		codexRoot := codexConfigRoot(d, home)
 		path := codexHooksPath(d, home)
 		checkCodexConfigTOML(d, codexRoot)
-		d.logf("planned: board hooks (%s): merge Stop hook into %s (%s)", harness, path, boardHookCommand(executable, harness))
+		d.logf("planned: board hooks (%s): merge Stop and UserPromptSubmit hooks into %s (%s)", harness, path, boardHookCommand(executable, harness))
 		d.logf("codex: trust %s via /hooks in Codex CLI (and ensure [features] hooks = true if disabled)", path)
 	case HarnessAgy:
 		dir := agyPluginDir(home)
@@ -280,7 +298,7 @@ func installSingleBoardHook(d installDeps, home, harness, executable string, pre
 			return boardHookHarnessRecord{}, err
 		}
 		d.logf("codex: trust %s via /hooks in Codex CLI (and ensure [features] hooks = true if disabled)", rec.Path)
-		return rec, nil
+		return rec, recordCodexWake(d)
 	case HarnessAgy:
 		return installAgyBoardPlugin(d, home, executable)
 	case HarnessOpenCode:
@@ -288,6 +306,54 @@ func installSingleBoardHook(d installDeps, home, harness, executable string, pre
 	default:
 		return boardHookHarnessRecord{}, argumentInvalid(fmt.Sprintf("unknown board hook harness %q", harness))
 	}
+}
+
+// recordCodexWake tells the daemon where codex is, so that it can wake a Codex
+// session. Without codex on PATH it records nothing and does not fail.
+//
+// covers: AIRA-435
+func recordCodexWake(d installDeps) error {
+	paths, err := d.daemonPaths()
+	if err != nil {
+		return unavailable(err)
+	}
+	binary, err := d.lookPath("codex")
+	if err == nil {
+		binary, err = d.abs(binary)
+	}
+	if err != nil {
+		// This one shell may lack it, so an earlier record stays.
+		d.logf("warning: codex: not found on PATH (%v); a stopped Codex session is woken only through a codex recorded earlier (see `aira install --status`); `aira install --board-hooks=codex` records it", err)
+		return nil
+	}
+	rec := runner.CodexWake{Binary: binary}
+	if d.getenv != nil {
+		rec.Home = strings.TrimSpace(d.getenv("CODEX_HOME"))
+	}
+	encoded, err := marshalJSONNoEscape(rec)
+	if err != nil {
+		return unavailable(err)
+	}
+	path := runner.CodexWakePathFor(paths.StateHome)
+	if err := d.mkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return unavailable(err)
+	}
+	if err := atomicWriteFileMode(d, path, encoded, 0o600); err != nil {
+		return unavailable(err)
+	}
+	d.logf("codex: the daemon wakes a stopped session with %s queue", binary)
+	return nil
+}
+
+func removeCodexWake(d installDeps) error {
+	paths, err := d.daemonPaths()
+	if err == nil {
+		err = d.remove(runner.CodexWakePathFor(paths.StateHome))
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return unavailable(fmt.Errorf("remove the codex wake record: %w", err))
+	}
+	return nil
 }
 
 func removeBoardHooks(d installDeps, home string, dryRun bool) error {
@@ -310,6 +376,11 @@ func removeBoardHooks(d installDeps, home string, dryRun bool) error {
 		case HarnessCodex:
 			if err := removeJSONBoardHook(d, codexConfigRoot(d, home), codexHooksPath(d, home), HarnessCodex, prev.Command, !trustManifest, dryRun); err != nil {
 				return err
+			}
+			if !dryRun {
+				if err := removeCodexWake(d); err != nil {
+					return err
+				}
 			}
 		case HarnessAgy:
 			preserved, err := removeAgyBoardPlugin(d, home, dryRun)
@@ -385,6 +456,7 @@ func reportBoardHooksStatus(d installDeps) {
 	)
 
 	reportBoardHookChecks(d, statuses)
+	reportBoardWake(d)
 
 	seenBinaries := map[string]bool{}
 	var binaries []string
@@ -436,10 +508,52 @@ func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
 		d.logf("board hook checks: none counted yet for any harness")
 		return
 	}
+	line, totals := countsPerHarness(report, daemon.VerbUseHookCheck)
+	var unseen []string
+	for _, h := range allBoardHookHarnesses {
+		if totals[h] == 0 && statuses[h].state != "absent" {
+			unseen = append(unseen, h)
+		}
+	}
+	d.logf("board hook checks, last %d days (counting since %s): %s", boardHookChecksDays, report.CountingSince, line)
+	for _, h := range unseen {
+		d.logf("board hooks detail: %s: installed, but no check was counted: either %s has not finished a turn since, or it does not load or run the hook", h, h)
+	}
+	line, _ = countsPerHarness(report, daemon.VerbUseBoardWake)
+	d.logf("board wakes, last %d days: %s", boardHookChecksDays, line)
+}
+
+// reportBoardWake says whether stopped sessions are woken and which could be now.
+//
+// covers: AIRA-435
+func reportBoardWake(d installDeps) {
+	paths, err := d.daemonPaths()
+	var board domain.ListAgentsResult
+	if err == nil {
+		board, err = d.boardAgents(paths)
+	}
+	if err != nil {
+		d.logf("board wake: unevaluated (%v)", err)
+		return
+	}
+	state, codex := "on", "no program recorded"
+	if board.WakeOff {
+		state = "off"
+	}
+	if rec, ok := runner.ReadCodexWake(runner.CodexWakePathFor(paths.StateHome)); ok {
+		codex = rec.Binary + " queue"
+	}
+	d.logf("board wake: %s; sessions connected now: claude=%d, agy=%d, opencode=%d; codex: %s",
+		state, board.Connected[HarnessClaude], board.Connected[HarnessAgy], board.Connected[HarnessOpenCode], codex)
+}
+
+// countsPerHarness sums the counted verbs prefix and prefix-<outcome> of each
+// harness, as text and as totals.
+func countsPerHarness(report store.VerbUseReport, prefix string) (string, map[string]int64) {
 	totals, outcomes := map[string]int64{}, map[string]map[string]int64{}
 	for _, row := range report.Rows {
-		suffix, isCheck := strings.CutPrefix(row.Verb, daemon.VerbUseHookCheck)
-		if !isCheck {
+		suffix, counted := strings.CutPrefix(row.Verb, prefix)
+		if !counted {
 			continue
 		}
 		totals[row.Harness] += row.Count
@@ -450,7 +564,7 @@ func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
 			outcomes[row.Harness][outcome] += row.Count
 		}
 	}
-	var line, unseen []string
+	var line []string
 	for _, h := range allBoardHookHarnesses {
 		text := fmt.Sprintf("%s=%d", h, totals[h])
 		if len(outcomes[h]) > 0 {
@@ -461,14 +575,8 @@ func reportBoardHookChecks(d installDeps, statuses map[string]boardHookStatus) {
 			text += " (" + strings.Join(parts, ", ") + ")"
 		}
 		line = append(line, text)
-		if totals[h] == 0 && statuses[h].state != "absent" {
-			unseen = append(unseen, h)
-		}
 	}
-	d.logf("board hook checks, last %d days (counting since %s): %s", boardHookChecksDays, report.CountingSince, strings.Join(line, ", "))
-	for _, h := range unseen {
-		d.logf("board hooks detail: %s: installed, but no check was counted: either %s has not finished a turn since, or it does not load or run the hook", h, h)
-	}
+	return strings.Join(line, ", "), totals
 }
 
 func xdgConfigHome(d installDeps, home string) string {

@@ -93,6 +93,7 @@ type Server struct {
 
 	mu     sync.Mutex
 	db     *store.DB
+	trends trendsCache // AIRA-442
 	scopes map[string]*scopeEntry
 	// ejecting is the in-memory guard spanning eject preconditions through the
 	// committed tombstone. Scope construction and discovery fail closed while a
@@ -121,6 +122,11 @@ type Server struct {
 	watchPollInterval  time.Duration
 	boardNotifier      boardNotifier
 	msgWaitSlots       chan struct{}
+	boardWaitersMu     sync.Mutex
+	boardWaiters       map[string]*boardWaiter   // by agent
+	pluginSessions     map[string]*pluginSession // by agent, under boardWaitersMu
+	boardWakes         sync.WaitGroup            // decisions that no connection waits for
+	codexQueueLimit    time.Duration
 	admitSlots         chan struct{}
 	admitPollInterval  time.Duration
 	admitFreezeMaxHold time.Duration
@@ -141,6 +147,9 @@ type Server struct {
 	// does not set them) admits exactly as before.
 	smallLaneCap    int64
 	smallLaneJobMax int64
+	// AIRA-438. How many CPU slots beyond the ceiling the lane may hand to jobs
+	// measured short; 0 is off. Read it through laneCPUOverbookLimit.
+	smallLaneCPUOverbook int64
 	// smallLaneGrantObserver is a TEST seam (nil in production): called under
 	// queue.mu at every lane grant with the reference waiter (nil when none) and
 	// the small occupancy guard G was judged on, so a property test can check the
@@ -150,8 +159,10 @@ type Server struct {
 	// published by pointer, nil = unevaluated (ci-shim, a failed load, a Server
 	// built without Serve). tiersMu serialises the setter end to end; no admission
 	// lock is ever taken under it, and it is never taken under one.
-	tiers   atomic.Pointer[map[string]sessionTier]
-	tiersMu sync.Mutex
+	tiers atomic.Pointer[map[string]runner.SessionTier]
+	// repoNames resolves the listing's directories to repositories (AIRA-434).
+	repoNames repoNameCache
+	tiersMu   sync.Mutex
 	// replaceSessionTiersFn is a TEST seam (nil in production, which writes
 	// through s.db): a set's store write, so a test can fail or pause it.
 	replaceSessionTiersFn func(context.Context, map[string]string) error
@@ -342,7 +353,8 @@ func NewServer(paths Paths) *Server {
 		projectUses: map[string]int{},
 		watchSlots:  make(chan struct{}, watchMaxConcurrent), watchPollInterval: defaultWatchPollInterval,
 		msgWaitSlots: make(chan struct{}, domain.MaxMsgWaitSlots),
-		admitSlots:   make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
+		boardWaiters: make(map[string]*boardWaiter), pluginSessions: make(map[string]*pluginSession), codexQueueLimit: codexQueueLimit,
+		admitSlots: make(chan struct{}, admitGlobalMax), admitPollInterval: defaultAdmitPollInterval,
 		admitFreezeMaxHold:           defaultAdmitFreezeMaxHold,
 		restartFreeze:                defaultRestartFreeze,
 		admitSliceHeadroomBase:       admitSliceHeadroomBaseDefault,
@@ -501,6 +513,11 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		return err
 	}
 	s.smallLaneCap, s.smallLaneJobMax = laneCap, laneJobMax
+	laneCPUOverbook, err := laneCPUOverbookFromEnv(s.cpuCeiling())
+	if err != nil {
+		return err
+	}
+	s.smallLaneCPUOverbook = laneCPUOverbook
 	log.Print(s.smallLaneStartupLine())
 	measuredMode, err := measuredAdmitModeFromEnv()
 	if err != nil {
@@ -721,6 +738,12 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		defer close(admitObserverDone)
 		s.runAdmitObserver(admitObserverCtx)
 	}()
+	boardWakeCtx, cancelBoardWakes := context.WithCancel(ctx)
+	boardWakesDone := make(chan struct{})
+	go func() {
+		defer close(boardWakesDone)
+		s.runBoardWakes(boardWakeCtx)
+	}()
 	// S13 restart-recovery timer (design §4 gate P1-A). At freeze-end it wakes every
 	// queue so a waiter blocked PURELY by the restart freeze re-evaluates at once rather
 	// than at the next poll tick. Cancelled on shutdown. (S13 removed the second phase —
@@ -775,6 +798,7 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 	cancelOOMSteer()
 	cancelAutoResize()
 	cancelAdmitObserver()
+	cancelBoardWakes()
 	cancelRestartFreeze()
 	_ = listener.Close()
 	drained := make(chan struct{})
@@ -791,6 +815,8 @@ func (s *Server) Serve(ctx context.Context) (returnErr error) {
 		<-steerDone
 		<-autoResizeDone
 		<-admitObserverDone
+		<-boardWakesDone
+		s.boardWakes.Wait()
 		<-restartFreezeDone
 		close(drained)
 	}()
@@ -1061,6 +1087,20 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		wrote = s.reply(conn, responseFrame(s.confineStats(request.Request.Args)))
 		return
 	}
+	if verb == "confine-sessions" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		wrote = s.reply(conn, responseFrame(s.confineSessions(request.Request.Args)))
+		return
+	}
+	if verb == "confine-trends" {
+		if s.OnRequest != nil {
+			s.OnRequest(request.Scope, request.Request)
+		}
+		wrote = s.reply(conn, responseFrame(s.confineTrends(request.Request.Args)))
+		return
+	}
 	if verb == "confine-wait" {
 		if s.OnRequest != nil {
 			s.OnRequest(request.Scope, request.Request)
@@ -1143,12 +1183,12 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 				_, _ = conn.Read(one[:])
 				cancelConn()
 			}()
-			response := s.handleBoardRequest(connCtx, verb, request.Request.Args)
-			cancelConn()
-			wrote = s.reply(conn, responseFrame(response))
-			return
+			ctx = connCtx
+			defer cancelConn()
 		}
-		wrote = s.reply(conn, responseFrame(s.handleBoardRequest(ctx, verb, request.Request.Args)))
+		response, written := s.serveBoard(ctx, verb, request.Request.Args)
+		wrote = s.reply(conn, responseFrame(response))
+		written(wrote)
 		return
 	}
 	if scope.ProjectID != "" {

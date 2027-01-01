@@ -1,5 +1,10 @@
 # Session priority tiers: high / medium / low sessions in admission order (AIRA-381)
 
+> **Superseded in part by [2026-12-30-aira-top-eta-tiers-mouse.md](../../plans/2026-12-30-aira-top-eta-tiers-mouse.md)
+> (AIRA-434).** There are five tiers (`highest`, `high`, `medium`, `low`, `lowest`), written once in
+> `internal/runner/session_tier.go`, and decision D3 ("LOW waits, no promotion") is struck: a waiting job moves up one
+> tier for every 20 minutes it has waited.
+
 Status: plan, round 6 (final cut), for the Fable plan gate; order only (D6). AIRA-381, v0.47;
 correctness-critical (two-loop, Opus builds, Fable and Sol review). Builds on AIRA-307/309
 (`2026-10-13-aira-queue-order-design.md`), AIRA-340 (`--priority high`) and AIRA-350

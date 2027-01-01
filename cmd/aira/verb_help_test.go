@@ -75,7 +75,7 @@ func TestVerbHelpIsAnsweredForEveryVerbBeforeDispatch(t *testing.T) {
 		"ls":           {"list", "list"},
 		"new":          {"create", "create"},
 		"get":          {"show", "show"},
-		"confine":      {"confine", "confine-budget", "confine-dump", "confine-front", "confine-kill", "confine-list", "confine-resize", "confine-session-tier", "confine-stats", "confine-status"},
+		"confine":      {"confine", "confine-budget", "confine-dump", "confine-front", "confine-kill", "confine-list", "confine-resize", "confine-session-tier", "confine-sessions", "confine-stats", "confine-status", "confine-trends"},
 		"worktree":     {"worktree-audit", "worktree-register"},
 		"confine-list": {"confine-list"},
 	}

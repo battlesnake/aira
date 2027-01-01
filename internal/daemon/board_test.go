@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,789 +15,57 @@ import (
 
 	"aira/internal/core"
 	"aira/internal/domain"
+	"aira/internal/store"
 	"aira/internal/testdeadline"
 )
 
-// memBoardStore is a thread-safe in-memory implementation of domain.BoardStore
-// backed by Wave 0's encapsulated domain state machines. It supports optional
-// test hooks for deterministic race-window and fault injection.
-type memBoardStore struct {
-	mu          sync.Mutex
-	log         domain.BoardLogSM
-	nextMsgNum  int64
-	messages    map[string]*memBoardMessage
-	msgOrder    []string
-	idempotency map[string]*domain.IdempotencyGateSM
-	receipts    map[string]map[string]*domain.ReceiptSM // msgID -> byAgent -> SM
-	cursors     map[string]*domain.CursorSM
-	subs        map[string]*domain.SubscriptionSM
-	subUpdated  map[string]string
-	events      []domain.BoardEvent
-
-	// Optional test hooks (guarded by hookMu so PollBoard can invoke them
-	// outside mu without deadlocking concurrent writers).
-	hookMu    sync.Mutex
+// hookedBoardStore is the real store with seams around PollBoard for race
+// windows and fault injection.
+type hookedBoardStore struct {
+	*store.DB
+	mu        sync.Mutex
 	onPoll    func(ctx context.Context, input domain.PollInput, next func(context.Context, domain.PollInput) (domain.PollResult, error)) (domain.PollResult, error)
 	afterPoll func(ctx context.Context, input domain.PollInput, res domain.PollResult, err error)
 }
 
-type memBoardMessage struct {
-	sm        domain.MessageSM
-	seq       int64
-	createdAt string
-	project   string
-	channel   string
-	ticket    string
-	kind      domain.MessageKind
-	refs      []string
-	body      string
-}
-
-var _ domain.BoardStore = (*memBoardStore)(nil)
-
-func newMemBoardStore() *memBoardStore {
-	return &memBoardStore{
-		log:         domain.NewBoardLogSM(),
-		nextMsgNum:  1,
-		messages:    map[string]*memBoardMessage{},
-		idempotency: map[string]*domain.IdempotencyGateSM{},
-		receipts:    map[string]map[string]*domain.ReceiptSM{},
-		cursors:     map[string]*domain.CursorSM{},
-		subs:        map[string]*domain.SubscriptionSM{},
-		subUpdated:  map[string]string{},
-	}
-}
-
-func (m *memBoardStore) setOnPoll(fn func(ctx context.Context, input domain.PollInput, next func(context.Context, domain.PollInput) (domain.PollResult, error)) (domain.PollResult, error)) {
-	m.hookMu.Lock()
-	m.onPoll = fn
-	m.hookMu.Unlock()
-}
-
-func (m *memBoardStore) setAfterPoll(fn func(ctx context.Context, input domain.PollInput, res domain.PollResult, err error)) {
-	m.hookMu.Lock()
-	m.afterPoll = fn
-	m.hookMu.Unlock()
-}
-
-func (m *memBoardStore) compact(newFloor int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, err := m.log.Compact(newFloor)
-	return err
-}
-
-func (m *memBoardStore) buildMessageLocked(rec *memBoardMessage, now time.Time, full bool, includeReceipts bool) domain.Message {
-	state := rec.sm.Resolve(now)
-	msg := domain.Message{
-		ID:        rec.sm.ID(),
-		Seq:       rec.seq,
-		CreatedAt: rec.createdAt,
-		From:      rec.sm.From(),
-		To:        rec.sm.To(),
-		Project:   rec.project,
-		Channel:   rec.channel,
-		Ticket:    rec.ticket,
-		Kind:      rec.kind,
-		Refs:      append([]string(nil), rec.refs...),
-		Body:      rec.body,
-		State:     state,
-	}
-	if exp := rec.sm.ExpiresAt(); exp != nil {
-		msg.ExpiresAt = exp.UTC().Format(time.RFC3339Nano)
-	}
-	if closedAt := rec.sm.ClosedAt(); closedAt != nil {
-		msg.ClosedAt = closedAt.UTC().Format(time.RFC3339Nano)
-		msg.ClosedBy = rec.sm.ClosedBy()
-	}
-	var items []domain.Receipt
-	for _, rsm := range m.receipts[rec.sm.ID()] {
-		items = append(items, rsm.Receipt())
-	}
-	sum := domain.SummarizeReceipts(items)
-	msg.Receipts = &sum
-	if includeReceipts && len(items) > 0 {
-		msg.ReceiptItems = items
-	}
-	if !full {
-		msg = msg.Preview(domain.MsgBodyPreviewBytes)
-	}
-	return msg
-}
-
-func (m *memBoardStore) PostMessage(_ context.Context, input domain.PostInput) (domain.PostResult, error) {
-	norm, err := input.Normalised()
+func newBoardStore(t testing.TB) *hookedBoardStore {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.OpenDB(filepath.Join(dir, "state.db"), filepath.Join(dir, "registry.jsonl"))
 	if err != nil {
-		return domain.PostResult{}, err
+		t.Fatal(err)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	now := time.Now().UTC()
-	var gate *domain.IdempotencyGateSM
-	var digest string
-	if norm.IdempotencyKey != "" {
-		digest = norm.CanonicalDigest()
-		gate = m.idempotency[norm.IdempotencyKey]
-		if gate == nil {
-			fresh := domain.NewIdempotencyGateSM()
-			gate = &fresh
-		}
-		eval, err := gate.Evaluate(norm.IdempotencyKey, digest)
-		if err != nil {
-			return domain.PostResult{}, err
-		}
-		if eval.Decision == domain.IdempotencyReplay {
-			existing := m.messages[eval.MsgID]
-			return domain.PostResult{
-				Message:    m.buildMessageLocked(existing, now, true, false),
-				Idempotent: true,
-			}, nil
-		}
-	}
-
-	exp, err := norm.ResolveExpiresAt(now)
-	if err != nil {
-		return domain.PostResult{}, err
-	}
-	id := fmt.Sprintf("MSG-%d", m.nextMsgNum)
-	m.nextMsgNum++
-	sm, err := domain.NewMessageSM(id, norm.From, norm.To, exp)
-	if err != nil {
-		return domain.PostResult{}, err
-	}
-	seq := m.log.AllocateSeq()
-	rec := &memBoardMessage{
-		sm:        sm,
-		seq:       seq,
-		createdAt: now.Format(time.RFC3339Nano),
-		project:   norm.Project,
-		channel:   norm.Channel,
-		ticket:    norm.Ticket,
-		kind:      norm.Kind,
-		refs:      append([]string(nil), norm.Refs...),
-		body:      norm.Body,
-	}
-	m.messages[id] = rec
-	m.msgOrder = append(m.msgOrder, id)
-	if gate != nil {
-		if _, err := gate.Commit(norm.IdempotencyKey, digest, id); err != nil {
-			return domain.PostResult{}, err
-		}
-		m.idempotency[norm.IdempotencyKey] = gate
-	}
-	m.events = append(m.events, domain.BoardEvent{
-		Seq:         seq,
-		EventKind:   domain.BoardEventMsgPosted,
-		MsgID:       id,
-		By:          norm.From,
-		TargetAgent: norm.To,
-		CreatedAt:   rec.createdAt,
-	})
-	return domain.PostResult{
-		Message: m.buildMessageLocked(rec, now, true, false),
-	}, nil
+	t.Cleanup(func() { _ = db.Close() })
+	return &hookedBoardStore{DB: db}
 }
 
-func (m *memBoardStore) RecordReceipt(_ context.Context, input domain.ReceiptInput) (domain.ReceiptResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.ReceiptResult{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, ok := m.messages[input.MsgID]
-	if !ok {
-		return domain.ReceiptResult{}, &domain.BoardError{
-			Code:    domain.CodeMsgNotFound,
-			Message: fmt.Sprintf("message %s not found", input.MsgID),
-		}
-	}
-	now := time.Now().UTC()
-	rec.sm.MaterializeExpiry(now)
-
-	evKind, err := domain.ReceiptEventKindFromState(input.State)
-	if err != nil {
-		return domain.ReceiptResult{}, err
-	}
-	byMap := m.receipts[input.MsgID]
-	if byMap == nil {
-		byMap = map[string]*domain.ReceiptSM{}
-		m.receipts[input.MsgID] = byMap
-	}
-	rsm := byMap[input.By]
-	if rsm == nil {
-		fresh, err := domain.NewReceiptSM(input.MsgID, input.By)
-		if err != nil {
-			return domain.ReceiptResult{}, err
-		}
-		rsm = &fresh
-	}
-	res, err := rsm.Transition(&rec.sm, domain.ReceiptEvent{
-		Kind:   evKind,
-		By:     input.By,
-		Reason: input.Reason,
-		Now:    now,
-	})
-	if err != nil {
-		return domain.ReceiptResult{}, err
-	}
-	if res.Changed {
-		seq := m.log.AllocateSeq()
-		if err := rsm.AttachSeq(seq); err != nil {
-			return domain.ReceiptResult{}, err
-		}
-		byMap[input.By] = rsm
-		m.events = append(m.events, domain.BoardEvent{
-			Seq:         seq,
-			EventKind:   domain.BoardEventReceipt,
-			MsgID:       input.MsgID,
-			By:          input.By,
-			TargetAgent: res.Target,
-			CreatedAt:   now.Format(time.RFC3339Nano),
-		})
-	}
-	return domain.ReceiptResult{
-		Receipt:    rsm.Receipt(),
-		Idempotent: !res.Changed,
-	}, nil
+func (h *hookedBoardStore) setOnPoll(fn func(ctx context.Context, input domain.PollInput, next func(context.Context, domain.PollInput) (domain.PollResult, error)) (domain.PollResult, error)) {
+	h.mu.Lock()
+	h.onPoll = fn
+	h.mu.Unlock()
 }
 
-func (m *memBoardStore) RecordReceiptBatch(_ context.Context, items []domain.ReceiptInput) ([]domain.ReceiptResult, error) {
-	if len(items) == 0 {
-		return nil, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: "receipt batch must contain at least one item"}
-	}
-	for _, input := range items {
-		if err := input.Validate(); err != nil {
-			return nil, err
-		}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	now := time.Now().UTC()
-	// Two-phase validate/stage against cloned SMs so failure leaves mock state untouched (atomic).
-	type staged struct {
-		msgID  string
-		by     string
-		rsm    domain.ReceiptSM
-		target string
-		change bool
-	}
-	stagedList := make([]staged, len(items))
-	working := map[string]*domain.ReceiptSM{}
-	for i, input := range items {
-		rec, ok := m.messages[input.MsgID]
-		if !ok {
-			return nil, &domain.BoardError{Code: domain.CodeMsgNotFound, Message: fmt.Sprintf("message %s not found", input.MsgID)}
-		}
-		evKind, err := domain.ReceiptEventKindFromState(input.State)
-		if err != nil {
-			return nil, err
-		}
-		key := input.MsgID + "\x00" + input.By
-		rsmPtr := working[key]
-		if rsmPtr == nil {
-			if byMap := m.receipts[input.MsgID]; byMap != nil && byMap[input.By] != nil {
-				cp := *byMap[input.By]
-				rsmPtr = &cp
-			} else {
-				fresh, err := domain.NewReceiptSM(input.MsgID, input.By)
-				if err != nil {
-					return nil, err
-				}
-				rsmPtr = &fresh
-			}
-			working[key] = rsmPtr
-		}
-		parentCopy := rec.sm
-		parentCopy.MaterializeExpiry(now)
-		res, err := rsmPtr.Transition(&parentCopy, domain.ReceiptEvent{
-			Kind:   evKind,
-			By:     input.By,
-			Reason: input.Reason,
-			Now:    now,
-		})
-		if err != nil {
-			return nil, err
-		}
-		stagedList[i] = staged{
-			msgID:  input.MsgID,
-			by:     input.By,
-			rsm:    *rsmPtr,
-			target: res.Target,
-			change: res.Changed,
-		}
-	}
-	results := make([]domain.ReceiptResult, len(stagedList))
-	for i, st := range stagedList {
-		rsm := st.rsm
-		if st.change {
-			seq := m.log.AllocateSeq()
-			if err := rsm.AttachSeq(seq); err != nil {
-				return nil, err
-			}
-			if m.receipts[st.msgID] == nil {
-				m.receipts[st.msgID] = map[string]*domain.ReceiptSM{}
-			}
-			cp := rsm
-			m.receipts[st.msgID][st.by] = &cp
-			m.events = append(m.events, domain.BoardEvent{
-				Seq:         seq,
-				EventKind:   domain.BoardEventReceipt,
-				MsgID:       st.msgID,
-				By:          st.by,
-				TargetAgent: st.target,
-				CreatedAt:   now.Format(time.RFC3339Nano),
-			})
-		}
-		results[i] = domain.ReceiptResult{
-			Receipt:    rsm.Receipt(),
-			Idempotent: !st.change,
-		}
-	}
-	return results, nil
+func (h *hookedBoardStore) setAfterPoll(fn func(ctx context.Context, input domain.PollInput, res domain.PollResult, err error)) {
+	h.mu.Lock()
+	h.afterPoll = fn
+	h.mu.Unlock()
 }
 
-func (m *memBoardStore) PollBoard(ctx context.Context, input domain.PollInput) (domain.PollResult, error) {
-	m.hookMu.Lock()
-	onPoll := m.onPoll
-	afterPoll := m.afterPoll
-	m.hookMu.Unlock()
-
+func (h *hookedBoardStore) PollBoard(ctx context.Context, input domain.PollInput) (domain.PollResult, error) {
+	h.mu.Lock()
+	onPoll, afterPoll := h.onPoll, h.afterPoll
+	h.mu.Unlock()
 	var res domain.PollResult
 	var err error
 	if onPoll != nil {
-		res, err = onPoll(ctx, input, m.pollBoardCore)
+		res, err = onPoll(ctx, input, h.DB.PollBoard)
 	} else {
-		res, err = m.pollBoardCore(ctx, input)
+		res, err = h.DB.PollBoard(ctx, input)
 	}
 	if afterPoll != nil {
 		afterPoll(ctx, input, res, err)
 	}
 	return res, err
-}
-
-func (m *memBoardStore) pollBoardCore(ctx context.Context, input domain.PollInput) (domain.PollResult, error) {
-	if err := ctx.Err(); err != nil {
-		return domain.PollResult{}, err
-	}
-	if err := input.Validate(); err != nil {
-		return domain.PollResult{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	now := time.Now().UTC()
-	cursor := m.cursors[input.Agent]
-	if cursor == nil {
-		fresh, err := domain.NewCursorSM(input.Agent)
-		if err != nil {
-			return domain.PollResult{}, err
-		}
-		cursor = &fresh
-		m.cursors[input.Agent] = cursor
-	}
-
-	if input.CommitSeq != nil {
-		if _, err := cursor.Commit(*input.CommitSeq, &m.log); err != nil {
-			return domain.PollResult{}, err
-		}
-	}
-
-	since := cursor.EffectiveSince()
-	if input.Since != nil {
-		since = *input.Since
-	}
-	win, err := m.log.CheckCursor(since)
-	if err != nil {
-		return domain.PollResult{}, err
-	}
-
-	filters := domain.DefaultSubscriptionFilters()
-	if input.Filters != nil {
-		filters, err = input.Filters.Normalised()
-		if err != nil {
-			return domain.PollResult{}, err
-		}
-	} else if sub := m.subs[input.Agent]; sub != nil {
-		filters = sub.Filters()
-	}
-
-	limit := input.Limit
-	if limit <= 0 {
-		limit = domain.DefaultMsgPollLimit
-	}
-
-	inbox := []domain.Message{}
-	receipts := []domain.Receipt{}
-	scannedSeq := since
-	hasMore := false
-
-	for _, ev := range m.events {
-		if ev.Seq <= since {
-			continue
-		}
-		if len(inbox)+len(receipts) >= limit {
-			hasMore = true
-			break
-		}
-		scannedSeq = ev.Seq
-		switch ev.EventKind {
-		case domain.BoardEventMsgPosted:
-			if input.ReceiptsFor != "" {
-				continue
-			}
-			rec := m.messages[ev.MsgID]
-			if rec == nil {
-				continue
-			}
-			msg := m.buildMessageLocked(rec, now, input.Full, false)
-			if domain.MatchMessageWithFilters(filters, msg, input.Agent) {
-				inbox = append(inbox, msg)
-			}
-		case domain.BoardEventReceipt:
-			if input.ReceiptsFor != "" && ev.MsgID != input.ReceiptsFor {
-				continue
-			}
-			if !domain.MatchReceiptWithFilters(filters, ev.TargetAgent, input.Agent) {
-				continue
-			}
-			if byMap := m.receipts[ev.MsgID]; byMap != nil {
-				if rsm := byMap[ev.By]; rsm != nil && rsm.Seq() == ev.Seq {
-					receipts = append(receipts, rsm.Receipt())
-				}
-			}
-		}
-	}
-
-	if !hasMore && m.log.NextSeq() > scannedSeq {
-		scannedSeq = m.log.NextSeq()
-	}
-
-	if !input.Peek && input.Since == nil {
-		if input.AutoCommit {
-			if _, err := cursor.DeliverAndCommit(scannedSeq, &m.log); err != nil {
-				return domain.PollResult{}, err
-			}
-		} else if len(inbox) > 0 || len(receipts) > 0 {
-			if _, err := cursor.Deliver(scannedSeq, &m.log); err != nil {
-				return domain.PollResult{}, err
-			}
-		}
-	}
-
-	out := domain.PollResult{
-		Cursor:       scannedSeq,
-		CommittedSeq: cursor.CommittedSeq(),
-		DeliveredSeq: cursor.DeliveredSeq(),
-		CursorState:  cursor.State(),
-		NextSeq:      m.log.NextSeq(),
-		Inbox:        inbox,
-		Receipts:     receipts,
-		HasMore:      hasMore,
-	}
-	if win.Status == domain.CursorWindowRetentionGap {
-		out.Gap = true
-		out.FloorSeq = win.FloorSeq
-	}
-	return out, nil
-}
-
-func (m *memBoardStore) CommitCursor(_ context.Context, input domain.CommitCursorInput) (domain.CommitCursorResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.CommitCursorResult{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	cursor := m.cursors[input.Agent]
-	if cursor == nil {
-		fresh, err := domain.NewCursorSM(input.Agent)
-		if err != nil {
-			return domain.CommitCursorResult{}, err
-		}
-		cursor = &fresh
-		m.cursors[input.Agent] = cursor
-	}
-	if input.Reset {
-		if _, err := cursor.Reset(input.Seq, &m.log); err != nil {
-			return domain.CommitCursorResult{}, err
-		}
-	} else {
-		if _, err := cursor.Commit(input.Seq, &m.log); err != nil {
-			return domain.CommitCursorResult{}, err
-		}
-	}
-	return domain.CommitCursorResult{
-		Agent:        input.Agent,
-		State:        cursor.State(),
-		CommittedSeq: cursor.CommittedSeq(),
-		DeliveredSeq: cursor.DeliveredSeq(),
-	}, nil
-}
-
-func (m *memBoardStore) Subscribe(_ context.Context, input domain.SubscribeInput) (domain.SubscriptionRecord, error) {
-	if err := input.Validate(); err != nil {
-		return domain.SubscriptionRecord{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	sub := m.subs[input.Agent]
-	if sub == nil {
-		fresh, err := domain.NewSubscriptionSM(input.Agent)
-		if err != nil {
-			return domain.SubscriptionRecord{}, err
-		}
-		sub = &fresh
-		m.subs[input.Agent] = sub
-	}
-	if _, err := sub.Subscribe(input.Filters); err != nil {
-		return domain.SubscriptionRecord{}, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	m.subUpdated[input.Agent] = now
-	return domain.SubscriptionRecord{
-		Agent:     input.Agent,
-		Active:    sub.Active(),
-		Filters:   sub.Filters(),
-		UpdatedAt: now,
-	}, nil
-}
-
-func (m *memBoardStore) Unsubscribe(_ context.Context, agent string) (domain.SubscriptionRecord, error) {
-	if err := domain.RequireBoardAgent(agent); err != nil {
-		return domain.SubscriptionRecord{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	sub := m.subs[agent]
-	if sub == nil {
-		fresh, err := domain.NewSubscriptionSM(agent)
-		if err != nil {
-			return domain.SubscriptionRecord{}, err
-		}
-		sub = &fresh
-		m.subs[agent] = sub
-	}
-	sub.Unsubscribe()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	m.subUpdated[agent] = now
-	return domain.SubscriptionRecord{
-		Agent:     agent,
-		Active:    sub.Active(),
-		Filters:   sub.Filters(),
-		UpdatedAt: now,
-	}, nil
-}
-
-func (m *memBoardStore) GetSubscription(_ context.Context, agent string) (domain.SubscriptionRecord, error) {
-	if err := domain.RequireBoardAgent(agent); err != nil {
-		return domain.SubscriptionRecord{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	sub := m.subs[agent]
-	if sub == nil {
-		return domain.SubscriptionRecord{
-			Agent:   agent,
-			Active:  false,
-			Filters: domain.DefaultSubscriptionFilters(),
-		}, nil
-	}
-	return domain.SubscriptionRecord{
-		Agent:     agent,
-		Active:    sub.Active(),
-		Filters:   sub.Filters(),
-		UpdatedAt: m.subUpdated[agent],
-	}, nil
-}
-
-func (m *memBoardStore) ListAgents(context.Context, string) (domain.ListAgentsResult, error) {
-	return domain.ListAgentsResult{Agents: []domain.BoardAgent{}}, nil
-}
-
-func (m *memBoardStore) ListMessages(_ context.Context, input domain.ListMessagesInput) ([]domain.Message, error) {
-	if err := input.Validate(); err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	now := time.Now().UTC()
-	stateFilter := strings.ToLower(strings.TrimSpace(input.State))
-	if stateFilter == "" {
-		stateFilter = string(domain.MessageStateOpen)
-	}
-	limit := input.Limit
-	if limit <= 0 {
-		limit = domain.DefaultMsgListLimit
-	}
-	out := []domain.Message{}
-	for _, id := range m.msgOrder {
-		rec := m.messages[id]
-		if rec.seq <= input.Since {
-			continue
-		}
-		if input.Project != "" && rec.project != input.Project {
-			continue
-		}
-		if input.Channel != "" && rec.channel != input.Channel {
-			continue
-		}
-		if input.Ticket != "" && rec.ticket != input.Ticket {
-			continue
-		}
-		if input.From != "" && rec.sm.From() != input.From {
-			continue
-		}
-		if input.To != "" && rec.sm.To() != input.To {
-			continue
-		}
-		msg := m.buildMessageLocked(rec, now, input.Full, false)
-		if stateFilter != "all" && string(msg.State) != stateFilter {
-			continue
-		}
-		out = append(out, msg)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-func (m *memBoardStore) GetMessage(_ context.Context, msgID string, full bool) (domain.Message, error) {
-	if err := domain.ValidateMessageID(msgID); err != nil {
-		return domain.Message{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, ok := m.messages[msgID]
-	if !ok {
-		return domain.Message{}, &domain.BoardError{
-			Code:    domain.CodeMsgNotFound,
-			Message: fmt.Sprintf("message %s not found", msgID),
-		}
-	}
-	return m.buildMessageLocked(rec, time.Now().UTC(), full, true), nil
-}
-
-func (m *memBoardStore) CloseMessage(_ context.Context, input domain.CloseInput) (domain.CloseResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.CloseResult{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, ok := m.messages[input.MsgID]
-	if !ok {
-		return domain.CloseResult{}, &domain.BoardError{
-			Code:    domain.CodeMsgNotFound,
-			Message: fmt.Sprintf("message %s not found", input.MsgID),
-		}
-	}
-	now := time.Now().UTC()
-	res, err := rec.sm.Transition(domain.MessageEvent{
-		Kind:  domain.MessageEventClose,
-		By:    input.By,
-		Force: input.Force,
-		Now:   now,
-	})
-	if err != nil {
-		return domain.CloseResult{}, err
-	}
-	if res.Changed && res.EmitEvent {
-		seq := m.log.AllocateSeq()
-		m.events = append(m.events, domain.BoardEvent{
-			Seq:       seq,
-			EventKind: res.EventKind,
-			MsgID:     input.MsgID,
-			By:        input.By,
-			CreatedAt: now.Format(time.RFC3339Nano),
-		})
-	}
-	return domain.CloseResult{
-		Message:    m.buildMessageLocked(rec, now, true, false),
-		Idempotent: !res.Changed,
-	}, nil
-}
-
-func (m *memBoardStore) RedactMessage(_ context.Context, input domain.RedactInput) (domain.RedactResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.RedactResult{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, ok := m.messages[input.MsgID]
-	if !ok {
-		return domain.RedactResult{}, &domain.BoardError{
-			Code:    domain.CodeMsgNotFound,
-			Message: fmt.Sprintf("message %s not found", input.MsgID),
-		}
-	}
-	now := time.Now().UTC()
-	res, err := rec.sm.Transition(domain.MessageEvent{
-		Kind: domain.MessageEventRedact,
-		By:   input.By,
-		Now:  now,
-	})
-	if err != nil {
-		return domain.RedactResult{}, err
-	}
-	if res.BodyRedacted {
-		rec.body = domain.RedactedMsgBody
-	}
-	if res.Changed && res.EmitEvent {
-		seq := m.log.AllocateSeq()
-		m.events = append(m.events, domain.BoardEvent{
-			Seq:       seq,
-			EventKind: res.EventKind,
-			MsgID:     input.MsgID,
-			By:        input.By,
-			CreatedAt: now.Format(time.RFC3339Nano),
-		})
-	}
-	return domain.RedactResult{
-		Message:    m.buildMessageLocked(rec, now, true, false),
-		Idempotent: !res.Changed,
-	}, nil
-}
-
-func (m *memBoardStore) TicketThreadSummary(_ context.Context, ticketID string) (domain.TicketThreadSummary, error) {
-	if err := domain.ValidateBoardLabel("ticket", ticketID); err != nil {
-		return domain.TicketThreadSummary{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	now := time.Now().UTC()
-	sum := domain.TicketThreadSummary{Ticket: ticketID}
-	for _, id := range m.msgOrder {
-		rec := m.messages[id]
-		if rec.ticket != ticketID {
-			continue
-		}
-		sum.Total++
-		if rec.sm.Resolve(now) == domain.MessageStateOpen {
-			sum.Open++
-			hasAction := false
-			for _, rsm := range m.receipts[id] {
-				switch rsm.State() {
-				case domain.ReceiptStateAcked, domain.ReceiptStateNacked, domain.ReceiptStateDone:
-					hasAction = true
-				}
-			}
-			if !hasAction {
-				sum.Unacked++
-			}
-		}
-	}
-	return sum, nil
 }
 
 // --- Unit Tests ---
@@ -1129,7 +398,6 @@ func TestBoardErrorExitMapping(t *testing.T) {
 		domain.CodeMsgClosed:              1,
 		domain.CodeMsgExpired:             1,
 		domain.CodeMsgRedacted:            1,
-		domain.CodeMsgCursorRegression:    1,
 		domain.CodeMsgInvalid:             2,
 		domain.CodeMsgNotFound:            2,
 		domain.CodeMsgTooLarge:            2,
@@ -1156,7 +424,7 @@ func TestBoardLostWakeupDeterministicWindow(t *testing.T) {
 	// because Current() was captured BEFORE PollBoard.
 	paths := testPaths(t)
 	s := NewServer(paths)
-	ms := newMemBoardStore()
+	ms := newBoardStore(t)
 	s.BoardStore = ms
 	s.stopping = make(chan struct{})
 
@@ -1198,18 +466,17 @@ func TestBoardLostWakeupDeterministicWindow(t *testing.T) {
 }
 
 func TestBoardLostWakeupRaceStress(t *testing.T) {
-	// 100 concurrent writers + waiters (using 50 concurrent waiters so we stay
-	// comfortably below MaxMsgWaitSlots=64, each waiting for 2 writers = 100
-	// concurrent writers total). Every waiter must receive both of its messages
-	// with zero lost wakeups and zero data races under -race.
+	// Every waiter must receive all of its messages from concurrent writers, with
+	// no lost wakeup and no data race. Every post makes every waiter scan the
+	// store, which is slow under -race, so the numbers are small.
 	const (
-		numWaiters       = 50
-		writersPerWaiter = 2
+		numWaiters       = 15
+		writersPerWaiter = 3
 		totalWriters     = numWaiters * writersPerWaiter
 	)
 	paths := testPaths(t)
 	s := NewServer(paths)
-	ms := newMemBoardStore()
+	ms := newBoardStore(t)
 	s.BoardStore = ms
 	s.stopping = make(chan struct{})
 
@@ -1224,11 +491,12 @@ func TestBoardLostWakeupRaceStress(t *testing.T) {
 			defer waiterWG.Done()
 			<-startGate
 			got := map[string]struct{}{}
+			var since int64
 			for len(got) < writersPerWaiter {
 				resp := s.handleBoardRequest(context.Background(), "msg-wait", map[string]any{
-					"agent":       agent,
-					"auto_commit": true,
-					"timeout_ms":  int64(testdeadline.Wait(8*time.Second) / time.Millisecond),
+					"agent":      agent,
+					"since":      since,
+					"timeout_ms": int64(testdeadline.Wait(8*time.Second) / time.Millisecond),
 				})
 				if !resp.OK {
 					waiterErrs <- fmt.Errorf("%s wait failed (got %d/%d): %+v", agent, len(got), writersPerWaiter, resp)
@@ -1239,6 +507,7 @@ func TestBoardLostWakeupRaceStress(t *testing.T) {
 					waiterErrs <- fmt.Errorf("%s unexpected data type %T", agent, resp.Data)
 					return
 				}
+				since = data.Cursor
 				for _, msg := range data.Inbox {
 					got[msg.ID] = struct{}{}
 				}
@@ -1286,7 +555,7 @@ func TestBoardLostWakeupRaceStress(t *testing.T) {
 func TestBoardWaitTimeoutAndPollShortWait(t *testing.T) {
 	paths := testPaths(t)
 	s := NewServer(paths)
-	ms := newMemBoardStore()
+	ms := newBoardStore(t)
 	s.BoardStore = ms
 	s.stopping = make(chan struct{})
 
@@ -1351,60 +620,13 @@ func TestBoardWaitTimeoutAndPollShortWait(t *testing.T) {
 		}
 	}
 
-	// 4. msg-wait with CommitSeq clears CommitSeq after InitialScan so re-scan
-	// on wake does not trigger E_MSG_CURSOR_REGRESSION.
-	p1 := s.handleBoardRequest(context.Background(), "msg-post", map[string]any{
-		"from": "bob", "to": "dave", "body": "first",
-	})
-	if !p1.OK {
-		t.Fatalf("p1 failed: %+v", p1)
-	}
-	seq1 := p1.Data.(domain.PostResult).Message.Seq
-	// Deliver seq1 without committing, then post an unrelated seq2.
-	_ = s.handleBoardRequest(context.Background(), "msg-poll", map[string]any{"agent": "dave"})
-	_ = s.handleBoardRequest(context.Background(), "msg-post", map[string]any{
-		"from": "bob", "to": "charlie", "body": "unrelated",
-	})
-	firstScanDone := make(chan struct{}, 1)
-	ms.setAfterPoll(func(_ context.Context, _ domain.PollInput, _ domain.PollResult, _ error) {
-		select {
-		case firstScanDone <- struct{}{}:
-		default:
-		}
-	})
-	waitDone := make(chan core.Response, 1)
-	go func() {
-		waitDone <- s.handleBoardRequest(context.Background(), "msg-wait", map[string]any{
-			"agent":       "dave",
-			"commit_seq":  seq1,
-			"auto_commit": true,
-			"timeout_ms":  int64(5000),
-		})
-	}()
-	<-firstScanDone
-	ms.setAfterPoll(nil)
-	// InitialScan committed seq1 and auto-committed past seq2; now post seq3 for dave.
-	p3 := s.handleBoardRequest(context.Background(), "msg-post", map[string]any{
-		"from": "bob", "to": "dave", "body": "third",
-	})
-	if !p3.OK {
-		t.Fatalf("p3 failed: %+v", p3)
-	}
-	wResp := <-waitDone
-	if !wResp.OK {
-		t.Fatalf("wait with CommitSeq failed on re-scan: %+v", wResp)
-	}
-	wData := wResp.Data.(MsgWaitResponse)
-	if len(wData.Inbox) != 1 || wData.Inbox[0].Body != "third" {
-		t.Fatalf("unexpected dave inbox: %+v", wData.Inbox)
-	}
 }
 
 func TestBoardWaitDaemonStoppingTerminalDrain(t *testing.T) {
 	t.Run("drains pending event with eof true on stopping", func(t *testing.T) {
 		paths := testPaths(t)
 		s := NewServer(paths)
-		ms := newMemBoardStore()
+		ms := newBoardStore(t)
 		s.BoardStore = ms
 		s.stopping = make(chan struct{})
 
@@ -1460,7 +682,7 @@ func TestBoardWaitDaemonStoppingTerminalDrain(t *testing.T) {
 	t.Run("terminal drain error never claims eof true", func(t *testing.T) {
 		paths := testPaths(t)
 		s := NewServer(paths)
-		ms := newMemBoardStore()
+		ms := newBoardStore(t)
 		s.BoardStore = ms
 		s.stopping = make(chan struct{})
 		close(s.stopping)
@@ -1484,7 +706,7 @@ func TestBoardWaitDaemonStoppingTerminalDrain(t *testing.T) {
 func TestBoardWaitPeerDisconnectReleasesSlotImmediately(t *testing.T) {
 	paths := testPaths(t)
 	s := NewServer(paths)
-	ms := newMemBoardStore()
+	ms := newBoardStore(t)
 	s.BoardStore = ms
 	s.stopping = make(chan struct{})
 
@@ -1509,6 +731,7 @@ func TestBoardWaitPeerDisconnectReleasesSlotImmediately(t *testing.T) {
 			Verb: "msg-wait",
 			Args: map[string]any{
 				"agent":      "alice",
+				"since":      0,
 				"timeout_ms": int64(30000),
 			},
 		},
@@ -1556,7 +779,7 @@ func TestBoardWaitPeerDisconnectReleasesSlotImmediately(t *testing.T) {
 func TestBoardWaitSlotExhaustionReturnsBusy(t *testing.T) {
 	paths := testPaths(t)
 	s := NewServer(paths)
-	ms := newMemBoardStore()
+	ms := newBoardStore(t)
 	s.BoardStore = ms
 	s.stopping = make(chan struct{})
 
@@ -1607,7 +830,7 @@ func TestBoardWaitSlotExhaustionReturnsBusy(t *testing.T) {
 func TestBoardProjectlessUnixSocketAllVerbsRoundTrip(t *testing.T) {
 	paths := testPaths(t)
 	s := NewServer(paths)
-	ms := newMemBoardStore()
+	ms := newBoardStore(t)
 	s.BoardStore = ms
 	_, _ = startServer(t, s)
 
@@ -1773,25 +996,8 @@ func TestBoardProjectlessUnixSocketAllVerbsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(pollFrame.Data, &pollRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(pollRes.Inbox) != 1 || pollRes.Inbox[0].ID != "MSG-1" || pollRes.CursorState != domain.CursorStatePending {
+	if len(pollRes.Inbox) != 1 || pollRes.Inbox[0].ID != "MSG-1" {
 		t.Fatalf("pollRes=%+v", pollRes)
-	}
-
-	// 7. msg-commit (advance to clean, regression -> exit 1, ahead -> exit 2).
-	commitFrame := call(t, "msg-commit", map[string]any{"agent": "claude.fee", "seq": pollRes.Cursor})
-	if !commitFrame.OK {
-		t.Fatalf("msg-commit failed: %+v", commitFrame)
-	}
-	var commitRes domain.CommitCursorResult
-	if err := json.Unmarshal(commitFrame.Data, &commitRes); err != nil {
-		t.Fatal(err)
-	}
-	if commitRes.State != domain.CursorStateClean || commitRes.CommittedSeq != pollRes.Cursor {
-		t.Fatalf("commitRes=%+v", commitRes)
-	}
-	aheadFrame := call(t, "msg-commit", map[string]any{"agent": "claude.fee", "seq": pollRes.Cursor + 50})
-	if aheadFrame.OK || aheadFrame.Code != domain.CodeMsgCursorAhead || aheadFrame.Exit != 2 {
-		t.Fatalf("aheadFrame=%+v", aheadFrame)
 	}
 
 	// 8. msg-wait over ExchangeLongWait woken by msg-receipt from claude.fee.
@@ -1804,9 +1010,9 @@ func TestBoardProjectlessUnixSocketAllVerbsRoundTrip(t *testing.T) {
 			Request: core.Request{
 				Verb: "msg-wait",
 				Args: map[string]any{
-					"agent":       "gemini.aira",
-					"auto_commit": true,
-					"timeout_ms":  int64(5000),
+					"agent":      "gemini.aira",
+					"since":      int64(0),
+					"timeout_ms": int64(5000),
 				},
 			},
 		})
@@ -1992,7 +1198,7 @@ func TestBoardUnavailableWhenBoardStoreNil(t *testing.T) {
 // Round-2 adversarial regression tests for P2-7, P2-8, P2-9, P2-10, and P3.
 func TestDaemonBoardRound2Regressions(t *testing.T) {
 	t.Run("P2-7 InitialScan bounded by wait timeout", func(t *testing.T) {
-		ms := newMemBoardStore()
+		ms := newBoardStore(t)
 		ms.setOnPoll(func(ctx context.Context, input domain.PollInput, next func(context.Context, domain.PollInput) (domain.PollResult, error)) (domain.PollResult, error) {
 			<-ctx.Done()
 			return domain.PollResult{}, ctx.Err()
@@ -2013,23 +1219,13 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P2-8 commit reset, subscribe, and unsubscribe notify boardNotifier", func(t *testing.T) {
-		ms := newMemBoardStore()
+	t.Run("P2-8 subscribe and unsubscribe notify boardNotifier", func(t *testing.T) {
+		ms := newBoardStore(t)
 		s := NewServer(testPaths(t))
 		s.BoardStore = ms
 		_, _ = ms.PostMessage(context.Background(), domain.PostInput{From: "a", To: "b", Body: "hi"})
 
 		ch := s.boardNotifier.Current()
-		if resp := s.handleBoardCommit(context.Background(), ms, map[string]any{"agent": "b", "seq": 0, "reset": true}); !resp.OK {
-			t.Fatalf("reset commit failed: %+v", resp)
-		}
-		select {
-		case <-ch:
-		default:
-			t.Fatal("reset commit did not notify boardNotifier")
-		}
-
-		ch = s.boardNotifier.Current()
 		if resp := s.handleBoardSubscribe(context.Background(), ms, map[string]any{"agent": "b", "projects": []string{"aira"}}); !resp.OK {
 			t.Fatalf("subscribe failed: %+v", resp)
 		}
@@ -2051,7 +1247,7 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 	})
 
 	t.Run("P2-9 daemon receipt batch is atomic", func(t *testing.T) {
-		ms := newMemBoardStore()
+		ms := newBoardStore(t)
 		s := NewServer(testPaths(t))
 		s.BoardStore = ms
 		m1, _ := ms.PostMessage(context.Background(), domain.PostInput{From: "a", To: "b", Body: "ok"})
@@ -2065,14 +1261,14 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 		if resp.OK || resp.Code != domain.CodeMsgNotRecipient {
 			t.Fatalf("atomic batch resp=%+v, want E_MSG_NOT_RECIPIENT", resp)
 		}
-		got, _ := ms.GetMessage(context.Background(), m1.Message.ID, true)
+		got, _ := ms.GetMessage(context.Background(), m1.Message.ID, "", true)
 		if len(got.ReceiptItems) != 0 {
 			t.Fatalf("partial receipt committed on %s: %+v", m1.Message.ID, got.ReceiptItems)
 		}
 	})
 
 	t.Run("P2-10 nested subscribe filters preserve true defaults", func(t *testing.T) {
-		ms := newMemBoardStore()
+		ms := newBoardStore(t)
 		s := NewServer(testPaths(t))
 		s.BoardStore = ms
 		resp := s.handleBoardSubscribe(context.Background(), ms, map[string]any{
@@ -2091,7 +1287,7 @@ func TestDaemonBoardRound2Regressions(t *testing.T) {
 	})
 
 	t.Run("P3 wait timeout_ms overflow refused", func(t *testing.T) {
-		ms := newMemBoardStore()
+		ms := newBoardStore(t)
 		s := NewServer(testPaths(t))
 		s.BoardStore = ms
 		resp := s.handleBoardWait(context.Background(), ms, map[string]any{

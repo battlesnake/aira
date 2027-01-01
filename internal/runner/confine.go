@@ -277,7 +277,10 @@ type ConfineStatus struct {
 	// scope memory.max) booked at a fraction of itself. Zero (absent) for every
 	// other job, whose booking is ReserveBytes. Rendered as `booked=` on the
 	// trailer and `booked_bytes` in the summary, never folded into reserve=.
-	BookedBytes      int64                     `json:"booked_bytes,omitempty"`
+	BookedBytes int64 `json:"booked_bytes,omitempty"`
+	// CPUOverbooked (AIRA-438): the small-job lane started this job on a CPU slot
+	// beyond the ceiling. Rendered `slot=overbooked`; absent for every other job.
+	CPUOverbooked    bool                      `json:"cpu_overbooked,omitempty"`
 	Scope            ConfineScope              `json:"scope,omitempty"`
 	ScopeIntegrity   ScopeIntegrity            `json:"scope_integrity,omitempty"`
 	DescendantEscape *DescendantEscapeEvidence `json:"descendant_escape,omitempty"`
@@ -739,6 +742,9 @@ type ConfineRequest struct {
 	// id naming a foreign pid, owner, or delegate class.
 	presetScopeID      string
 	repoIdentityCached string
+	// repoName and sessionName are display names for the run report (AIRA-434).
+	repoName    string
+	sessionName func() string
 
 	// discountable (AIRA-324) is decided by the real-cgroup launch path only
 	// (confineReserveDiscountable) and transcribed by admitConfine onto the admit
@@ -1317,6 +1323,9 @@ func FormatConfineStatus(status ConfineStatus) string {
 	admissionFacet := confineAdmissionFacet(status)
 	if admissionFacet != "" {
 		line += " admission=" + admissionFacet
+	}
+	if status.CPUOverbooked {
+		line += " slot=overbooked"
 	}
 	line += " scope=" + string(status.Scope)
 	if status.ScopeIntegrity != "" {

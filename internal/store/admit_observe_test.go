@@ -78,3 +78,67 @@ func TestConfineSchemaOneGainsAdmissionRecords(t *testing.T) {
 		t.Fatalf("existing rows after upgrade: %d (%v)", tiers, err)
 	}
 }
+
+// verifies: AIRA-442 — a confine.db of schema 5 gains the grant and sample
+// columns on open, keeps its rows with NULL in them, and opens again after an
+// older binary has set the version back. Mutation: add the columns without
+// looking (a duplicate-column failure on the second open).
+func TestConfineSchemaFiveGainsTheStatisticsColumns(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	open := func() *DB {
+		db, err := OpenDB(filepath.Join(dir, "state.db"), filepath.Join(dir, "registry.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	run := func(db *DB, statements ...string) {
+		t.Helper()
+		conn, err := db.getConfineDB(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, statement := range statements {
+			if _, err := conn.Exec(statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := open()
+	if err := db.RecordMemorySample(ctx, MemorySample{At: time.UnixMilli(1)}); err != nil {
+		t.Fatal(err)
+	}
+	var older []string
+	for _, column := range []string{"tier", "job_priority", "pushed", "lane"} {
+		older = append(older, `ALTER TABLE confine_admit_observations DROP COLUMN `+column)
+	}
+	for _, column := range []string{"slice_cap_bytes", "slice_cpu_usage_usec", "cpu_pressure_some_avg10", "vram_reserved_bytes", "vram_free_bytes"} {
+		older = append(older, `ALTER TABLE confine_memory_samples DROP COLUMN `+column)
+	}
+	run(db, append(older, `PRAGMA user_version = 5`)...)
+	limit := int64(7)
+	for at := int64(2); at < 4; at++ {
+		db = open()
+		if err := db.RecordMemorySample(ctx, MemorySample{At: time.UnixMilli(at), SliceCapBytes: &limit}); err != nil {
+			t.Fatalf("sample after upgrade: %v", err)
+		}
+		if err := db.RecordAdmitObservations(ctx, []AdmitObservation{{Decision: "granted", SliceVerdict: "fits", FreeVerdict: "fits", Job: &GrantedJob{Tier: "low", Priority: "normal"}}}); err != nil {
+			t.Fatalf("grant after upgrade: %v", err)
+		}
+		run(db, `PRAGMA user_version = 5`)
+	}
+	db = open()
+	defer db.Close()
+	conn, err := db.getConfineDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows, recorded int
+	if err := conn.QueryRow(`SELECT COUNT(*), COUNT(slice_cap_bytes) FROM confine_memory_samples`).Scan(&rows, &recorded); err != nil || rows != 3 || recorded != 2 {
+		t.Fatalf("%d samples, %d with a cap (%v); want 3 and 2", rows, recorded, err)
+	}
+}

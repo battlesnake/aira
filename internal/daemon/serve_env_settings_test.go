@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"aira/internal/testdeadline"
 )
 
 // AIRA-116. Every env-derived daemon setting was tested AT ITS PARSER and
@@ -17,11 +20,13 @@ import (
 // worst of all for an operational knob whose one use is an operator adjusting
 // daemon behaviour on a loaded shared machine.
 //
-// The two tests below close that as a CLASS, not one variable at a time:
+// The tests below close that as a CLASS, not one variable at a time:
 //
 //   - TestServeAppliesParsedEnvSettings starts a real Server with every one of
 //     these variables set to a distinctive non-default value and asserts each
 //     Server field carries that exact value.
+//   - TestServeRefusesAnInvalidEnvSetting gives each of them an invalid value and
+//     asserts Serve refuses to start.
 //   - TestServeEnvSettingCoverageIsComplete reads Serve's own source and fails
 //     if it applies an env-derived setting this table does not cover (or covers
 //     one Serve no longer applies), so the next such setting cannot land
@@ -105,6 +110,15 @@ func serveEnvSettingRows() []serveEnvSetting {
 			get:   func(s *Server) any { return s.smallLaneJobMax },
 		},
 		{
+			// AIRA-438: the default is an eighth of the ceiling, which is 61 only at 488
+			// to 495 slots (244 cores at 2 slots each).
+			field: "smallLaneCPUOverbook",
+			env:   "AIRA_DAEMON_SMALL_LANE_CPU_OVERBOOK",
+			value: "61",
+			want:  int64(61),
+			get:   func(s *Server) any { return s.smallLaneCPUOverbook },
+		},
+		{
 			// AIRA-413: the default is observe, so off is distinctive.
 			field: "measuredAdmitMode",
 			env:   "AIRA_DAEMON_MEASURED_ADMIT_MODE",
@@ -151,6 +165,41 @@ func TestServeAppliesParsedEnvSettings(t *testing.T) {
 	}
 }
 
+// TestServeRefusesAnInvalidEnvSetting: for every row, a value the parser refuses
+// stops Serve with E_CONFIG_INVALID. A Serve that swallowed the error would run
+// with the setting silently at its zero value.
+//
+// verifies: AIRA-116, AIRA-438
+func TestServeRefusesAnInvalidEnvSetting(t *testing.T) {
+	for _, bad := range serveEnvSettingRows() {
+		t.Run(bad.field, func(t *testing.T) {
+			server := NewServer(testPaths(t))
+			for _, row := range serveEnvSettingRows() {
+				t.Setenv(row.env, row.value) // some rows are read only with another one on
+			}
+			t.Setenv(bad.env, "bogus")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ready := make(chan struct{}, 1)
+			server.Ready = ready
+			done := make(chan error, 1)
+			go func() { done <- server.Serve(ctx) }()
+			select {
+			case err := <-done:
+				if err == nil || !strings.HasPrefix(err.Error(), "E_CONFIG_INVALID: "+bad.env+" ") {
+					t.Fatalf("Serve with %s=bogus ended with %v, want E_CONFIG_INVALID naming it", bad.env, err)
+				}
+			case <-ready:
+				cancel()
+				<-done
+				t.Fatalf("the daemon started with %s=bogus", bad.env)
+			case <-testdeadline.After(5 * time.Second):
+				t.Fatal("Serve neither started nor refused")
+			}
+		})
+	}
+}
+
 // serveEnvReader reports whether a function name is one of the daemon's
 // env-reading helpers, identified by the package's *FromEnv suffix convention.
 // A future reader named by a different rule would be missed by the coverage
@@ -161,37 +210,28 @@ func serveEnvReader(name string) bool {
 	return strings.HasSuffix(name, "FromEnv")
 }
 
-// exprCallsEnvReader reports whether an expression contains a call to an
-// env-reading helper.
-func exprCallsEnvReader(expr ast.Expr) bool {
+// exprIsEnvDerived reports whether an expression mentions an env-reading helper or
+// a local that holds an env-derived value.
+func exprIsEnvDerived(expr ast.Expr, envLocals map[string]struct{}) bool {
 	found := false
 	ast.Inspect(expr, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		switch fn := call.Fun.(type) {
-		case *ast.Ident:
-			if serveEnvReader(fn.Name) {
-				found = true
-			}
-		case *ast.SelectorExpr:
-			if serveEnvReader(fn.Sel.Name) {
-				found = true
-			}
+		if ident, ok := n.(*ast.Ident); ok {
+			_, local := envLocals[ident.Name]
+			found = found || local || serveEnvReader(ident.Name)
 		}
 		return !found
 	})
 	return found
 }
 
-// serveAppliedEnvFields reads Serve's source and returns the Server fields it
-// assigns from an env-derived value, either directly (`s.f = reader()`) or via
-// a local (`v, err := reader(); ...; s.f = v`).
-func serveAppliedEnvFields(t *testing.T) map[string]struct{} {
+// serveAppliedEnvFields reads Serve's source (src, or server.go when nil) and
+// returns the Server fields it assigns from an env-derived value, either directly
+// (`s.f = reader()`, `s.f, err = reader()`) or via a local (`v, err := reader();
+// ...; s.f = v`).
+func serveAppliedEnvFields(t *testing.T, src any) map[string]struct{} {
 	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "server.go", nil, 0)
+	file, err := parser.ParseFile(fset, "server.go", src, 0)
 	if err != nil {
 		t.Fatalf("parse server.go: %v", err)
 	}
@@ -213,38 +253,23 @@ func serveAppliedEnvFields(t *testing.T) map[string]struct{} {
 		if !ok {
 			return true
 		}
-		fromEnv := false
-		for _, rhs := range assign.Rhs {
-			if exprCallsEnvReader(rhs) {
-				fromEnv = true
-			}
-		}
-		if fromEnv {
-			for _, lhs := range assign.Lhs {
-				if ident, ok := lhs.(*ast.Ident); ok && ident.Name != "_" {
-					envLocals[ident.Name] = struct{}{}
-				}
-			}
-		}
-		if len(assign.Lhs) != len(assign.Rhs) {
-			return true
-		}
 		for i, lhs := range assign.Lhs {
-			sel, ok := lhs.(*ast.SelectorExpr)
-			if !ok {
+			// One call with several results feeds every name on the left.
+			rhs := assign.Rhs[0]
+			if len(assign.Rhs) == len(assign.Lhs) {
+				rhs = assign.Rhs[i]
+			}
+			if !exprIsEnvDerived(rhs, envLocals) {
 				continue
 			}
-			recv, ok := sel.X.(*ast.Ident)
-			if !ok || recv.Name != "s" {
-				continue
-			}
-			if exprCallsEnvReader(assign.Rhs[i]) {
-				fields[sel.Sel.Name] = struct{}{}
-				continue
-			}
-			if ident, ok := assign.Rhs[i].(*ast.Ident); ok {
-				if _, env := envLocals[ident.Name]; env {
-					fields[sel.Sel.Name] = struct{}{}
+			switch target := lhs.(type) {
+			case *ast.Ident:
+				if target.Name != "_" && target.Name != "err" {
+					envLocals[target.Name] = struct{}{}
+				}
+			case *ast.SelectorExpr:
+				if recv, ok := target.X.(*ast.Ident); ok && recv.Name == "s" {
+					fields[target.Sel.Name] = struct{}{}
 				}
 			}
 		}
@@ -262,7 +287,7 @@ func serveAppliedEnvFields(t *testing.T) map[string]struct{} {
 //
 // verifies: AIRA-116
 func TestServeEnvSettingCoverageIsComplete(t *testing.T) {
-	applied := serveAppliedEnvFields(t)
+	applied := serveAppliedEnvFields(t, nil)
 	covered := map[string]struct{}{}
 	for _, row := range serveEnvSettingRows() {
 		covered[row.field] = struct{}{}
@@ -285,5 +310,29 @@ func TestServeEnvSettingCoverageIsComplete(t *testing.T) {
 	}
 	if len(stale) > 0 {
 		t.Errorf("serveEnvSettingRows names fields Serve no longer assigns from the environment: %v; the rows assert nothing about Serve and must be removed or retargeted", stale)
+	}
+}
+
+// TestServeEnvSettingGuardSeesEveryAssignmentShape pins what the coverage guard
+// recognises. It once skipped a field assigned straight from a call with two
+// results, so a Serve that dropped the value stayed green (AIRA-438 review).
+//
+// verifies: AIRA-116, AIRA-438
+func TestServeEnvSettingGuardSeesEveryAssignmentShape(t *testing.T) {
+	for _, body := range []string{
+		"s.f = fFromEnv()",
+		"s.f, err = fFromEnv()",
+		"if s.f, err = fFromEnv(1); err != nil { return err }",
+		"v, err := fFromEnv(); s.f = v",
+		"v, err := fFromEnv(); s.g, s.f = 1, v",
+		"v, err := fFromEnv(); s.f = max(1, v)",
+	} {
+		fields := serveAppliedEnvFields(t, "package daemon\nfunc (s *Server) Serve() error { "+body+" }")
+		if _, ok := fields["f"]; !ok || len(fields) != 1 {
+			t.Errorf("%s: guard sees %v, want only f", body, fields)
+		}
+	}
+	if fields := serveAppliedEnvFields(t, "package daemon\nfunc (s *Server) Serve() error { v, err := fFromEnv(); s.f, err = other(); s.e = err }"); len(fields) != 0 {
+		t.Errorf("guard sees %v in fields no env value reaches", fields)
 	}
 }

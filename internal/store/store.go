@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"aira/internal/domain"
 	"aira/internal/gitcontext"
+	"aira/internal/runner"
 
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
@@ -903,8 +905,8 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 }
 
 const (
-	stateSchemaVersion   = 4
-	confineSchemaVersion = 3
+	stateSchemaVersion   = 5
+	confineSchemaVersion = 6
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -948,6 +950,16 @@ func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
 		}
 		if version < 4 {
 			if _, err := conn.ExecContext(ctx, boardContactsDDL); err != nil {
+				return err
+			}
+		}
+		if version < 5 {
+			if _, err := conn.ExecContext(ctx, boardDeliveriesDDL); err != nil {
+				return err
+			}
+		}
+		if version >= 3 && version < 5 {
+			if err := rebuildBoardV5(ctx, conn); err != nil {
 				return err
 			}
 		}
@@ -1300,6 +1312,24 @@ func initConfineDB(ctx context.Context, db *sql.DB) error {
 		if version == confineSchemaVersion {
 			return nil
 		}
+		if version < 4 {
+			if err := rebuildConfineSessionTiers(ctx, conn); err != nil {
+				return fmt.Errorf("rebuild confine_session_tiers for schema version 4: %w", err)
+			}
+		}
+		if version < 5 {
+			if err := addConfineColumns(ctx, conn, "confine_runs", "repo_name TEXT", "session_name TEXT"); err != nil {
+				return fmt.Errorf("add the confine_runs name columns for schema version 5: %w", err)
+			}
+		}
+		if version < 6 {
+			if err := addConfineColumns(ctx, conn, "confine_admit_observations", grantColumns...); err != nil {
+				return fmt.Errorf("add the grant columns for schema version 6: %w", err)
+			}
+			if err := addConfineColumns(ctx, conn, "confine_memory_samples", sampleColumns...); err != nil {
+				return fmt.Errorf("add the sample columns for schema version 6: %w", err)
+			}
+		}
 		for _, statement := range confineSchemaDDL() {
 			if _, err := conn.ExecContext(ctx, statement); err != nil {
 				return err
@@ -1308,6 +1338,62 @@ func initConfineDB(ctx context.Context, db *sql.DB) error {
 		_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, confineSchemaVersion))
 		return err
 	})
+}
+
+// rebuildConfineSessionTiers gives an existing tier table the CHECK of the
+// current tier list (AIRA-434: SQLite cannot alter a CHECK), every row copied as
+// stored: a mark keeps its name and so its meaning. It runs again after an older
+// binary has set the version back, and does nothing on a new database, whose
+// table the create list makes. A row the CHECK refuses fails the whole step and
+// leaves the database as it was.
+func rebuildConfineSessionTiers(ctx context.Context, conn *sql.Conn) error {
+	exists, err := sqliteTableExists(ctx, conn, "confine_session_tiers")
+	if err != nil || !exists {
+		return err
+	}
+	for _, statement := range []string{
+		`ALTER TABLE confine_session_tiers RENAME TO confine_session_tiers_old`,
+		confineSessionTiersDDL(),
+		`INSERT INTO confine_session_tiers(owner, tier) SELECT owner, tier FROM confine_session_tiers_old`,
+		`DROP TABLE confine_session_tiers_old`,
+	} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// What the Statistics view needs recorded (AIRA-442). NULL is not recorded.
+var (
+	grantColumns  = []string{"tier TEXT", "job_priority TEXT", "pushed INTEGER", "lane INTEGER"}
+	sampleColumns = []string{"slice_cap_bytes INTEGER", "slice_cpu_usage_usec INTEGER", "cpu_pressure_some_avg10 REAL", "vram_reserved_bytes INTEGER", "vram_free_bytes INTEGER"}
+)
+
+// addConfineColumns gives an existing table the nullable columns ("name TYPE") it
+// lacks, so it can run again after an older binary has set the version back. A
+// table that does not exist is left to the create list.
+func addConfineColumns(ctx context.Context, conn *sql.Conn, table string, definitions ...string) error {
+	columns, err := sqliteTableColumns(ctx, conn, table)
+	if err != nil || len(columns) == 0 {
+		return err
+	}
+	for _, definition := range definitions {
+		name, _, _ := strings.Cut(definition, " ")
+		if slices.Contains(columns, name) {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func confineSessionTiersDDL() string {
+	return `CREATE TABLE IF NOT EXISTS confine_session_tiers (
+            owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('` + strings.Join(runner.MarkedSessionTierNames(), "','") + `'))
+        )`
 }
 
 func stateSchemaDDL() []string {
@@ -1589,7 +1675,9 @@ func confineSchemaDDL() []string {
             cgroup_peak_bytes INTEGER,
             cpu_user_us INTEGER,
             cpu_sys_us INTEGER,
-            rusage_maxrss_bytes INTEGER
+            rusage_maxrss_bytes INTEGER,
+            repo_name TEXT,
+            session_name TEXT
         )`,
 		`CREATE INDEX IF NOT EXISTS idx_confine_runs_ended
             ON confine_runs(ended_at_ms DESC, scope_id DESC)`,
@@ -1597,9 +1685,11 @@ func confineSchemaDDL() []string {
             ON confine_runs(repo, command_key, ended_at_ms DESC)`,
 		`CREATE INDEX IF NOT EXISTS confine_runs_owner_ended
             ON confine_runs(owner, ended_at_ms DESC)`,
-		`CREATE TABLE IF NOT EXISTS confine_session_tiers (
-            owner TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK (tier IN ('high','low'))
-        )`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_session_name
+            ON confine_runs(owner, ended_at_ms DESC) WHERE session_name IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS confine_runs_repo_name
+            ON confine_runs(repo, ended_at_ms DESC) WHERE repo_name IS NOT NULL`,
+		confineSessionTiersDDL(),
 		// AIRA-413. A NULL measurement is unevaluated, never zero.
 		`CREATE TABLE IF NOT EXISTS confine_admit_observations (
             id INTEGER PRIMARY KEY,
@@ -1628,7 +1718,8 @@ func confineSchemaDDL() []string {
             worker_booked_cpu INTEGER NOT NULL,
             all_leases INTEGER NOT NULL,
             all_booked_bytes INTEGER NOT NULL,
-            all_booked_cpu INTEGER NOT NULL
+            all_booked_cpu INTEGER NOT NULL,
+            ` + strings.Join(grantColumns, ", ") + `
         )`,
 		`CREATE INDEX IF NOT EXISTS confine_admit_observations_at
             ON confine_admit_observations(decided_at_ms)`,
@@ -1645,7 +1736,8 @@ func confineSchemaDDL() []string {
             cpu_booked INTEGER NOT NULL,
             cpu_total INTEGER NOT NULL,
             queued INTEGER NOT NULL,
-            lost_observations INTEGER NOT NULL
+            lost_observations INTEGER NOT NULL,
+            ` + strings.Join(sampleColumns, ", ") + `
         )`,
 		// AIRA-418. Counts only: no argument, path, ticket text or session id.
 		`CREATE TABLE IF NOT EXISTS verb_use (

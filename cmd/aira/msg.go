@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,8 +44,6 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 		return runMsgReceipt(ctx, domain.ReceiptStateNacked, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "done":
 		return runMsgReceipt(ctx, domain.ReceiptStateDone, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
-	case "seen":
-		return runMsgReceipt(ctx, domain.ReceiptStateSeen, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "poll":
 		return runMsgPoll(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "wait":
@@ -57,13 +57,11 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 	case "ls", "list":
 		return runMsgLs(ctx, rest, renderJSON, stdin, stdout, stderr, injected)
 	case "show", "get":
-		return runMsgShow(ctx, rest, renderJSON, stdin, stdout, stderr, injected)
+		return runMsgShow(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "close":
 		return runMsgClose(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	case "redact":
 		return runMsgRedact(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
-	case "commit":
-		return runMsgCommit(ctx, rest, scopeDir, renderJSON, stdin, stdout, stderr, injected)
 	default:
 		resp := core.Response{
 			Code:  domain.CodeMsgInvalid,
@@ -76,22 +74,20 @@ func runMsgCommand(ctx context.Context, argv []string, scopeDir string, renderJS
 
 func renderMsgHelp(renderJSON bool, stdout, stderr io.Writer) int {
 	usage := []map[string]string{
-		{"subverb": "post", "usage": "aira msg post <body> [--as A] [--to B] [--project P] [--channel C] [--ticket T] [--kind fyi|request|handoff|question|blocker] [--ref R]... [--ttl D] [--idempotency-key K]; without --to it goes to every session working in project P (default: your own project)"},
+		{"subverb": "post", "usage": "aira msg post <body> [--as A] [--to B | --project P | --all] [--channel C] [--ticket T] [--kind fyi|request|handoff|question|blocker] [--ref R]... [--ttl D] [--idempotency-key K] [--dry-run]; without --to it goes to every session working in project P (default: your own project), with --all to every session on the machine; --dry-run shows who would get it and posts nothing"},
 		{"subverb": "ack", "usage": "aira msg ack <msg-id>... [--as A] [--reason R]"},
 		{"subverb": "nack", "usage": "aira msg nack <msg-id>... --reason R [--as A]"},
 		{"subverb": "done", "usage": "aira msg done <msg-id>... [--as A] [--reason R]"},
-		{"subverb": "seen", "usage": "aira msg seen <msg-id>... [--as A]"},
-		{"subverb": "poll", "usage": "aira msg poll [--as A] [--since N|auto] [--commit N] [--auto-commit] [--peek] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]"},
-		{"subverb": "wait", "usage": "aira msg wait [--as A] [--since N|auto] [--commit N] [--auto-commit] [--peek] [--timeout D] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full]"},
+		{"subverb": "poll", "usage": "aira msg poll [--as A] [--peek] [--since N|auto] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--receipts-for MSG-ID] [--limit N] [--full] [--quiet-empty]; returns what is unread and marks it read, except with --peek, --since, --receipts-for or a filter"},
+		{"subverb": "wait", "usage": "aira msg wait [--as A] [--timeout D]; ends with a notice when a direct message to you is unread: then run aira msg poll. Refused in a session that aira wakes itself (Codex, OpenCode with the board plugin). With [--since N] [--receipts-for MSG-ID] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts] [--limit N] [--full] it returns what matches instead"},
 		{"subverb": "subscribe", "usage": "aira msg subscribe [--as A] [--project P]... [--channel C]... [--ticket T]... [--kind K]... [--no-direct] [--no-receipts]; replaces the broadcasts of your own projects, which you get by default; without a scope it brings them back"},
-		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no broadcasts, only direct messages and receipts"},
-		{"subverb": "agents", "usage": "aira msg agents [--project P]; the names to use with --to"},
+		{"subverb": "unsubscribe", "usage": "aira msg unsubscribe [--as A]; no project broadcasts, only direct messages, receipts and posts to every session"},
+		{"subverb": "agents", "usage": "aira msg agents [--project P] [--harness claude|agy|codex|opencode|unknown]; the names to use with --to, with their unread messages"},
 		{"subverb": "ls", "usage": "aira msg ls [--project P] [--channel C] [--ticket T] [--from A] [--to B] [--state open|closed|expired|redacted|all] [--since N] [--limit N] [--full]"},
-		{"subverb": "show", "usage": "aira msg show <msg-id> [--full]"},
+		{"subverb": "show", "usage": "aira msg show <msg-id> [--as A] [--full]; also who received it and who answered"},
 		{"subverb": "close", "usage": "aira msg close <msg-id> [--as A] [--force]"},
 		{"subverb": "redact", "usage": "aira msg redact <msg-id> [--as A]"},
-		{"subverb": "commit", "usage": "aira msg commit <seq> [--as A] [--reset-cursor]"},
-		{"subverb": "hook-check", "usage": "aira msg hook-check [--harness claude|agy|codex|opencode|plain] [--as A] [--cwd DIR] [--timeout D] [--watermark-dir DIR] [--debug-stderr]"},
+		{"subverb": "hook-check", "usage": "aira msg hook-check [--harness claude|agy|codex|opencode|plain] [--as A] [--cwd DIR] [--timeout D] [--debug-stderr]; for Claude Code also --wait (blocks until the session is woken: notice on stderr, exit 2) or --end, for the OpenCode plugin --due"},
 	}
 	if renderJSON {
 		return render(core.Response{OK: true, Code: "OK", Data: usage}, true, stdout, stderr)
@@ -278,7 +274,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 			"kind": true, "ttl": true, "expires-at": true, "idempotency-key": true, "idem": true,
 		},
 		map[string]bool{"ref": true},
-		nil,
+		map[string]bool{"all": true, "dry-run": true},
 	)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -302,7 +298,7 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
 	project := parsed.values["project"]
-	if !parsed.present["project"] {
+	if !parsed.present["project"] && !parsed.bools["all"] {
 		project = app.BoardProject(scopeDir)
 	}
 	var ttlSeconds int64
@@ -332,6 +328,8 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		TTLSeconds:     ttlSeconds,
 		ExpiresAt:      parsed.values["expires-at"],
 		IdempotencyKey: idemKey,
+		All:            parsed.bools["all"],
+		DryRun:         parsed.bools["dry-run"],
 	})
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -341,6 +339,9 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
 	}
 	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
+	if parsed.bools["dry-run"] {
+		resp = requireDryRun(resp)
+	}
 	if renderJSON || !resp.OK {
 		return render(resp, renderJSON, stdout, stderr)
 	}
@@ -355,23 +356,76 @@ func runMsgPost(ctx context.Context, argv []string, scopeDir string, renderJSON 
 	if result.Audience != nil {
 		suffix += fmt.Sprintf(" audience=%d (sessions seen in the last %d h; some may have ended)", *result.Audience, int(domain.BoardActiveWindow.Hours()))
 	}
-	_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
-		result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)
+	if result.Wake != nil {
+		suffix += " wake=" + wakeText(*result.Wake)
+	}
+	if result.DryRun {
+		if result.Idempotent {
+			suffix = " (idempotent: already stored as " + result.Message.ID + ")" + strings.TrimPrefix(suffix, " (idempotent)")
+		}
+		_, _ = fmt.Fprintf(stdout, "dry run: nothing posted%s\n", suffix)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "%s seq=%d from=%s kind=%s state=%s%s\n",
+			result.Message.ID, result.Message.Seq, result.Message.From, result.Message.Kind, result.Message.State, suffix)
+	}
+	if names := result.Recipients; len(names) > 0 {
+		more := ""
+		if n := *result.Audience - len(names); n > 0 {
+			more = fmt.Sprintf(" and %d more", n)
+		}
+		_, _ = fmt.Fprintf(stdout, "  recipients: %s%s\n", strings.Join(names, " "), more)
+	}
 	for _, warning := range resp.Warnings {
 		_, _ = fmt.Fprintln(stderr, "warning: "+warning)
 	}
 	return 0
 }
 
-func runMsgReceipt(ctx context.Context, state domain.ReceiptState, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	valueFlags := map[string]bool{"as": true}
-	if state != domain.ReceiptStateSeen {
-		valueFlags["reason"] = true
-	} else {
-		// Accept --reason in parser only to raise the explicit spec E_MSG_INVALID message.
-		valueFlags["reason"] = true
+// requireDryRun refuses the reply to a dry run that does not say it was one: a
+// daemon that does not know the option has posted the message.
+//
+// covers: AIRA-444
+func requireDryRun(resp core.Response) core.Response {
+	if !resp.OK {
+		return resp
 	}
-	parsed, err := parseMsgFlags(argv, valueFlags, nil, nil)
+	result, err := decodeResponseData[domain.PostResult](resp)
+	if err == nil && result.DryRun {
+		return resp
+	}
+	stored := "it may have posted the message"
+	if err == nil && result.Message.ID != "" {
+		stored = "it answered with " + result.Message.ID + ", so the message was probably posted"
+	}
+	return core.Response{
+		Code:  daemon.CodeProtocol,
+		Error: daemon.CodeProtocol + ": the daemon did not confirm the dry run; " + stored + ". Is the running daemon older than this aira?",
+		Exit:  codes.ExitForCode(daemon.CodeProtocol),
+	}
+}
+
+// wakeText says in one line whether a session is woken.
+//
+// covers: AIRA-435
+func wakeText(w domain.Wake) string {
+	text := string(w.Result)
+	switch {
+	case w.Result == domain.WakeWaiting && w.At != "":
+		text += ": " + w.Reason + " " + w.At + ", next attempt " + w.NextAt
+	case w.Reason != "":
+		text += ": " + w.Reason
+	}
+	if w.Via != "" {
+		text += " via " + w.Via
+		if w.At != "" {
+			text += " " + w.At
+		}
+	}
+	return text
+}
+
+func runMsgReceipt(ctx context.Context, state domain.ReceiptState, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
+	parsed, err := parseMsgFlags(argv, map[string]bool{"as": true, "reason": true}, nil, nil)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -441,7 +495,6 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 	}
 	in := domain.PollInput{
 		Agent:       agent,
-		AutoCommit:  parsed.bools["auto-commit"],
 		Peek:        parsed.bools["peek"],
 		ReceiptsFor: parsed.values["receipts-for"],
 		Full:        parsed.bools["full"],
@@ -453,13 +506,6 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 			return domain.PollInput{}, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("invalid --since %q; expected non-negative integer or 'auto'", rawSince)}
 		}
 		in.Since = &n
-	}
-	if rawCommit := strings.TrimSpace(parsed.values["commit"]); rawCommit != "" {
-		n, convErr := strconv.ParseInt(rawCommit, 10, 64)
-		if convErr != nil || n < 0 {
-			return domain.PollInput{}, &domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("invalid --commit %q; expected non-negative integer", rawCommit)}
-		}
-		in.CommitSeq = &n
 	}
 	if rawLimit := strings.TrimSpace(parsed.values["limit"]); rawLimit != "" {
 		n, convErr := strconv.Atoi(rawLimit)
@@ -489,9 +535,9 @@ func parsePollOrWaitInput(ctx context.Context, parsed msgParsedFlags, scopeDir s
 
 func runMsgPoll(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
 	parsed, err := parseMsgFlags(argv,
-		map[string]bool{"as": true, "since": true, "commit": true, "receipts-for": true, "limit": true},
+		map[string]bool{"as": true, "since": true, "receipts-for": true, "limit": true},
 		map[string]bool{"project": true, "channel": true, "ticket": true, "kind": true},
-		map[string]bool{"auto-commit": true, "peek": true, "full": true, "quiet-empty": true, "no-direct": true, "no-receipts": true},
+		map[string]bool{"peek": true, "full": true, "quiet-empty": true, "no-direct": true, "no-receipts": true},
 	)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -546,9 +592,6 @@ func decodePollResult(resp core.Response) (domain.PollResult, error) {
 
 func renderMsgPollHuman(res domain.PollResult, stdout io.Writer) {
 	header := fmt.Sprintf("cursor=%d inbox=%d receipts=%d", res.Cursor, len(res.Inbox), len(res.Receipts))
-	if res.CursorState != "" {
-		header += fmt.Sprintf(" state=%s", res.CursorState)
-	}
 	if res.Gap {
 		header += fmt.Sprintf(" gap=true floor_seq=%d", res.FloorSeq)
 	}
@@ -595,9 +638,9 @@ func renderMsgLineHuman(m domain.Message, stdout io.Writer) {
 
 func runMsgWait(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdout, stderr io.Writer, injected Dispatcher) int {
 	parsed, err := parseMsgFlags(argv,
-		map[string]bool{"as": true, "since": true, "commit": true, "timeout": true, "receipts-for": true, "limit": true},
+		map[string]bool{"as": true, "since": true, "timeout": true, "receipts-for": true, "limit": true},
 		map[string]bool{"project": true, "channel": true, "ticket": true, "kind": true},
-		map[string]bool{"auto-commit": true, "peek": true, "full": true, "no-direct": true, "no-receipts": true},
+		map[string]bool{"peek": true, "full": true, "no-direct": true, "no-receipts": true},
 	)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
@@ -706,14 +749,14 @@ func runMsgUnsubscribe(ctx context.Context, argv []string, scopeDir string, rend
 }
 
 func runMsgAgents(ctx context.Context, argv []string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	parsed, err := parseMsgFlags(argv, map[string]bool{"project": true}, nil, nil)
+	parsed, err := parseMsgFlags(argv, map[string]bool{"project": true, "harness": true}, nil, nil)
 	if err == nil && len(parsed.positional) != 0 {
 		err = &domain.BoardError{Code: domain.CodeMsgInvalid, Message: "msg agents accepts no positional arguments"}
 	}
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
-	req, err := core.BuildMsgAgentsRequest(parsed.values["project"])
+	req, err := core.BuildMsgAgentsRequest(parsed.values["project"], parsed.values["harness"])
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -726,9 +769,18 @@ func runMsgAgents(ctx context.Context, argv []string, renderJSON bool, stdin io.
 	if renderJSON || !resp.OK || decErr != nil {
 		return render(resp, renderJSON, stdout, stderr)
 	}
-	_, _ = fmt.Fprintf(stdout, "agents=%d shown=%d\n", result.Total, len(result.Agents))
+	switched := "on"
+	if result.WakeOff {
+		switched = "off"
+	}
+	_, _ = fmt.Fprintf(stdout, "agents=%d shown=%d wake=%s\n", result.Total, len(result.Agents), switched)
 	for _, a := range result.Agents {
-		_, _ = fmt.Fprintf(stdout, "  %s projects=%s last_seen=%s\n", a.Agent, strings.Join(a.Projects, ","), a.LastSeen)
+		lastWake := "never"
+		if a.LastWake != nil {
+			lastWake = wakeText(*a.LastWake)
+		}
+		_, _ = fmt.Fprintf(stdout, "  %s harness=%s unread=%d (direct %d) wake_via=%s last_wake=%s projects=%s last_seen=%s\n",
+			a.Agent, a.Harness, a.Unread, a.UnreadDirect, cmp.Or(a.WakeVia, "none"), lastWake, strings.Join(a.Projects, ","), a.LastSeen)
 	}
 	return 0
 }
@@ -797,8 +849,8 @@ func runMsgLs(ctx context.Context, argv []string, renderJSON bool, stdin io.Read
 	return render(resp, false, stdout, stderr)
 }
 
-func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	parsed, err := parseMsgFlags(argv, nil, nil, map[string]bool{"full": true})
+func runMsgShow(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
+	parsed, err := parseMsgFlags(argv, map[string]bool{"as": true}, nil, map[string]bool{"full": true})
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -809,7 +861,11 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 	if parsed.present["full"] {
 		full = parsed.bools["full"]
 	}
-	req, err := core.BuildMsgShowRequest(parsed.positional[0], full)
+	reader, err := resolveCLIBoardAgent(ctx, parsed.values["as"], scopeDir)
+	if err != nil && domain.BoardErrorCode(err) != domain.CodeMsgAgentRequired {
+		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
+	}
+	req, err := core.BuildMsgShowRequest(parsed.positional[0], reader, full)
 	if err != nil {
 		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
 	}
@@ -848,7 +904,40 @@ func runMsgShow(ctx context.Context, argv []string, renderJSON bool, stdin io.Re
 		}
 		_, _ = fmt.Fprintf(stdout, "  receipt %s by=%s seq=%d%s\n", r.State, r.By, r.Seq, extra)
 	}
+	renderMsgReceivedHuman(m, stdout)
 	return 0
+}
+
+// renderMsgReceivedHuman says who was given the message and, for a broadcast,
+// who of its audience was not.
+//
+// covers: AIRA-435
+func renderMsgReceivedHuman(m domain.Message, stdout io.Writer) {
+	minute := func(at string) string { return at[:min(len(at), len("2006-01-02T15:04"))] + "Z" }
+	if m.To != "" {
+		at := "not yet"
+		if len(m.Deliveries) > 0 {
+			at = minute(m.Deliveries[0].ReceivedAt)
+		}
+		_, _ = fmt.Fprintf(stdout, "  received: %s\n", at)
+		if m.Wake != nil {
+			_, _ = fmt.Fprintf(stdout, "  wake: %s\n", wakeText(*m.Wake))
+		}
+		return
+	}
+	_, _ = fmt.Fprintf(stdout, "  audience now: %d (sessions that receive it and used the board in the last %d hours)\n", len(m.Audience), int(domain.BoardActiveWindow.Hours()))
+	missing := slices.Clone(m.Audience)
+	received := make([]string, len(m.Deliveries))
+	for i, d := range m.Deliveries {
+		received[i] = d.Agent + " " + minute(d.ReceivedAt)
+		missing = slices.DeleteFunc(missing, func(agent string) bool { return agent == d.Agent })
+	}
+	if len(received) > 0 {
+		_, _ = fmt.Fprintf(stdout, "  received by %d: %s\n", len(received), strings.Join(received, ", "))
+	}
+	if len(missing) > 0 {
+		_, _ = fmt.Fprintf(stdout, "  not yet: %s\n", strings.Join(missing, ", "))
+	}
 }
 
 func runMsgClose(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
@@ -919,47 +1008,6 @@ func runMsgRedact(ctx context.Context, argv []string, scopeDir string, renderJSO
 		return render(resp, false, stdout, stderr)
 	}
 	_, _ = fmt.Fprintf(stdout, "%s state=%s\n", res.Message.ID, res.Message.State)
-	return 0
-}
-
-func runMsgCommit(ctx context.Context, argv []string, scopeDir string, renderJSON bool, stdin io.Reader, stdout, stderr io.Writer, injected Dispatcher) int {
-	parsed, err := parseMsgFlags(argv, map[string]bool{"as": true}, nil, map[string]bool{"reset-cursor": true})
-	if err != nil {
-		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	if len(parsed.positional) != 1 {
-		return render(boardErrorResponse(&domain.BoardError{Code: domain.CodeMsgInvalid, Message: "msg commit requires <seq>"}), renderJSON, stdout, stderr)
-	}
-	seq, convErr := strconv.ParseInt(strings.TrimSpace(parsed.positional[0]), 10, 64)
-	if convErr != nil || seq < 0 {
-		return render(boardErrorResponse(&domain.BoardError{Code: domain.CodeMsgInvalid, Message: fmt.Sprintf("invalid seq %q; expected non-negative integer", parsed.positional[0])}), renderJSON, stdout, stderr)
-	}
-	agent, err := resolveCLIBoardAgent(ctx, parsed.values["as"], scopeDir)
-	if err != nil {
-		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	req, err := core.BuildMsgCommitRequest(domain.CommitCursorInput{
-		Agent: agent,
-		Seq:   seq,
-		Reset: parsed.bools["reset-cursor"],
-	})
-	if err != nil {
-		return render(boardErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	dispatcher, err := resolveMsgDispatcher(stdin, stdout, stderr, renderJSON, injected)
-	if err != nil {
-		return render(transportErrorResponse(err), renderJSON, stdout, stderr)
-	}
-	resp := dispatcher.Dispatch(ctx, daemon.WorktreeScope{}, req)
-	if renderJSON || !resp.OK {
-		return render(resp, renderJSON, stdout, stderr)
-	}
-	res, decErr := decodeResponseData[domain.CommitCursorResult](resp)
-	if decErr != nil {
-		return render(resp, false, stdout, stderr)
-	}
-	_, _ = fmt.Fprintf(stdout, "cursor agent=%s state=%s committed_seq=%d delivered_seq=%d\n",
-		res.Agent, res.State, res.CommittedSeq, res.DeliveredSeq)
 	return 0
 }
 

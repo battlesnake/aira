@@ -42,6 +42,7 @@ type tuiMessage struct {
 	PaletteResult  string
 	PaletteDetails string
 	PaletteOutcome paletteOutcome
+	PaletteData    json.RawMessage
 	View           tuiView
 	Detail         detailResult
 	BoardSearch    boardSearchFetch
@@ -69,6 +70,7 @@ type paletteResult struct {
 	Outcome paletteOutcome
 	Text    string
 	Details string
+	Data    json.RawMessage // the reply of an applied request
 }
 
 type paletteOutcomeDispatcher interface {
@@ -246,7 +248,7 @@ func (e *tuiExecutor) worker() {
 			case job.Palette != nil:
 				countTUIVerbUse(job.Palette.Verb)
 				result := executePaletteRequest(e.ctx, e.dispatcher, e.scope, *job.Palette)
-				e.deliver(tuiMessage{Kind: msgPaletteResult, PaletteResult: result.Text, PaletteDetails: result.Details, PaletteOutcome: result.Outcome})
+				e.deliver(tuiMessage{Kind: msgPaletteResult, PaletteResult: result.Text, PaletteDetails: result.Details, PaletteOutcome: result.Outcome, PaletteData: result.Data})
 			case job.Search != "":
 				countTUIVerbUse("grep")
 				e.deliver(tuiMessage{Kind: msgBoardSearchResult, BoardSearch: fetchBoardSearch(e.ctx, e.dispatcher, e.scope, job.Search)})

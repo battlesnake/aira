@@ -92,7 +92,7 @@ func inlineActionFor(view tuiView, key rune) (inlineAction, bool) {
 		case 's':
 			action = inlineAction{Key: key, Label: "start work", Verb: "mv", Safety: core.SafetyMutate, ValueSource: inlineValueFixed, ValueArg: "status", Fixed: "in-progress"}
 		}
-	case viewTop:
+	case viewTop, viewTiers:
 		switch key {
 		case 'f':
 			action = inlineAction{Key: key, Label: "push to front", Verb: "confine-front", Safety: core.SafetyExecute, ValueSource: inlineValueFixed, QueuedRow: true}
@@ -162,7 +162,7 @@ func onTopKillKey(state tuiState) (tuiState, []tuiCmd) {
 	}
 	panel := state.Panels[viewTop]
 	row, ok := inlineSelectedRow(panel, panel.SelectedID)
-	if panel.SelectedID == "" || !ok || state.Top.SessionRollup || strings.HasPrefix(row.ID, "session:") {
+	if panel.SelectedID == "" || !ok {
 		state.TopKill = topKillArm{}
 		return state, nil
 	}
@@ -213,10 +213,7 @@ func topRowSessionOwner(scopeID string) string {
 //
 // covers: AIRA-402
 func topTierDispatch(state tuiState, tier string) (tuiState, []tuiCmd) {
-	session := state.InlineAction.Values["session"]
-	return dispatchTopAction(state, topTierVerb, map[string]any{
-		"session": session, "tier": tier, "owner": topConfineCaller(state),
-	})
+	return sendTier(state, state.InlineAction.Values["session"], tier)
 }
 
 // topResizeDispatch validates the typed reserve and dispatches confine-resize
@@ -297,11 +294,6 @@ func onInlineActionStart(state tuiState, action inlineAction, descriptors []core
 	}
 	switch action.Verb {
 	case "confine-front":
-		if state.Top.SessionRollup || strings.HasPrefix(row.ID, "session:") {
-			state.InlineError = fmt.Sprintf("E_TUI_INLINE_ROW_KIND: %s applies to individual jobs, not session rollup rows", action.Label)
-			state.InlineAction = nil
-			return state, nil
-		}
 		return topFrontDispatch(state, row)
 	case topTierVerb:
 		owner := row.SessionOwner
@@ -314,11 +306,6 @@ func onInlineActionStart(state tuiState, action inlineAction, descriptors []core
 		}
 		pending.Values["session"] = owner
 	case "confine-resize":
-		if state.Top.SessionRollup || strings.HasPrefix(row.ID, "session:") {
-			state.InlineError = fmt.Sprintf("E_TUI_INLINE_ROW_KIND: %s applies to individual jobs, not session rollup rows", action.Label)
-			state.InlineAction = nil
-			return state, nil
-		}
 		state.InlineError, state.PaletteOpen = "", true
 		pending.Values[topResizeMemoryArg] = row.SuggestedResize
 		pending.Summary, pending.Stage, pending.FormArgs = row.ConfirmText, inlineStageMiniForm, []string{topResizeMemoryArg}

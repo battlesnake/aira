@@ -153,6 +153,55 @@ func TestBoardAudienceCountsRecentReaders(t *testing.T) {
 	}
 }
 
+// twoPhaseCursors puts back the cursor table of schema versions 3 and 4, with one
+// agent that had polled MSG-1 and never committed.
+var twoPhaseCursors = []string{
+	`DROP TABLE board_cursors`,
+	`CREATE TABLE board_cursors (agent TEXT PRIMARY KEY, state TEXT NOT NULL, committed_seq INTEGER NOT NULL, delivered_seq INTEGER NOT NULL, updated_at TEXT NOT NULL)`,
+	`INSERT INTO board_cursors VALUES('polled', 'pending', 0, 1, '2026-12-30T00:00:00Z')`,
+	`DROP TABLE board_deliveries`,
+}
+
+// verifies: AIRA-435
+func TestTheReadPositionSurvivesTheVersion5Upgrade(t *testing.T) {
+	dir := t.TempDir()
+	dbPath, registry := filepath.Join(dir, "state.db"), filepath.Join(dir, "registry.jsonl")
+	db, err := OpenDB(dbPath, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"old", "new"} {
+		if _, err := db.PostMessage(context.Background(), domain.PostInput{From: "sender", To: "polled", Body: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, stmt := range append(twoPhaseCursors, `PRAGMA user_version = 4`,
+		// The removed state `seen`, which no reader of a receipt accepts any more.
+		`INSERT INTO board_receipts(msg_id, by_agent, state, seq, updated_at) VALUES('MSG-1', 'polled', 'seen', 3, '2026-12-30T00:00:00Z')`,
+		`INSERT INTO board_events(seq, event_kind, msg_id, by_agent, target_agent, created_at) VALUES(3, 'receipt', 'MSG-1', 'polled', 'sender', '2026-12-30T00:00:00Z')`,
+		`UPDATE board_meta SET int_val = 3 WHERE key = 'next_seq'`) {
+		if _, err := db.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = OpenDB(dbPath, registry); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := pollIDs(t, db, domain.PollInput{Agent: "polled"}); got != "MSG-2" {
+		t.Fatalf("poll after the upgrade = %q, want only the message no poll returned", got)
+	}
+	if res, err := db.PollBoard(context.Background(), domain.PollInput{Agent: "sender"}); err != nil || len(res.Receipts) != 0 {
+		t.Fatalf("sender's poll = %+v (%v)", res, err)
+	}
+	if m, err := db.GetMessage(context.Background(), "MSG-1", "", true); err != nil || len(m.Deliveries) != 1 || m.Deliveries[0].Agent != "polled" {
+		t.Fatalf("MSG-1 = %+v (%v)", m, err)
+	}
+}
+
 // verifies: AIRA-425
 func TestBoardContactsAreAddedToAVersion3Database(t *testing.T) {
 	dir := t.TempDir()
@@ -164,7 +213,7 @@ func TestBoardContactsAreAddedToAVersion3Database(t *testing.T) {
 	if _, err := db.PostMessage(context.Background(), domain.PostInput{From: "sender", Project: "clops", Body: "kept"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`DROP TABLE board_contacts`, `PRAGMA user_version = 3`} {
+	for _, stmt := range append(twoPhaseCursors, `DROP TABLE board_contacts`, `PRAGMA user_version = 3`) {
 		if _, err := db.db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}

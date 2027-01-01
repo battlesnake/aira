@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"aira/internal/daemon"
+	"aira/internal/domain"
 	"aira/internal/store"
 )
 
@@ -229,7 +230,7 @@ func TestBoardHooksExplicitAllIdempotentAndOff(t *testing.T) {
 	if err := json.Unmarshal(claudeBytes, &claudeDoc); err != nil {
 		t.Fatal(err)
 	}
-	if len(claudeDoc.Hooks.Stop) != 1 || len(claudeDoc.Hooks.Stop[0].Hooks) != 1 {
+	if len(claudeDoc.Hooks.Stop) != 2 || len(claudeDoc.Hooks.Stop[0].Hooks) != 1 {
 		t.Fatalf("unexpected claude Stop hooks: %s", claudeBytes)
 	}
 	h := claudeDoc.Hooks.Stop[0].Hooks[0]
@@ -243,8 +244,20 @@ func TestBoardHooksExplicitAllIdempotentAndOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(codexBytes), fakeBin+" msg hook-check --harness codex") {
-		t.Fatalf("codex hooks.json missing expected command: %s", codexBytes)
+	var codexDoc struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(codexBytes, &codexDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"Stop", "UserPromptSubmit"} {
+		if g := codexDoc.Hooks[event]; len(codexDoc.Hooks) != 2 || len(g) != 1 || len(g[0].Hooks) != 1 || g[0].Hooks[0].Command != fakeBin+" msg hook-check --harness codex" {
+			t.Fatalf("codex %s hook: %s", event, codexBytes)
+		}
 	}
 	if !strings.Contains(strings.Join(state.logs, "\n"), "/hooks") {
 		t.Fatalf("expected Codex /hooks trust reminder in logs:\n%s", strings.Join(state.logs, "\n"))
@@ -833,7 +846,14 @@ func TestOpenCodePluginRuntimeBehaviorWithNode(t *testing.T) {
 	checksLog := filepath.Join(tmp, "checks.log")
 	fakeAira := filepath.Join(tmp, "fake-aira.sh")
 	script := `#!/bin/sh
-printf '%s %s %s\n' "$*" "$OPENCODE_SESSION_ID" "$(cat)" >> ` + checksLog + `
+input=$(cat)
+printf '%s %s %s\n' "$*" "$OPENCODE_SESSION_ID" "$input" >> ` + checksLog + `
+case "$*" in *--due)
+	n=$(grep -c -e --due ` + checksLog + `)
+	[ "$n" = 2 ] && exit 0 # the daemon does not answer
+	[ "$n" = 1 ] && echo '{"notices":[{"session_id":"ses_quiet","text":"wake"},{"session_id":"ses_gone","text":"wake"}]}' || echo '{"notices":[]}'
+	exit ;;
+esac
 case "$OPENCODE_SESSION_ID" in
 ses_quiet) ;;
 ses_broken) echo 'not json'; exit 3 ;;
@@ -860,12 +880,13 @@ const sessions = {
   [session.id]: session,
   ses_quiet: { ...session, id: "ses_quiet" },
   ses_broken: { ...session, id: "ses_broken" },
+  ses_running: { ...session, id: "ses_running" },
   ses_child: { ...session, id: "ses_child", parentID: session.id },
   ses_elsewhere: { ...session, id: "ses_elsewhere", location: { directory: "/workspace/other" } },
 };
 const ended = (id) => ({ ...event, data: { sessionID: id } });
 const sent = [
-  { ...event, type: "session.execution.started" },
+  { ...event, type: "session.execution.started", data: { sessionID: "ses_running" } },
   ended("ses_unknown"), // session.get rejects
   ended("ses_child"),
   ended("ses_elsewhere"),
@@ -875,6 +896,13 @@ const sent = [
 ];
 
 const synthetic = [];
+let onPrompt, disposed = false;
+const timers = [];
+globalThis.setInterval = (run, ms) => {
+  timers.push({ run, ms, cleared: false });
+  return timers.length - 1;
+};
+globalThis.clearInterval = (id) => (timers[id].cleared = true);
 let signal;
 const checks = () => {
   try {
@@ -893,11 +921,16 @@ const cleanup = plugin.setup({
     },
   },
   session: {
+    async hook(name, run) {
+      if (name === "prompt") onPrompt = run;
+      return { dispose: async () => (disposed = true) };
+    },
     async get({ sessionID }) {
       if (!sessions[sessionID]) throw new Error("no such session");
       return sessions[sessionID];
     },
     async synthetic(input) {
+      if (input.sessionID === "ses_gone") throw new Error("no such session");
       synthetic.push(input);
     },
   },
@@ -905,8 +938,20 @@ const cleanup = plugin.setup({
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 while (synthetic.length < 1 || checks().length < 3) await sleep(10);
 await sleep(200); // anything that should not have been sent
+for (let ticks = 1; ticks <= 4; ticks++) {
+  timers[0].run();
+  while (checks().filter((c) => c.includes("--due")).length < ticks) await sleep(10);
+  await sleep(100);
+}
+// A prompt waits for its check, and is not refused when that fails.
+for (const id of Object.keys(sessions).concat("ses_unknown")) if (id !== "ses_running") await onPrompt({ sessionID: id });
+const due = checks().filter((c) => c.includes("--due"));
 cleanup();
-console.log(JSON.stringify({ id: plugin.id, synthetic, checks: checks().sort(), aborted: signal.aborted }));
+await sleep(10);
+console.log(JSON.stringify({
+  id: plugin.id, synthetic, checks: checks().filter((c) => !c.includes("--due")).sort(), aborted: signal.aborted, disposed,
+  timers: timers.map(({ ms, cleared }) => ({ ms, cleared })), due: due.map((c) => JSON.parse(c.slice(c.indexOf("{")))),
+}));
 `
 	if err := os.WriteFile(filepath.Join(tmp, "run.mjs"), []byte(harness), 0o644); err != nil {
 		t.Fatal(err)
@@ -918,12 +963,20 @@ console.log(JSON.stringify({ id: plugin.id, synthetic, checks: checks().sort(), 
 		t.Fatalf("node runtime test failed: %v\n%s", err, out)
 	}
 	const id = "ses_d41356f42ffelt6sSEuXwRpVsN"
-	check := func(session string) string {
-		return `msg hook-check --harness opencode ` + session + ` {\"sessionID\":\"` + session + `\",\"cwd\":\"/workspace/project\"}`
+	check := func(session string, start bool) string {
+		return fmt.Sprintf(`"msg hook-check --harness opencode %s {\"sessionID\":\"%[1]s\",\"cwd\":\"/workspace/project\",\"turnStart\":%v}"`, session, start)
 	}
+	// A tick names this directory's top-level sessions that ran a turn, and reports
+	// each notice of the tick before until a tick is answered.
+	tick := func(outcomes string) string {
+		return `{"sessions":["ses_running","ses_quiet","ses_broken","` + id + `"],"outcomes":[` + outcomes + `]}`
+	}
+	reported := `{"session_id":"ses_quiet"},{"session_id":"ses_gone","error":"Error: no such session"}`
 	want := `{"id":"aira-board",` +
-		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"}],` +
-		`"checks":["` + check("ses_broken") + `","` + check(id) + `","` + check("ses_quiet") + `"],"aborted":true}`
+		`"synthetic":[{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board"},{"sessionID":"ses_quiet","text":"wake","description":"AIRA board"},` +
+		`{"sessionID":"` + id + `","text":"unread for ` + id + `","description":"AIRA board","resume":false}],` +
+		`"checks":[` + strings.Join([]string{check("ses_broken", false), check("ses_broken", true), check(id, false), check(id, true), check("ses_quiet", false), check("ses_quiet", true)}, ",") + `],"aborted":true,"disposed":true,` +
+		`"timers":[{"ms":30000,"cleared":true}],"due":[` + strings.Join([]string{tick(""), tick(reported), tick(reported), tick("")}, ",") + `]}`
 	if got := strings.TrimSpace(string(out)); got != want {
 		t.Fatalf("plugin run:\n got %s\nwant %s", got, want)
 	}
@@ -993,11 +1046,19 @@ func TestBoardHooksStatusReportsChecksPerHarness(t *testing.T) {
 			row("msg-hook-check-skipped", "agy", 100),
 			row("msg-hook-check-skipped", "agy", 24),
 			row("msg-poll", "opencode", 9),
+			row("board-wake-handed", "codex", 7),
+			row("board-wake-not-woken", "codex", 2),
+			row("board-wake-not-woken", "agy", 1),
 		}}, nil
+	}
+	d.boardAgents = func(daemon.Paths) (domain.ListAgentsResult, error) {
+		return domain.ListAgentsResult{WakeOff: true, Connected: map[string]int{"claude": 3, "unknown": 1}}, nil
 	}
 	status := boardHookStatusOutput(t, d, state)
 	for _, want := range []string{
 		"board hook checks, last 14 days (counting since 2026-12-24): claude=40, agy=126 (nudged 2, skipped 124), codex=0, opencode=0\n",
+		"board wakes, last 14 days: claude=0, agy=1 (not-woken 1), codex=9 (handed 7, not-woken 2), opencode=0\n",
+		"board wake: off; sessions connected now: claude=3, agy=0, opencode=0; codex: no program recorded\n",
 		"board hooks detail: opencode: installed, but no check was counted: ",
 	} {
 		if !strings.Contains(status+"\n", want) {

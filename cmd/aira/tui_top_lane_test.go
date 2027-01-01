@@ -258,7 +258,8 @@ func TestTopTableShowsLaneFactsAt80Columns(t *testing.T) {
 }
 
 // A live small lease carries "lane" in its RESERVATION cell, after the pin when
-// both apply; a non-small lease carries nothing new.
+// both apply, and a job on an extra CPU slot "overbook" (AIRA-438), which outlives
+// the lane's 60 s; any other lease carries nothing new.
 //
 // Mutations: marking every row, or none, is red.
 func TestTopReservationCellMarksASmallLease(t *testing.T) {
@@ -269,12 +270,18 @@ func TestTopReservationCellMarksASmallLease(t *testing.T) {
 	pinned.PinBytes = &pin
 	pinned.Small = true
 	big := topTestRecord("CONFINE-big-103-cc", "big", 4*gib, gib)
-	model, _ := topViewModel(topTick{}, topTestListing(topLaneFrame(1412<<20, 2), small, pinned, big))
+	over := topTestRecord("CONFINE-over-104-dd", "over", 512<<20, 100<<20)
+	over.Small, over.CPUOverbooked = true, true
+	late := topTestRecord("CONFINE-late-105-ee", "late", 512<<20, 100<<20)
+	late.CPUOverbooked = true
+	model, _ := topViewModel(topTick{}, topTestListing(topLaneFrame(1412<<20, 2), small, pinned, big, over, late))
 	cells := topReservationCells(model)
 	for id, want := range map[string]string{
 		"CONFINE-small-101-aa":  "512M lane",
 		"CONFINE-pinned-102-bb": "900M (pin 1024M) lane",
 		"CONFINE-big-103-cc":    "4096M",
+		"CONFINE-over-104-dd":   "512M lane overbook",
+		"CONFINE-late-105-ee":   "512M overbook",
 	} {
 		if got := cells[id]; got != want {
 			t.Fatalf("%s RESERVATION cell=%q, want %q", id, got, want)
@@ -318,7 +325,7 @@ func TestTopQueuedRowNamesTheLaneReason(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			record := topQueuedTestRecord("CONFINE-q-201-dd@session-q", "q", gib)
 			record.LaneWait, record.HeldByHead, record.Pushed, record.Priority = testCase.laneWait, testCase.held, testCase.pushed, testCase.priority
-			if got := topQueuedRow(record, false, 1, nil).Cells[3]; got != testCase.want {
+			if got := topRow(topJob{record: record, position: 1}, topLook{}).Cells[3]; got != testCase.want {
 				t.Fatalf("LIVE cell=%q, want %q", got, testCase.want)
 			}
 		})

@@ -106,6 +106,10 @@ type PeakRSSStats struct {
 	CPUSampleCount         int
 	P80WallMS              int64
 	P80AvgCores            float64
+	// TimedRuns and the percentiles are for the run-time estimate only: a wall time
+	// of 0 ms, which the admission figures above count, is not a run.
+	TimedRuns                    int
+	P10RunMS, P50RunMS, P90RunMS int64
 }
 
 // Clock is the admission loop's time seam.

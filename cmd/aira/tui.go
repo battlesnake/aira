@@ -41,8 +41,9 @@ const (
 	topBarIdleGlyph    = "▒"
 	topBarUnknownGlyph = "?"
 	confirmArgLimit    = 80
-	topDetailPaneRows  = 10
-	topPanelKeyLegend  = "w pools · s sort · / filter · Space pause · i inspect · l logs · S sessions"
+	topDetailPaneRows  = 12
+	rowStyleBand       = "band"
+	rowStyleDim        = "dim"
 )
 
 type tuiRuntime struct {
@@ -50,22 +51,26 @@ type tuiRuntime struct {
 	outerPages           *tview.Pages
 	panelPages           *tview.Pages
 	tabs                 *tview.TextView
-	topFlex              *tview.Flex
+	topFlexes            map[tuiView]*tview.Flex // of the top views
 	topBar               *tview.TextView
 	topCPUBar            *tview.TextView
 	topVRAMBar           *tview.TextView
 	topFilterInput       *tview.InputField
 	topDetailPane        *tview.TextView
 	topKeyLegend         *tview.TextView
+	dashboard            *tview.Flex
+	namesNotice          *tview.TextView
 	topFilterWasOpen     bool
 	topLogTailSeq        uint64
 	topLogTailFetching   string
 	topLogTailLoaded     string
+	placing              bool // the render is moving the highlight, not the operator
 	confineDetachDir     string
 	readConfineLog       func(context.Context, string, runner.ConfineLogRequest) (*runner.ConfineLogChunk, error)
 	views                []tuiView
-	projectless          bool
-	tabsWidth            int
+	screenSize           [2]int
+	tabHints             []barHint // what the tab line and the legend were last drawn with
+	legendHints          []barHint
 	isBoard              bool
 	isOverview           bool
 	boardUI              *boardWidgets
@@ -138,7 +143,7 @@ func newTUIRuntime(parent context.Context, dispatcher, executeDispatcher Dispatc
 
 func newTopRuntime(parent context.Context, dispatcher Dispatcher, stdin io.Reader, stdout, stderr io.Writer, screen tcell.Screen) *tuiRuntime {
 	runtime := newTUIRuntimeForViews(parent, dispatcher, nil, daemon.WorktreeScope{}, stdin, stdout, stderr, screen, topOnlyViews, nil, false, nil, nil)
-	runtime.projectless = true
+	runtime.state.Projectless = true
 	return runtime
 }
 
@@ -161,7 +166,7 @@ func newTUIRuntimeForViews(parent context.Context, dispatcher, executeDispatcher
 		runtime.isBoard, runtime.state.Board = true, board
 	}
 	if overview != nil {
-		runtime.isOverview, runtime.projectless, runtime.state.Overview = true, true, overview
+		runtime.isOverview, runtime.state.Projectless, runtime.state.Overview = true, true, overview
 	}
 	if screen != nil {
 		runtime.app.SetScreen(screen)
@@ -252,12 +257,15 @@ func (r *tuiRuntime) buildWidgets() {
 			})
 			r.topDetailPane = tview.NewTextView().SetDynamicColors(false).SetWrap(true).SetScrollable(true)
 			r.topDetailPane.SetBorder(true).SetTitle(" Inspector ")
-			r.topKeyLegend = tview.NewTextView().SetWrap(false).SetText(topPanelKeyLegend)
+			r.topKeyLegend = tview.NewTextView().SetWrap(false)
 			table.SetSelectionChangedFunc(func(row, _ int) {
+				if r.placing {
+					return
+				}
 				r.state = onTopHighlight(r.state, row)
 				r.syncTopDetailOnSelection()
 			})
-			r.topFlex = tview.NewFlex().SetDirection(tview.FlexRow).
+			flex := tview.NewFlex().SetDirection(tview.FlexRow).
 				AddItem(r.topBar, topRAMBarHeight, 0, false).
 				AddItem(r.topCPUBar, topCPUBarHeight, 0, false).
 				AddItem(r.topVRAMBar, topVRAMBarHeight, 0, false).
@@ -266,7 +274,33 @@ func (r *tuiRuntime) buildWidgets() {
 				AddItem(r.topDetailPane, 0, 0, false).
 				AddItem(footer, 1, 0, false).
 				AddItem(r.topKeyLegend, 1, 0, false)
-			content = r.topFlex
+			r.topFlexes = map[tuiView]*tview.Flex{view: flex}
+			content = flex
+		case viewTiers, viewAlloc, viewStats:
+			// The filter line, the inspector and the legend are the Jobs view's own
+			// widgets: only one of the views is ever drawn.
+			rows := func() []tableRow { return r.state.Panels[view].Model.Rows }
+			var drawn tview.Primitive = table
+			switch view {
+			case viewTiers:
+				drawn = bandTable{Table: table, rows: rows, drag: func() tierDrag { return r.state.Mouse.Drag }}
+			case viewAlloc:
+				drawn = barTable{Table: table, rows: rows}
+			}
+			table.SetSelectionChangedFunc(func(row, _ int) {
+				if !r.placing {
+					r.state = onTiersHighlight(r.state, row)
+					r.syncTopDetailOnSelection()
+				}
+			})
+			flex := tview.NewFlex().SetDirection(tview.FlexRow).
+				AddItem(drawn, 0, 1, true).
+				AddItem(r.topFilterInput, 0, 0, false).
+				AddItem(r.topDetailPane, 0, 0, false).
+				AddItem(footer, 1, 0, false).
+				AddItem(r.topKeyLegend, 1, 0, false)
+			r.topFlexes[view] = flex
+			content = flex
 		case viewTickets, viewFindings:
 			detail := tview.NewTextView().SetWrap(true).SetScrollable(true)
 			detail.SetBorder(true).SetTitle(" Detail ")
@@ -279,18 +313,28 @@ func (r *tuiRuntime) buildWidgets() {
 		}
 		r.panelPages.AddPage(string(view), content, true, false)
 	}
-	dashboard := tview.NewFlex().SetDirection(tview.FlexRow).
+	r.namesNotice = tview.NewTextView().SetWrap(false).SetTextColor(tcell.ColorYellow)
+	r.dashboard = tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(r.tabs, 1, 0, false).
+		AddItem(r.namesNotice, 0, 0, false).
 		AddItem(r.panelPages, 0, 1, true)
 	r.paletteList = r.makePaletteList()
 	r.outerPages = tview.NewPages().
-		AddPage(dashboardPage, dashboard, true, true).
+		AddPage(dashboardPage, dashboardFrame{Flex: r.dashboard, inFront: r.dashboardInFront}, true, true).
 		AddPage(palettePage, centeredPrimitive(r.paletteList, 80, 22), true, false)
 	r.app.SetRoot(r.outerPages, true)
 	r.app.SetInputCapture(r.captureInput)
+	r.app.EnableMouse(true).SetMouseCapture(r.captureMouse)
 	r.app.SetBeforeDrawFunc(func(screen tcell.Screen) bool {
-		if width, _ := screen.Size(); width != r.tabsWidth {
-			r.tabsWidth = width
+		width, height := screen.Size()
+		if size := [2]int{width, height}; size != r.screenSize {
+			r.screenSize = size
+			// tview holds its lock here, so nothing that moves the focus may run:
+			// the text only, not render().
+			if r.state.Mouse.Drag.Owner != "" {
+				r.state = dropDrag(r.state, "the terminal was resized")
+				r.footers[viewTiers].SetText(filterNote(r.state) + tiersFooter(r.state))
+			}
 			r.renderTabLine()
 		}
 		return false
@@ -347,40 +391,46 @@ func (r *tuiRuntime) captureInput(event *tcell.EventKey) *tcell.EventKey {
 		}
 		return event
 	}
-	if r.state.Active == viewTop && r.state.Top.FilterInputOpen {
+	if isTopView(r.state.Active) && r.state.Top.FilterInputOpen {
 		return event
-	}
-	if r.state.Active == viewTop && event.Key() == tcell.KeyEnter {
-		if r.handleTopPoolEnter() {
-			return nil
-		}
 	}
 	if r.state.TopKill.ScopeID != "" && event.Key() != tcell.KeyRune {
 		r.state = onTopKillDisarm(r.state)
 		r.render()
 	}
 	key := event.Rune()
-	if event.Key() == tcell.KeyTab {
-		key = '\t'
+	switch event.Key() {
+	case tcell.KeyTab:
+		key = keyTab
+	case tcell.KeyEnter:
+		key = keyEnter
+	case tcell.KeyEscape:
+		key = keyEscape
 	}
 	if key == 0 {
+		if isTopView(r.state.Active) && r.resumeHighlight(event.Key()) {
+			return nil
+		}
 		return event
 	}
-	if r.state.Active == viewTop {
-		if table := r.tables[viewTop]; table != nil {
-			row, _ := table.GetSelection()
-			r.state = onTopHighlight(r.state, row)
-		}
-	}
+	r.pressKey(key)
+	return nil
+}
+
+// pressKey runs one key, whether typed or clicked in the key bar.
+func (r *tuiRuntime) pressKey(key rune) {
 	var commands []tuiCmd
 	r.state, commands = onTUIKey(r.state, key, r.descriptors)
 	if key == 'r' && r.state.Active == viewTop && r.state.Top.LogTailOpen {
 		r.topLogTailLoaded = ""
 	}
+	if key == 'M' {
+		r.app.EnableMouse(!r.state.Mouse.Off)
+	}
 	r.render()
 	r.submitCommands(commands)
 	switch {
-	case key == ':':
+	case key == ':' && r.state.PaletteOpen:
 		r.showPaletteList()
 	case key == 'x' && r.state.ExecuteOpen:
 		r.showExecuteList()
@@ -396,7 +446,6 @@ func (r *tuiRuntime) captureInput(event *tcell.EventKey) *tcell.EventKey {
 			r.showInlineMiniForm()
 		}
 	}
-	return nil
 }
 
 func (r *tuiRuntime) submitCommands(commands []tuiCmd) {
@@ -475,6 +524,12 @@ func (r *tuiRuntime) applyAsync(message tuiMessage) {
 		r.state, commands = onBoardTranslateResult(r.state, message.Translate)
 	case msgPaletteResult:
 		direct := r.state.PaletteDispatching && r.state.PaletteDirect
+		if message.PaletteOutcome == paletteApplied && r.state.PaletteDispatchedVerb == topTierVerb {
+			r.state = onTierSet(r.state, message.PaletteData)
+		}
+		if strings.Contains(message.PaletteResult, "E_CONFINE_SESSION_TIERS_FULL") {
+			message.PaletteResult += "\n\nIn the Tiers view, m on a dimmed row clears the tier of a session that has run nothing for a day."
+		}
 		r.state, commands = onPaletteResult(r.state, message.PaletteOutcome, r.descriptors)
 		if r.state.PaletteOpen || (direct && message.PaletteOutcome != paletteApplied) {
 			r.showPaletteResult(message.PaletteResult, message.PaletteDetails)
@@ -520,62 +575,151 @@ func (r *tuiRuntime) render() {
 		return
 	}
 	r.renderTabLine()
-	views := r.runtimeViews()
-	r.panelPages.SwitchToPage(string(r.state.Active))
-	for _, view := range views {
-		if view == viewInsights {
-			r.renderInsights(r.state.Panels[view])
-			continue
-		}
-		panel := r.state.Panels[view]
-		model := panel.Model
-		if view == viewEvents {
-			model = eventViewModel(r.state.Events)
-		}
-		if view == viewTop {
-			r.renderTopBar(r.topBar, model.Bar, panel)
-			r.renderTopBar(r.topCPUBar, model.CPUBar, panel)
-			r.renderTopBar(r.topVRAMBar, model.VRAMBar, panel)
-		}
-		r.renderTable(view, model, panel)
-		if view == viewTop {
-			r.renderTopControls()
-		}
+	view := r.state.Active
+	// Only a change of view: switching gives the table the keyboard, and a refresh
+	// must not take it from an open filter line.
+	if shown, _ := r.panelPages.GetFrontPage(); shown != string(view) {
+		r.panelPages.SwitchToPage(string(view))
 	}
+	lines := 0
+	if why := namesUnread(r.state); isTopView(view) && why != "" {
+		lines = 1
+		r.namesNotice.SetText("no tmux window names: " + topPrintable(why) + "; a dimmed session name is its last recorded one")
+	}
+	r.dashboard.ResizeItem(r.namesNotice, lines, 0)
+	panel := r.state.Panels[view]
+	model := panel.Model
+	switch view {
+	case viewInsights:
+		r.renderInsights(panel)
+		return
+	case viewEvents:
+		model = eventViewModel(r.state.Events)
+	case viewTop:
+		r.renderTopBar(r.topBar, model.Bar, panel)
+		r.renderTopBar(r.topCPUBar, model.CPUBar, panel)
+		r.renderTopBar(r.topVRAMBar, model.VRAMBar, panel)
+		if r.state.Top.Notice != "" {
+			model.Footer = r.state.Top.Notice + " | " + model.Footer
+		}
+	case viewTiers:
+		model.Footer = tiersFooter(r.state)
+		panel.Status = panelReady
+	case viewAlloc, viewStats:
+		if r.state.Top.Notice != "" {
+			model.Footer = r.state.Top.Notice + " | " + model.Footer
+		}
+		if list := r.state.Panels[viewTop]; view == viewAlloc && list.Status == panelError {
+			model.Footer = "ERROR " + list.ErrorCode + ": the job list was not read | " + model.Footer
+		}
+		panel.Status = panelReady
+	}
+	if isTopView(view) {
+		model.Footer = filterNote(r.state) + model.Footer
+	}
+	r.renderTable(view, model, panel)
+	if isTopView(view) {
+		r.placeHighlight(r.tables[view], rowIndexOf(model.Rows, panel.SelectedID)+1)
+		r.renderTopControls()
+	}
+}
+
+func rowIndexOf(rows []tableRow, id string) int {
+	return slices.IndexFunc(rows, func(row tableRow) bool { return id != "" && row.ID == id })
+}
+
+// placeHighlight puts a refilled table's highlight on row, the remembered
+// selection's place now, or hides it for row 0 (nothing is selected). The scroll
+// position is kept: the view follows the highlight only if it was in view, so a
+// refresh does not undo a wheel scroll.
+func (r *tuiRuntime) placeHighlight(table *tview.Table, row int) {
+	current, _ := table.GetSelection()
+	offset, column := table.GetOffset()
+	// SetOffset also stops tview from following the end of the list, which it
+	// starts to do as soon as a table is drawn shorter than its box.
+	table.SetOffset(offset, column)
+	if row == 0 {
+		table.SetSelectable(false, false)
+		return
+	}
+	if row == current {
+		table.SetSelectable(true, false)
+		return
+	}
+	_, _, _, height := table.GetInnerRect()
+	inView := current < 1 || (current > offset && current < offset+height)
+	// tview scrolls to a new selection only while rows are selectable; the next
+	// render (or resumeHighlight) makes them selectable again.
+	table.SetSelectable(inView, false)
+	r.placing = true
+	table.Select(row, 0)
+	r.placing = false
+}
+
+// resumeHighlight prepares a top view's table for a navigation key. With nothing
+// selected the key selects the row where the lost job was and goes no further.
+func (r *tuiRuntime) resumeHighlight(key tcell.Key) bool {
+	switch key {
+	case tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn, tcell.KeyHome, tcell.KeyEnd:
+	default:
+		return false
+	}
+	rows := len(r.state.Panels[r.state.Active].Model.Rows)
+	if rows == 0 || r.state.Active == viewStats { // its lines are not rows to select
+		return false
+	}
+	table := r.tables[r.state.Active]
+	table.SetSelectable(true, false)
+	if r.state.Panels[r.state.Active].SelectedID != "" {
+		return false
+	}
+	current, _ := table.GetSelection()
+	table.Select(max(1, min(current, rows)), 0)
+	r.render()
+	return true
 }
 
 func (r *tuiRuntime) renderTabLine() {
 	views := r.runtimeViews()
 	tabNames := make([]string, 0, len(views))
+	r.tabHints, r.legendHints = nil, nil
+	column := 0
 	for index, view := range views {
-		name := fmt.Sprintf("%d:%s", index+1, strings.Title(string(view))) //nolint:staticcheck
+		title := strings.Title(string(view)) //nolint:staticcheck
+		if view == viewTop && r.state.Projectless {
+			title = "Jobs"
+		}
+		name := fmt.Sprintf("%d:%s", index+1, title)
 		if view == r.state.Active {
 			name = "[black:white] " + name + " [-:-]"
 		}
 		tabNames = append(tabNames, name)
+		width := tview.TaggedStringWidth(name)
+		r.tabHints = append(r.tabHints, barHint{Column: column, Width: width, Key: rune('1' + index)})
+		column += width + len("  ")
 	}
-	keys := "    r refresh  : palette  x execute  q quit"
-	switch {
-	case r.projectless:
-		keys = "    r refresh  q quit"
-	case !r.canExecute:
-		keys = "    r refresh  : palette  q quit"
-	}
-	if r.state.Active == viewTop {
-		const topKeys, tierKey = "    KK kill  f to front  e lower reserve", "  t tier"
-		tail := "  c cmd/dir" + keys
-		keys = topKeys + tail
-		if wide := topKeys + tierKey + tail; tview.TaggedStringWidth(strings.Join(tabNames, "  ")+wide) <= r.tabsWidth {
-			keys = wide
-		}
-	}
-	line := strings.Join(tabNames, "  ") + keys
-	if arm := r.state.TopKill; r.state.Active == viewTop && arm.ScopeID != "" {
+	line := strings.Join(tabNames, "  ")
+	switch arm := r.state.TopKill; {
+	case r.state.Active == viewTop && arm.ScopeID != "":
 		action := "KILL"
 		if arm.Queued {
 			action = "CANCEL"
 		}
 		line = "[red::b]" + action + " ARMED:[-:-:-] " + tview.Escape(arm.Job) + " · K again to confirm, any other key cancels"
+		r.tabHints = nil
+	case isTopView(r.state.Active):
+		const gap = "   "
+		keys := topKeys(r.state)
+		bar, hints := topKeyBar(keys, false, "  ", tview.TaggedStringWidth(line)+len(gap), r.screenSize[0])
+		line += gap + bar
+		r.tabHints = append(r.tabHints, hints...)
+		legend, hints := topKeyBar(keys, true, " · ", 0, r.screenSize[0])
+		r.topKeyLegend.SetText(legend)
+		r.legendHints = hints
+	case r.canExecute:
+		line += "    r refresh  : palette  x execute  q quit"
+	default:
+		line += "    r refresh  : palette  q quit"
 	}
 	r.tabs.SetText(line)
 }
@@ -759,17 +903,24 @@ func topShadeLegend(bar *topBar) string {
 func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelState) {
 	table := r.tables[view]
 	table.Clear()
-	reservationCol := -1
-	if view == viewTop {
-		reservationCol = slices.Index(model.Headers, "RESERVATION")
-	}
 	for column, header := range model.Headers {
-		table.SetCell(0, column, tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold))
+		if column == model.SortColumn {
+			header += model.SortMarker
+		}
+		headerCell := tview.NewTableCell(header).SetSelectable(false).SetAttributes(tcell.AttrBold)
+		if view == viewAlloc && column == allocBarColumn {
+			headerCell.SetExpansion(1)
+		}
+		table.SetCell(0, column, headerCell)
 	}
 	for rowIndex, row := range model.Rows {
 		for column, cell := range row.Cells {
 			tableCell := tview.NewTableCell(cell)
 			switch row.Style {
+			case rowStyleBand: // bandTable draws the text across the row
+				tableCell.SetText("").SetSelectable(false)
+			case rowStyleDim:
+				tableCell.SetAttributes(tcell.AttrDim)
 			case "unevaluated":
 				tableCell.SetTextColor(tcell.ColorYellow)
 			case "expired":
@@ -780,8 +931,13 @@ func (r *tuiRuntime) renderTable(view tuiView, model panelModel, panel panelStat
 			if row.Colour != "" {
 				tableCell.SetTextColor(tcell.GetColor(row.Colour))
 			}
-			if view == viewTop && row.WasteHighlight && column == reservationCol {
-				tableCell.SetTextColor(tcell.ColorYellow)
+			if column < len(row.Styles) {
+				switch row.Styles[column] {
+				case cellDim:
+					tableCell.SetAttributes(tcell.AttrDim)
+				case cellWarn:
+					tableCell.SetTextColor(tcell.ColorYellow)
+				}
 			}
 			table.SetCell(rowIndex+1, column, tableCell)
 		}
@@ -840,8 +996,12 @@ func (r *tuiRuntime) resetExecuteWidgets() {
 	r.executeConfirmButton, r.executeCancelButton = nil, nil
 }
 
+// focusActivePanel gives the keyboard back to the view, or to its filter line
+// while that is open.
 func (r *tuiRuntime) focusActivePanel() {
-	if table := r.tables[r.state.Active]; table != nil {
+	if r.state.Top.FilterInputOpen && r.topFilterInput != nil {
+		r.app.SetFocus(r.topFilterInput)
+	} else if table := r.tables[r.state.Active]; table != nil {
 		r.app.SetFocus(table)
 	} else if r.insights != nil {
 		r.app.SetFocus(r.insights)
@@ -1339,11 +1499,8 @@ func topTableTitle(top topTick) string {
 	if top.Paused {
 		badges = append(badges, tview.Escape("[PAUSED · Space to resume]"))
 	}
-	if top.SortMode != "" && top.SortMode != topSortSlot {
-		badges = append(badges, tview.Escape("[sort:"+string(top.SortMode)+"]"))
-	}
-	if top.FilterText != "" {
-		badges = append(badges, tview.Escape("[filter:"+topPrintable(top.FilterText)+"]"))
+	if top.Only != (topLimit{}) {
+		badges = append(badges, tview.Escape("[only "+top.Only.Label+" · Esc shows all]"))
 	}
 	if len(badges) == 0 {
 		return " Top "
@@ -1351,29 +1508,14 @@ func topTableTitle(top topTick) string {
 	return " Top " + strings.Join(badges, " ") + " "
 }
 
-func (r *tuiRuntime) handleTopPoolEnter() bool {
-	table := r.tables[viewTop]
-	if table == nil {
-		return false
+// filterNote starts a top view's footer while a filter is on.
+func filterNote(state tuiState) string {
+	text := *viewFilter(&state)
+	if text == "" {
+		return ""
 	}
-	row, _ := table.GetSelection()
-	r.state = onTopHighlight(r.state, row)
-	selected, ok := inlineSelectedRow(r.state.Panels[viewTop], r.state.Panels[viewTop].SelectedID)
-	if !ok || !selected.IsPoolHeader {
-		return false
-	}
-	poolID := selected.PoolParentID
-	if poolID == "" {
-		poolID = selected.ID
-	}
-	r.state = onTopTogglePool(r.state, poolID)
-	if !r.state.Top.Paused && r.state.Top.lastSnapshot == nil {
-		var commands []tuiCmd
-		r.state, commands = requestPanelRefresh(r.state, viewTop)
-		r.submitCommands(commands)
-	}
-	r.render()
-	return true
+	model := state.Panels[state.Active].Model
+	return fmt.Sprintf("filter %q: %d of %d shown (Esc clears) | ", topBounded(text, tiersNameRunes), model.Shown, model.Total)
 }
 
 func (r *tuiRuntime) applyTopFilter(filterText string) {
@@ -1389,22 +1531,32 @@ func (r *tuiRuntime) applyTopFilter(filterText string) {
 }
 
 func (r *tuiRuntime) renderTopControls() {
-	if r.topFlex == nil {
+	flex := r.topFlexes[r.state.Active]
+	if flex == nil {
 		return
 	}
-	if table := r.tables[viewTop]; table != nil {
-		table.SetTitle(topTableTitle(r.state.Top))
+	title := topTableTitle(r.state.Top)
+	switch r.state.Active {
+	case viewTiers:
+		title = tiersTitle(r.state)
+	case viewAlloc:
+		title = allocTitle(r.state.Alloc)
+	case viewStats:
+		title = statsTitle(r.state.Stats)
+	}
+	if table := r.tables[r.state.Active]; table != nil {
+		table.SetTitle(title)
 	}
 	if r.topFilterInput != nil {
 		if r.state.Top.FilterInputOpen {
-			r.topFlex.ResizeItem(r.topFilterInput, 1, 0)
+			flex.ResizeItem(r.topFilterInput, 1, 0)
 			if !r.topFilterWasOpen {
-				r.topFilterInput.SetText(r.state.Top.FilterText)
+				r.topFilterInput.SetText(*viewFilter(&r.state))
 				r.app.SetFocus(r.topFilterInput)
 			}
 			r.topFilterWasOpen = true
 		} else {
-			r.topFlex.ResizeItem(r.topFilterInput, 0, 0)
+			flex.ResizeItem(r.topFilterInput, 0, 0)
 			if r.topFilterWasOpen {
 				r.topFilterWasOpen = false
 				r.focusActivePanel()
@@ -1412,22 +1564,25 @@ func (r *tuiRuntime) renderTopControls() {
 		}
 	}
 	if r.topDetailPane != nil {
-		if r.state.Top.InspectorOpen || r.state.Top.LogTailOpen {
-			r.topFlex.ResizeItem(r.topDetailPane, topDetailPaneRows, 0)
-			if r.state.Top.LogTailOpen {
+		if r.state.Top.InspectorOpen && r.state.Active != viewStats || r.logTailShown() {
+			flex.ResizeItem(r.topDetailPane, topDetailPaneRows, 0)
+			if r.logTailShown() {
 				r.maybeFetchTopLogTail()
 			}
 			r.renderTopDetailPane()
 		} else {
-			r.topFlex.ResizeItem(r.topDetailPane, 0, 0)
+			flex.ResizeItem(r.topDetailPane, 0, 0)
 			r.topLogTailFetching = ""
 			r.topLogTailLoaded = ""
 		}
 	}
 }
 
+// logTailShown: the log tail follows a job, so only the Jobs view shows it.
+func (r *tuiRuntime) logTailShown() bool { return r.state.Top.LogTailOpen && r.state.Active == viewTop }
+
 func (r *tuiRuntime) syncTopDetailOnSelection() {
-	if r.state.Top.LogTailOpen {
+	if r.logTailShown() {
 		r.state.Top.LogTailScopeID = r.state.Panels[viewTop].SelectedID
 		r.maybeFetchTopLogTail()
 		r.renderTopDetailPane()
@@ -1442,7 +1597,7 @@ func (r *tuiRuntime) renderTopDetailPane() {
 	if r.topDetailPane == nil {
 		return
 	}
-	if r.state.Top.LogTailOpen {
+	if r.logTailShown() {
 		scopeID := r.topLogTailTargetScope()
 		if scopeID == "" {
 			r.topDetailPane.SetTitle(" Log tail ")
@@ -1454,19 +1609,11 @@ func (r *tuiRuntime) renderTopDetailPane() {
 		return
 	}
 	if r.state.Top.InspectorOpen {
-		panel := r.state.Panels[viewTop]
-		selectedID := panel.SelectedID
-		if selectedID == "" {
-			if table := r.tables[viewTop]; table != nil {
-				if row, _ := table.GetSelection(); row >= 1 && row <= len(panel.Model.Rows) {
-					selectedID = panel.Model.Rows[row-1].ID
-				}
-			}
-		}
-		row, ok := inlineSelectedRow(panel, selectedID)
+		panel := r.state.Panels[r.state.Active]
+		row, ok := inlineSelectedRow(panel, panel.SelectedID)
 		if !ok {
 			r.topDetailPane.SetTitle(" Inspector ")
-			r.topDetailPane.SetText("no job selected")
+			r.topDetailPane.SetText("nothing selected")
 			return
 		}
 		r.topDetailPane.SetTitle(" Inspector · " + topPrintable(row.ID) + " ")
@@ -1485,16 +1632,7 @@ func (r *tuiRuntime) topLogTailTargetScope() string {
 	if r.state.Top.LogTailScopeID != "" {
 		return r.state.Top.LogTailScopeID
 	}
-	panel := r.state.Panels[viewTop]
-	if panel.SelectedID != "" {
-		return panel.SelectedID
-	}
-	if table := r.tables[viewTop]; table != nil {
-		if row, _ := table.GetSelection(); row >= 1 && row <= len(panel.Model.Rows) {
-			return panel.Model.Rows[row-1].ID
-		}
-	}
-	return ""
+	return r.state.Panels[viewTop].SelectedID
 }
 
 func (r *tuiRuntime) resolveConfineDetachDir() string {

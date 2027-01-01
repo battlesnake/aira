@@ -235,7 +235,7 @@ func (s *Server) workerAdmitSnapshot(path string, current, maximum, reclaimable 
 		}
 	}
 	liveAnon := subtractFloor(current, reclaimable)
-	var outstanding, unallocatedRAM, uncertainRAM, fixtureRAM, cpuOutstanding int64
+	var outstanding, unallocatedRAM, uncertainRAM, fixtureRAM, cpuOrdinary int64
 	supervisorJobs := 0
 	s.admitRegistryMu.Lock()
 	queue := s.admitQueueEntryLocked(path)
@@ -243,7 +243,7 @@ func (s *Server) workerAdmitSnapshot(path string, current, maximum, reclaimable 
 	if queue != nil {
 		queue.mu.Lock()
 		if len(queue.waiters) != 0 {
-			outstanding, cpuOutstanding, supervisorJobs = queue.outstanding, queue.cpuOutstanding, queue.supervisorJobs
+			outstanding, cpuOrdinary, supervisorJobs = queue.outstanding, queue.cpuOrdinary(), queue.supervisorJobs
 			unallocatedRAM, uncertainRAM, fixtureRAM, _ = s.effectiveRampLocked(queue, now, liveAnon)
 		}
 		queue.mu.Unlock()
@@ -264,7 +264,7 @@ func (s *Server) workerAdmitSnapshot(path string, current, maximum, reclaimable 
 		State: runner.WorkerAdmitStateDenied, Class: runner.WorkerAdmitClassContended,
 		Reason:         runner.WorkerAdmitReasonSnapshot,
 		AvailableBytes: available,
-		AvailableCPU:   cpuAvailable(s.cpuCeiling(), cpuOutstanding),
+		AvailableCPU:   cpuAvailable(s.cpuCeiling(), cpuOrdinary),
 	}
 }
 

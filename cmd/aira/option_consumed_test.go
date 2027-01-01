@@ -59,6 +59,8 @@ var optionBaseArgvs = map[string][][]string{
 	"confine-kill":         {{"confine-kill", "x"}},
 	"confine-front":        {{"confine-front", "x"}},
 	"confine-session-tier": {{"confine-session-tier", "field", "low"}},
+	"confine-sessions":     {{"confine-sessions"}},
+	"confine-trends":       {{"confine-trends"}},
 	// AIRA-312. --memory-reserve is required, so the base carries it; the probe
 	// then exercises steal/slice/owner on top.
 	"confine-resize": {{"confine-resize", "x", "--memory-reserve", "2G"}},

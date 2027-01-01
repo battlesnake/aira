@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,7 +81,7 @@ func TestWaitClientSMTransitions(t *testing.T) {
 
 		act, err := sm.Transition(waitClientEvent{
 			kind:   waitEventDaemonEOF,
-			result: &msgWaitWireResult{PollResult: domain.PollResult{Cursor: 1}, EOF: true},
+			result: &msgWaitWireResult{PollResult: domain.PollResult{Cursor: 1}, WaiterResult: domain.WaiterResult{EOF: true}},
 		}, t0.Add(time.Second))
 		if err != nil || act.kind != waitActionSleep || act.sleep != 50*time.Millisecond || sm.State() != "backoff" {
 			t.Fatalf("eof act=%+v err=%v state=%s", act, err, sm.State())
@@ -102,7 +100,7 @@ func TestWaitClientSMTransitions(t *testing.T) {
 		// Second EOF past deadline finishes with U_MSG_WAIT_TIMEOUT (exit 3).
 		act, err = sm.Transition(waitClientEvent{
 			kind:   waitEventDaemonEOF,
-			result: &msgWaitWireResult{EOF: true},
+			result: &msgWaitWireResult{WaiterResult: domain.WaiterResult{EOF: true}},
 		}, t0.Add(6*time.Second))
 		if err != nil || act.kind != waitActionDone || act.exitCode != 3 || act.errResp == nil || act.errResp.Code != domain.CodeMsgWaitTimeout {
 			t.Fatalf("expired eof act=%+v err=%v", act, err)
@@ -119,7 +117,7 @@ func TestWaitClientSMTransitions(t *testing.T) {
 					Cursor: 7,
 					Inbox:  []domain.Message{{ID: "MSG-7", Seq: 7, From: "a", Body: "arrived"}},
 				},
-				EOF: true,
+				WaiterResult: domain.WaiterResult{EOF: true},
 			},
 		}, t0.Add(time.Second))
 		if err != nil || act.kind != waitActionDone || act.exitCode != 0 {
@@ -177,7 +175,7 @@ func TestRunMsgWaitLoopReconnectsOnDaemonEOFAndHandlesTimeoutAndSignal(t *testin
 					t.Fatalf("verb=%q, want %s", frame.Request.Verb, core.VerbMsgWait)
 				}
 				if calls == 1 {
-					raw, _ := json.Marshal(msgWaitWireResult{PollResult: domain.PollResult{Cursor: 3, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}}, EOF: true})
+					raw, _ := json.Marshal(msgWaitWireResult{PollResult: domain.PollResult{Cursor: 3, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}}, WaiterResult: domain.WaiterResult{EOF: true}})
 					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
 				}
 				raw, _ := json.Marshal(msgWaitWireResult{
@@ -295,7 +293,7 @@ func TestMsgCLISubverbs(t *testing.T) {
 				}}
 			}
 			return core.Response{OK: true, Code: "OK", Data: domain.PollResult{
-				Cursor: 6, CursorState: domain.CursorStatePending,
+				Cursor:   6,
 				Inbox:    []domain.Message{{ID: "MSG-1", Seq: 6, From: "a", Kind: domain.MessageKindFYI, Body: "hello"}},
 				Receipts: []domain.Receipt{},
 			}}
@@ -329,10 +327,6 @@ func TestMsgCLISubverbs(t *testing.T) {
 		case core.VerbMsgRedact:
 			return core.Response{OK: true, Code: "OK", Data: domain.RedactResult{
 				Message: domain.Message{ID: "MSG-1", State: domain.MessageStateRedacted, Body: domain.RedactedMsgBody},
-			}}
-		case core.VerbMsgCommit:
-			return core.Response{OK: true, Code: "OK", Data: domain.CommitCursorResult{
-				Agent: fmt.Sprint(req.Args["agent"]), State: domain.CursorStateClean, CommittedSeq: 6, DeliveredSeq: 6,
 			}}
 		default:
 			return core.Response{Code: "E_UNKNOWN_VERB", Error: "unknown: " + req.Verb, Exit: 2}
@@ -382,7 +376,7 @@ func TestMsgCLISubverbs(t *testing.T) {
 		t.Fatalf("ack batch: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 4. nack requires reason; seen forbids reason; done works
+	// 4. nack requires reason; done works
 	code, out, _ = run("msg", "nack", "MSG-1", "--as", "agent-b")
 	if code != 2 || !strings.Contains(out, domain.CodeMsgReasonRequired) {
 		t.Fatalf("nack missing reason: code=%d out=%q", code, out)
@@ -390,14 +384,6 @@ func TestMsgCLISubverbs(t *testing.T) {
 	code, _, errOut = run("msg", "nack", "MSG-1", "--as", "agent-b", "--reason", "blocked")
 	if code != 0 {
 		t.Fatalf("nack: code=%d err=%q", code, errOut)
-	}
-	code, out, _ = run("msg", "seen", "MSG-1", "--as", "agent-b", "--reason", "nope")
-	if code != 2 || !strings.Contains(out, domain.CodeMsgInvalid) {
-		t.Fatalf("seen with reason: code=%d out=%q", code, out)
-	}
-	code, _, errOut = run("msg", "seen", "MSG-1", "--as", "agent-b")
-	if code != 0 {
-		t.Fatalf("seen: code=%d err=%q", code, errOut)
 	}
 	code, _, errOut = run("msg", "done", "MSG-1", "--as", "agent-b", "--reason", "merged")
 	if code != 0 {
@@ -409,21 +395,20 @@ func TestMsgCLISubverbs(t *testing.T) {
 	if code != 0 || out != "" || errOut != "" {
 		t.Fatalf("poll quiet-empty: code=%d out=%q err=%q", code, out, errOut)
 	}
-	code, out, errOut = run("msg", "poll", "--as", "agent-b", "--quiet-empty", "--commit", "5", "--full")
+	code, out, errOut = run("msg", "poll", "--as", "agent-b", "--quiet-empty", "--full")
 	if code != 0 || !strings.Contains(out, `"MSG-1"`) {
 		t.Fatalf("poll non-empty: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 6. wait, subscribe, unsubscribe, ls, show, close, redact, commit, help
+	// 6. wait, subscribe, unsubscribe, ls, show, close, redact, help
 	for _, argv := range [][]string{
-		{"msg", "wait", "--as", "agent-b", "--timeout", "2s", "--auto-commit"},
+		{"msg", "wait", "--as", "agent-b", "--timeout", "2s"},
 		{"msg", "subscribe", "--as", "agent-b", "--project", "aira", "--channel", "handoff"},
 		{"msg", "unsubscribe", "--as", "agent-b"},
 		{"msg", "ls", "--project", "aira", "--state", "all", "--limit", "10"},
 		{"msg", "show", "MSG-1"},
 		{"msg", "close", "MSG-1", "--as", "agent-a", "--force"},
 		{"msg", "redact", "MSG-1", "--as", "agent-a"},
-		{"msg", "commit", "6", "--as", "agent-b", "--reset-cursor"},
 		{"msg", "help"},
 	} {
 		code, out, errOut = run(argv...)
@@ -441,6 +426,12 @@ func TestMsgCLISubverbs(t *testing.T) {
 	if !strings.Contains(ttyOut.String(), "cursor=6 inbox=1 receipts=0") || !strings.Contains(ttyOut.String(), "[MSG-1 seq=6 fyi from=a]") {
 		t.Fatalf("unexpected human poll output:\n%s", ttyOut.String())
 	}
+}
+
+// hookCheckReply is the daemon's answer to a hook check.
+func hookCheckReply(notice string) daemon.ResponseFrame {
+	raw, _ := json.Marshal(domain.HookCheckResult{Notice: notice})
+	return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}
 }
 
 func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
@@ -512,7 +503,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("all 5 harnesses format nudges + Layer-2 watermark prevents loop", func(t *testing.T) {
+	t.Run("every harness gets the notice in its own format", func(t *testing.T) {
 		sock := newTestSocket(t)
 		harnesses := []struct {
 			name      string
@@ -529,7 +520,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					if err := json.Unmarshal([]byte(out), &m); err != nil {
 						t.Fatalf("claude json: %v (%q)", err, out)
 					}
-					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "new unread items for this session: 1 (") {
+					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "unread items for this session: 1 (") {
 						t.Fatalf("claude payload=%v", m)
 					}
 				},
@@ -544,7 +535,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 						t.Fatalf("codex json: %v (%q)", err, out)
 					}
 					// Strict deny_unknown_fields check: ONLY decision + reason.
-					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "new unread items for this session: 1 (") {
+					if len(m) != 2 || m["decision"] != "block" || !strings.Contains(fmt.Sprint(m["reason"]), "unread items for this session: 1 (") {
 						t.Fatalf("codex payload=%v", m)
 					}
 				},
@@ -558,7 +549,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					if err := json.Unmarshal([]byte(out), &m); err != nil {
 						t.Fatalf("agy json: %v (%q)", err, out)
 					}
-					if len(m) != 2 || m["decision"] != "continue" || !strings.Contains(fmt.Sprint(m["reason"]), "new unread items for this session: 1 (") {
+					if len(m) != 2 || m["decision"] != "continue" || !strings.Contains(fmt.Sprint(m["reason"]), "unread items for this session: 1 (") {
 						t.Fatalf("agy payload=%v", m)
 					}
 				},
@@ -572,7 +563,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					if err := json.Unmarshal([]byte(out), &m); err != nil {
 						t.Fatalf("opencode json: %v (%q)", err, out)
 					}
-					if len(m) != 1 || !strings.Contains(fmt.Sprint(m["nudge"]), "new unread items for this session: 1 (") {
+					if len(m) != 1 || !strings.Contains(fmt.Sprint(m["nudge"]), "unread items for this session: 1 (") {
 						t.Fatalf("opencode payload=%v", m)
 					}
 				},
@@ -582,7 +573,7 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 				stdinJSON: ``,
 				wantAgent: "plain-agent",
 				check: func(t *testing.T, out string) {
-					if !strings.Contains(out, "new unread items for this session: 1 (") || !strings.Contains(out, "aira msg poll --as plain-agent") {
+					if !strings.Contains(out, "unread items for this session: 1 (") || !strings.Contains(out, "aira msg poll --as plain-agent") {
 						t.Fatalf("plain output=%q", out)
 					}
 				},
@@ -591,7 +582,6 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 
 		for _, h := range harnesses {
 			t.Run(h.name, func(t *testing.T) {
-				wmDir := t.TempDir()
 				var gotAgent string
 				deps := hookCheckDeps{
 					getenv:     func(string) string { return "" },
@@ -599,116 +589,27 @@ func TestMsgHookCheckAllHarnessesAndGuards(t *testing.T) {
 					discoverWT: func(context.Context, string) string { return "" },
 					exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
 						gotAgent = fmt.Sprint(frame.Request.Args["agent"])
-						if frame.Request.Args["peek"] != true {
-							t.Fatalf("hook-check must always set peek=true: %+v", frame.Request.Args)
+						if frame.Request.Verb != core.VerbMsgHookCheck {
+							t.Fatalf("a hook check must not run %q", frame.Request.Verb)
 						}
-						raw, _ := json.Marshal(domain.PollResult{
-							Cursor: 10,
-							Inbox:  []domain.Message{{ID: "MSG-9", Seq: 10, From: "peer", Kind: domain.MessageKindHandoff, Body: "please review"}},
-						})
-						return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+						return hookCheckReply("unread items for this session: 1 (direct 1), aira msg poll --as " + gotAgent), nil
 					},
 				}
 
-				argv := []string{"--harness", h.name, "--watermark-dir", wmDir}
+				argv := []string{"--harness", h.name}
 				if h.name == "plain" {
 					argv = append(argv, "--as", "plain-agent")
 				}
-
-				// First run: nudges and writes watermark file atomically.
 				var out, errBuf bytes.Buffer
 				code := runMsgHookCheckWithDeps(context.Background(), argv, nonTTYReader{strings.NewReader(h.stdinJSON)}, &out, &errBuf, deps)
 				if code != 0 || errBuf.Len() != 0 {
-					t.Fatalf("first run: code=%d err=%q", code, errBuf.String())
+					t.Fatalf("code=%d err=%q", code, errBuf.String())
 				}
 				if gotAgent != h.wantAgent {
 					t.Fatalf("agent=%q, want %q", gotAgent, h.wantAgent)
 				}
 				h.check(t, out.String())
-
-				// Verify watermark file path uses sha256(agent).json and records seq=10.
-				sum := sha256.Sum256([]byte(h.wantAgent))
-				wmPath := filepath.Join(wmDir, hex.EncodeToString(sum[:])+".json")
-				rec, err := readHookWatermark(wmPath)
-				if err != nil || rec.LastNudgedSeq != 10 || rec.Agent != h.wantAgent {
-					t.Fatalf("watermark=(%+v, %v)", rec, err)
-				}
-
-				// Second run with same uncommitted seq=10: MUST NOT re-nudge (Layer-2 loop prevention)!
-				out.Reset()
-				errBuf.Reset()
-				code = runMsgHookCheckWithDeps(context.Background(), argv, nonTTYReader{strings.NewReader(h.stdinJSON)}, &out, &errBuf, deps)
-				wantSecond := ""
-				if h.name == "agy" {
-					wantSecond = "{}"
-				}
-				if code != 0 || out.String() != wantSecond || errBuf.Len() != 0 {
-					t.Fatalf("second run re-nudged! code=%d out=%q err=%q", code, out.String(), errBuf.String())
-				}
 			})
-		}
-	})
-
-	t.Run("overflow follow-up poll & E_MSG_CURSOR_AHEAD resets watermark", func(t *testing.T) {
-		sock := newTestSocket(t)
-		wmDir := t.TempDir()
-		agent := "agent-overflow"
-		wmPath := hookWatermarkPath(wmDir, agent)
-		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: agent, LastNudgedSeq: 20}); err != nil {
-			t.Fatal(err)
-		}
-
-		// Build 20 deferred items (seq 1..20) on first poll, then item seq=25 on follow-up poll(since:20).
-		firstPage := make([]domain.Message, 20)
-		for i := range firstPage {
-			firstPage[i] = domain.Message{ID: fmt.Sprintf("MSG-%d", i+1), Seq: int64(i + 1), From: "peer", Kind: domain.MessageKindFYI, Body: "old"}
-		}
-		calls := 0
-		deps := hookCheckDeps{
-			getenv:     func(string) string { return "" },
-			socketPath: func() (string, error) { return sock, nil },
-			exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
-				calls++
-				if calls == 1 {
-					raw, _ := json.Marshal(domain.PollResult{Cursor: 20, Inbox: firstPage})
-					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
-				}
-				if frame.Request.Args["since"] != float64(20) {
-					t.Fatalf("follow-up since=%#v, want 20", frame.Request.Args["since"])
-				}
-				raw, _ := json.Marshal(domain.PollResult{
-					Cursor: 25,
-					Inbox:  []domain.Message{{ID: "MSG-25", Seq: 25, From: "peer", Kind: domain.MessageKindBlocker, Body: "fresh"}},
-				})
-				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
-			},
-		}
-		var out, errBuf bytes.Buffer
-		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "plain", "--as", agent, "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
-		if code != 0 || calls != 2 || !strings.Contains(out.String(), ": 1 (") {
-			t.Fatalf("overflow: code=%d calls=%d out=%q", code, calls, out.String())
-		}
-		rec, _ := readHookWatermark(wmPath)
-		if rec.LastNudgedSeq != 25 {
-			t.Fatalf("watermark=%d, want 25", rec.LastNudgedSeq)
-		}
-
-		// Now simulate DB reset -> E_MSG_CURSOR_AHEAD resets watermark to 0 and fails open.
-		depsReset := hookCheckDeps{
-			getenv:     func(string) string { return "" },
-			socketPath: func() (string, error) { return sock, nil },
-			exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-				return daemon.ResponseFrame{OK: false, Code: domain.CodeMsgCursorAhead, Error: "E_MSG_CURSOR_AHEAD: reset", Exit: 2}, nil
-			},
-		}
-		out.Reset()
-		code = runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "plain", "--as", agent, "--watermark-dir", wmDir}, nil, &out, &errBuf, depsReset)
-		if code != 0 || out.Len() != 0 {
-			t.Fatalf("reset: code=%d out=%q", code, out.String())
-		}
-		rec, _ = readHookWatermark(wmPath)
-		if rec.LastNudgedSeq != 0 {
-			t.Fatalf("watermark after reset=%d, want 0", rec.LastNudgedSeq)
 		}
 	})
 }
@@ -738,8 +639,6 @@ func TestMCPMsgToolOperationsAndIdentityEnforcement(t *testing.T) {
 			return core.Response{OK: true, Code: "OK", Data: domain.CloseResult{Message: domain.Message{ID: "MSG-1", State: domain.MessageStateClosed}}}
 		case core.VerbMsgRedact:
 			return core.Response{OK: true, Code: "OK", Data: domain.RedactResult{Message: domain.Message{ID: "MSG-1", State: domain.MessageStateRedacted}}}
-		case core.VerbMsgCommit:
-			return core.Response{OK: true, Code: "OK", Data: domain.CommitCursorResult{Agent: fmt.Sprint(req.Args["agent"]), State: domain.CursorStateClean, CommittedSeq: 5}}
 		default:
 			return core.Response{Code: "E_UNKNOWN_VERB", Error: req.Verb, Exit: 2}
 		}
@@ -818,14 +717,12 @@ func TestMCPMsgToolOperationsAndIdentityEnforcement(t *testing.T) {
 		{map[string]any{"operation": "ack", "agent": "b", "msg_id": "MSG-1"}, core.VerbMsgReceipt},
 		{map[string]any{"operation": "done", "agent": "b", "msg_ids": []string{"MSG-1", "MSG-2"}, "reason": "ok"}, core.VerbMsgReceipt},
 		{map[string]any{"operation": "nack", "agent": "b", "msg_id": "MSG-1", "reason": "blocked"}, core.VerbMsgReceipt},
-		{map[string]any{"operation": "seen", "agent": "b", "msg_id": "MSG-1"}, core.VerbMsgReceipt},
 		{map[string]any{"operation": "subscribe", "agent": "b", "projects": []string{"aira"}}, core.VerbMsgSubscribe},
 		{map[string]any{"operation": "unsubscribe", "agent": "b"}, core.VerbMsgUnsubscribe},
 		{map[string]any{"operation": "ls", "project": "aira"}, core.VerbMsgLs},
 		{map[string]any{"operation": "show", "msg_id": "MSG-1"}, core.VerbMsgShow},
 		{map[string]any{"operation": "close", "agent": "a", "msg_id": "MSG-1", "force": true}, core.VerbMsgClose},
 		{map[string]any{"operation": "redact", "agent": "a", "msg_id": "MSG-1"}, core.VerbMsgRedact},
-		{map[string]any{"operation": "commit", "agent": "b", "seq": 5, "reset": true}, core.VerbMsgCommit},
 	}
 	for _, tc := range cases {
 		isErr, coreResp := decodeToolCoreResp(callMCP(tc.args))
@@ -915,12 +812,12 @@ func TestShowTicketBoardMessagesBadgeAndFlag(t *testing.T) {
 
 // Round-2 adversarial regression tests for P1-5, P2-6, P2-7, P2-12, P2-13, P2-14.
 func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
-	t.Run("P1-5 RequestOutcomeUnknownError fails closed on --auto-commit", func(t *testing.T) {
+	t.Run("a wait reads nothing, so an unknown outcome is retried", func(t *testing.T) {
 		var calls int
 		var out, errBuf bytes.Buffer
 		exit := runMsgWaitLoop(
 			context.Background(),
-			domain.PollInput{Agent: "agent-b", AutoCommit: true},
+			domain.PollInput{Agent: "agent-b"},
 			5*time.Second,
 			true,
 			&out,
@@ -929,52 +826,20 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 			msgWaitDeps{
 				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
 					calls++
-					return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
-				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
-			},
-		)
-		if exit != 3 || calls != 1 || !strings.Contains(out.String(), "U_DAEMON_OUTCOME_UNKNOWN") {
-			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 U_DAEMON_OUTCOME_UNKNOWN", exit, calls, out.String())
-		}
-	})
-
-	t.Run("P2-6 WaitClientSM clears CommitSeq after daemon EOF before reconnect", func(t *testing.T) {
-		commitSeq := int64(4)
-		var seenCommits []bool
-		var out, errBuf bytes.Buffer
-		exit := runMsgWaitLoop(
-			context.Background(),
-			domain.PollInput{Agent: "agent-b", CommitSeq: &commitSeq},
-			5*time.Second,
-			true,
-			&out,
-			&errBuf,
-			nil,
-			msgWaitDeps{
-				exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					_, hasCommit := frame.Request.Args["commit_seq"]
-					seenCommits = append(seenCommits, hasCommit)
-					if len(seenCommits) == 1 {
-						raw, _ := json.Marshal(msgWaitWireResult{
-							PollResult: domain.PollResult{Cursor: 4, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}},
-							EOF:        true,
-						})
-						return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+					if calls == 1 {
+						return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
 					}
 					raw, _ := json.Marshal(msgWaitWireResult{
-						PollResult: domain.PollResult{
-							Cursor: 5,
-							Inbox:  []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "hi"}},
-						},
+						PollResult: domain.PollResult{Cursor: 5, Inbox: []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "hi"}}},
 					})
 					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
 				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
+				ensureDaemon: func(context.Context) error { return nil },
+				sleep:        func(_ context.Context, _ time.Duration) bool { return true },
 			},
 		)
-		if exit != 0 || len(seenCommits) != 2 || !seenCommits[0] || seenCommits[1] {
-			t.Fatalf("exit=%d seenCommits=%v, want exit=0 [true, false]", exit, seenCommits)
+		if exit != 0 || calls != 2 || !strings.Contains(out.String(), "MSG-5") {
+			t.Fatalf("exit=%d calls=%d out=%q, want a second attempt that returns MSG-5", exit, calls, out.String())
 		}
 	})
 
@@ -1002,97 +867,6 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P2-12 hook-check paginates via res.Cursor past >=20 close/redact updates", func(t *testing.T) {
-		wmDir := t.TempDir()
-		wmPath := hookWatermarkPath(wmDir, "agent-b")
-		if err := writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{Agent: "agent-b", LastNudgedSeq: 20}); err != nil {
-			t.Fatal(err)
-		}
-		var sinceHistory []int64
-		deps := hookCheckDeps{
-			getenv:     func(string) string { return "" },
-			socketPath: func() (string, error) { return "/tmp/fake.sock", nil },
-			statSocket: func(string) error { return nil },
-			discoverWT: func(context.Context, string) string { return "" },
-			now:        time.Now,
-			stdinIsTTY: func(io.Reader) bool { return true },
-			exchange: func(_ context.Context, _ string, frame daemon.RequestFrame) (daemon.ResponseFrame, error) {
-				var since int64
-				if raw, ok := frame.Request.Args["since"]; ok && raw != nil {
-					since = int64(raw.(float64))
-				}
-				sinceHistory = append(sinceHistory, since)
-				if len(sinceHistory) == 1 {
-					// First page: 20 older closed/redacted messages with creation seq <= 20, HasMore=true, Cursor=40.
-					inbox := make([]domain.Message, 20)
-					for i := range inbox {
-						inbox[i] = domain.Message{ID: fmt.Sprintf("MSG-%d", i+1), Seq: int64(i + 1), From: "a", Body: "old"}
-					}
-					raw, _ := json.Marshal(domain.PollResult{Cursor: 40, NextSeq: 41, HasMore: true, Inbox: inbox, Receipts: []domain.Receipt{}})
-					return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
-				}
-				// Second page starting at Cursor=40 returns new message at seq 41!
-				raw, _ := json.Marshal(domain.PollResult{
-					Cursor: 41, NextSeq: 41, HasMore: false,
-					Inbox:    []domain.Message{{ID: "MSG-41", Seq: 41, From: "a", Kind: domain.MessageKindRequest, Body: "fresh after closes"}},
-					Receipts: []domain.Receipt{},
-				})
-				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
-			},
-		}
-		var out, errBuf bytes.Buffer
-		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-b", "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
-		if code != 0 || !strings.Contains(out.String(), ": 1 (") {
-			t.Fatalf("code=%d out=%q sinceHistory=%v, want a notice counting the one fresh item", code, out.String(), sinceHistory)
-		}
-	})
-
-	t.Run("P2-13 concurrent hook-check flock emits at most one nudge", func(t *testing.T) {
-		wmDir := t.TempDir()
-		gate := make(chan struct{})
-		deps := hookCheckDeps{
-			getenv:     func(string) string { return "" },
-			socketPath: func() (string, error) { return "/tmp/fake.sock", nil },
-			statSocket: func(string) error { return nil },
-			discoverWT: func(context.Context, string) string { return "" },
-			now:        time.Now,
-			stdinIsTTY: func(io.Reader) bool { return true },
-			exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-				<-gate
-				raw, _ := json.Marshal(domain.PollResult{
-					Cursor: 5, NextSeq: 5,
-					Inbox:    []domain.Message{{ID: "MSG-5", Seq: 5, From: "a", Body: "once"}},
-					Receipts: []domain.Receipt{},
-				})
-				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
-			},
-		}
-		var wg sync.WaitGroup
-		nudges := make(chan string, 2)
-		for i := 0; i < 2; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				var out, errBuf bytes.Buffer
-				_ = runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-race", "--watermark-dir", wmDir}, nil, &out, &errBuf, deps)
-				if strings.TrimSpace(out.String()) != "" {
-					nudges <- out.String()
-				}
-			}()
-		}
-		time.Sleep(25 * time.Millisecond)
-		close(gate)
-		wg.Wait()
-		close(nudges)
-		count := 0
-		for range nudges {
-			count++
-		}
-		if count != 1 {
-			t.Fatalf("concurrent hook-check emitted %d nudges, want exactly 1", count)
-		}
-	})
-
 	t.Run("P2-14 hook-check bounds blocking stdin by timeout and skips discoverWT when --as is set", func(t *testing.T) {
 		pr, pw, err := os.Pipe()
 		if err != nil {
@@ -1107,16 +881,14 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 			socketPath: func() (string, error) { return "/tmp/fake.sock", nil },
 			statSocket: func(string) error { return nil },
 			discoverWT: func(context.Context, string) string { discovered++; return "wt" },
-			now:        time.Now,
 			stdinIsTTY: func(io.Reader) bool { return false },
 			exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-				raw, _ := json.Marshal(domain.PollResult{Cursor: 0, Inbox: []domain.Message{}, Receipts: []domain.Receipt{}})
-				return daemon.ResponseFrame{OK: true, Code: "OK", Data: raw}, nil
+				return hookCheckReply(""), nil
 			},
 		}
 		start := time.Now()
 		var out, errBuf bytes.Buffer
-		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-fast", "--timeout", "40ms", "--watermark-dir", t.TempDir()}, pr, &out, &errBuf, deps)
+		code := runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-fast", "--timeout", "40ms"}, pr, &out, &errBuf, deps)
 		elapsed := time.Since(start)
 		if code != 0 || out.Len() != 0 {
 			t.Fatalf("blocking stdin code=%d out=%q", code, out.String())
@@ -1126,34 +898,9 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 		}
 
 		// With fast stdin and explicit --as, discoverWT must never be called.
-		code = runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-fast", "--watermark-dir", t.TempDir()}, nonTTYReader{strings.NewReader(`{}`)}, &out, &errBuf, deps)
+		code = runMsgHookCheckWithDeps(context.Background(), []string{"--harness", "claude", "--as", "agent-fast"}, nonTTYReader{strings.NewReader(`{}`)}, &out, &errBuf, deps)
 		if code != 0 || discovered != 0 {
 			t.Fatalf("code=%d discovered=%d, want 0 git worktree lookups when --as is set", code, discovered)
-		}
-	})
-
-	t.Run("P2-7 RequestOutcomeUnknownError fails closed on inline --commit", func(t *testing.T) {
-		cSeq := int64(5)
-		var calls int
-		var out, errBuf bytes.Buffer
-		exit := runMsgWaitLoop(
-			context.Background(),
-			domain.PollInput{Agent: "agent-b", CommitSeq: &cSeq},
-			5*time.Second,
-			true,
-			&out,
-			&errBuf,
-			nil,
-			msgWaitDeps{
-				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					calls++
-					return daemon.ResponseFrame{}, &daemon.RequestOutcomeUnknownError{Err: errors.New("EOF after write")}
-				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
-			},
-		)
-		if exit != 3 || calls != 1 || !strings.Contains(out.String(), "U_DAEMON_OUTCOME_UNKNOWN") {
-			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 U_DAEMON_OUTCOME_UNKNOWN", exit, calls, out.String())
 		}
 	})
 
@@ -1189,31 +936,6 @@ func TestWaitClientAndHookCheckRound2Regressions(t *testing.T) {
 		// promptly with E_DAEMON_UNAVAILABLE (exit 4) without escaping --timeout.
 		if exit != 4 || !strings.Contains(out.String(), daemon.CodeUnavailable) || elapsed > time.Second {
 			t.Fatalf("exit=%d elapsed=%v out=%q, want exit=4 E_DAEMON_UNAVAILABLE within budget", exit, elapsed, out.String())
-		}
-	})
-
-	t.Run("Round-4 P2 structured transient E_DAEMON_TIMEOUT fails closed on inline --commit", func(t *testing.T) {
-		cSeq := int64(5)
-		var calls int
-		var out, errBuf bytes.Buffer
-		exit := runMsgWaitLoop(
-			context.Background(),
-			domain.PollInput{Agent: "agent-b", CommitSeq: &cSeq},
-			5*time.Second,
-			true,
-			&out,
-			&errBuf,
-			nil,
-			msgWaitDeps{
-				exchange: func(_ context.Context, _ string, _ daemon.RequestFrame) (daemon.ResponseFrame, error) {
-					calls++
-					return daemon.ResponseFrame{OK: false, Code: daemon.CodeTimeout, Error: "E_DAEMON_TIMEOUT: drain timed out", Exit: 3}, nil
-				},
-				sleep: func(_ context.Context, _ time.Duration) bool { return true },
-			},
-		)
-		if exit != 3 || calls != 1 || !strings.Contains(out.String(), daemon.CodeTimeout) {
-			t.Fatalf("exit=%d calls=%d out=%q, want exit=3 calls=1 E_DAEMON_TIMEOUT (no replay)", exit, calls, out.String())
 		}
 	})
 }

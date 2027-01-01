@@ -742,7 +742,7 @@ func TestTopRuntimeRendersAndQuits(t *testing.T) {
 		onUI(t, runtime, func() string { return simulationText(screen) }); !strings.Contains(drawnText, want) {
 		t.Fatalf("screen=\n%s\nwant the lane gauge %q", drawnText, want)
 	}
-	if cell := onUI(t, runtime, func() string { return runtime.tables[viewTop].GetCell(2, 5).Text }); !strings.Contains(cell, "1024M lane") {
+	if cell := onUI(t, runtime, func() string { return runtime.tables[viewTop].GetCell(2, 6).Text }); !strings.Contains(cell, "1024M lane") {
 		t.Fatalf("bravo RESERVATION cell=%q, want the small-lease marker", cell)
 	}
 	screen.InjectKey(tcell.KeyRune, 'q', tcell.ModNone)
@@ -800,7 +800,7 @@ func TestTopViewModelColumnsAreSlotNamePIDLiveReservationCommand(t *testing.T) {
 	record.AgeSeconds = &age
 	model, _ := topViewModel(topTick{}, topTestListing(topTestFrame(), record))
 
-	wantHeaders := []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", "COMMAND"}
+	wantHeaders := []string{"SLOT", "NAME", "PID", "LIVE", "AGE", "EST", "RESERVATION", "RAM", "CPU CORES", "VRAM", "SESSION", "COMMAND"}
 	if !reflect.DeepEqual(model.Headers, wantHeaders) {
 		t.Fatalf("headers=%v, want %v", model.Headers, wantHeaders)
 	}
@@ -816,7 +816,7 @@ func TestTopViewModelColumnsAreSlotNamePIDLiveReservationCommand(t *testing.T) {
 	// record carries no daemon-stamped VRAM reservation (AIRA-269: a real listing
 	// stamps it via ApplyConfineScopeVRAM), and SESSION is the worktree owner's
 	// 8-char prefix (never the full hex).
-	wantCells := []string{"0", "heavy-suite", "4242", "yes", "1d2h", "42160M", "9216M", "unevaluated", "unevaluated", "4f9ec70c", command}
+	wantCells := []string{"0", "heavy-suite", "4242", "yes", "1d2h", "?", "42160M", "9216M", "unevaluated", "unevaluated", "4f9ec70c", command}
 	if !reflect.DeepEqual(model.Rows[0].Cells, wantCells) {
 		t.Fatalf("cells=%v, want %v", model.Rows[0].Cells, wantCells)
 	}
@@ -909,7 +909,7 @@ func TestTopSessionCellSurfacesTheSessionWithoutTheHex(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid})
+			got, _ := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid}, nil)
 			if got != tc.want {
 				t.Fatalf("topSessionCell(%q)=%q, want %q", tc.owner, got, tc.want)
 			}
@@ -918,7 +918,7 @@ func TestTopSessionCellSurfacesTheSessionWithoutTheHex(t *testing.T) {
 
 	// The PID fallback is honest about an unestablished PID rather than printing
 	// "#unevaluated": with no owner AND no supervisor PID the cell is "unevaluated".
-	if got := topSessionCell(runner.ConfineRecord{Owner: "unknown"}); got != "unevaluated" {
+	if got, _ := topSessionCell(runner.ConfineRecord{Owner: "unknown"}, nil); got != "unevaluated" {
 		t.Fatalf("topSessionCell(unknown, nil pid)=%q, want unevaluated", got)
 	}
 }
@@ -1901,9 +1901,11 @@ func TestTopControllerCKeyTogglesTheLastColumn(t *testing.T) {
 	if !state.Top.ShowCwd {
 		t.Fatalf("'c' on the top view did not set the flag")
 	}
-	if len(commands) != 1 || commands[0].Kind != cmdFetch || commands[0].View != viewTop {
-		t.Fatalf("commands=%+v, want one top fetch so the model is rebuilt", commands)
+	// AIRA-434: the snapshot on screen is shown again at once, without a request.
+	if model := state.Panels[viewTop].Model; len(commands) != 0 || model.Headers[len(model.Headers)-1] != "DIRECTORY" {
+		t.Fatalf("commands=%+v headers=%v, want the model rebuilt at once", commands, model.Headers)
 	}
+	state, _ = requestPanelRefresh(state, viewTop)
 	state, _ = onTUIFetchResult(state, fetchResult{View: viewTop, Generation: state.Panels[viewTop].InFlightGeneration, Top: &listing})
 	model := state.Panels[viewTop].Model
 	if model.Headers[len(model.Headers)-1] != "DIRECTORY" || model.Rows[0].Cells[len(model.Rows[0].Cells)-1] != cwd {
@@ -1948,7 +1950,7 @@ func TestTopSessionCellPrefersPaneOverNamelessIdentifiers(t *testing.T) {
 		{"unknown owner, no pane", runner.ConfineUnknownOwner, nil, "#4242"},
 		{"hostile pane label is escaped", hash, pane("a[red]b\x1b"), tview.Escape("a[red]b'\\x1b'")},
 	} {
-		got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane})
+		got, _ := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane}, nil)
 		if got != tc.want {
 			t.Errorf("%s: topSessionCell=%q, want %q", tc.name, got, tc.want)
 		}
@@ -1981,7 +1983,7 @@ func TestTopSessionCellClaudeSessionOwner(t *testing.T) {
 		{"codex session, no pane", "codex-01890a5d-ac96-774b-bcce-b302099a8057", nil, "codex-099a8057"},
 		{"chosen codex- name beats pane", "codex-review", pane("deploy"), "codex-review"},
 	} {
-		got := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane})
+		got, _ := topSessionCell(runner.ConfineRecord{Owner: tc.owner, SupervisorPID: &pid, Pane: tc.pane}, nil)
 		if got != tc.want {
 			t.Errorf("%s: topSessionCell=%q, want %q", tc.name, got, tc.want)
 		}
@@ -2031,7 +2033,7 @@ func TestTopWasteHighlightBoundaries(t *testing.T) {
 		r.Worker = worker
 		return r
 	}
-	// WasteHighlight requires: !Worker, AgeSeconds >= 120, ReserveBytes >= 512M, RSSBytes < ReserveBytes/4.
+	// The warning requires: !Worker, AgeSeconds >= 120, ReserveBytes >= 512M, RSSBytes < ReserveBytes/4.
 	recs := []runner.ConfineRecord{
 		makeRec("CONFINE-hit-101-aa", 4101, 120, 512<<20, (512<<20)/4-1, false), // hit: exact min age & reserve, rss < 1/4
 		makeRec("CONFINE-young-102-bb", 4102, 119, 512<<20, 1<<20, false),       // miss: age 119 < 120
@@ -2059,8 +2061,8 @@ func TestTopWasteHighlightBoundaries(t *testing.T) {
 		t.Fatalf("rows=%d, want %d", len(model.Rows), len(want))
 	}
 	for _, row := range model.Rows {
-		if row.WasteHighlight != want[row.ID] {
-			t.Errorf("row %s WasteHighlight=%v, want %v", row.ID, row.WasteHighlight, want[row.ID])
+		if marked := row.Styles[6] == cellWarn; marked != want[row.ID] {
+			t.Errorf("row %s: reservation marked %v, want %v", row.ID, marked, want[row.ID])
 		}
 	}
 }

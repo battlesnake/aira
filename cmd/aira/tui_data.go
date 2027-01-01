@@ -70,6 +70,24 @@ func fetchConfineList(ctx context.Context, dispatcher Dispatcher) (*runner.Confi
 	return &confine, ""
 }
 
+func fetchConfineSessions(ctx context.Context, dispatcher Dispatcher) (*runner.ConfineSessionsResult, string) {
+	var sessions runner.ConfineSessionsResult
+	req := core.Request{Verb: "confine-sessions", Args: map[string]any{"owner": runner.ConfineUnknownOwner}}
+	if code := dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, req, &sessions); code != "" {
+		return nil, code
+	}
+	return &sessions, ""
+}
+
+func fetchConfineTrends(ctx context.Context, dispatcher Dispatcher, window string) (*runner.ConfineTrendsResult, string) {
+	var trends runner.ConfineTrendsResult
+	req := core.Request{Verb: "confine-trends", Args: map[string]any{"owner": runner.ConfineUnknownOwner, "since": window}}
+	if code := dispatchTUIData(ctx, dispatcher, daemon.WorktreeScope{}, req, &trends); code != "" {
+		return nil, code
+	}
+	return &trends, ""
+}
+
 func fetchHeldLeases(ctx context.Context, dispatcher Dispatcher, scope daemon.WorktreeScope) ([]store.HeldLeaseRow, string) {
 	var leases struct {
 		Total int                  `json:"total"`
@@ -83,6 +101,10 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 	result := fetchResult{View: view, Generation: generation}
 	if root, ok := overviewCardViewRoot(view); ok {
 		result.OverviewCard = fetchOverviewCard(ctx, dispatcher, root)
+		return result
+	}
+	if window, ok := strings.CutPrefix(string(view), trendsViewPrefix); ok {
+		result.Trends, result.Code = fetchConfineTrends(ctx, dispatcher, window)
 		return result
 	}
 	switch view {
@@ -132,6 +154,8 @@ func fetchTUIView(ctx context.Context, dispatcher Dispatcher, scope daemon.Workt
 		result.Model, result.Code = fetchInsights(ctx, dispatcher, scope)
 	case viewEvents:
 		result.Model = eventViewModel(nil)
+	case viewTiers:
+		result.Sessions, result.Code = fetchConfineSessions(ctx, dispatcher)
 	case viewTop, viewOverviewJobs:
 		result.Top, result.Code = fetchConfineList(ctx, dispatcher)
 	case viewOverview:

@@ -1,6 +1,7 @@
 """Ready queue, LPT/2D-fit picking, and fixture-sharing chunk batching."""
 
 import collections, heapq, os
+from aitest.protocol import _DEFAULT_TIME_COST
 from aitest.worker import _DEFAULT_MAX_TESTS, _env_int, _warn_invalid_env
 
 _BATCH_ENV = "AIRA_AITEST_BATCH_MAX_TESTS"
@@ -49,6 +50,13 @@ def _cut_chunks(items, key_of, cap):
     if cur:
         chunks.append(cur)
     return chunks
+
+
+def _chunk_time_cost(member_cost, count):
+    """A chunk holds one worker for all its members, so declared costs add up. The default
+    cost means "not declared", not one second: adding it up would start every batch of
+    quick unmarked tests before a fail-fast test or a slow unmarked test, which run alone."""
+    return member_cost * count if member_cost > _DEFAULT_TIME_COST else member_cost
 
 
 class _ReadyQueue:

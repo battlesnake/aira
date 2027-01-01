@@ -1,0 +1,4 @@
+minutes 8515 [('cpu', 4885, 0.574), ('ram,cpu', 1248, 0.147), ('ram', 1182, 0.139), ('ram,ceiling-cut', 430, 0.05), ('no queue', 407, 0.048), ('ram,ceiling-cut,cpu', 350, 0.041), ('exclusive', 12, 0.001), ('no head record in 60 s', 1, 0.0)]
+cpu-only minutes: slice limit minus measured anon, GiB n=4885 p10=22.33 p50=28.46 p80=32.68 p90=34.71 p95=36.26 p99=38.35 p100=41.55
+  MemAvailable GiB n=4885 p10=32.06 p50=39.05 p80=43.36 p90=45.37 p95=47.12 p99=49.69 p100=55.79
+small-job wait hours (waits>=15 s) 5290 {'': 0.0, 'cpu': 0.789, 'ram,ceiling-cut,cpu': 0.017, 'head': 0.135, 'ram,ceiling-cut': 0.019, 'ram,cpu': 0.021, 'exclusive': 0.001, 'ram': 0.019}

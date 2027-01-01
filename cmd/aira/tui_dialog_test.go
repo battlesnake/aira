@@ -551,7 +551,9 @@ func TestDialogOverlayPreservesAndDimsDashboardCells(t *testing.T) {
 		t.Fatalf("after Esc: System RAM found=%v attrs=%v, want undimmed", found, attrs)
 	}
 
-	// Command palette overlay (`:`) also keeps the dashboard visible and dimmed underneath.
+	// Command palette overlay (`:`, a project's TUI only) also keeps the dashboard
+	// visible and dimmed underneath.
+	onUI(t, runtime, func() bool { runtime.state.Projectless = false; return true })
 	keys.press(t, runeKey(':'))
 	waitForSimulationText(t, runtime, screen, "Command palette")
 	found, attrs = cellAttrsAt(t, runtime, screen, "System RAM")

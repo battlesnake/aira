@@ -1,0 +1,12 @@
+eligible 1-slot avg cores n=16006 p10=0.3039 p50=0.5118 p80=0.6437 p90=0.7121 p95=0.7764 p99=0.9768 p100=6.057  >1.5: 15  >2: 6
+misclassified avg cores n=850 p10=0.01698 p50=0.3817 p80=0.539 p90=0.6112 p95=0.6653 p99=1.024 p100=6.057
+minutes 8515 lane shut by an aged RAM-blocked head 0.17
+2 spec replay saved 0.262 overbooked 11985 eligible waits s n=14325 p50=3.652 p80=33.7 p90=73.87 p95=203.6 p99=1244
+2 with the aged-head lane shutdown saved 0.234 overbooked 11309 eligible waits s n=14325 p50=6.191 p80=51.57 p90=175.2 p95=607.2 p99=1431
+  grants the spec replay makes while shut 0.129
+4 spec replay saved 0.297 overbooked 14051 eligible waits s n=14325 p50=0 p80=3.457 p90=10.69 p95=25.29 p99=102.2
+4 with the aged-head lane shutdown saved 0.273 overbooked 13445 eligible waits s n=14325 p50=0 p80=9.521 p90=45.94 p95=213 p99=1117
+  grants the spec replay makes while shut 0.122
+8 spec replay saved 0.304 overbooked 14304 eligible waits s n=14325 p50=0 p80=0 p90=0 p95=0.507 p99=4.227
+8 with the aged-head lane shutdown saved 0.283 overbooked 13713 eligible waits s n=14325 p50=0 p80=0 p90=15.83 p95=139.6 p99=906
+  grants the spec replay makes while shut 0.121

@@ -2,31 +2,27 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"slices"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"aira/internal/core"
 	"aira/internal/daemon"
 	"aira/internal/domain"
+	"aira/internal/runner"
 )
 
 const (
-	hookCheckPollPageLimit    = 20
-	hookCheckMaxFollowUpPages = 5
-	hookCheckDefaultTimeout   = 250 * time.Millisecond
+	hookCheckDefaultTimeout = 250 * time.Millisecond
 	// An Antigravity payload carries the user's whole last prompt.
 	hookCheckMaxStdinBytes = 1024 * 1024
 )
@@ -36,12 +32,17 @@ const (
 const (
 	hookOutcomeNudged     = "nudged"
 	hookOutcomeNothingNew = "nothing-new"
-	hookOutcomeSkipped    = "skipped"  // a turn end that a notice must not continue
-	hookOutcomeSubagent   = "subagent" // the board speaks to top-level sessions
+	hookOutcomeWatcher    = "watcher-asked" // no notice, but a request to start a message watcher
+	hookOutcomeSkipped    = "skipped"       // a turn end that a notice must not continue
+	hookOutcomeSubagent   = "subagent"      // the board speaks to top-level sessions
 	hookOutcomeFailed     = "failed"
 )
 
 type hookCheckStdin struct {
+	// Event is the Claude Code and Codex hook event, and AgentID names the
+	// subagent that it is about, if any.
+	Event              string `json:"hook_event_name"`
+	AgentID            string `json:"agent_id"`
 	StopHookActive     bool   `json:"stop_hook_active"`
 	ContinuationActive bool   `json:"continuationActive"`
 	TerminationReason  string `json:"terminationReason"`
@@ -54,17 +55,11 @@ type hookCheckStdin struct {
 	// InvocationNum counts the model calls of an Antigravity turn from 0.
 	InvocationNum     int    `json:"invocationNum"`
 	OpenCodeSessionID string `json:"sessionID"`
-	CWD               string `json:"cwd"`
+	// TurnStart is set by the OpenCode plugin before a prompt.
+	TurnStart bool   `json:"turnStart"`
+	CWD       string `json:"cwd"`
 	// WorkspacePaths is every folder an Antigravity session has open.
 	WorkspacePaths []string `json:"workspacePaths"`
-}
-
-type hookWatermarkRecord struct {
-	Agent         string `json:"agent"`
-	LastNudgedSeq int64  `json:"last_nudged_seq"`
-	NudgedAt      string `json:"nudged_at"`
-	// Projects are the ones this hook has checked from. See newProjects below.
-	Projects []string `json:"projects,omitempty"`
 }
 
 type hookCheckDeps struct {
@@ -73,18 +68,14 @@ type hookCheckDeps struct {
 	statSocket func(string) error
 	exchange   func(ctx context.Context, socket string, req daemon.RequestFrame) (daemon.ResponseFrame, error)
 	discoverWT func(ctx context.Context, dir string) string
-	now        func() time.Time
 	stdinIsTTY func(io.Reader) bool
 	count      func(harness, outcome string)
+	// interactive reports whether the harness above this hook is a session at a
+	// terminal.
+	interactive func() bool
+	// recheck is how often a waiter looks whether its session is still there.
+	recheck time.Duration
 }
-
-type hookCheckCounts struct {
-	direct, subscribed, receipts int
-	maxSeq                       int64
-	atLeast                      bool // more pages exist
-}
-
-func (c hookCheckCounts) total() int { return c.direct + c.subscribed + c.receipts }
 
 func defaultHookCheckDeps() hookCheckDeps {
 	return hookCheckDeps{
@@ -100,11 +91,12 @@ func defaultHookCheckDeps() hookCheckDeps {
 			_, err := os.Stat(path)
 			return err
 		},
-		exchange:   daemon.Exchange,
-		discoverWT: discoverBoardWorktreeID,
-		now:        time.Now,
-		stdinIsTTY: readerIsTerminal,
-		count:      countHookCheck,
+		exchange:    daemon.Exchange,
+		discoverWT:  discoverBoardWorktreeID,
+		stdinIsTTY:  readerIsTerminal,
+		count:       countHookCheck,
+		interactive: harnessIsInteractive,
+		recheck:     time.Minute,
 	}
 }
 
@@ -130,11 +122,11 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	if deps.getenv == nil {
 		deps.getenv = os.Getenv
 	}
-	if deps.now == nil {
-		deps.now = time.Now
-	}
 	if deps.stdinIsTTY == nil {
 		deps.stdinIsTTY = readerIsTerminal
+	}
+	if deps.interactive == nil {
+		deps.interactive = harnessIsInteractive
 	}
 	if deps.count == nil {
 		deps.count = func(string, string) {}
@@ -187,6 +179,13 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 	hookCtx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 
+	if opts.due {
+		if err := fetchDueWakes(hookCtx, stdin, stdout, deps); err != nil {
+			debugLog("due wakes: %v", err)
+		}
+		return 0
+	}
+
 	// Read optional stdin JSON (bounded in size, and by hookCtx when not a tty).
 	var payload hookCheckStdin
 	var hasStdinPayload bool
@@ -207,11 +206,18 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		}
 	}
 
-	// Layer-1 harness stdin guards (loop prevention).
+	if opts.wait {
+		return waitForClaudeWake(ctx, payload, opts.cwd, stderr, deps)
+	}
+
+	// Harness stdin guards (loop prevention).
 	switch opts.harness {
 	case "claude", "codex":
 		if payload.StopHookActive {
 			return silent(hookOutcomeSkipped, "skip: stop_hook_active=true")
+		}
+		if payload.AgentID != "" {
+			return silent(hookOutcomeSubagent, "skip: subagent %q", payload.AgentID)
 		}
 	case "agy":
 		if !hasStdinPayload {
@@ -270,172 +276,150 @@ func runMsgHookCheckWithDeps(ctx context.Context, argv []string, stdin io.Reader
 		return failOpen("identity unresolved: %v", err)
 	}
 
-	// Layer-2 watermark file, guarded by a non-blocking per-agent flock so
-	// concurrent hook-check invocations never race or emit duplicate nudges.
-	wmDir := opts.watermarkDir
-	if wmDir == "" {
-		wmDir = defaultHookWatermarkDir(deps.getenv)
+	in := domain.HookCheckInput{
+		Agent: agent, Harness: opts.harness, SessionID: stdinSessionID,
+		Workspaces: boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...), Ended: opts.end,
+		TurnEnd: payload.endsTurn(opts.harness), Watcher: opts.harness == "agy" && deps.interactive(),
 	}
-	if wmDir == "" {
-		return failOpen("watermark dir unavailable")
-	}
-	wmPath := hookWatermarkPath(wmDir, agent)
-	unlock, lockErr := tryLockHookWatermark(wmPath)
-	if lockErr != nil {
-		return failOpen("watermark lock busy/unavailable: %v", lockErr)
-	}
-	defer unlock()
-
-	wm, _ := readHookWatermark(wmPath)
-
-	// The first check from a project makes its recent broadcasts deliverable, and
-	// they can lie below the watermark. Count those too, or poll would return
-	// messages this session was never told about.
-	workspaces := boardWorkspaces(append(payload.WorkspacePaths, cwdDir)...)
-	var newProjects []string
-	for _, project := range workspaces {
-		if !slices.Contains(wm.Projects, project) && !slices.Contains(newProjects, project) {
-			newProjects = append(newProjects, project)
-		}
-	}
-	checkedProjects := slices.Concat(wm.Projects, newProjects)
-	saveWatermark := func(seq int64) error {
-		wm.LastNudgedSeq = seq
-		return writeHookWatermarkAtomic(wmPath, hookWatermarkRecord{
-			Agent:         agent,
-			LastNudgedSeq: seq,
-			NudgedAt:      deps.now().UTC().Format(time.RFC3339Nano),
-			Projects:      checkedProjects,
-		})
-	}
-	pollOnce := func(since *int64, limit int) (domain.PollResult, string, error) {
-		req, reqErr := core.BuildMsgPollRequest(domain.PollInput{
-			Agent: agent,
-			Since: since,
-			Peek:  true,
-			Limit: limit,
-
-			Workspaces: workspaces,
-		})
-		if reqErr != nil {
-			return domain.PollResult{}, domain.BoardErrorCode(reqErr), reqErr
-		}
-		frame, exErr := deps.exchange(hookCtx, sockPath, daemon.RequestFrame{
-			Proto:   daemon.ProtocolVersion,
-			Scope:   daemon.WorktreeScope{},
-			Request: req,
-		})
-		if exErr != nil {
-			return domain.PollResult{}, "", exErr
-		}
-		resp := frame.CoreResponse()
-		if !resp.OK {
-			return domain.PollResult{}, resp.Code, errors.New(resp.Error)
-		}
-		res, decErr := decodePollResult(resp)
-		if decErr != nil {
-			return domain.PollResult{}, "", decErr
-		}
-		return res, "", nil
-	}
-
-	resetWatermark := func() { _ = saveWatermark(0) }
-
-	// Step 1: msg-poll(since: "auto", peek: true, limit: 20).
-	res, code, err := pollOnce(nil, hookCheckPollPageLimit)
+	req, err := core.BuildMsgHookCheckRequest(in)
 	if err != nil {
-		if code == domain.CodeMsgCursorAhead {
-			resetWatermark()
-		}
-		return failOpen("poll error (%s): %v", code, err)
+		return failOpen("build request: %v", err)
 	}
-
-	// Detect stale watermark after DB reset (watermark > board head seq).
-	headSeq := res.NextSeq
-	if headSeq == 0 && !res.HasMore {
-		headSeq = res.Cursor
+	frame, err := deps.exchange(hookCtx, sockPath, daemon.RequestFrame{Proto: daemon.ProtocolVersion, Request: req})
+	if err != nil {
+		return failOpen("daemon: %v", err)
 	}
-	if wm.LastNudgedSeq > 0 && (res.NextSeq > 0 || !res.HasMore) && wm.LastNudgedSeq > headSeq {
-		resetWatermark()
+	resp := frame.CoreResponse()
+	if !resp.OK {
+		return failOpen("daemon: %s", resp.Error)
 	}
-
-	if len(res.Inbox) == 0 && len(res.Receipts) == 0 && !res.HasMore {
-		if len(newProjects) > 0 {
-			_ = saveWatermark(wm.LastNudgedSeq)
-		}
+	result, err := decodeResponseData[domain.HookCheckResult](resp)
+	if err != nil {
+		return failOpen("daemon reply: %v", err)
+	}
+	notice, outcome := result.Notice, hookOutcomeNudged
+	switch {
+	case opts.end:
+		return silent("", "")
+	case notice == "" && !result.Watcher:
 		return silent(hookOutcomeNothingNew, "")
-	}
-
-	counts := countHookItemsAbove(res, wm.LastNudgedSeq, newProjects)
-	advanceCursor := res.Cursor
-
-	// Bounded follow-up pagination when earlier pages only carried already-nudged
-	// items or non-inbox events (e.g. >=20 deferred items or close/redact updates).
-	if counts.total() == 0 && (res.HasMore || len(res.Inbox)+len(res.Receipts) >= hookCheckPollPageLimit) {
-		nextSince := advanceCursor
-		if len(newProjects) == 0 && wm.LastNudgedSeq > nextSince && (headSeq == 0 || wm.LastNudgedSeq <= headSeq) {
-			nextSince = wm.LastNudgedSeq
-		}
-		for page := 0; page < hookCheckMaxFollowUpPages; page++ {
-			sinceArg := nextSince
-			res2, code2, err2 := pollOnce(&sinceArg, hookCheckPollPageLimit)
-			if err2 != nil {
-				if code2 == domain.CodeMsgCursorAhead {
-					resetWatermark()
-				} else if advanceCursor > wm.LastNudgedSeq {
-					// Preserve forward scan progress made by earlier completed pages.
-					_ = saveWatermark(advanceCursor)
-				}
-				return failOpen("follow-up poll error (%s): %v", code2, err2)
-			}
-			if res2.NextSeq > 0 && wm.LastNudgedSeq > res2.NextSeq {
-				resetWatermark()
-			}
-			counts = countHookItemsAbove(res2, wm.LastNudgedSeq, newProjects)
-			if res2.Cursor > advanceCursor {
-				advanceCursor = res2.Cursor
-			}
-			if counts.total() > 0 || !res2.HasMore || res2.Cursor <= nextSince {
-				break
-			}
-			nextSince = res2.Cursor
-		}
-	}
-
-	if counts.total() == 0 {
-		// Persist scan progress past non-inbox/already-nudged lifecycle events
-		// so >100 close/redact events never starve future invocations.
-		if advanceCursor > wm.LastNudgedSeq || len(newProjects) > 0 {
-			_ = saveWatermark(max(advanceCursor, wm.LastNudgedSeq))
-		}
-		return silent(hookOutcomeNothingNew, "")
-	}
-
-	// Atomically write last_nudged_seq BEFORE printing nudge!
-	if err := saveWatermark(max(counts.maxSeq, advanceCursor, wm.LastNudgedSeq)); err != nil {
-		return failOpen("write watermark: %v", err)
-	}
-
-	notice := formatHookCheckNotice(agent, counts)
-	if opts.harness == "agy" {
+	case notice == "":
+		notice, outcome = agyWatcherRequest(agent), hookOutcomeWatcher
+	case opts.harness == "agy":
 		notice += agySandboxHint
+		if result.Watcher {
+			notice += "\n" + agyWatcherRequest(agent)
+		}
 	}
-	if opts.harness == "agy" && payload.HookEventName == agyTurnStart {
-		writeAgyTurnStartNotice(notice, stdout)
-	} else {
-		writeHookCheckNudge(opts.harness, notice, stdout)
-	}
-	deps.count(opts.harness, hookOutcomeNudged)
+	writeHookCheckNudge(opts.harness, in.TurnEnd, notice, stdout)
+	deps.count(opts.harness, outcome)
 	return 0
 }
 
+// fetchDueWakes passes an OpenCode plugin's tick to the daemon and prints the
+// notices to give. Without an answer it prints nothing.
+//
+// covers: AIRA-435
+func fetchDueWakes(ctx context.Context, stdin io.Reader, stdout io.Writer, deps hookCheckDeps) error {
+	raw, err := readBoundedWithContext(ctx, stdin, hookCheckMaxStdinBytes)
+	if err != nil {
+		return err
+	}
+	var args map[string]any
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return err
+	}
+	socket, err := deps.socketPath()
+	if err != nil {
+		return err
+	}
+	frame, err := deps.exchange(ctx, socket, daemon.RequestFrame{Proto: daemon.ProtocolVersion, Request: core.Request{Verb: core.VerbMsgWakeDue, Args: args}})
+	if err != nil {
+		return err
+	}
+	if !frame.OK {
+		return errors.New(frame.Error)
+	}
+	_, err = stdout.Write(append(frame.Data, '\n'))
+	return err
+}
+
+// claudeWakeExit makes Claude Code start a turn with the hook's stderr, when the
+// hook is one that runs beside the session (asyncRewake).
+const claudeWakeExit = 2
+
+// waitForClaudeWake blocks beside a Claude Code session until the daemon wakes
+// it. It is started again at each turn end, also one that a hook continued, and
+// never holds up the turn. It does not start a daemon.
+//
+// covers: AIRA-435
+func waitForClaudeWake(ctx context.Context, payload hookCheckStdin, cwd string, stderr io.Writer, deps hookCheckDeps) int {
+	if !deps.interactive() {
+		return 0
+	}
+	agent, err := core.ResolveBoardIdentity(core.BoardIdentityInput{Env: deps.getenv, Harness: "claude", StdinID: payload.SessionID})
+	if err != nil || !runner.IsSessionName("claude", payload.SessionID, agent) {
+		return 0
+	}
+	if payload.CWD != "" {
+		cwd = payload.CWD
+	}
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	// A Claude Code that was killed ends neither its waiter nor its session, and a
+	// message would be handed to nobody.
+	go func() {
+		for ctx.Err() == nil {
+			if defaultMsgWaitSleep(ctx, deps.recheck) && !deps.interactive() {
+				stop()
+			}
+		}
+	}()
+	in := domain.PollInput{Agent: agent, Workspaces: boardWorkspaces(cwd)}
+	result, _, _ := waitForBoard(ctx, in, 0, nil, msgWaitDeps{ensureDaemon: func(context.Context) error { return nil }})
+	if result == nil || result.Notice == "" {
+		return 0
+	}
+	_, _ = fmt.Fprintln(stderr, result.Notice)
+	return claudeWakeExit
+}
+
 const (
+	// promptSubmitted is the Claude Code and Codex hook event before a prompt goes
+	// to the model.
+	promptSubmitted = "UserPromptSubmit"
 	// agyTurnStart is the Antigravity hook event before each model call.
 	agyTurnStart = "PreInvocation"
 	// Antigravity runs shell commands in a sandbox where ~/.local/state is
 	// read-only, so the aira client cannot use its state directory there.
 	agySandboxHint = " (run_command needs BypassSandbox: true)"
 )
+
+// endsTurn reports whether the harness makes a turn that has ended go on with what
+// the hook prints. Otherwise it is added to a turn that starts anyway; "plain"
+// only prints it.
+//
+// covers: AIRA-445
+func (p hookCheckStdin) endsTurn(harness string) bool {
+	switch harness {
+	case "claude", "codex":
+		return p.Event != promptSubmitted
+	case "agy":
+		return p.HookEventName != agyTurnStart
+	case "opencode":
+		return !p.TurnStart
+	}
+	return false
+}
+
+// agyWatcherRequest asks an Antigravity agent for the one thing that wakes its
+// conversation: the end of a background command that it started itself.
+//
+// covers: AIRA-435
+func agyWatcherRequest(agent string) string {
+	return domain.BoardWatcherMissing + " Before you end your turn, start a watcher and leave it running: " +
+		"run_command: aira msg wait --as " + agent + " (WaitMsBeforeAsync: 500, BypassSandbox: true)"
+}
 
 // agyCheckDue decides whether one Antigravity hook event is a board check, and
 // what to count when it is not ("" for nothing: a model call in the middle of a
@@ -464,24 +448,6 @@ func agyCheckDue(p hookCheckStdin) (bool, string) {
 	return true, ""
 }
 
-// writeAgyTurnStartNotice adds the notice to the turn that is starting. Unlike a
-// continued Stop it causes no extra model call, so it cannot loop.
-func writeAgyTurnStartNotice(notice string, stdout io.Writer) {
-	if stdout == nil {
-		return
-	}
-	type message struct {
-		SystemMessage string `json:"systemMessage"`
-	}
-	type step struct {
-		SystemMessage message `json:"systemMessage"`
-	}
-	raw, _ := core.MarshalNoEscape(struct {
-		InjectSteps []step `json:"injectSteps"`
-	}{[]step{{message{notice}}}})
-	_, _ = stdout.Write(append(raw, '\n'))
-}
-
 func readBoundedWithContext(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
 	type readResult struct {
 		data []byte
@@ -500,40 +466,22 @@ func readBoundedWithContext(ctx context.Context, r io.Reader, limit int64) ([]by
 	}
 }
 
-func tryLockHookWatermark(wmPath string) (func(), error) {
-	dir := filepath.Dir(wmPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	lockPath := wmPath + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return func() {
-		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-		_ = f.Close()
-	}, nil
-}
-
 type hookCheckOpts struct {
-	harness      string
-	as           string
-	cwd          string
-	timeout      time.Duration
-	watermarkDir string
-	debugStderr  bool
+	harness     string
+	as          string
+	cwd         string
+	timeout     time.Duration
+	debugStderr bool
+	wait        bool // Claude Code: block until the session is woken
+	end         bool // Claude Code: the session is over
+	due         bool // OpenCode: print the notices due for the plugin's sessions
 }
 
 func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 	opts := hookCheckOpts{
 		harness: "plain",
-		timeout: hookCheckDefaultTimeout,
 	}
+	mode := ""
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		name, inline, hasInline := strings.Cut(arg, "=")
@@ -582,12 +530,11 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 				return opts, fmt.Errorf("invalid --timeout %q", v)
 			}
 			opts.timeout = d
-		case "--watermark-dir":
-			v, err := nextVal()
-			if err != nil {
-				return opts, err
+		case "--wait", "--end", "--due":
+			if hasInline || mode != "" {
+				return opts, fmt.Errorf("option %s takes no value and stands without another mode", name)
 			}
-			opts.watermarkDir = strings.TrimSpace(v)
+			mode = name
 		case "--debug-stderr":
 			if hasInline {
 				b, bErr := strconv.ParseBool(strings.TrimSpace(inline))
@@ -602,121 +549,16 @@ func parseHookCheckArgs(argv []string) (hookCheckOpts, error) {
 			return opts, fmt.Errorf("unknown hook-check option %q", arg)
 		}
 	}
+	opts.wait, opts.end, opts.due = mode == "--wait", mode == "--end", mode == "--due"
+	if need := map[string]string{"--wait": "claude", "--end": "claude", "--due": "opencode"}[mode]; mode != "" && opts.harness != need {
+		return opts, fmt.Errorf("option %s needs --harness %s", mode, need)
+	}
+	if opts.timeout == 0 {
+		if opts.timeout = hookCheckDefaultTimeout; mode != "" {
+			opts.timeout = 5 * time.Second // no turn waits for these
+		}
+	}
 	return opts, nil
-}
-
-func defaultHookWatermarkDir(getenv func(string) string) string {
-	if runtimeDir := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
-		return filepath.Join(runtimeDir, "aira", "board-hook-watermarks")
-	}
-	if stateHome := strings.TrimSpace(getenv("XDG_STATE_HOME")); stateHome != "" {
-		return filepath.Join(stateHome, "aira", "board-hook-watermarks")
-	}
-	if home := strings.TrimSpace(getenv("HOME")); home != "" {
-		return filepath.Join(home, ".local", "state", "aira", "board-hook-watermarks")
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".local", "state", "aira", "board-hook-watermarks")
-	}
-	return ""
-}
-
-func hookWatermarkPath(dir, agent string) string {
-	sum := sha256.Sum256([]byte(agent))
-	return filepath.Join(dir, hex.EncodeToString(sum[:])+".json")
-}
-
-func readHookWatermark(path string) (hookWatermarkRecord, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return hookWatermarkRecord{}, err
-	}
-	var rec hookWatermarkRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return hookWatermarkRecord{}, err
-	}
-	return rec, nil
-}
-
-func writeHookWatermarkAtomic(path string, rec hookWatermarkRecord) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	tmp, err := os.CreateTemp(dir, ".wm-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-// countHookItemsAbove counts what this session has not been told about yet:
-// everything above the watermark, and any broadcast to one of newProjects.
-//
-// covers: AIRA-425
-func countHookItemsAbove(res domain.PollResult, watermark int64, newProjects []string) hookCheckCounts {
-	counts := hookCheckCounts{atLeast: res.HasMore}
-	for _, m := range res.Inbox {
-		if m.Seq <= watermark && (m.To != "" || !slices.Contains(newProjects, m.Project)) {
-			continue
-		}
-		if m.To != "" {
-			counts.direct++
-		} else {
-			counts.subscribed++
-		}
-		counts.maxSeq = max(counts.maxSeq, m.Seq)
-	}
-	for _, r := range res.Receipts {
-		if r.Seq <= watermark {
-			continue
-		}
-		counts.receipts++
-		counts.maxSeq = max(counts.maxSeq, r.Seq)
-	}
-	return counts
-}
-
-// formatHookCheckNotice builds the one notice every harness gets (Antigravity's
-// is followed by the fixed agySandboxHint). A harness
-// delivers it with its own authority, so it holds counts and the reader's own
-// identity only, never a byte that another session chose.
-//
-// covers: AIRA-411
-func formatHookCheckNotice(agent string, counts hookCheckCounts) string {
-	atLeast := ""
-	if counts.atLeast {
-		atLeast = "at least "
-	}
-	return fmt.Sprintf("AIRA board: new unread items for this session: %s%d (direct %d, subscribed %d, receipts %d). Read them with: aira msg poll --as %s",
-		atLeast, counts.total(), counts.direct, counts.subscribed, counts.receipts, agent)
 }
 
 func writeHookCheckEmpty(harness string, stdout io.Writer) {
@@ -728,33 +570,48 @@ func writeHookCheckEmpty(harness string, stdout io.Writer) {
 	}
 }
 
-func writeHookCheckNudge(harness, nudge string, stdout io.Writer) {
+// writeHookCheckNudge prints the notice in the form that the harness takes at a
+// turn's start or end. Codex refuses fields that it does not know.
+func writeHookCheckNudge(harness string, turnEnd bool, nudge string, stdout io.Writer) {
 	if stdout == nil {
 		return
 	}
-	switch harness {
-	case "claude", "codex":
-		// Codex uses #[serde(deny_unknown_fields)] — emit strictly decision + reason.
-		payload := struct {
-			Decision string `json:"decision"`
-			Reason   string `json:"reason"`
-		}{Decision: "block", Reason: nudge}
-		raw, _ := core.MarshalNoEscape(payload)
-		_, _ = stdout.Write(append(raw, '\n'))
-	case "agy":
-		payload := struct {
-			Decision string `json:"decision"`
-			Reason   string `json:"reason"`
-		}{Decision: "continue", Reason: nudge}
-		raw, _ := core.MarshalNoEscape(payload)
-		_, _ = stdout.Write(append(raw, '\n'))
-	case "opencode":
-		payload := struct {
-			Nudge string `json:"nudge"`
-		}{Nudge: nudge}
-		raw, _ := core.MarshalNoEscape(payload)
-		_, _ = stdout.Write(append(raw, '\n'))
-	default:
-		_, _ = fmt.Fprintln(stdout, nudge)
+	type decision struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
 	}
+	type added struct {
+		HookEventName     string `json:"hookEventName"`
+		AdditionalContext string `json:"additionalContext"`
+	}
+	type message struct {
+		SystemMessage string `json:"systemMessage"`
+	}
+	type step struct {
+		SystemMessage message `json:"systemMessage"`
+	}
+	var payload any
+	switch {
+	case harness == "opencode":
+		payload = struct {
+			Nudge string `json:"nudge"`
+		}{nudge}
+	case harness == "agy" && turnEnd:
+		payload = decision{"continue", nudge}
+	case harness == "agy":
+		payload = struct {
+			InjectSteps []step `json:"injectSteps"`
+		}{[]step{{message{nudge}}}}
+	case harness == "plain":
+		_, _ = fmt.Fprintln(stdout, nudge)
+		return
+	case turnEnd:
+		payload = decision{"block", nudge}
+	default:
+		payload = struct {
+			HookSpecificOutput added `json:"hookSpecificOutput"`
+		}{added{promptSubmitted, nudge}}
+	}
+	raw, _ := core.MarshalNoEscape(payload)
+	_, _ = stdout.Write(append(raw, '\n'))
 }

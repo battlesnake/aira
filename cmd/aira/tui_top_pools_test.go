@@ -85,7 +85,7 @@ func TestTopWorkerPoolCollapsesByDefaultAndSharesOneBarRegion(t *testing.T) {
 		t.Fatalf("poolRow NAME=%q, want %q", poolRow.Cells[1], "▸ suite [2w]")
 	}
 	// Summed booked = 2G + 1G + 1G = 4096M; RSS = 512M + 256M + 512M = 1280M; CPU = 1.00; VRAM = 2048M.
-	if poolRow.Cells[5] != "4096M" || poolRow.Cells[6] != "1280M" || poolRow.Cells[7] != "1.00" || poolRow.Cells[8] != "2048M" {
+	if poolRow.Cells[6] != "4096M" || poolRow.Cells[7] != "1280M" || poolRow.Cells[8] != "1.00" || poolRow.Cells[9] != "2048M" {
 		t.Fatalf("poolRow summed cells=%v, want 4096M booked, 1280M RAM, 1.00 CPU, 2048M VRAM", poolRow.Cells)
 	}
 
@@ -216,8 +216,8 @@ func TestTopOrphanWorkerRendersStandaloneAndPoolHeaderActionsTargetParent(t *tes
 	if model.Rows[1].ID != orphan.ScopeID || model.Rows[1].IsPoolHeader || model.Rows[1].PoolParentID != "" || model.Rows[1].Cells[1] != "aitest-w9" {
 		t.Fatalf("orphan row=%+v, want standalone worker row", model.Rows[1])
 	}
-	if model.Rows[1].WasteHighlight {
-		t.Fatalf("orphan worker must NOT get WasteHighlight")
+	if model.Rows[1].Styles[6] != cellPlain {
+		t.Fatalf("an orphan worker's reservation is marked %q", model.Rows[1].Styles[6])
 	}
 
 	// Verify K, e, t, f on pool header act on parent ScopeID.

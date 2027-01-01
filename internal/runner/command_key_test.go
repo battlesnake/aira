@@ -186,6 +186,38 @@ func TestEstimateMemoryReserveWithFallback(t *testing.T) {
 	}
 }
 
+// verifies: AIRA-438 — whatever RedactArgv changes, the signature says it hides a value, so
+// no two command lines share one unnoticed; and a command line it leaves alone hides
+// nothing. Mutation: a redaction that writes another mark, or a mark not looked for.
+func TestSignatureHidesAValueWheneverRedactionChangesIt(t *testing.T) {
+	words := []string{"git", "--token", "--token=a", "KEY=a;", "'KEY=a b'", "-H", "-HCookie: a", "--header=Authorization: b", "Authorization: Bearer c",
+		"x=Bearer d", "bearer", "https://u:p@host/x", "https://host/x", "run --password a", `"--auth 'b c'"`, "sh -c 'X_SECRET=1 y'", "plain", "a=b", ""}
+	random := rand.New(rand.NewPCG(4, 38))
+	changed, kept := 0, 0
+	for range 50_000 {
+		argv := []string{"cmd"}
+		for range 1 + random.IntN(4) {
+			argv = append(argv, words[random.IntN(len(words))])
+		}
+		signature, err := ResourceSignature(nil, nil, argv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		differs := signature != strings.Join(argv, "\x00")
+		if differs != SignatureHidesAValue(signature) {
+			t.Fatalf("%q: redacted=%v, but SignatureHidesAValue=%v for %q", argv, differs, !differs, signature)
+		}
+		if differs {
+			changed++
+		} else {
+			kept++
+		}
+	}
+	if changed == 0 || kept == 0 {
+		t.Fatalf("%d redacted and %d plain command lines: both are needed", changed, kept)
+	}
+}
+
 // verifies: AIRA-418 — a shell word whose only whitespace is inside quotes used to
 // recurse until the stack overflowed, which would have crashed every launch of
 // such a script once the redactor was called; its contents are still redacted.

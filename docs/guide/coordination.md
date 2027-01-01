@@ -12,6 +12,7 @@ AIRA's project coordination features are **opt-in per repository** via `aira ini
 - [Review Findings, Requirements, and Integrity Checks](#review-findings-requirements-and-integrity-checks)
 - [Friction Capture (`aira rant`)](#friction-capture-aira-rant)
 - [Local-Only Telemetry and Insights](#local-only-telemetry-and-insights)
+- [Lists in Shell Scripts](#lists-in-shell-scripts)
 - [Interactive TUIs and Front Ends](#interactive-tuis-and-front-ends)
 
 ---
@@ -198,6 +199,38 @@ All telemetry stays strictly in your local SQLite database — zero analytics en
   ```
   A post-turn hook is counted when its check ends, under the result: `msg-hook-check-nudged`, `-nothing-new`, `-skipped`, `-subagent` or `-failed` (see [the messageboard guide](messageboard.md#install-or-manage-hooks)).
   An absent row means "not counted since `counting_since`", which is weaker than "never used". Not counted: anything run while the daemon is down or older than the counter, `aira daemon serve` and aira's own helper processes, a TUI's background refreshes and detail views (its actions and searches are), and MCP calls refused for invalid arguments. All `aira intel` subcommands and tools count as `intel`.
+
+---
+
+## Lists in Shell Scripts
+
+Every command that prints a list can filter it and print it as tab-separated lines, so a script needs no `jq`. This works for machine-wide commands (`confine`, `msg`) as well as project ones:
+
+```sh
+aira confine --list --rows queued --tsv name --no-header             # names of queued jobs (at most 64; see W_TRUNCATED below)
+aira msg agents --project web --tsv agent,last_seen                  # sessions of one project
+aira ready --filter ready=true --tsv id,title                        # tickets that are ready
+aira confine --status --filter state=running --tsv record.name       # my detached jobs still running
+```
+
+| Option | Effect |
+| :--- | :--- |
+| `--tsv [col,...]` | A header line, then one line per row. Without columns: every field that is a single value in all rows. Name the columns in a script; the default set follows the data. |
+| `--filter name=value` | Keeps matching rows; repeat it and every one has to match. Also `name!=value` and `name~regexp` (RE2, unanchored). Values compare as text; on a list of values `=` means "contains". |
+| `--rows <list>` | Chooses the list when the reply has several. The refusal (`E_SELECTOR_AMBIGUOUS`) names them. |
+| `--no-header` | Drops the header line. |
+
+- **Names** are dotted paths into the JSON row: `record.name`, `bindings.ticket_id`. A list of values prints joined with commas; a comma inside a value is not escaped. A nested object is refused until you name a field inside it.
+- **One line is one row:** tab, newline, carriage return and backslash inside a value print as `\t`, `\n`, `\r` and `\\`. Filters see the value before this escaping.
+- **`unevaluated` is not empty and not zero:** a value that the reply marks as not evaluated prints as `unevaluated`; an empty field means that the row has no value there. The mark can be on the row or on any object inside it, and holds for everything below: in an object with `"unevaluated": true` only text (names, the reason) still prints, while numbers, booleans, missing values and nested fields print as `unevaluated`, because a `0` there can be a placeholder. The JSON reply keeps the raw values.
+- **Typos are refused:** a column or filter name that no row has ends with exit `2` and the list of fields. The exception is a reply without rows from `list`, `ready`, `grep`, `find ls`, `req ls` or `insights ls`: their rows have no fixed fields, so there is nothing to check the name against, and only the header prints.
+- **`ready=false` is not "blocked":** `aira ready --filter ready=false` also returns rows whose readiness was not established. The `verdict` column tells them apart: `unevaluated` for those.
+- **Errors, warnings and notices go to stderr**, and the command keeps its own exit code, with the exception below.
+- **A filter over an incomplete reply exits `3`:** the warning `W_TRUNCATED` means that the reply did not, or may not, hold every row. The matching rows still print, but no match, or a short list, does not show that there are no others. `aira list`, `find ls`, `req ls`, `ready` and `grep` return at most 50 rows, so narrow the query itself (`aira list status:planned --tsv id`). `aira msg agents` returns the 50 most recently seen, and `confine --list` at most 64 queued jobs. `aira msg ls` does not say whether there are more messages, so a page as long as its `--limit` counts as incomplete. Without `--filter` the warning leaves the exit code alone, so a script that discards stderr does not see that the list is short.
+- **Without `--tsv`**, `--filter` prints the JSON reply with only the matching rows, plus `"filter": {"rows": "queued", "before": 12, "after": 3}` next to `data`; over an incomplete reply it also has `"code": "UNEVALUATED"` and `"exit": 3`. Totals inside `data` still describe the unfiltered reply.
+- **Order:** `--tsv` takes the next word as its columns, so put positional arguments before it (`aira grep parser --tsv`) or write `--tsv=`.
+
+`confine` launches, `top`, `board`, `tui`, `watch`, `drain`, `msg wait` and `intel` do not take these options, and anything after `--` belongs to the confined command. `msg poll` refuses them together with `--auto-commit`, which would move the cursor past messages that were not printed.
 
 ---
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"time"
 
 	"aira/internal/runner"
@@ -15,7 +16,7 @@ import (
 // docs/superpowers/specs/2026-11-27-session-priority-tiers-design.md).
 //
 // The owner marks a session (an owner string, the one a job's scope id carries)
-// HIGH or LOW; every other session is MEDIUM. A mark changes ONE thing, the
+// with one of the tiers of runner.SessionTiers; every other session is MEDIUM. A mark changes ONE thing, the
 // admission evaluation order (admitOrderLocked), exactly as `--priority high`
 // does one level down: no hold, no head-rule, budget or backstop change, no
 // per-waiter state. The small-job lane walks the same order (small_lane.go).
@@ -29,51 +30,6 @@ import (
 // once: evaluateAdmitQueue's start, the confine-list case's start, and
 // setSessionTier. Everything else takes the map as an argument.
 
-// sessionTier is a session's admission tier. The zero value is medium, which is
-// never stored: a session with no row is medium.
-type sessionTier uint8
-
-const (
-	tierMedium sessionTier = iota
-	tierHigh
-	tierLow
-)
-
-func (t sessionTier) String() string {
-	switch t {
-	case tierHigh:
-		return runner.ConfineSessionTierHigh
-	case tierLow:
-		return runner.ConfineSessionTierLow
-	default:
-		return runner.ConfineSessionTierMedium
-	}
-}
-
-// rank is the tier's place in the evaluation order: high 0, medium 1, low 2.
-func (t sessionTier) rank() int {
-	switch t {
-	case tierHigh:
-		return 0
-	case tierLow:
-		return 2
-	default:
-		return 1
-	}
-}
-
-func parseSessionTier(text string) (sessionTier, bool) {
-	switch text {
-	case runner.ConfineSessionTierHigh:
-		return tierHigh, true
-	case runner.ConfineSessionTierMedium:
-		return tierMedium, true
-	case runner.ConfineSessionTierLow:
-		return tierLow, true
-	}
-	return tierMedium, false
-}
-
 // sessionTierWriteTimeout bounds the store write of one set. A commit that
 // times out AFTER committing leaves the refused set stored; the next set
 // rewrites the table from memory, and a restart loads what is stored (accepted,
@@ -81,7 +37,7 @@ func parseSessionTier(text string) (sessionTier, bool) {
 const sessionTierWriteTimeout = 10 * time.Second
 
 // tierTable is the published table behind the pointer: nil for unevaluated.
-func tierTable(published *map[string]sessionTier) map[string]sessionTier {
+func tierTable(published *map[string]runner.SessionTier) map[string]runner.SessionTier {
 	if published == nil {
 		return nil
 	}
@@ -93,30 +49,30 @@ func tierTable(published *map[string]sessionTier) map[string]sessionTier {
 // use), never waiter.owner (the request's claim). Untiered, always medium: a
 // sub-reservation (a running job's internal progress, D5), a scope-less waiter
 // (`aira run`) and a scope id with no owner tail.
-func waiterTier(waiter *admitWaiter, tiers map[string]sessionTier) sessionTier {
+func waiterTier(waiter *admitWaiter, tiers map[string]runner.SessionTier) runner.SessionTier {
 	if len(tiers) == 0 || waiter.isSubReservation() || waiter.scopeID == "" {
-		return tierMedium
+		return runner.SessionTierMedium
 	}
 	_, _, owner, ok := waiter.scopeMeta()
 	if !ok || owner == "" {
-		return tierMedium
+		return runner.SessionTierMedium
 	}
 	return tiers[owner]
 }
 
 // sessionTiersFromRows validates the stored rows into a table. Any unusable row
-// (an owner the setter would refuse, a tier that is not high or low) or more
+// (an owner the setter would refuse, a tier no mark can have) or more
 // than the cap fails the WHOLE load: a silently dropped mark would order that
 // session medium while the store still says otherwise.
-func sessionTiersFromRows(rows map[string]string) (map[string]sessionTier, error) {
+func sessionTiersFromRows(rows map[string]string) (map[string]runner.SessionTier, error) {
 	if len(rows) > runner.ConfineSessionTierCap {
 		return nil, fmt.Errorf("%d stored marks, over the cap of %d", len(rows), runner.ConfineSessionTierCap)
 	}
-	table := make(map[string]sessionTier, len(rows))
+	table := make(map[string]runner.SessionTier, len(rows))
 	for owner, text := range rows {
-		tier, ok := parseSessionTier(text)
-		if err := runner.ValidateConfineSessionTierArgs(owner, text); err != nil || !ok || tier == tierMedium {
-			return nil, fmt.Errorf("stored mark owner=%q tier=%q is not a valid high or low mark", owner, text)
+		tier, ok := runner.ParseSessionTier(text)
+		if err := runner.ValidateConfineSessionTierArgs(owner, text); err != nil || !ok || tier == runner.SessionTierMedium {
+			return nil, fmt.Errorf("stored mark owner=%q tier=%q is not a valid mark (tiers: %s)", owner, text, strings.Join(runner.MarkedSessionTierNames(), ", "))
 		}
 		table[owner] = tier
 	}
@@ -179,7 +135,7 @@ func (s *Server) setSessionTier(ctx context.Context, callerOwner string, args ma
 	if err := runner.ValidateConfineSessionTierArgs(session, tierText); err != nil {
 		return runner.ConfineSessionTierResult{}, err
 	}
-	tier, _ := parseSessionTier(tierText)
+	tier, _ := runner.ParseSessionTier(tierText)
 	if s.sessionTierSetEnteredFn != nil {
 		s.sessionTierSetEnteredFn(session)
 	}
@@ -191,17 +147,17 @@ func (s *Server) setSessionTier(ctx context.Context, callerOwner string, args ma
 			"it runs in ci-shim mode (a container is one session), or the stored marks did not load at daemon start (see the daemon journal, fix the rows it names and restart the daemon)")
 	}
 	previous := (*current)[session]
-	next := make(map[string]sessionTier, len(*current)+1)
+	next := make(map[string]runner.SessionTier, len(*current)+1)
 	for owner, mark := range *current {
 		next[owner] = mark
 	}
-	if tier == tierMedium {
+	if tier == runner.SessionTierMedium {
 		delete(next, session)
 	} else {
 		next[session] = tier
 	}
 	if len(next) > runner.ConfineSessionTierCap {
-		return runner.ConfineSessionTierResult{}, fmt.Errorf("E_CONFINE_SESSION_TIERS_FULL: %d sessions are already marked, the most the daemon keeps; set one back to medium first (`aira confine --list` lists them)", runner.ConfineSessionTierCap)
+		return runner.ConfineSessionTierResult{}, fmt.Errorf("E_CONFINE_SESSION_TIERS_FULL: %d sessions are already marked, the most the daemon keeps; set one back to %s first (`aira confine --list` lists them)", runner.ConfineSessionTierCap, runner.SessionTierMedium)
 	}
 	stored := make(map[string]string, len(next))
 	for owner, mark := range next {
@@ -220,7 +176,7 @@ func (s *Server) setSessionTier(ctx context.Context, callerOwner string, args ma
 
 // sessionTierRows is the list reply's field: nil (absent, unevaluated) for an
 // unevaluated table, else every mark sorted by owner, `[]` when there are none.
-func sessionTierRows(published *map[string]sessionTier) *[]runner.ConfineSessionTier {
+func sessionTierRows(published *map[string]runner.SessionTier) *[]runner.ConfineSessionTier {
 	if published == nil {
 		return nil
 	}

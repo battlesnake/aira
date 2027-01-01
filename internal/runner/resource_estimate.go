@@ -85,7 +85,7 @@ const AitestParentSignaturePrefix = "aitest-parent\x00"
 // lossy shell rendering. It is kept beside the estimator so launch faces share one
 // signature implementation. The peak history stores it for weeks, hence the
 // redaction (AIRA-418); two commands that differ only in a redacted value share
-// one history.
+// one history (SignatureHidesAValue).
 func ResourceSignature(_, _, argv []string) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", errors.New("empty argv")

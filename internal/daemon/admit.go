@@ -351,8 +351,18 @@ type admitWaiter struct {
 	// enqueue literal and never written again. A re-established lease (ARDR, whose
 	// record carries no signature) gets false; it is granted and never re-queued,
 	// so no lane decision ever reads it there.
-	laneKind  bool
+	laneKind bool
+	// viaLane: the small-job lane granted this waiter. Read by the recorder only
+	// (AIRA-442).
+	viaLane   bool
 	fastClass admitFastClass
+	// AIRA-438. shortMeasured is set once at enqueue: the command line's own run
+	// history says it is short (measuredShort). cpuOverbooked is set by the lane pass just
+	// before the grant and never cleared: this lease's cpu is not charged to the
+	// CPU slot ceiling. It is not in the re-declare frame, so a lease that survives
+	// a daemon restart comes back as an ordinary one.
+	shortMeasured bool
+	cpuOverbooked bool
 
 	// AIRA-350. DIAGNOSIS ONLY, on the AIRA-149 terms above: no admission or grant
 	// decision reads either, both are written only by an evaluator pass under
@@ -372,6 +382,11 @@ type admitWaiter struct {
 	// the job's peak history up by, nil when nothing is recorded. No admission
 	// decision reads it.
 	historyKey *admitHistoryKey
+	// AIRA-434. run is the job's run-time estimate, taken once at enqueue from the
+	// history admission had already read. Published by the listing only.
+	run runner.ConfineRunInfo
+	// repo is the launcher's repository identity, for the queued-by-session count.
+	repo string
 
 	// S8 (restart/anchor state — design §3 compare-and-release, §4 restart).
 	//
@@ -473,12 +488,16 @@ func (w *admitWaiter) discounted() bool {
 // queue.mu must be held.
 func rederiveLedgerLocked(queue *sliceQueue) (outstanding int64, cpu int64, vram int64, jobs int) {
 	supervisorJobs := 0
+	overbooked := int64(0)
 	for _, waiter := range queue.waiters {
 		if waiter == nil || waiter.state != admitGranted || !waiter.accounted {
 			continue
 		}
 		outstanding += waiter.ledgerCharge()
 		cpu = addClamp(cpu, waiter.cpu)
+		if waiter.cpuOverbooked {
+			overbooked = addClamp(overbooked, waiter.cpu)
+		}
 		vram = addClamp(vram, waiter.vram)
 		jobs++
 		if !waiter.isSubReservation() {
@@ -486,6 +505,7 @@ func rederiveLedgerLocked(queue *sliceQueue) (outstanding int64, cpu int64, vram
 		}
 	}
 	queue.supervisorJobs = supervisorJobs
+	queue.cpuOverbooked = overbooked
 	return outstanding, cpu, vram, jobs
 }
 
@@ -548,14 +568,14 @@ func waiterAgedPast(waiter *admitWaiter, now time.Time, threshold time.Duration)
 
 // admitOrderLocked computes the admission evaluation order:
 //  1. pushed waiters (`--front`), latest push first;
-//  2. session tier (HIGH > MEDIUM > LOW) x job priority (`--priority high` > normal),
+//  2. session tier (runner.SessionTiers, best first) x job priority (`--priority high` > normal),
 //     with monotonic anti-starvation aging (1 tier promotion per 2*admitAgeStep,
 //     never above pushed jobs) and fair-share ordering by active owner weight
 //     decayed by ageSteps so older waiters cannot oscillate backwards behind
 //     newer arrivals.
-func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.Time) []*admitWaiter {
+func admitOrderLocked(queue *sliceQueue, tiers map[string]runner.SessionTier, now time.Time) []*admitWaiter {
 	var pushed []*admitWaiter
-	var buckets [6][]*admitWaiter
+	buckets := make([][]*admitWaiter, 2*len(runner.SessionTiers()))
 	activeWeight := map[string]int{}
 	for _, waiter := range queue.waiters {
 		if waiter == nil {
@@ -578,7 +598,7 @@ func admitOrderLocked(queue *sliceQueue, tiers map[string]sessionTier, now time.
 			pushed = append(pushed, waiter)
 			continue
 		}
-		bucket := 2 * waiterTier(waiter, tiers).rank()
+		bucket := 2 * waiterTier(waiter, tiers).Rank()
 		if !waiter.high {
 			bucket++
 		}
@@ -973,10 +993,14 @@ type sliceQueue struct {
 	vramOutstanding int64
 	outstandingJobs int
 	supervisorJobs  int
-	seq             int64
-	kick            chan struct{}
-	stop            chan struct{}
-	stopOnce        sync.Once
+	// AIRA-438. cpuOverbooked is the part of cpuOutstanding held by leases the
+	// small-job lane granted beyond the CPU slot ceiling. Same single writer. Every
+	// ordinary CPU decision reads cpuOrdinary(), never cpuOutstanding.
+	cpuOverbooked int64
+	seq           int64
+	kick          chan struct{}
+	stop          chan struct{}
+	stopOnce      sync.Once
 	// stopped is closed by runEvaluator as it exits, so a caller can establish
 	// that the goroutine is GONE rather than merely asked to stop.
 	//
@@ -1113,6 +1137,9 @@ type AdmitResponse struct {
 	// ExclusiveExcludedServices records how many active --service scopes were
 	// running on the slice when an --exclusive --allow-services drain was granted.
 	ExclusiveExcludedServices int `json:"exclusive_excluded_services,omitempty"`
+	// AIRA-438. CPUOverbooked is true for a job the small-job lane started beyond
+	// the CPU slot ceiling; the client prints it in the trailer (`slot=overbooked`).
+	CPUOverbooked bool `json:"cpu_overbooked,omitempty"`
 }
 
 type admitRequest struct {
@@ -1346,6 +1373,8 @@ type admitSnapshot struct {
 	// decode a name and supervisor from, so they are counted in `queued` and
 	// listed nowhere: len(queuedEntries) < queued is how a renderer sees that.
 	queuedEntries []runner.ConfineQueuedEntry
+	// queuedByOwner counts the whole queue, in evaluation order of first sight.
+	queuedByOwner []runner.ConfineOwnerQueue
 	// AIRA-186. That same waiter's OWN resolved reserve — `waiter.reserve`, the
 	// figure its admission is gated on (AIRA-324: the PIN, which head feasibility
 	// and the physical-fit rule test, even where its booking is discounted). Taken
@@ -1385,6 +1414,7 @@ type admitSnapshot struct {
 	// Σ(scope-less vram) == vramOutstanding, under the same admitGranted && accounted guard.
 	vramOutstanding int64
 	scopeVRAM       map[string]int64
+	scopeCPU        map[string]int64
 
 	// AIRA-101. The slice's exclusive state, derived in the SAME locked walk as
 	// everything above so `confine --list` and a blocked launcher's progress line
@@ -1466,6 +1496,7 @@ type admitSnapshot struct {
 	scopeSmall            map[string]bool
 	scopeService          map[string]bool
 	scopeAutoResized      map[string]bool
+	scopeRuns             map[string]runner.ConfineRunInfo
 	queuedLaneWait        string
 	queuedHeldByHead      bool
 	// AIRA-370. The matched queued waiter's last-pass wait diagnosis (lane on or
@@ -1473,6 +1504,9 @@ type admitSnapshot struct {
 	// (queue.cpuOutstanding) from the same locked walk as outstanding.
 	queuedBlockedBy []string
 	cpuOutstanding  int64
+	// AIRA-438. The overbooked part of cpuOutstanding, and the scopes that hold it.
+	cpuOverbooked      int64
+	scopeCPUOverbooked map[string]bool
 }
 
 // boundedAdmitSignature bounds the DIAGNOSTIC copy of a client-supplied
@@ -1576,7 +1610,7 @@ func (s *Server) admitSliceSnapshot(path string) admitSnapshot {
 // malformed value simply matches nothing and leaves the position unestablished.
 // tiers is the session table the caller loaded (AIRA-381), so the rows,
 // position and queued-ahead total follow the order the evaluator runs.
-func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]sessionTier) admitSnapshot {
+func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[string]runner.SessionTier) admitSnapshot {
 	phase := admitFreezeIdle.String()
 	if s.admitFreezeMaxHold <= 0 {
 		phase = "disabled"
@@ -1603,15 +1637,19 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 	}
 	snapshot := admitSnapshot{
 		outstanding: queue.outstanding, outstandingJobs: queue.outstandingJobs,
-		cpuOutstanding: queue.cpuOutstanding,
-		phase:          phase, present: true,
+		cpuOutstanding: queue.cpuOutstanding, cpuOverbooked: queue.cpuOverbooked,
+		phase: phase, present: true,
 		scopeReserves:    make(map[string]int64, len(queue.waiters)),
 		scopePins:        map[string]int64{},
 		vramOutstanding:  queue.vramOutstanding,
 		scopeVRAM:        make(map[string]int64, len(queue.waiters)),
+		scopeCPU:         make(map[string]int64, len(queue.waiters)),
 		scopeSmall:       map[string]bool{},
 		scopeService:     map[string]bool{},
 		scopeAutoResized: map[string]bool{},
+		scopeRuns:        make(map[string]runner.ConfineRunInfo, len(queue.waiters)),
+
+		scopeCPUOverbooked: map[string]bool{},
 	}
 	now := s.admitNowTime()
 	snapshot.restartFrozen = s.restartFrozenAt(now)
@@ -1621,6 +1659,7 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		snapshot.laneUsed, snapshot.laneJobs = occ.booked, occ.jobs
 	}
 	queuedBytes := int64(0)
+	queuedByOwner := map[runner.ConfineOwnerQueue]int{}
 	// AIRA-309. The QUEUED half is walked in EVALUATION order (admitOrderLocked),
 	// so the position, the queued-ahead total and the AIRA-308 rows describe the
 	// queue the evaluator actually runs — a pushed job is position 1.
@@ -1653,11 +1692,21 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// AIRA-324: what is AHEAD is counted in booking bytes, the quantity that
 		// will occupy the ledger when those waiters are granted.
 		queuedBytes = addClamp(queuedBytes, waiter.ledgerCharge())
+		if _, _, owner, ok := waiter.scopeMeta(); ok && !waiter.isSubReservation() {
+			key := runner.ConfineOwnerQueue{Owner: owner, Repo: waiter.repo}
+			index, seen := queuedByOwner[key]
+			if !seen {
+				index = len(snapshot.queuedByOwner)
+				queuedByOwner[key] = index
+				snapshot.queuedByOwner = append(snapshot.queuedByOwner, key)
+			}
+			snapshot.queuedByOwner[index].Queued++
+		}
 		if waiter.scopeID != "" && len(snapshot.queuedEntries) < runner.ConfineQueuedRowLimit {
 			// Values, never the waiter: the entry outlives queue.mu.
 			entry := runner.ConfineQueuedEntry{
 				ScopeID: waiter.scopeID, ReserveBytes: waiter.reserve, VRAMBytes: waiter.vram,
-				Pushed: waiter.pushSeq > 0, High: waiter.high,
+				Pushed: waiter.pushSeq > 0, High: waiter.high, Run: waiter.run,
 			}
 			if snapshot.laneOn {
 				entry.LaneWait, entry.HeldByHead = waiter.laneWait, waiter.heldByHead
@@ -1728,12 +1777,21 @@ func (s *Server) admitSliceSnapshotFor(path, queuedScopeID string, tiers map[str
 		// not a GPU job"), so every scope row gets an established VRAMBytes rather
 		// than an unevaluated one. Same match, same guard as scopeReserves.
 		snapshot.scopeVRAM[waiter.scopeID] = waiter.vram
+		snapshot.scopeCPU[waiter.scopeID] = waiter.cpu
 		if snapshot.laneOn && smallLease(waiter, s.smallLaneJobMax, now) {
 			snapshot.scopeSmall[waiter.scopeID] = true
+		}
+		if waiter.cpuOverbooked {
+			snapshot.scopeCPUOverbooked[waiter.scopeID] = true
 		}
 		if waiter.service {
 			snapshot.scopeService[waiter.scopeID] = true
 		}
+		run := waiter.run
+		if run.Unknown != runner.RunEstimateRedeclared {
+			run.Started = waiter.grantedAt
+		}
+		snapshot.scopeRuns[waiter.scopeID] = run
 		if waiter.autoResized {
 			snapshot.scopeAutoResized[waiter.scopeID] = true
 		}
@@ -1845,6 +1903,22 @@ func (s *Server) populateAdmitPeakStats(request *admitRequest) {
 		return
 	}
 	request.stats, request.familyStats, request.statsAttempted, request.statsErr = s.readAdmitPeakStats(*request)
+}
+
+// estimateRunFor is the run-time estimate from the statistics the request
+// already carries. It never reads history itself.
+func estimateRunFor(request admitRequest) (*runner.RunEstimate, string) {
+	switch {
+	case request.signature == "":
+		return nil, runner.RunEstimateNoKey
+	case request.repo == "" || request.repo == runner.RepoIdentityNone:
+		// Every directory outside a repository, and every one git did not answer
+		// for, shares this value: its history mixes unrelated projects.
+		return nil, runner.RunEstimateNoRepo
+	case !request.statsAttempted || request.statsErr != nil:
+		return nil, runner.RunEstimateNotRead
+	}
+	return runner.EstimateRun(request.stats, request.familyStats)
 }
 
 func (s *Server) resolveAdmitCPU(request admitRequest, stats runner.PeakRSSStats) int64 {
@@ -2413,6 +2487,7 @@ func (s *Server) admitConnection(conn net.Conn, args map[string]any) {
 		Cpu:                       waiter.cpu,
 		Basis:                     waiter.basis,
 		ExclusiveExcludedServices: waiter.exclusiveExcludedServices,
+		CPUOverbooked:             waiter.cpuOverbooked,
 	}
 	grant.Charge = admitGrantCharge(waiter)
 	queue.mu.Unlock()
@@ -2510,6 +2585,7 @@ func newEstablishedWaiter(seq, reserve, cpu int64, basis string, request admitRe
 		parentScopeID: request.parentScopeID,
 		service:       request.service,
 		fastClass:     fastNone,
+		run:           runner.ConfineRunInfo{Unknown: runner.RunEstimateRedeclared},
 	}
 }
 
@@ -2747,7 +2823,9 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 				// Preserve grant-time history-derived bookings across ARDR re-anchor to
 				// a live daemon; discountable operator pins re-derive via pinChargeFor.
 				existing.charge = s.reAnchorBooking(existing, reserve)
-				existing.cpu = request.cpu
+				if !existing.cpuOverbooked { // no gate checks this SET, and the pool is bounded (AIRA-438)
+					existing.cpu = request.cpu
+				}
 				existing.vram = request.vram // AIRA-268
 				anchorLeaseLocked(existing, request.conn, request.clientPID, request.processStartTick)
 				queue.outstanding, queue.cpuOutstanding, queue.vramOutstanding, queue.outstandingJobs = rederiveLedgerLocked(queue)
@@ -2833,12 +2911,16 @@ func (s *Server) enqueueAdmitInternal(path string, reserve int64, basis string, 
 	}
 	queue.seq++
 	charge := bookingField(s.admitBookingFor(request, reserve), reserve)
-	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), historyKey: s.admitHistoryKeyOf(request)}
+	waiter = &admitWaiter{seq: queue.seq, reserve: reserve, charge: charge, grantCharge: charge, discountable: request.discountable, cpu: request.cpu, vram: request.vram, basis: basis, state: admitQueued, grantedCh: make(chan struct{}), enqueued: s.admitNowTime(), scopeID: request.scopeID, name: request.name, owner: request.owner, signature: boundedAdmitSignature(request.signature), exclusive: request.exclusive, exclusiveReason: request.exclusiveReason, exclusiveHolder: request.exclusiveHolder, parentScopeID: request.parentScopeID, high: request.high, service: request.service, allowServices: request.allowServices, laneKind: laneKindOf(request.signature), repo: request.repo, historyKey: s.admitHistoryKeyOf(request)}
 	fastStats := request.stats
 	if fastStats.TotalCount == 0 && request.familyStats.TotalCount > 0 {
 		fastStats = request.familyStats
 	}
+	waiter.run.Estimate, waiter.run.Unknown = estimateRunFor(request)
 	waiter.fastClass = classifyFastWaiter(waiter, s.smallLaneJobMax, request.timeoutMS, fastStats)
+	// Its own runs only: never the family, which --label can choose, nor a history that
+	// other command lines share because a value in the signature is redacted.
+	waiter.shortMeasured = measuredShort(request.stats) && !runner.SignatureHidesAValue(request.signature)
 	anchorLeaseLocked(waiter, request.conn, request.clientPID, request.processStartTick)
 	queue.waiters = append(queue.waiters, waiter)
 	queue.signal()
@@ -2949,7 +3031,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	}
 	if !memOK {
 		if s.admitObserver != nil {
-			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), now)
+			s.observeAdmitPassLocked(queue, admitOrderLocked(queue, tiers, now), tiers, now)
 		}
 		return
 	}
@@ -3084,7 +3166,7 @@ func (s *Server) evaluateAdmitQueue(queue *sliceQueue) {
 	if head == nil {
 		queue.freezeHolderSeq = 0
 	}
-	s.observeAdmitPassLocked(queue, order, now)
+	s.observeAdmitPassLocked(queue, order, tiers, now)
 }
 
 // admitFreezePhasePushed is the reported phase while a PUSHED head (AIRA-309) is
@@ -3287,7 +3369,8 @@ func (s *Server) admitFitWithRampLocked(queue *sliceQueue, waiter *admitWaiter, 
 		available = twoHorizonFitAvailable(current, effectiveMaximum, reclaimable, priorBookings, queue.outstanding, addClamp(unallocatedRAM, inPassRAM), uncertainRAM, fixtureRAM, headroom)
 	}
 	ramFits := waiter.ledgerCharge() <= available
-	cpuFits := waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOutstanding)
+	// A job that needs no slot fits whatever the CPU ledger says (AIRA-438).
+	cpuFits := waiter.cpu == 0 || waiter.cpu <= cpuAvailable(cpuCeiling, queue.cpuOrdinary())
 	vramFits := waiter.vram == 0 || s.vramWaiterFitsLocked(waiter.vram, queue.vramOutstanding, addClamp(vramRamp, inPassVRAM))
 	return admitFit{available: available, ramFits: ramFits, cpuFits: cpuFits, vramFits: vramFits}
 }

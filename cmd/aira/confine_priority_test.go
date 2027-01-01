@@ -169,7 +169,7 @@ func TestTopQueuedRowMarksAHighPriorityJob(t *testing.T) {
 	} {
 		record := topQueuedTestRecord("CONFINE-zulu-201-cc@session-q", "zulu", 4*gib)
 		record.Priority, record.Pushed = test.priority, test.pushed
-		if cell := topQueuedRow(record, false, 1, nil).Cells[3]; cell != test.want {
+		if cell := topRow(topJob{record: record, position: 1}, topLook{}).Cells[3]; cell != test.want {
 			t.Fatalf("priority=%s pushed=%v LIVE cell=%q, want %q", test.priority, test.pushed, cell, test.want)
 		}
 	}
@@ -281,7 +281,7 @@ func TestConfinePrioritySourceDecidesTheDisplayedPriority(t *testing.T) {
 				if test.want == runner.ConfinePriorityHigh {
 					wantCell = "high"
 				}
-				if cell := topQueuedRow(rows[0], false, 1, nil).Cells[3]; cell != wantCell {
+				if cell := topRow(topJob{record: rows[0], position: 1}, topLook{}).Cells[3]; cell != wantCell {
 					t.Fatalf("aira top LIVE cell=%q, want %q", cell, wantCell)
 				}
 			})
@@ -395,7 +395,7 @@ func TestConfinePriorityEnvironmentIsDocumented(t *testing.T) {
 		// AIRA-387: the MCP face keeps only the shell-only launch statement; the
 		// environment-variable phrases were deleted from it by owner decision
 		// (2026-12-12) and stay pinned on the help and skill faces.
-		{"mcp initialize", mcpWireInstructions(t), []string{"no tool that launches a confined job"}},
+		{"mcp initialize", mcpWireInstructions(t), []string{"no tool that confines your command"}},
 		{"skill", string(artifacts.SkillMD), []string{
 			"`" + runner.ConfinePriorityEnv + "` environment variable",
 			"the flag wins",

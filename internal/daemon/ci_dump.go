@@ -194,7 +194,7 @@ func (s *Server) buildConfineDumpQueuesAndWaiters() ([]runner.ConfineDumpQueueRo
 
 	queue.mu.Lock()
 	row.RAMOutstandingBytes = queue.outstanding
-	row.CPUOutstandingCores = queue.cpuOutstanding
+	row.CPUOutstandingCores, row.CPUOverbookedCores = queue.cpuOutstanding, queue.cpuOverbooked
 	// Captured under the lock, used for the headroom computation OUTSIDE
 	// it: this is the queue's OWN CURRENT job count, matching what the
 	// evaluator's fit-check charges for capacity already held (NOT
@@ -219,7 +219,8 @@ func (s *Server) buildConfineDumpQueuesAndWaiters() ([]runner.ConfineDumpQueueRo
 			Name:    waiter.name, // AIRA-267: per-task name for CI attribution
 			ScopeID: waiter.scopeID, Signature: waiter.signature,
 			ReserveBytes: waiter.ledgerCharge(), CPUCores: waiter.cpu, // AIRA-324: the booking
-			State: waiterStateName(waiter), Outcome: waiterOutcomeName(waiter),
+			CPUOverbooked: waiter.cpuOverbooked,
+			State:         waiterStateName(waiter), Outcome: waiterOutcomeName(waiter),
 		}
 		if waiter.discounted() {
 			// AIRA-324: the pin (the scope cap and the physical-fit subject)

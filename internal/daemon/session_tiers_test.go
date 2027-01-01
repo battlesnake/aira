@@ -26,8 +26,8 @@ func tierJob(seq int64, name, owner string, reserve int64, high bool) *admitWait
 }
 
 // publishTiers installs a session table on the server, as a load or a set does.
-func publishTiers(server *Server, marks map[string]sessionTier) {
-	table := make(map[string]sessionTier, len(marks))
+func publishTiers(server *Server, marks map[string]runner.SessionTier) {
+	table := make(map[string]runner.SessionTier, len(marks))
 	for owner, tier := range marks {
 		table[owner] = tier
 	}
@@ -132,7 +132,7 @@ func TestSessionTiersT1EmptyTableIsTodaysOrder(t *testing.T) {
 	for trial := 0; trial < 400; trial++ {
 		queue := randomTierQueue(server, rng, owners, 1+rng.Intn(14))
 		want := namesOf(preTierOrder(queue))
-		for _, tiers := range []map[string]sessionTier{nil, {}, {"absent-a": tierHigh, "absent-b": tierLow}} {
+		for _, tiers := range []map[string]runner.SessionTier{nil, {}, {"absent-a": runner.SessionTierHigh, "absent-b": runner.SessionTierLow}} {
 			if got := namesOf(admitOrderLocked(queue, tiers, now)); got != want {
 				t.Fatalf("trial %d tiers %v: order %s, want today's %s", trial, tiers, got, want)
 			}
@@ -161,13 +161,13 @@ func TestSessionTiersT2UntieredWaitersAreMedium(t *testing.T) {
 		tierJob(5, "bh", "b", qGiB, true), tierJob(6, "pushed", "b", qGiB, false), tierJob(7, "bn", "b", qGiB, false))
 	mustPush(t, queue, queue.waiters[5].scopeID)
 	for _, test := range []struct {
-		tier sessionTier
+		tier runner.SessionTier
 		want string
 	}{
-		{tierHigh, "pushed,bh,an,bn,scopeless,sub,ownerless"},
-		{tierLow, "pushed,scopeless,sub,ownerless,bh,an,bn"},
+		{runner.SessionTierHigh, "pushed,bh,an,bn,scopeless,sub,ownerless"},
+		{runner.SessionTierLow, "pushed,scopeless,sub,ownerless,bh,an,bn"},
 	} {
-		if got := namesOf(admitOrderLocked(queue, map[string]sessionTier{"a": test.tier, "b": test.tier}, now)); got != test.want {
+		if got := namesOf(admitOrderLocked(queue, map[string]runner.SessionTier{"a": test.tier, "b": test.tier}, now)); got != test.want {
 			t.Fatalf("every owner %s: order %s, want %s", test.tier, got, test.want)
 		}
 	}
@@ -197,7 +197,7 @@ func TestSessionTiersT3TierIsPrimaryJobPriorityTheSubLevel(t *testing.T) {
 	mustPush(t, queue, waiters[0].scopeID) // lon1
 	mustPush(t, queue, waiters[5].scopeID) // hiH1
 	mustPush(t, queue, waiters[8].scopeID) // men2
-	tiers := map[string]sessionTier{"hi": tierHigh, "lo": tierLow}
+	tiers := map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow}
 	want := "men2,hiH1,lon1," + "hiH2," + "hin1,hin2," + "meH1,meH2," + "men1," + "loH1,loH2," + "lon2"
 	if got := namesOf(admitOrderLocked(queue, tiers, now)); got != want {
 		t.Fatalf("order %s\nwant  %s", got, want)
@@ -227,7 +227,7 @@ func TestSessionTiersT4ListingFollowsTheEvaluator(t *testing.T) {
 	queue := admitQueueAtLocked(server, path)
 	queue.kick = make(chan struct{}, 1)
 	queue.outstanding, queue.cpuOutstanding, queue.vramOutstanding, queue.outstandingJobs = rederiveLedgerLocked(queue)
-	publishTiers(server, map[string]sessionTier{"hi": tierHigh, "lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow})
 	var granted []string
 	for pass := 0; pass < len(waiters); pass++ {
 		listing := reserveListing(t, server)
@@ -266,7 +266,7 @@ func TestSessionTiersT5PushBeatsTier(t *testing.T) {
 	queue := queueOf(server, held, h1, h2, a, b)
 	mustPush(t, queue, a.scopeID)
 	mustPush(t, queue, b.scopeID)
-	publishTiers(server, map[string]sessionTier{"hi": tierHigh, "lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow})
 	var order []string
 	for pass := 0; pass < 4; pass++ {
 		server.evaluateAdmitQueue(queue)
@@ -331,7 +331,7 @@ func TestSessionTiersT9SubReservationIsUntiered(t *testing.T) {
 	sub.parentScopeID = "CONFINE-parent-1-a@lo"
 	medium := tierJob(3, "medium", "me", 4*qGiB, false)
 	queue := queueOf(server, heldLease(1, 60*qGiB), sub, medium)
-	publishTiers(server, map[string]sessionTier{"lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"lo": runner.SessionTierLow})
 	server.evaluateAdmitQueue(queue)
 	waitAdmitGrant(t, sub)
 	requireAdmitQueued(t, medium)
@@ -348,7 +348,7 @@ func TestSessionTiersT24KeyIsTheScopeIDOwner(t *testing.T) {
 	claimed := tierJob(3, "claimed", "", 4*qGiB, false)
 	claimed.owner = "field"
 	queue := queueOf(server, heldLease(1, 60*qGiB), older, claimed)
-	publishTiers(server, map[string]sessionTier{"field": tierHigh})
+	publishTiers(server, map[string]runner.SessionTier{"field": runner.SessionTierHigh})
 	if got := namesOf(admitOrderLocked(queue, tierTable(server.tiers.Load()), now)); got != "older,claimed" {
 		t.Fatalf("order %s, want older,claimed (the claim is not the key)", got)
 	}
@@ -373,7 +373,7 @@ func TestSessionTiersT10OrderOnlyUnderTheBudget(t *testing.T) {
 	m := tierJob(5, "M", "me", 4*qGiB, false)
 	queue := queueOf(server, heldLease(1, 14*qGiB), head, l1, l2, m)
 	registerAdmitQueue(server, queue)
-	publishTiers(server, map[string]sessionTier{"hi": tierHigh, "lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow})
 
 	server.evaluateAdmitQueue(queue)
 
@@ -419,9 +419,9 @@ func TestSessionTiersT29OrderOnlyAgainstProduction(t *testing.T) {
 		now := time.Unix(384000+int64(trial)*1000, 0)
 		serverA := queueOrderServer(t, 32*qGiB, &now)
 		serverB := queueOrderServer(t, 32*qGiB, &now)
-		marks := map[string]sessionTier{}
+		marks := map[string]runner.SessionTier{}
 		for _, owner := range owners {
-			if tier := sessionTier(rng.Intn(3)); tier != tierMedium {
+			if tier := runner.SessionTiers()[rng.Intn(len(runner.SessionTiers()))]; tier != runner.SessionTierMedium {
 				marks[owner] = tier
 			}
 		}
@@ -533,7 +533,7 @@ func TestSessionTiersT13LowAloneIsGranted(t *testing.T) {
 	server := queueOrderServer(t, 32*qGiB, &now)
 	low := tierJob(1, "low", "lo", 4*qGiB, false)
 	queue := queueOf(server, low)
-	publishTiers(server, map[string]sessionTier{"lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"lo": runner.SessionTierLow})
 	server.evaluateAdmitQueue(queue)
 	waitAdmitGrant(t, low)
 }
@@ -550,7 +550,7 @@ func TestSessionTiersT30NestedChildBehindAHighHead(t *testing.T) {
 	head := tierJob(2, "H", "hi", 20*qGiB, false)
 	child := tierJob(3, "C", "me", 2*qGiB, false)
 	queue := queueOf(server, running, head, child)
-	publishTiers(server, map[string]sessionTier{"hi": tierHigh})
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh})
 	server.evaluateAdmitQueue(queue)
 	waitAdmitGrant(t, child)
 	requireAdmitQueued(t, head)
@@ -592,7 +592,7 @@ func TestSessionTiersT6LaneFollowsTier(t *testing.T) {
 	server, observed := tierLaneServer(t, halfGiB, &now)
 	low, high := tierLaneJob(1, "low", "lo", halfGiB, false), tierLaneJob(2, "high", "hi", halfGiB, false)
 	queue := queueOf(server, low, high)
-	publishTiers(server, map[string]sessionTier{"hi": tierHigh, "lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow})
 	server.evaluateAdmitQueue(queue)
 	if got := strings.Join(*observed, ","); got != "high" {
 		t.Fatalf("lane grants %q, want high", got)
@@ -605,7 +605,7 @@ func TestSessionTiersT6LaneFollowsTier(t *testing.T) {
 // in this order, M 31.5 (owner me, not lane-sized), L 0.5 (owner lo), H 0.5
 // (owner hi, `--priority high` when jobHigh). The reviewer's probe, verbatim
 // in shape: on master the unmarked form grants H in the lane and M in the walk.
-func laneSqueezeQueue(t *testing.T, jobHigh bool, marks map[string]sessionTier) (queue *sliceQueue, l, m, h *admitWaiter, observed *[]string) {
+func laneSqueezeQueue(t *testing.T, jobHigh bool, marks map[string]runner.SessionTier) (queue *sliceQueue, l, m, h *admitWaiter, observed *[]string) {
 	t.Helper()
 	now := time.Unix(387600, 0)
 	server, observed := tierLaneServer(t, 2*qGiB, &now)
@@ -641,7 +641,7 @@ func TestSessionTiersLaneNoMarksIsTodays(t *testing.T) {
 // reference; L kept (31.5 + 1 > 32); M granted by the walk. Mutation: lane
 // candidates in arrival order (L and H lane-granted, M refused).
 func TestSessionTiersT7bLaneLeavesRoomForTheTierOrder(t *testing.T) {
-	_, l, m, _, observed := laneSqueezeQueue(t, false, map[string]sessionTier{"hi": tierHigh, "lo": tierLow})
+	_, l, m, _, observed := laneSqueezeQueue(t, false, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow})
 	if got := strings.Join(*observed, ","); got != "H" {
 		t.Fatalf("lane grants %q, want H", got)
 	}
@@ -662,7 +662,7 @@ func TestSessionTiersT7LaneReferenceInEvaluationOrder(t *testing.T) {
 	h := tierLaneJob(3, "H", "hi", 31*qGiB+halfGiB, false)
 	s := tierLaneJob(4, "S", "lo", qGiB, false)
 	queue := queueOf(server, heldLease(1, 26*qGiB), m, h, s)
-	publishTiers(server, map[string]sessionTier{"hi": tierHigh, "lo": tierLow})
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "lo": runner.SessionTierLow})
 	server.evaluateAdmitQueue(queue)
 	if len(*observed) != 0 {
 		t.Fatalf("lane grants %v, want none", *observed)
@@ -715,9 +715,9 @@ func TestSessionTiersT18SetterRefusesBadValues(t *testing.T) {
 // applied to a re-set or a removal.
 func TestSessionTiersT20Cap(t *testing.T) {
 	server := NewServer(Paths{})
-	marks := map[string]sessionTier{}
+	marks := map[string]runner.SessionTier{}
 	for i := 0; i < runner.ConfineSessionTierCap; i++ {
-		marks[fmt.Sprintf("s%02d", i)] = tierLow
+		marks[fmt.Sprintf("s%02d", i)] = runner.SessionTierLow
 	}
 	publishTiers(server, marks)
 	writes := 0
@@ -730,7 +730,7 @@ func TestSessionTiersT20Cap(t *testing.T) {
 		t.Fatalf("a refused set changed something: writes %d, %d marks", writes, len(*server.tiers.Load()))
 	}
 	setTier(t, server, "s00", "high")
-	if (*server.tiers.Load())["s00"] != tierHigh {
+	if (*server.tiers.Load())["s00"] != runner.SessionTierHigh {
 		t.Fatal("re-set at the cap did not apply")
 	}
 	setTier(t, server, "s01", "medium")
@@ -774,4 +774,228 @@ func withOwner(args map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
+}
+
+// everyTierJob is one fresh waiter per (tier, job priority), in arrival order
+// worst first so nothing but the order function can put them right, with the
+// tier table that marks their owners.
+func everyTierJob(enqueued time.Time) ([]*admitWaiter, map[string]runner.SessionTier) {
+	marks := map[string]runner.SessionTier{}
+	var waiters []*admitWaiter
+	tiers := runner.SessionTiers()
+	for i := len(tiers) - 1; i >= 0; i-- {
+		owner := "s-" + tiers[i].String()
+		if tiers[i] != runner.SessionTierMedium {
+			marks[owner] = tiers[i]
+		}
+		for _, high := range []bool{false, true} {
+			waiter := tierJob(int64(len(waiters)+1), tiers[i].String()+map[bool]string{true: "_high", false: "_normal"}[high], owner, qGiB, high)
+			waiter.enqueued = enqueued
+			waiters = append(waiters, waiter)
+		}
+	}
+	return waiters, marks
+}
+
+// verifies: AIRA-434 — every pair of (tier, job priority) among fresh waiters,
+// in both arrival orders, at every site that reads the order: the order
+// function, the listing's snapshot and the evaluator's grant. The tier decides
+// first and `--priority high` only inside a tier. Mutations: the bucket count
+// left at six (index panic); two names swapped in the list; tier and priority
+// swapped in the bucket.
+func TestSessionTiersEveryPairAtEverySite(t *testing.T) {
+	now := time.Unix(434000, 0)
+	place := func(waiter *admitWaiter, marks map[string]runner.SessionTier) int {
+		rank := 2 * waiterTier(waiter, marks).Rank()
+		if !waiter.high {
+			rank++
+		}
+		return rank
+	}
+	all, marks := everyTierJob(now)
+	if len(all) != 10 {
+		t.Fatalf("%d kinds of waiter, want 10", len(all))
+	}
+	// The expected places come from the names, not from the ranks under test.
+	want := "highest_high,highest_normal,high_high,high_normal,medium_high,medium_normal,low_high,low_normal,lowest_high,lowest_normal"
+	server := queueOrderServer(t, 64*qGiB, &now)
+	if got := namesOf(admitOrderLocked(queueOf(server, all...), marks, now)); got != want {
+		t.Fatalf("order %s\nwant  %s", got, want)
+	}
+	position := map[string]int{}
+	for i, name := range strings.Split(want, ",") {
+		position[name] = i
+	}
+	for _, a := range all {
+		for _, b := range all {
+			if a == b {
+				continue
+			}
+			t.Run(a.name+" then "+b.name, func(t *testing.T) {
+				server := queueOrderServer(t, 64*qGiB, &now)
+				first, second := cloneTierWaiter(a), cloneTierWaiter(b)
+				first.seq, second.seq = 2, 3
+				for _, waiter := range []*admitWaiter{first, second} {
+					waiter.reserve = 4 * qGiB
+				}
+				queue := queueOf(server, heldLease(1, 60*qGiB), first, second)
+				registerAdmitQueue(server, queue)
+				publishTiers(server, marks)
+				winner, loser := first, second
+				if position[b.name] < position[a.name] {
+					winner, loser = second, first
+				}
+				if place(winner, marks) >= place(loser, marks) {
+					t.Fatalf("test premise: %s does not outrank %s", winner.name, loser.name)
+				}
+				if got := namesOf(admitOrderLocked(queue, marks, now)); got != winner.name+","+loser.name {
+					t.Fatalf("order %s, want %s first", got, winner.name)
+				}
+				snapshot := server.admitSliceSnapshotFor("/slice", winner.scopeID, marks)
+				if len(snapshot.queuedEntries) != 2 || snapshot.queuedEntries[0].ScopeID != winner.scopeID || snapshot.queuePosition != 1 {
+					t.Fatalf("listing %+v position %d, want %s first", snapshot.queuedEntries, snapshot.queuePosition, winner.name)
+				}
+				server.evaluateAdmitQueue(queue)
+				waitAdmitGrant(t, winner)
+				requireAdmitQueued(t, loser)
+			})
+		}
+	}
+}
+
+// verifies: AIRA-434 — the small lane walks the same ten places: with lane room
+// for one, the small job of the better place takes it whichever arrived first.
+// Mutation: lane candidates ordered by anything but the evaluation order.
+func TestSessionTiersEveryTierInTheLane(t *testing.T) {
+	now := time.Unix(434100, 0)
+	tiers := runner.SessionTiers()
+	for i, better := range tiers {
+		for _, worse := range tiers[i+1:] {
+			server, observed := tierLaneServer(t, halfGiB, &now)
+			low := tierLaneJob(1, "worse", "sw", halfGiB, false)
+			high := tierLaneJob(2, "better", "sb", halfGiB, false)
+			publishTiers(server, map[string]runner.SessionTier{"sw": worse, "sb": better})
+			server.evaluateAdmitQueue(queueOf(server, low, high))
+			if got := strings.Join(*observed, ","); got != "better" {
+				t.Fatalf("%s against %s: lane granted %q", better, worse, got)
+			}
+		}
+	}
+}
+
+// verifies: AIRA-434 — the head is the first of the evaluation order in every
+// tier: a HIGHEST session's large job that does not fit is the reference the
+// budget protects, although a HIGH one arrived first. Mutation: a head picked by
+// a second idea of the order.
+func TestSessionTiersHighestLargeJobIsTheHead(t *testing.T) {
+	now := time.Unix(434200, 0)
+	server := queueOrderServer(t, 32*qGiB, &now)
+	older := tierJob(2, "older", "hi", 20*qGiB, true)
+	top := tierJob(3, "top", "vip", 22*qGiB, false)
+	filler := tierJob(4, "filler", "me", 4*qGiB, false)
+	queue := queueOf(server, heldLease(1, 14*qGiB), older, top, filler)
+	publishTiers(server, map[string]runner.SessionTier{"hi": runner.SessionTierHigh, "vip": runner.SessionTierHighest})
+	server.evaluateAdmitQueue(queue)
+	requireAdmitQueued(t, top)
+	waitAdmitGrant(t, filler)
+	if top.bypassed != 4*qGiB || older.bypassed != 0 {
+		t.Fatalf("bypassed top=%d older=%d GiB, want 4 charged to the highest-tier head only", top.bypassed/qGiB, older.bypassed/qGiB)
+	}
+}
+
+// levelAfter is how long the worse waiter has to have waited before it is no
+// longer behind the better one, in whole minutes up to limit (-1 when never).
+// The worse one arrived first, so level means the earlier sequence wins.
+func levelAfter(t *testing.T, server *Server, worse, better func(waited time.Duration) *admitWaiter, marks map[string]runner.SessionTier, now time.Time, limit int) int {
+	t.Helper()
+	for minute := 0; minute <= limit; minute++ {
+		waited := time.Duration(minute) * time.Minute
+		order := admitOrderLocked(queueOf(server, worse(waited), better(waited)), marks, now)
+		if order[0].name == "worse" {
+			return minute
+		}
+	}
+	return -1
+}
+
+// verifies: AIRA-434 — section 4.3's first table, to the minute: how long a
+// normal-priority job of each tier waits before it is level with FRESH work of
+// a better tier, and that a waiter of the lowest tier reaches the top bucket at
+// 100 minutes. Mutations: another quantum; a floor other than bucket 0.
+func TestSessionTiersAgingAgainstFreshWork(t *testing.T) {
+	now := time.Unix(434300, 0)
+	server := queueOrderServer(t, 64*qGiB, &now)
+	for _, test := range []struct {
+		worse, better runner.SessionTier
+		minutes       int
+	}{
+		{runner.SessionTierMedium, runner.SessionTierHigh, 20}, {runner.SessionTierLow, runner.SessionTierHigh, 40}, {runner.SessionTierLowest, runner.SessionTierHigh, 60},
+		{runner.SessionTierHigh, runner.SessionTierHighest, 20}, {runner.SessionTierMedium, runner.SessionTierHighest, 40},
+		{runner.SessionTierLow, runner.SessionTierHighest, 60}, {runner.SessionTierLowest, runner.SessionTierHighest, 80},
+	} {
+		marks := map[string]runner.SessionTier{"sw": test.worse, "sb": test.better}
+		got := levelAfter(t, server,
+			func(waited time.Duration) *admitWaiter {
+				waiter := tierJob(1, "worse", "sw", qGiB, false)
+				waiter.enqueued = now.Add(-waited)
+				return waiter
+			},
+			func(time.Duration) *admitWaiter {
+				waiter := tierJob(2, "better", "sb", qGiB, false)
+				waiter.enqueued = now
+				return waiter
+			}, marks, now, 120)
+		if got != test.minutes {
+			t.Fatalf("%s level with fresh %s after %d min, want %d", test.worse, test.better, got, test.minutes)
+		}
+	}
+	// The top bucket: level with a fresh `--priority high` job of the highest tier.
+	got := levelAfter(t, server,
+		func(waited time.Duration) *admitWaiter {
+			waiter := tierJob(1, "worse", "sw", qGiB, false)
+			waiter.enqueued = now.Add(-waited)
+			return waiter
+		},
+		func(time.Duration) *admitWaiter {
+			waiter := tierJob(2, "better", "sb", qGiB, true)
+			waiter.enqueued = now
+			return waiter
+		}, map[string]runner.SessionTier{"sw": runner.SessionTierLowest, "sb": runner.SessionTierHighest}, now, 120)
+	if got != 100 {
+		t.Fatalf("a lowest-tier job reaches the top after %d min, want 100", got)
+	}
+}
+
+// verifies: AIRA-434 — section 4.3's second table, to the minute: two jobs that
+// have waited EQUALLY long keep their order until the worse one's climb ends at
+// the floor. Mutation: the floor at bucket 2 (level too early).
+func TestSessionTiersAgingWhenBothHaveWaited(t *testing.T) {
+	now := time.Unix(434400, 0)
+	server := queueOrderServer(t, 64*qGiB, &now)
+	for _, test := range []struct {
+		worse, better     runner.SessionTier
+		worseHi, betterHi bool
+		minutes           int
+	}{
+		{runner.SessionTierMedium, runner.SessionTierHigh, false, false, 60},
+		{runner.SessionTierLow, runner.SessionTierHigh, false, false, 80},
+		{runner.SessionTierLow, runner.SessionTierMedium, false, false, 80},
+		{runner.SessionTierHigh, runner.SessionTierHigh, false, true, 40},
+		{runner.SessionTierMedium, runner.SessionTierMedium, false, true, 60},
+		{runner.SessionTierHigh, runner.SessionTierHighest, false, false, 40},
+		{runner.SessionTierLowest, runner.SessionTierLow, false, false, 100},
+	} {
+		aged := func(seq int64, name, owner string, high bool) func(time.Duration) *admitWaiter {
+			return func(waited time.Duration) *admitWaiter {
+				waiter := tierJob(seq, name, owner, qGiB, high)
+				waiter.enqueued = now.Add(-waited)
+				return waiter
+			}
+		}
+		got := levelAfter(t, server, aged(1, "worse", "sw", test.worseHi), aged(2, "better", "sb", test.betterHi),
+			map[string]runner.SessionTier{"sw": test.worse, "sb": test.better}, now, 120)
+		if got != test.minutes {
+			t.Fatalf("%s (high=%v) level with an equally old %s (high=%v) after %d min, want %d", test.worse, test.worseHi, test.better, test.betterHi, got, test.minutes)
+		}
+	}
 }

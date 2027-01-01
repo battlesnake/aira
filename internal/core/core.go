@@ -1820,6 +1820,24 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			}
 			return result, nil
 		}},
+		// AIRA-434. Read by the Tiers screen of `aira top`; CLI too, no MCP tool.
+		"confine-sessions": {Name: "confine-sessions", Usage: "confine --sessions [--since D] [--owner ID] [--json]", Args: []ArgSpec{
+			stringSpec("since", false, false, "Sessions with a job that ended within this duration (default "+runner.DefaultConfineSessionsSince+"; e.g. 7d) or since an RFC3339 timestamp"),
+			stringSpec("owner", false, false, "Caller owner identity"),
+		}, Safety: SafetyRead, Example: []string{"--since", "7d"}, Run: func(_ context.Context, args *argAccessor) (any, error) {
+			_ = stringArg(args, "since")
+			_ = stringArg(args, "owner")
+			return nil, errors.New("E_CONFINE_UNAVAILABLE: confine-sessions requires the project-less daemon transport")
+		}},
+		// AIRA-442. Read by the Stats view of `aira top`; CLI too, no MCP tool.
+		"confine-trends": {Name: "confine-trends", Usage: "confine --trends [--since 1h|24h|7d] [--owner ID] [--json]", Args: []ArgSpec{
+			stringSpec("since", false, false, "The window: 1h, 24h (default) or 7d"),
+			stringSpec("owner", false, false, "Caller owner identity"),
+		}, Safety: SafetyRead, Example: []string{"--since", "1h"}, Run: func(_ context.Context, args *argAccessor) (any, error) {
+			_ = stringArg(args, "since")
+			_ = stringArg(args, "owner")
+			return nil, errors.New("E_CONFINE_UNAVAILABLE: confine-trends requires the project-less daemon transport")
+		}},
 		// AIRA (admission-counter rebuild) S18. A NEW verb, on the SAME
 		// project-less-history reasoning as confine-budget above: `aira confine
 		// --dump <file>` writes the daemon's admission/utilisation records as
@@ -1865,16 +1883,16 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			_ = stringArg(args, "owner")
 			return nil, errors.New("E_CONFINE_UNAVAILABLE: confine-front requires the project-less daemon transport")
 		}},
-		// AIRA-381. Set one session's admission order tier (high / medium / low),
+		// AIRA-381. Set one session's admission order tier (runner.SessionTiers),
 		// machine-wide, so no slice. CLI and `aira top` only: no MCPTool, and the
 		// name is in the CLI-only exclusion list below (the drain/install
 		// precedent), so it is in generated help and the agent guide but never a
 		// Skill action or MCP tool. The owner sets tiers; agents do not.
-		"confine-session-tier": {Name: "confine-session-tier", Usage: "confine-session-tier <session-owner> <high|medium|low> [--owner ID]", Args: []ArgSpec{
+		"confine-session-tier": {Name: "confine-session-tier", Usage: "confine-session-tier <session-owner> <" + strings.Join(runner.SessionTierNames(), "|") + "> [--owner ID]", Args: []ArgSpec{
 			stringSpec("session", true, true, "The session's full owner string, exactly as a job's scope id carries it (see `aira confine --list`): an AIRA_CONFINE_OWNER name, an agent session owner such as cc-<session id> or codex-<session id>, a worktree id or @cwd-<dir>"),
-			stringSpec("tier", true, true, "The session's tier: high or low; medium (the default) removes the mark", runner.ConfineSessionTierHigh, runner.ConfineSessionTierMedium, runner.ConfineSessionTierLow),
+			stringSpec("tier", true, true, "The session's tier, considered first to last: "+strings.Join(runner.SessionTierNames(), ", ")+"; "+runner.SessionTierMedium.String()+" (the default) removes the mark", runner.SessionTierNames()...),
 			stringSpec("owner", false, false, "Caller owner identity (the setter, for the audit line)"),
-		}, Safety: SafetyExecute, Example: []string{"field", "high"}, Run: func(_ context.Context, args *argAccessor) (any, error) {
+		}, Safety: SafetyExecute, Example: []string{"field", runner.SessionTierHigh.String()}, Run: func(_ context.Context, args *argAccessor) (any, error) {
 			_ = stringArg(args, "session")
 			_ = stringArg(args, "tier")
 			_ = stringArg(args, "owner")
@@ -1906,7 +1924,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 		// AIRA-62 and were simply never described.) Omitting a mode flag PRESERVES
 		// whatever the installed unit declares rather than resetting it, which is
 		// why each description says so.
-		"install": {Name: "install", Usage: "install [--memory-max SZ] [--memory-high SZ] [--ci[=shim|direct|auto]] [--watchdog MODE] [--watchdog-interval D] [--slice-ceiling MODE] [--pin-charge MODE] [--pin-charge-factor F] [--small-lane SIZE|off] [--small-lane-job-max SIZE] [--cpu-slots-per-core R] [--claude-usage-mod[=off]] [--board-hooks[=all|off|LIST]] [--register-project DIR] [--allow-overcommit] [--dry-run] [--status]", Args: []ArgSpec{
+		"install": {Name: "install", Usage: "install [--memory-max SZ] [--memory-high SZ] [--ci[=shim|direct|auto]] [--watchdog MODE] [--watchdog-interval D] [--slice-ceiling MODE] [--pin-charge MODE] [--pin-charge-factor F] [--small-lane SIZE|off] [--small-lane-job-max SIZE] [--cpu-slots-per-core R] [--claude-usage-mod[=off]] [--board-hooks[=all|off|LIST]] [--board-wake=on|off] [--register-project DIR] [--allow-overcommit] [--dry-run] [--status]", Args: []ArgSpec{
 			stringSpec("memory_max", false, false, "aira.slice MemoryMax (<N>G)"),
 			boolSpec("ci", false, false, "Dedicated CI worker: bare --ci sizes real-slice from MemAvailable; --ci=direct installs real-slice onto a pre-delegated cgroup v2 aira.slice without systemd; --ci=shim uses advisory ledger; --ci=auto probes systemd > direct cgroup v2 > ci-shim"),
 			stringSpec("memory_high", false, false, "aira.slice MemoryHigh (<N>G); omitted keeps the installed value, unless --memory-max or --ci sets a new maximum (then derived from it)"),
@@ -1920,6 +1938,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			stringSpec("cpu_slots_per_core", false, false, "CPU admission slots per core R, 1-64 (default 2): the daemon's CPU ceiling is R x NumCPU; omitted keeps the recorded value; refused with --stage=start and --status"),
 			boolSpec("claude_usage_mod", false, false, "Opt in: install the fixed aira-usage Claude Code mod into ~/.claude/skills/aira-usage/ (--claude-usage-mod=off removes only the files aira wrote). The mod reports each turn's token counters and the session id (never prompts or file contents) to `aira spend add`; omitted leaves an installed mod untouched; refused with --stage=start and --status"),
 			stringSpec("board_hooks", false, false, "Opt in: install post-turn `aira msg hook-check` notification hooks (bare auto-detects ~/.claude, ~/.gemini, ~/.codex, ~/.config/opencode; =all installs all; =off removes only aira-managed hooks; =claude,agy,codex,opencode targets specific harnesses); omitted leaves installed hooks untouched; refused with --stage=start, --register-project, and --status"),
+			stringSpec("board_wake", false, false, "Given alone, as =off or =on: tells the running daemon whether to wake a stopped session for a direct board message (default on). Installs nothing; turn notices go on", "on", "off"),
 			stringSpec("register_project", false, false, "Record a configured project root in $XDG_CONFIG_HOME/aira/installs.json (honors --dry-run)"),
 			boolSpec("allow_overcommit", false, false, "Acknowledge coexistence with capped whale.slice"),
 			boolSpec("dry_run", false, false, "Render units and planned actions without mutation"),
@@ -1939,6 +1958,7 @@ func (c *Core) dispatchTable() map[string]verbSpec {
 			_ = stringArg(args, "cpu_slots_per_core")
 			_ = boolArg(args, "claude_usage_mod")
 			_ = stringArg(args, "board_hooks")
+			_ = stringArg(args, "board_wake")
 			_ = stringArg(args, "register_project")
 			_ = boolArg(args, "allow_overcommit")
 			_ = boolArg(args, "dry_run")
@@ -2040,11 +2060,13 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 			{Name: "push", Summary: "Push explicit refs", Safety: SafetyExecute, Args: []OperationArg{{Name: "remote"}, {Name: "refspecs"}}, Example: []string{"push", "origin", "--", "HEAD:main"}},
 			{Name: "ls-remote", Summary: "List remote refs", Safety: SafetyExecute, Args: []OperationArg{{Name: "remote"}, {Name: "refspecs"}}, Example: []string{"ls-remote", "origin"}},
 		}},
-		"confine":         {summary: "Run a foreground subprocess in a machine-wide confined slice. " + ConfinePrioritySummary + ". " + ConfineSmallLaneSummary, safety: SafetyExecute, example: []string{"--", "go", "test", "./..."}},
-		"confine-reserve": {summary: "Hold one daemon-only pinned confine reservation", safety: SafetyExecute, example: []string{"--bytes", "512M", "--pinned", "--signature", "pytest:test_example.py::test_case"}},
-		"confine-list":    {summary: "List discoverable confine scopes without fabricating unreadable fields", safety: SafetyRead, example: []string{}},
-		"confine-budget":  {summary: "Report observed peak RSS against the budget actually granted, and recommend (never apply) a change; the worst 50 actionable subjects by default", safety: SafetyRead, example: []string{}},
-		"confine-stats":   {summary: "Summarise machine-wide confine execution history by command, session, outcome, slowest, wasted reservation, OOM, or failure", safety: SafetyRead, example: []string{"--by", "command", "--limit", "10"}},
+		"confine":          {summary: "Run a foreground subprocess in a machine-wide confined slice. " + ConfinePrioritySummary + ". " + ConfineSmallLaneSummary, safety: SafetyExecute, example: []string{"--", "go", "test", "./..."}},
+		"confine-reserve":  {summary: "Hold one daemon-only pinned confine reservation", safety: SafetyExecute, example: []string{"--bytes", "512M", "--pinned", "--signature", "pytest:test_example.py::test_case"}},
+		"confine-list":     {summary: "List discoverable confine scopes without fabricating unreadable fields", safety: SafetyRead, example: []string{}},
+		"confine-budget":   {summary: "Report observed peak RSS against the budget actually granted, and recommend (never apply) a change; the worst 50 actionable subjects by default", safety: SafetyRead, example: []string{}},
+		"confine-stats":    {summary: "Summarise machine-wide confine execution history by command, session, outcome, slowest, wasted reservation, OOM, or failure", safety: SafetyRead, example: []string{"--by", "command", "--limit", "10"}},
+		"confine-sessions": {summary: "List the sessions that ran a confined job lately, and the last job of each session with a tier: names, repositories, last job. `aira top`'s Tiers view is the live form", safety: SafetyRead, example: []string{"--since", "7d"}},
+		"confine-trends":   {summary: "Summarise the recorded utilisation, queue depth, admission waits and job ends over the last hour, day or week; no command text. `aira top`'s Stats view is the live form", safety: SafetyRead, example: []string{"--since", "1h"}},
 		// AIRA (admission-counter rebuild) S18. CLI-only (see the Include
 		// exclusion list below): the target file belongs to the invoking
 		// process's own filesystem.
@@ -2052,7 +2074,7 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 		"confine-kill":  {summary: "Kill one ownership-checked confine job: a running job's scope is cgroup.kill'ed after populated-to-empty proof (phase running, status killed); a job still waiting for admission is cancelled before it runs (phase queued, status cancelled; its launcher exits ran=no code=U_ADMIT_CANCELLED); prefer it to kill, pkill and killall for anything launched through aira confine", safety: SafetyExecute, destructive: true, example: []string{"job"}},
 		"confine-front": {summary: "Push one ownership-checked queued confine job to the front of the admission queue", safety: SafetyExecute, example: []string{"job"}},
 		// AIRA-381. CLI-only (the exclusion list below): the owner sets tiers.
-		"confine-session-tier": {summary: "Set a session's admission order tier (queue order only). Set by the owner from `aira top`; agents do not set tiers", safety: SafetyExecute, example: []string{"field", "high"}},
+		"confine-session-tier": {summary: "Set a session's admission order tier (queue order only). Set by the owner from `aira top`; agents do not set tiers", safety: SafetyExecute, example: []string{"field", runner.SessionTierHigh.String()}},
 		// AIRA-312. The caveats live in the summary because this is the text every
 		// generated face publishes: ledger only, the cap is unchanged, the
 		// OOM-steering budget drops with the reserve, and any re-declare undoes it.
@@ -2133,7 +2155,7 @@ func applyDispatchMetadata(verbs map[string]verbSpec) {
 			name != "confine" && name != "confine-reserve" && name != "confine-status" && name != "confine-dump" && name != "drain" && name != "install" &&
 				// AIRA-381: the owner sets session tiers from `aira top` or the CLI;
 				// no MCP tool or Skill action reaches it (L6).
-				name != "confine-session-tier"
+				name != "confine-session-tier" && name != "confine-sessions" && name != "confine-trends"
 		spec.Example = copyExample(entry.example)
 		spec.Operations = append([]OperationSpec(nil), entry.operations...)
 		verbs[name] = spec

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -430,43 +431,61 @@ func saveReceiptSM(ctx context.Context, conn *sql.Conn, sm *domain.ReceiptSM) er
 			updated_at = excluded.updated_at`,
 		sm.MsgID(), sm.By(), string(sm.State()), sm.Reason(), sm.Seq(), formatBoardTime(sm.UpdatedAt()),
 	)
-	return err
-}
-
-func loadCursorSM(ctx context.Context, conn *sql.Conn, agent string) (domain.CursorSM, error) {
-	var (
-		stateStr     string
-		committedSeq int64
-		deliveredSeq int64
-	)
-	err := conn.QueryRowContext(ctx, `
-		SELECT state, committed_seq, delivered_seq
-		FROM board_cursors
-		WHERE agent = ?`, agent,
-	).Scan(&stateStr, &committedSeq, &deliveredSeq)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NewCursorSM(agent)
-	}
 	if err != nil {
-		return domain.CursorSM{}, err
+		return err
 	}
-	return domain.RestoreCursorSM(agent, domain.CursorState(stateStr), committedSeq, deliveredSeq)
+	// Who answers a message has it.
+	return saveDeliveries(ctx, conn, sm.By(), []string{sm.MsgID()}, formatBoardTime(sm.UpdatedAt()))
 }
 
-func saveCursorSM(ctx context.Context, conn *sql.Conn, sm *domain.CursorSM, nowStr string) error {
-	if sm.State() == domain.CursorStateUninitialized {
-		return nil
+// saveDeliveries records that agent was given the messages. The first time
+// stands. It writes no board event, so it wakes and tells nobody.
+//
+// covers: AIRA-435
+func saveDeliveries(ctx context.Context, conn *sql.Conn, agent string, msgIDs []string, at string) error {
+	for _, id := range msgIDs {
+		if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO board_deliveries(msg_id, agent, received_at) VALUES(?, ?, ?)`, id, agent, at); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func loadDeliveries(ctx context.Context, conn *sql.Conn, msgID string) ([]domain.Delivery, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT agent, received_at FROM board_deliveries WHERE msg_id = ? ORDER BY received_at, agent`, msgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Delivery
+	for rows.Next() {
+		var d domain.Delivery
+		if err := rows.Scan(&d.Agent, &d.ReceivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// loadReadSeq returns the board event up to which an unscoped poll by agent has
+// returned everything; 0 for an agent that never polled.
+func loadReadSeq(ctx context.Context, conn *sql.Conn, agent string) (int64, error) {
+	var seq int64
+	err := conn.QueryRowContext(ctx, `SELECT read_seq FROM board_cursors WHERE agent = ?`, agent).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return seq, err
+}
+
+// advanceReadSeq moves agent's read position forward to seq and never back. A
+// session that reads is awake, so its wakes count from 0 again.
+func advanceReadSeq(ctx context.Context, conn *sql.Conn, agent string, seq int64, nowStr string) error {
 	_, err := conn.ExecContext(ctx, `
-		INSERT INTO board_cursors(agent, state, committed_seq, delivered_seq, updated_at)
-		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(agent) DO UPDATE SET
-			state         = excluded.state,
-			committed_seq = excluded.committed_seq,
-			delivered_seq = excluded.delivered_seq,
-			updated_at    = excluded.updated_at`,
-		sm.Agent(), string(sm.State()), sm.CommittedSeq(), sm.DeliveredSeq(), nowStr,
-	)
+		INSERT INTO board_cursors(agent, read_seq, updated_at) VALUES(?, ?, ?)
+		ON CONFLICT(agent) DO UPDATE SET read_seq = excluded.read_seq, wakes_unread = 0, updated_at = excluded.updated_at
+		WHERE excluded.read_seq > read_seq`, agent, seq, nowStr)
 	return err
 }
 
@@ -551,8 +570,10 @@ func loadReceiptSummaries(ctx context.Context, conn *sql.Conn, msgIDs []string) 
 			args[i] = id
 		}
 		rows, err := conn.QueryContext(ctx, `
-			SELECT msg_id, state, COUNT(*)
-			FROM board_receipts
+			SELECT msg_id, state, COUNT(*) FROM (
+				SELECT msg_id, state FROM board_receipts
+				UNION ALL SELECT msg_id, 'received' FROM board_deliveries
+			)
 			WHERE msg_id IN (`+placeholders+`)
 			GROUP BY msg_id, state`, args...)
 		if err != nil {
@@ -567,8 +588,8 @@ func loadReceiptSummaries(ctx context.Context, conn *sql.Conn, msgIDs []string) 
 			}
 			sum := out[msgID]
 			switch domain.ReceiptState(stateStr) {
-			case domain.ReceiptStateSeen:
-				sum.Seen += count
+			case "received":
+				sum.Received += count
 			case domain.ReceiptStateAcked:
 				sum.Acked += count
 			case domain.ReceiptStateNacked:
@@ -700,7 +721,7 @@ func compactBoardInTx(ctx context.Context, conn *sql.Conn, logSM *domain.BoardLo
 		return err
 	}
 
-	// Clean up messages (and their receipts/idempotency rows) whose creation seq
+	// Clean up messages (and their receipts, deliveries and idempotency rows) whose creation seq
 	// is <= newFloor and that have zero remaining retained events in board_events.
 	for _, msgID := range candidateMsgIDs {
 		var one int
@@ -725,6 +746,9 @@ func compactBoardInTx(ctx context.Context, conn *sql.Conn, logSM *domain.BoardLo
 		if _, err := conn.ExecContext(ctx, `DELETE FROM board_receipts WHERE msg_id = ?`, msgID); err != nil {
 			return err
 		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM board_deliveries WHERE msg_id = ?`, msgID); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM board_idempotency WHERE msg_id = ?`, msgID); err != nil {
 			return err
 		}
@@ -737,6 +761,9 @@ func compactBoardInTx(ctx context.Context, conn *sql.Conn, logSM *domain.BoardLo
 
 // --- domain.BoardStore Implementation (12 methods) ---
 
+// errBoardDryRun rolls a dry-run post back.
+var errBoardDryRun = errors.New("dry run")
+
 // PostMessage validates, enforces IdempotencyGateSM, allocates seq via BoardLogSM,
 // constructs MessageSM, appends board_events, and runs one bounded retention pass.
 func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.PostResult, error) {
@@ -747,6 +774,9 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 	digest := ""
 	if norm.IdempotencyKey != "" {
 		digest = norm.CanonicalDigest()
+	}
+	if norm.All {
+		norm.Project = domain.BoardEveryProject
 	}
 	refsJSON, err := encodeRefsJSON(norm.Refs)
 	if err != nil {
@@ -788,6 +818,12 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 				msg.Receipts = &sum
 				result = domain.PostResult{Message: msg, Idempotent: true}
 				return nil
+			}
+		}
+
+		if norm.All {
+			if rateErr := checkEveryoneRate(ctx, conn, norm.From, now); rateErr != nil {
+				return rateErr
 			}
 		}
 
@@ -856,16 +892,24 @@ func (db *DB) PostMessage(ctx context.Context, input domain.PostInput) (domain.P
 		emptySum := domain.ReceiptSummary{}
 		msg.Receipts = &emptySum
 		result = domain.PostResult{Message: msg, Idempotent: false}
+		if norm.DryRun {
+			// Roll back, so a dry run is the real post up to here, refusals included.
+			result.Message.ID, result.Message.Seq = "", 0
+			return errBoardDryRun
+		}
 		return nil
 	})
-	if err != nil {
+	result.DryRun = norm.DryRun
+	if err != nil && !errors.Is(err, errBoardDryRun) {
 		return domain.PostResult{}, err
 	}
 	// The message is stored. A failed count must not turn that into an error.
-	if audience, warning, err := db.boardAudience(ctx, result.Message); err != nil {
+	if names, warning, err := db.boardAudience(ctx, result.Message); err != nil {
 		result.Warning = fmt.Sprintf("audience not evaluated: %v", err)
 	} else {
+		audience := len(names)
 		result.Audience, result.Warning = &audience, warning
+		result.Recipients = names[:min(audience, domain.DefaultMsgListLimit)]
 	}
 	return result, nil
 }
@@ -1062,8 +1106,12 @@ func (db *DB) RecordReceiptBatch(ctx context.Context, items []domain.ReceiptInpu
 }
 
 // PollBoard performs one unified indexed board_events range scan returning
-// {inbox, receipts, cursor, gap, floor_seq} while driving BoardLogSM, CursorSM,
-// SubscriptionSM, MessageSM.Resolve(now), and ReceiptSummary read-only projection.
+// {inbox, receipts, cursor, gap, floor_seq}. An unscoped poll that is not a peek
+// also moves the agent's read position past what it returns, in the same
+// transaction; nothing else moves it. Any poll that is not a peek records which
+// of the returned messages the agent has now received.
+//
+// covers: AIRA-435
 func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.PollResult, error) {
 	if err := input.Validate(); err != nil {
 		return domain.PollResult{}, err
@@ -1074,38 +1122,29 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 	if limit == 0 {
 		limit = domain.DefaultMsgPollLimit
 	}
-	scopedView := input.Filters != nil || receiptsFor != "" || input.Since != nil
+	moves := !input.Peek && !input.Scoped()
 
 	// Every poll is a contact, a peek included: the row is what makes the nudge
 	// (a peek) and the poll it asks for agree.
-	if err := db.recordBoardContact(ctx, agent, input.Workspaces); err != nil {
+	if err := db.TouchBoardContact(ctx, agent, input.Workspaces); err != nil {
 		return domain.PollResult{}, err
 	}
 
 	var result domain.PollResult
+	var received []string
+	var polledAt string
 	run := func(conn *sql.Conn) error {
 		now := db.boardNowUTC()
 		nowStr := formatBoardTime(now)
+		polledAt = nowStr
 		logSM, _, err := loadBoardLogSM(ctx, conn)
 		if err != nil {
 			return err
 		}
-		cursorSM, err := loadCursorSM(ctx, conn, agent)
+		since, err := loadReadSeq(ctx, conn, agent)
 		if err != nil {
 			return err
 		}
-		cursorDirty := false
-
-		// Optional inline commit of a previously delivered batch before scanning.
-		if input.CommitSeq != nil {
-			res, commitErr := cursorSM.Commit(*input.CommitSeq, &logSM)
-			if commitErr != nil {
-				return commitErr
-			}
-			cursorDirty = cursorDirty || res.Changed
-		}
-
-		since := cursorSM.EffectiveSince()
 		if input.Since != nil {
 			since = *input.Since
 		}
@@ -1139,143 +1178,28 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 			return err
 		}
 		reader := domain.NewBoardReader(subSM, adhoc, projects)
+		own := domain.NewBoardReader(subSM, nil, projects)
 
-		// Unified single indexed range scan over board_events joining board_messages
-		// and current board_receipts (r.seq = e.seq filters out superseded receipt
-		// transitions without emitting duplicates or future seq numbers).
-		rows, err := conn.QueryContext(ctx, `
-			SELECT
-				e.seq, e.event_kind, e.msg_id, e.by_agent, e.target_agent,
-				m.seq, m.created_at, m.from_agent, m.to_agent, m.project, m.channel, m.ticket,
-				m.kind, m.refs_json, m.body, m.state, m.expires_at, m.closed_at, m.closed_by,
-				r.state, r.reason, r.seq, r.updated_at
-			FROM board_events e
-			LEFT JOIN board_messages m
-				ON e.event_kind IN ('msg_posted', 'msg_closed', 'msg_redacted') AND m.id = e.msg_id
-			LEFT JOIN board_receipts r
-				ON e.event_kind = 'receipt' AND r.msg_id = e.msg_id AND r.by_agent = e.by_agent AND r.seq = e.seq
-			WHERE e.seq > ?
-			ORDER BY e.seq ASC`, since)
+		scan := boardScan{
+			since: since, limit: limit, now: now, message: reader.Receives,
+			receipt: func(_ int64, _, target string) bool {
+				return domain.MatchReceiptWithFilters(effFilters, target, agent)
+			},
+		}
+		if receiptsFor != "" {
+			scan.message = nil
+			scan.receipt = func(_ int64, msgID, target string) bool {
+				return msgID == receiptsFor && domain.MatchReceiptWithFilters(effFilters, target, agent)
+			}
+		}
+		page, err := scanBoard(ctx, conn, scan)
 		if err != nil {
 			return err
 		}
-
-		inbox := make([]domain.Message, 0)
-		receipts := make([]domain.Receipt, 0)
-		seenInboxIdx := make(map[string]int)
-		matchedCount := 0
-		hasMore := false
-		lastProcessedSeq := since
-
-		for rows.Next() {
-			var (
-				evSeq                                        int64
-				evKindStr, evMsgID, evByAgent, evTargetAgent string
-
-				mSeq                                                                                                  sql.NullInt64
-				mCreatedAt, mFrom, mTo, mProject, mChannel, mTicket, mKind, mRefs, mBody, mState, mExp, mClosed, mCBy sql.NullString
-				rState, rReason, rUpdatedAt                                                                           sql.NullString
-				rSeq                                                                                                  sql.NullInt64
-			)
-			if scanErr := rows.Scan(
-				&evSeq, &evKindStr, &evMsgID, &evByAgent, &evTargetAgent,
-				&mSeq, &mCreatedAt, &mFrom, &mTo, &mProject, &mChannel, &mTicket,
-				&mKind, &mRefs, &mBody, &mState, &mExp, &mClosed, &mCBy,
-				&rState, &rReason, &rSeq, &rUpdatedAt,
-			); scanErr != nil {
-				_ = rows.Close()
-				return scanErr
-			}
-
-			evKind := domain.BoardEventKind(evKindStr)
-			switch evKind {
-			case domain.BoardEventMsgPosted, domain.BoardEventMsgClosed, domain.BoardEventMsgRedacted:
-				if receiptsFor != "" || !mSeq.Valid {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				row, msgSM, rErr := restoreMessageFromColumns(
-					evMsgID, mSeq.Int64, mCreatedAt.String, mFrom.String, mTo.String,
-					mProject.String, mChannel.String, mTicket.String, mKind.String,
-					mRefs.String, mBody.String, mState.String, mExp.String, mClosed.String, mCBy.String,
-				)
-				if rErr != nil {
-					_ = rows.Close()
-					return rErr
-				}
-				msg := row.toDomainMessage(&msgSM, now)
-				if !reader.Receives(msg) {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if idx, dup := seenInboxIdx[msg.ID]; dup {
-					inbox[idx] = msg
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if matchedCount >= limit {
-					hasMore = true
-					break
-				}
-				seenInboxIdx[msg.ID] = len(inbox)
-				inbox = append(inbox, msg)
-				matchedCount++
-				lastProcessedSeq = evSeq
-
-			case domain.BoardEventReceipt:
-				if !rSeq.Valid {
-					// Superseded receipt event; newer state appears at r.seq.
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if receiptsFor != "" && evMsgID != receiptsFor {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if !domain.MatchReceiptWithFilters(effFilters, evTargetAgent, agent) {
-					lastProcessedSeq = evSeq
-					continue
-				}
-				if matchedCount >= limit {
-					hasMore = true
-					break
-				}
-				updatedAt, tErr := parseOptionalBoardTime(rUpdatedAt.String)
-				if tErr != nil {
-					_ = rows.Close()
-					return tErr
-				}
-				var ts time.Time
-				if updatedAt != nil {
-					ts = *updatedAt
-				}
-				rsm, rErr := domain.RestoreReceiptSM(evMsgID, evByAgent, domain.ReceiptState(rState.String), rReason.String, rSeq.Int64, ts)
-				if rErr != nil {
-					_ = rows.Close()
-					return rErr
-				}
-				receipts = append(receipts, rsm.Receipt())
-				matchedCount++
-				lastProcessedSeq = evSeq
-
-			default:
-				lastProcessedSeq = evSeq
-			}
-			if hasMore {
-				break
-			}
-		}
-		if rowErr := rows.Err(); rowErr != nil {
-			_ = rows.Close()
-			return rowErr
-		}
-		if closeErr := rows.Close(); closeErr != nil {
-			return closeErr
-		}
-
+		inbox, receipts, hasMore := page.inbox, page.receipts, page.more
 		scanEndSeq := logSM.NextSeq()
 		if hasMore {
-			scanEndSeq = lastProcessedSeq
+			scanEndSeq = page.end
 		}
 
 		// Attach read-only ReceiptSummary projection and preview truncation to inbox messages.
@@ -1289,6 +1213,9 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 				return sumErr
 			}
 			for i := range inbox {
+				if !input.Peek && inbox[i].State != domain.MessageStateRedacted && own.Recipient(inbox[i]) {
+					received = append(received, inbox[i].ID)
+				}
 				sum := summaries[inbox[i].ID]
 				inbox[i].Receipts = &sum
 				if !input.Full {
@@ -1297,59 +1224,12 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 			}
 		}
 
-		// Drive CursorSM transitions according to poll mode.
-		// Scoped views (ad-hoc filters, --receipts-for, or explicit --since)
-		// must NEVER advance CursorSM, so unrelated unread messages are never
-		// silently skipped.
-		if !input.Peek && !scopedView {
-			switch {
-			case input.AutoCommit:
-				var (
-					res   domain.CursorTransitionResult
-					trErr error
-				)
-				if cursorSM.State() == domain.CursorStatePending && scanEndSeq < cursorSM.DeliveredSeq() {
-					// Preserve undelivered remainder of an earlier larger Pending batch.
-					res, trErr = cursorSM.Commit(scanEndSeq, &logSM)
-				} else {
-					res, trErr = cursorSM.DeliverAndCommit(scanEndSeq, &logSM)
-				}
-				if trErr != nil {
-					return trErr
-				}
-				cursorDirty = cursorDirty || res.Changed
-
-			case len(inbox) > 0 || len(receipts) > 0:
-				res, trErr := cursorSM.Deliver(scanEndSeq, &logSM)
-				if trErr != nil {
-					return trErr
-				}
-				cursorDirty = cursorDirty || res.Changed
-
-			case gap:
-				// Preserve retention gap visibility until explicitly committed.
-				res, trErr := cursorSM.Deliver(scanEndSeq, &logSM)
-				if trErr != nil {
-					return trErr
-				}
-				cursorDirty = cursorDirty || res.Changed
-
-			case cursorSM.State() != domain.CursorStatePending:
-				// Clean empty auto poll with no gap: advance clean cursor past unrelated
-				// events so subsequent empty polls stay clean and ultra-compact.
-				if scanEndSeq > 0 || cursorSM.State() == domain.CursorStateClean {
-					res, trErr := cursorSM.DeliverAndCommit(scanEndSeq, &logSM)
-					if trErr != nil {
-						return trErr
-					}
-					cursorDirty = cursorDirty || res.Changed
-				}
+		if moves && scanEndSeq > since {
+			if err := advanceReadSeq(ctx, conn, agent, scanEndSeq, nowStr); err != nil {
+				return err
 			}
-		}
-
-		if cursorDirty {
-			if saveErr := saveCursorSM(ctx, conn, &cursorSM, nowStr); saveErr != nil {
-				return saveErr
+			if err := saveDeliveries(ctx, conn, agent, received, nowStr); err != nil {
+				return err
 			}
 		}
 
@@ -1358,11 +1238,7 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 			Inbox:    inbox,
 			Receipts: receipts,
 		}
-		compactEmpty := len(inbox) == 0 && len(receipts) == 0 && !gap && !hasMore && cursorSM.State() != domain.CursorStatePending
-		if !compactEmpty {
-			res.CommittedSeq = cursorSM.CommittedSeq()
-			res.DeliveredSeq = cursorSM.DeliveredSeq()
-			res.CursorState = cursorSM.State()
+		if len(inbox) > 0 || len(receipts) > 0 || gap || hasMore {
 			res.NextSeq = logSM.NextSeq()
 			res.Gap = gap
 			res.FloorSeq = win.FloorSeq
@@ -1372,60 +1248,21 @@ func (db *DB) PollBoard(ctx context.Context, input domain.PollInput) (domain.Pol
 		return nil
 	}
 
-	if (input.Peek || scopedView) && input.CommitSeq == nil {
+	if !moves {
 		if err := db.withBoardRead(ctx, run); err != nil {
 			return domain.PollResult{}, err
 		}
-		return result, nil
+		if len(received) == 0 {
+			return result, nil
+		}
+		// Not part of the scan's transaction: a scoped wait scans at every board
+		// event and must not take the write lock each time.
+		return result, db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+			return saveDeliveries(ctx, conn, agent, received, polledAt)
+		})
 	}
 	if err := db.withBoardImmediate(ctx, run); err != nil {
 		return domain.PollResult{}, err
-	}
-	return result, nil
-}
-
-// CommitCursor advances or resets an agent's CursorSM inside an IMMEDIATE txn.
-func (db *DB) CommitCursor(ctx context.Context, input domain.CommitCursorInput) (domain.CommitCursorResult, error) {
-	if err := input.Validate(); err != nil {
-		return domain.CommitCursorResult{}, err
-	}
-	agent := strings.TrimSpace(input.Agent)
-
-	var result domain.CommitCursorResult
-	err := db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
-		nowStr := formatBoardTime(db.boardNowUTC())
-		logSM, _, err := loadBoardLogSM(ctx, conn)
-		if err != nil {
-			return err
-		}
-		cursorSM, err := loadCursorSM(ctx, conn, agent)
-		if err != nil {
-			return err
-		}
-		var tr domain.CursorTransitionResult
-		if input.Reset {
-			tr, err = cursorSM.Reset(input.Seq, &logSM)
-		} else {
-			tr, err = cursorSM.Commit(input.Seq, &logSM)
-		}
-		if err != nil {
-			return err
-		}
-		if tr.Changed {
-			if saveErr := saveCursorSM(ctx, conn, &cursorSM, nowStr); saveErr != nil {
-				return saveErr
-			}
-		}
-		result = domain.CommitCursorResult{
-			Agent:        cursorSM.Agent(),
-			State:        cursorSM.State(),
-			CommittedSeq: cursorSM.CommittedSeq(),
-			DeliveredSeq: cursorSM.DeliveredSeq(),
-		}
-		return nil
-	})
-	if err != nil {
-		return domain.CommitCursorResult{}, err
 	}
 	return result, nil
 }
@@ -1660,34 +1497,64 @@ func (db *DB) ListMessages(ctx context.Context, input domain.ListMessagesInput) 
 	return out, nil
 }
 
-// GetMessage fetches a single board message with its resolved MessageSM state,
-// ReceiptSummary, and full ordered ReceiptItems slice.
-func (db *DB) GetMessage(ctx context.Context, msgID string, full bool) (domain.Message, error) {
-	msgID = strings.TrimSpace(msgID)
+// GetMessage fetches one message with its resolved state, receipts, who received
+// it and, for a broadcast, who would receive it now. When reader names a
+// recipient, this is one more way it was given the message.
+func (db *DB) GetMessage(ctx context.Context, msgID, reader string, full bool) (domain.Message, error) {
+	msgID, reader = strings.TrimSpace(msgID), strings.TrimSpace(reader)
 	if err := domain.ValidateMessageID(msgID); err != nil {
 		return domain.Message{}, err
+	}
+	if reader != "" {
+		if err := domain.ValidateBoardIdentity(reader); err != nil {
+			return domain.Message{}, err
+		}
 	}
 	now := db.boardNowUTC()
 
 	var msg domain.Message
-	err := db.withBoardRead(ctx, func(conn *sql.Conn) error {
+	recipient := false
+	load := func(conn *sql.Conn) error {
 		row, msgSM, err := loadMessageRow(ctx, conn, msgID)
 		if err != nil {
 			return err
 		}
-		receipts, err := loadReceiptsForMessage(ctx, conn, msgID)
-		if err != nil {
+		msg = row.toDomainMessage(&msgSM, now)
+		if reader != "" && msg.State != domain.MessageStateRedacted {
+			own, err := loadBoardReader(ctx, conn, reader, now)
+			if err != nil {
+				return err
+			}
+			recipient = own.Recipient(msg)
+		}
+		if msg.ReceiptItems, err = loadReceiptsForMessage(ctx, conn, msgID); err != nil {
 			return err
 		}
-		msg = row.toDomainMessage(&msgSM, now)
-		sum := domain.SummarizeReceipts(receipts)
+		if msg.Deliveries, err = loadDeliveries(ctx, conn, msgID); err != nil {
+			return err
+		}
+		if msg.To == "" {
+			if msg.Audience, _, err = loadAudience(ctx, conn, msg, now); err != nil {
+				return err
+			}
+		}
+		sum := domain.SummarizeReceipts(msg.ReceiptItems)
+		sum.Received = len(msg.Deliveries)
 		msg.Receipts = &sum
-		msg.ReceiptItems = receipts
 		if !full {
 			msg = msg.Preview(domain.MsgBodyPreviewBytes)
 		}
 		return nil
-	})
+	}
+	err := db.withBoardRead(ctx, load)
+	if err == nil && recipient && !slices.ContainsFunc(msg.Deliveries, func(d domain.Delivery) bool { return d.Agent == reader }) {
+		err = db.withBoardImmediate(ctx, func(conn *sql.Conn) error {
+			if err := saveDeliveries(ctx, conn, reader, []string{msgID}, formatBoardTime(now)); err != nil {
+				return err
+			}
+			return load(conn)
+		})
+	}
 	if err != nil {
 		return domain.Message{}, err
 	}
@@ -1926,8 +1793,7 @@ func (db *DB) TicketThreadSummary(ctx context.Context, ticketID string) (domain.
 			if qErr := conn.QueryRowContext(ctx, `
 				SELECT COUNT(DISTINCT msg_id)
 				FROM board_receipts
-				WHERE msg_id IN (`+placeholders+`)
-				  AND state IN ('ack', 'nack', 'done')`, args...,
+				WHERE msg_id IN (`+placeholders+`)`, args...,
 			).Scan(&n); qErr != nil {
 				return qErr
 			}

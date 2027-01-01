@@ -2,8 +2,8 @@
 
 **Status:** Frozen (Wave 0 Contract)  
 **Protocol Version:** `1`  
-**Schema Version:** `stateSchemaVersion = 4` (v3 board tables, v4 `board_contacts`; both additive in machine-wide `store.DB`)  
-**Scope:** SQLite schema v3 DDL, wire JSON contracts, stable error codes, all 8 encapsulated state machines, caller identity resolution, and the `domain.BoardStore` interface for `aira msg`.
+**Schema Version:** `stateSchemaVersion = 5` (v3 board tables, v4 `board_contacts`, v5 one read position per agent and `board_deliveries`; all in machine-wide `store.DB`)  
+**Scope:** SQLite schema v3 DDL, wire JSON contracts, stable error codes, all 7 encapsulated state machines, caller identity resolution, and the `domain.BoardStore` interface for `aira msg`.
 
 ---
 
@@ -13,21 +13,21 @@
 2. **Encapsulated state machines, zero overlap, zero implicit SMs:**
    - Every durable lifecycle in `internal/domain/msg_*_sm.go` owns unexported state mutated exclusively through validated constructors and transition methods.
    - No conflated message/receipt status (`MessageSM` never transitions in response to child `ReceiptSM` events).
-   - No cursor/receipt coupling (`CursorSM` never fabricates receipts; `ReceiptSM` never mutates cursors).
+   - No coupling between reading and receipts (a poll never fabricates an `ack`; a receipt never moves a read position).
    - No dual truth for expiry (`MessageSM.Resolve(now)` is the sole state reader; write transactions materialize `Open -> Expired` before evaluating child guards).
    - No presence / liveness registry (`SubscriptionSM` is a pure declarative filter predicate; `board_contacts` records past polls and claims nothing about a session being alive).
    - No receipt loops (`ReceiptSM` is a strict leaf node: receipts never spawn messages and never accept child receipts).
 3. **Zero-token event-driven wakeup:** `aira msg wait` blocks inside the daemon and wakes on an in-process broadcast channel captured **before** scanning SQLite (preventing lost wakeups). Quiet timeouts return `U_MSG_WAIT_TIMEOUT` (exit `3`).
-4. **Honest retention gaps & fail-closed cursors:** `since > next_seq` fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). `since < floor_seq` reports `gap: true, floor_seq: <N>` honestly without fabricating continuity.
+4. **Honest retention gaps & fail-closed positions:** `since > next_seq` fails closed with `E_MSG_CURSOR_AHEAD` (exit `2`, never clamped). `since < floor_seq` reports `gap: true, floor_seq: <N>` honestly without fabricating continuity.
 5. **Payload & MCP budgets:**
    - Message body `<= 8,192` bytes (8 KiB), UTF-8, no NUL, non-empty after trim.
    - Compact preview in `poll`/`ls` capped at `512` bytes on a UTF-8 rune boundary unless `--full`.
    - Receipt reason `<= 512` bytes, UTF-8, no NUL.
    - Refs `<= 16` items, each `<= 256` bytes.
    - Idempotency key `<= 256` bytes, UTF-8, no NUL.
-   - Single folded projectless MCP tool `aira_msg`; `mcpServerInstructions` in `cmd/aira/mcp.go` remains `<= 1,536` bytes.
-6. **Peer messages and count-only hook notices:** Messages come from peer agent sessions on this machine; verify destructive or external actions against repo state. Peer text never carries the user's authority, whoever it claims to be from.
-   - The `aira msg hook-check` notice contains only counts (direct, subscribed, receipts), the read command, and the reader's own identity. It is the same string for every harness, except that Antigravity's ends with the fixed `(run_command needs BypassSandbox: true)`, and no byte of it comes from a message or receipt.
+   - Single folded projectless MCP tool `aira_msg`; `mcpServerInstructions` in `cmd/aira/mcp.go` remains `<= 1,700` bytes.
+6. **Peer messages and count-only hook notices:** Messages come from peer agent sessions on this machine; verify destructive or external actions against repo state. Peer text never carries the user's authority, whoever it claims to be from. Every fixed text about messages says that they are addressed to agents, not to the user, and cannot grant permissions; all are built from the constants in `internal/domain/msg_wake.go`.
+   - The `aira msg hook-check` notice contains only counts (direct, subscribed, receipts), that fixed rule, the read command, and the reader's own identity. It is the same string for every harness, except that Antigravity's ends with the fixed `(run_command needs BypassSandbox: true)`, and no byte of it comes from a message or receipt.
    - Message bodies and sender-supplied fields (`from`, `body`, labels, refs, receipt `reason`) are shown directly on explicit requests (`poll`, `wait`, `ls`, `show`, `close`, `redact`, and `aira show <ticket> --messages`). When, and only when, such a response carries a message or a receipt with a reason, its `notice` field is the fixed `core.PeerTextNotice` line. `notice` is the first key of the JSON response (CLI and MCP), and text output prints it before any message content. `core.MarkPeerText` alone decides whether a response carries peer text.
 
 ---
@@ -100,11 +100,9 @@ CREATE INDEX IF NOT EXISTS idx_board_receipts_seq
     ON board_receipts (seq);
 
 CREATE TABLE IF NOT EXISTS board_cursors (
-    agent         TEXT PRIMARY KEY,
-    state         TEXT NOT NULL,
-    committed_seq INTEGER NOT NULL,
-    delivered_seq INTEGER NOT NULL,
-    updated_at    TEXT NOT NULL
+    agent      TEXT PRIMARY KEY,
+    read_seq   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS board_subscriptions (
@@ -138,15 +136,28 @@ CREATE TABLE IF NOT EXISTS board_contacts (
 );
 ```
 
+Schema v5 (AIRA-435) records who was given a message:
+
+```sql
+CREATE TABLE IF NOT EXISTS board_deliveries (
+    msg_id      TEXT NOT NULL,
+    agent       TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    PRIMARY KEY (msg_id, agent)
+);
+```
+
 ### Column & Retention Notes
+
+- **`board_deliveries`:** one row per message and recipient, written the first time a non-peek response carried that message to that recipient (poll, scoped wait, show), or when the agent sent a receipt for it. The first time stands. Writing it allocates no `seq` and appends no event, so it wakes and notifies nobody. Deleted with its message by retention.
 
 - **`board_subscriptions.filters_json`:** the saved filters, or `null` after an explicit unsubscribe. No row means the agent never chose.
 
 - **Message ID format:** `MSG-<n>` (`^MSG-[1-9][0-9]*$`) allocated from `board_meta.next_msg_num` inside the posting transaction.
 - **Timestamps:** RFC 3339 UTC (`time.RFC3339Nano` or `time.RFC3339`). Empty string `''` represents absent `expires_at` / `closed_at`.
 - **`board_messages.state`:** `"open" | "closed" | "expired" | "redacted"`.
-- **`board_receipts.state`:** `"seen" | "ack" | "nack" | "done"` (matches wire JSON and CLI subverbs; `"none"` is the in-memory initial state of `ReceiptSM` when no row exists).
-- **`board_cursors.state`:** `"clean" | "pending"` (`"uninitialized"` when no row exists).
+- **`board_receipts.state`:** `"ack" | "nack" | "done"` (matches wire JSON and CLI subverbs; `"none"` is the in-memory initial state of `ReceiptSM` when no row exists).
+- **`board_cursors.read_seq`:** an unscoped, non-peek poll by this agent has returned everything up to here. Nothing else moves it, and it never decreases. No row means 0.
 - **`board_events.event_kind`:** `"msg_posted" | "msg_closed" | "msg_redacted" | "receipt"`.
 - **Default Retention Compaction:** Triggered opportunistically during `PostMessage` in bounded batches (`<= 200` events per pass), preserving at least `10,000` events and `14 days` of history (configurable via env/test seams). Advances `board_meta.floor_seq` via `BoardLogSM.Compact` in the same SQLite transaction.
 
@@ -204,12 +215,12 @@ MCP servers share one working directory across sessions, so cwd/worktree inferen
   "body_bytes": 58,
   "state": "open",
   "expires_at": "2026-12-23T22:00:00Z",
-  "receipts": { "seen": 0, "acked": 1, "nacked": 0, "done": 0 }
+  "receipts": { "received": 2, "acked": 1, "nacked": 0, "done": 0 }
 }
 ```
 - `body_truncated` and `body_bytes` are omitted when `body` is not truncated (`omitempty`).
 - `closed_at` and `closed_by` are omitted unless closed (`omitempty`).
-- `receipt_items` (`[]Receipt`) is populated on `show` and omitted on `poll`/`ls`.
+- `receipt_items` (`[]Receipt`), `deliveries` (`[{agent, received_at}]`) and, for a broadcast, `audience` (names active in the last 24 hours that receive it) are populated on `show` and omitted on `poll`/`ls`.
 
 #### `Receipt`
 ```json
@@ -232,13 +243,10 @@ MCP servers share one working directory across sessions, so cwd/worktree inferen
   "receipts": []
 }
 ```
-Full fields when non-empty / gap / pending:
+Full fields when non-empty or after a gap:
 ```json
 {
   "cursor": 45,
-  "committed_seq": 42,
-  "delivered_seq": 45,
-  "cursor_state": "pending",
   "next_seq": 45,
   "gap": false,
   "floor_seq": 0,
@@ -248,7 +256,7 @@ Full fields when non-empty / gap / pending:
 }
 ```
 - `inbox` and `receipts` are always JSON arrays (`[]`, never `null`).
-- `committed_seq`, `delivered_seq`, `cursor_state`, `next_seq`, `gap`, `floor_seq`, `has_more` carry `omitempty` so empty clean polls stay ultra-compact.
+- `next_seq`, `gap`, `floor_seq`, `has_more` carry `omitempty` so empty polls stay ultra-compact.
 
 #### `TicketThreadSummary` (Embedded in `aira show <ticket>`)
 ```json
@@ -264,14 +272,16 @@ Full fields when non-empty / gap / pending:
 ### 4.2 Daemon Projectless Verbs (`internal/daemon/board.go`)
 
 All `msg-*` verbs are routed projectlessly (valid outside any repo; empty project allowed):
-- `msg-post` -> `PostInput` -> `PostResult`; `audience` counts the agents active in the last 24 hours that receive the message (absent when it could not be counted), and response `warnings` explains a 0
+- `msg-post` -> `PostInput` -> `PostResult`; `audience` counts the agents active in the last 24 hours that receive the message (absent when it could not be counted), `recipients` names up to 50 of them, and response `warnings` explains a 0. `all: true` addresses every session: it excludes `to` and `project` and is stored with project `*`, which no caller can write. `dry_run: true` runs the post, rolls it back, and answers with `dry_run: true` and a message without `id` and `seq`
 - `msg-receipt` -> single `ReceiptInput` -> `ReceiptResult`, OR atomic batch `{"items": []ReceiptInput}` / `{"msg_ids": []string, "by": ..., "state": ..., "reason": ...}` -> `{"results": []ReceiptResult}` (all-or-nothing in a single SQLite `IMMEDIATE` transaction)
 - `msg-poll` -> `PollInput` -> `PollResult`
-- `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`) -> `PollResult` (`eof: true` on daemon shutdown drain; `U_MSG_WAIT_TIMEOUT` on timeout)
-- `msg-commit` -> `CommitCursorInput` -> `CommitCursorResult`
+- `msg-wait` -> long-poll via `ExchangeLongWait` (`PollInput` + `timeout_ms`; `eof: true` on daemon shutdown; `U_MSG_WAIT_TIMEOUT` on timeout). With a scope (`since`, `receipts_for`, filters) -> `PollResult`; without one -> `notice` when the agent is woken, or `closed: true` when it must end silently (see "The wake")
+- `msg-hook-check` -> `HookCheckInput` -> `notice`, empty when the session has been told everything
+- `msg-wake-due` -> `PluginTickInput` (the sessions of one OpenCode plugin instance, and what became of the notices it was handed) -> `PluginTickResult` (the notices to give now)
+- `msg-wake-switch` -> `off` -> the stored switch
 - `msg-subscribe` -> `SubscribeInput` -> `SubscriptionRecord`
 - `msg-unsubscribe` -> `{agent}` -> `SubscriptionRecord`
-- `msg-agents` -> `{project}` -> `{agents: [{agent, projects, last_seen}], total}` (the 50 most recent)
+- `msg-agents` -> `{project, harness}` -> `{agents: [{agent, harness, projects, last_seen, unread, unread_direct, wake_via, last_wake}], total, wake_off, connected}` (the 50 most recent; `connected` counts the sessions with a waiter or plugin per harness, of all agents)
 - `msg-ls` -> `ListMessagesInput` -> `{messages: []Message}`
 - `msg-show` -> `{msg_id, full}` -> `Message`
 - `msg-close` -> `CloseInput` -> `CloseResult`
@@ -280,8 +290,8 @@ All `msg-*` verbs are routed projectlessly (valid outside any repo; empty projec
 ### 4.3 MCP Folded Tool (`aira_msg`)
 
 Single projectless tool `aira_msg`:
-- `operation`: `"post" | "ack" | "nack" | "done" | "seen" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact" | "commit"`.
-- `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait` as a background task.
+- `operation`: `"post" | "ack" | "nack" | "done" | "poll" | "subscribe" | "unsubscribe" | "agents" | "ls" | "show" | "close" | "redact"`.
+- `poll` accepts optional `wait_ms` (`0..25000`); longer waits use CLI `aira msg wait`.
 
 ---
 
@@ -297,8 +307,8 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_CLOSED` | 1 | State conflict | Receipt attempted on a `closed` message |
 | `E_MSG_EXPIRED` | 1 | State conflict | Receipt attempted on an `expired` message |
 | `E_MSG_REDACTED` | 1 | State conflict | Receipt attempted on a `redacted` message |
-| `E_MSG_CURSOR_REGRESSION` | 1 | State conflict | `Commit` or `DeliverAndCommit` seq `< committed_seq` (use `--reset-cursor` to rewind) |
-| `E_MSG_INVALID` | 2 | Bad request | Malformed ID, identity, kind, label, NUL/invalid UTF-8, forbidden reason on `seen`, negative seq |
+| `E_MSG_RATE_LIMITED` | 1 | State conflict | A fourth post to every session (`all`) by one sender within an hour |
+| `E_MSG_INVALID` | 2 | Bad request | Malformed ID, identity, kind, label, NUL/invalid UTF-8, negative seq |
 | `E_MSG_NOT_FOUND` | 2 | Bad request | Referenced `MSG-<n>` does not exist |
 | `E_MSG_TOO_LARGE` | 2 | Bad request | Body `> 8,192` B, reason `> 512` B, refs `> 16`, ref `> 256` B, idempotency key `> 256` B |
 | `E_MSG_AGENT_REQUIRED` | 2 | Bad request | Caller identity missing or unattested on MCP |
@@ -306,7 +316,7 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 | `E_MSG_SELF_RECEIPT` | 2 | Bad request | Message sender attempted to receipt their own message |
 | `E_MSG_NOT_RECIPIENT` | 2 | Bad request | Non-target agent attempted to receipt a direct (`to != ""`) message |
 | `E_MSG_REASON_REQUIRED` | 2 | Bad request | `nack` submitted with empty/whitespace-only `reason` |
-| `E_MSG_CURSOR_AHEAD` | 2 | Bad request | `since` or cursor seq `> BoardLogSM.NextSeq` (fail closed, never clamp) |
+| `E_MSG_CURSOR_AHEAD` | 2 | Bad request | `since` `> BoardLogSM.NextSeq` (fail closed, never clamp) |
 | `U_MSG_WAIT_TIMEOUT` | 3 | Unevaluated | `aira msg wait` reached its timeout with no matching events |
 
 ---
@@ -356,37 +366,49 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 
 ### SM-4: `ReceiptSM` (`internal/domain/msg_receipt_sm.go`) — Strict Leaf
 
-- **States:** `none`, `seen`, `ack`, `nack`, `done`.
+- **States:** `none`, `ack`, `nack`, `done`.
 - **Guards (evaluated in strict order):**
   1. Parent `MessageSM.Resolve(now) == open` (else `E_MSG_CLOSED` / `E_MSG_EXPIRED` / `E_MSG_REDACTED`).
   2. `by != parent.From()` (else `E_MSG_SELF_RECEIPT`).
   3. If `parent.To() != ""` then `by == parent.To()` (else `E_MSG_NOT_RECIPIENT`).
-  4. Reason: UTF-8/no-NUL (`E_MSG_INVALID`), `<= 512` B (`E_MSG_TOO_LARGE`); forbidden on `seen` (`E_MSG_INVALID`); required non-empty on `nack` (`E_MSG_REASON_REQUIRED`); optional on `ack`/`done`.
+  4. Reason: UTF-8/no-NUL (`E_MSG_INVALID`), `<= 512` B (`E_MSG_TOO_LARGE`); required non-empty on `nack` (`E_MSG_REASON_REQUIRED`); optional on `ack`/`done`.
 - **Transition Table:**
 
-| Current \ Event | `seen` | `ack(reason?)` | `nack(reason)` | `done(reason?)` |
-|---|---|---|---|---|
-| `none` | `seen` | `ack` | `nack` | `done` |
-| `seen` | no-op | `ack` | `nack` | `done` |
-| `ack` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `nack` *(mid-flight block)* | `done` *(work finished)* |
-| `nack` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `E_MSG_TRANSITION_INVALID` |
-| `done` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` |
+| Current \ Event | `ack(reason?)` | `nack(reason)` | `done(reason?)` |
+|---|---|---|---|
+| `none` | `ack` | `nack` | `done` |
+| `ack` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `nack` *(mid-flight block)* | `done` *(work finished)* |
+| `nack` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` | `E_MSG_TRANSITION_INVALID` |
+| `done` | `E_MSG_TRANSITION_INVALID` | `E_MSG_TRANSITION_INVALID` | no-op if same reason, else `E_MSG_RECEIPT_CONFLICT` |
 
 - **Side Effect:** On `Changed == true`, store allocates 1 `seq` from `BoardLogSM` and appends `board_events(event_kind='receipt', target_agent=parent.From())`.
 
-### SM-5: `CursorSM` (`internal/domain/msg_cursor_sm.go`)
+### Read position (no state machine; was SM-5 `CursorSM`)
 
-- **States:** `uninitialized` (`0, 0`) | `clean(c)` (`c >= 0, d == c`) | `pending(c, d)` (`0 <= c < d`).
-- **Global Bounds Guard:** All events require `0 <= seq <= BoardLogSM.NextSeq()` (`< 0` -> `E_MSG_INVALID`; `> NextSeq` -> `E_MSG_CURSOR_AHEAD`).
-- **Transition Table:**
+- One number per agent, `read_seq`. An unscoped poll that is not a peek returns the events after it and moves it to the end of what was scanned, in one transaction, so one event is returned by at most one such poll.
+- `--peek`, scoped views (`since`, `receipts_for`, filters) and `msg-wait` never move it.
+- A client that dies after the daemon answered its poll loses its place, not the messages: they stay readable with `poll --since`, `ls` and `show`.
 
-| Current \ Event | `Deliver(d, log)` | `Commit(s, log)` | `DeliverAndCommit(d, log)` | `Reset(s, log)` |
-|---|---|---|---|---|
-| `uninitialized` | `pending(0, d)` if `d > 0`, else `clean(0)` | `clean(s)` | `clean(d)` | `clean(s)` |
-| `clean(c)` | `pending(c, d)` if `d > c`, else `clean(c)` | `clean(s)` *(guard `s >= c`)* | `clean(d)` *(guard `d >= c`)* | `clean(s)` |
-| `pending(c, d0)` | `pending(c, max(d0, d))` | `clean(s)` if `s >= d0`, else `pending(s, d0)` *(guard `s >= c`)* | `clean(max(d0, d))` *(guard `d >= c`)* | `clean(s)` |
+### The wake (no state machine)
 
-- **Regression Guard:** `Commit(s)` or `DeliverAndCommit(d)` with value `< c` refuses with `E_MSG_CURSOR_REGRESSION`. `EffectiveSince()` returns `committedSeq` (`0` when `uninitialized`), so crashing in `pending(c, d0)` redelivers from `c` with zero dropped events.
+One row per agent in `board_cursors` holds what it has read (`read_seq`), what it was last told (`notified_seq`, `notified_at`), its last wake (`woken_at`, `woken_via`, `woken_result`, `woken_reason`, `wakes_unread`) and its harness session. `domain.DecideWake` answers from that row alone, first match wins:
+
+| State | Answer |
+|---|---|
+| `wake_off` in `board_meta` | `not-woken: wake is off` |
+| no open direct message after `read_seq` | `none` |
+| no route | `not-woken: no wake channel`, or `assigned name` |
+| `wakes_unread >= 3` | `not-woken: 3 wakes unanswered, last <time>` |
+| woken less than 10 minutes ago | `waiting: woken <time>, next attempt <time>` |
+| told of it less than 10 minutes ago | `waiting: told <time>, next attempt <time>` |
+| otherwise | one attempt: `handed`, `pending`, `unknown` or `not-woken: <error>`. For the OpenCode plugin a post answers `pending` and the attempt is made when the plugin comes for it |
+
+- **One rule (`domain.WakeState.StartsTurn`)** for every wake and for a notice that would continue an ended turn (`turn_end` in `msg-hook-check`): an unread direct message that the session was not told of, or was last told of 10 minutes ago. A receipt of any state or a broadcast never qualifies. A check at a turn start also gives a notice for anything unread that is new since the last one.
+- **Asked** when a direct message is stored (before the poster is answered), when a waiter connects, and every 60 s for each agent the daemon can reach. Nothing is decided once, so a lost wake is made again 10 minutes later.
+- **An attempt is recorded, with its notice, before it is made.** One that may have told nobody takes the notice back (`notified_*` returns to what it was); `woken_at` and `wakes_unread` stay. A read sets `wakes_unread` to 0.
+- **Routes:** a connected waiter; `codex queue` for a Codex thread; the OpenCode plugin, for a session that an instance named in the last 90 s. Codex gets the session id that a hook reported, which is stored only if it gives exactly the agent's name (`runner.IsSessionName`); the plugin names its sessions by id, and the name is derived from that.
+- **The watcher request (`agy`):** a `msg-hook-check` with `watcher` set is answered `watcher: true` while no waiter is connected and wakes are on. At a turn end each such answer adds one to `watcher_asks`, up to 3; a connecting waiter sets it to 0.
+- **A notice** is `domain.BoardNotice` by every route: counts of what the next poll returns, the reader's own name, whom the items are for, the read command.
 
 ### SM-6: `SubscriptionSM` (`internal/domain/msg_subscription_sm.go`)
 
@@ -400,14 +422,14 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
   - Broadcasts (`msg.To == ""`): match iff at least one scope slice (`Projects`, `Channels`, `Tickets`, `Kinds`) is non-empty AND every non-empty slice contains `msg`'s corresponding field.
   - Receipts: match iff `targetAgent == agent && effective.IncludeReceipts`.
   - Default when `absent`: `{IncludeDirect: true, IncludeReceipts: true}` (receives direct messages and own receipts).
-- **Project default (`domain.BoardReader`):** the only decision point for poll, wait, the hook nudge and the audience count. Unless the agent is `off` or the effective filters name a scope, it also receives broadcasts to each project in its `board_contacts`. A broadcast posted before `first_seen` is included only if it is at most 72 hours older and was still open and unexpired at `first_seen`.
+- **Project default (`domain.BoardReader`):** the only decision point for poll, wait, the hook nudge and the audience count. Unless the agent is `off` or the effective filters name a scope, it also receives broadcasts to each project in its `board_contacts`. A broadcast posted before `first_seen` is included only if it is at most 72 hours older and was still open and unexpired at `first_seen`. A post to every session (project `*`) reaches every agent but its sender, whatever its subscription, by the same rule applied to the agent's earliest `first_seen`; only a call with its own scope filters leaves it out.
 
 ### SM-7: `WaitExchangeSM` (`internal/daemon/msg_wait_sm.go`, Wave 1 `ws2`)
 
 - **Ephemeral, in-memory per long-poll RPC; zero SQLite state.**
 - **States:** `Admitting` -> `Busy` | `InitialScan` -> `HasData` | `Waiting` -> `Notified` (loops to `ScanLoop`) | `Timeout` | `DaemonStopping` -> `TerminalDrain` | `PeerEOF` -> `Replying` -> `Closed`.
 - **Lost-Wakeup Invariant:** Capture `notifyCh := boardNotifier.Current()` **before** running `PollBoard`; any write committing between scan and `select` closes `notifyCh` and wakes immediately.
-- **Admission Cap:** `MaxMsgWaitSlots = 64`; overflow fails fast with `E_DAEMON_BUSY` (exit `4`).
+- **Admission Cap:** `MaxMsgWaitSlots = 256`; overflow fails fast with `E_DAEMON_BUSY` (exit `4`).
 
 ### SM-8: `WaitClientSM` (`cmd/aira/msg_wait_client_sm.go`, Wave 1 `ws3`)
 
@@ -423,12 +445,11 @@ Registered in `internal/codes/codes.go` by Wave 1 (`ws3`) once all emitters exis
 - `RecordReceipt(ctx, ReceiptInput) (ReceiptResult, error)`
 - `RecordReceiptBatch(ctx, []ReceiptInput) ([]ReceiptResult, error)`
 - `PollBoard(ctx, PollInput) (PollResult, error)`
-- `CommitCursor(ctx, CommitCursorInput) (CommitCursorResult, error)`
 - `Subscribe(ctx, SubscribeInput) (SubscriptionRecord, error)`
 - `Unsubscribe(ctx, agent) (SubscriptionRecord, error)`
 - `GetSubscription(ctx, agent) (SubscriptionRecord, error)`
 - `ListMessages(ctx, ListMessagesInput) ([]Message, error)`
-- `GetMessage(ctx, msgID, full) (Message, error)`
+- `GetMessage(ctx, msgID, reader, full) (Message, error)`
 - `CloseMessage(ctx, CloseInput) (CloseResult, error)`
 - `RedactMessage(ctx, RedactInput) (RedactResult, error)`
 - `TicketThreadSummary(ctx, ticketID) (TicketThreadSummary, error)`

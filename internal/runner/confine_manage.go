@@ -236,6 +236,12 @@ type ConfineRecord struct {
 	// no decision. The kernel appends " (deleted)" to a removed directory and
 	// that is kept: it is true.
 	Cwd *string `json:"cwd"`
+	// Repo and RepoName are RepoIdentityAndName of Cwd (AIRA-434), filled in by the
+	// daemon from a cache: Repo nil (named "repo" in UnevaluatedFields) is not
+	// resolved yet or not resolvable; RepoIdentityNone is established, no
+	// repository, and has no name.
+	Repo     *string `json:"repo"`
+	RepoName *string `json:"repo_name"`
 	// Pane is the label of the tmux window the job's supervisor was launched from
 	// (AIRA-277), read live like Cwd: the TMUX / TMUX_PANE variables from
 	// /proc/<SupervisorPID>/environ, resolved against that tmux server.
@@ -248,6 +254,10 @@ type ConfineRecord struct {
 	// it inherits Command's known gap: SupervisorPID comes from the scope directory
 	// name, so a reused PID could carry another process's environment.
 	Pane *string `json:"pane"`
+	// PaneError is why this job's tmux server gave no window names (AIRA-442): the
+	// socket is missing, tmux is not installed, or the command failed. "" when Pane
+	// is nil for another reason.
+	PaneError string `json:"pane_error,omitempty"`
 	// CPUUsageUsec is the scope's CUMULATIVE cpu.stat `usage_usec` — total CPU
 	// time charged to this cgroup and its descendants since the cgroup was
 	// created, in microseconds — read live at listing time exactly as RSSBytes
@@ -264,6 +274,10 @@ type ConfineRecord struct {
 	// zero — a scope that has genuinely used no CPU publishes usage_usec 0, and
 	// collapsing the two would draw an unreadable scope as an idle one.
 	CPUUsageUsec *int64 `json:"cpu_usage_usec"`
+	// CPUReserved is the CPU slots the admission ledger holds for the scope
+	// (AIRA-442); nil when the daemon holds no admission record of it, and on a
+	// queued row, which holds none yet.
+	CPUReserved *int64 `json:"cpu_reserved"`
 	// ReserveBytes is what the daemon's admission ledger CHARGES this scope right
 	// now — its share of the `slice reserve: <granted>` total the same reply
 	// carries (AIRA-191, AIRA-192). It is established only by
@@ -336,19 +350,51 @@ type ConfineRecord struct {
 	// "kept", "pushed"; empty when the lane did not refuse it, and AIRA-370's
 	// BlockedBy then says why the main walk did not), and whether today's head
 	// rule held back a job that fits. Diagnosis only.
-	Small      bool   `json:"small,omitempty"`
-	LaneWait   string `json:"lane_wait,omitempty"`
-	HeldByHead bool   `json:"held_by_head,omitempty"`
+	Small bool `json:"small,omitempty"`
+	// CPUOverbooked marks a LIVE row the small-job lane started on a CPU slot
+	// beyond the ceiling (AIRA-438). It keeps that slot until it ends.
+	CPUOverbooked bool   `json:"cpu_overbooked,omitempty"`
+	LaneWait      string `json:"lane_wait,omitempty"`
+	HeldByHead    bool   `json:"held_by_head,omitempty"`
 	// BlockedBy is a QUEUED row's AIRA-370 diagnosis: which gate held it in the
 	// daemon's last admission pass, as ConfineBlocked* tokens in precedence
 	// order (see ConfineBlockedRestartFreeze). Absent when that pass did not
 	// evaluate the job (it arrived since, or the pass could not read the slice)
 	// or the daemon predates the field: unevaluated, never "not blocked".
 	// Diagnosis only, lane on or off.
-	BlockedBy         []string `json:"blocked_by,omitempty"`
-	Service           bool     `json:"service,omitempty"`
-	AutoResized       bool     `json:"auto_resized,omitempty"`
+	BlockedBy   []string `json:"blocked_by,omitempty"`
+	Service     bool     `json:"service,omitempty"`
+	AutoResized bool     `json:"auto_resized,omitempty"`
+	// RunEstimate (AIRA-434) is how long past runs of this command took. When it
+	// is null RunEstimateUnknown says why (RunEstimate* reasons); both are empty
+	// for a job the daemon holds no admission record of. RunStartedMS is when a
+	// live job was admitted, absent when the daemon did not see it.
+	RunEstimate        *RunEstimate `json:"run_estimate"`
+	RunEstimateUnknown string       `json:"run_estimate_unknown,omitempty"`
+	RunStartedMS       *int64       `json:"run_started_ms,omitempty"`
+	// UnevaluatedFields is the ConfineMarkerFields names of what was not evaluated.
 	UnevaluatedFields []string `json:"unevaluated_fields,omitempty"`
+}
+
+// ConfineMarkerFields gives, for each name that can stand in
+// ConfineRecord.UnevaluatedFields, the JSON fields it says were not evaluated: all
+// of them, and no others. A name that is not here marks nothing.
+var ConfineMarkerFields = map[string][]string{
+	"populated":             {"populated"},
+	"rss":                   {"rss_bytes"},
+	"peak":                  {"peak_rss"},
+	"subtree_populated":     {"subtree_populated"},
+	"supervisor_live":       {"supervisor_live"},
+	"age":                   {"age_seconds"},
+	"cap":                   {"cap"},
+	"command":               {"command"},
+	"cwd":                   {"cwd"},
+	"repo":                  {"repo", "repo_name"},
+	"pane":                  {"pane"},
+	"cpu":                   {"cpu_usage_usec"},
+	ConfineCPUReservedFacet: {"cpu_reserved"},
+	ConfineReserveFacet:     {"reserve_bytes"},
+	ConfineVRAMFacet:        {"vram_bytes"},
 }
 
 // The `aira confine --priority` vocabulary (AIRA-340), spelled once: the CLI
@@ -419,6 +465,12 @@ func ApplyConfineScopeReserves(scopes []ConfineRecord, reserves map[string]int64
 // locked snapshot classed as small leases, matched by scope id.
 func ApplyConfineScopeSmall(scopes []ConfineRecord, small map[string]bool) {
 	applyConfineScopeFlag(scopes, small, func(record *ConfineRecord) *bool { return &record.Small })
+}
+
+// ApplyConfineScopeCPUOverbooked marks CPUOverbooked (AIRA-438) on the scopes the
+// daemon's locked snapshot holds beyond the CPU slot ceiling, matched by scope id.
+func ApplyConfineScopeCPUOverbooked(scopes []ConfineRecord, overbooked map[string]bool) {
+	applyConfineScopeFlag(scopes, overbooked, func(record *ConfineRecord) *bool { return &record.CPUOverbooked })
 }
 
 // ApplyConfineScopeService marks Service on the scopes the daemon's locked
@@ -516,6 +568,15 @@ const (
 // consumer must infer which of the two it holds.
 func ApplyConfineScopeVRAM(scopes []ConfineRecord, vram map[string]int64) {
 	applyConfineScopeCharge(scopes, vram, ConfineVRAMFacet, func(record *ConfineRecord) **int64 { return &record.VRAMBytes })
+}
+
+// ConfineCPUReservedFacet names an unestablished CPUReserved in UnevaluatedFields.
+const ConfineCPUReservedFacet = "cpu_reserved"
+
+// ApplyConfineScopeCPU stamps the CPU slots the ledger holds for each scope
+// (AIRA-442), matched by scope id, on the terms of ApplyConfineScopeVRAM.
+func ApplyConfineScopeCPU(scopes []ConfineRecord, cores map[string]int64) {
+	applyConfineScopeCharge(scopes, cores, ConfineCPUReservedFacet, func(record *ConfineRecord) **int64 { return &record.CPUReserved })
 }
 
 // withoutConfineFacet returns a NEW slice when it has to drop something, and the
@@ -647,8 +708,12 @@ type ConfineListResult struct {
 	// ConfineSliceReserve.Queued remains the true total waiting, so Queued shorter
 	// than that is a truncation (or a scope-less per-test reservation, which has no
 	// row) and a renderer must say so rather than present the list as complete.
-	Queued       []ConfineRecord      `json:"queued,omitempty"`
-	SliceReserve *ConfineSliceReserve `json:"slice_reserve,omitempty"`
+	Queued []ConfineRecord `json:"queued,omitempty"`
+	// QueuedByOwner counts every queued job, those beyond Queued's row limit
+	// included, by session and repository (AIRA-434). A suite's workers are not jobs
+	// and are not counted.
+	QueuedByOwner []ConfineOwnerQueue  `json:"queued_by_owner,omitempty"`
+	SliceReserve  *ConfineSliceReserve `json:"slice_reserve,omitempty"`
 	// SessionTiers is the daemon's table of session priority marks (AIRA-381),
 	// sorted by owner, from the daemon's own table, never the queue: a mark with
 	// no waiting or running job is listed. ABSENT (nil) means unevaluated: an old
@@ -657,22 +722,26 @@ type ConfineListResult struct {
 	SessionTiers *[]ConfineSessionTier `json:"session_tiers,omitempty"`
 }
 
+// ConfineOwnerQueue is how many of one session's jobs from one repository are
+// queued. Repo is the identity received at admission; "" when the launcher sent
+// none.
+type ConfineOwnerQueue struct {
+	Owner  string `json:"owner"`
+	Repo   string `json:"repo,omitempty"`
+	Queued int    `json:"queued"`
+}
+
 // ConfineSessionTier is one session priority mark (AIRA-381): the FULL owner
-// string a job's scope id carries, and "high" or "low" (medium is no mark).
+// string a job's scope id carries, and a tier name other than the default (medium
+// is no mark; session_tier.go).
 type ConfineSessionTier struct {
 	Owner string `json:"owner"`
 	Tier  string `json:"tier"`
 }
 
-// Session priority tiers (AIRA-381). Medium is the default and is never stored.
-const (
-	ConfineSessionTierHigh   = "high"
-	ConfineSessionTierMedium = "medium"
-	ConfineSessionTierLow    = "low"
-	// ConfineSessionTierCap bounds the stored marks: a set that would add a 65th
-	// mark is refused E_CONFINE_SESSION_TIERS_FULL (re-set and remove pass).
-	ConfineSessionTierCap = 64
-)
+// ConfineSessionTierCap bounds the stored marks: a set that would add a 65th
+// mark is refused E_CONFINE_SESSION_TIERS_FULL (re-set and remove pass).
+const ConfineSessionTierCap = 64
 
 // ConfineSessionTierResult is the reply to `aira confine-session-tier`: the
 // session (owner string) set, its new tier and the tier it had before.
@@ -687,7 +756,7 @@ type ConfineSessionTierResult struct {
 // The session is an owner string as a scope id carries it (an attested name, a
 // cc-<id>, a worktree id or an inferred "@cwd-<dir>"), matched exactly; empty
 // and "unknown" are refused, since neither names a session. The tier is one of
-// high, medium, low.
+// SessionTierNames.
 func ValidateConfineSessionTierArgs(session, tier string) error {
 	if session == "" || session == ConfineUnknownOwner {
 		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: session %q names no session; give the owner string a job's scope id carries (see `aira confine --list`)", session)
@@ -695,11 +764,10 @@ func ValidateConfineSessionTierArgs(session, tier string) error {
 	if err := ValidateConfineOwner(session); err != nil {
 		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: session: %w", err)
 	}
-	switch tier {
-	case ConfineSessionTierHigh, ConfineSessionTierMedium, ConfineSessionTierLow:
-		return nil
+	if _, ok := ParseSessionTier(tier); !ok {
+		return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: tier %q must be one of %s", tier, strings.Join(SessionTierNames(), ", "))
 	}
-	return fmt.Errorf("E_CONFINE_ARGUMENT_INVALID: tier %q must be high, medium or low", tier)
+	return nil
 }
 
 type ConfineSliceReserve struct {
@@ -808,6 +876,12 @@ type ConfineSliceReserve struct {
 	// can be out of slots on an idle machine. Zero ceiling is an absence.
 	CPUOutstandingCores int64 `json:"cpu_outstanding_cores,omitempty"`
 	CPUCeilingCores     int64 `json:"cpu_ceiling_cores,omitempty"`
+	// AIRA-438. CPUOverbookedCores is the part of CPUOutstandingCores held by short
+	// jobs the small-job lane started beyond the ceiling, so CPUOutstandingCores can
+	// exceed CPUCeilingCores by it; the ceiling binds only the rest.
+	// LaneCPUOverbookLimit is the most the lane may hold so, absent while that is off.
+	CPUOverbookedCores   int64 `json:"cpu_overbooked_cores,omitempty"`
+	LaneCPUOverbookLimit int64 `json:"lane_cpu_overbook_limit,omitempty"`
 
 	// AIRA-68. Jobs and GrantedBytes above are TOTALS over two structurally
 	// different populations, and only one of them can ever appear as a row in the

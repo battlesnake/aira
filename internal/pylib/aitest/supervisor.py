@@ -20,7 +20,7 @@ from aitest.protocol import (
     _now_wall_us, _read_scope_stats, _reap_child, _scope_oom_group_killed, _split_dispatch_wait,
     _terminate_process, drain_available_lines as _drain_available_lines, read_line_fd,
 )
-from aitest.queue import _BATCH_ENV, _DEFAULT_BATCH_MAX_TESTS, _ReadyQueue, _cut_chunks, _resolve_batch_cap
+from aitest.queue import _BATCH_ENV, _DEFAULT_BATCH_MAX_TESTS, _ReadyQueue, _chunk_time_cost, _cut_chunks, _resolve_batch_cap
 from aitest.telemetry import (
     build_worker_trace_events, emit_measurement_report, emit_worker_trace,
     format_pool_summary, observe_worker_retirement, pool_summary_fields, report_pool_usage,
@@ -243,7 +243,7 @@ class Supervisor:
                 else:
                     cid = "\x01chunk:%d" % len(self._chunks)
                     self._chunks[cid] = members
-                    res_need[cid], cpu_need[cid], time_cost[cid] = res_need[members[0]], cpu_need[members[0]], time_cost[members[0]]
+                    res_need[cid], cpu_need[cid], time_cost[cid] = res_need[members[0]], cpu_need[members[0]], _chunk_time_cost(time_cost[members[0]], len(members))
                     queue.append(cid)
         self.queue, self.reservation_need, self.cpu_need, self.time_cost, self._failfast = queue, res_need, cpu_need, time_cost, failfast
         if cap > 1:
@@ -784,6 +784,7 @@ class Supervisor:
                     rest.clear()
                     if len(rem) >= 2:
                         self._chunks[state["chunk_id"]] = rem
+                        self.time_cost[state["chunk_id"]] = _chunk_time_cost(self._time_for(rem[0]), len(rem))
                         self.queue.insert(0, state["chunk_id"])
                     else:
                         self.queue.insert(0, rem[0])

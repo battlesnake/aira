@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
+	"text/tabwriter"
 	"time"
 
 	"aira/internal/codes"
@@ -110,4 +112,43 @@ func renderConfineStatsResponse(response core.Response, stdout, stderr io.Writer
 		_, _ = fmt.Fprintf(stdout, "showing %d of %d rows (use --limit to see more)\n", result.Returned, result.TotalRows)
 	}
 	return 0
+}
+
+// renderConfineSessionsResponse prints `aira confine --sessions` (AIRA-434).
+func renderConfineSessionsResponse(response core.Response, now time.Time, stdout, stderr io.Writer) int {
+	var result runner.ConfineSessionsResult
+	data, _ := responsePayload(response)
+	if err := json.Unmarshal(data, &result); err != nil {
+		return render(core.Response{Code: daemon.CodeProtocol, Error: daemon.CodeProtocol + ": invalid confine-sessions response", Exit: codes.ExitForCode(daemon.CodeProtocol)}, false, stdout, stderr)
+	}
+	if result.Verdict == "unevaluated" {
+		_, _ = fmt.Fprintf(stdout, "confine sessions: unevaluated: %s\n", result.Reason)
+		return response.Exit
+	}
+	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	for _, line := range confineSessionLines(result, now.UnixMilli()) {
+		_, _ = fmt.Fprintln(table, strings.Join(line, "\t"))
+	}
+	_ = table.Flush()
+	return response.Exit
+}
+
+// renderConfineTrendsResponse prints `aira confine --trends` (AIRA-442): the
+// lines of the Stats view.
+func renderConfineTrendsResponse(response core.Response, stdout, stderr io.Writer) int {
+	var result runner.ConfineTrendsResult
+	data, _ := responsePayload(response)
+	if err := json.Unmarshal(data, &result); err != nil {
+		return render(core.Response{Code: daemon.CodeProtocol, Error: daemon.CodeProtocol + ": invalid confine-trends response", Exit: codes.ExitForCode(daemon.CodeProtocol)}, false, stdout, stderr)
+	}
+	if result.Verdict == "unevaluated" {
+		_, _ = fmt.Fprintf(stdout, "confine trends: unevaluated: %s\n", result.Reason)
+		return response.Exit
+	}
+	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	for _, line := range trendsLines(result) {
+		_, _ = fmt.Fprintln(table, strings.TrimRight(strings.Join(line, "\t"), "\t"))
+	}
+	_ = table.Flush()
+	return response.Exit
 }
