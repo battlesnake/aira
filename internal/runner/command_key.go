@@ -10,7 +10,6 @@ import (
 type CommandKeySource string
 
 const (
-	CommandKeyLabel             CommandKeySource = "label"
 	CommandKeyProgramSubcommand CommandKeySource = "program-subcommand"
 	CommandKeyProgram           CommandKeySource = "program"
 )
@@ -69,18 +68,17 @@ var valueConsumingWrapperFlags = map[string]map[string]bool{
 }
 
 // NormaliseCommandKey produces a stable command family key from a confined
-// command's argv (or explicit label when supplied), stripping standard launch
-// wrappers such as env, nohup, and timeout.
-func NormaliseCommandKey(argv []string, explicitLabel string) (string, CommandKeySource) {
+// command's argv, stripping standard launch wrappers such as env, nohup, and
+// timeout. The key always comes from the command line: it keys history that
+// sizes admission, so a --label, which an agent declares, never sets it
+// (AIRA-447).
+func NormaliseCommandKey(argv []string) (string, CommandKeySource) {
 	tokens := stripCommandWrappers(argv)
 	program := "unknown"
 	if len(tokens) > 0 {
 		if base := strings.TrimSpace(filepath.Base(tokens[0])); base != "" && base != "." && base != string(filepath.Separator) {
 			program = base
 		}
-	}
-	if label := strings.TrimSpace(explicitLabel); label != "" {
-		return label, CommandKeyLabel
 	}
 	if commandFamilies[program] || isPythonProgram(program) {
 		if sub := findSubcommand(program, tokens[1:]); sub != "" {

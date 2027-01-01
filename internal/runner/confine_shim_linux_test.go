@@ -169,6 +169,33 @@ func TestShimConfineAcceptsResourceFlagsAndChargesDeclaredMemoryMax(t *testing.T
 	}
 }
 
+// verifies: AIRA-447 — the ci-shim path hands admission the command line's keys, never
+// the label: a never-run command labelled with another command's family ("git status")
+// must not read that family. Mutation: set request.CommandKey from request.Label after
+// ConfineHistoryKeys in confineShim.
+func TestShimConfineAdmitsUnderTheCommandLineKeysNotTheLabel(t *testing.T) {
+	for _, delegate := range []bool{false, true} {
+		deps := shimUnitDeps()
+		var admitted ConfineRequest
+		deps.admit = func(_ context.Context, _ string, request ConfineRequest, _ int64) (admissionResult, error) {
+			admitted = request
+			return admissionResult{state: "immediate", reserve: 1 << 20, basis: "test"}, nil
+		}
+		result, err := confineWithDeps(context.Background(), ConfineRequest{
+			Argv: []string{"/bin/true"}, Label: "git status", DelegateRAM: delegate,
+			SelfPath: os.Args[0], Stderr: io.Discard, Stdout: io.Discard,
+		}, deps)
+		if err != nil || result.Exit != 0 {
+			t.Fatalf("delegate=%v result=%+v err=%v", delegate, result, err)
+		}
+		wantSignature, wantKey := ConfineHistoryKeys([]string{"/bin/true"}, delegate)
+		if admitted.Label != "git status" || admitted.CommandKey != wantKey || admitted.ResourceSignature != wantSignature || wantKey == "" {
+			t.Fatalf("delegate=%v admit request label=%q key=%q signature=%q, want the label kept and keys (%q, %q)",
+				delegate, admitted.Label, admitted.CommandKey, admitted.ResourceSignature, wantSignature, wantKey)
+		}
+	}
+}
+
 // verifies: AIRA-121 requirement 6
 //
 // --delegate-ram and --memory-reserve parse and run identically, with no

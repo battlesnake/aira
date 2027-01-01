@@ -108,8 +108,8 @@ func (q *sliceQueue) cpuOrdinary() int64 {
 // (leases that outlived a daemon restart, which come back unmarked, or that resumed from
 // idle). A lease that comes back after the grant is accepted on top of it, as any
 // re-declare is. Only a job whose own command line is measured
-// short qualifies: a declared --timeout, the command-key family, which --label can choose,
-// and a history shared through a redacted value do not. queue.mu must be held.
+// short qualifies: a declared --timeout, the command-key family (other command lines of the
+// same program) and a history shared through a redacted value do not. queue.mu must be held.
 func (s *Server) laneCPUOverbookFitsLocked(queue *sliceQueue, waiter *admitWaiter, cpuCeiling int64) bool {
 	return waiter.shortMeasured &&
 		waiter.cpu <= s.laneCPUOverbookLimit()-max(queue.cpuOverbooked, queue.cpuOutstanding-cpuCeiling)
