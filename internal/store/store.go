@@ -906,7 +906,7 @@ func (s *Store) getConfineReadDB(ctx context.Context) (*sql.DB, error) {
 
 const (
 	stateSchemaVersion   = 5
-	confineSchemaVersion = 6
+	confineSchemaVersion = 7 // 7: confine_worker_runs (AIRA-449)
 )
 
 func (s *Store) initDB(ctx context.Context, ownerDB *DB) error {
@@ -1739,6 +1739,19 @@ func confineSchemaDDL() []string {
             lost_observations INTEGER NOT NULL,
             ` + strings.Join(sampleColumns, ", ") + `
         )`,
+		// AIRA-449. One row per ended suite-worker lease; NULL is unevaluated.
+		`CREATE TABLE IF NOT EXISTS confine_worker_runs (
+            scope_id TEXT PRIMARY KEY,
+            parent_scope_id TEXT NOT NULL,
+            ended_at_ms INTEGER NOT NULL,
+            wall_ms INTEGER,
+            cpu_usec INTEGER,
+            CHECK(wall_ms IS NULL OR wall_ms >= 0), CHECK(cpu_usec IS NULL OR cpu_usec >= 0)
+        )`,
+		`CREATE INDEX IF NOT EXISTS confine_worker_runs_parent
+            ON confine_worker_runs(parent_scope_id)`,
+		`CREATE INDEX IF NOT EXISTS confine_worker_runs_ended
+            ON confine_worker_runs(ended_at_ms)`,
 		// AIRA-418. Counts only: no argument, path, ticket text or session id.
 		`CREATE TABLE IF NOT EXISTS verb_use (
             day TEXT NOT NULL, verb TEXT NOT NULL, face TEXT NOT NULL,

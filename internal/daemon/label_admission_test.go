@@ -32,7 +32,7 @@ func admitLaunch(t *testing.T, history *Server, now *time.Time, launch runner.Co
 	if !request.statsAttempted || request.statsErr != nil {
 		t.Fatalf("the history was not read: %v", request.statsErr)
 	}
-	request.cpu = server.resolveAdmitCPU(request, request.stats)
+	request.cpu, request.baseCPU = server.resolveAdmitCPU(request, request.stats)
 	reserve, basis := server.resolveAdmitReserve(request, subtractFloor(laneE, server.admitSliceHeadroom(1)))
 	queue, job, _, err := server.enqueueResolvedConfineAdmit("/slice", reserve, basis, laneE, request)
 	if err != nil {

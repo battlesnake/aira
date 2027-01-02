@@ -192,3 +192,59 @@ func TestConfineTrendsCLI(t *testing.T) {
 		t.Fatalf("exit %d\n%s", exit, out.String())
 	}
 }
+
+// verifies: AIRA-449 — the text face of `confine --stats` prints "-" (never 0.0s) for a
+// CPU sum with no reading, and every partial CPU sum, on the totals, worker and group
+// lines alike, with the count of rows it leaves out; a narrowed worker block prints as
+// unevaluated with its reason.
+func TestConfineStatsTextFaceMarksEveryPartialCPUSum(t *testing.T) {
+	ms := func(v int64) *int64 { return &v }
+	reply := runner.ConfineStatsResult{Verdict: "ok", Scope: "all", By: "command",
+		Totals: runner.ConfineStatsTotals{TotalRuns: 3, LaunchedRuns: 3, TotalCPUMS: ms(3500), CPUUnevaluatedRuns: 2},
+		Workers: &runner.ConfineStatsWorkers{Verdict: "ok", Admissions: 3, TotalWaitMS: 13000, P50WaitMS: ms(2000), P95WaitMS: ms(10000),
+			Recorded: 3, CPUMS: ms(4500), CPUUnevaluated: 1},
+		Groups: []runner.ConfineStatsGroupRow{
+			{Key: "fam-a", Runs: 2, Launched: 2, TotalCPUMS: ms(3500), CPUUnevaluatedRuns: 1, Workers: 3, WorkerCPUMS: ms(12000), WorkerCPUUnevaluated: 1},
+			{Key: "fam-b", Runs: 1, Launched: 1, CPUUnevaluatedRuns: 1},
+			{Key: "fam-c", Runs: 1, Launched: 1, TotalCPUMS: ms(0), Workers: 2, WorkerCPUUnevaluated: 2},
+		}, TotalRows: 3, Returned: 3}
+	var out bytes.Buffer
+	if exit := renderConfineStatsResponse(core.Response{OK: true, Data: reply}, &out, &out); exit != 0 {
+		t.Fatalf("exit=%d\n%s", exit, out.String())
+	}
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("got %d lines, want 6:\n%s", len(lines), out.String())
+	}
+	fields := func(line string) string { return strings.Join(strings.Fields(line), " ") }
+	for i, want := range map[int]string{
+		1: "cpu: 3.5s (unevaluated for 2 runs)",
+		2: "workers: admissions=3 wait p50=2s p95=10s total=13s; ended=3 cpu=4.5s (unevaluated for 1 ended)",
+	} {
+		if got := fields(lines[i]); got != want {
+			t.Fatalf("line %d = %q, want %q", i, got, want)
+		}
+	}
+	for i, suffix := range map[int]string{
+		3: "cpu=3.5s (unevaluated for 1 runs) workers=3 worker-cpu=12.0s (unevaluated for 1 workers)",
+		4: "cpu=- (unevaluated for 1 runs)",
+		5: "cpu=0.0s workers=2 worker-cpu=- (unevaluated for 2 workers)",
+	} {
+		if got := fields(lines[i]); !strings.HasSuffix(got, suffix) {
+			t.Fatalf("group line %d = %q, want it to end %q", i, got, suffix)
+		}
+	}
+
+	narrowed := reply
+	narrowed.Workers = &runner.ConfineStatsWorkers{Verdict: "unevaluated", Reason: "worker admissions are recorded per slice"}
+	narrowed.Totals.TotalCPUMS, narrowed.Totals.CPUUnevaluatedRuns = nil, 0
+	out.Reset()
+	if exit := renderConfineStatsResponse(core.Response{OK: true, Data: narrowed}, &out, &out); exit != 0 {
+		t.Fatalf("exit=%d", exit)
+	}
+	for _, want := range []string{"\ncpu: -\n", "\nworkers: unevaluated: worker admissions are recorded per slice\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("narrowed text lacks %q:\n%s", want, out.String())
+		}
+	}
+}

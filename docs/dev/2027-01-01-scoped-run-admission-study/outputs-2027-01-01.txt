@@ -1,0 +1,55 @@
+# Outputs of the study scripts, run 2027-01-01 around 23:00 local against the live confine.db (aggregates only).
+
+## slot_move.py
+window 7.0 d: parents with workers=6854, holding a CPU slot=2505 (36.5%)
+first-worker wait h/day: all=77.5 behind 0-slot parents=48.3 (62.3%) behind slot-holding parents=29.3
+all worker wait h/day=168.7 (first workers 46%)
+single-worker parents first-worker wait (s): n=3732 p50=60.7 p80=569.9 p95=1238.2 sum=1080135.5
+slot-h/day idle in slot-holding parents from first-worker enqueue to parent end: 124.1
+slot-h/day idle in slot-holding parents from first-worker enqueue to min(end, grant+180s): 12.4
+slot-h/day idle in slot-holding parents from first-worker enqueue to min(end, grant+210s): 14.3
+slot-h/day idle in slot-holding parents from first-worker enqueue to min(end, grant+330s): 21.3
+slot-holding parents n=2489: average cores >=0.10 16.4%, >=0.25 5.9%
+0-slot parents n=4341: average cores >=0.10 11.7%, >=0.25 3.2%
+most slot-holding parents at once after their first worker asked: 99 (64 already older than 330 s)
+
+## autoresize_journal.py
+scopes cpu-downgraded=2105, of them rebounded=174 (8.3%); rebound cpu_rate p10=0.26 p50=0.30 p90=0.43
+of them aitest workers=137, rebounded=20
+scopes that rebounded without a downgrade in the window (admitted at 0 slots, AIRA-449): 0
+# (printed by the script before the round-1 fix; it now prints "scopes whose first cpu line is a rebound")
+slot-holding parents=2529, cpu-downgraded=1611 (64%); living >=330 s=1400, of them downgraded=1394
+downgrade after the parent's grant (s): p10=182 p50=196 p90=209; downgraded parents that rebounded=16
+0-slot parents=4353
+
+## memory_replay.py REPO_PATHS
+# REPO_PATHS: a list of each repository's checkout paths; it names private checkouts and is not committed.
+7 d runs replayed: 57670
+as recorded, by basis: n, OOM kills, GiB-h booked over the measured anon peak (clean runs)
+  pinned             n= 35995 oom= 585 over=  3011.3
+  own                n=  9702 oom=  23 over=   133.5
+  family             n=  8700 oom= 219 over=   531.0
+  fallback           n=  2367 oom= 191 over=   127.0
+  family-oom         n=   647 oom=  37 over=    66.4
+  own-oom-escalated  n=   259 oom=  29 over=    25.5
+signatures: raw=27433 normalised=25275; raw with >=3 runs=1839, normalised with >=3 runs=1888
+replay, unpinned admitted runs:
+  current (family max)     n=21675 booked-over=  798.5 GiB-h; clean runs killed=  50; recorded OOMs still killed= 312; booking as recorded within 1%: 17420
+  (a) strip worktree root  n=21675 booked-over=  783.6 GiB-h; clean runs killed=  49; recorded OOMs still killed= 311; booking as recorded within 1%: 16972
+      vs current: -15.0 GiB-h booked-over (-1.9%), -2 kills
+  (b) family p80           n=21675 booked-over=  234.5 GiB-h; clean runs killed= 432; recorded OOMs still killed= 430; booking as recorded within 1%: 11954
+      vs current: -564.0 GiB-h booked-over (-70.6%), +500 kills
+  (b) family p90           n=21675 booked-over=  486.4 GiB-h; clean runs killed= 218; recorded OOMs still killed= 408; booking as recorded within 1%: 12687
+      vs current: -312.1 GiB-h booked-over (-39.1%), +264 kills
+  (b) family p95           n=21675 booked-over=  678.6 GiB-h; clean runs killed= 105; recorded OOMs still killed= 359; booking as recorded within 1%: 14770
+      vs current: -120.0 GiB-h booked-over (-15.0%), +102 kills
+
+## memory_replay.py (no REPO_PATHS, the committed usage), run 2027-01-02, (a) only
+  (a) strip worktree root  n=21507 booked-over=  795.5 GiB-h; clean runs killed=  48; recorded OOMs still killed= 309; booking as recorded within 1%: 17276
+      vs current: -3.4 GiB-h booked-over (-0.4%), -1 kills
+
+## worker_cpu_share.py
+window 32.6 h: slice 370.7 CPU-h, recorded runs 309.8 CPU-h (4 runs without CPU), no owner 60.9 CPU-h (16.4%)
+
+## zero_slot_jobs.py
+jobs admitted at 0 slots in 7 d: 5528 (790 a day), at most 65 at once; averaging >=0.25 cores: 638 (11.5%), at most 2 at once
